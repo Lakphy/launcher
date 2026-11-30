@@ -540,6 +540,7 @@ impl Launcher {
         let handle = self.menu_handle("skills-source-filter", cx);
         let sources = [
             SkillSource::Shared,
+            SkillSource::Provider(ProviderKind::Antigravity),
             SkillSource::Provider(ProviderKind::Claude),
             SkillSource::Provider(ProviderKind::Codex),
             SkillSource::Provider(ProviderKind::Cursor),

@@ -23,6 +23,10 @@ pub enum ProviderSessionForkRequest {
         fork_context: Option<String>,
         turn_count: usize,
     },
+    Antigravity {
+        source: AgentSession,
+        turn_count: usize,
+    },
     Cursor {
         source: AgentSession,
         turn_count: usize,

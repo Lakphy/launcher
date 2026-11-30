@@ -27,9 +27,36 @@ pub fn fork_session_at_turn(
     session: &AgentSession,
     retained_turns: usize,
 ) -> anyhow::Result<ProviderResumeCursor> {
+    let fork_context = build_fork_context(session, retained_turns)?;
+    Ok(ProviderResumeCursor::Cursor {
+        // Cursor assigns the native ID when the seeded prompt starts.
+        session_id: String::new(),
+        fork_context,
+    })
+}
+
+/// Antigravity ACP does not expose a turn-aware `session/fork` yet, so preserve
+/// branch and rewind semantics by starting a fresh session seeded with
+/// Launcher's retained visible conversation.
+pub fn fork_antigravity_session_at_turn(
+    session: &AgentSession,
+    retained_turns: usize,
+) -> anyhow::Result<ProviderResumeCursor> {
+    let fork_context = build_fork_context(session, retained_turns)?;
+    Ok(ProviderResumeCursor::Antigravity {
+        session_id: String::new(),
+        fork_context,
+    })
+}
+
+fn build_fork_context(
+    session: &AgentSession,
+    retained_turns: usize,
+) -> anyhow::Result<Option<String>> {
     if retained_turns > session.turns.len() {
         bail!(
-            "Cursor branch requested {retained_turns} turns from a {}-turn task",
+            "{} branch requested {retained_turns} turns from a {}-turn task",
+            session.provider.display_name(),
             session.turns.len()
         );
     }
@@ -60,14 +87,10 @@ pub fn fork_session_at_turn(
             })
         })
         .collect::<Vec<_>>();
-    let fork_context = (!messages.is_empty())
+    (!messages.is_empty())
         .then(|| serde_json::to_string(&messages))
-        .transpose()?;
-    Ok(ProviderResumeCursor::Cursor {
-        // Cursor assigns the native ID when the seeded prompt starts.
-        session_id: String::new(),
-        fork_context,
-    })
+        .transpose()
+        .map_err(Into::into)
 }
 
 pub fn prompt_with_fork_context(context: &str, prompt: &str) -> String {

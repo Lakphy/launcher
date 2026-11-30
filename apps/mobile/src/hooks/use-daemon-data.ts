@@ -21,6 +21,7 @@ import { providerLabel } from '@/lib/session-presentation';
 const PROVIDERS: ProviderKind[] = [
   'codex',
   'claude',
+  'antigravity',
   'cursor',
   'amp',
   'openCode',

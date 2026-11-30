@@ -70,6 +70,7 @@ argument**; `NO_COLOR=1` and `CI=1` are set for all of them.
 | Provider | Command | Headless / tool-free flags | Model | Effort |
 | --- | --- | --- | --- | --- |
 | Amp | `amp` | `--execute --no-color --no-ide --no-notifications --settings-file <temp>` | `--mode` | `--effort` |
+| Antigravity | `agy` | `-p <prompt> --output-format json --mode plan --disable-slash-commands` | `--model` | `--effort` |
 | Claude Code | `claude` | `--print --output-format text --permission-mode plan --tools "" --disable-slash-commands --no-session-persistence --no-chrome` | pinned `claude-haiku-4-5` | pinned `low` |
 | Codex CLI | `codex exec` | `--sandbox read-only --ephemeral --color never --skip-git-repo-check` | pinned `gpt-5.6-luna` | pinned `none`, via `-c` |
 | Cursor CLI | `cursor-agent` | `--print --output-format text --mode ask --sandbox enabled --trust` | `--model` | — |
@@ -89,6 +90,10 @@ Where a provider is not simply "flags plus prompt":
   — passes it with `--settings-file`, and deletes it afterwards, including on
   the error path ([git_commit.rs:90](../crates/launcher-core/src/git_commit.rs#L90)).
   Its model selector is a *mode*, hence `--mode`.
+- **Antigravity** takes the prompt as `-p`'s value (returning early before the
+  trailing prompt append) and has no `--no-session-persistence` flag. Launcher
+  requests `--output-format json`, reads `response`, and deletes the throwaway
+  session via `agy conversations clean -y <conversation_id>`.
 - **Claude Code** runs in `plan` permission mode with an empty `--tools` list,
   and `--no-session-persistence` keeps the run out of `~/.claude/projects`,
   where it would look like a task the user started. Haiku exposes no reasoning

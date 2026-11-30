@@ -129,7 +129,13 @@ pub fn generate_message(
             command_error(&output)
         );
     }
-    normalize_message(&String::from_utf8_lossy(&output.stdout)).ok_or_else(|| {
+    let raw_stdout = String::from_utf8_lossy(&output.stdout);
+    let message_source = if invocation.provider == ProviderKind::Antigravity {
+        unwrap_antigravity_commit_output(&invocation.binary, &raw_stdout)
+    } else {
+        raw_stdout.into_owned()
+    };
+    normalize_message(&message_source).ok_or_else(|| {
         anyhow!(
             "{} returned no commit message",
             invocation.provider.display_name()
@@ -237,6 +243,28 @@ fn agent_arguments(
                 push(&mut args, "--effort");
                 push(&mut args, effort);
             }
+        }
+        // Antigravity takes the prompt as `-p`'s argument and has no
+        // `--no-session-persistence` flag, so we request JSON output to read
+        // both `response` and `conversation_id` (which is cleaned up right
+        // after so commit generation leaves no stray history behind).
+        ProviderKind::Antigravity => {
+            push(&mut args, "-p");
+            push(&mut args, prompt);
+            push(&mut args, "--output-format");
+            push(&mut args, "json");
+            push(&mut args, "--mode");
+            push(&mut args, "plan");
+            push(&mut args, "--disable-slash-commands");
+            if let Some(model) = model {
+                push(&mut args, "--model");
+                push(&mut args, model);
+            }
+            if let Some(effort) = reasoning_effort {
+                push(&mut args, "--effort");
+                push(&mut args, effort);
+            }
+            return args;
         }
         ProviderKind::Claude => {
             push(&mut args, "--print");
@@ -388,6 +416,31 @@ fn agent_arguments(
     }
     push(&mut args, prompt);
     args
+}
+
+fn unwrap_antigravity_commit_output(binary: &Path, stdout: &str) -> String {
+    let Ok(envelope) = serde_json::from_str::<serde_json::Value>(stdout.trim()) else {
+        return stdout.to_owned();
+    };
+    if let Some(conversation_id) = envelope
+        .get("conversation_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let mut clean = crate::command_env::command(binary);
+        clean
+            .args(["conversations", "clean", "-y", conversation_id])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = crate::command_env::output(&mut clean);
+    }
+    envelope
+        .get("response")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(stdout)
+        .to_owned()
 }
 
 fn normalize_message(output: &str) -> Option<String> {
@@ -748,6 +801,14 @@ mod tests {
                     assert!(has(&args, "--execute"));
                     assert!(has_pair(&args, "--settings-file", "/tmp/amp.json"));
                     assert!(has_pair(&args, "--mode", "model"));
+                    assert!(has_pair(&args, "--effort", "low"));
+                }
+                ProviderKind::Antigravity => {
+                    assert!(has_pair(&args, "-p", prompt));
+                    assert!(has_pair(&args, "--output-format", "json"));
+                    assert!(has_pair(&args, "--mode", "plan"));
+                    assert!(has(&args, "--disable-slash-commands"));
+                    assert!(has_pair(&args, "--model", "model"));
                     assert!(has_pair(&args, "--effort", "low"));
                 }
                 ProviderKind::Codex => {

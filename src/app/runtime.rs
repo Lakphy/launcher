@@ -397,7 +397,10 @@ fn perform_message_rewind(
             && request.retained_turn_count == 0
             && matches!(
                 request.provider,
-                ProviderKind::Claude | ProviderKind::Cursor | ProviderKind::Grok
+                ProviderKind::Antigravity
+                    | ProviderKind::Claude
+                    | ProviderKind::Cursor
+                    | ProviderKind::Grok
             ),
         cleanup_error,
     })
@@ -417,7 +420,10 @@ fn perform_provider_rewind(
         && request.retained_turn_count == 0
         && matches!(
             provider,
-            ProviderKind::Claude | ProviderKind::Cursor | ProviderKind::Grok
+            ProviderKind::Antigravity
+                | ProviderKind::Claude
+                | ProviderKind::Cursor
+                | ProviderKind::Grok
         );
     if request.rollback_turns == 0 || reset_native_session {
         return Ok((None, None, None));
@@ -507,6 +513,29 @@ fn perform_provider_rewind(
                 )?
                 .cursor;
             Ok((Some(cursor), None, None))
+        }
+        ProviderKind::Antigravity => {
+            let source = request.cursor_source.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(tr!(
+                    "errors.provider_launcher_task_unavailable",
+                    provider = "Antigravity"
+                ))
+            })?;
+            Ok((
+                Some(
+                    request
+                        .workspace_client
+                        .fork_provider_session(
+                            launcher_client::provider_session::ProviderSessionForkRequest::Antigravity {
+                                source: source.clone(),
+                                turn_count: request.retained_turn_count,
+                            },
+                        )?
+                        .cursor,
+                ),
+                None,
+                None,
+            ))
         }
         ProviderKind::Cursor => {
             let source = request.cursor_source.as_ref().ok_or_else(|| {
@@ -730,6 +759,19 @@ fn perform_response_fork(mut request: ResponseForkRequest) -> Result<PreparedRes
                 let (cursor, prepared_driver) = fork_response_with_driver(&mut request)?;
                 Ok((cursor, None, prepared_driver))
             }
+            ProviderKind::Antigravity => Ok((
+                request
+                    .workspace_client
+                    .fork_provider_session(
+                        launcher_client::provider_session::ProviderSessionForkRequest::Antigravity {
+                            source: request.source.clone(),
+                            turn_count: request.turn_count,
+                        },
+                    )?
+                    .cursor,
+                None,
+                None,
+            )),
             ProviderKind::Cursor => Ok((
                 request
                     .workspace_client
@@ -2301,7 +2343,8 @@ impl Launcher {
         let provider = source.provider;
         let provider_cursor = source.provider_cursor.clone();
         let session_title = source.display_title().to_owned();
-        let cursor_source = (provider == ProviderKind::Cursor).then(|| source.clone());
+        let cursor_source = matches!(provider, ProviderKind::Antigravity | ProviderKind::Cursor)
+            .then(|| source.clone());
         let edited_message_id = edit.message_id;
         let Some(edited_message_index) = source
             .turns
@@ -2501,6 +2544,7 @@ impl Launcher {
             || (matches!(
                 provider,
                 ProviderKind::Amp
+                    | ProviderKind::Antigravity
                     | ProviderKind::Cursor
                     | ProviderKind::DeepSeek
                     | ProviderKind::OpenCode
