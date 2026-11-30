@@ -16,6 +16,10 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.0.3]
+
+- Redesign the Launcher app icon, and export the Linux icon at 256×256
+
 ## [0.0.2]
 
 - Give the composer native line ends: Down on the last line moves to the end of the text, Up on the first line moves to the start, and Page Up and Page Down scroll an overflowing field
