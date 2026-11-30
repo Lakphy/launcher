@@ -50,7 +50,9 @@ def main() -> None:
                     run("sips", "--setProperty", "profile", "/System/Library/ColorSync/Profiles/sRGB Profile.icc", output)
             run("iconutil", "--convert", "icns", "--output", staging / f"{name}.icns", iconset)
             if name == "AppIcon":
-                shutil.copyfile(iconset / "icon_512x512@2x.png", staging / "app-icon.png")
+                # Linux installs this file at hicolor/256x256 and the window
+                # icon decodes the same bytes. Web uses it at a small CSS size.
+                shutil.copyfile(iconset / "icon_256x256.png", staging / "app-icon.png")
 
         # Finish every conversion before replacing any checked-in output.
         for name in ("AppIcon.icns", "AppIconDev.icns", "app-icon.png"):

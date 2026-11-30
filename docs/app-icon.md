@@ -34,7 +34,9 @@ and writes:
 
 - `resources/AppIcon.icns`: Release bundle icon.
 - `resources/AppIconDev.icns`: Debug bundle icon, distinguished by its light plate.
-- `resources/app-icon.png`: 1024 × 1024 shared desktop/web artwork.
+- `resources/app-icon.png`: 256 × 256 shared desktop/web artwork. Linux
+  installs this file at `hicolor/256x256`, and the window icon decodes the
+  same bytes.
 
 Each ICNS includes 16, 32, 128, 256, and 512 point representations at both 1×
 and 2×. `scripts/bundle.sh` already selects the corresponding ICNS and copies it
