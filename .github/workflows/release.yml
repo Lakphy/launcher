@@ -352,12 +352,108 @@ jobs:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
+          set -eo pipefail
           KEYCHAIN_PASSWORD=$(openssl rand -base64 24)
+          # Shape only. Never print the certificate, the password, or any
+          # decoded byte past the two-byte PKCS#12 header.
+          echo "cert-debug: APPLE_CERTIFICATE length: ${#APPLE_CERTIFICATE}"
+          case "$APPLE_CERTIFICATE" in
+            *$'\n'*) echo "cert-debug: APPLE_CERTIFICATE contains newline: yes" ;;
+            *) echo "cert-debug: APPLE_CERTIFICATE contains newline: no" ;;
+          esac
+          case "$APPLE_CERTIFICATE" in
+            *$'\r'*) echo "cert-debug: APPLE_CERTIFICATE contains carriage return: yes" ;;
+            *) echo "cert-debug: APPLE_CERTIFICATE contains carriage return: no" ;;
+          esac
+          case "$APPLE_CERTIFICATE" in
+            *' '*) echo "cert-debug: APPLE_CERTIFICATE contains space: yes" ;;
+            *) echo "cert-debug: APPLE_CERTIFICATE contains space: no" ;;
+          esac
+          case "$APPLE_CERTIFICATE" in
+            =*) echo "cert-debug: APPLE_CERTIFICATE first character is equals: yes" ;;
+            *) echo "cert-debug: APPLE_CERTIFICATE first character is equals: no" ;;
+          esac
+          case "$APPLE_CERTIFICATE" in
+            *=) echo "cert-debug: APPLE_CERTIFICATE last character is equals: yes" ;;
+            *) echo "cert-debug: APPLE_CERTIFICATE last character is equals: no" ;;
+          esac
+          trailing_equals=0
+          rest="$APPLE_CERTIFICATE"
+          while :; do
+            case "$rest" in
+              *=)
+                trailing_equals=$((trailing_equals + 1))
+                rest="${rest%?}"
+                ;;
+              *)
+                break
+                ;;
+            esac
+          done
+          unset rest
+          echo "cert-debug: APPLE_CERTIFICATE trailing equals count: $trailing_equals"
+          echo "cert-debug: APPLE_CERTIFICATE_PASSWORD length: ${#APPLE_CERTIFICATE_PASSWORD}"
+          case "$APPLE_CERTIFICATE_PASSWORD" in
+            *$'\n'*) echo "cert-debug: APPLE_CERTIFICATE_PASSWORD contains newline: yes" ;;
+            *) echo "cert-debug: APPLE_CERTIFICATE_PASSWORD contains newline: no" ;;
+          esac
+          case "$APPLE_CERTIFICATE_PASSWORD" in
+            *$'\r'*) echo "cert-debug: APPLE_CERTIFICATE_PASSWORD contains carriage return: yes" ;;
+            *) echo "cert-debug: APPLE_CERTIFICATE_PASSWORD contains carriage return: no" ;;
+          esac
+          case "$APPLE_CERTIFICATE_PASSWORD" in
+            ' '*) echo "cert-debug: APPLE_CERTIFICATE_PASSWORD leading space: yes" ;;
+            *) echo "cert-debug: APPLE_CERTIFICATE_PASSWORD leading space: no" ;;
+          esac
+          case "$APPLE_CERTIFICATE_PASSWORD" in
+            *' ') echo "cert-debug: APPLE_CERTIFICATE_PASSWORD trailing space: yes" ;;
+            *) echo "cert-debug: APPLE_CERTIFICATE_PASSWORD trailing space: no" ;;
+          esac
+          case "$APPLE_CERTIFICATE_PASSWORD" in
+            \'*) echo "cert-debug: APPLE_CERTIFICATE_PASSWORD leading single quote: yes" ;;
+            *) echo "cert-debug: APPLE_CERTIFICATE_PASSWORD leading single quote: no" ;;
+          esac
+          case "$APPLE_CERTIFICATE_PASSWORD" in
+            *\') echo "cert-debug: APPLE_CERTIFICATE_PASSWORD trailing single quote: yes" ;;
+            *) echo "cert-debug: APPLE_CERTIFICATE_PASSWORD trailing single quote: no" ;;
+          esac
+          case "$APPLE_CERTIFICATE_PASSWORD" in
+            \"*) echo "cert-debug: APPLE_CERTIFICATE_PASSWORD leading double quote: yes" ;;
+            *) echo "cert-debug: APPLE_CERTIFICATE_PASSWORD leading double quote: no" ;;
+          esac
+          case "$APPLE_CERTIFICATE_PASSWORD" in
+            *\") echo "cert-debug: APPLE_CERTIFICATE_PASSWORD trailing double quote: yes" ;;
+            *) echo "cert-debug: APPLE_CERTIFICATE_PASSWORD trailing double quote: no" ;;
+          esac
           echo $APPLE_CERTIFICATE | base64 --decode > certificate.p12
           security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
           security default-keychain -s build.keychain
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
           security set-keychain-settings -t 3600 -u build.keychain
+          decoded_size=$(wc -c < certificate.p12 | tr -d '[:space:]')
+          echo "cert-debug: decoded certificate.p12 size: $decoded_size"
+          if [ "$decoded_size" -ge 2 ]; then
+            decoded_prefix=$(LC_ALL=C od -An -tx1 -N2 certificate.p12 | awk '{print $1, $2}')
+            echo "cert-debug: decoded certificate.p12 prefix: $decoded_prefix"
+          else
+            echo "cert-debug: decoded certificate.p12 prefix: file shorter than 2 bytes"
+          fi
+          if ! command -v openssl >/dev/null 2>&1; then
+            echo "cert-debug: openssl is missing"
+          else
+            openssl_err=$(mktemp)
+            if openssl pkcs12 -in certificate.p12 -nokeys -passin env:APPLE_CERTIFICATE_PASSWORD </dev/null >/dev/null 2>"$openssl_err"; then
+              :
+            elif [ -s "$openssl_err" ]; then
+              while IFS= read -r openssl_line || [ -n "$openssl_line" ]; do
+                printf 'cert-debug: %s\n' "$openssl_line"
+              done < "$openssl_err"
+            else
+              echo "cert-debug: openssl pkcs12 failed"
+            fi
+            rm -f "$openssl_err"
+            unset openssl_line
+          fi
           security import certificate.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
           security find-identity -v -p codesigning build.keychain
