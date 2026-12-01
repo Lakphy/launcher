@@ -5,9 +5,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -99,17 +97,34 @@ pub fn generate_message(
     } else {
         None
     };
+    // `--mode plan` still reads the workspace and, once that workspace is
+    // trusted, runs its `.agents/hooks.json` before the model is called. The
+    // diff is already in the prompt, so the process cwd is an empty directory
+    // outside the repository and the session settings deny every tool action.
+    let antigravity = if invocation.provider == ProviderKind::Antigravity {
+        Some(prepare_antigravity_commit_isolation()?)
+    } else {
+        None
+    };
     let args = agent_arguments(
         invocation.provider,
         invocation.model.as_deref(),
         invocation.reasoning_effort.as_deref(),
         &prompt,
         amp_settings.as_deref(),
+        antigravity
+            .as_ref()
+            .map(|isolation| isolation.settings.as_path()),
     );
     let mut command = crate::command_env::command(&invocation.binary);
     command
         .args(args)
-        .current_dir(cwd)
+        .current_dir(
+            antigravity
+                .as_ref()
+                .map(|isolation| isolation.workspace.as_path())
+                .unwrap_or(cwd),
+        )
         .env("NO_COLOR", "1")
         .env("CI", "1");
     let result = run_capture(&mut command, AGENT_TIMEOUT).with_context(|| {
@@ -120,6 +135,9 @@ pub fn generate_message(
     });
     if let Some(path) = amp_settings {
         let _ = fs::remove_file(path);
+    }
+    if let Some(isolation) = antigravity {
+        isolation.cleanup();
     }
     let output = result?;
     if !output.status.success() {
@@ -220,6 +238,7 @@ fn agent_arguments(
     reasoning_effort: Option<&str>,
     prompt: &str,
     amp_settings: Option<&Path>,
+    antigravity_settings: Option<&Path>,
 ) -> Vec<OsString> {
     let mut args = Vec::<OsString>::new();
     fn push(args: &mut Vec<OsString>, value: &str) {
@@ -244,10 +263,12 @@ fn agent_arguments(
                 push(&mut args, effort);
             }
         }
-        // Antigravity takes the prompt as `-p`'s argument and has no
-        // `--no-session-persistence` flag, so we request JSON output to read
-        // both `response` and `conversation_id` (which is cleaned up right
-        // after so commit generation leaves no stray history behind).
+        // Antigravity takes the prompt as `-p`'s argument. It has no
+        // `--no-tools` or `--no-session-persistence` flag: `--mode plan` still
+        // analyzes the workspace, and `--disable-slash-commands` only skips
+        // slash commands. Session settings deny every tool action. JSON
+        // output carries `response` and `conversation_id`, which is deleted
+        // afterwards so commit generation leaves no stray history behind.
         ProviderKind::Antigravity => {
             push(&mut args, "-p");
             push(&mut args, prompt);
@@ -256,6 +277,10 @@ fn agent_arguments(
             push(&mut args, "--mode");
             push(&mut args, "plan");
             push(&mut args, "--disable-slash-commands");
+            if let Some(settings) = antigravity_settings {
+                push(&mut args, "--settings");
+                args.push(settings.as_os_str().to_owned());
+            }
             if let Some(model) = model {
                 push(&mut args, "--model");
                 push(&mut args, model);
@@ -416,6 +441,73 @@ fn agent_arguments(
     }
     push(&mut args, prompt);
     args
+}
+
+struct AntigravityCommitIsolation {
+    workspace: PathBuf,
+    settings: PathBuf,
+}
+
+impl AntigravityCommitIsolation {
+    fn cleanup(self) {
+        let _ = fs::remove_file(&self.settings);
+        let _ = fs::remove_dir_all(&self.workspace);
+    }
+}
+
+fn prepare_antigravity_commit_isolation() -> anyhow::Result<AntigravityCommitIsolation> {
+    let workspace = std::env::temp_dir().join(format!("launcher-agy-commit-{}", Uuid::new_v4()));
+    fs::create_dir(&workspace)
+        .context("could not prepare an Antigravity commit-message workspace")?;
+    let workspace = workspace.canonicalize().unwrap_or(workspace);
+    let settings =
+        std::env::temp_dir().join(format!("launcher-agy-commit-{}.json", Uuid::new_v4()));
+    let body = match antigravity_commit_settings(&workspace) {
+        Ok(body) => body,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&workspace);
+            return Err(error);
+        }
+    };
+    if let Err(error) = fs::write(&settings, body) {
+        let _ = fs::remove_dir_all(&workspace);
+        return Err(error).context("could not prepare Antigravity commit-message settings");
+    }
+    Ok(AntigravityCommitIsolation {
+        workspace,
+        settings,
+    })
+}
+
+/// Session-only `agy --settings`. `toolPermission: strict` asks before every
+/// tool, including file reads, even when an allow rule matches, and headless
+/// mode soft-denies that ask. The empty allow list replaces the saved global
+/// allow list; deny rules still win over any project allow that remains.
+/// `trustedWorkspaces` names only the empty launch directory so the trust
+/// prompt does not block, and is not written back to the user's settings.
+fn antigravity_commit_settings(workspace: &Path) -> anyhow::Result<String> {
+    let workspace = workspace
+        .to_str()
+        .context("Antigravity commit-message workspace path is not valid UTF-8")?;
+    serde_json::to_string(&serde_json::json!({
+        "toolPermission": "strict",
+        "allowNonWorkspaceAccess": false,
+        "trustedWorkspaces": [workspace],
+        "permissions": {
+            "allow": [],
+            "deny": [
+                "read_file(*)",
+                "write_file(*)",
+                "command(*)",
+                "unsandboxed(*)",
+                "mcp(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "download_url(*)"
+            ]
+        }
+    }))
+    .context("could not encode Antigravity commit-message settings")
 }
 
 fn unwrap_antigravity_commit_output(binary: &Path, stdout: &str) -> String {
@@ -764,6 +856,34 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_commit_settings_deny_every_tool_and_trust_only_the_workspace() {
+        let settings: serde_json::Value = serde_json::from_str(
+            &antigravity_commit_settings(Path::new("/tmp/launcher-agy-commit")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["toolPermission"], "strict");
+        assert_eq!(settings["allowNonWorkspaceAccess"], false);
+        assert_eq!(settings["permissions"]["allow"], serde_json::json!([]));
+        assert_eq!(
+            settings["trustedWorkspaces"],
+            serde_json::json!(["/tmp/launcher-agy-commit"])
+        );
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        for rule in [
+            "read_file(*)",
+            "write_file(*)",
+            "command(*)",
+            "unsandboxed(*)",
+            "mcp(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "download_url(*)",
+        ] {
+            assert!(deny.iter().any(|item| item == rule), "{rule}");
+        }
+    }
+
+    #[test]
     fn normalizes_plain_or_wrapped_agent_output() {
         assert_eq!(
             normalize_message("\u{1b}[32m`Fix task UI.`\u{1b}[0m\n").as_deref(),
@@ -794,6 +914,7 @@ mod tests {
                 Some("low"),
                 prompt,
                 Some(Path::new("/tmp/amp.json")),
+                Some(Path::new("/tmp/agy-settings.json")),
             );
             assert!(has(&args, prompt));
             match provider {
@@ -808,6 +929,7 @@ mod tests {
                     assert!(has_pair(&args, "--output-format", "json"));
                     assert!(has_pair(&args, "--mode", "plan"));
                     assert!(has(&args, "--disable-slash-commands"));
+                    assert!(has_pair(&args, "--settings", "/tmp/agy-settings.json"));
                     assert!(has_pair(&args, "--model", "model"));
                     assert!(has_pair(&args, "--effort", "low"));
                 }
@@ -884,6 +1006,7 @@ mod tests {
             Some("xhigh"),
             "Generate subject",
             None,
+            None,
         );
         assert!(has_pair(&claude, "--model", CLAUDE_COMMIT_MODEL));
         assert!(has_pair(&claude, "--effort", CLAUDE_COMMIT_EFFORT));
@@ -895,6 +1018,7 @@ mod tests {
             Some("gpt-5.6-sol"),
             Some("high"),
             "Generate subject",
+            None,
             None,
         );
         assert!(has_pair(&codex, "--model", CODEX_COMMIT_MODEL));
