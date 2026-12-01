@@ -454,10 +454,16 @@ jobs:
             rm -f "$openssl_err"
             unset openssl_line
           fi
-          security import certificate.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          # OpenSSL can read this PKCS#12; the runner's security tool cannot
+          # verify its MAC. Re-export the legacy form, then import that.
+          # The PEM is encrypted with the same password and is never printed.
+          trap 'rm -f certificate.pem certificate.p12 certificate-legacy.p12' EXIT
+          openssl pkcs12 -in certificate.p12 -passin env:APPLE_CERTIFICATE_PASSWORD -passout env:APPLE_CERTIFICATE_PASSWORD -out certificate.pem >/dev/null
+          openssl pkcs12 -export -legacy -in certificate.pem -passin env:APPLE_CERTIFICATE_PASSWORD -passout env:APPLE_CERTIFICATE_PASSWORD -out certificate-legacy.p12 >/dev/null
+          security import certificate-legacy.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f certificate.pem certificate.p12 certificate-legacy.p12
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
           security find-identity -v -p codesigning build.keychain
-          rm certificate.p12
 
       - name: Store notary credentials
         if: steps.apple.outputs.sign == 'true' && steps.apple.outputs.notarize == 'true'
