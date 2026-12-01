@@ -684,6 +684,10 @@ fn handle_connection(
     let (outgoing, outgoing_rx) = bounded(MAX_QUEUED_MESSAGES_PER_SUBSCRIBER);
     let (subscriber, kicked) = Subscriber::new(outgoing.clone());
     let subscriber_id = hub.subscribe(&resume_from, subscriber);
+    // A short SO_RCVTIMEO can be reported as a connection reset on Windows
+    // while the socket is still open. A few of those are ignored; a peer that
+    // is actually gone keeps failing and the connection still ends.
+    let mut reset_streak = 0u8;
 
     'connection: while !shutdown.load(Ordering::Acquire) {
         if kicked.try_recv().is_ok() {
@@ -697,6 +701,7 @@ fn handle_connection(
         match socket.read() {
             Ok(Message::Text(text)) => match serde_json::from_str(text.as_ref()) {
                 Ok(ClientMessage::Request(request)) => {
+                    reset_streak = 0;
                     dispatcher.dispatch(request, outgoing.clone(), subscriber_id);
                 }
                 Ok(ClientMessage::Shutdown) => {
@@ -719,10 +724,19 @@ fn handle_connection(
             },
             Ok(Message::Close(_)) => break,
             Ok(Message::Ping(_)) => {
+                reset_streak = 0;
                 let _ = socket.flush();
             }
             Ok(_) => {}
             Err(tungstenite::Error::Io(error)) if retryable_io(&error) => {}
+            Err(tungstenite::Error::Io(error)) if transient_connection_reset(&error) => {
+                reset_streak = reset_streak.saturating_add(1);
+                if reset_streak >= 4 {
+                    return Err(tungstenite::Error::Io(error))
+                        .context("Launcher daemon WebSocket failed");
+                }
+                std::thread::sleep(SOCKET_POLL_INTERVAL);
+            }
             Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => break,
             Err(error) => return Err(error).context("Launcher daemon WebSocket failed"),
         }
@@ -1030,6 +1044,21 @@ fn send_dispatch_error(
 
 fn retryable_io(error: &io::Error) -> bool {
     retryable_error(error)
+}
+
+fn transient_connection_reset(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
 }
 
 fn retryable_error(error: &(dyn std::error::Error + 'static)) -> bool {

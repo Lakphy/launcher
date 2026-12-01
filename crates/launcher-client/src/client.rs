@@ -257,6 +257,10 @@ fn run_client(
     outgoing: Receiver<Outgoing>,
     inner: Arc<ClientInner>,
 ) {
+    // A short SO_RCVTIMEO can be reported as a connection reset on Windows
+    // while the socket is still open. A few of those are ignored; a peer that
+    // is actually gone keeps failing and the client still disconnects.
+    let mut reset_streak = 0u8;
     'connection: loop {
         while let Ok(message) = outgoing.try_recv() {
             match message {
@@ -275,6 +279,7 @@ fn run_client(
 
         match socket.read() {
             Ok(Message::Text(text)) => {
+                reset_streak = 0;
                 let Ok(message) = serde_json::from_str::<ServerMessage>(text.as_ref()) else {
                     continue;
                 };
@@ -336,10 +341,18 @@ fn run_client(
             }
             Ok(Message::Close(_)) => break,
             Ok(Message::Ping(_)) => {
+                reset_streak = 0;
                 let _ = socket.flush();
             }
             Ok(_) => {}
             Err(tungstenite::Error::Io(error)) if retryable_io(&error) => {}
+            Err(tungstenite::Error::Io(error)) if transient_connection_reset(&error) => {
+                reset_streak = reset_streak.saturating_add(1);
+                if reset_streak >= 4 {
+                    break;
+                }
+                std::thread::sleep(READ_POLL_INTERVAL);
+            }
             Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => break,
             Err(_) => break,
         }
@@ -375,6 +388,21 @@ fn set_client_read_timeout(
 
 fn retryable_io(error: &io::Error) -> bool {
     retryable_error(error)
+}
+
+fn transient_connection_reset(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
 }
 
 fn retryable_error(error: &(dyn std::error::Error + 'static)) -> bool {
