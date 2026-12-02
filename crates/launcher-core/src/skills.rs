@@ -64,6 +64,10 @@ pub fn user_skill_locations() -> Vec<SkillLocation> {
     let home_join = |suffix: &str| home.as_deref().map(|home| home.join(suffix));
     push(SkillSource::Shared, home_join(".agents/skills"));
     push(
+        SkillSource::Provider(ProviderKind::Antigravity),
+        home_join(".gemini/config/skills"),
+    );
+    push(
         SkillSource::Provider(ProviderKind::Claude),
         claude_config_dir.map(|dir| dir.join("skills")),
     );
@@ -102,6 +106,10 @@ pub fn user_skill_locations() -> Vec<SkillLocation> {
 pub fn project_skill_locations(project_root: &Path, project_name: &str) -> Vec<SkillLocation> {
     [
         (SkillSource::Shared, ".agents/skills"),
+        (
+            SkillSource::Provider(ProviderKind::Antigravity),
+            ".agent/skills",
+        ),
         (
             SkillSource::Provider(ProviderKind::Claude),
             ".claude/skills",

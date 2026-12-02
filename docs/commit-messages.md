@@ -7,7 +7,7 @@ the CLI binary is the only route to a model.
 
 Every provider gets the same prompt. The only per-provider code is the argument
 vector that puts its CLI into a one-shot, tool-free mode
-([`agent_arguments`](../crates/launcher-core/src/git_commit.rs#L210)).
+([`agent_arguments`](../crates/launcher-core/src/git_commit.rs#L235)).
 
 ## Which model
 
@@ -44,7 +44,7 @@ flag.
 
 ## The prompt
 
-[`commit_prompt`](../crates/launcher-core/src/git_commit.rs#L173) builds it from Git
+[`commit_prompt`](../crates/launcher-core/src/git_commit.rs#L198) builds it from Git
 alone — no transcript, no session history:
 
 | Include unstaged | Status | Diff |
@@ -70,6 +70,7 @@ argument**; `NO_COLOR=1` and `CI=1` are set for all of them.
 | Provider | Command | Headless / tool-free flags | Model | Effort |
 | --- | --- | --- | --- | --- |
 | Amp | `amp` | `--execute --no-color --no-ide --no-notifications --settings-file <temp>` | `--mode` | `--effort` |
+| Antigravity | `agy` | `-p <prompt> --output-format json --mode plan --disable-slash-commands --settings <temp>`, in an empty temp directory | `--model` | `--effort` |
 | Claude Code | `claude` | `--print --output-format text --permission-mode plan --tools "" --disable-slash-commands --no-session-persistence --no-chrome` | pinned `claude-haiku-4-5` | pinned `low` |
 | Codex CLI | `codex exec` | `--sandbox read-only --ephemeral --color never --skip-git-repo-check` | pinned `gpt-5.6-luna` | pinned `none`, via `-c` |
 | Cursor CLI | `cursor-agent` | `--print --output-format text --mode ask --sandbox enabled --trust` | `--model` | — |
@@ -89,6 +90,22 @@ Where a provider is not simply "flags plus prompt":
   — passes it with `--settings-file`, and deletes it afterwards, including on
   the error path ([git_commit.rs:90](../crates/launcher-core/src/git_commit.rs#L90)).
   Its model selector is a *mode*, hence `--mode`.
+- **Antigravity** takes the prompt as `-p`'s value (returning early before the
+  trailing prompt append). It has no `--no-tools` or `--no-session-persistence`
+  flag. `--mode plan` only prepends `/plan`: the agent can still read the
+  workspace, saved `permissions.allow` and `toolPermission` rules apply in
+  every mode, and a trusted workspace runs `.agents/hooks.json` before the
+  model is called. Launcher writes a throwaway `--settings` file —
+  `toolPermission` `strict`, `allowNonWorkspaceAccess` false, an empty allow
+  list, and a deny rule for every tool action — and runs `agy` with that file
+  in an empty temporary directory, so the repository is not the workspace.
+  The settings trust only that empty directory for the session, which skips
+  the headless trust prompt and is not saved to the user's
+  `trustedWorkspaces`. Launcher requests `--output-format json`, reads
+  `response`, and deletes the throwaway session via
+  `agy conversations clean -y <conversation_id>`. Hooks the user installed in
+  `~/.gemini/config/hooks.json`, and hooks shipped by enabled plugins, still
+  run: `agy` has no switch that disables them.
 - **Claude Code** runs in `plan` permission mode with an empty `--tools` list,
   and `--no-session-persistence` keeps the run out of `~/.claude/projects`,
   where it would look like a task the user started. Haiku exposes no reasoning
@@ -104,7 +121,7 @@ Where a provider is not simply "flags plus prompt":
   guard, which holds because all context is inlined.
 - **Grok** is the exception to prompt-last: the prompt is the value of
   `--single` and the function returns early, so it is never appended twice
-  ([git_commit.rs:303](../crates/launcher-core/src/git_commit.rs#L303)).
+  ([git_commit.rs:367](../crates/launcher-core/src/git_commit.rs#L367)).
   `--verbatim` stops the CLI re-wrapping the answer; `--no-memory` keeps a
   commit subject out of Grok's long-term memory.
 - **Kimi** is the other exception to prompt-last: `--prompt` takes the prompt as
@@ -127,7 +144,7 @@ Where a provider is not simply "flags plus prompt":
   flag, so repo instructions cannot contradict the fixed prompt.
 
 `every_provider_uses_a_noninteractive_generation_mode`
-([git_commit.rs:691](../crates/launcher-core/src/git_commit.rs#L691)) walks
+([git_commit.rs:907](../crates/launcher-core/src/git_commit.rs#L907)) walks
 `ProviderKind::ALL` and asserts each of these, so a new provider cannot be added
 without choosing its headless shape.
 `claude_and_codex_generate_on_a_pinned_cheap_tier` guards the pins by passing
@@ -136,7 +153,7 @@ without choosing its headless shape.
 ## Normalizing the output
 
 CLIs disagree about what "one line and nothing else" means — preamble lines,
-code fences, ANSI under `NO_COLOR`. [`normalize_message`](../crates/launcher-core/src/git_commit.rs#L349)
+code fences, ANSI under `NO_COLOR`. [`normalize_message`](../crates/launcher-core/src/git_commit.rs#L538)
 strips ANSI, drops empty lines, bare ``` fences and `[tool]` / `[thinking]`
 lines, takes the **last** surviving line, then strips backticks, a
 `Commit message:` / `Commit subject:` prefix, wrapping quotes and a trailing

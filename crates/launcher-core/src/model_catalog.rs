@@ -74,6 +74,9 @@ pub fn fallback_models(provider: ProviderKind) -> Vec<ProviderModel> {
             )),
             ProviderModel::new("claude-haiku-4-5", "Claude Haiku 4.5"),
         ],
+        // Antigravity's catalog comes from `agy models`, which reflects the
+        // user's account tier and custom model configuration.
+        ProviderKind::Antigravity => Vec::new(),
         // Cursor's full catalog is account-specific and comes from ACP
         // `cursor/list_available_models`. Auto remains the provider-owned
         // default and keeps older CLIs selectable if discovery is unavailable.
@@ -129,6 +132,7 @@ pub fn discover_catalog(
         // Amp exposes stable agent modes rather than a model inventory. Keep
         // the picker aligned with the modes advertised by the current CLI.
         ProviderKind::Amp => (Vec::new(), None),
+        ProviderKind::Antigravity => (discover_antigravity_models(binary), None),
         ProviderKind::Codex => (discover_codex_models(binary), None),
         ProviderKind::Claude => (discover_claude_models(binary), None),
         ProviderKind::Cursor => (discover_cursor_models(binary), None),
@@ -309,6 +313,233 @@ fn claude_release_label(label: &str, description: Option<&str>) -> String {
         Some(release) => format!("{family} {release} {qualifier}"),
         None => label.to_owned(),
     }
+}
+
+fn discover_antigravity_models(binary: &Path) -> Vec<ProviderModel> {
+    let mut command = crate::command_env::command(binary);
+    let command = command.arg("models").stdin(Stdio::null());
+    let Ok(output) = crate::command_env::output(command) else {
+        return Vec::new();
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let default_setting = read_antigravity_default_model();
+    parse_antigravity_models(&stdout, default_setting.as_deref())
+}
+
+fn read_antigravity_default_model() -> Option<String> {
+    let path = dirs::home_dir()?.join(".gemini/antigravity-cli/settings.json");
+    let contents = std::fs::read_to_string(path).ok()?;
+    let value = serde_json::from_str::<Value>(&contents).ok()?;
+    value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// Parses `agy models` into grouped base models plus per-model thinking-level
+/// options, matching `agy acp`'s `configOptions` (`model` + `thought_level`)
+/// without creating a throwaway conversation on disk.
+fn parse_antigravity_models(output: &str, default_setting: Option<&str>) -> Vec<ProviderModel> {
+    const EFFORT_RANK: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+    struct RawEntry {
+        slug: String,
+        label: String,
+        base_slug: Option<String>,
+        base_label: Option<String>,
+        effort: Option<&'static str>,
+    }
+
+    let cleaned = strip_ansi(output);
+    let mut entries = Vec::<RawEntry>::new();
+    for raw_line in cleaned.lines() {
+        // Spinner frames precede the first real row using carriage returns.
+        let line = raw_line
+            .rsplit('\r')
+            .next()
+            .unwrap_or(raw_line)
+            .trim();
+        if line.is_empty()
+            || line.starts_with("Fetching ")
+            || line.starts_with("Usage:")
+            || line.starts_with("Error:")
+        {
+            continue;
+        }
+        let Some((slug, label)) = line
+            .split_once("  ")
+            .or_else(|| line.split_once('\t'))
+            .map(|(slug, label)| (slug.trim(), label.trim()))
+            .filter(|(slug, label)| {
+                !slug.is_empty()
+                    && !label.is_empty()
+                    && !slug.chars().any(char::is_whitespace)
+            })
+        else {
+            continue;
+        };
+        let parsed_effort = [
+            ("-xhigh", "(XHigh)", "xhigh"),
+            ("-medium", "(Medium)", "medium"),
+            ("-high", "(High)", "high"),
+            ("-low", "(Low)", "low"),
+            ("-max", "(Max)", "max"),
+        ]
+        .into_iter()
+        .find_map(|(slug_suffix, label_suffix, effort)| {
+            let base_slug = slug.strip_suffix(slug_suffix)?;
+            let base_label = label
+                .strip_suffix(label_suffix)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())?;
+            Some((base_slug.to_owned(), base_label.to_owned(), effort))
+        });
+        let (base_slug, base_label, effort) = match parsed_effort {
+            Some((base_slug, base_label, effort)) => (Some(base_slug), Some(base_label), Some(effort)),
+            None => (None, None, None),
+        };
+        entries.push(RawEntry {
+            slug: slug.to_owned(),
+            label: label.to_owned(),
+            base_slug,
+            base_label,
+            effort,
+        });
+    }
+
+    let mut group_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for entry in &entries {
+        if let Some(base) = entry.base_slug.as_ref() {
+            *group_counts.entry(base.clone()).or_default() += 1;
+        }
+    }
+
+    struct Group {
+        id: String,
+        name: String,
+        efforts: Vec<&'static str>,
+        first_listed_effort: Option<&'static str>,
+        matched_default: bool,
+        matched_default_effort: Option<&'static str>,
+    }
+
+    let mut groups = Vec::<Group>::new();
+    let mut group_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+
+    for entry in entries {
+        let setting_matches = default_setting.is_some_and(|setting| {
+            setting.eq_ignore_ascii_case(&entry.slug)
+                || setting.eq_ignore_ascii_case(&entry.label)
+                || entry
+                    .base_slug
+                    .as_deref()
+                    .is_some_and(|base| setting.eq_ignore_ascii_case(base))
+                || entry
+                    .base_label
+                    .as_deref()
+                    .is_some_and(|base| setting.eq_ignore_ascii_case(base))
+        });
+        let grouped = entry
+            .base_slug
+            .as_ref()
+            .is_some_and(|base| group_counts.get(base).copied().unwrap_or(0) > 1);
+        if grouped
+            && let (Some(base_slug), Some(base_label), Some(effort)) =
+                (entry.base_slug, entry.base_label, entry.effort)
+        {
+            if let Some(&index) = group_index.get(&base_slug) {
+                let group = &mut groups[index];
+                if !group.efforts.contains(&effort) {
+                    group.efforts.push(effort);
+                }
+                if setting_matches {
+                    group.matched_default = true;
+                    if default_setting.is_some_and(|setting| {
+                        setting.eq_ignore_ascii_case(&entry.slug)
+                            || setting.eq_ignore_ascii_case(&entry.label)
+                    }) {
+                        group.matched_default_effort = Some(effort);
+                    }
+                }
+            } else {
+                group_index.insert(base_slug.clone(), groups.len());
+                let matched_exact_effort = setting_matches
+                    && default_setting.is_some_and(|setting| {
+                        setting.eq_ignore_ascii_case(&entry.slug)
+                            || setting.eq_ignore_ascii_case(&entry.label)
+                    });
+                groups.push(Group {
+                    id: base_slug,
+                    name: base_label,
+                    efforts: vec![effort],
+                    first_listed_effort: Some(effort),
+                    matched_default: setting_matches,
+                    matched_default_effort: matched_exact_effort.then_some(effort),
+                });
+            }
+        } else {
+            groups.push(Group {
+                id: entry.slug,
+                name: entry.label,
+                efforts: Vec::new(),
+                first_listed_effort: None,
+                matched_default: setting_matches,
+                matched_default_effort: None,
+            });
+        }
+    }
+
+    let any_default = groups.iter().any(|group| group.matched_default);
+    groups
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut group)| {
+            let mut model = ProviderModel::new(group.id, group.name);
+            if group.matched_default || (!any_default && index == 0) {
+                model = model.default();
+            }
+            if !group.efforts.is_empty() {
+                group.efforts.sort_by_key(|effort| {
+                    EFFORT_RANK
+                        .iter()
+                        .position(|known| known == effort)
+                        .unwrap_or(EFFORT_RANK.len())
+                });
+                // Prefer the configured effort, then `agy models`'s leading
+                // tier unless the family is listed ascending starting at `low`
+                // (like Claude Opus/Sonnet), in which case `high` matches ACP's
+                // default.
+                let default_effort = group
+                    .matched_default_effort
+                    .or_else(|| {
+                        group
+                            .first_listed_effort
+                            .filter(|effort| *effort != "low")
+                    })
+                    .or_else(|| {
+                        ["high", "medium"]
+                            .into_iter()
+                            .find(|preferred| group.efforts.contains(preferred))
+                    })
+                    .or_else(|| group.efforts.first().copied());
+                if let Some(default_effort) = default_effort {
+                    model = model.reasoning(
+                        group
+                            .efforts
+                            .into_iter()
+                            .map(|effort| {
+                                ProviderModelOption::new(effort, reasoning_effort_label(effort))
+                            }),
+                        default_effort,
+                    );
+                }
+            }
+            model
+        })
+        .collect()
 }
 
 fn discover_cursor_models(binary: &Path) -> Vec<ProviderModel> {
@@ -2373,6 +2604,65 @@ done
             ["off", "low", "high", "max"]
         );
         assert!(models[1].reasoning_efforts.is_empty());
+    }
+
+    #[test]
+    fn parses_antigravity_models_into_grouped_efforts_and_standalone_models() {
+        let output = "\
+\r⠋ Fetching available models...\rgemini-4-neon-high             Gemini 4 Neon (High)
+gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)
+gemini-4-neon-medium           Gemini 4 Neon (Medium)
+gemini-4-neon-low              Gemini 4 Neon (Low)
+gemini-pro-orchestrator-neon   Orchestrator (Neon)
+claude-opus-5-5-low            Claude Opus 5.5 (Low)
+claude-opus-5-5-medium         Claude Opus 5.5 (Medium)
+claude-opus-5-5-high           Claude Opus 5.5 (High)
+gpt-oss-120b-medium            GPT-OSS 120B (Medium)
+";
+        let models = parse_antigravity_models(output, None);
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "gemini-4-neon",
+                "gemini-pro-orchestrator-neon",
+                "claude-opus-5-5",
+                "gpt-oss-120b-medium",
+            ]
+        );
+        assert!(models[0].is_default);
+        assert_eq!(models[0].name, "Gemini 4 Neon");
+        assert_eq!(
+            models[0]
+                .reasoning_efforts
+                .iter()
+                .map(|option| option.id.as_str())
+                .collect::<Vec<_>>(),
+            ["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("high"));
+
+        assert!(models[1].reasoning_efforts.is_empty());
+        assert_eq!(
+            models[2]
+                .reasoning_efforts
+                .iter()
+                .map(|option| option.id.as_str())
+                .collect::<Vec<_>>(),
+            ["low", "medium", "high"]
+        );
+        assert_eq!(models[2].default_reasoning_effort.as_deref(), Some("high"));
+        assert!(models[3].reasoning_efforts.is_empty());
+
+        let with_setting = parse_antigravity_models(output, Some("Claude Opus 5.5 (Medium)"));
+        assert!(!with_setting[0].is_default);
+        assert!(with_setting[2].is_default);
+        assert_eq!(
+            with_setting[2].default_reasoning_effort.as_deref(),
+            Some("medium")
+        );
     }
 
     /// Ignored by default because it needs the CLI and its configured

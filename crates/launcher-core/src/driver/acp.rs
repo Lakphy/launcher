@@ -71,8 +71,22 @@ struct AcpLaunch {
     env: Vec<(String, String)>,
 }
 
-fn launch_for(provider: ProviderKind, reasoning_effort: Option<&str>) -> anyhow::Result<AcpLaunch> {
+fn launch_for(
+    provider: ProviderKind,
+    mode: RuntimeMode,
+    reasoning_effort: Option<&str>,
+) -> anyhow::Result<AcpLaunch> {
     match provider {
+        ProviderKind::Antigravity => {
+            let mut args = vec!["acp".into()];
+            if mode == RuntimeMode::FullAccess {
+                args.push("--dangerously-skip-permissions".into());
+            }
+            Ok(AcpLaunch {
+                args,
+                env: Vec::new(),
+            })
+        }
         ProviderKind::Cursor => Ok(AcpLaunch {
             args: vec!["acp".into()],
             env: Vec::new(),
@@ -123,7 +137,8 @@ impl AcpDriver {
             provider_cursor,
         } = options;
         let fork_context = match &provider_cursor {
-            Some(ProviderResumeCursor::Cursor { fork_context, .. }) => fork_context.clone(),
+            Some(ProviderResumeCursor::Cursor { fork_context, .. })
+            | Some(ProviderResumeCursor::Antigravity { fork_context, .. }) => fork_context.clone(),
             _ => None,
         };
         let resume_session_id = match provider_cursor {
@@ -141,7 +156,7 @@ impl AcpDriver {
             None => None,
         };
 
-        let launch = launch_for(provider, reasoning_effort.as_deref())?;
+        let launch = launch_for(provider, mode, reasoning_effort.as_deref())?;
         let computer_use = (provider == ProviderKind::Grok && computer_use_enabled)
             .then(|| super::support::HeadlessComputerUseRuntime::start(provider, events.clone()))
             .transpose()?;
@@ -189,8 +204,16 @@ impl AcpDriver {
                 if let Err(error) = result {
                     let stderr = super::support::provider_stderr_error(stderr_lines.lock().clone());
                     let detail = stderr.unwrap_or_else(|| error.to_string());
-                    let _ = thread_events
-                        .send(DriverEvent::Error(format!("{provider_name}: {detail}")));
+                    let message = if provider == ProviderKind::Antigravity
+                        && detail.contains("Authentication required")
+                    {
+                        format!(
+                            "{provider_name}: {detail} (run `agy` or `agy acp --login` to sign in)"
+                        )
+                    } else {
+                        format!("{provider_name}: {detail}")
+                    };
+                    let _ = thread_events.send(DriverEvent::Error(message));
                 }
                 let _ = thread_events.send(DriverEvent::ProcessExited);
             })
@@ -264,7 +287,7 @@ pub(crate) fn catalog_agent(
     binary: &Path,
     cwd: &Path,
 ) -> anyhow::Result<AcpAgent> {
-    let launch = launch_for(provider, None)?;
+    let launch = launch_for(provider, RuntimeMode::Ask, None)?;
     sdk_agent(binary, cwd, launch, None, Arc::new(Mutex::new(Vec::new())))
 }
 
@@ -356,7 +379,14 @@ async fn run_sdk_connection(
     let pending_user_inputs: PendingAcpUserInputs = Arc::new(Mutex::new(HashMap::new()));
     let prompt_requests = Arc::new(Mutex::new(PendingPrompts::default()));
     let title_refresh = super::title_refresh::NativeTitleRefresh::default();
-    let auto_approve = mode != RuntimeMode::Ask;
+    // Antigravity enforces `default`, `accept-edits`, and `auto` natively and
+    // only asks for permission when that mode requires human review; only Full
+    // access bypasses prompts outright.
+    let auto_approve = if provider == ProviderKind::Antigravity {
+        mode == RuntimeMode::FullAccess
+    } else {
+        mode != RuntimeMode::Ask
+    };
 
     Client
         .builder()
@@ -731,7 +761,30 @@ fn desired_access_mode(
     mode: RuntimeMode,
 ) -> Option<SessionModeId> {
     let modes = modes?;
-    let desired = if provider == ProviderKind::Fx {
+    let desired = if provider == ProviderKind::Antigravity {
+        let desired = match mode {
+            RuntimeMode::Ask => "default",
+            RuntimeMode::AutoAcceptEdits => "accept-edits",
+            RuntimeMode::Auto | RuntimeMode::FullAccess => "auto",
+        };
+        modes
+            .available_modes
+            .iter()
+            .find(|candidate| candidate.id.to_string().eq_ignore_ascii_case(desired))
+            .or_else(|| {
+                // On hosts without a terminal sandbox, `agy` omits `auto`.
+                // Fall back to `accept-edits` rather than silently failing.
+                (desired == "auto")
+                    .then(|| {
+                        modes.available_modes.iter().find(|candidate| {
+                            candidate.id.to_string().eq_ignore_ascii_case("accept-edits")
+                        })
+                    })
+                    .flatten()
+            })?
+            .id
+            .clone()
+    } else if provider == ProviderKind::Fx {
         let desired = if mode == RuntimeMode::Ask {
             "ask"
         } else {
@@ -769,11 +822,13 @@ fn desired_access_mode(
 }
 
 /// Which session config option carries reasoning effort. ACP leaves the id to
-/// the agent: Kimi Code exposes it as its `thinking` level, while the other
-/// agents Launcher drives keep it on `mode`. Grok does not use this path: its
-/// effort rides on `session/set_model` as `_meta.reasoningEffort`.
+/// the agent: Antigravity exposes `thought_level`, Kimi Code exposes it as its
+/// `thinking` level, while the other agents Launcher drives keep it on `mode`.
+/// Grok does not use this path: its effort rides on `session/set_model` as
+/// `_meta.reasoningEffort`.
 fn reasoning_effort_config_id(provider: ProviderKind) -> &'static str {
     match provider {
+        ProviderKind::Antigravity => "thought_level",
         ProviderKind::Kimi => "thinking",
         _ => "mode",
     }
@@ -1111,6 +1166,46 @@ fn fx_model_provider_switch<'a>(
     .then_some((provider, "gateway"))
 }
 
+fn antigravity_model_and_effort<'a>(
+    option: &'a SessionConfigOption,
+    requested: &'a str,
+) -> Option<(&'a str, Option<&'static str>)> {
+    let values = session_config_select_values(option);
+    if let Some(matched) = values
+        .iter()
+        .find(|value| value.eq_ignore_ascii_case(requested))
+    {
+        return Some((matched, None));
+    }
+    for (suffix, effort) in [
+        ("-xhigh", "xhigh"),
+        ("-medium", "medium"),
+        ("-high", "high"),
+        ("-low", "low"),
+        ("-max", "max"),
+    ] {
+        if let Some(base) = requested.strip_suffix(suffix)
+            && let Some(matched) = values.iter().find(|value| value.eq_ignore_ascii_case(base))
+        {
+            return Some((matched, Some(effort)));
+        }
+    }
+    None
+}
+
+fn find_antigravity_thought_option(
+    options: &[SessionConfigOption],
+) -> Option<&SessionConfigOption> {
+    options
+        .iter()
+        .find(|option| option.category == Some(SessionConfigOptionCategory::ThoughtLevel))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|option| option.id.to_string().eq_ignore_ascii_case("thought_level"))
+        })
+}
+
 fn set_model_params(
     session_id: &SessionId,
     model: &str,
@@ -1173,6 +1268,51 @@ async fn apply_model(
                         "errors.select_model",
                         error = error
                     )));
+                }
+            }
+            Err(error) => {
+                let _ = events.send(DriverEvent::Error(tr!(
+                    "errors.select_model",
+                    error = error
+                )));
+            }
+        }
+        return;
+    }
+
+    if provider == ProviderKind::Antigravity
+        && let Some(option) = config_options
+            .and_then(|options| find_config_option(options, SessionConfigOptionCategory::Model))
+        && let Some((base_model, suffix_effort)) = antigravity_model_and_effort(option, model)
+    {
+        match connection
+            .send_request(SetSessionConfigOptionRequest::new(
+                session_id.clone(),
+                option.id.clone(),
+                base_model,
+            ))
+            .block_task()
+            .await
+        {
+            Ok(response) => {
+                if let Some(effort) = reasoning_effort
+                    .filter(|effort| !effort.is_empty())
+                    .or(suffix_effort)
+                    && let Some(thought_option) =
+                        find_antigravity_thought_option(&response.config_options)
+                    && let Some(matched_effort) = session_config_select_values(thought_option)
+                        .into_iter()
+                        .find(|value| value.eq_ignore_ascii_case(effort))
+                    && session_config_current_value(thought_option) != Some(matched_effort)
+                {
+                    let _ = connection
+                        .send_request(SetSessionConfigOptionRequest::new(
+                            session_id.clone(),
+                            thought_option.id.clone(),
+                            matched_effort,
+                        ))
+                        .block_task()
+                        .await;
                 }
             }
             Err(error) => {
@@ -1956,7 +2096,15 @@ fn tool_activity(update: &Value, events: &impl DriverEventSink, state: &mut AcpS
     let failed = status == "failed";
 
     let wire_kind = update.get("kind").and_then(Value::as_str);
-    let wire_title = update.get("title").and_then(Value::as_str);
+    let raw_wire_title = update.get("title").and_then(Value::as_str);
+    let wire_title = match raw_wire_title {
+        Some(title) if title.contains("../../") => update
+            .pointer("/locations/0/path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .or(raw_wire_title),
+        other => other,
+    };
     let stored = id.as_ref().and_then(|id| {
         if complete {
             state.tools.remove(id)
@@ -1995,10 +2143,12 @@ fn tool_activity(update: &Value, events: &impl DriverEventSink, state: &mut AcpS
         .or_else(|| update.get("rawOutput").filter(|value| !value.is_null()));
     let item =
         activity::tool_activity(id, kind, title, arguments, output, output, failed, complete)
+            .with_activity_source(Some(update))
             .with_tool_name(
                 arguments
                     .and_then(|input| input.get("tool_name"))
                     .and_then(Value::as_str)
+                    .or_else(|| update.get("name").and_then(Value::as_str))
                     .or_else(|| wire_title.filter(|title| title.starts_with("mcp__"))),
             );
     let _ = events.send(DriverEvent::RichActivity(item));
@@ -2243,9 +2393,116 @@ mod tests {
 
     #[test]
     fn fx_launches_its_documented_acp_subcommand() {
-        let launch = launch_for(ProviderKind::Fx, None).unwrap();
+        let launch = launch_for(ProviderKind::Fx, RuntimeMode::Ask, None).unwrap();
         assert_eq!(launch.args, ["acp"]);
         assert!(launch.env.is_empty());
+    }
+
+    #[test]
+    fn antigravity_launch_and_modes_match_native_cli_postures() {
+        let ask = launch_for(ProviderKind::Antigravity, RuntimeMode::Ask, None).unwrap();
+        assert_eq!(ask.args, ["acp"]);
+        let full = launch_for(ProviderKind::Antigravity, RuntimeMode::FullAccess, None).unwrap();
+        assert_eq!(full.args, ["acp", "--dangerously-skip-permissions"]);
+
+        let modes = SessionModeState::new(
+            "default",
+            vec![
+                SessionMode::new("default", "Default"),
+                SessionMode::new("accept-edits", "Accept edits"),
+                SessionMode::new("auto", "Auto"),
+                SessionMode::new("plan", "Plan"),
+            ],
+        );
+        assert!(
+            desired_access_mode(ProviderKind::Antigravity, Some(&modes), RuntimeMode::Ask)
+                .is_none()
+        );
+        assert_eq!(
+            desired_access_mode(
+                ProviderKind::Antigravity,
+                Some(&modes),
+                RuntimeMode::AutoAcceptEdits,
+            )
+            .map(|mode| mode.to_string()),
+            Some("accept-edits".to_owned())
+        );
+        assert_eq!(
+            desired_access_mode(ProviderKind::Antigravity, Some(&modes), RuntimeMode::Auto)
+                .map(|mode| mode.to_string()),
+            Some("auto".to_owned())
+        );
+
+        let no_sandbox_modes = SessionModeState::new(
+            "default",
+            vec![
+                SessionMode::new("default", "Default"),
+                SessionMode::new("accept-edits", "Accept edits"),
+            ],
+        );
+        assert_eq!(
+            desired_access_mode(
+                ProviderKind::Antigravity,
+                Some(&no_sandbox_modes),
+                RuntimeMode::Auto,
+            )
+            .map(|mode| mode.to_string()),
+            Some("accept-edits".to_owned())
+        );
+    }
+
+    #[test]
+    fn antigravity_model_selection_handles_base_and_suffixed_slugs() {
+        let option = select_config_option(
+            "model",
+            SessionConfigOptionCategory::Model,
+            "gemini-4-neon",
+            &[
+                "gemini-4-neon",
+                "claude-opus-5-5",
+                "gpt-oss-120b-medium",
+            ],
+        );
+        assert_eq!(
+            antigravity_model_and_effort(&option, "gemini-4-neon"),
+            Some(("gemini-4-neon", None))
+        );
+        assert_eq!(
+            antigravity_model_and_effort(&option, "gemini-4-neon-xhigh"),
+            Some(("gemini-4-neon", Some("xhigh")))
+        );
+        assert_eq!(
+            antigravity_model_and_effort(&option, "gpt-oss-120b-medium"),
+            Some(("gpt-oss-120b-medium", None))
+        );
+        assert_eq!(reasoning_effort_config_id(ProviderKind::Antigravity), "thought_level");
+    }
+
+    #[test]
+    fn antigravity_tool_activity_extracts_acp_diff_and_cleans_parent_relative_title() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut state = AcpStreamState::default();
+        let update = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_edit_1",
+            "name": "edit_file",
+            "status": "completed",
+            "kind": "edit",
+            "title": "File ../../../../../../../tmp/demo.txt",
+            "locations": [{"path": "/tmp/demo.txt"}],
+            "rawInput": {"Path": "/tmp/demo.txt", "Target": "alpha", "Replacement": "beta"},
+            "content": [{"type": "diff", "path": "/tmp/demo.txt", "oldText": "alpha\n", "newText": "beta\n"}]
+        });
+        tool_activity(&update, &tx, &mut state);
+        let DriverEvent::RichActivity(item) = rx.recv().unwrap() else {
+            panic!("expected RichActivity");
+        };
+        assert_eq!(item.title, "/tmp/demo.txt");
+        assert_eq!(item.tool_name.as_deref(), Some("edit_file"));
+        assert_eq!(item.file_changes.len(), 1);
+        assert_eq!(item.file_changes[0].path, "/tmp/demo.txt");
+        assert_eq!(item.file_changes[0].additions, Some(1));
+        assert_eq!(item.file_changes[0].deletions, Some(1));
     }
 
     #[test]
@@ -2574,12 +2831,12 @@ mod tests {
 
     #[test]
     fn grok_launch_passes_reasoning_effort_before_stdio() {
-        let launch = launch_for(ProviderKind::Grok, Some("xhigh")).unwrap();
+        let launch = launch_for(ProviderKind::Grok, RuntimeMode::Ask, Some("xhigh")).unwrap();
         assert_eq!(
             launch.args,
             ["agent", "--reasoning-effort", "xhigh", "stdio"]
         );
-        let bare = launch_for(ProviderKind::Grok, None).unwrap();
+        let bare = launch_for(ProviderKind::Grok, RuntimeMode::Ask, None).unwrap();
         assert_eq!(bare.args, ["agent", "stdio"]);
     }
 
@@ -2793,5 +3050,108 @@ mod tests {
                 "the turn failed without naming a reason"
             ),
         }
+    }
+
+    #[test]
+    #[ignore = "requires an installed, authenticated agy binary"]
+    fn antigravity_acp_driver_streams_tools_permissions_title_and_usage() {
+        let binary = crate::command_env::find_executable("agy").expect("agy is not installed");
+        let temp_dir = std::env::temp_dir().join(format!(
+            "launcher-agy-acp-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let (events, event_rx) = crate::driver::test_event_channel();
+        let driver = AcpDriver::start(
+            ProviderKind::Antigravity,
+            DriverStartOptions {
+                binary: binary.clone(),
+                cwd: temp_dir.clone(),
+                mode: RuntimeMode::Ask,
+                model: Some("gemini-3.8-flash".into()),
+                reasoning_effort: Some("low".into()),
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                computer_use_enabled: false,
+                provider_cursor: None,
+            },
+            events,
+        )
+        .expect("Antigravity ACP session should open");
+
+        let session_id = loop {
+            match event_rx
+                .recv_timeout(Duration::from_secs(60))
+                .expect("Antigravity should emit Connected")
+            {
+                DriverEvent::Connected {
+                    provider_cursor:
+                        Some(ProviderResumeCursor::Antigravity { session_id, .. }),
+                } => break session_id,
+                DriverEvent::Error(error) => panic!("Antigravity reported error: {error}"),
+                _ => {}
+            }
+        };
+
+        driver.prompt(
+            "Run `echo launcher-agy-ok` in shell and repeat the output in one short sentence."
+                .into(),
+        );
+
+        let mut saw_permission = false;
+        let mut saw_activity = false;
+        let mut saw_title = false;
+        let mut saw_usage = false;
+        let mut text = String::new();
+        let mut finished = None;
+        while let Ok(event) = event_rx.recv_timeout(Duration::from_secs(90)) {
+            match event {
+                DriverEvent::Permission {
+                    request_id,
+                    options,
+                    ..
+                } => {
+                    saw_permission = true;
+                    let allow = options
+                        .iter()
+                        .find(|option| option.allow)
+                        .expect("permission prompt should offer an allow option");
+                    driver.respond(request_id, allow.id.clone());
+                }
+                DriverEvent::RichActivity(_) => saw_activity = true,
+                DriverEvent::AutoTitleUpdated(Some(title)) if !title.trim().is_empty() => {
+                    saw_title = true;
+                }
+                DriverEvent::UsageUpdated {
+                    context_window: Some(window),
+                    ..
+                } if window > 0 => {
+                    saw_usage = true;
+                }
+                DriverEvent::TextDelta(chunk) => text.push_str(&chunk),
+                DriverEvent::Error(error) => panic!("Antigravity reported error: {error}"),
+                DriverEvent::TurnFinished { success, .. } => {
+                    finished = Some(success);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        drop(driver);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let mut clean = crate::command_env::command(&binary);
+        let _ = crate::command_env::output(clean.args(["conversations", "clean", "-y", &session_id]));
+
+        assert_eq!(finished, Some(true), "turn should succeed");
+        assert!(saw_permission, "Ask mode should prompt for command permission");
+        assert!(saw_activity, "tool execution should emit RichActivity");
+        assert!(saw_title, "Antigravity should push AutoTitleUpdated");
+        assert!(saw_usage, "Antigravity should push UsageUpdated");
+        assert!(
+            text.contains("launcher-agy-ok"),
+            "expected command output in reply, got: {text:?}"
+        );
     }
 }

@@ -37,6 +37,7 @@ there yet.
 Launcher works with:
 
 - [Amp](https://ampcode.com/)
+- [Antigravity](https://antigravity.google/) (`agy`)
 - Claude Code
 - Codex CLI
 - Cursor CLI

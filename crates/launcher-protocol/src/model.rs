@@ -11,6 +11,7 @@ use uuid::Uuid;
 #[serde(rename_all = "camelCase")]
 pub enum ProviderKind {
     Amp,
+    Antigravity,
     Claude,
     #[default]
     Codex,
@@ -29,8 +30,9 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Amp,
+        Self::Antigravity,
         Self::Claude,
         Self::Codex,
         Self::Cursor,
@@ -46,6 +48,7 @@ impl ProviderKind {
     pub fn id(self) -> &'static str {
         match self {
             Self::Amp => "amp",
+            Self::Antigravity => "antigravity",
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Cursor => "cursor",
@@ -62,6 +65,7 @@ impl ProviderKind {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Amp => "Amp",
+            Self::Antigravity => "Antigravity",
             Self::Claude => "Claude Code",
             Self::Codex => "Codex CLI",
             Self::Cursor => "Cursor CLI",
@@ -78,6 +82,7 @@ impl ProviderKind {
     pub fn short_name(self) -> &'static str {
         match self {
             Self::Amp => "Amp",
+            Self::Antigravity => "Antigravity",
             Self::Claude => "Claude",
             Self::Codex => "Codex",
             Self::Cursor => "Cursor",
@@ -94,6 +99,7 @@ impl ProviderKind {
     pub fn command(self) -> &'static str {
         match self {
             Self::Amp => "amp",
+            Self::Antigravity => "agy",
             Self::Claude => "claude",
             Self::Codex => "codex",
             // Cursor documents `agent` as its primary command, but that name is
@@ -118,6 +124,7 @@ impl ProviderKind {
         matches!(
             self,
             Self::Amp
+                | Self::Antigravity
                 | Self::Claude
                 | Self::Codex
                 | Self::Cursor
@@ -133,6 +140,7 @@ impl ProviderKind {
         matches!(
             self,
             Self::Amp
+                | Self::Antigravity
                 | Self::Claude
                 | Self::Codex
                 | Self::Cursor
@@ -147,7 +155,8 @@ impl ProviderKind {
     pub fn supports_model_discovery(self) -> bool {
         matches!(
             self,
-            Self::Claude
+            Self::Antigravity
+                | Self::Claude
                 | Self::Codex
                 | Self::Cursor
                 | Self::DeepSeek
@@ -170,6 +179,11 @@ impl ProviderKind {
 pub enum ProviderResumeCursor {
     Amp {
         thread_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fork_context: Option<String>,
+    },
+    Antigravity {
+        session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fork_context: Option<String>,
     },
@@ -226,6 +240,10 @@ impl ProviderResumeCursor {
                 thread_id: id,
                 fork_context: None,
             },
+            ProviderKind::Antigravity => Self::Antigravity {
+                session_id: id,
+                fork_context: None,
+            },
             ProviderKind::Claude => Self::Claude {
                 session_id: id,
                 resume_at: None,
@@ -257,6 +275,7 @@ impl ProviderResumeCursor {
     pub fn provider(&self) -> ProviderKind {
         match self {
             Self::Amp { .. } => ProviderKind::Amp,
+            Self::Antigravity { .. } => ProviderKind::Antigravity,
             Self::Claude { .. } => ProviderKind::Claude,
             Self::Codex { .. } => ProviderKind::Codex,
             Self::Cursor { .. } => ProviderKind::Cursor,
@@ -273,7 +292,8 @@ impl ProviderResumeCursor {
     pub fn native_id(&self) -> &str {
         match self {
             Self::Amp { thread_id, .. } => thread_id,
-            Self::Claude { session_id, .. }
+            Self::Antigravity { session_id, .. }
+            | Self::Claude { session_id, .. }
             | Self::Cursor { session_id, .. }
             | Self::DeepSeek { session_id }
             | Self::Fx { session_id }
@@ -2392,7 +2412,8 @@ impl ActivityItem {
             self.display_target = Some(target);
         }
         if self.kind == ActivityKind::Command
-            && let Some(description) = find_activity_string(source, &["description"], 0)
+            && let Some(description) =
+                find_activity_string(source, &["description", "toolSummary"], 0)
         {
             self.display_description = Some(compact_activity_target(&description));
         }
@@ -2431,7 +2452,7 @@ fn normalize_command_activity_command(source: String) -> Option<String> {
             )
         }
         serde_json::Value::Object(_) => {
-            find_activity_string(&value, &["command", "cmd", "script"], 0)
+            find_activity_string(&value, &["command", "CommandLine", "cmd", "script"], 0)
                 .and_then(|command| non_empty_activity_text(&command))
         }
         _ => Some(source.to_owned()),
@@ -2646,19 +2667,20 @@ fn extract_activity_display_target(
     source: &serde_json::Value,
 ) -> Option<String> {
     let keys: &[&str] = match kind {
-        ActivityKind::Command => &["command", "cmd"],
+        ActivityKind::Command => &["command", "CommandLine", "cmd"],
         ActivityKind::FileRead => &[
             "filePath",
             "file_path",
             "path",
+            "Path",
             "targetFile",
             "target_file",
             "notebookPath",
             "notebook_path",
         ],
-        ActivityKind::FileSearch => &["pattern", "query", "regex", "glob"],
-        ActivityKind::FileList => &["path", "directory", "dir", "root"],
-        ActivityKind::Search => &["query", "queries"],
+        ActivityKind::FileSearch => &["pattern", "Pattern", "query", "Query", "regex", "glob"],
+        ActivityKind::FileList => &["path", "Path", "directory", "Directory", "dir", "root"],
+        ActivityKind::Search => &["query", "Query", "queries"],
         ActivityKind::Tool => &["title"],
         _ => return None,
     };
@@ -2802,17 +2824,27 @@ fn extract_file_changes_from_value(
                 merge_file_change(changes, change);
             }
 
-            for key in [
-                "arguments",
-                "args",
-                "input",
-                "rawInput",
-                "raw_input",
-                "toolInput",
-                "tool_input",
-            ] {
-                if let Some(nested) = object.get(key) {
-                    extract_file_changes_from_value(nested, changes, depth + 1);
+            let before_content = changes.len();
+            if let Some(content) = object.get("content").filter(|value| value.is_array()) {
+                extract_file_changes_from_value(content, changes, depth + 1);
+            }
+            if changes.len() == before_content {
+                for key in [
+                    "arguments",
+                    "args",
+                    "input",
+                    "rawInput",
+                    "raw_input",
+                    "toolInput",
+                    "tool_input",
+                ] {
+                    if let Some(nested) = object.get(key) {
+                        let before_nested = changes.len();
+                        extract_file_changes_from_value(nested, changes, depth + 1);
+                        if changes.len() > before_nested {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -2827,6 +2859,7 @@ fn structured_file_change(
     let object = value.as_object()?;
     let path = [
         "path",
+        "Path",
         "filePath",
         "file_path",
         "filename",
@@ -2872,6 +2905,7 @@ fn structured_file_change(
         "old_content",
         "oldSource",
         "old_source",
+        "Target",
     ]
     .into_iter()
     .find_map(|key| object.get(key).and_then(serde_json::Value::as_str));
@@ -2886,9 +2920,14 @@ fn structured_file_change(
         "new_content",
         "newSource",
         "new_source",
+        "Replacement",
     ]
     .into_iter()
     .find_map(|key| object.get(key).and_then(serde_json::Value::as_str));
+    let content = object
+        .get("content")
+        .or_else(|| object.get("Content"))
+        .and_then(serde_json::Value::as_str);
     // A provider that reports an add or a delete puts the whole file where an
     // update would carry a patch, so read that key as content rather than as
     // hunks. Codex's `fileChange` item is the case in the field.
@@ -2896,12 +2935,7 @@ fn structured_file_change(
         status,
         Some(ActivityFileChangeStatus::Added | ActivityFileChangeStatus::Deleted)
     )
-    .then(|| {
-        object
-            .get("content")
-            .and_then(serde_json::Value::as_str)
-            .or(patch)
-    })
+    .then(|| content.or(patch))
     .flatten();
 
     let body = if let Some(hunks) = object
@@ -2921,9 +2955,9 @@ fn structured_file_change(
         replacement_diff(old, new)
     } else if let Some(edits) = object.get("edits").and_then(serde_json::Value::as_array) {
         edits_diff(edits)
-    } else if let Some(content) = object.get("content").and_then(serde_json::Value::as_str) {
-        // A write tool that only names a file and its new contents. Nothing
-        // says whether the file already existed, so present it as added.
+    } else if let Some(content) = content.or(new) {
+        // A write tool or ACP `diff` content block for a newly created file
+        // carries only the new text (`content` or `newText` with no `oldText`).
         whole_file_diff(content, true)
     } else {
         DiffBody::EMPTY
@@ -4138,6 +4172,8 @@ mod tests {
     #[test]
     fn provider_ids_are_stable() {
         assert_eq!(ProviderKind::Amp.id(), "amp");
+        assert_eq!(ProviderKind::Antigravity.id(), "antigravity");
+        assert_eq!(ProviderKind::Antigravity.command(), "agy");
         assert_eq!(ProviderKind::Claude.id(), "claude");
         assert_eq!(ProviderKind::Codex.command(), "codex");
         assert_eq!(ProviderKind::Cursor.command(), "cursor-agent");
@@ -4153,6 +4189,7 @@ mod tests {
     fn native_conversation_actions_include_every_provider() {
         for provider in [
             ProviderKind::Amp,
+            ProviderKind::Antigravity,
             ProviderKind::Claude,
             ProviderKind::Codex,
             ProviderKind::Cursor,
@@ -4173,6 +4210,7 @@ mod tests {
     #[test]
     fn only_dynamic_provider_catalogs_are_discovered() {
         assert!(!ProviderKind::Amp.supports_model_discovery());
+        assert!(ProviderKind::Antigravity.supports_model_discovery());
         assert!(ProviderKind::Claude.supports_model_discovery());
         assert!(ProviderKind::Codex.supports_model_discovery());
         assert!(ProviderKind::Cursor.supports_model_discovery());
@@ -4181,6 +4219,53 @@ mod tests {
         assert!(ProviderKind::OpenCode.supports_model_discovery());
         assert!(ProviderKind::Grok.supports_model_discovery());
         assert!(ProviderKind::Pi.supports_model_discovery());
+    }
+
+    #[test]
+    fn acp_diff_content_and_antigravity_tool_inputs_extract_activity_metadata() {
+        let edit_item = ActivityItem::new(
+            Some("call-edit".into()),
+            ActivityKind::FileChange,
+            "File demo.txt",
+            None,
+            true,
+        )
+        .with_activity_source(Some(&serde_json::json!({
+            "content": [{"type": "diff", "path": "/tmp/demo.txt", "oldText": "alpha\n", "newText": "beta\n"}],
+            "rawInput": {"Path": "/tmp/demo.txt", "Target": "alpha", "Replacement": "beta"}
+        })));
+        assert_eq!(edit_item.file_changes.len(), 1);
+        assert_eq!(edit_item.file_changes[0].path, "/tmp/demo.txt");
+        assert_eq!(edit_item.file_changes[0].additions, Some(1));
+        assert_eq!(edit_item.file_changes[0].deletions, Some(1));
+
+        let create_item = ActivityItem::new(
+            Some("call-create".into()),
+            ActivityKind::FileChange,
+            "File demo.txt",
+            None,
+            true,
+        )
+        .with_activity_source(Some(&serde_json::json!({
+            "content": [{"type": "diff", "path": "/tmp/new.txt", "newText": "line1\nline2\n"}]
+        })));
+        assert_eq!(create_item.file_changes.len(), 1);
+        assert_eq!(create_item.file_changes[0].path, "/tmp/new.txt");
+        assert_eq!(create_item.file_changes[0].additions, Some(2));
+        assert_eq!(create_item.file_changes[0].deletions, Some(0));
+
+        let cmd_item = ActivityItem::new(
+            Some("call-cmd".into()),
+            ActivityKind::Command,
+            "echo hi",
+            None,
+            true,
+        )
+        .with_arguments(Some(
+            r#"{"CommandLine":"echo hi","toolSummary":"Say hello"}"#.into(),
+        ));
+        assert_eq!(cmd_item.arguments.as_deref(), Some("echo hi"));
+        assert_eq!(cmd_item.display_description.as_deref(), Some("Say hello"));
     }
 
     #[test]
@@ -4248,7 +4333,7 @@ mod tests {
 
     #[test]
     fn all_contains_every_provider_kind() {
-        assert_eq!(ProviderKind::ALL.len(), 11);
+        assert_eq!(ProviderKind::ALL.len(), 12);
         let ids: std::collections::HashSet<_> =
             ProviderKind::ALL.iter().map(|kind| kind.id()).collect();
         assert_eq!(

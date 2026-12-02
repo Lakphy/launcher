@@ -519,7 +519,7 @@ impl Backend for LauncherBackend {
                     ProviderKind::Codex => {
                         crate::codex_session::list_provider_sessions(&binary, limit)?
                     }
-                    ProviderKind::Cursor | ProviderKind::Fx => {
+                    ProviderKind::Antigravity | ProviderKind::Cursor | ProviderKind::Fx => {
                         crate::acp_session::list_provider_sessions(provider, &binary, &[], limit)?
                     }
                     ProviderKind::OpenCode => {
@@ -593,7 +593,8 @@ impl Backend for LauncherBackend {
                             VISIBLE_TURN_LIMIT,
                         )?
                     }
-                    ProviderResumeCursor::Cursor { session_id, .. }
+                    ProviderResumeCursor::Antigravity { session_id, .. }
+                    | ProviderResumeCursor::Cursor { session_id, .. }
                     | ProviderResumeCursor::Fx { session_id }
                     | ProviderResumeCursor::Grok { session_id }
                     | ProviderResumeCursor::Kimi { session_id } => {
@@ -1226,6 +1227,13 @@ impl LauncherBackend {
                 self.fork_response_with_driver(source, cwd, turns_to_remove)?,
                 HashMap::new(),
             )),
+            ProviderKind::Antigravity => {
+                let fork = fork_provider_session(ProviderSessionForkRequest::Antigravity {
+                    source: source.clone(),
+                    turn_count,
+                })?;
+                Ok((fork.cursor, HashMap::new()))
+            }
             ProviderKind::Cursor => {
                 let fork = fork_provider_session(ProviderSessionForkRequest::Cursor {
                     source: source.clone(),
@@ -1385,7 +1393,10 @@ impl LauncherBackend {
         let reset_native_session = retained_turn_count == 0
             && matches!(
                 source.provider,
-                ProviderKind::Claude | ProviderKind::Cursor | ProviderKind::Grok
+                ProviderKind::Antigravity
+                    | ProviderKind::Claude
+                    | ProviderKind::Cursor
+                    | ProviderKind::Grok
             );
         if reset_native_session {
             return Ok((None, HashMap::new(), true));
@@ -1445,6 +1456,14 @@ impl LauncherBackend {
                     thread_id: thread_id.clone(),
                     fork_context: fork_context.clone(),
                     turn_count: provider_turn_count,
+                })?
+                .cursor;
+                Ok((Some(cursor), HashMap::new(), false))
+            }
+            ProviderKind::Antigravity => {
+                let cursor = fork_provider_session(ProviderSessionForkRequest::Antigravity {
+                    source: source.clone(),
+                    turn_count: retained_turn_count,
                 })?
                 .cursor;
                 Ok((Some(cursor), HashMap::new(), false))
@@ -1677,6 +1696,11 @@ fn fork_provider_session(
                 fork_context.as_deref(),
                 turn_count,
             )?,
+            HashMap::new(),
+            None,
+        ),
+        ProviderSessionForkRequest::Antigravity { source, turn_count } => (
+            crate::cursor_session::fork_antigravity_session_at_turn(&source, turn_count)?,
             HashMap::new(),
             None,
         ),
