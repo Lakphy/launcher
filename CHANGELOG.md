@@ -16,6 +16,11 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.0.4]
+
+- Add Google Antigravity CLI (`agy`) as a coding agent provider over ACP.
+- Keep polling the daemon through brief connection resets on Windows.
+
 ## [0.0.3]
 
 - Redesign the Launcher app icon, and export the Linux icon at 256×256
