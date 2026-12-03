@@ -325,7 +325,7 @@ impl QuotaCoordinator {
                 .provider_binary_overrides
                 .get(&provider)
                 .cloned();
-            crate::command_env::ensure_shell_environment_once();
+            crate::command_env::ensure_shell_environment();
             let probe = crate::model::cached_provider_probe(provider, binary_override.as_deref());
             if !probe.installed {
                 next_due.insert(provider, Instant::now() + SCHEDULER_UNINSTALLED_RECHECK);

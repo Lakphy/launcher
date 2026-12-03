@@ -7,7 +7,7 @@ use std::io;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::thread;
 
 use std::fs::{self, OpenOptions};
@@ -25,9 +25,14 @@ use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-const LOGIN_SHELL_ENV_TIMEOUT: Duration = Duration::from_secs(5);
+// Interactive profiles can initialize several version managers before exporting PATH.
+// Keep a separate fallback budget so even a hung rc file cannot starve the login probe.
 #[cfg(unix)]
-const INTERACTIVE_SHELL_ENV_TIMEOUT: Duration = Duration::from_secs(3);
+const INTERACTIVE_SHELL_ENV_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const LOGIN_SHELL_ENV_TIMEOUT: Duration = Duration::from_secs(12);
+#[cfg(windows)]
+const LOGIN_SHELL_ENV_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(unix)]
 const SHELL_ENV_COMMAND: &str = "/usr/bin/env -0 > \"$LAUNCHER_SHELL_ENV_CAPTURE_FILE\"";
 
@@ -44,17 +49,13 @@ static SHELL_ENV_CAPTURE_ID: AtomicU64 = AtomicU64::new(0);
 /// this.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     let program = program.as_ref();
-    let search_path = child_search_path(Path::new(program));
     let mut command = plain_command(program);
-    command.envs(shell_environment());
-    if let Some(search_path) = search_path {
-        command.env("PATH", search_path);
-    }
+    command.envs(provider_environment(Path::new(program)));
     command
 }
 
-/// The `PATH` a provider CLI runs with: every directory Launcher itself searched,
-/// plus the one the binary was found in.
+/// The environment shared by direct CLI commands and SDK-launched agents.
+/// Its PATH includes every directory used for discovery and the executable's parent.
 ///
 /// Detection resolves CLIs from more directories than the desktop process
 /// inherits — a Bun or npm global prefix that the GUI `PATH` predates, for
@@ -69,19 +70,27 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
 /// Windows needs this most: the login-shell probe there is best-effort — no
 /// PowerShell may be present, and a profile can refuse to load — so a
 /// GUI-launched Launcher can still be running with only the `PATH` it inherited.
-fn child_search_path(program: &Path) -> Option<OsString> {
-    let mut directories = executable_search_paths();
+pub(crate) fn provider_environment(program: &Path) -> ShellEnvironment {
+    let mut environment = shell_environment();
+    let shell_path = environment.iter().find(|(name, _)| name == "PATH");
+    let mut directories = search_paths_from(
+        shell_path.map(|(_, value)| value.as_os_str()),
+        std::env::var_os("PATH").as_deref(),
+        dirs::home_dir().as_deref(),
+    );
     // Last, not first: an install outside the known prefixes still finds its
     // runtime, while the user's own `PATH` order decides everything else.
-    directories.extend(
-        program
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map(Path::to_path_buf),
-    );
-    let mut seen = HashSet::new();
-    directories.retain(|directory| seen.insert(directory.clone()));
-    std::env::join_paths(directories).ok()
+    if let Some(parent) = program.parent()
+        && !parent.as_os_str().is_empty()
+        && !directories.iter().any(|directory| directory == parent)
+    {
+        directories.push(parent.to_owned());
+    }
+    if let Ok(path) = std::env::join_paths(directories) {
+        environment.retain(|(name, _)| name != "PATH");
+        environment.push(("PATH".into(), path));
+    }
+    environment
 }
 
 /// A command that never flashes a console window.
@@ -350,43 +359,71 @@ pub fn executable_search_path() -> Option<std::ffi::OsString> {
     std::env::join_paths(executable_search_paths()).ok()
 }
 
-/// Resolve the user's interactive login-shell environment and cache it for
-/// provider discovery and every later child process. This starts a shell and
-/// must therefore only be called from a background thread.
-#[cfg(unix)]
+/// A non-interactive login or no-profile shell can supply a usable baseline,
+/// but it has not run the rc files that select the user's toolchain.
+enum ShellProbe {
+    Profile(ShellEnvironment),
+    Fallback(ShellEnvironment),
+}
+
+enum ShellRefresh {
+    Due,
+    RetryAt(Instant),
+    Complete,
+}
+
+impl ShellRefresh {
+    fn due(&self, now: Instant) -> bool {
+        match self {
+            Self::Due => true,
+            Self::RetryAt(retry) => now >= *retry,
+            Self::Complete => false,
+        }
+    }
+
+    fn record(&mut self, probe: Option<ShellProbe>) -> Option<ShellEnvironment> {
+        *self = if matches!(probe, Some(ShellProbe::Profile(_))) {
+            Self::Complete
+        } else {
+            Self::RetryAt(Instant::now() + Duration::from_secs(60))
+        };
+        probe.map(|capture| match capture {
+            ShellProbe::Profile(environment) | ShellProbe::Fallback(environment) => environment,
+        })
+    }
+}
+
+// All daemon clients share the same attempt, including the background quota worker.
+// Child commands only read the last snapshot and never wait for a shell to exit.
+static SHELL_REFRESH: Mutex<ShellRefresh> = Mutex::new(ShellRefresh::Due);
+
+/// Resolve the shell environment on a background thread, forcing a fresh probe.
 pub fn refresh_from_default_shell() -> bool {
-    let Some(environment) = resolve_default_shell_environment(LOGIN_SHELL_ENV_TIMEOUT) else {
+    refresh_shell_environment(true)
+}
+
+pub(crate) fn ensure_shell_environment() {
+    refresh_shell_environment(false);
+}
+
+fn refresh_shell_environment(force: bool) -> bool {
+    let mut refresh = SHELL_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+    if !force && !refresh.due(Instant::now()) {
+        return matches!(*refresh, ShellRefresh::Complete);
+    }
+    #[cfg(unix)]
+    let probe = resolve_default_shell_environment(LOGIN_SHELL_ENV_TIMEOUT);
+    #[cfg(windows)]
+    let probe = resolve_windows_profile_environment(LOGIN_SHELL_ENV_TIMEOUT);
+    #[cfg(not(any(unix, windows)))]
+    let probe = Some(ShellProbe::Profile(Vec::new()));
+
+    let Some(environment) = refresh.record(probe) else {
         return false;
     };
     *login_shell_environment()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(environment);
-    true
-}
-
-/// Windows has no login shell, but it still needs this probe. A GUI-launched
-/// Launcher inherits explorer's `PATH`, which predates later installs, and the
-/// package managers users actually add to it — fnm, Volta, nvm — extend
-/// `PATH` only in the PowerShell profile, which never reaches the machine or
-/// user environment block. Probe PowerShell with the profile loaded, capture
-/// the fresh user and machine registry `PATH` values in the same run, and
-/// cache the merge for provider discovery and every later child. This starts
-/// PowerShell — which runs the user's profile — and must therefore only be
-/// called from a background thread.
-#[cfg(windows)]
-pub fn refresh_from_default_shell() -> bool {
-    let Some(environment) = resolve_windows_profile_environment(LOGIN_SHELL_ENV_TIMEOUT) else {
-        return false;
-    };
-    *login_shell_environment()
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(environment);
-    true
-}
-
-/// Targets with neither probe keep the inherited environment.
-#[cfg(not(any(unix, windows)))]
-pub fn refresh_from_default_shell() -> bool {
     true
 }
 
@@ -429,19 +466,19 @@ fn windows_powershell_candidates() -> Vec<PathBuf> {
 }
 
 #[cfg(windows)]
-fn resolve_windows_profile_environment(timeout: Duration) -> Option<ShellEnvironment> {
+fn resolve_windows_profile_environment(timeout: Duration) -> Option<ShellProbe> {
     let started_at = Instant::now();
     // Load each shell's profile first — fnm/Volta/nvm extend PATH there and
     // nowhere else. The registry PATH is captured by the same run, so a
     // profile that merely lacks PATH still succeeds via the registry values.
     for shell in windows_powershell_candidates() {
-        let remaining = timeout.checked_sub(started_at.elapsed())?;
+        let remaining = timeout.saturating_sub(started_at.elapsed());
         if remaining.is_zero() {
-            return None;
+            break;
         }
         if let Some(environment) = capture_windows_environment(&shell, true, remaining) {
             if let Some(environment) = merge_windows_environment(environment) {
-                return Some(environment);
+                return Some(ShellProbe::Profile(environment));
             }
         }
     }
@@ -452,7 +489,7 @@ fn resolve_windows_profile_environment(timeout: Duration) -> Option<ShellEnviron
             capture_windows_environment(&shell, false, WINDOWS_NO_PROFILE_ENV_TIMEOUT)
         {
             if let Some(environment) = merge_windows_environment(environment) {
-                return Some(environment);
+                return Some(ShellProbe::Fallback(environment));
             }
         }
     }
@@ -489,7 +526,7 @@ fn capture_windows_environment(
 /// the cached environment. The profile `PATH` comes first — it is the user's
 /// own order — then the user registry `PATH`, then the machine one; the
 /// inherited `PATH` is appended afterwards by [`search_paths_from`], and a
-/// child `PATH` built by [`child_search_path`] keeps that order. fnm's
+/// child `PATH` built by [`provider_environment`] keeps that order. fnm's
 /// variables ride along so its shims can resolve their Node installation.
 /// `PATH` matching is case-insensitive on Windows, so deduplicate that way.
 #[cfg(windows)]
@@ -539,13 +576,6 @@ pub(crate) fn shell_environment() -> ShellEnvironment {
         .unwrap_or_default()
 }
 
-pub(crate) fn ensure_shell_environment_once() {
-    static REFRESHED: OnceLock<()> = OnceLock::new();
-    REFRESHED.get_or_init(|| {
-        refresh_from_default_shell();
-    });
-}
-
 pub(crate) fn cached_login_shell_variable(name: &OsStr) -> Option<OsString> {
     login_shell_environment()
         .read()
@@ -585,6 +615,11 @@ fn user_tool_directories(home: &Path) -> Vec<PathBuf> {
         home.join(".cargo/bin"),
         home.join(".local/share/mise/shims"),
         home.join(".volta/bin"),
+        // Stable selections survive shell timeouts and expired fnm multishell links.
+        home.join(".nvm/current/bin"),
+        home.join(".local/share/fnm/aliases/default/bin"),
+        #[cfg(target_os = "macos")]
+        home.join("Library/Application Support/fnm/aliases/default/bin"),
     ]
 }
 
@@ -637,7 +672,7 @@ fn system_tool_directories() -> Vec<PathBuf> {
 }
 
 #[cfg(unix)]
-fn resolve_default_shell_environment(timeout: Duration) -> Option<ShellEnvironment> {
+fn resolve_default_shell_environment(timeout: Duration) -> Option<ShellProbe> {
     let started_at = Instant::now();
     for shell in default_shell_candidates() {
         for shell_args in [["-i", "-l", "-c"].as_slice(), ["-l", "-c"].as_slice()] {
@@ -647,7 +682,8 @@ fn resolve_default_shell_environment(timeout: Duration) -> Option<ShellEnvironme
             }
             // Leave part of the total budget for a non-interactive login-shell
             // fallback when an interactive rc file blocks or exits early.
-            let attempt_timeout = if shell_args.first() == Some(&"-i") {
+            let interactive = shell_args.first() == Some(&"-i");
+            let attempt_timeout = if interactive {
                 remaining.min(INTERACTIVE_SHELL_ENV_TIMEOUT)
             } else {
                 remaining
@@ -655,7 +691,11 @@ fn resolve_default_shell_environment(timeout: Duration) -> Option<ShellEnvironme
             if let Some(environment) =
                 capture_shell_environment(&shell, shell_args, attempt_timeout)
             {
-                return Some(environment);
+                return Some(if interactive {
+                    ShellProbe::Profile(environment)
+                } else {
+                    ShellProbe::Fallback(environment)
+                });
             }
         }
     }
@@ -1109,6 +1149,8 @@ mod tests {
 
         assert_eq!(paths[0], PathBuf::from("/usr/bin"));
         assert_eq!(paths[1], PathBuf::from("/bin"));
+        assert!(paths.contains(&home.join(".local/share/fnm/aliases/default/bin")));
+        assert!(paths.contains(&home.join(".nvm/current/bin")));
         assert!(paths.contains(&home.join(".bun/bin")));
         assert!(paths.contains(&home.join(".local/share/mise/shims")));
         assert!(paths.contains(&PathBuf::from("/opt/homebrew/bin")));
@@ -1118,6 +1160,84 @@ mod tests {
                 .filter(|path| *path == Path::new("/bin"))
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn degraded_captures_share_a_retry_deadline_until_the_profile_loads() {
+        let environment = vec![("PATH".into(), "/bin".into())];
+        let mut refresh = ShellRefresh::Due;
+        for capture in [None, Some(ShellProbe::Fallback(environment.clone()))] {
+            let expected = capture.is_some().then(|| environment.clone());
+            assert_eq!(refresh.record(capture), expected);
+            assert!(!refresh.due(Instant::now()));
+            assert!(refresh.due(Instant::now() + Duration::from_secs(61)));
+        }
+        assert_eq!(
+            refresh.record(Some(ShellProbe::Profile(environment.clone()))),
+            Some(environment)
+        );
+        assert!(!refresh.due(Instant::now() + Duration::from_secs(3600)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_interactive_profile_supplies_detection_and_child_runtime_for_all_providers() {
+        use crate::model::{ProviderKind, probe_provider_version, provider_probe};
+        const FIXTURE: &str = "LAUNCHER_SLOW_PROFILE_FIXTURE";
+        if std::env::var_os(FIXTURE).is_some() {
+            ensure_shell_environment();
+            let bin = PathBuf::from(std::env::var_os("HOME").unwrap()).join("toolchain");
+            for provider in ProviderKind::ALL {
+                let path = provider_probe(provider, None)
+                    .path
+                    .expect("detect provider");
+                assert_eq!(path, bin.join(provider.command()));
+                assert_eq!(probe_provider_version(&path).as_deref(), Some("1.2.3"));
+            }
+            return;
+        }
+
+        let home =
+            std::env::temp_dir().join(format!("launcher-slow-profile-{}", uuid::Uuid::new_v4()));
+        let bin = home.join("toolchain");
+        fs::create_dir_all(&bin).unwrap();
+        let executable = |path: &Path, script: &str| {
+            fs::write(path, script).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let shell = home.join("shell");
+        executable(
+            &shell,
+            r#"#!/bin/sh
+if [ "$1" = "-i" ]; then
+    /bin/sleep 4
+    export PATH="$HOME/toolchain:$PATH"
+fi
+/usr/bin/env -0 > "$LAUNCHER_SHELL_ENV_CAPTURE_FILE"
+"#,
+        );
+        executable(&bin.join("fixture-runtime"), "#!/bin/sh\necho 1.2.3\n");
+        for provider in ProviderKind::ALL {
+            executable(
+                &bin.join(provider.command()),
+                "#!/usr/bin/env fixture-runtime\n",
+            );
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "command_env::tests::slow_interactive_profile_supplies_detection_and_child_runtime_for_all_providers"])
+            .env_clear()
+            .env(FIXTURE, "1")
+            .env("SHELL", shell)
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        fs::remove_dir_all(home).unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
         );
     }
 

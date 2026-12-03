@@ -235,6 +235,7 @@ fn sdk_agent(
     computer_use: Option<&super::support::HeadlessComputerUseConfig>,
     stderr_lines: Arc<Mutex<Vec<String>>>,
 ) -> anyhow::Result<AcpAgent> {
+    let provider_environment = crate::command_env::provider_environment(binary);
     let binary = binary
         .to_str()
         .ok_or_else(|| anyhow!("the ACP executable path is not valid UTF-8"))?;
@@ -244,7 +245,7 @@ fn sdk_agent(
     let (computer_args, computer_env) =
         super::support::grok_computer_use_launch_configuration(computer_use);
     launch.args.extend(computer_args);
-    let mut environment = crate::command_env::shell_environment()
+    let mut environment = provider_environment
         .into_iter()
         .map(|(name, value)| {
             (

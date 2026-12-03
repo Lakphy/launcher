@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use crate::command_env::ensure_shell_environment;
 use crate::{
     Backend, Command, EventSink, QuotaNotifier, Request, ResponsePayload, WireDriverEvent,
     WorkspaceOperation, WorkspaceResult,
@@ -1873,10 +1874,6 @@ fn handle_driver_command(
         }
     }
     Ok(ResponsePayload::Ack)
-}
-
-fn ensure_shell_environment() {
-    crate::command_env::ensure_shell_environment_once();
 }
 
 fn decode_enum<T: DeserializeOwned>(value: &str) -> anyhow::Result<T> {
