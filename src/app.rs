@@ -124,7 +124,6 @@ const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const IDLE_SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const BACKGROUND_WORK_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const BACKGROUND_WORK_TICK_INTERVAL: Duration = Duration::from_secs(1);
-const PLAN_USAGE_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
 const STREAM_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 /// Zed keeps status toasts on screen for ten seconds, pausing the countdown
 /// while the pointer is over the toast so a long message remains readable.
@@ -211,17 +210,45 @@ enum BranchPickerAction {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SettingsPage {
+enum AppPage {
     General,
     Providers,
     Skills,
     Usage,
+    Quota,
     Daemon,
     ComputerUse,
     Appearance,
 }
 
-impl SettingsPage {
+#[derive(Clone, Copy)]
+struct DashboardLink {
+    page: AppPage,
+    label_key: &'static str,
+    keywords_key: &'static str,
+    icon: &'static str,
+}
+
+const DASHBOARD_LINKS: [DashboardLink; 2] = [
+    DashboardLink {
+        page: AppPage::Usage,
+        label_key: "settings.usage",
+        keywords_key: "settings.usage_keywords",
+        icon: "icons/chart-column.svg",
+    },
+    DashboardLink {
+        page: AppPage::Quota,
+        label_key: "settings.quota",
+        keywords_key: "settings.quota_keywords",
+        icon: "icons/chart-quota.svg",
+    },
+];
+
+impl AppPage {
+    fn is_dashboard(self) -> bool {
+        matches!(self, Self::Usage | Self::Quota)
+    }
+
     /// Computer Use is still experimental, so only development builds expose
     /// its navigation entry points. Keeping this decision on the page itself
     /// makes the Settings sidebar and command palette use the same gate.
@@ -1075,7 +1102,7 @@ pub struct Launcher {
     daemon_origins_input: Entity<TextInput>,
     daemon_reconfigure_pending: bool,
     daemon_token_revealed: bool,
-    settings_focus: FocusHandle,
+    page_focus: FocusHandle,
     onboarding_add_project_focus: FocusHandle,
     onboarding_projectless_focus: FocusHandle,
     /// Mirror of Sparkle's persisted automatic-check setting. Refreshed when
@@ -1121,29 +1148,30 @@ pub struct Launcher {
     computer_permission_tx: Sender<Result<ComputerPermissions, String>>,
     computer_permission_events: Receiver<Result<ComputerPermissions, String>>,
     computer_permission_request_pending: bool,
-    /// Account rate-limit meters per provider, fetched off-thread (Claude,
-    /// Codex, and OpenCode Go over HTTPS; Grok through a stdio probe) and
-    /// refreshed live by Codex's own stream. Frames read only this snapshot.
+    quota_page: quota::QuotaPage,
+    /// Account quota snapshots shared by settings and the composer.
     plan_usage: HashMap<ProviderKind, crate::usage::PlanUsage>,
     /// Why a provider's last fetch failed, kept alongside stale data for the
     /// meter's tooltip. Cleared by that provider's next success.
     plan_usage_error: HashMap<ProviderKind, String>,
     plan_usage_tx: Sender<(
         ProviderKind,
+        Uuid,
         Result<Option<crate::usage::PlanUsage>, String>,
     )>,
     plan_usage_events: Receiver<(
         ProviderKind,
+        Uuid,
         Result<Option<crate::usage::PlanUsage>, String>,
     )>,
-    plan_usage_pending: HashSet<ProviderKind>,
+    plan_usage_pending: HashMap<ProviderKind, Uuid>,
     /// Fetchable providers with no matching account credential. Unlike a
     /// request failure, this hides the plan section until a later refresh
     /// discovers a newly configured account.
     plan_usage_unconfigured: HashSet<ProviderKind>,
     /// When each provider's last fetch settled, successful or not — the
     /// refresh backoff measures from here.
-    plan_usage_checked_at: HashMap<ProviderKind, Instant>,
+    plan_usage_checked_at: HashMap<ProviderKind, std::time::SystemTime>,
     /// Providers whose turn settled since the last fetch, so the meters have
     /// moved.
     plan_usage_stale: HashSet<ProviderKind>,
@@ -1282,6 +1310,10 @@ pub struct Launcher {
     event_wake_tx: smol::channel::Sender<()>,
     task_state_sync_tx: Sender<Result<RemoteTaskStateSnapshot, String>>,
     task_state_sync_events: Receiver<Result<RemoteTaskStateSnapshot, String>>,
+    daemon_settings_sync_tx: Sender<launcher_client::DaemonSettings>,
+    daemon_settings_sync_events: Receiver<launcher_client::DaemonSettings>,
+    daemon_quota_tx: Sender<ProviderKind>,
+    daemon_quota_events: Receiver<ProviderKind>,
     runtimes: HashMap<Uuid, SessionRuntime>,
     runtime_attach_pending: HashSet<Uuid>,
     runtime_attach_misses: HashMap<Uuid, u8>,
@@ -1425,7 +1457,7 @@ pub struct Launcher {
     /// When the overlay could not be enabled, the browser falls back to
     /// swapping in frozen page pixels while an overlay is open.
     scene_overlay_enabled: bool,
-    settings_page: Option<SettingsPage>,
+    active_page: Option<AppPage>,
     /// The Skills page's library snapshot, scanned off-thread. Frames read
     /// only this; `None` means the first scan has not landed yet.
     skills_catalog: Option<Rc<crate::skills::SkillsCatalog>>,
@@ -1631,6 +1663,7 @@ mod file_search;
 mod goal_dialog;
 mod image_preview;
 mod project_picker;
+mod quota;
 mod render;
 mod right_panel;
 mod runtime;
@@ -2211,6 +2244,8 @@ impl Launcher {
         let (plan_usage_tx, plan_usage_events) = unbounded();
         let (event_wake_tx, event_wake_events) = smol::channel::bounded(1);
         let (task_state_sync_tx, task_state_sync_events) = unbounded();
+        let (daemon_settings_sync_tx, daemon_settings_sync_events) = unbounded();
+        let (daemon_quota_tx, daemon_quota_events) = unbounded();
         #[cfg(target_os = "macos")]
         if crate::computer_use::is_available() {
             let computer_permission_tx = computer_permission_tx.clone();
@@ -2309,7 +2344,7 @@ impl Launcher {
             .map(|updater| (updater.status(), Some(updater.events())))
             .unwrap_or_default();
         let entity = cx.new(|cx| {
-            let settings_focus = cx.focus_handle();
+            let page_focus = cx.focus_handle();
             let onboarding_add_project_focus = cx.focus_handle();
             let onboarding_projectless_focus = cx.focus_handle();
             let updater_button_focus = cx.focus_handle();
@@ -2373,12 +2408,12 @@ impl Launcher {
                     // app had focus — a checkout in a terminal, an edit in an
                     // editor. Coming back is the moment to re-check.
                     this.invalidate_workspace_queries(cx);
-                    if this.settings_page == Some(SettingsPage::ComputerUse) {
+                    if this.active_page == Some(AppPage::ComputerUse) {
                         this.request_computer_permissions(false, cx);
                     }
                     // Skill files are routinely edited in another app; coming
                     // back to the window is the moment to re-read them.
-                    if this.settings_page == Some(SettingsPage::Skills) {
+                    if this.active_page == Some(AppPage::Skills) {
                         this.ensure_skills_catalog(true, cx);
                     }
                 }
@@ -2707,21 +2742,6 @@ impl Launcher {
 
             cx.spawn(async move |this, cx| {
                 loop {
-                    if this
-                        .update(cx, |this, cx| this.maybe_refresh_plan_usage(cx))
-                        .is_err()
-                    {
-                        break;
-                    }
-                    cx.background_executor()
-                        .timer(PLAN_USAGE_MAINTENANCE_INTERVAL)
-                        .await;
-                }
-            })
-            .detach();
-
-            cx.spawn(async move |this, cx| {
-                loop {
                     cx.background_executor()
                         .timer(IDLE_SESSION_SWEEP_INTERVAL)
                         .await;
@@ -2772,7 +2792,7 @@ impl Launcher {
                 daemon_origins_input,
                 daemon_reconfigure_pending: false,
                 daemon_token_revealed: false,
-                settings_focus,
+                page_focus,
                 onboarding_add_project_focus,
                 onboarding_projectless_focus,
                 automatic_updates_enabled: cx
@@ -2807,11 +2827,12 @@ impl Launcher {
                 computer_permission_tx,
                 computer_permission_events,
                 computer_permission_request_pending: false,
+                quota_page: quota::QuotaPage::new(cx),
                 plan_usage: HashMap::new(),
                 plan_usage_error: HashMap::new(),
                 plan_usage_tx,
                 plan_usage_events,
-                plan_usage_pending: HashSet::new(),
+                plan_usage_pending: HashMap::new(),
                 plan_usage_unconfigured: HashSet::new(),
                 plan_usage_checked_at: HashMap::new(),
                 plan_usage_stale: HashSet::new(),
@@ -2880,6 +2901,10 @@ impl Launcher {
                 event_wake_tx,
                 task_state_sync_tx,
                 task_state_sync_events,
+                daemon_settings_sync_tx,
+                daemon_settings_sync_events,
+                daemon_quota_tx,
+                daemon_quota_events,
                 runtimes: HashMap::new(),
                 runtime_attach_pending: HashSet::new(),
                 runtime_attach_misses: HashMap::new(),
@@ -2961,7 +2986,7 @@ impl Launcher {
                 right_panel_browsers: HashMap::new(),
                 right_panel_pending_browser_focus: None,
                 scene_overlay_enabled,
-                settings_page: None,
+                active_page: None,
                 skills_catalog: None,
                 skills_scan_generation: 0,
                 skills_scan_pending: false,

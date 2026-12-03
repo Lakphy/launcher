@@ -3859,7 +3859,7 @@ fn open_provider_settings_from_picker(
     popover.close(window, cx);
     let _ = launcher.update(cx, |this, cx| {
         this.open_settings_action(&OpenSettings, window, cx);
-        this.open_settings_page(SettingsPage::Providers, cx);
+        this.open_page(AppPage::Providers, cx);
     });
 }
 

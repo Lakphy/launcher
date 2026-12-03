@@ -106,6 +106,24 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
         queryKey: ['daemon', config.address, 'task-state'],
       })
     })
+    const unsubscribeSettings = client.subscribeSettingsChanges(() => {
+      if (!config) return
+      void queryClient.invalidateQueries({
+        queryKey: ['daemon', config.address, 'settings'],
+      })
+      void queryClient.invalidateQueries({
+        queryKey: ['daemon', config.address, 'quota-history'],
+      })
+    })
+    const unsubscribeQuota = client.subscribeQuotaUpdates((provider) => {
+      if (!config) return
+      void queryClient.invalidateQueries({
+        queryKey: ['daemon', config.address, 'plan-usage', provider],
+      })
+      void queryClient.invalidateQueries({
+        queryKey: ['daemon', config.address, 'quota-history'],
+      })
+    })
     const timer = window.setInterval(() => {
       if (!client.connected) {
         setError(translate(locale, 'web.daemon_connection_closed'))
@@ -114,6 +132,8 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
     }, 1_000)
     return () => {
       unsubscribeTaskState()
+      unsubscribeSettings()
+      unsubscribeQuota()
       window.clearInterval(timer)
     }
   }, [client, config, locale, phase, queryClient])

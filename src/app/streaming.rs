@@ -558,8 +558,13 @@ impl Launcher {
                     .iter()
                     .find(|session| session.id == session_id)
                     .map(|session| session.provider)
+                    && self.provider_enabled(provider)
                 {
                     self.plan_usage.insert(provider, usage);
+                    self.plan_usage_error.remove(&provider);
+                    self.plan_usage_unconfigured.remove(&provider);
+                    self.plan_usage_checked_at
+                        .insert(provider, std::time::SystemTime::now());
                 }
             }
             DriverEvent::GoalUpdated(goal) => {
@@ -621,7 +626,7 @@ impl Launcher {
                     .iter()
                     .find(|session| session.id == session_id)
                     .map(|session| session.provider)
-                    .filter(|provider| usage_meter::PLAN_USAGE_PROVIDERS.contains(provider))
+                    && self.provider_enabled(provider)
                 {
                     self.plan_usage_stale.insert(provider);
                 }

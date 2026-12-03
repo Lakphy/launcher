@@ -36,20 +36,35 @@ fn provider_kind(provider: UsageProvider) -> ProviderKind {
 }
 
 impl Launcher {
-    /// Switch the settings view to `page`, warming the Usage scan when that
-    /// is where the user is heading.
-    pub(super) fn open_settings_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+    pub(super) fn open_dashboard(
+        &mut self,
+        page: AppPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_page != Some(page) {
+            self.open_page(page, cx);
+        }
+        window.focus(&self.page_focus, cx);
+    }
+
+    /// Show a page and start any background reads its content needs.
+    pub(super) fn open_page(&mut self, page: AppPage, cx: &mut Context<Self>) {
         // Secrets are revealed only for the current visit to the page. This
         // also masks the token again when the Daemon row is reselected.
         self.daemon_token_revealed = false;
-        self.settings_page = Some(page);
+        self.active_page = Some(page);
         // Each page starts at its own top; a scroll position carried over
         // from the previous page would land mid-content.
         self.settings_scroll.set_offset(gpui::Point::default());
-        if page == SettingsPage::Usage {
+        if page == AppPage::Usage {
             self.ensure_usage_history(false, cx);
         }
-        if page == SettingsPage::Skills {
+        if page == AppPage::Quota {
+            self.open_quota_history(cx);
+            self.maybe_refresh_plan_usage(cx);
+        }
+        if page == AppPage::Skills {
             self.ensure_skills_catalog(false, cx);
         }
         cx.notify();
@@ -2643,7 +2658,7 @@ struct CurveSegment {
 /// overshoots on spiky daily data and would dip the area below zero between
 /// points, which reads as negative spend; this variant is shape-preserving,
 /// so a smoothed series never leaves the range of its samples.
-fn monotone_tangents(points: &[(f32, f32)]) -> Vec<f32> {
+pub(super) fn monotone_tangents(points: &[(f32, f32)]) -> Vec<f32> {
     let count = points.len();
     if count < 2 {
         return vec![0.0];

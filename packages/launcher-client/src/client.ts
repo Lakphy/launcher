@@ -2,6 +2,7 @@ import {
   PROTOCOL_VERSION,
   type ClientMessage,
   type Command,
+  type ProviderKind,
   type ReplayCursor,
   type ResponsePayload,
   type SequencedEvent,
@@ -111,6 +112,8 @@ export class LauncherClient {
   private subscriptions = new Map<string, Set<EventListener>>();
   private pendingEvents = new Map<string, SequencedEvent[]>();
   private taskStateListeners = new Set<(revision: number) => void>();
+  private settingsListeners = new Set<(revision: number) => void>();
+  private quotaListeners = new Set<(provider: ProviderKind) => void>();
   private connectionStateListeners = new Set<ConnectionStateListener>();
   private sequences = new Map<string, LastSequence>();
   private connectionGeneration = 0;
@@ -369,6 +372,16 @@ export class LauncherClient {
     return () => this.taskStateListeners.delete(listener);
   }
 
+  subscribeSettingsChanges(listener: (revision: number) => void): () => void {
+    this.settingsListeners.add(listener);
+    return () => this.settingsListeners.delete(listener);
+  }
+
+  subscribeQuotaUpdates(listener: (provider: ProviderKind) => void): () => void {
+    this.quotaListeners.add(listener);
+    return () => this.quotaListeners.delete(listener);
+  }
+
   /** Observes connection changes, including remote socket closure. */
   subscribeConnectionState(listener: ConnectionStateListener): () => void {
     this.connectionStateListeners.add(listener);
@@ -445,6 +458,14 @@ export class LauncherClient {
     }
     if (message.type === "taskStateChanged") {
       for (const listener of this.taskStateListeners) listener(message.revision);
+      return;
+    }
+    if (message.type === "settingsChanged") {
+      for (const listener of this.settingsListeners) listener(message.revision);
+      return;
+    }
+    if (message.type === "quotaUpdated") {
+      for (const listener of this.quotaListeners) listener(message.provider);
       return;
     }
     if (message.type === "shuttingDown") {

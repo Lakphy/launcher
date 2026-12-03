@@ -987,6 +987,8 @@ export function LauncherApp() {
           onAddProject={openProjectPicker}
           onMobileOpenChange={setMobileSidebar}
           onNewTask={() => startNewTask()}
+          onOpenQuota={() => openSettings('quota')}
+          onOpenUsage={() => openSettings('usage')}
           onRemoveSession={removeSessionById}
           onRenameSession={renameSession}
           onSearch={() => openCommandPalette('commands')}

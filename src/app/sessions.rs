@@ -41,6 +41,9 @@ impl Launcher {
         {
             return;
         }
+        if self.active_page.is_some_and(AppPage::is_dashboard) {
+            self.active_page = None;
+        }
         self.reveal_sidebar_session(session_id);
         let needs_hydration = self
             .state
@@ -408,7 +411,7 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_page = None;
+        self.active_page = None;
         let current_project = self
             .selected_project()
             .map(|project| (project.id, project.is_projectless()));
@@ -445,7 +448,7 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_page = Some(SettingsPage::General);
+        self.active_page = Some(AppPage::General);
         self.settings_scroll.set_offset(gpui::Point::default());
         // Sparkle owns this value and its consent prompt can flip it outside
         // the settings UI, so re-mirror it each time settings opens.
@@ -453,10 +456,7 @@ impl Launcher {
             .try_global::<crate::updater::UpdaterState>()
             .and_then(|updater| updater.0.as_ref())
             .is_some_and(|updater| updater.automatically_checks_for_updates());
-        // Warm the Usage page's transcript scan while the user is still on
-        // General, so clicking Usage lands on data instead of a spinner.
-        self.ensure_usage_history(false, cx);
-        window.focus(&self.settings_focus, cx);
+        window.focus(&self.page_focus, cx);
         cx.notify();
     }
 
@@ -684,7 +684,7 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_page.take().is_some() {
+        if self.active_page.take().is_some() {
             let focus_handle = self.composer_focus(cx);
             window.focus(&focus_handle, cx);
             cx.notify();
@@ -695,7 +695,7 @@ impl Launcher {
             return;
         };
         if let Some(target) = self.session_navigation.back_target() {
-            self.settings_page = None;
+            self.active_page = None;
             self.request_session_activation(
                 target,
                 SessionActivationTransition::Back { from: current },
@@ -710,7 +710,7 @@ impl Launcher {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_page.is_some() {
+        if self.active_page.is_some() {
             return;
         }
 
@@ -718,7 +718,7 @@ impl Launcher {
             return;
         };
         if let Some(target) = self.session_navigation.forward_target() {
-            self.settings_page = None;
+            self.active_page = None;
             self.request_session_activation(
                 target,
                 SessionActivationTransition::Forward { from: current },
@@ -752,7 +752,7 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_page = None;
+        self.active_page = None;
         let focus_handle = self.composer_focus(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
@@ -771,7 +771,7 @@ impl Launcher {
             self.cancel_task_switcher(window, cx);
             return;
         }
-        if self.settings_page.take().is_some() {
+        if self.active_page.take().is_some() {
             let focus_handle = self.composer_focus(cx);
             window.focus(&focus_handle, cx);
             cx.notify();
@@ -968,7 +968,7 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_page.is_some() {
+        if self.active_page.is_some() {
             return;
         }
         if !self

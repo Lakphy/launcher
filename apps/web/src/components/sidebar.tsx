@@ -34,6 +34,8 @@ interface SidebarProps {
   onRenameSession: (sessionId: string, title: string) => Promise<void>
   onRemoveSession: (sessionId: string) => Promise<void>
   onSearch: () => void
+  onOpenUsage: () => void
+  onOpenQuota: () => void
   onSettings: () => void
 }
 
@@ -62,6 +64,8 @@ export function Sidebar({
   onRenameSession,
   onRemoveSession,
   onSearch,
+  onOpenUsage,
+  onOpenQuota,
   onSettings,
 }: SidebarProps) {
   const { t } = useI18n()
@@ -124,12 +128,28 @@ export function Sidebar({
             <LauncherIcon name="panelLeft" />
           </Button>
         </header>
-        <div className="px-2.5">
+        <div className="flex flex-col px-2.5">
           <SidebarAction
             icon={<LauncherIcon name="pencil" />}
             label={t('menu.new_task')}
             onClick={() => {
               onNewTask()
+              onMobileOpenChange(false)
+            }}
+          />
+          <SidebarAction
+            icon={<LauncherIcon name="chartColumn" />}
+            label={t('settings.usage')}
+            onClick={() => {
+              onOpenUsage()
+              onMobileOpenChange(false)
+            }}
+          />
+          <SidebarAction
+            icon={<LauncherIcon name="chartQuota" />}
+            label={t('settings.quota')}
+            onClick={() => {
+              onOpenQuota()
               onMobileOpenChange(false)
             }}
           />

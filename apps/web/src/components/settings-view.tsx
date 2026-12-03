@@ -10,6 +10,7 @@ import { ControlMenu } from '@/components/control-menu'
 import { SkillsSettings } from '@/components/skills-settings'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { QuotaSettings } from '@/components/quota-settings'
 import { UsageSettings } from '@/components/usage-settings'
 import { ProviderIcon, PROVIDERS, LauncherIcon, type LauncherIconName } from '@/components/launcher-icon'
 import {
@@ -40,6 +41,7 @@ export type SettingsPageId =
   | 'providers'
   | 'skills'
   | 'usage'
+  | 'quota'
   | 'daemon'
 
 export const SETTINGS_PAGES: Array<{
@@ -55,6 +57,7 @@ export const SETTINGS_PAGES: Array<{
   { id: 'providers', label: 'Providers', labelKey: 'settings.providers', icon: 'bot', keywords: 'providers agents models cli version install detect antigravity agy claude codex cursor opencode amp grok pi omp oh my pi kimi', keywordsKey: 'settings.providers_keywords' },
   { id: 'skills', label: 'Skills', labelKey: 'settings.skills', icon: 'package', keywords: 'skills library agent disable enable delete shared', keywordsKey: 'settings.skills_keywords' },
   { id: 'usage', label: 'Usage', labelKey: 'settings.usage', icon: 'chartColumn', keywords: 'usage tokens cost spend cache daily monthly project model history', keywordsKey: 'settings.usage_keywords' },
+  { id: 'quota', label: 'Quota', labelKey: 'settings.quota', icon: 'chartQuota', keywords: 'quota limits balance credits remaining history resets', keywordsKey: 'settings.quota_keywords' },
   { id: 'daemon', label: 'Daemon', labelKey: 'settings.daemon', icon: 'server', keywords: 'daemon server remote web network connection url token websocket', keywordsKey: 'settings.daemon_keywords' },
 ]
 
@@ -150,12 +153,16 @@ export function SettingsView({
         {page === 'skills' ? (
           <SkillsSettings projects={projects} />
         ) : (
-          <div className={cn('mx-auto w-full', page === 'usage' ? 'max-w-[1024px]' : 'max-w-[760px]')}>
+          <div className={cn(
+            'mx-auto w-full',
+            page === 'quota' ? 'max-w-[1180px]' : page === 'usage' ? 'max-w-[1024px]' : 'max-w-[760px]',
+          )}>
             <h1 className="text-[18px] font-medium">{activePage?.localizedLabel}</h1>
             {page === 'general' && <GeneralSettings />}
             {page === 'appearance' && <AppearanceSettings />}
             {page === 'providers' && <ProvidersSettings />}
             {page === 'usage' && <UsageSettings projects={projects} />}
+            {page === 'quota' && <QuotaSettings />}
             {page === 'daemon' && <DaemonSettings />}
           </div>
         )}

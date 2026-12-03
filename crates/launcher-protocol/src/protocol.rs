@@ -147,10 +147,16 @@ pub enum Command {
         discover_models: bool,
         probe_version: bool,
     },
+    LoadQuotaHistory {
+        provider: ProviderKind,
+    },
     FetchPlanUsage {
         provider: ProviderKind,
         binary_override: Option<String>,
         cli_version: Option<String>,
+        /// Bypass the daemon's short-lived quota cache and probe the provider immediately.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
     },
     ProbeComputerPermissions {
         prompt: bool,
@@ -353,6 +359,16 @@ pub enum ServerMessage {
     TaskStateChanged {
         revision: u64,
     },
+    /// Daemon-owned settings changed (for example, enabled/disabled providers).
+    /// Clients should refresh their settings snapshot.
+    SettingsChanged {
+        revision: u64,
+    },
+    /// The daemon recorded a fresh quota observation for `provider` (either
+    /// from its background scheduler, a manual probe, or a live driver stream).
+    QuotaUpdated {
+        provider: ProviderKind,
+    },
     ShuttingDown,
 }
 
@@ -394,6 +410,12 @@ pub enum ResponsePayload {
     ProviderProbe {
         probe: ProviderProbe,
         version: Option<String>,
+    },
+    QuotaHistory {
+        samples: Vec<crate::usage::QuotaSample>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        providers_with_data: Option<Vec<ProviderKind>>,
     },
     PlanUsage {
         usage: Option<PlanUsage>,

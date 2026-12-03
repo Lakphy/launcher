@@ -16,6 +16,7 @@ import type {
   ProviderResumeCursor,
   ProviderSessionHistory,
   ProviderSessionSummary,
+  QuotaSample,
   ReviewDiffData,
   ReviewDiffSource,
   ResponsePayload,
@@ -47,6 +48,10 @@ export const daemonKeys = {
     [...daemonKeys.providers(address), 'detection', provider] as const,
   planUsage: (address: string, provider: ProviderKind) =>
     ['daemon', address, 'plan-usage', provider] as const,
+  quotaHistoryRoot: (address: string) =>
+    ['daemon', address, 'quota-history'] as const,
+  quotaHistory: (address: string, provider: ProviderKind) =>
+    ['daemon', address, 'quota-history', provider] as const,
   skills: (address: string) => ['daemon', address, 'skills'] as const,
   usage: (address: string, window: UsageWindow) =>
     ['daemon', address, 'usage', JSON.stringify(window)] as const,
@@ -242,6 +247,7 @@ export async function fetchPlanUsage(
   provider: ProviderKind,
   settings: DaemonSettings,
   version: string | null,
+  force = false,
 ): Promise<PlanUsage | null> {
   const response = expectResponse(
     await client.request({
@@ -249,10 +255,33 @@ export async function fetchPlanUsage(
       provider,
       binaryOverride: settings.provider_binary_overrides?.[provider] ?? null,
       cliVersion: version,
+      ...(force ? { force: true } : {}),
     }),
     'planUsage',
   )
   return response.usage
+}
+
+export interface QuotaHistoryResponse {
+  samples: QuotaSample[]
+  providersWithData?: ProviderKind[]
+}
+
+export async function loadQuotaHistory(
+  client: LauncherClient,
+  provider: ProviderKind,
+): Promise<QuotaHistoryResponse> {
+  const response = expectResponse(
+    await client.request({
+      type: 'loadQuotaHistory',
+      provider,
+    }),
+    'quotaHistory',
+  )
+  return {
+    samples: response.samples,
+    providersWithData: response.providersWithData,
+  }
 }
 
 export async function persistSession(

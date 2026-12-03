@@ -334,8 +334,8 @@ impl Launcher {
             .collect::<Vec<_>>();
         self.task_switcher.previous_focus = if open_menus.is_empty() {
             window.focused(cx)
-        } else if self.settings_page.is_some() {
-            Some(self.settings_focus.clone())
+        } else if self.active_page.is_some() {
+            Some(self.page_focus.clone())
         } else {
             Some(self.composer_focus(cx))
         };
@@ -419,8 +419,8 @@ impl Launcher {
                 .iter()
                 .any(|session| session.id == selected && session.has_started())
         {
-            let was_in_settings = self.settings_page.is_some();
-            self.settings_page = None;
+            let was_in_settings = self.active_page.is_some();
+            self.active_page = None;
             self.select_session(selected, cx);
             if was_in_settings {
                 focus_after = Some(self.composer_focus(cx));

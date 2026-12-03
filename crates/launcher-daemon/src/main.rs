@@ -60,6 +60,7 @@ fn main() -> anyhow::Result<()> {
         launcher_core::ServerOptions {
             allowed_origins: arguments.allowed_origins.into_iter().collect(),
             allow_shutdown: arguments.parent_pid.is_some(),
+            enable_background_quota: true,
         },
     )
 }

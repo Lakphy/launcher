@@ -503,6 +503,7 @@ mod tests {
             "icons/fork.svg",
             "icons/git-branch.svg",
             "icons/chart-column.svg",
+            "icons/chart-quota.svg",
             "icons/chevron-down.svg",
             "icons/chevron-right.svg",
             "icons/chevron-up.svg",

@@ -69,6 +69,9 @@ pub use protocol::{
     SequencedEvent, ServerMessage, WireComputerToolRequest, WireDriverEvent,
     WireDriverStartOptions, WireSessionOptions,
 };
-pub use server::{Backend, EventSink, ServerOptions, serve};
+pub use server::{Backend, EventSink, QuotaNotifier, ServerOptions, serve};
 pub use settings::{DaemonSettings, DaemonSettingsStore};
 pub use workspace::{WorkspaceOperation, WorkspaceResult};
+
+mod quota_coordinator;
+mod quota_history;

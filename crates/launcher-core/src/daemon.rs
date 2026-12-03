@@ -2,11 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crate::{
-    Backend, Command, EventSink, Request, ResponsePayload, WireDriverEvent, WorkspaceOperation,
-    WorkspaceResult,
+    Backend, Command, EventSink, QuotaNotifier, Request, ResponsePayload, WireDriverEvent,
+    WorkspaceOperation, WorkspaceResult,
 };
 use anyhow::{Context as _, anyhow, bail};
 use parking_lot::Mutex;
@@ -47,12 +48,14 @@ pub struct LauncherBackend {
     terminals: Mutex<HashMap<Uuid, (Uuid, crate::terminal::DaemonTerminal)>>,
     #[cfg(all(test, unix))]
     terminal_shell: Option<alacritty_terminal::tty::Shell>,
-    settings: DaemonSettingsStore,
+    settings: Arc<DaemonSettingsStore>,
     task_store: StateStore,
     task_state: Mutex<PersistedState>,
     removed_session_ids: Mutex<HashSet<Uuid>>,
     composer_drafts: ComposerDraftStore,
     attachments: AttachmentStore,
+    quota_history: Arc<crate::quota_history::QuotaHistoryStore>,
+    quota: Arc<crate::quota_coordinator::QuotaCoordinator>,
     usage_scan_cache: Mutex<crate::usage_history::ScanCache>,
     checkpoint_capture_locks: Mutex<HashMap<(PathBuf, Uuid, usize), Arc<Mutex<()>>>>,
     usage_rates_dir: std::path::PathBuf,
@@ -78,6 +81,14 @@ impl LauncherBackend {
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
             .to_owned();
+        let settings = Arc::new(settings);
+        let quota_history = Arc::new(crate::quota_history::QuotaHistoryStore::for_state_path(
+            task_store.path(),
+        ));
+        let quota = Arc::new(crate::quota_coordinator::QuotaCoordinator::new(
+            Arc::clone(&settings),
+            Arc::clone(&quota_history),
+        ));
         Ok(Self {
             sessions: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
@@ -89,6 +100,8 @@ impl LauncherBackend {
             removed_session_ids: Mutex::new(HashSet::new()),
             composer_drafts,
             attachments,
+            quota_history,
+            quota,
             usage_scan_cache: Mutex::new(HashMap::new()),
             checkpoint_capture_locks: Mutex::new(HashMap::new()),
             usage_rates_dir,
@@ -271,35 +284,31 @@ impl Backend for LauncherBackend {
                 if discover_models {
                     probe = crate::model::discover_provider_models(probe);
                 }
+                self.quota.remember_cli_version(provider, version.as_deref());
                 Ok(ResponsePayload::ProviderProbe { probe, version })
+            }
+            Command::LoadQuotaHistory { provider } => {
+                let (samples, providers_with_data) = self
+                    .quota_history
+                    .load(provider, &self.settings.get().disabled_providers)?;
+                Ok(ResponsePayload::QuotaHistory {
+                    samples,
+                    providers_with_data: Some(providers_with_data),
+                })
             }
             Command::FetchPlanUsage {
                 provider,
                 binary_override,
                 cli_version,
+                force,
             } => {
-                let usage = match provider {
-                    crate::model::ProviderKind::Claude => Some(
-                        crate::usage::fetch_claude_plan_usage(cli_version.as_deref())?,
-                    ),
-                    crate::model::ProviderKind::Codex => {
-                        Some(crate::usage::fetch_codex_plan_usage()?)
-                    }
-                    crate::model::ProviderKind::OpenCode => {
-                        crate::usage::fetch_opencode_go_plan_usage()?
-                    }
-                    crate::model::ProviderKind::Grok => {
-                        ensure_shell_environment();
-                        let probe = match binary_override.as_deref() {
-                            override_value => {
-                                crate::model::provider_probe(provider, override_value)
-                            }
-                        };
-                        let binary = probe.path.ok_or_else(|| anyhow!("grok is not installed"))?;
-                        Some(crate::usage::fetch_grok_plan_usage(&binary)?)
-                    }
-                    _ => bail!("provider has no plan usage fetcher"),
-                };
+                ensure_shell_environment();
+                let usage = self.quota.fetch(
+                    provider,
+                    binary_override.as_deref(),
+                    cli_version.as_deref(),
+                    force,
+                )?;
                 Ok(ResponsePayload::PlanUsage { usage })
             }
             Command::ProbeComputerPermissions { prompt } => {
@@ -797,10 +806,21 @@ impl Backend for LauncherBackend {
                 let (event_sender, event_receiver) = driver::event_channel(wake);
                 let handle = driver::start_local(provider, options, event_sender)?;
                 let supports_steer = handle.supports_steer();
+                let quota = Arc::clone(&self.quota);
                 std::thread::Builder::new()
                     .name(format!("launcher-daemon-events-{session_id}"))
                     .spawn(move || {
                         while let Ok(event) = event_receiver.recv() {
+                            let event = match event {
+                                DriverEvent::PlanUsageUpdated(plan) => {
+                                    let Some(merged) = quota.record_live_update(provider, plan)
+                                    else {
+                                        continue;
+                                    };
+                                    DriverEvent::PlanUsageUpdated(merged)
+                                }
+                                other => other,
+                            };
                             let wire = event_to_wire(event).unwrap_or_else(|error| {
                                 WireDriverEvent::new(
                                     "error",
@@ -866,6 +886,18 @@ impl Backend for LauncherBackend {
                 }
                 handle_driver_command(&driver, command)
             }
+        }
+    }
+
+    fn start_background_tasks(
+        &self,
+        notify_quota: QuotaNotifier,
+        shutdown: Arc<AtomicBool>,
+        enable_quota_scheduler: bool,
+    ) {
+        self.quota.set_notifier(notify_quota);
+        if enable_quota_scheduler {
+            Arc::clone(&self.quota).start_scheduler(shutdown);
         }
     }
 
@@ -1805,6 +1837,7 @@ fn handle_driver_command(
         | Command::GetSettings
         | Command::UpdateSettings { .. }
         | Command::ProbeProvider { .. }
+        | Command::LoadQuotaHistory { .. }
         | Command::FetchPlanUsage { .. }
         | Command::ProbeComputerPermissions { .. }
         | Command::LoadUsageHistory { .. }
@@ -1843,10 +1876,7 @@ fn handle_driver_command(
 }
 
 fn ensure_shell_environment() {
-    static REFRESHED: OnceLock<()> = OnceLock::new();
-    REFRESHED.get_or_init(|| {
-        crate::command_env::refresh_from_default_shell();
-    });
+    crate::command_env::ensure_shell_environment_once();
 }
 
 fn decode_enum<T: DeserializeOwned>(value: &str) -> anyhow::Result<T> {

@@ -2191,3 +2191,88 @@ usage_error.unknown_error:
   en: unknown error
 usage_error.curl_no_status:
   en: curl returned no HTTP status line
+
+settings.quota:
+  en: "Quota"
+settings.quota_keywords:
+  en: "quota limits balance credits remaining history"
+quota.credit_balance:
+  en: "Credit balance"
+quota.credit_unit:
+  en: "credits"
+quota.last_hour:
+  en: "Past hour"
+quota.last_hours:
+  en: "Past %{count} hours"
+quota.custom_range:
+  en: "Custom range…"
+quota.range_start:
+  en: "Start (local time)"
+quota.range_end:
+  en: "End (local time)"
+quota.apply:
+  en: "Apply"
+quota.invalid_range:
+  en: "Enter YYYY-MM-DD or YYYY-MM-DD HH:MM, with the end on or after the start."
+quota.cloud_credits:
+  en: "Cloud credits"
+quota.granted_balance:
+  en: "Granted balance"
+quota.topped_up_balance:
+  en: "Topped-up balance"
+quota.reset_grant:
+  en: "Limit reset"
+quota.granted_at:
+  en: "Granted %{time}"
+quota.starts_at:
+  en: "Effective %{time}"
+quota.expires_at:
+  en: "Expires %{time}"
+quota.expiry_unspecified:
+  en: "Expiry unspecified"
+quota.grants_missing:
+  en: "Reset details unavailable for %{count} in this sample."
+quota.banked:
+  en: "%{provider} banked resets: %{count}"
+quota.usable_now:
+  en: "Usable now: %{count}"
+quota.extra_usage:
+  en: "Extra usage"
+quota.cadence:
+  en: "The daemon checks enabled HTTP providers about every 5 minutes and CLI providers every 10 minutes. Launcher keeps the past 7 days of history and the last reading before that."
+quota.last_observed:
+  en: "No readings in this time range. Last observed %{time}:"
+quota.legend:
+  en: "Remaining quota over time. Dashed lines connect readings across missing samples."
+quota.measured:
+  en: "Measured %{time}"
+quota.no_values:
+  en: "The provider returned no numerical quota."
+quota.no_go:
+  en: "Requires an OpenCode Go subscription"
+quota.no_pi:
+  en: "No supported Claude or Codex OAuth account in Pi"
+quota.no_fx:
+  en: "Requires a Vercel AI Gateway key (AI_GATEWAY_API_KEY)"
+quota.no_deepseek:
+  en: "Requires an official DeepSeek API account key"
+quota.no_account:
+  en: "No supported account credentials found"
+quota.failed:
+  en: "Latest check failed"
+quota.waiting:
+  en: "Waiting for a reading"
+quota.loading:
+  en: "Loading quota history…"
+quota.empty:
+  en: "No quota readings in this time range."
+quota.monthly_code:
+  en: "Monthly coding limit"
+quota.cli_failed:
+  en: "Could not read quota from %{provider} usage. Check the CLI version and sign-in."
+quota.agy_version:
+  en: Antigravity CLI 1.1.11 or later is required for quota checks.
+quota.agy_failed:
+  en: Antigravity could not read the account quota. Check the CLI sign-in.
+quota.refreshing:
+  en: Checking…

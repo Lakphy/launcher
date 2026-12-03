@@ -19,45 +19,39 @@ const SETTINGS_SEARCH_CONTEXT: &str = "SettingsSidebar > TextInput";
 
 /// The sidebar's rows in display order, each with the keyword haystack the
 /// search field filters against.
-const SETTINGS_PAGES: [(SettingsPage, &str, &str, &str); 7] = [
+const SETTINGS_PAGES: [(AppPage, &str, &str, &str); 6] = [
     (
-        SettingsPage::General,
+        AppPage::General,
         "settings.general",
         "icons/settings.svg",
         "settings.general_keywords",
     ),
     (
-        SettingsPage::Appearance,
+        AppPage::Appearance,
         "settings.appearance",
         "icons/appearance.svg",
         "settings.appearance_keywords",
     ),
     (
-        SettingsPage::Providers,
+        AppPage::Providers,
         "settings.providers",
         "icons/bot.svg",
         "settings.providers_keywords",
     ),
     (
-        SettingsPage::Skills,
+        AppPage::Skills,
         "settings.skills",
         "icons/package.svg",
         "settings.skills_keywords",
     ),
     (
-        SettingsPage::Usage,
-        "settings.usage",
-        "icons/chart-column.svg",
-        "settings.usage_keywords",
-    ),
-    (
-        SettingsPage::Daemon,
+        AppPage::Daemon,
         "settings.daemon",
         "icons/server.svg",
         "settings.daemon_keywords",
     ),
     (
-        SettingsPage::ComputerUse,
+        AppPage::ComputerUse,
         "settings.computer_use",
         "icons/cursor-spark.svg",
         "settings.computer_use_keywords",
@@ -77,7 +71,7 @@ pub fn init(cx: &mut App) {
 /// already be trimmed and lowercased; when it is empty every page matches.
 pub(super) fn visible_settings_pages(
     query: &str,
-) -> impl Iterator<Item = (SettingsPage, String, &'static str)> + '_ {
+) -> impl Iterator<Item = (AppPage, String, &'static str)> + '_ {
     SETTINGS_PAGES
         .into_iter()
         .filter(|(page, ..)| page.is_visible_in_navigation())
@@ -89,12 +83,18 @@ pub(super) fn visible_settings_pages(
 }
 
 impl Launcher {
-    pub(super) fn render_settings(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_page(
+        &self,
+        page: AppPage,
+        navigation: Option<Div>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::current(cx);
 
         div()
             .key_context("Launcher")
-            .track_focus(&self.settings_focus)
+            .track_focus(&self.page_focus)
             .on_action(|_: &CloseWindow, window, _| crate::platform::hide_window(window))
             .on_action(cx.listener(Self::new_session_action))
             .on_action(cx.listener(Self::new_project_action))
@@ -110,17 +110,30 @@ impl Launcher {
             .capture_any_mouse_down(cx.listener(Self::navigation_mouse_down))
             .size_full()
             .flex()
-            .bg(theme.canvas)
+            .when(!page.is_dashboard(), |el| el.bg(theme.canvas))
             .text_color(theme.text)
             .font_family(".SystemUIFont")
-            .child(self.render_settings_sidebar(window, cx))
-            .child(self.render_settings_content(window, cx))
+            .when(page.is_dashboard(), |el| {
+                el.on_mouse_move(cx.listener(Self::resize_panel_mouse_move))
+                    .capture_any_mouse_up(cx.listener(Self::finish_panel_resize))
+            })
+            .children(navigation)
+            .child(self.render_page_content(page, window, cx).relative().when(
+                page.is_dashboard() && self.sidebar_visible,
+                |el| {
+                    el.child(self.render_panel_resize_handle(
+                        "sidebar-resize-handle",
+                        PanelResizeTarget::Sidebar,
+                        cx,
+                    ))
+                },
+            ))
             .into_any_element()
     }
 
-    fn render_settings_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_settings_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
-        let current_page = self.settings_page.unwrap_or(SettingsPage::General);
+        let current_page = self.active_page.unwrap_or(AppPage::General);
         let query = self.settings_search_query(cx);
         let mut navigation = div().flex().flex_col().gap(px(3.0));
 
@@ -161,7 +174,7 @@ impl Launcher {
                     ))
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_settings_page(page, cx);
+                        this.open_page(page, cx);
                     })),
             );
         }
@@ -199,7 +212,7 @@ impl Launcher {
                         .child(icon("icons/arrow-left.svg", 15.0, theme.text_tertiary))
                         .child(tr!("settings.back"))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.settings_page = None;
+                            this.active_page = None;
                             let focus_handle = this.composer_focus(cx);
                             window.focus(&focus_handle, cx);
                             cx.notify();
@@ -235,12 +248,12 @@ impl Launcher {
         let pages = visible_settings_pages(&query)
             .map(|(page, ..)| page)
             .collect::<Vec<_>>();
-        let current_page = self.settings_page.unwrap_or(SettingsPage::General);
+        let current_page = self.active_page.unwrap_or(AppPage::General);
         let current = pages.iter().position(|page| *page == current_page);
         let Some(next) = next_picker_highlight(current, pages.len(), key) else {
             return;
         };
-        self.open_settings_page(pages[next], cx);
+        self.open_page(pages[next], cx);
     }
 
     fn render_settings_sidebar_titlebar(
@@ -289,9 +302,8 @@ impl Launcher {
             )
     }
 
-    fn render_settings_content(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn render_page_content(&self, page: AppPage, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
-        let page = self.settings_page.unwrap_or(SettingsPage::General);
         let right_window_controls = self.render_client_window_controls(
             super::window_chrome::WindowControlSide::Right,
             window,
@@ -300,7 +312,7 @@ impl Launcher {
         // The Skills page is a mail-style split that owns the whole content
         // column — no page title, no titlebar strip, no width cap, no card.
         // Window dragging stays with the sidebar's own titlebar region.
-        if page == SettingsPage::Skills {
+        if page == AppPage::Skills {
             return div()
                 .flex_1()
                 .h_full()
@@ -327,7 +339,7 @@ impl Launcher {
         // The Monthly and Projects list views own their own scrolling, so
         // their pages fill the viewport instead of riding the shared scroll
         // container.
-        let fills_viewport = page == SettingsPage::Usage
+        let fills_viewport = page == AppPage::Usage
             && matches!(
                 self.usage_view,
                 UsageViewMode::Monthly | UsageViewMode::Projects
@@ -339,11 +351,14 @@ impl Launcher {
 
         let inner = div()
             .w_full()
-            .max_w(px(match page {
-                SettingsPage::Usage => SETTINGS_USAGE_MAX_WIDTH,
-                _ => SETTINGS_CONTENT_MAX_WIDTH,
-            }))
-            .mx_auto()
+            .when(page != AppPage::Quota, |el| {
+                el.max_w(px(if page == AppPage::Usage {
+                    SETTINGS_USAGE_MAX_WIDTH
+                } else {
+                    SETTINGS_CONTENT_MAX_WIDTH
+                }))
+                .mx_auto()
+            })
             .when(fills_viewport, |element| {
                 element.h_full().min_h_0().flex().flex_col()
             })
@@ -355,23 +370,25 @@ impl Launcher {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.text)
                     .child(match page {
-                        SettingsPage::General => tr!("settings.general"),
-                        SettingsPage::Providers => tr!("settings.providers"),
-                        SettingsPage::Skills => tr!("settings.skills"),
-                        SettingsPage::Usage => tr!("settings.usage"),
-                        SettingsPage::Daemon => tr!("settings.daemon"),
-                        SettingsPage::ComputerUse => tr!("settings.computer_use"),
-                        SettingsPage::Appearance => tr!("settings.appearance"),
+                        AppPage::General => tr!("settings.general"),
+                        AppPage::Providers => tr!("settings.providers"),
+                        AppPage::Skills => tr!("settings.skills"),
+                        AppPage::Usage => tr!("settings.usage"),
+                        AppPage::Quota => tr!("settings.quota"),
+                        AppPage::Daemon => tr!("settings.daemon"),
+                        AppPage::ComputerUse => tr!("settings.computer_use"),
+                        AppPage::Appearance => tr!("settings.appearance"),
                     }),
             )
             .child(match page {
-                SettingsPage::General => self.render_general_settings(cx),
-                SettingsPage::Providers => self.render_providers_settings(cx),
-                SettingsPage::Skills => self.render_skills_settings(cx),
-                SettingsPage::Usage => self.render_usage_settings(cx),
-                SettingsPage::Daemon => self.render_daemon_settings(cx),
-                SettingsPage::ComputerUse => self.render_computer_use_settings(cx),
-                SettingsPage::Appearance => self.render_appearance_settings(cx),
+                AppPage::General => self.render_general_settings(cx),
+                AppPage::Providers => self.render_providers_settings(cx),
+                AppPage::Skills => self.render_skills_settings(cx),
+                AppPage::Usage => self.render_usage_settings(cx),
+                AppPage::Quota => self.render_quota_settings(window, cx),
+                AppPage::Daemon => self.render_daemon_settings(cx),
+                AppPage::ComputerUse => self.render_computer_use_settings(cx),
+                AppPage::Appearance => self.render_appearance_settings(cx),
             });
 
         div()
@@ -384,10 +401,17 @@ impl Launcher {
             .border_color(theme.sidebar_border)
             .bg(theme.surface)
             .child(
-                self.render_settings_drag_region("settings-content-titlebar", cx)
+                div()
+                    .h(px(48.))
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .justify_end()
+                    .child(if page.is_dashboard() && !self.sidebar_visible {
+                        self.render_sidebar_titlebar(window, cx).flex_1()
+                    } else {
+                        self.render_settings_drag_region("settings-content-titlebar", cx)
+                            .flex_1()
+                    })
                     .children(right_window_controls)
                     .when(content_scrolled, |element| {
                         element.border_b_1().border_color(theme.border)
@@ -2055,6 +2079,7 @@ impl Launcher {
             }
         }
         self.save();
+        self.sync_quota_availability(cx);
         cx.notify();
     }
 

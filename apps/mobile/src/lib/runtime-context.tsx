@@ -1,13 +1,15 @@
 import { useQueryClient } from '@tanstack/react-query';
-import type {
-  AgentSession,
-  GoalOperation,
-  MessageAttachment,
-  PendingPermission,
-  PendingUserInput,
-  ProviderKind,
-  SequencedEvent,
-  UserInputAnswer,
+import {
+  mergeLivePlanUsage,
+  type AgentSession,
+  type GoalOperation,
+  type MessageAttachment,
+  type PendingPermission,
+  type PendingUserInput,
+  type PlanUsage,
+  type ProviderKind,
+  type SequencedEvent,
+  type UserInputAnswer,
 } from '@launcher/client';
 import { reduceRuntimeEvent } from '@launcher/client/event-reducer';
 import { writeProviderProbeCache } from '@launcher/client/provider-probe-cache';
@@ -394,6 +396,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             [session.id]: 'The agent couldn’t take that mid-turn, so it was queued for the next turn.',
           }));
         }
+      }
+      if (event.event.kind === 'planUsageUpdated' && event.event.payload) {
+        const incoming = event.event.payload as PlanUsage;
+        queryClient.setQueryData<PlanUsage | null>(
+          daemonKeys.planUsage(profileId, state.current.provider),
+          (previous) => mergeLivePlanUsage(previous, incoming),
+        );
       }
       const result = reduceRuntimeEvent(state.current, event, clock, entry.lastDriverError);
       state.current = result.session;

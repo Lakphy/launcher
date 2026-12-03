@@ -1,10 +1,8 @@
 //! The usage meter under the composer: a circular context-window gauge that
 //! opens a panel with the session's context occupancy and the account's
 //! rate-limit lanes, mirroring Claude Code's `/usage` rows. Context numbers
-//! stream in from every provider transport that reports them; plan lanes come
-//! from the Claude OAuth endpoint (fetched off-thread in [`crate::usage`]),
-//! OpenCode Go's usage endpoint, and Codex's own rate-limit
-//! notifications. Frames read only snapshots stored on the entity.
+//! stream in from provider transports. The Quota page shares the same
+//! daemon probes. Codex also sends live limits during a turn.
 
 use gpui::{PathBuilder, relative};
 
@@ -13,100 +11,133 @@ use crate::usage::{PlanUsage, format_tokens, reset_label};
 
 const USAGE_METER_MENU_ID: &str = "usage-meter";
 
-/// Providers with an account-level plan fetcher. Codex additionally refreshes
-/// live from its own stream notifications.
-pub(super) const PLAN_USAGE_PROVIDERS: [ProviderKind; 4] = [
-    ProviderKind::Claude,
-    ProviderKind::Codex,
-    ProviderKind::OpenCode,
-    ProviderKind::Grok,
-];
-
-/// Refresh cadences for the plan snapshots. Quota moves only when turns run,
-/// so idle refreshes stay rare; a settled turn or a just-opened panel asks
-/// sooner. Grok's fetch spawns a probe process, so its idle cadence is wider.
-const PLAN_USAGE_REFRESH: Duration = Duration::from_secs(300);
-const PLAN_USAGE_REFRESH_GROK: Duration = Duration::from_secs(600);
+/// On-demand refresh backoff for composer/panel checks. Periodic full-provider
+/// collection lives in `launcher-daemon`'s background scheduler.
 const PLAN_USAGE_REFRESH_STALE: Duration = Duration::from_secs(30);
 const PLAN_USAGE_RETRY: Duration = Duration::from_secs(90);
 
+pub(super) fn poll_interval(provider: ProviderKind) -> Duration {
+    crate::usage::quota_poll_interval(provider)
+}
+
 impl Launcher {
-    /// Start background fetches of any plan meters whose snapshot is due.
-    /// The slow maintenance clock and explicit panel-open requests call this;
-    /// guards keep it to one in-flight fetch per provider.
-    pub(super) fn maybe_refresh_plan_usage(&mut self, cx: &mut Context<Self>) {
-        // Disabling a provider only stops it backing new sessions; a session
-        // already locked to it keeps running, and while one is selected its
-        // usage panel still owes the account meters. Without this the panel
-        // would show its loading skeleton forever: fetchable provider, no
-        // snapshot, and no fetch ever allowed to start.
-        let selected_provider = self.selected_session().map(|session| session.provider);
-        for provider in PLAN_USAGE_PROVIDERS {
-            if self.plan_usage_pending.contains(&provider)
-                || (!self.provider_enabled(provider) && selected_provider != Some(provider))
-            {
-                continue;
+    /// A disabled or removed CLI must also lose its in-flight request identity.
+    /// A late response cannot repopulate the meter after a quick off/on toggle.
+    pub(super) fn sync_quota_availability(&mut self, cx: &mut Context<Self>) {
+        for provider in ProviderKind::ALL {
+            if !self.provider_enabled(provider) {
+                self.plan_usage_pending.remove(&provider);
+                self.plan_usage.remove(&provider);
+                self.plan_usage_error.remove(&provider);
+                self.plan_usage_unconfigured.remove(&provider);
+                self.plan_usage_checked_at.remove(&provider);
+                self.plan_usage_stale.remove(&provider);
             }
-            let interval = if self.plan_usage_error.contains_key(&provider) {
-                PLAN_USAGE_RETRY
-            } else if self.plan_usage_stale.contains(&provider) {
-                PLAN_USAGE_REFRESH_STALE
-            } else if provider == ProviderKind::Grok {
-                PLAN_USAGE_REFRESH_GROK
-            } else {
-                PLAN_USAGE_REFRESH
-            };
-            if self
-                .plan_usage_checked_at
-                .get(&provider)
-                .is_some_and(|checked| checked.elapsed() < interval)
-            {
-                continue;
-            }
-            self.plan_usage_pending.insert(provider);
-            let tx = self.plan_usage_tx.clone();
-            let event_wake = self.event_wake_tx.clone();
-            let claude_version = self
-                .provider_versions
-                .get(&ProviderKind::Claude)
-                .cloned()
-                .flatten();
-            let binary_override = self.state.provider_binary_overrides.get(&provider).cloned();
-            let daemon = self.daemon.client();
-            cx.background_executor()
-                .spawn(async move {
-                    let result = match daemon.request(
-                        Uuid::nil(),
-                        Uuid::nil(),
-                        launcher_client::Command::FetchPlanUsage {
-                            provider,
-                            binary_override,
-                            cli_version: claude_version,
-                        },
-                    ) {
-                        Ok(launcher_client::ResponsePayload::PlanUsage { usage }) => Ok(usage),
-                        Ok(_) => Err(anyhow::anyhow!(
-                            "the daemon returned an invalid plan usage response"
-                        )),
-                        Err(error) => Err(error),
-                    };
-                    if tx
-                        .send((provider, result.map_err(|error| format!("{error:#}"))))
-                        .is_ok()
-                    {
-                        signal_event_pump(&event_wake);
-                    }
-                })
-                .detach();
         }
+        self.sync_quota_selection(cx);
     }
 
-    pub(super) fn drain_plan_usage_events(&mut self) -> bool {
+    /// Fetch plan usage for one provider from the daemon. When `force` is
+    /// false the daemon reuses its short-lived cache and coalesces concurrent
+    /// callers via singleflight.
+    pub(super) fn refresh_plan_usage_for(
+        &mut self,
+        provider: ProviderKind,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.provider_enabled(provider) || self.plan_usage_pending.contains_key(&provider) {
+            return;
+        }
+        let request_id = Uuid::new_v4();
+        self.plan_usage_pending.insert(provider, request_id);
+        let tx = self.plan_usage_tx.clone();
+        let event_wake = self.event_wake_tx.clone();
+        let cli_version = self.provider_versions.get(&provider).cloned().flatten();
+        let binary_override = self.state.provider_binary_overrides.get(&provider).cloned();
+        let daemon = self.daemon.client();
+        cx.background_executor()
+            .spawn(async move {
+                let result = match daemon.request(
+                    Uuid::nil(),
+                    Uuid::nil(),
+                    launcher_client::Command::FetchPlanUsage {
+                        provider,
+                        binary_override,
+                        cli_version,
+                        force,
+                    },
+                ) {
+                    Ok(launcher_client::ResponsePayload::PlanUsage { usage }) => Ok(usage),
+                    Ok(_) => Err(anyhow::anyhow!(
+                        "the daemon returned an invalid plan usage response"
+                    )),
+                    Err(error) => Err(error),
+                };
+                if tx
+                    .send((
+                        provider,
+                        request_id,
+                        result.map_err(|error| format!("{error:#}")),
+                    ))
+                    .is_ok()
+                {
+                    signal_event_pump(&event_wake);
+                }
+            })
+            .detach();
+    }
+
+    /// Request fresh quota only for the provider the user is actively viewing
+    /// (the composer's current session or the Quota page's active tab). All
+    /// periodic multi-provider sampling is owned by the daemon scheduler.
+    pub(super) fn maybe_refresh_plan_usage(&mut self, cx: &mut Context<Self>) {
+        let target = if self.active_page == Some(AppPage::Quota) {
+            self.quota_page.provider
+        } else {
+            self.selected_session().map(|session| session.provider)
+        };
+        let Some(provider) = target else {
+            return;
+        };
+        if !self.provider_enabled(provider) || self.plan_usage_pending.contains_key(&provider) {
+            return;
+        }
+        let interval = if self.plan_usage_error.contains_key(&provider) {
+            PLAN_USAGE_RETRY
+        } else if self.plan_usage_stale.contains(&provider) {
+            PLAN_USAGE_REFRESH_STALE
+        } else {
+            poll_interval(provider)
+        };
+        if self
+            .plan_usage_checked_at
+            .get(&provider)
+            .is_some_and(|checked| checked.elapsed().is_ok_and(|elapsed| elapsed < interval))
+        {
+            return;
+        }
+        self.refresh_plan_usage_for(provider, false, cx);
+    }
+
+    pub(super) fn drain_plan_usage_events(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
-        while let Ok((provider, result)) = self.plan_usage_events.try_recv() {
+        let mut reload_chart = false;
+        while let Ok((provider, request_id, result)) = self.plan_usage_events.try_recv() {
+            if self.plan_usage_pending.get(&provider) != Some(&request_id) {
+                continue;
+            }
             self.plan_usage_pending.remove(&provider);
             self.plan_usage_stale.remove(&provider);
-            self.plan_usage_checked_at.insert(provider, Instant::now());
+            self.plan_usage_checked_at
+                .insert(provider, std::time::SystemTime::now());
+            if self.active_page == Some(AppPage::Quota) {
+                changed = true;
+                reload_chart |= self.quota_page.provider == Some(provider)
+                    || self.plan_usage_pending.is_empty()
+                    || (self.quota_page.has_observations.get(&provider) != Some(&true)
+                        && matches!(&result, Ok(Some(plan)) if plan.has_quota()));
+            }
             match result {
                 Ok(Some(usage)) => {
                     changed |= self.plan_usage.get(&provider) != Some(&usage)
@@ -132,6 +163,9 @@ impl Launcher {
                 }
             }
         }
+        if reload_chart {
+            self.load_quota_history(cx);
+        }
         changed
     }
 
@@ -149,7 +183,7 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_page.is_some() || !self.usage_meter_available() {
+        if self.active_page.is_some() || !self.usage_meter_available() {
             return;
         }
         let menus = self.menus.borrow();
@@ -186,10 +220,10 @@ impl Launcher {
         let error = self.plan_usage_error.get(&provider).cloned();
         // Fetchable but nothing cached yet: the panel shows a skeleton
         // whether the fetch is already in flight or lands on the next tick.
-        let plan_loading = plan.is_none()
+        let plan_loading = self.provider_enabled(provider)
+            && plan.is_none()
             && error.is_none()
-            && !self.plan_usage_unconfigured.contains(&provider)
-            && PLAN_USAGE_PROVIDERS.contains(&provider);
+            && !self.plan_usage_unconfigured.contains(&provider);
 
         let weak = cx.entity().downgrade();
         let handle = self.menu_handle_with(USAGE_METER_MENU_ID, cx, move |open, window, cx| {
@@ -198,10 +232,8 @@ impl Launcher {
                 let _ = weak.update(cx, |this, cx| {
                     // An opening panel wants fresh numbers; the pump honors
                     // the stale flag on its next tick once the backoff allows.
-                    if let Some(provider) = this
-                        .selected_session()
-                        .map(|session| session.provider)
-                        .filter(|provider| PLAN_USAGE_PROVIDERS.contains(provider))
+                    if let Some(provider) = this.selected_session().map(|session| session.provider)
+                        && this.provider_enabled(provider)
                     {
                         this.plan_usage_stale.insert(provider);
                     }
@@ -469,6 +501,19 @@ fn usage_panel(
                 .into_any_element(),
             None => header_row.into_any_element(),
         });
+        for balance in &plan.balances {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(balance.display_label())
+                    .child(format!(
+                        "{:.2} {}",
+                        balance.remaining,
+                        balance.display_unit()
+                    )),
+            );
+        }
         for window in &plan.windows {
             panel = panel.child(
                 div()
@@ -489,7 +534,7 @@ fn usage_panel(
                                     .min_w(px(0.0))
                                     .truncate()
                                     .text_color(theme.text)
-                                    .child(SharedString::from(window.label.clone())),
+                                    .child(SharedString::from(window.display_label())),
                             )
                             .children(window.resets_at.map(|resets_at| {
                                 div()
@@ -507,6 +552,22 @@ fn usage_panel(
                             ),
                     )
                     .child(meter_bar(&theme, window.percent)),
+            );
+        }
+        for reset in &plan.banked_resets {
+            let summary = match reset.usable_now {
+                Some(usable) => format!(
+                    "{} · {}",
+                    tr!("quota.banked", provider = reset.source, count = reset.count),
+                    tr!("quota.usable_now", count = usable)
+                ),
+                None => tr!("quota.banked", provider = reset.source, count = reset.count),
+            };
+            panel = panel.child(
+                div()
+                    .text_size(sp(12.0))
+                    .text_color(theme.text_secondary)
+                    .child(SharedString::from(summary)),
             );
         }
     } else if plan_loading {

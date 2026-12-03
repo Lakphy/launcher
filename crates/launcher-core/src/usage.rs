@@ -41,7 +41,12 @@ const CURL_PATH: &str = r"C:\Windows\System32\curl.exe";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
 
-pub use launcher_protocol::usage::{PlanUsage, PlanWindow, format_tokens, reset_label};
+mod providers;
+pub use launcher_protocol::usage::{
+    BankedResets, PlanBalance, PlanUsage, PlanWindow, PlanWindowLabel, PlanWindowPeriod,
+    ResetGrant, format_tokens, is_cli_quota_provider, quota_poll_interval, reset_label,
+};
+pub use providers::fetch_provider_quota;
 
 struct OauthCredentials {
     access_token: String,
@@ -53,19 +58,34 @@ struct OauthCredentials {
 /// HTTPS round trip. Never call from the UI thread.
 pub fn fetch_claude_plan_usage(cli_version: Option<&str>) -> anyhow::Result<PlanUsage> {
     let credentials = read_credentials()?;
-    let user_agent = format!(
-        "claude-code/{}",
-        cli_version.unwrap_or(FALLBACK_CLI_VERSION)
-    );
-    let (status, body) = http_get(
-        CLAUDE_USAGE_URL,
-        &[
-            format!("Authorization: Bearer {}", credentials.access_token),
-            format!("anthropic-beta: {OAUTH_BETA_HEADER}"),
-            "Accept: application/json".to_owned(),
-            format!("User-Agent: {user_agent}"),
-        ],
+    claude_usage_with_credentials(credentials, cli_version)
+}
+
+fn claude_usage_with_credentials(
+    credentials: OauthCredentials,
+    cli_version: Option<&str>,
+) -> anyhow::Result<PlanUsage> {
+    let version = cli_version.unwrap_or(FALLBACK_CLI_VERSION);
+    let user_agent = format!("claude-code/{version}");
+    let fetch = |url: &str, agent: &str| {
+        http_get(
+            url,
+            &[
+                format!("Authorization: Bearer {}", credentials.access_token),
+                format!("anthropic-beta: {OAUTH_BETA_HEADER}"),
+                "Accept: application/json".to_owned(),
+                format!("User-Agent: {agent}"),
+            ],
+        )
+    };
+    let (mut status, mut body) = fetch(
+        &format!("{CLAUDE_USAGE_URL}?cedar_ember=1"),
+        &format!("claude-cli/{version} (external, cli)"),
     )?;
+    if status == 400 || (status == 403 && !body.contains("user:profile")) {
+        // Some accounts allow the base usage request but reject the optional reset inventory.
+        (status, body) = fetch(CLAUDE_USAGE_URL, &user_agent)?;
+    }
     match status {
         200 => {}
         401 | 403 => {
@@ -124,9 +144,13 @@ fn profile_plan_label(body: &Value) -> Option<String> {
 /// the OAuth token and account id, and the ChatGPT backend answers with the
 /// same primary/secondary windows the CLI's own status view shows. Blocking.
 pub fn fetch_codex_plan_usage() -> anyhow::Result<PlanUsage> {
-    let path = dirs::home_dir()
-        .ok_or_else(|| anyhow!(tr!("usage_error.no_home_directory")))?
-        .join(".codex/auth.json");
+    let directory = crate::command_env::cached_login_shell_variable("CODEX_HOME".as_ref())
+        .or_else(|| std::env::var_os("CODEX_HOME"))
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|p| p.join(".codex")))
+        .context(tr!("usage_error.no_home_directory"))?;
+    let path = directory.join("auth.json");
     let auth: Value = serde_json::from_str(
         &std::fs::read_to_string(&path)
             .with_context(|| tr!("usage_error.read_file", path = path.display()))?,
@@ -137,12 +161,22 @@ pub fn fetch_codex_plan_usage() -> anyhow::Result<PlanUsage> {
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
         .ok_or_else(|| anyhow!(tr!("usage_error.codex_access_token_missing")))?;
+    codex_usage_with_token(
+        access_token,
+        auth.pointer("/tokens/account_id").and_then(Value::as_str),
+    )
+}
+
+fn codex_usage_with_token(
+    access_token: &str,
+    account_id: Option<&str>,
+) -> anyhow::Result<PlanUsage> {
     let mut headers = vec![
         format!("Authorization: Bearer {access_token}"),
         "Accept: application/json".to_owned(),
         "User-Agent: launcher".to_owned(),
     ];
-    if let Some(account_id) = auth.pointer("/tokens/account_id").and_then(Value::as_str) {
+    if let Some(account_id) = account_id {
         headers.push(format!("ChatGPT-Account-Id: {account_id}"));
     }
     let (status, body) = http_get(CODEX_USAGE_URL, &headers)?;
@@ -159,7 +193,17 @@ pub fn fetch_codex_plan_usage() -> anyhow::Result<PlanUsage> {
         other => return Err(anyhow!(tr!("usage_error.http_status", status = other))),
     }
     let body: Value = serde_json::from_str(&body).context(tr!("usage_error.invalid_json"))?;
-    parse_codex_plan_usage(&body).ok_or_else(|| anyhow!(tr!("usage_error.no_rate_limit_windows")))
+    let mut usage = parse_codex_plan_usage(&body).ok_or_else(|| anyhow!(tr!("quota.no_values")))?;
+    if let Some(reset) = usage.banked_resets.first_mut().filter(|r| r.count > 0)
+        && let Ok((200, detail)) = http_get(
+            "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits",
+            &headers,
+        )
+        && let Ok(detail) = serde_json::from_str::<Value>(&detail)
+    {
+        reset.grants = codex_reset_grants(&detail, reset.count);
+    }
+    Ok(usage)
 }
 
 /// Fetch OpenCode Go's rolling, weekly, and monthly subscription limits.
@@ -325,31 +369,52 @@ fn opencode_go_api_key_from_auth(auth: Option<&Value>) -> Option<String> {
 fn parse_opencode_go_plan_usage(body: &Value) -> Option<PlanUsage> {
     let usage = body.get("usage")?;
     let windows = [
-        ("rolling", tr!("usage.hour_limit", count = 5)),
-        ("weekly", tr!("usage.weekly_limit")),
-        ("monthly", tr!("usage.monthly_limit")),
+        (
+            "rolling",
+            PlanWindowLabel::Period {
+                period: PlanWindowPeriod::Hours { count: 5 },
+                scope: None,
+                prefix: None,
+            },
+        ),
+        (
+            "weekly",
+            PlanWindowLabel::Period {
+                period: PlanWindowPeriod::Weekly,
+                scope: None,
+                prefix: None,
+            },
+        ),
+        (
+            "monthly",
+            PlanWindowLabel::Period {
+                period: PlanWindowPeriod::Monthly,
+                scope: None,
+                prefix: None,
+            },
+        ),
     ]
     .into_iter()
-    .filter_map(|(key, label)| {
+    .filter_map(|(key, label_kind)| {
         let window = usage.get(key)?;
-        Some(PlanWindow {
-            label,
-            percent: window
-                .get("percent")
-                .and_then(Value::as_f64)?
-                .clamp(0.0, 100.0),
-            resets_at: window
+        Some(PlanWindow::with_label_kind(
+            key,
+            label_kind,
+            window.get("percent").and_then(Value::as_f64)?,
+            window
                 .get("resetsAt")
                 .and_then(Value::as_str)
                 .and_then(|reset| chrono::DateTime::parse_from_rfc3339(reset).ok())
                 .map(|date| date.timestamp()),
-        })
+        ))
     })
     .collect::<Vec<_>>();
     if windows.is_empty() {
         return None;
     }
     Some(PlanUsage {
+        banked_resets: Vec::new(),
+        balances: Vec::new(),
         plan_label: Some("Go".to_owned()),
         windows,
     })
@@ -477,13 +542,13 @@ fn parse_grok_billing(billing: &Value) -> anyhow::Result<PlanUsage> {
 
     let mut windows = Vec::new();
     if let Some(percent) = percent {
-        let label = match config
+        let period = match config
             .pointer("/currentPeriod/type")
             .and_then(Value::as_str)
         {
-            Some(period) if period.contains("WEEKLY") => tr!("usage.weekly_limit"),
-            Some(period) if period.contains("DAILY") => tr!("usage.daily_limit"),
-            _ => tr!("usage.monthly_limit"),
+            Some(period) if period.contains("WEEKLY") => PlanWindowPeriod::Weekly,
+            Some(period) if period.contains("DAILY") => PlanWindowPeriod::Daily,
+            _ => PlanWindowPeriod::Monthly,
         };
         let resets_at = config
             .get("billingPeriodEnd")
@@ -492,19 +557,44 @@ fn parse_grok_billing(billing: &Value) -> anyhow::Result<PlanUsage> {
             .and_then(Value::as_str)
             .and_then(|end| chrono::DateTime::parse_from_rfc3339(end).ok())
             .map(|date| date.timestamp());
-        windows.push(PlanWindow {
-            label,
-            percent: percent.clamp(0.0, 100.0),
+        windows.push(PlanWindow::with_label_kind(
+            config
+                .pointer("/currentPeriod/type")
+                .and_then(Value::as_str)
+                .unwrap_or("monthly"),
+            PlanWindowLabel::Period {
+                period,
+                scope: None,
+                prefix: None,
+            },
+            percent,
             resets_at,
-        });
+        ));
     }
     if plan_label.is_none() && windows.is_empty() {
         return Err(anyhow!(tr!("usage_error.grok_no_billing_data")));
     }
     Ok(PlanUsage {
+        banked_resets: Vec::new(),
+        balances: Vec::new(),
         plan_label,
         windows,
     })
+}
+
+fn number(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str()?.parse().ok())
+        .filter(|n| n.is_finite())
+}
+
+/// Both the usage endpoint and app-server report the account balance under
+/// `credits.balance`. A missing amount or unlimited account has no numeric sample.
+pub(crate) fn codex_credit_balance(credits: &Value) -> Option<PlanBalance> {
+    if credits["unlimited"].as_bool() == Some(true) {
+        return None;
+    }
+    number(&credits["balance"]).map(PlanBalance::credits)
 }
 
 /// Map the ChatGPT backend's usage response (primary/secondary windows in
@@ -528,17 +618,31 @@ fn parse_codex_plan_usage(body: &Value) -> Option<PlanUsage> {
             .get("limit_name")
             .and_then(Value::as_str)
             .unwrap_or("Model");
-        // The Spark bonus lane is promotional quota, not a limit the account
-        // plans around; its row is noise next to the real lanes.
-        if name.to_ascii_lowercase().contains("spark") {
-            continue;
-        }
         push_codex_windows(&mut windows, rate_limit, Some(name));
     }
-    if windows.is_empty() {
+    let credit = codex_credit_balance(&body["credits"]);
+    if let Some(review) = body.get("code_review_rate_limit") {
+        push_codex_windows(&mut windows, review, Some("Code review"));
+    }
+    let resets = &body["rate_limit_reset_credits"];
+    let banked = resets["available_count"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .map(|count| BankedResets {
+            source: "Codex".into(),
+            grants: Vec::new(),
+            count,
+            usable_now: resets["applicable_available_count"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|n| *n <= count),
+        });
+    if windows.is_empty() && credit.is_none() && banked.is_none() {
         return None;
     }
     Some(PlanUsage {
+        banked_resets: banked.into_iter().collect(),
+        balances: credit.into_iter().collect(),
         plan_label: openai_plan_label(body.get("plan_type").and_then(Value::as_str)),
         windows,
     })
@@ -558,20 +662,17 @@ fn push_codex_windows(windows: &mut Vec<PlanWindow>, rate_limit: &Value, scope: 
             .get("limit_window_seconds")
             .and_then(Value::as_i64)
             .map(|seconds| seconds / 60);
-        let base = window_label_from_minutes(minutes);
-        let label = match scope {
-            Some(name) => {
-                let suffix = tr!("usage.limit_suffix");
-                let period = base.strip_suffix(&suffix).unwrap_or(&base);
-                tr!("usage.scoped_limit", period = period, name = name)
-            }
-            None => base,
+        let label_kind = PlanWindowLabel::Period {
+            period: PlanWindowPeriod::from_minutes(minutes),
+            scope: scope.map(str::to_owned),
+            prefix: None,
         };
-        windows.push(PlanWindow {
-            label,
-            percent: percent.clamp(0.0, 100.0),
-            resets_at: window.get("reset_at").and_then(Value::as_i64),
-        });
+        windows.push(PlanWindow::with_label_kind(
+            PlanWindow::codex_id(key, minutes, scope),
+            label_kind,
+            percent,
+            window.get("reset_at").and_then(Value::as_i64),
+        ));
     }
 }
 
@@ -579,19 +680,7 @@ fn push_codex_windows(windows: &mut Vec<PlanWindow>, rate_limit: &Value, scope: 
 /// Codex stream notification (minutes) and the ChatGPT usage endpoint
 /// (seconds, converted by the caller).
 pub fn window_label_from_minutes(minutes: Option<i64>) -> String {
-    let Some(minutes) = minutes.filter(|minutes| *minutes > 0) else {
-        return tr!("usage.usage_limit");
-    };
-    if minutes < 24 * 60 {
-        tr!("usage.hour_limit", count = (minutes + 59) / 60)
-    } else if minutes == 7 * 24 * 60 {
-        tr!("usage.weekly_limit")
-    } else {
-        tr!(
-            "usage.day_limit",
-            count = (minutes + 24 * 60 - 1) / (24 * 60)
-        )
-    }
+    PlanWindowPeriod::from_minutes(minutes).display_label()
 }
 
 /// ChatGPT plan names, shared by the Codex stream notification and the usage
@@ -686,8 +775,36 @@ fn parse_credentials(payload: &str) -> anyhow::Result<OauthCredentials> {
 /// on stdin, never on argv, so bearer tokens cannot show up in the process
 /// table. Shared with the usage-history rate-table fetch.
 pub fn http_get(url: &str, headers: &[String]) -> anyhow::Result<(u16, String)> {
-    let mut child = crate::command_env::plain_command(CURL_PATH)
-        .args(["-sS", "--max-time", "15", "-D", "-", "-K", "-", url])
+    http_request(url, headers, None)
+}
+
+fn escape_curl_config_value(value: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !value.chars().any(char::is_control),
+        "invalid curl config value"
+    );
+    Ok(value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn http_request(
+    url: &str,
+    headers: &[String],
+    json_body: Option<&Value>,
+) -> anyhow::Result<(u16, String)> {
+    let mut command = crate::command_env::plain_command(CURL_PATH);
+    command.args([
+        "-q",
+        "-sS",
+        "--max-time",
+        "15",
+        "--suppress-connect-headers",
+        "-D",
+        "-",
+        "-K",
+        "-",
+    ]);
+    let mut child = command
+        .arg(url)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -699,7 +816,17 @@ pub fn http_get(url: &str, headers: &[String]) -> anyhow::Result<(u16, String)> 
             .as_mut()
             .ok_or_else(|| anyhow!(tr!("usage_error.curl_stdin_unavailable")))?;
         for header in headers {
+            let header = escape_curl_config_value(header)?;
             writeln!(stdin, "header = \"{header}\"").context(tr!("usage_error.configure_curl"))?;
+        }
+        if let Some(body) = json_body {
+            // Avoid `--json` (requires curl >= 7.82, absent on Ubuntu 22.04) and keep
+            // the request payload off argv by passing it through the `-K -` config.
+            writeln!(stdin, "header = \"Content-Type: application/json\"")
+                .context(tr!("usage_error.configure_curl"))?;
+            let encoded = escape_curl_config_value(&body.to_string())?;
+            writeln!(stdin, "data-raw = \"{encoded}\"")
+                .context(tr!("usage_error.configure_curl"))?;
         }
     }
     let output = child
@@ -736,12 +863,131 @@ fn split_status_and_body(raw: &str) -> anyhow::Result<(u16, String)> {
     Ok((status, body.to_owned()))
 }
 
+fn grant_text(row: &Value, key: &str) -> Option<String> {
+    row[key]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn codex_reset_grants(body: &Value, count: u32) -> Vec<ResetGrant> {
+    // Inventory may change between the two reads. Keep the successful usage
+    // sample even when its optional detail response no longer matches.
+    if body["available_count"]
+        .as_u64()
+        .is_some_and(|n| n != u64::from(count))
+    {
+        return Vec::new();
+    }
+    body["credits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["status"] == "available")
+        .map(|row| ResetGrant {
+            count: 1,
+            title: grant_text(row, "title"),
+            description: grant_text(row, "description"),
+            granted_at: parse_reset(row.get("granted_at")),
+            expires_at: parse_reset(row.get("expires_at")),
+            starts_at: None,
+        })
+        .take(count as usize)
+        .collect()
+}
+
+fn claude_banked_resets(status: &Value, now: i64) -> Option<BankedResets> {
+    if status["eligible"] != true {
+        return None;
+    }
+    let mut grants = Vec::new();
+    let mut count = 0u32;
+    let mut usable_now = Some(0u32);
+    for grant in status["grants"].as_array()? {
+        if grant["paused"].as_bool()? {
+            continue;
+        }
+        let bound = |key: &str| {
+            if grant[key].is_null() {
+                Some(None)
+            } else {
+                parse_reset(grant.get(key)).map(Some)
+            }
+        };
+        let starts_at = bound("starts_at")?;
+        let expires_at = bound("ends_at")?;
+        if starts_at.is_some_and(|at| at > now) || expires_at.is_some_and(|at| at <= now) {
+            continue;
+        }
+        let left = u32::try_from(grant["resets_left"].as_u64()?).ok()?;
+        if left == 0 {
+            continue;
+        }
+        count = count.checked_add(left)?;
+        grants.push(ResetGrant {
+            count: left,
+            title: grant_text(grant, "title"),
+            description: grant_text(grant, "description"),
+            granted_at: parse_reset(grant.get("granted_at")),
+            starts_at,
+            expires_at,
+        });
+        usable_now = match grant["usable_now"].as_bool() {
+            Some(true) => usable_now.map(|n| n + left),
+            Some(false) => usable_now,
+            None => None,
+        };
+    }
+    Some(BankedResets {
+        source: "Claude".into(),
+        grants,
+        count,
+        usable_now,
+    })
+}
+
+fn claude_cloud_balance(cloud: &Value, now: i64) -> Option<PlanBalance> {
+    if cloud["locked_reason"]
+        .as_str()
+        .is_some_and(|reason| !reason.trim().is_empty())
+        || (!cloud["resets_at"].is_null() && parse_reset(cloud.get("resets_at"))? <= now)
+    {
+        return None;
+    }
+    let limit = number(&cloud["limit_dollars"]).filter(|n| *n > 0.)?;
+    let remaining = number(&cloud["remaining_dollars"])
+        .or_else(|| Some(limit - number(&cloud["used_dollars"])?))?;
+    (0. ..=limit).contains(&remaining).then(|| PlanBalance {
+        label: "Cloud credits".into(),
+        currency: "USD".into(),
+        remaining,
+    })
+}
+
 fn parse_plan_usage(body: &Value, credentials: &OauthCredentials) -> PlanUsage {
+    let now = chrono::Utc::now().timestamp();
     let mut windows = limit_entry_windows(body);
     if windows.is_empty() {
         windows = flat_field_windows(body);
     }
+    if body["extra_usage"]["is_enabled"] == true
+        && let Some(used) = number(&body["extra_usage"]["utilization"])
+    {
+        windows.push(PlanWindow::with_label_kind(
+            "extra_usage",
+            PlanWindowLabel::ExtraUsage { prefix: None },
+            used,
+            None,
+        ));
+    }
     PlanUsage {
+        banked_resets: claude_banked_resets(&body["cedar_ember"], now)
+            .into_iter()
+            .collect(),
+        balances: claude_cloud_balance(&body["iguana_necktie"], now)
+            .into_iter()
+            .collect(),
         plan_label: plan_label(
             credentials.subscription_type.as_deref(),
             credentials.rate_limit_tier.as_deref(),
@@ -759,28 +1005,42 @@ fn limit_entry_windows(body: &Value) -> Vec<PlanWindow> {
     limits
         .iter()
         .filter_map(|entry| {
-            let label = match entry.get("kind").and_then(Value::as_str)? {
-                "session" => tr!("usage.hour_limit", count = 5),
-                "weekly_all" => tr!("usage.weekly_all_models"),
+            let (id, label_kind) = match entry.get("kind").and_then(Value::as_str)? {
+                "session" => (
+                    "five_hour".to_owned(),
+                    PlanWindowLabel::Period {
+                        period: PlanWindowPeriod::Hours { count: 5 },
+                        scope: None,
+                        prefix: None,
+                    },
+                ),
+                "weekly_all" => (
+                    "seven_day".to_owned(),
+                    PlanWindowLabel::WeeklyAllModels { prefix: None },
+                ),
                 "weekly_scoped" => {
                     let model = entry
                         .pointer("/scope/model/display_name")
                         .and_then(Value::as_str)
                         .unwrap_or("model");
-                    tr!("usage.weekly_model", model = model)
+                    (
+                        format!("seven_day_{}", model.to_lowercase()),
+                        PlanWindowLabel::WeeklyModel {
+                            model: model.to_owned(),
+                            prefix: None,
+                        },
+                    )
                 }
                 // Overage/credit lanes render elsewhere if ever wanted; the
                 // meter mirrors the CLI's three quota rows.
                 _ => return None,
             };
-            Some(PlanWindow {
-                label,
-                percent: entry
-                    .get("percent")
-                    .and_then(Value::as_f64)?
-                    .clamp(0.0, 100.0),
-                resets_at: parse_reset(entry.get("resets_at")),
-            })
+            Some(PlanWindow::with_label_kind(
+                id,
+                label_kind,
+                entry.get("percent").and_then(Value::as_f64)?,
+                parse_reset(entry.get("resets_at")),
+            ))
         })
         .collect()
 }
@@ -797,21 +1057,29 @@ fn flat_field_windows(body: &Value) -> Vec<PlanWindow> {
     .into_iter()
     .filter_map(|key| {
         let window = body.get(key)?;
-        let label = match key {
-            "five_hour" => tr!("usage.hour_limit", count = 5),
-            "seven_day" => tr!("usage.weekly_all_models"),
-            "seven_day_opus" => tr!("usage.weekly_model", model = "Opus"),
-            "seven_day_sonnet" => tr!("usage.weekly_model", model = "Sonnet"),
+        let label_kind = match key {
+            "five_hour" => PlanWindowLabel::Period {
+                period: PlanWindowPeriod::Hours { count: 5 },
+                scope: None,
+                prefix: None,
+            },
+            "seven_day" => PlanWindowLabel::WeeklyAllModels { prefix: None },
+            "seven_day_opus" => PlanWindowLabel::WeeklyModel {
+                model: "Opus".into(),
+                prefix: None,
+            },
+            "seven_day_sonnet" => PlanWindowLabel::WeeklyModel {
+                model: "Sonnet".into(),
+                prefix: None,
+            },
             _ => return None,
         };
-        Some(PlanWindow {
-            label,
-            percent: window
-                .get("utilization")
-                .and_then(Value::as_f64)?
-                .clamp(0.0, 100.0),
-            resets_at: parse_reset(window.get("resets_at")),
-        })
+        Some(PlanWindow::with_label_kind(
+            key,
+            label_kind,
+            window.get("utilization").and_then(Value::as_f64)?,
+            parse_reset(window.get("resets_at")),
+        ))
     })
     .collect()
 }
@@ -1029,10 +1297,102 @@ mod tests {
     }
 
     #[test]
-    fn codex_model_scoped_limits_become_named_rows_except_spark() {
+    fn codex_accepts_credit_only_snapshots_and_preserves_observed_zero() {
+        for (balance, expected) in [
+            (json!("62500.0000000000"), 62500.),
+            (json!(3.25), 3.25),
+            (json!("0"), 0.),
+        ] {
+            let usage = parse_codex_plan_usage(&json!({
+                "credits": {"has_credits": expected > 0., "unlimited": false, "balance": balance}
+            }))
+            .unwrap();
+            assert_eq!(usage.balances, [PlanBalance::credits(expected)]);
+            assert!(usage.windows.is_empty());
+        }
+        for credits in [
+            Value::Null,
+            json!({"has_credits": false}),
+            json!({"balance": null}),
+            json!({"balance": "NaN"}),
+            json!({"balance": "unknown"}),
+            json!({"balance": "0", "unlimited": true}),
+        ] {
+            assert!(parse_codex_plan_usage(&json!({"credits": credits})).is_none());
+        }
+    }
+
+    #[test]
+    fn codex_reset_details_keep_available_grants_and_ignore_redemption_handles() {
+        let data = json!({"available_count":2,"credits":[
+            {"status":"redeemed","id":"old"},
+            {"status":"available","id":"secret-handle","title":"Full reset","description":"Bonus","granted_at":"2026-11-12T22:52:48.109492Z","expires_at":"2026-12-12T22:52:48.109492Z"},
+            {"status":"available","granted_at":"2026-11-26T06:25:54Z","expires_at":null}
+        ]});
+        let grants = codex_reset_grants(&data, 2);
+        assert_eq!(grants.len(), 2);
+        assert_eq!(grants[0].title.as_deref(), Some("Full reset"));
+        assert_eq!(
+            grants[0].expires_at.unwrap() - grants[0].granted_at.unwrap(),
+            30 * 86400
+        );
+        assert!(grants[1].expires_at.is_none());
+        assert!(
+            !serde_json::to_string(&grants)
+                .unwrap()
+                .contains("secret-handle")
+        );
+        assert!(codex_reset_grants(&data, 1).is_empty());
+        let old: BankedResets =
+            serde_json::from_value(json!({"source":"Codex","count":2})).unwrap();
+        assert!(old.grants.is_empty());
+    }
+
+    #[test]
+    fn banked_resets_distinguish_inventory_from_immediate_eligibility() {
+        let plan = parse_codex_plan_usage(&json!({"rate_limit_reset_credits": {"available_count":2, "applicable_available_count":0}})).unwrap();
+        assert_eq!(
+            (
+                plan.banked_resets[0].count,
+                plan.banked_resets[0].usable_now
+            ),
+            (2, Some(0))
+        );
+        assert!(plan.windows.is_empty() && plan.balances.is_empty());
+        assert!(parse_codex_plan_usage(&json!({"rate_limit_reset_credits":{}})).is_none());
+        let grants = json!({"eligible":true,"grants":[
+            {"paused":false,"resets_left":2,"usable_now":false,"starts_at":"2025-01-01T00:00:00Z","ends_at":"2027-01-01T00:00:00Z"},
+            {"paused":false,"resets_left":1,"usable_now":true},
+            {"paused":true,"resets_left":4},
+            {"paused":false,"resets_left":3,"ends_at":"2025-01-01T00:00:00Z"},
+            {"paused":false,"resets_left":3,"starts_at":"2027-01-01T00:00:00Z"}
+        ]});
+        let reset = claude_banked_resets(&grants, 1_780_000_000).unwrap();
+        assert_eq!((reset.count, reset.usable_now), (3, Some(1)));
+        assert_eq!(reset.grants.len(), 2);
+        assert_eq!(reset.grants[0].count, 2);
+        assert!(reset.grants[0].granted_at.is_none());
+        assert!(reset.grants[0].starts_at.is_some() && reset.grants[0].expires_at.is_some());
+        assert!(claude_banked_resets(&json!({"eligible":false,"grants":[]}), 0).is_none());
+        let usage = parse_plan_usage(
+            &json!({"extra_usage":{"is_enabled":true,"utilization":50},"iguana_necktie":{"limit_dollars":20, "remaining_dollars":0}}),
+            &credentials(None, None),
+        );
+        assert_eq!(usage.windows[0].percent, 50.);
+        assert_eq!(usage.balances[0].remaining, 0.);
+        assert!(
+            claude_cloud_balance(
+                &json!({"limit_dollars":10,"remaining_dollars":9,"locked_reason":"expired"}),
+                0
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn codex_model_scoped_limits_include_promotional_quota() {
         // Shape captured live on 2026-08-07: a Pro account with a weekly
-        // account lane plus model-scoped weekly lanes. The Spark bonus lane
-        // is dropped; other scoped lanes keep their named rows.
+        // account lane plus model-scoped weekly lanes.
         let body: Value = serde_json::from_str(
             r#"{
                 "plan_type": "pro",
@@ -1065,7 +1425,11 @@ mod tests {
                 .iter()
                 .map(|window| (window.label.as_str(), window.percent))
                 .collect::<Vec<_>>(),
-            [("Weekly limit", 99.0), ("Weekly · GPT-5.3-Codex", 12.0),]
+            [
+                ("Weekly limit", 99.0),
+                ("Weekly · GPT-5.3-Codex-Spark", 0.0),
+                ("Weekly · GPT-5.3-Codex", 12.0)
+            ]
         );
     }
 

@@ -10,6 +10,7 @@ export const LAUNCHER_ICONS = {
   arrowUpRight: 'i-launcher-arrow-up-right',
   bot: 'i-launcher-bot',
   chartColumn: 'i-launcher-chart-column',
+  chartQuota: 'i-launcher-chart-quota',
   check: 'i-launcher-check',
   chevronDown: 'i-launcher-chevron-down',
   chevronRight: 'i-launcher-chevron-right',

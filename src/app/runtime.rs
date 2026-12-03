@@ -966,6 +966,8 @@ impl Launcher {
     pub(super) fn restart_task_state_sync(&self) {
         let clients = self.daemon.subscribe_clients();
         let results = self.task_state_sync_tx.clone();
+        let settings_tx = self.daemon_settings_sync_tx.clone();
+        let quota_tx = self.daemon_quota_tx.clone();
         let event_wake = self.event_wake_tx.clone();
         std::thread::Builder::new()
             .name("launcher-task-state-sync".into())
@@ -978,6 +980,8 @@ impl Launcher {
                         client = newer;
                     }
                     let revisions = client.subscribe_task_state();
+                    let settings_revisions = client.subscribe_settings_changes();
+                    let quota_updates = client.subscribe_quota_updates();
                     let result = load_remote_task_state(&client).map_err(|error| error.to_string());
                     if results.send(result).is_err() {
                         return;
@@ -1013,11 +1017,94 @@ impl Launcher {
                                 }
                                 signal_event_pump(&event_wake);
                             }
+                            recv(settings_revisions) -> revision => {
+                                if revision.is_err() {
+                                    let Ok(replacement) = clients.recv() else {
+                                        return;
+                                    };
+                                    break replacement;
+                                }
+                                while settings_revisions.try_recv().is_ok() {}
+                                if let Ok(launcher_client::ResponsePayload::Settings { settings }) =
+                                    client.request(
+                                        Uuid::nil(),
+                                        Uuid::nil(),
+                                        launcher_client::Command::GetSettings,
+                                    )
+                                {
+                                    if settings_tx.send(settings).is_err() {
+                                        return;
+                                    }
+                                    signal_event_pump(&event_wake);
+                                }
+                            }
+                            recv(quota_updates) -> provider => {
+                                let Ok(provider) = provider else {
+                                    let Ok(replacement) = clients.recv() else {
+                                        return;
+                                    };
+                                    break replacement;
+                                };
+                                if quota_tx.send(provider).is_err() {
+                                    return;
+                                }
+                                signal_event_pump(&event_wake);
+                            }
                         }
                     };
                 }
             })
             .ok();
+    }
+
+    fn drain_daemon_settings_sync_events(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut latest = None;
+        while let Ok(settings) = self.daemon_settings_sync_events.try_recv() {
+            latest = Some(settings);
+        }
+        let Some(settings) = latest else {
+            return false;
+        };
+        let providers_changed = self.state.disabled_providers != settings.disabled_providers
+            || self.state.provider_binary_overrides != settings.provider_binary_overrides;
+        self.state.apply_daemon_settings(settings);
+        if providers_changed {
+            self.sync_quota_availability(cx);
+        }
+        true
+    }
+
+    fn drain_daemon_quota_events(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut updated = HashSet::new();
+        while let Ok(provider) = self.daemon_quota_events.try_recv() {
+            updated.insert(provider);
+        }
+        if updated.is_empty() {
+            return false;
+        }
+        let mut reload_chart = false;
+        let selected_session_provider = self.selected_session().map(|session| session.provider);
+        for provider in updated {
+            if !self.provider_enabled(provider) {
+                continue;
+            }
+            if self.active_page == Some(AppPage::Quota) {
+                reload_chart |= self.quota_page.provider == Some(provider)
+                    || self.quota_page.has_observations.get(&provider) != Some(&true);
+            }
+            // Pull the freshly cached snapshot from the daemon (no upstream
+            // probe) if this provider is visible in the composer or Quota page.
+            if (selected_session_provider == Some(provider)
+                || self.quota_page.provider == Some(provider))
+                && !self.plan_usage_pending.contains_key(&provider)
+            {
+                self.refresh_plan_usage_for(provider, false, cx);
+            }
+        }
+        if reload_chart {
+            self.load_quota_history(cx);
+        }
+        self.active_page == Some(AppPage::Quota)
     }
 
     fn drain_task_state_sync_events(&mut self, cx: &mut Context<Self>) -> bool {
@@ -3586,12 +3673,19 @@ impl Launcher {
     pub(super) fn drain_event_pump(&mut self, cx: &mut Context<Self>) -> EventPumpSchedule {
         // `|` on purpose: a busy provider must not starve the other result
         // queues just because its own drain reported a change first.
-        if self.drain_driver_events(cx)
-            | self.drain_provider_probe_events()
+        let drivers_changed = self.drain_driver_events(cx);
+        let providers_changed =
+            self.drain_provider_probe_events() | self.drain_provider_detection_events();
+        if providers_changed {
+            self.sync_quota_availability(cx);
+        }
+        if drivers_changed
+            | providers_changed
             | self.drain_provider_version_events()
-            | self.drain_provider_detection_events()
             | self.drain_computer_permission_events()
-            | self.drain_plan_usage_events()
+            | self.drain_plan_usage_events(cx)
+            | self.drain_daemon_quota_events(cx)
+            | self.drain_daemon_settings_sync_events(cx)
             | self.drain_task_state_sync_events(cx)
         {
             cx.notify();

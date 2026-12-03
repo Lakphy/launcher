@@ -120,6 +120,8 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
   const bootstrapped = useRef(false);
   const unsubscribeLink = useRef<(() => void) | null>(null);
   const unsubscribeTaskState = useRef<(() => void) | null>(null);
+  const unsubscribeSettings = useRef<(() => void) | null>(null);
+  const unsubscribeQuota = useRef<(() => void) | null>(null);
 
   const commitProfiles = useCallback(async (next: DaemonProfile[]) => {
     profilesRef.current = next;
@@ -132,6 +134,10 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
     unsubscribeLink.current = null;
     unsubscribeTaskState.current?.();
     unsubscribeTaskState.current = null;
+    unsubscribeSettings.current?.();
+    unsubscribeSettings.current = null;
+    unsubscribeQuota.current?.();
+    unsubscribeQuota.current = null;
     const current = linkRef.current;
     linkRef.current = null;
     if (updateReactState) setClient(null);
@@ -249,6 +255,22 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
       unsubscribeTaskState.current = next.subscribeTaskState(() => {
         void queryClient.invalidateQueries({
           queryKey: daemonKeys.taskState(profile.id),
+        });
+      });
+      unsubscribeSettings.current = next.subscribeSettingsChanges(() => {
+        void queryClient.invalidateQueries({
+          queryKey: daemonKeys.settings(profile.id),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: daemonKeys.quotaHistoryRoot(profile.id),
+        });
+      });
+      unsubscribeQuota.current = next.subscribeQuotaUpdates((provider) => {
+        void queryClient.invalidateQueries({
+          queryKey: daemonKeys.planUsage(profile.id, provider),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: daemonKeys.quotaHistoryRoot(profile.id),
         });
       });
 

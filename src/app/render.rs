@@ -112,7 +112,7 @@ impl Launcher {
     /// pane islands — which render later, during layout — have to agree with.
     fn settle_panel_slides(&mut self, window: &Window) -> PanelFrame {
         let was_sliding = self.panels_sliding();
-        if self.settings_page.is_some() {
+        if self.active_page.is_some_and(|page| !page.is_dashboard()) {
             // Settings covers the workspace, so there is no edge on screen to
             // move. Retire the slide rather than animate a layout nobody can
             // see; reopening the workspace finds the panels where they belong.
@@ -156,6 +156,24 @@ impl Launcher {
             right_panel_sliding: self.right_panel_slide.is_some(),
             sliding,
         }
+    }
+
+    fn workspace_sidebar(&self, panels: PanelFrame) -> Option<Div> {
+        (panels.sidebar > 0.).then(|| {
+            div()
+                .h_full()
+                .flex_none()
+                .w(px(panels.sidebar))
+                .when(panels.sidebar_sliding, |el| el.overflow_hidden())
+                .child(
+                    self.sidebar_pane.clone().cached(
+                        StyleRefinement::default()
+                            .w(px(panels.sidebar_content))
+                            .h_full()
+                            .flex_none(),
+                    ),
+                )
+        })
     }
 
     /// Width left for the chat column once the panels take theirs — the
@@ -243,7 +261,13 @@ impl Render for Launcher {
         }
         let image_preview = self.render_image_preview(cx);
         let task_switcher = self.render_task_switcher(window, cx);
-        if self.settings_page.is_some() {
+        if let Some(page) = self.active_page {
+            let navigation = if page.is_dashboard() {
+                self.schedule_time_label_wake(cx);
+                self.workspace_sidebar(panels)
+            } else {
+                Some(self.render_settings_sidebar(window, cx))
+            };
             let command_palette = self.render_command_palette(window, cx);
             let commit_dialog = self.render_commit_dialog(cx);
             let goal_dialog = self.render_goal_dialog(window, cx);
@@ -260,7 +284,7 @@ impl Render for Launcher {
                 .on_action(cx.listener(Self::confirm_task_switch_action))
                 .on_action(cx.listener(Self::cancel_task_switch_action))
                 .on_modifiers_changed(cx.listener(Self::task_switcher_modifiers_changed))
-                .child(self.render_settings(window, cx))
+                .child(self.render_page(page, navigation, window, cx))
                 .children(toast)
                 .children(command_palette)
                 .children(commit_dialog)
@@ -329,23 +353,7 @@ impl Render for Launcher {
             // content keeps its full width and is clipped: the sidebar list
             // and the right panel's surfaces never reflow on the way in or
             // out, and their bounds stay put so only the clip moves.
-            .when(panels.sidebar > 0.0, |root| {
-                root.child(
-                    div()
-                        .h_full()
-                        .flex_none()
-                        .w(px(panels.sidebar))
-                        .when(panels.sidebar_sliding, |element| element.overflow_hidden())
-                        .child(
-                            self.sidebar_pane.clone().cached(
-                                StyleRefinement::default()
-                                    .w(px(panels.sidebar_content))
-                                    .h_full()
-                                    .flex_none(),
-                            ),
-                        ),
-                )
-            })
+            .children(self.workspace_sidebar(panels))
             .child(
                 div()
                     .flex_1()
@@ -418,23 +426,6 @@ impl Render for Launcher {
             .into_any_element();
 
         self.render_window_frame(content, window, cx)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unloaded_history_never_renders_the_new_task_prompt() {
-        let mut stored = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
-        stored.detail_loaded = false;
-
-        assert!(!should_render_empty_state(Some(&stored)));
-
-        let draft = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
-        assert!(should_render_empty_state(Some(&draft)));
-        assert!(should_render_empty_state(None));
     }
 }
 
@@ -559,5 +550,22 @@ impl Launcher {
                         .opacity(0.4 + 0.6 * delta)
                 },
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unloaded_history_never_renders_the_new_task_prompt() {
+        let mut stored = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        stored.detail_loaded = false;
+
+        assert!(!should_render_empty_state(Some(&stored)));
+
+        let draft = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        assert!(should_render_empty_state(Some(&draft)));
+        assert!(should_render_empty_state(None));
     }
 }

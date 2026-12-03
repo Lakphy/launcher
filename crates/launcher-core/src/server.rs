@@ -59,7 +59,15 @@ pub struct ServerOptions {
     /// shutdown control message. Service-managed daemons keep running when an
     /// authenticated client disconnects.
     pub allow_shutdown: bool,
+    /// Enable the daemon's periodic background quota collector. Real daemon
+    /// processes turn this on; unit tests leave it off so they never probe
+    /// real provider accounts or keychains.
+    pub enable_background_quota: bool,
 }
+
+/// Callback given to a [`Backend`] so daemon-side quota updates (scheduler,
+/// manual probes, or live driver notifications) can fan out to all clients.
+pub type QuotaNotifier = Arc<dyn Fn(ProviderKind) + Send + Sync>;
 
 struct ConnectionPermit(Arc<AtomicUsize>);
 
@@ -71,6 +79,16 @@ impl Drop for ConnectionPermit {
 
 pub trait Backend: Send + Sync + 'static {
     fn handle(&self, request: Request, events: EventSink) -> anyhow::Result<ResponsePayload>;
+
+    /// Register the server's quota broadcast callback and optionally start the
+    /// daemon-owned background quota collector until `shutdown` is signalled.
+    fn start_background_tasks(
+        &self,
+        _notify_quota: QuotaNotifier,
+        _shutdown: Arc<AtomicBool>,
+        _enable_quota_scheduler: bool,
+    ) {
+    }
 
     fn shutdown(&self) {}
 }
@@ -119,6 +137,7 @@ impl Subscriber {
 struct HubState {
     next_subscriber_id: u64,
     task_state_revision: u64,
+    settings_revision: u64,
     subscribers: HashMap<u64, Subscriber>,
     active_runtimes: HashMap<Uuid, Uuid>,
     next_sequences: HashMap<(Uuid, Uuid), u64>,
@@ -337,6 +356,20 @@ impl Hub {
     fn task_state_changed(&self, source_subscriber_id: u64) {
         let mut state = self.state.lock();
         Self::broadcast_task_state_changed(&mut state, source_subscriber_id);
+    }
+
+    fn settings_changed(&self, source_subscriber_id: u64) {
+        let mut state = self.state.lock();
+        state.settings_revision = state.settings_revision.saturating_add(1);
+        let message = ServerMessage::SettingsChanged {
+            revision: state.settings_revision,
+        };
+        Self::broadcast(&mut state, &message, Some(source_subscriber_id));
+    }
+
+    fn quota_updated(&self, provider: ProviderKind) {
+        let mut state = self.state.lock();
+        Self::broadcast(&mut state, &ServerMessage::QuotaUpdated { provider }, None);
     }
 
     fn replace_task_catalog(&self, projects: &[Project], sessions: &[AgentSession]) {
@@ -559,6 +592,15 @@ pub fn serve(
         .set_nonblocking(true)
         .context("could not configure Launcher daemon listener")?;
     let hub = Arc::new(Hub::default());
+    let notify_hub = hub.clone();
+    let notify_quota: QuotaNotifier = Arc::new(move |provider| {
+        notify_hub.quota_updated(provider);
+    });
+    backend.start_background_tasks(
+        notify_quota,
+        shutdown.clone(),
+        options.enable_background_quota,
+    );
     let dispatcher = Arc::new(RequestDispatcher::new(backend.clone(), hub.clone()));
     let options = Arc::new(options);
     let active_connections = Arc::new(AtomicUsize::new(0));
@@ -951,6 +993,7 @@ fn handle_request(
     let session_id = request.session_id;
     let runtime_id = request.runtime_id;
     let task_catalog_action = task_catalog_action(&request.command);
+    let updates_settings = matches!(&request.command, Command::UpdateSettings { .. });
     let starts_runtime = matches!(
         &request.command,
         Command::Start { .. } | Command::OpenTerminal { .. }
@@ -997,6 +1040,9 @@ fn handle_request(
                 hub.task_state_changed(source_subscriber_id);
             }
             _ => {}
+        }
+        if updates_settings && matches!(&outcome, ResponseOutcome::Ok { .. }) {
+            hub.settings_changed(source_subscriber_id);
         }
     }
     if !notification {
@@ -1207,6 +1253,32 @@ mod tests {
     }
 
     #[test]
+    fn hub_broadcasts_settings_and_quota_updates() {
+        let hub = Hub::default();
+        let (source_tx, source_rx) = unbounded();
+        let source_id = hub.subscribe(&[], Subscriber::new(source_tx).0);
+        let (observer_tx, observer_rx) = unbounded();
+        hub.subscribe(&[], Subscriber::new(observer_tx).0);
+
+        hub.settings_changed(source_id);
+        assert!(source_rx.try_recv().is_err());
+        assert!(matches!(
+            observer_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(ServerMessage::SettingsChanged { revision: 1 })
+        ));
+
+        hub.quota_updated(ProviderKind::Codex);
+        for rx in [&source_rx, &observer_rx] {
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(1)),
+                Ok(ServerMessage::QuotaUpdated {
+                    provider: ProviderKind::Codex
+                })
+            ));
+        }
+    }
+
+    #[test]
     fn websocket_task_state_changes_reach_another_client() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -1320,6 +1392,75 @@ mod tests {
 
         source.shutdown();
         server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disabled_quota_commands_skip_probes_and_preserve_history_for_reenable() {
+        let root = std::env::temp_dir().join(format!("launcher-quota-toggle-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("app.db");
+        let provider = ProviderKind::Grok;
+        let backend = LauncherBackend::new(
+            DaemonSettingsStore::open(root.join("settings.json")).unwrap(),
+            StateStore::daemon(db.clone()),
+        )
+        .unwrap();
+        let hub = Arc::new(Hub::default());
+        let request = |command| {
+            backend
+                .handle(
+                    Request {
+                        request_id: Uuid::new_v4(),
+                        session_id: Uuid::nil(),
+                        runtime_id: Uuid::nil(),
+                        command,
+                    },
+                    hub.event_sink(Uuid::nil(), Uuid::nil()),
+                )
+                .unwrap()
+        };
+        let toggle = |enabled: bool| {
+            let mut settings = DaemonSettings::default();
+            if !enabled {
+                settings.disabled_providers.push(provider);
+            }
+            request(Command::UpdateSettings { settings });
+        };
+        let samples = || match request(Command::LoadQuotaHistory { provider }) {
+            ResponsePayload::QuotaHistory { samples, .. } => samples,
+            other => panic!("unexpected history response: {other:?}"),
+        };
+        toggle(false);
+        assert!(matches!(
+            request(Command::FetchPlanUsage {
+                provider,
+                cli_version: None,
+                binary_override: Some(root.join("missing-cli").to_string_lossy().into_owned()),
+                force: false,
+            }),
+            ResponsePayload::PlanUsage { usage: None }
+        ));
+        assert!(samples().is_empty());
+        assert!(!root.join("quota-history.db").exists());
+        toggle(true);
+        crate::quota_history::record(
+            &db,
+            provider,
+            Some(&crate::usage::PlanUsage {
+                banked_resets: Vec::new(),
+                plan_label: None,
+                windows: vec![],
+                balances: vec![],
+            }),
+        )
+        .unwrap();
+        toggle(false);
+        assert!(samples().is_empty());
+        toggle(true);
+        assert_eq!(samples().len(), 1);
+        drop(backend);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

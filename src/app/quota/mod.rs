@@ -1,0 +1,873 @@
+//! Account limits and the daemon's observed history. History preparation and
+//! I/O happen on a worker; the canvas shares one prepared history across all series.
+mod model;
+mod plot;
+
+use super::*;
+use crate::usage::{QuotaSample, reset_label};
+
+use self::model::{
+    QuotaAnchor, QuotaRange, QuotaView, format_local_datetime, local_stamp, ordered_quota_tabs,
+    parse_custom_range, quota_tab_target,
+};
+use self::plot::{QuotaPlot, series_color, series_key};
+
+pub(super) struct QuotaPage {
+    pub provider: Option<ProviderKind>,
+    manual_provider: Option<ProviderKind>,
+    // Missing entries have not been checked yet.
+    pub(super) has_observations: HashMap<ProviderKind, bool>,
+    range: QuotaRange,
+    range_editor: Option<RangeEditor>,
+    samples: Option<Arc<[QuotaSample]>>,
+    history: Option<QuotaView>,
+    error: Option<String>,
+    generation: u64,
+    refresh_focus: FocusHandle,
+    tab_focus: Vec<FocusHandle>,
+}
+
+impl QuotaPage {
+    pub fn new(cx: &mut Context<Launcher>) -> Self {
+        Self {
+            provider: None,
+            manual_provider: None,
+            has_observations: HashMap::new(),
+            range: QuotaRange::Week,
+            range_editor: None,
+            samples: None,
+            history: None,
+            error: None,
+            generation: 0,
+            refresh_focus: cx.focus_handle(),
+            tab_focus: ProviderKind::ALL
+                .iter()
+                .map(|_| cx.focus_handle())
+                .collect(),
+        }
+    }
+}
+
+struct RangeEditor {
+    start: Entity<TextInput>,
+    end: Entity<TextInput>,
+    invalid: bool,
+}
+
+impl Launcher {
+    fn enabled_quota_tabs(&self) -> impl Iterator<Item = (usize, ProviderKind)> + '_ {
+        ordered_quota_tabs(&self.quota_page.has_observations)
+            .filter(|(_, p)| self.provider_enabled(*p))
+    }
+
+    pub(super) fn open_quota_history(&mut self, cx: &mut Context<Self>) {
+        self.quota_page.manual_provider = None;
+        self.load_quota_history(cx);
+    }
+
+    fn update_quota_selection(&mut self) -> bool {
+        self.quota_page.manual_provider = self
+            .quota_page
+            .manual_provider
+            .filter(|p| self.provider_enabled(*p));
+        let selected = self
+            .quota_page
+            .manual_provider
+            .or_else(|| self.enabled_quota_tabs().next().map(|(_, p)| p));
+        if self.quota_page.provider == selected {
+            return false;
+        }
+        self.quota_page.provider = selected;
+        self.quota_page.generation += 1;
+        self.quota_page.samples = None;
+        self.quota_page.history = None;
+        self.quota_page.error = None;
+        true
+    }
+
+    pub(super) fn sync_quota_selection(&mut self, cx: &mut Context<Self>) {
+        if self.update_quota_selection() && self.active_page == Some(AppPage::Quota) {
+            self.load_quota_history(cx);
+        }
+    }
+
+    pub(super) fn load_quota_history(&mut self, cx: &mut Context<Self>) {
+        self.update_quota_selection();
+        let Some(provider) = self.quota_page.provider else {
+            return;
+        };
+        self.quota_page.generation += 1;
+        let generation = self.quota_page.generation;
+        let daemon = self.daemon.client();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match daemon.request(
+                        Uuid::nil(),
+                        Uuid::nil(),
+                        launcher_client::Command::LoadQuotaHistory { provider },
+                    )? {
+                        launcher_client::ResponsePayload::QuotaHistory {
+                            samples,
+                            providers_with_data,
+                        } => {
+                            let availability = match providers_with_data {
+                                Some(providers) => ProviderKind::ALL
+                                    .into_iter()
+                                    .map(|kind| (kind, providers.contains(&kind)))
+                                    .collect::<Vec<_>>(),
+                                // Older daemons only return the selected provider's samples.
+                                None => vec![(
+                                    provider,
+                                    samples.iter().any(|s| {
+                                        s.usage
+                                            .as_ref()
+                                            .is_some_and(crate::usage::PlanUsage::has_quota)
+                                    }),
+                                )],
+                            };
+                            Ok((Arc::<[QuotaSample]>::from(samples), availability))
+                        }
+                        _ => anyhow::bail!("unexpected quota history response"),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.quota_page.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok((samples, availability)) => {
+                        this.quota_page.has_observations.extend(availability);
+                        // Mirror the latest persisted snapshot into `plan_usage`
+                        // if we have not fetched this provider live yet.
+                        if !this.plan_usage.contains_key(&provider)
+                            && let Some(latest) =
+                                samples.iter().rev().find_map(|s| s.usage.clone())
+                        {
+                            this.plan_usage.insert(provider, latest);
+                        }
+                        this.quota_page.samples = Some(samples);
+                        this.quota_page.error = None;
+                        this.sync_quota_selection(cx);
+                        if this.quota_page.provider == Some(provider) {
+                            this.prepare_quota_view(cx);
+                        }
+                    }
+                    Err(e) => this.quota_page.error = Some(e.to_string()),
+                }
+                if this.active_page == Some(AppPage::Quota) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn prepare_quota_view(&self, cx: &mut Context<Self>) {
+        let (Some(provider), Some(samples)) =
+            (self.quota_page.provider, self.quota_page.samples.clone())
+        else {
+            return;
+        };
+        let range = self.quota_page.range;
+        cx.spawn(async move |this, cx| {
+            let (samples, view) = cx
+                .background_executor()
+                .spawn(async move {
+                    let view = range.prepare(
+                        &samples,
+                        usage_meter::poll_interval(provider),
+                        Utc::now().timestamp(),
+                    );
+                    (samples, view)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.quota_page.range == range
+                    && this
+                        .quota_page
+                        .samples
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &samples))
+                {
+                    this.quota_page.history = Some(view);
+                    if this.active_page == Some(AppPage::Quota) {
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn set_quota_range(&mut self, range: QuotaRange, cx: &mut Context<Self>) {
+        self.quota_page.range_editor = None;
+        if self.quota_page.range != range {
+            self.quota_page.range = range;
+            self.quota_page.history = None;
+            self.prepare_quota_view(cx);
+        }
+        cx.notify();
+    }
+
+    fn edit_quota_range(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (from, until) = self.quota_page.range.bounds(Utc::now().timestamp());
+        let mut field = |at| {
+            cx.new(|cx| {
+                let mut input = TextInput::new(window, cx);
+                input.set_content(format_local_datetime(at, "%Y-%m-%d %H:%M"), cx);
+                input
+            })
+        };
+        let start = field(from);
+        let end = field(until);
+        for field in [&start, &end] {
+            cx.subscribe(field, |this, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Submit(_)) {
+                    this.apply_quota_range(cx);
+                }
+            })
+            .detach();
+        }
+        let focus = start.read(cx).focus();
+        self.quota_page.range_editor = Some(RangeEditor {
+            start,
+            end,
+            invalid: false,
+        });
+        window.on_next_frame(move |window, cx| window.focus(&focus, cx));
+        cx.notify();
+    }
+
+    fn apply_quota_range(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.quota_page.range_editor else {
+            return;
+        };
+        if let Some(range) = parse_custom_range(
+            editor.start.read(cx).content(),
+            editor.end.read(cx).content(),
+        ) {
+            self.set_quota_range(range, cx);
+        } else {
+            editor.invalid = true;
+            cx.notify();
+        }
+    }
+
+    fn select_quota_provider(&mut self, provider: ProviderKind, cx: &mut Context<Self>) {
+        if !self.provider_enabled(provider) {
+            return;
+        }
+        self.quota_page.manual_provider = Some(provider);
+        self.sync_quota_selection(cx);
+        if !self.plan_usage.contains_key(&provider)
+            && !self.plan_usage_unconfigured.contains(&provider)
+            && !self.plan_usage_pending.contains_key(&provider)
+        {
+            self.refresh_plan_usage_for(provider, false, cx);
+        }
+        cx.notify();
+    }
+
+    fn refresh_quotas(&mut self, cx: &mut Context<Self>) {
+        // Trigger a forced refresh for every enabled provider that is not
+        // already in flight, so one slow CLI probe never blocks refreshing
+        // the rest. History reloads when daemon updates or responses land.
+        let mut started = false;
+        if let Some(selected) = self.quota_page.provider
+            && self.provider_enabled(selected)
+            && !self.plan_usage_pending.contains_key(&selected)
+        {
+            self.refresh_plan_usage_for(selected, true, cx);
+            started = true;
+        }
+        for provider in ProviderKind::ALL {
+            if Some(provider) == self.quota_page.provider {
+                continue;
+            }
+            if self.provider_enabled(provider) && !self.plan_usage_pending.contains_key(&provider) {
+                self.refresh_plan_usage_for(provider, true, cx);
+                started = true;
+            }
+        }
+        if started {
+            cx.notify();
+        }
+    }
+
+    fn quota_status(&self, provider: ProviderKind) -> Option<String> {
+        if self.plan_usage_error.contains_key(&provider) {
+            return Some(tr!("quota.failed"));
+        }
+        if self.plan_usage_unconfigured.contains(&provider) {
+            return Some(match provider {
+                ProviderKind::OpenCode => tr!("quota.no_go"),
+                ProviderKind::Pi => tr!("quota.no_pi"),
+                ProviderKind::Fx => tr!("quota.no_fx"),
+                ProviderKind::DeepSeek => tr!("quota.no_deepseek"),
+                _ => tr!("quota.no_account"),
+            });
+        }
+        match self.plan_usage.get(&provider) {
+            None => Some(tr!("quota.waiting")),
+            Some(plan) if !plan.has_quota() => Some(tr!("quota.no_values")),
+            Some(_) => None,
+        }
+    }
+
+    pub(super) fn render_quota_settings(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::current(cx);
+        let Some(provider) = self
+            .quota_page
+            .provider
+            .filter(|p| self.provider_enabled(*p))
+        else {
+            let message = if self.provider_detection_checked_at.is_none()
+                && self.provider_detection_remaining > 0
+            {
+                tr!("common.checking")
+            } else {
+                tr!("models.no_providers_description")
+            };
+            return div()
+                .mt(px(16.))
+                .text_size(sp(13.))
+                .text_color(theme.text_secondary)
+                .child(message)
+                .into_any_element();
+        };
+        let mut tabs = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(4.))
+            .pb(px(10.))
+            .border_b_1()
+            .border_color(theme.border);
+        let fade = if theme.is_dark { 0.65 } else { 0.30 };
+        let muted_label = theme
+            .text_secondary
+            .blend(theme.text_tertiary.opacity(fade));
+        for (index, agent) in self.enabled_quota_tabs() {
+            let selected = agent == provider;
+            let no_data = self.quota_page.has_observations.get(&agent) == Some(&false);
+            let mark_color = if no_data {
+                theme.text_tertiary
+            } else {
+                provider_color(&theme, agent)
+            };
+            tabs = tabs.child(
+                div()
+                    .id(("quota-agent", index))
+                    .track_focus(&self.quota_page.tab_focus[index])
+                    .tab_index(0)
+                    .tab_stop(selected)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(32.))
+                    .px(px(9.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.surface)
+                    .cursor_pointer()
+                    .text_size(sp(12.5))
+                    .text_color(match (no_data, selected) {
+                        (true, false) => muted_label,
+                        (false, true) => theme.text,
+                        _ => theme.text_secondary,
+                    })
+                    .when(selected, |el| {
+                        el.bg(theme.overlay).border_color(theme.border_strong)
+                    })
+                    .hover(|el| {
+                        let style = el.bg(theme.overlay);
+                        if no_data {
+                            style.text_color(theme.text_secondary)
+                        } else {
+                            style
+                        }
+                    })
+                    .focus_visible(|el| el.border_color(theme.gauge))
+                    .child(provider_mark(agent, 15., mark_color))
+                    .child(agent.short_name())
+                    .when(no_data, |el| el.child("–"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.quota_page.tab_focus[index], cx);
+                        this.select_quota_provider(agent, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+                        if e.keystroke.modifiers.modified() {
+                            return;
+                        }
+                        let tabs: Vec<_> = this.enabled_quota_tabs().collect();
+                        let Some((next, provider)) =
+                            quota_tab_target(&tabs, agent, &e.keystroke.key)
+                        else {
+                            return;
+                        };
+                        window.focus(&this.quota_page.tab_focus[next], cx);
+                        this.select_quota_provider(provider, cx);
+                        cx.stop_propagation();
+                    })),
+            );
+        }
+        let selected_pending = self.plan_usage_pending.contains_key(&provider);
+        let refresh = div()
+            .id("quota-refresh")
+            .track_focus(&self.quota_page.refresh_focus)
+            .tab_index(0)
+            .tab_stop(true)
+            .border_1()
+            .border_color(theme.border_strong)
+            .rounded(px(6.))
+            .px(px(10.))
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .focus_visible(|s| s.border_color(theme.accent))
+            .hover(|s| s.bg(theme.overlay))
+            .child(icon("icons/rotate-cw.svg", 13., theme.text_secondary))
+            .child(if selected_pending {
+                tr!("quota.refreshing")
+            } else {
+                tr!("common.refresh")
+            })
+            .on_click(cx.listener(|s, _, _, cx| s.refresh_quotas(cx)))
+            .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
+                if activation_key(e) {
+                    s.refresh_quotas(cx);
+                    cx.stop_propagation();
+                }
+            }));
+        let selected = self.quota_page.range;
+        let weak = cx.entity().downgrade();
+        let handle = self.menu_handle("quota-range", cx);
+        let range_menu = dropdown_menu(
+            MenuChip::new("quota-range")
+                .label(selected.label())
+                .outlined()
+                .height(px(28.))
+                .background(theme.surface)
+                .selected(handle.is_open())
+                .w(px(138.))
+                .justify_between(),
+            "quota-range-menu",
+            &handle,
+            MenuAlign::BelowRight,
+            move |_| {
+                let mut items: Vec<_> = QuotaRange::CHOICES
+                    .into_iter()
+                    .map(|range| {
+                        let weak = weak.clone();
+                        MenuItem::new(range.label(), move |_, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.set_quota_range(range, cx);
+                            });
+                        })
+                        .selected(range == selected)
+                    })
+                    .collect();
+                let weak = weak.clone();
+                items.push(
+                    MenuItem::new(tr!("quota.custom_range"), move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.edit_quota_range(window, cx));
+                    })
+                    .selected(matches!(selected, QuotaRange::Custom { .. })),
+                );
+                items
+            },
+        );
+        let plan_label = self
+            .plan_usage
+            .get(&provider)
+            .and_then(|p| p.plan_label.as_ref());
+        let title = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(sp(17.))
+                    .text_color(theme.text)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(provider.display_name()),
+            )
+            .children(plan_label.map(|label| div().text_size(sp(12.)).child(label.clone())));
+        let chart_height = (f32::from(window.viewport_size().height) * 0.44).clamp(265., 480.);
+        let mut page = div()
+            .tab_group()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .mt(px(12.))
+            .text_size(sp(12.5))
+            .text_color(theme.text_secondary)
+            .child(tabs)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(title)
+                    .child(range_menu)
+                    .child(refresh),
+            );
+        if let Some(editor) = &self.quota_page.range_editor {
+            let field = |id: &'static str, label: String, input: &Entity<TextInput>| {
+                div().flex().flex_col().gap(px(3.)).child(label).child(
+                    div()
+                        .id(id)
+                        .track_focus(&input.read(cx).focus())
+                        .tab_index(0)
+                        .tab_stop(true)
+                        .focus_visible(|s| s.border_color(theme.accent))
+                        .w(px(160.))
+                        .h(px(28.))
+                        .px(px(5.))
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .rounded(px(5.))
+                        .text_color(theme.text)
+                        .child(input.clone()),
+                )
+            };
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_end()
+                    .gap(px(10.))
+                    .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                        if e.keystroke.key == "escape" {
+                            this.quota_page.range_editor = None;
+                            window.focus(
+                                this.menu_handle("quota-range", cx).trigger_focus_handle(),
+                                cx,
+                            );
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(field(
+                        "quota-start",
+                        tr!("quota.range_start"),
+                        &editor.start,
+                    ))
+                    .child(field("quota-end", tr!("quota.range_end"), &editor.end))
+                    .child(
+                        div()
+                            .id("quota-apply")
+                            .tab_index(0)
+                            .tab_stop(true)
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(theme.border_strong)
+                            .focus_visible(|s| s.border_color(theme.accent))
+                            .hover(|s| s.bg(theme.overlay))
+                            .flex()
+                            .items_center()
+                            .child(tr!("quota.apply"))
+                            .on_click(cx.listener(|this, _, _, cx| this.apply_quota_range(cx)))
+                            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                                if activation_key(e) {
+                                    this.apply_quota_range(cx);
+                                    cx.stop_propagation();
+                                }
+                            })),
+                    ),
+            );
+            if editor.invalid {
+                page = page.child(
+                    div()
+                        .text_color(theme.warning)
+                        .child(tr!("quota.invalid_range")),
+                );
+            }
+        } else if let QuotaRange::Custom { start, end } = selected {
+            page = page.child(format!(
+                "{} – {}",
+                format_local_datetime(start, "%Y-%m-%d %H:%M"),
+                format_local_datetime(end, "%Y-%m-%d %H:%M")
+            ));
+        }
+        // Account state can change while older observations are still available.
+        if let Some(status) = self.quota_status(provider) {
+            page = page.child(status);
+        }
+        for error in [
+            self.plan_usage_error.get(&provider),
+            self.quota_page.error.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            page = page.child(div().text_color(theme.warning).child(error.clone()));
+        }
+        if let Some(view) = &self.quota_page.history {
+            let history = &view.history;
+            let now = Utc::now().timestamp();
+            if !history.observations.is_empty() {
+                let mut legend = div().flex().flex_wrap().gap_x(px(24.)).gap_y(px(12.));
+                for series in &history.series {
+                    let latest = series.points.last().expect("series has readings");
+                    let mut stamp = tr!("quota.measured", time = local_stamp(latest.at));
+                    if let Some(reset) = series.reset.filter(|t| *t > now) {
+                        stamp.push_str(" · ");
+                        stamp.push_str(&reset_label(reset, now));
+                    }
+                    let style = series.style_index;
+                    let ink = series_color(style, theme);
+                    legend = legend.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .child(series_key(style, ink))
+                                    .child(series.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(sp(21.))
+                                    .text_color(theme.text)
+                                    .child(series.formatted(latest.value)),
+                            )
+                            .child(div().text_size(sp(11.)).child(stamp)),
+                    );
+                }
+                page = page.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .bg(theme.composer)
+                        .border_1()
+                        .border_color(theme.border)
+                        .rounded(px(12.))
+                        .px(px(18.))
+                        .py(px(16.))
+                        .child(legend.pb(px(14.)).border_b_1().border_color(theme.border))
+                        .child(QuotaPlot {
+                            history: Arc::clone(history),
+                            ticks: view.ticks.clone(),
+                            start: view.start,
+                            end: view.end,
+                            height: chart_height,
+                            theme,
+                            provider,
+                        })
+                        .child(
+                            div()
+                                .mt(px(10.))
+                                .text_size(sp(11.))
+                                .text_color(theme.text_secondary)
+                                .child(tr!("quota.legend")),
+                        ),
+                );
+            } else if let Some(anchor) = &view.anchor {
+                page = page.child(render_anchor_card(anchor, now, theme));
+            } else if view.resets.as_ref().is_none_or(|(_, r)| r.is_empty()) {
+                page = page.child(tr!("quota.empty"));
+            }
+            if let Some((at, resets)) = &view.resets {
+                for reset in resets {
+                    page = page.child(render_banked_resets_block(*at, reset, theme));
+                }
+            }
+        } else if self.quota_page.error.is_none() {
+            page = page.child(tr!("quota.loading"));
+        }
+        page.child(div().text_size(sp(11.5)).child(tr!("quota.cadence")))
+            .into_any_element()
+    }
+}
+
+fn render_anchor_card(anchor: &QuotaAnchor, now: i64, theme: Theme) -> impl IntoElement {
+    let mut metrics = div().flex().flex_wrap().gap_x(px(24.)).gap_y(px(12.));
+    let mut style = 0usize;
+    for lane in &anchor.usage.windows {
+        let ink = series_color(style, theme);
+        let remaining = (100. - lane.percent).clamp(0., 100.);
+        let subtitle = lane
+            .resets_at
+            .filter(|t| *t > now)
+            .map(|reset| reset_label(reset, now));
+        metrics = metrics.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(series_key(style, ink))
+                        .child(lane.display_label()),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(sp(21.))
+                        .text_color(theme.text)
+                        .child(format!("{remaining:.0}%")),
+                )
+                .children(subtitle.map(|s| div().text_size(sp(11.)).child(s))),
+        );
+        style += 1;
+    }
+    for balance in &anchor.usage.balances {
+        let ink = series_color(style, theme);
+        metrics = metrics.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(series_key(style, ink))
+                        .child(balance.display_label()),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(sp(21.))
+                        .text_color(theme.text)
+                        .child(format!("{:.2} {}", balance.remaining, balance.display_unit())),
+                ),
+        );
+        style += 1;
+    }
+    let mut card = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .bg(theme.composer)
+        .border_1()
+        .border_color(theme.border)
+        .rounded(px(12.))
+        .px(px(18.))
+        .py(px(16.))
+        .child(div().text_size(sp(12.)).child(tr!(
+            "quota.last_observed",
+            time = format_local_datetime(anchor.at, "%Y-%m-%d %H:%M")
+        )));
+    if !anchor.usage.windows.is_empty() || !anchor.usage.balances.is_empty() {
+        card = card.child(metrics);
+    }
+    for reset in &anchor.usage.banked_resets {
+        card = card.child(render_banked_resets_block(anchor.at, reset, theme));
+    }
+    card
+}
+
+fn render_banked_resets_block(
+    at: i64,
+    reset: &crate::usage::BankedResets,
+    theme: Theme,
+) -> impl IntoElement {
+    let mut block = div().flex().flex_col().gap(px(8.)).child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child(tr!(
+                        "quota.banked",
+                        provider = reset.source,
+                        count = reset.count
+                    )),
+            )
+            .children(reset.usable_now.map(|n| tr!("quota.usable_now", count = n)))
+            .child(tr!("quota.measured", time = local_stamp(at))),
+    );
+    if reset.count > 0 {
+        let mut details = div().flex().flex_col().gap(px(8.));
+        for grant in &reset.grants {
+            details = details.child(reset_grant_row(grant, theme));
+        }
+        let listed = reset.grants.iter().map(|g| u64::from(g.count)).sum::<u64>();
+        if listed < u64::from(reset.count) {
+            details = details.child(tr!(
+                "quota.grants_missing",
+                count = u64::from(reset.count) - listed
+            ));
+        }
+        block = block.child(details);
+    }
+    block
+}
+
+fn reset_grant_row(grant: &crate::usage::ResetGrant, theme: Theme) -> impl IntoElement {
+    let stamp = |at| {
+        let formatted = format_local_datetime(at, "%Y-%m-%d %H:%M");
+        (!formatted.is_empty()).then_some(formatted)
+    };
+    let name = grant
+        .title
+        .clone()
+        .unwrap_or_else(|| tr!("quota.reset_grant"));
+    let mut dates = div().flex().flex_wrap().gap_x(px(16.)).gap_y(px(3.));
+    if let Some(at) = grant.granted_at.and_then(stamp) {
+        dates = dates.child(tr!("quota.granted_at", time = at));
+    }
+    if let Some(at) = grant.starts_at.and_then(stamp) {
+        dates = dates.child(tr!("quota.starts_at", time = at));
+    }
+    dates = dates.child(match grant.expires_at.and_then(stamp) {
+        Some(at) => tr!("quota.expires_at", time = at),
+        None => tr!("quota.expiry_unspecified"),
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .border_l_1()
+        .border_color(theme.border_strong)
+        .pl(px(10.))
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text)
+                .child(if grant.count > 1 {
+                    format!("{name} × {}", grant.count)
+                } else {
+                    name
+                }),
+        )
+        .children(grant.description.clone())
+        .child(dates)
+}
+
+fn activation_key(e: &KeyDownEvent) -> bool {
+    !e.keystroke.modifiers.modified() && matches!(e.keystroke.key.as_str(), "enter" | "space")
+}

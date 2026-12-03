@@ -2,13 +2,12 @@
 //! generation. Every entry point performs process I/O and must run on the
 //! background executor; render code consumes only the returned snapshots.
 
+use crate::command_env::{CapturedOutput, run_capture};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
 use uuid::Uuid;
@@ -18,10 +17,7 @@ pub use launcher_protocol::git::{AgentInvocation, CommitSnapshot as Snapshot};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const AGENT_TIMEOUT: Duration = Duration::from_secs(180);
-const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(40);
 const MAX_DIFF_BYTES: usize = 96 * 1024;
-const MAX_STDOUT_BYTES: usize = 1024 * 1024;
-const MAX_STDERR_BYTES: usize = 256 * 1024;
 const MAX_ERROR_CHARS: usize = 4_000;
 
 // A commit subject is a fixed classification over a diff that is already in the
@@ -35,12 +31,6 @@ const CODEX_COMMIT_MODEL: &str = "gpt-5.6-luna";
 // `none` is the floor: `minimal` is rejected by the API for this model with
 // `unsupported_value`, listing `none` as the lowest it accepts.
 const CODEX_COMMIT_EFFORT: &str = r#"model_reasoning_effort="none""#;
-
-struct CapturedOutput {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
 
 pub fn inspect(cwd: &Path) -> anyhow::Result<Snapshot> {
     ensure_repository(cwd)?;
@@ -708,64 +698,6 @@ fn git_capture(cwd: &Path, args: &[&str]) -> anyhow::Result<CapturedOutput> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true");
     run_capture(&mut command, GIT_TIMEOUT)
-}
-
-fn run_capture(command: &mut Command, timeout: Duration) -> anyhow::Result<CapturedOutput> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        // Agent CLIs can start helpers. Give the invocation its own group so
-        // a timeout does not leave those descendants running in the workspace.
-        command.process_group(0);
-    }
-    let command = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = crate::command_env::spawn(command).context("could not start process")?;
-    let stdout = child.stdout.take().context("process stdout unavailable")?;
-    let stderr = child.stderr.take().context("process stderr unavailable")?;
-    let stdout_reader = thread::spawn(move || read_bounded(stdout, MAX_STDOUT_BYTES));
-    let stderr_reader = thread::spawn(move || read_bounded(stderr, MAX_STDERR_BYTES));
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait().context("could not wait for process")? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
-            bail!("process timed out after {} seconds", timeout.as_secs());
-        }
-        thread::sleep(PROCESS_POLL_INTERVAL);
-    };
-    Ok(CapturedOutput {
-        status,
-        stdout: stdout_reader.join().unwrap_or_default(),
-        stderr: stderr_reader.join().unwrap_or_default(),
-    })
-}
-
-fn read_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
-    let mut kept = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        let Ok(read) = reader.read(&mut chunk) else {
-            break;
-        };
-        if read == 0 {
-            break;
-        }
-        let remaining = limit.saturating_sub(kept.len());
-        kept.extend_from_slice(&chunk[..read.min(remaining)]);
-    }
-    kept
 }
 
 fn command_error(output: &CapturedOutput) -> String {

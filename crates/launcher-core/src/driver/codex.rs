@@ -2071,18 +2071,25 @@ fn codex_plan_usage(snapshot: Option<&Value>) -> Option<crate::usage::PlanUsage>
         let Some(percent) = window.get("usedPercent").and_then(Value::as_f64) else {
             continue;
         };
-        windows.push(crate::usage::PlanWindow {
-            label: crate::usage::window_label_from_minutes(
-                window.get("windowDurationMins").and_then(Value::as_i64),
-            ),
-            percent: percent.clamp(0.0, 100.0),
-            resets_at: window.get("resetsAt").and_then(Value::as_i64),
-        });
+        let minutes = window.get("windowDurationMins").and_then(Value::as_i64);
+        windows.push(crate::usage::PlanWindow::with_label_kind(
+            crate::usage::PlanWindow::codex_id(key, minutes, None),
+            crate::usage::PlanWindowLabel::Period {
+                period: crate::usage::PlanWindowPeriod::from_minutes(minutes),
+                scope: None,
+                prefix: None,
+            },
+            percent,
+            window.get("resetsAt").and_then(Value::as_i64),
+        ));
     }
-    if windows.is_empty() {
+    let credit = crate::usage::codex_credit_balance(&snapshot["credits"]);
+    if windows.is_empty() && credit.is_none() {
         return None;
     }
     Some(crate::usage::PlanUsage {
+        banked_resets: Vec::new(),
+        balances: credit.into_iter().collect(),
         plan_label: crate::usage::openai_plan_label(
             snapshot.get("planType").and_then(Value::as_str),
         ),
@@ -3801,11 +3808,13 @@ mod tests {
         // Shape from the app-server protocol schema (v2): RateLimitSnapshot.
         let snapshot = json!({
             "planType": "plus",
+            "credits": {"hasCredits": true, "unlimited": false, "balance": "3.25"},
             "primary": {"usedPercent": 37, "windowDurationMins": 300, "resetsAt": 1_800_000_000},
             "secondary": {"usedPercent": 8, "windowDurationMins": 10080, "resetsAt": 1_800_500_000}
         });
 
         let plan = codex_plan_usage(Some(&snapshot)).expect("both windows should map");
+        assert_eq!(plan.balances, [crate::usage::PlanBalance::credits(3.25)]);
         assert_eq!(plan.plan_label.as_deref(), Some("Plus"));
         assert_eq!(
             plan.windows

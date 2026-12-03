@@ -1,16 +1,24 @@
 //! Daemon-owned, user-editable configuration.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use launcher_protocol::model::ProviderKind;
 pub use launcher_protocol::settings::DaemonSettings;
 use parking_lot::Mutex;
 use uuid::Uuid;
 
 pub struct DaemonSettingsStore {
     path: PathBuf,
-    settings: Mutex<DaemonSettings>,
+    settings: Mutex<StoredSettings>,
+}
+
+struct StoredSettings {
+    document: DaemonSettings,
+    // Changes to unrelated preferences must not invalidate a running probe.
+    provider_revisions: HashMap<ProviderKind, u64>,
 }
 
 impl DaemonSettingsStore {
@@ -65,19 +73,42 @@ impl DaemonSettingsStore {
         }
         Ok(Self {
             path,
-            settings: Mutex::new(settings),
+            settings: Mutex::new(StoredSettings {
+                document: settings,
+                provider_revisions: HashMap::new(),
+            }),
         })
     }
 
     pub fn get(&self) -> DaemonSettings {
-        self.settings.lock().clone()
+        self.settings.lock().document.clone()
+    }
+
+    pub fn quota_revision(&self, provider: ProviderKind) -> Option<u64> {
+        let state = self.settings.lock();
+        (!state.document.disabled_providers.contains(&provider)).then(|| {
+            state
+                .provider_revisions
+                .get(&provider)
+                .copied()
+                .unwrap_or(0)
+        })
     }
 
     pub fn replace(&self, mut settings: DaemonSettings) -> io::Result<()> {
         settings.discard_legacy_app_keys();
         let mut current = self.settings.lock();
         write_atomic(&self.path, &settings)?;
-        *current = settings;
+        if current.document.disabled_providers != settings.disabled_providers {
+            for provider in ProviderKind::ALL {
+                if current.document.disabled_providers.contains(&provider)
+                    != settings.disabled_providers.contains(&provider)
+                {
+                    *current.provider_revisions.entry(provider).or_default() += 1;
+                }
+            }
+        }
+        current.document = settings;
         Ok(())
     }
 }
@@ -106,9 +137,26 @@ fn to_io_error(error: impl std::error::Error + Send + Sync + 'static) -> io::Err
 #[cfg(test)]
 mod tests {
     use super::*;
-    use launcher_protocol::model::ProviderKind;
     use serde_json::Value;
     use uuid::Uuid;
+
+    #[test]
+    fn quota_probe_expires_only_when_its_provider_is_toggled() {
+        let path = std::env::temp_dir().join(format!("launcher-settings-{}.json", Uuid::new_v4()));
+        let store = DaemonSettingsStore::open(path.clone()).unwrap();
+        let original = store.quota_revision(ProviderKind::Codex).unwrap();
+        let mut settings = store.get();
+        settings.disabled_providers.push(ProviderKind::Claude);
+        store.replace(settings.clone()).unwrap();
+        assert_eq!(store.quota_revision(ProviderKind::Codex), Some(original));
+        settings.disabled_providers.push(ProviderKind::Codex);
+        store.replace(settings.clone()).unwrap();
+        assert_eq!(store.quota_revision(ProviderKind::Codex), None);
+        settings.disabled_providers.clear();
+        store.replace(settings).unwrap();
+        assert_ne!(store.quota_revision(ProviderKind::Codex).unwrap(), original);
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn legacy_combined_settings_keep_only_daemon_fields() {

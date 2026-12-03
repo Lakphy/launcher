@@ -159,7 +159,7 @@ enum PaletteAction {
     CollapseSidebarGroups,
     ToggleSidebar,
     ToggleRightPanel,
-    OpenSettings(SettingsPage),
+    OpenPage(AppPage),
     SelectTask(Uuid),
 }
 
@@ -192,7 +192,7 @@ impl CommandPaletteItem {
         icon: &'static str,
         shortcut: Option<&'static str>,
         action: PaletteAction,
-        keywords: &'static str,
+        keywords: &str,
         order: usize,
     ) -> Self {
         let search_text = format!("{label} {keywords}");
@@ -441,8 +441,8 @@ impl Launcher {
         // durable surface instead of remembering that soon-detached handle.
         self.command_palette.previous_focus = if open_menus.is_empty() {
             window.focused(cx)
-        } else if self.settings_page.is_some() {
-            Some(self.settings_focus.clone())
+        } else if self.active_page.is_some() {
+            Some(self.page_focus.clone())
         } else {
             Some(self.composer_focus(cx))
         };
@@ -808,45 +808,51 @@ impl Launcher {
             ),
         ]);
 
+        for link in DASHBOARD_LINKS {
+            commands.push(CommandPaletteItem::command(
+                PaletteSection::Commands,
+                crate::i18n::translate(link.label_key),
+                link.icon,
+                None,
+                PaletteAction::OpenPage(link.page),
+                &crate::i18n::translate(link.keywords_key),
+                next(),
+            ));
+        }
+
         for (page, label_key, icon, keywords) in [
             (
-                SettingsPage::General,
+                AppPage::General,
                 "settings.general",
                 "icons/settings.svg",
                 "settings preferences general local privacy updates",
             ),
             (
-                SettingsPage::Appearance,
+                AppPage::Appearance,
                 "settings.appearance",
                 "icons/appearance.svg",
                 "settings preferences appearance theme language light dark",
             ),
             (
-                SettingsPage::Providers,
+                AppPage::Providers,
                 "settings.providers",
                 "icons/bot.svg",
                 "settings preferences providers agents models cli",
             ),
             (
-                SettingsPage::Skills,
+                AppPage::Skills,
                 "settings.skills",
                 "icons/package.svg",
                 "settings preferences skills library create disable agent skill",
             ),
             (
-                SettingsPage::Usage,
-                "settings.usage",
-                "icons/chart-column.svg",
-                "settings preferences usage tokens cost history",
-            ),
-            (
-                SettingsPage::Daemon,
+                AppPage::Daemon,
                 "settings.daemon",
                 "icons/server.svg",
                 "settings preferences daemon server remote web network origin token port",
             ),
             (
-                SettingsPage::ComputerUse,
+                AppPage::ComputerUse,
                 "settings.computer_use",
                 "icons/cursor-spark.svg",
                 "settings preferences computer use accessibility screen recording",
@@ -859,9 +865,9 @@ impl Launcher {
                 PaletteSection::Settings,
                 crate::i18n::translate(label_key),
                 icon,
-                (page == SettingsPage::General)
+                (page == AppPage::General)
                     .then_some(crate::platform::primary_shortcut("⌘,", "Ctrl+,")),
-                PaletteAction::OpenSettings(page),
+                PaletteAction::OpenPage(page),
                 keywords,
                 next(),
             ));
@@ -1399,7 +1405,7 @@ impl Launcher {
             .map(|session| session.id)
         {
             self.close_command_palette(window, cx);
-            self.settings_page = None;
+            self.active_page = None;
             self.select_session(session_id, cx);
             let focus = self.composer_focus(cx);
             window.focus(&focus, cx);
@@ -1446,7 +1452,7 @@ impl Launcher {
         self.state.push_session(session);
 
         self.close_command_palette(window, cx);
-        self.settings_page = None;
+        self.active_page = None;
         self.select_session(session_id, cx);
         let focus = self.composer_focus(cx);
         window.focus(&focus, cx);
@@ -1474,7 +1480,7 @@ impl Launcher {
             .map(|session| session.id)
         {
             self.close_command_palette(window, cx);
-            self.settings_page = None;
+            self.active_page = None;
             self.select_session(session_id, cx);
             let focus = self.composer_focus(cx);
             window.focus(&focus, cx);
@@ -1591,12 +1597,15 @@ impl Launcher {
             PaletteAction::ToggleRightPanel => {
                 self.toggle_right_panel_action(&ToggleRightPanel, window, cx)
             }
-            PaletteAction::OpenSettings(page) => {
+            PaletteAction::OpenPage(page) if page.is_dashboard() => {
+                self.open_dashboard(page, window, cx)
+            }
+            PaletteAction::OpenPage(page) => {
                 self.open_settings_action(&OpenSettings, window, cx);
-                self.open_settings_page(page, cx);
+                self.open_page(page, cx);
             }
             PaletteAction::SelectTask(session_id) => {
-                self.settings_page = None;
+                self.active_page = None;
                 self.select_session(session_id, cx);
                 let focus = self.composer_focus(cx);
                 window.focus(&focus, cx);
@@ -1605,7 +1614,7 @@ impl Launcher {
                 // These popovers are rendered by the composer. If the command
                 // came from Settings, reveal one normal app frame first so its
                 // persistent menu handle and anchor bounds are current.
-                self.settings_page = None;
+                self.active_page = None;
                 let focus = self.composer_focus(cx);
                 window.focus(&focus, cx);
                 let weak = cx.entity().downgrade();

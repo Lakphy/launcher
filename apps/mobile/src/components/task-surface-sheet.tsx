@@ -38,6 +38,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppSymbol } from "@/components/app-symbol";
 import { DiffView } from "@/components/diff-view";
 import { liquidGlass } from "@/components/glass-surface";
+import { QuotaSurface } from "@/components/quota-surface";
 import { MonoFont, NativeTint, Radius } from "@/constants/theme";
 import { useTheme } from "@/hooks/use-theme";
 import {
@@ -56,7 +57,7 @@ import {
   type ReviewPatchFile,
 } from "@/lib/task-surfaces";
 
-export type TaskSurface = "terminal" | "files" | "review";
+export type TaskSurface = "terminal" | "files" | "review" | "quota";
 
 type ReviewPatchSection = ReviewPatchFile & { data: ReviewPatchFile[] };
 
@@ -88,6 +89,15 @@ const SURFACE_DETAILS: Record<
       ios: "doc.text.magnifyingglass",
       android: "difference",
       web: "difference",
+    },
+  },
+  quota: {
+    title: "Quota",
+    subtitle: "Daemon-tracked account limits",
+    icon: {
+      ios: "gauge.with.dots.needle.67percent",
+      android: "speed",
+      web: "speed",
     },
   },
 };
@@ -150,6 +160,16 @@ function SurfaceBody({
   }
   if (surface === "files") {
     return <FilesSurface root={root} />;
+  }
+  if (surface === "quota") {
+    return (
+      <QuotaSurface
+        header={(action, subtitle) => (
+          <SurfaceHeader action={action} subtitle={subtitle} surface="quota" />
+        )}
+        initialProvider={session.provider}
+      />
+    );
   }
   return <ReviewSurface root={root} session={session} />;
 }

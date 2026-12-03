@@ -4,11 +4,13 @@ import type {
   ComposerDraftChange,
   DaemonSettings,
   FileEntry,
+  PlanUsage,
   Project,
   ProviderKind,
   ProviderProbe,
   ProviderSessionSummary,
   ProviderSessionHistory,
+  QuotaSample,
   ReviewDiffData,
   ReviewDiffSource,
   ResponsePayload,
@@ -34,6 +36,23 @@ export const daemonKeys = {
     'daemon',
     profileId,
     'provider',
+    provider,
+  ] as const,
+  planUsage: (profileId: string, provider: ProviderKind) => [
+    'daemon',
+    profileId,
+    'plan-usage',
+    provider,
+  ] as const,
+  quotaHistoryRoot: (profileId: string) => [
+    'daemon',
+    profileId,
+    'quota-history',
+  ] as const,
+  quotaHistory: (profileId: string, provider: ProviderKind) => [
+    'daemon',
+    profileId,
+    'quota-history',
     provider,
   ] as const,
   directory: (profileId: string, path: string | null) => [
@@ -141,6 +160,48 @@ export async function loadDaemonSettings(client: LauncherClient): Promise<Daemon
   return {
     ...response.settings,
     provider_binary_overrides: response.settings.provider_binary_overrides ?? {},
+  };
+}
+
+export async function fetchPlanUsage(
+  client: LauncherClient,
+  provider: ProviderKind,
+  settings?: DaemonSettings | null,
+  version: string | null = null,
+  force = false,
+): Promise<PlanUsage | null> {
+  const response = expectResponse(
+    await client.request({
+      type: 'fetchPlanUsage',
+      provider,
+      binaryOverride: settings?.provider_binary_overrides?.[provider] ?? null,
+      cliVersion: version,
+      ...(force ? { force: true } : {}),
+    }),
+    'planUsage',
+  );
+  return response.usage;
+}
+
+export interface MobileQuotaHistory {
+  samples: QuotaSample[];
+  providersWithData?: ProviderKind[];
+}
+
+export async function loadQuotaHistory(
+  client: LauncherClient,
+  provider: ProviderKind,
+): Promise<MobileQuotaHistory> {
+  const response = expectResponse(
+    await client.request({
+      type: 'loadQuotaHistory',
+      provider,
+    }),
+    'quotaHistory',
+  );
+  return {
+    samples: response.samples,
+    providersWithData: response.providersWithData,
   };
 }
 

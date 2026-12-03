@@ -14,6 +14,7 @@ use tungstenite::{Message, WebSocket};
 use uuid::Uuid;
 
 use launcher_protocol::MAX_WIRE_MESSAGE_BYTES;
+use launcher_protocol::model::ProviderKind;
 use launcher_protocol::{
     ClientMessage, Command, PROTOCOL_VERSION, ReplayCursor, Request, ResponseOutcome,
     ResponsePayload, RpcError, SequencedEvent, ServerMessage,
@@ -34,6 +35,8 @@ struct ClientInner {
     sessions: Mutex<HashMap<(Uuid, Uuid), Sender<SequencedEvent>>>,
     pending_events: Mutex<HashMap<(Uuid, Uuid), VecDeque<SequencedEvent>>>,
     task_state_subscribers: Mutex<Vec<Sender<u64>>>,
+    settings_subscribers: Mutex<Vec<Sender<u64>>>,
+    quota_subscribers: Mutex<Vec<Sender<ProviderKind>>>,
     last_sequences: Mutex<HashMap<(Uuid, Uuid), LastSequence>>,
     disconnected: AtomicBool,
 }
@@ -110,6 +113,8 @@ impl DaemonClient {
             sessions: Mutex::new(HashMap::new()),
             pending_events: Mutex::new(HashMap::new()),
             task_state_subscribers: Mutex::new(Vec::new()),
+            settings_subscribers: Mutex::new(Vec::new()),
+            quota_subscribers: Mutex::new(Vec::new()),
             last_sequences: Mutex::new(last_sequences),
             disconnected: AtomicBool::new(false),
         });
@@ -157,6 +162,18 @@ impl DaemonClient {
     pub fn subscribe_task_state(&self) -> Receiver<u64> {
         let (events, receiver) = unbounded();
         self.inner.task_state_subscribers.lock().push(events);
+        receiver
+    }
+
+    pub fn subscribe_settings_changes(&self) -> Receiver<u64> {
+        let (events, receiver) = unbounded();
+        self.inner.settings_subscribers.lock().push(events);
+        receiver
+    }
+
+    pub fn subscribe_quota_updates(&self) -> Receiver<ProviderKind> {
+        let (events, receiver) = unbounded();
+        self.inner.quota_subscribers.lock().push(events);
         receiver
     }
 
@@ -335,6 +352,18 @@ fn run_client(
                             .lock()
                             .retain(|subscriber| subscriber.send(revision).is_ok());
                     }
+                    ServerMessage::SettingsChanged { revision } => {
+                        inner
+                            .settings_subscribers
+                            .lock()
+                            .retain(|subscriber| subscriber.send(revision).is_ok());
+                    }
+                    ServerMessage::QuotaUpdated { provider } => {
+                        inner
+                            .quota_subscribers
+                            .lock()
+                            .retain(|subscriber| subscriber.send(provider).is_ok());
+                    }
                     ServerMessage::ShuttingDown => break,
                     ServerMessage::Hello { .. } | ServerMessage::Rejected { .. } => {}
                 }
@@ -372,6 +401,8 @@ fn run_client(
     // `processExited` event emitted by the daemon.
     drop(std::mem::take(&mut *inner.sessions.lock()));
     inner.task_state_subscribers.lock().clear();
+    inner.settings_subscribers.lock().clear();
+    inner.quota_subscribers.lock().clear();
 }
 
 fn set_client_read_timeout(

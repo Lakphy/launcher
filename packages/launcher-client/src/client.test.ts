@@ -230,6 +230,25 @@ describe("LauncherClient", () => {
     ]);
   });
 
+  test("delivers settingsChanged and quotaUpdated broadcasts to subscribers", async () => {
+    const { client, sockets } = fixture();
+    const socket = await connect(client, sockets);
+    const settingsRevisions: number[] = [];
+    const quotaProviders: string[] = [];
+    const unsubSettings = client.subscribeSettingsChanges((rev) => settingsRevisions.push(rev));
+    const unsubQuota = client.subscribeQuotaUpdates((provider) => quotaProviders.push(provider));
+
+    socket.receive({ type: "settingsChanged", revision: 3 });
+    socket.receive({ type: "quotaUpdated", provider: "codex" });
+    unsubSettings();
+    unsubQuota();
+    socket.receive({ type: "settingsChanged", revision: 4 });
+    socket.receive({ type: "quotaUpdated", provider: "claude" });
+
+    expect(settingsRevisions).toEqual([3]);
+    expect(quotaProviders).toEqual(["codex"]);
+  });
+
   test("buffers replayed events until a refreshed app attaches to the runtime", async () => {
     const { client, sockets } = fixture();
     const socket = await connect(client, sockets);

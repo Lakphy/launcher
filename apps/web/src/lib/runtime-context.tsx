@@ -1,14 +1,15 @@
 import { useQueryClient } from '@tanstack/react-query'
-import type {
-  AgentSession,
-  DaemonSettings,
-  GoalOperation,
-  MessageAttachment,
-  PlanUsage,
-  Project,
-  ProviderProbe,
-  SequencedEvent,
-  UserInputAnswer,
+import {
+  mergeLivePlanUsage,
+  type AgentSession,
+  type DaemonSettings,
+  type GoalOperation,
+  type MessageAttachment,
+  type PlanUsage,
+  type Project,
+  type ProviderProbe,
+  type SequencedEvent,
+  type UserInputAnswer,
 } from '@launcher/client'
 import {
   createContext,
@@ -456,9 +457,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         } else if (event.event.kind === 'error' && typeof event.event.payload === 'string') {
           entry.lastDriverError = event.event.payload
         } else if (event.event.kind === 'planUsageUpdated') {
-          queryClient.setQueryData<PlanUsage>(
+          const incoming = event.event.payload as PlanUsage
+          queryClient.setQueryData<PlanUsage | null>(
             daemonKeys.planUsage(config.address, current.provider),
-            event.event.payload as PlanUsage,
+            (previous) => mergeLivePlanUsage(previous, incoming),
           )
         }
         if (event.event.kind === 'backgroundWork') {

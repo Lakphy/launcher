@@ -547,7 +547,11 @@ impl Launcher {
             .child(icon(icon_path, 14.0, theme.text_tertiary))
     }
 
-    fn render_sidebar_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn render_sidebar_titlebar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         div()
             .id("sidebar-titlebar")
             .h(px(48.0))
@@ -579,14 +583,14 @@ impl Launcher {
                     .child(self.render_history_button(
                         "navigate-back",
                         "icons/arrow-left.svg",
-                        !self.session_navigation.back.is_empty(),
+                        self.active_page.is_some() || !self.session_navigation.back.is_empty(),
                         true,
                         cx,
                     ))
                     .child(self.render_history_button(
                         "navigate-forward",
                         "icons/arrow-right.svg",
-                        !self.session_navigation.forward.is_empty(),
+                        self.active_page.is_none() && !self.session_navigation.forward.is_empty(),
                         false,
                         cx,
                     )),
@@ -788,6 +792,33 @@ impl Launcher {
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                 this.new_session_action(&NewSession, window, cx);
+                cx.stop_propagation();
+            }
+        }))
+    }
+
+    fn render_dashboard_link(&self, link: DashboardLink, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = Theme::current(cx);
+        self.render_sidebar_action_row(
+            link.label_key,
+            link.icon,
+            crate::i18n::translate(link.label_key),
+            cx,
+        )
+        .when(self.active_page == Some(link.page), |el| {
+            el.bg(theme.sidebar_item_background)
+                .pr(px(8.0))
+                .child(div().flex_1())
+                .child(icon("icons/chevron-right.svg", 12.0, theme.text_secondary))
+        })
+        .on_click(
+            cx.listener(move |this, _, window, cx| this.open_dashboard(link.page, window, cx)),
+        )
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            if !event.keystroke.modifiers.modified()
+                && matches!(event.keystroke.key.as_str(), "enter" | "space")
+            {
+                this.open_dashboard(link.page, window, cx);
                 cx.stop_propagation();
             }
         }))
@@ -1124,7 +1155,15 @@ impl Launcher {
                 div()
                     .flex_none()
                     .px(px(10.0))
-                    .child(self.render_sidebar_new_session(cx)),
+                    .flex()
+                    .flex_col()
+                    .tab_group()
+                    .child(self.render_sidebar_new_session(cx))
+                    .children(
+                        DASHBOARD_LINKS
+                            .into_iter()
+                            .map(|link| self.render_dashboard_link(link, cx)),
+                    ),
             )
             .child(
                 div()
@@ -1596,7 +1635,7 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_page = None;
+        self.active_page = None;
         match group {
             SidebarGroup::Project(project_id) => self.select_project(project_id, cx),
             SidebarGroup::Projectless => self.create_projectless_session(cx),
@@ -1815,12 +1854,13 @@ impl Launcher {
         else {
             return div().into_any_element();
         };
-        let selected = sidebar_session_selected(
-            self.state.selected_session,
-            self.pending_session_activation
-                .map(|pending| pending.session_id),
-            session_id,
-        );
+        let selected = self.active_page.is_none()
+            && sidebar_session_selected(
+                self.state.selected_session,
+                self.pending_session_activation
+                    .map(|pending| pending.session_id),
+                session_id,
+            );
         let working = matches!(
             session.status,
             SessionStatus::Connecting | SessionStatus::Working

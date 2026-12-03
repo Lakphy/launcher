@@ -1,11 +1,14 @@
 //! Process environment capture and provider-safe command spawning.
 
+use anyhow::{Context as _, bail};
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::{OnceLock, RwLock};
+use std::thread;
 
 use std::fs::{self, OpenOptions};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -126,6 +129,77 @@ pub fn output(command: &mut Command) -> io::Result<Output> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     spawn(command)?.wait_with_output()
+}
+
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(40);
+const MAX_STDOUT_BYTES: usize = 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 256 * 1024;
+
+pub(crate) struct CapturedOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+pub(crate) fn run_capture(
+    command: &mut Command,
+    timeout: Duration,
+) -> anyhow::Result<CapturedOutput> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Agent CLIs can start helpers. Give the invocation its own group so
+        // a timeout does not leave those descendants running in the workspace.
+        command.process_group(0);
+    }
+    let command = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = spawn(command).context("could not start process")?;
+    let stdout = child.stdout.take().context("process stdout unavailable")?;
+    let stderr = child.stderr.take().context("process stderr unavailable")?;
+    let stdout_reader = thread::spawn(move || read_bounded(stdout, MAX_STDOUT_BYTES));
+    let stderr_reader = thread::spawn(move || read_bounded(stderr, MAX_STDERR_BYTES));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().context("could not wait for process")? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            bail!("process timed out after {} seconds", timeout.as_secs());
+        }
+        thread::sleep(PROCESS_POLL_INTERVAL);
+    };
+    Ok(CapturedOutput {
+        status,
+        stdout: stdout_reader.join().unwrap_or_default(),
+        stderr: stderr_reader.join().unwrap_or_default(),
+    })
+}
+
+fn read_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let Ok(read) = reader.read(&mut chunk) else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        let remaining = limit.saturating_sub(kept.len());
+        kept.extend_from_slice(&chunk[..read.min(remaining)]);
+    }
+    kept
 }
 
 /// Normalize a Launcher-owned provider thread before a dependency spawns the child
@@ -465,7 +539,14 @@ pub(crate) fn shell_environment() -> ShellEnvironment {
         .unwrap_or_default()
 }
 
-fn cached_login_shell_variable(name: &OsStr) -> Option<OsString> {
+pub(crate) fn ensure_shell_environment_once() {
+    static REFRESHED: OnceLock<()> = OnceLock::new();
+    REFRESHED.get_or_init(|| {
+        refresh_from_default_shell();
+    });
+}
+
+pub(crate) fn cached_login_shell_variable(name: &OsStr) -> Option<OsString> {
     login_shell_environment()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

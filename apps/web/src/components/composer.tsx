@@ -1,16 +1,20 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Popover } from '@base-ui/react/popover'
-import type {
-  AgentSession,
-  BranchSnapshot,
-  ComposerDraft,
-  GoalOperation,
-  MessageAttachment,
-  PlanUsage,
-  Project,
-  ProviderModel,
-  ProviderProbe,
-  ThreadGoalStatus,
+import {
+  displayPlanBalanceLabel,
+  displayPlanWindowLabel,
+  formatPlanBalanceValue,
+  hasPlanQuota,
+  type AgentSession,
+  type BranchSnapshot,
+  type ComposerDraft,
+  type GoalOperation,
+  type MessageAttachment,
+  type PlanUsage,
+  type Project,
+  type ProviderModel,
+  type ProviderProbe,
+  type ThreadGoalStatus,
 } from '@launcher/client'
 import {
   useEffect,
@@ -1872,13 +1876,6 @@ function BranchPicker({
   )
 }
 
-const PLAN_USAGE_PROVIDERS: AgentSession['provider'][] = [
-  'claude',
-  'codex',
-  'openCode',
-  'grok',
-]
-
 function UsageMeter({
   session,
   providerVersion,
@@ -1901,11 +1898,11 @@ function UsageMeter({
   const contextPercent = context?.window
     ? context.tokens * 100 / context.window
     : null
-  const supportsPlanUsage = PLAN_USAGE_PROVIDERS.includes(session.provider)
+  const providerEnabled = !(settings.data?.disabled_providers.includes(session.provider) ?? false)
   const plan = useQuery({
     queryKey: daemonKeys.planUsage(config?.address ?? 'disconnected', session.provider),
     queryFn: () => fetchPlanUsage(client!, session.provider, settings.data!, providerVersion),
-    enabled: open && Boolean(client && config && settings.data && supportsPlanUsage),
+    enabled: open && Boolean(client && config && settings.data && providerEnabled),
     staleTime: 30_000,
   })
 
@@ -1956,9 +1953,9 @@ function UsageMeter({
                 ? `${formatTokens(context.tokens)} / ${formatTokens(context.window)} (${contextPercent.toFixed(0)}%)`
                 : formatTokens(context?.tokens ?? 0)}
             />
-            {(plan.data || plan.isFetching || error) && <div className="h-px bg-border" />}
-            {plan.data && <PlanUsageLanes locale={locale} plan={plan.data} provider={session.provider} t={t} />}
-            {plan.isFetching && supportsPlanUsage && <UsageSkeleton t={t} />}
+            {(hasPlanQuota(plan.data) || (plan.isFetching && providerEnabled) || error) && <div className="h-px bg-border" />}
+            {plan.data && hasPlanQuota(plan.data) && <PlanUsageLanes locale={locale} plan={plan.data} provider={session.provider} t={t} />}
+            {plan.isFetching && !plan.data && providerEnabled && <UsageSkeleton t={t} />}
             {error && (
               <div className="space-y-1 text-[11px]">
                 <div className="text-[var(--text-tertiary)]">{t('usage.plan_limits')}</div>
@@ -2043,14 +2040,41 @@ function PlanUsageLanes({
       ) : (
         <div className="truncate text-[11px] text-[var(--text-tertiary)]">{header}</div>
       )}
-      {plan.windows.map((window) => (
-        <UsageLane
-          key={`${window.label}-${window.resetsAt ?? 'none'}`}
-          label={window.label}
-          percent={window.percent}
-          reset={window.resetsAt == null ? undefined : resetLabel(window.resetsAt, locale, t)}
-          value={`${window.percent.toFixed(0)}%`}
-        />
+      {(plan.balances ?? []).map((balance) => (
+        <div
+          className="flex min-w-0 items-center justify-between gap-2 text-[12px]"
+          key={`balance:${balance.currency}:${balance.label}`}
+        >
+          <span className="min-w-0 truncate text-foreground">
+            {displayPlanBalanceLabel(balance, t)}
+          </span>
+          <span className="shrink-0 tabular-nums text-[var(--text-secondary)]">
+            {formatPlanBalanceValue(balance, t)}
+          </span>
+        </div>
+      ))}
+      {plan.windows.map((window) => {
+        const label = displayPlanWindowLabel(window, t)
+        return (
+          <UsageLane
+            key={window.id && window.id.length > 0 ? window.id : `${window.label}-${window.resetsAt ?? 'none'}`}
+            label={label}
+            percent={window.percent}
+            reset={window.resetsAt == null ? undefined : resetLabel(window.resetsAt, locale, t)}
+            value={`${window.percent.toFixed(0)}%`}
+          />
+        )
+      })}
+      {(plan.bankedResets ?? []).map((reset) => (
+        <div
+          className="text-[11px] text-[var(--text-secondary)]"
+          key={`reset:${reset.source}`}
+        >
+          <span>{t('quota.banked', { provider: reset.source, count: reset.count })}</span>
+          {reset.usableNow != null && (
+            <span> · {t('quota.usable_now', { count: reset.usableNow })}</span>
+          )}
+        </div>
       ))}
     </>
   )

@@ -27,6 +27,7 @@ const ICONS: &[(&str, &[u8])] = icons![
     "bot",
     "case-sensitive",
     "chart-column",
+    "chart-quota",
     "check",
     "changes",
     "cloud-upload",

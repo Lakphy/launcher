@@ -1869,7 +1869,7 @@ fn model_picker_highlight_wraps_at_both_ends() {
 
 #[test]
 fn settings_search_filters_pages_for_arrow_cycling() {
-    use super::SettingsPage;
+    use super::AppPage;
 
     let pages = |query: &str| {
         visible_settings_pages(query)
@@ -1880,29 +1880,29 @@ fn settings_search_filters_pages_for_arrow_cycling() {
     // An empty query keeps every page in sidebar order, so the arrows cycle
     // the full navigation even before anything is typed.
     let mut all_pages = vec![
-        SettingsPage::General,
-        SettingsPage::Appearance,
-        SettingsPage::Providers,
-        SettingsPage::Skills,
-        SettingsPage::Usage,
-        SettingsPage::Daemon,
+        AppPage::General,
+        AppPage::Appearance,
+        AppPage::Providers,
+        AppPage::Skills,
+        AppPage::Daemon,
     ];
     if cfg!(debug_assertions) {
-        all_pages.push(SettingsPage::ComputerUse);
+        all_pages.push(AppPage::ComputerUse);
     }
     assert_eq!(pages(""), all_pages);
 
-    assert_eq!(pages("theme"), vec![SettingsPage::Appearance]);
-    assert_eq!(pages("skill"), vec![SettingsPage::Skills]);
+    assert_eq!(pages("theme"), vec![AppPage::Appearance]);
+    assert_eq!(pages("skill"), vec![AppPage::Skills]);
+    assert!(pages("quota").is_empty());
+    assert_eq!(
+        super::DASHBOARD_LINKS.map(|link| link.page),
+        [AppPage::Usage, AppPage::Quota]
+    );
 
     // A keyword shared across pages keeps them all reachable.
-    let mut codex_pages = vec![
-        SettingsPage::Providers,
-        SettingsPage::Skills,
-        SettingsPage::Usage,
-    ];
+    let mut codex_pages = vec![AppPage::Providers, AppPage::Skills];
     if cfg!(debug_assertions) {
-        codex_pages.push(SettingsPage::ComputerUse);
+        codex_pages.push(AppPage::ComputerUse);
     }
     assert_eq!(pages("codex"), codex_pages);
 
@@ -1911,11 +1911,11 @@ fn settings_search_filters_pages_for_arrow_cycling() {
 
 #[test]
 fn computer_use_navigation_is_debug_only() {
-    use super::SettingsPage;
+    use super::AppPage;
 
-    assert!(SettingsPage::General.is_visible_in_navigation());
+    assert!(AppPage::General.is_visible_in_navigation());
     assert_eq!(
-        SettingsPage::ComputerUse.is_visible_in_navigation(),
+        AppPage::ComputerUse.is_visible_in_navigation(),
         cfg!(debug_assertions)
     );
 }

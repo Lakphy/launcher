@@ -485,10 +485,14 @@ impl DaemonSupervisor {
 
     /// Queue a daemon settings update without blocking the desktop UI thread.
     pub fn update_settings(&self, settings: DaemonSettings) -> anyhow::Result<()> {
-        *self.inner.settings.lock() = settings.clone();
-        if self.inner.persisted_settings.lock().as_ref() == Some(&settings) {
+        let mut desired = self.inner.settings.lock();
+        // An earlier toggle may still be in flight, even if this new value
+        // happens to match the last acknowledged document.
+        if *desired == settings && self.inner.persisted_settings.lock().as_ref() == Some(&settings)
+        {
             return Ok(());
         }
+        *desired = settings.clone();
         self.inner
             .settings_updates
             .send(settings)
