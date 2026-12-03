@@ -296,6 +296,7 @@ mod tests {
         let (samples, providers) = store.load(ProviderKind::Codex, &[]).unwrap();
         assert_eq!(samples.len(), 1);
         assert_eq!(providers, [ProviderKind::Codex]);
+        drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -380,6 +381,7 @@ mod tests {
         }
         let (_, providers) = store.load(ProviderKind::Codex, &[]).unwrap();
         assert_eq!(providers.len(), ProviderKind::ALL.len());
+        drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

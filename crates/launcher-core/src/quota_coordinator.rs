@@ -463,6 +463,7 @@ mod tests {
             .unwrap();
         assert_eq!(forced.plan_label.as_deref(), Some("Pro"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        drop(coordinator);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -538,6 +539,7 @@ mod tests {
             .unwrap();
         assert_eq!(providers, [ProviderKind::Codex]);
         assert_eq!(samples.last().unwrap().usage.as_ref(), Some(&merged));
+        drop(coordinator);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
