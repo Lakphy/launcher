@@ -4064,7 +4064,7 @@ dependencies = [
 
 [[package]]
 name = "launcher"
-version = "0.0.4"
+version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",

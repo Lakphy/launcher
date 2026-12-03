@@ -16,6 +16,11 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.1.0]
+
+- Add daemon-managed account quota tracking and history across supported providers, including balances, rate-limit windows, and banked resets.
+- Add Quota views in Desktop, Web, and Mobile clients with live daemon push sync and client-side localized window labels.
+
 ## [0.0.4]
 
 - Add Google Antigravity CLI (`agy`) as a coding agent provider over ACP.
