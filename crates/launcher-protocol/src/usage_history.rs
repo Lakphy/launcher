@@ -93,15 +93,21 @@ use chrono::Datelike as _;
 pub enum UsageProvider {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl UsageProvider {
-    pub const ALL: [UsageProvider; 2] = [UsageProvider::Claude, UsageProvider::Codex];
+    pub const ALL: [UsageProvider; 3] = [
+        UsageProvider::Claude,
+        UsageProvider::Codex,
+        UsageProvider::Antigravity,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             UsageProvider::Claude => "Claude Code",
             UsageProvider::Codex => "Codex",
+            UsageProvider::Antigravity => "Antigravity",
         }
     }
 
@@ -109,8 +115,13 @@ impl UsageProvider {
         match self {
             UsageProvider::Claude => 0,
             UsageProvider::Codex => 1,
+            UsageProvider::Antigravity => 2,
         }
     }
+}
+
+pub fn provider_day(by_provider: &[ProviderDay], provider: UsageProvider) -> ProviderDay {
+    by_provider.get(provider.index()).copied().unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
@@ -178,7 +189,13 @@ pub struct DaySlice {
     pub day: NaiveDate,
     pub cost_usd: f64,
     pub total_tokens: u64,
-    pub by_provider: [ProviderDay; 2],
+    pub by_provider: Vec<ProviderDay>,
+}
+
+impl DaySlice {
+    pub fn provider(&self, provider: UsageProvider) -> ProviderDay {
+        provider_day(&self.by_provider, provider)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, TS)]
@@ -196,10 +213,16 @@ pub struct MonthSlice {
     pub first_day: NaiveDate,
     pub cost_usd: f64,
     pub total_tokens: u64,
-    pub by_provider: [ProviderDay; 2],
+    pub by_provider: Vec<ProviderDay>,
     pub sessions: u64,
     pub active_days: u32,
     pub top_models: Vec<(String, f64)>,
+}
+
+impl MonthSlice {
+    pub fn provider(&self, provider: UsageProvider) -> ProviderDay {
+        provider_day(&self.by_provider, provider)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
@@ -208,11 +231,17 @@ pub struct ProjectSlice {
     pub path: String,
     pub cost_usd: f64,
     pub total_tokens: u64,
-    pub by_provider: [ProviderDay; 2],
+    pub by_provider: Vec<ProviderDay>,
     pub sessions: u64,
     pub cost_share: f64,
     pub last_day: Option<NaiveDate>,
     pub top_models: Vec<(String, f64)>,
+}
+
+impl ProjectSlice {
+    pub fn provider(&self, provider: UsageProvider) -> ProviderDay {
+        provider_day(&self.by_provider, provider)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]

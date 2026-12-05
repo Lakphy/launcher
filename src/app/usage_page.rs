@@ -32,6 +32,7 @@ fn provider_kind(provider: UsageProvider) -> ProviderKind {
     match provider {
         UsageProvider::Claude => ProviderKind::Claude,
         UsageProvider::Codex => ProviderKind::Codex,
+        UsageProvider::Antigravity => ProviderKind::Antigravity,
     }
 }
 
@@ -682,14 +683,14 @@ impl Launcher {
         // One column per day, per provider in ALL order. The chart paths and
         // the hover readout both consume this, so the number under the cursor
         // is by construction the number that was plotted.
-        let series: Vec<[f64; 2]> = days
+        let series: Vec<[f64; UsageProvider::ALL.len()]> = days
             .iter()
             .map(|day| {
                 let slice = history.day(*day);
                 let value = |provider: UsageProvider| {
                     slice
                         .map(|slice| {
-                            let entry = slice.by_provider[provider.index()];
+                            let entry = slice.provider(provider);
                             match metric {
                                 UsageMetric::Cost => entry.cost_usd,
                                 UsageMetric::Tokens => entry.total_tokens as f64,
@@ -697,7 +698,7 @@ impl Launcher {
                         })
                         .unwrap_or(0.0)
                 };
-                [value(UsageProvider::Claude), value(UsageProvider::Codex)]
+                UsageProvider::ALL.map(value)
             })
             .collect();
         // The scale tops out at the largest single provider-day, not the
@@ -1315,7 +1316,7 @@ impl Launcher {
             )
             .child(div().mt(px(9.0)).child(usage_split_bar(
                 &theme,
-                colors,
+                &colors,
                 if peak <= 0.0 {
                     0.0
                 } else {
@@ -1459,7 +1460,7 @@ fn usage_chart_readout(
     let value = |provider: UsageProvider| {
         slice
             .map(|slice| {
-                let entry = slice.by_provider[provider.index()];
+                let entry = slice.provider(provider);
                 match metric {
                     UsageMetric::Cost => entry.cost_usd,
                     UsageMetric::Tokens => entry.total_tokens as f64,
@@ -1785,7 +1786,7 @@ fn usage_day_table(history: &UsageHistory, theme: &Theme) -> Div {
         for provider in UsageProvider::ALL {
             row = row.child(usage_cell(
                 84.0,
-                format_usd(day.by_provider[provider.index()].cost_usd),
+                format_usd(day.provider(provider).cost_usd),
                 theme.text_tertiary,
             ));
         }
@@ -2004,15 +2005,13 @@ fn rank_by_cost(history: &UsageHistory) -> bool {
 fn usage_provider_color(theme: &Theme, provider: ProviderKind) -> Hsla {
     match provider {
         ProviderKind::Claude => theme.text,
+        ProviderKind::Antigravity => theme.text_tertiary,
         _ => theme.text_ghost,
     }
 }
 
-fn usage_provider_colors(theme: &Theme) -> [Hsla; 2] {
-    [
-        usage_provider_color(theme, ProviderKind::Claude),
-        usage_provider_color(theme, ProviderKind::Codex),
-    ]
+fn usage_provider_colors(theme: &Theme) -> [Hsla; UsageProvider::ALL.len()] {
+    UsageProvider::ALL.map(|provider| usage_provider_color(theme, provider_kind(provider)))
 }
 
 /// The period total in the ranking unit.
@@ -2089,16 +2088,15 @@ fn usage_list_empty_row(theme: &Theme, message: String) -> Div {
 /// one glance carries both size and mix.
 fn usage_split_bar(
     theme: &Theme,
-    colors: [Hsla; 2],
+    colors: &[Hsla],
     length: f32,
-    by_provider: &[ProviderDay; 2],
+    by_provider: &[ProviderDay],
     by_cost: bool,
 ) -> Div {
-    let values = [
-        usage_provider_value(&by_provider[0], by_cost),
-        usage_provider_value(&by_provider[1], by_cost),
-    ];
-    let sum = values[0] + values[1];
+    let values = UsageProvider::ALL.map(|provider| {
+        usage_provider_value(&usage_history::provider_day(by_provider, provider), by_cost)
+    });
+    let sum: f64 = values.iter().sum();
     let length = if length > 0.0 {
         length.clamp(0.02, 1.0)
     } else {
@@ -2146,10 +2144,10 @@ fn usage_provider_value(entry: &ProviderDay, by_cost: bool) -> f64 {
 
 /// Per-provider amounts with their marks, skipping providers absent from
 /// the row.
-fn usage_provider_values(theme: &Theme, by_provider: &[ProviderDay; 2], by_cost: bool) -> Div {
+fn usage_provider_values(theme: &Theme, by_provider: &[ProviderDay], by_cost: bool) -> Div {
     let mut row = div().flex().items_center().gap(px(14.0));
     for provider in UsageProvider::ALL {
-        let entry = by_provider[provider.index()];
+        let entry = usage_history::provider_day(by_provider, provider);
         if entry.total_tokens == 0 && entry.cost_usd <= 0.0 {
             continue;
         }
@@ -2272,21 +2270,19 @@ fn usage_month_strip(
     first_day: NaiveDate,
     peak: f64,
     by_cost: bool,
-    colors: [Hsla; 2],
+    colors: [Hsla; UsageProvider::ALL.len()],
 ) -> impl IntoElement {
     let day_count = usage_history::days_in_month(first_day);
-    let values: Vec<[f64; 2]> = (0..day_count)
+    let values: Vec<[f64; UsageProvider::ALL.len()]> = (0..day_count)
         .map(|offset| {
             let day = first_day + chrono::Days::new(u64::from(offset));
             history
                 .day(day)
                 .map(|slice| {
-                    [
-                        usage_provider_value(&slice.by_provider[0], by_cost),
-                        usage_provider_value(&slice.by_provider[1], by_cost),
-                    ]
+                    UsageProvider::ALL
+                        .map(|provider| usage_provider_value(&slice.provider(provider), by_cost))
                 })
-                .unwrap_or([0.0, 0.0])
+                .unwrap_or([0.0; UsageProvider::ALL.len()])
         })
         .collect();
     canvas(
@@ -2452,7 +2448,7 @@ fn usage_month_row(
     history: &UsageHistory,
     month: &MonthSlice,
     theme: &Theme,
-    colors: [Hsla; 2],
+    colors: [Hsla; UsageProvider::ALL.len()],
     by_cost: bool,
     peak: f64,
     day_peak: f64,
@@ -2536,7 +2532,7 @@ fn usage_month_row(
         )
         .child(div().mt(px(9.0)).child(usage_split_bar(
             theme,
-            colors,
+            &colors,
             if peak <= 0.0 {
                 0.0
             } else {

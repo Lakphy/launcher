@@ -167,7 +167,7 @@ settings.skills:
 settings.skills_keywords:
   en: skills skill library agent disable enable delete antigravity agy claude codex cursor opencode pi amp shared
 settings.usage_keywords:
-  en: usage tokens cost spend cache daily chart model breakdown history claude codex
+  en: usage tokens cost spend cache daily chart model breakdown history antigravity agy claude codex
 settings.daemon_keywords:
   en: daemon server remote web network expose origin token port websocket
 settings.computer_use_keywords:

@@ -12,9 +12,20 @@ export type UsageMetric = 'cost' | 'tokens'
 interface UsageChartRow {
   id: string
   date: Date
-  provider: 'Claude Code' | 'Codex'
+  provider: 'Claude Code' | 'Codex' | 'Antigravity'
   value: number
 }
+
+const CHART_PROVIDERS: ReadonlyArray<{
+  key: string
+  label: UsageChartRow['provider']
+  index: number
+  color: string
+}> = [
+  { key: 'claude', label: 'Claude Code', index: 0, color: '#d97757' },
+  { key: 'codex', label: 'Codex', index: 1, color: 'var(--provider-codex)' },
+  { key: 'antigravity', label: 'Antigravity', index: 2, color: 'var(--provider-antigravity)' },
+]
 
 export function UsageTrendChart({
   history,
@@ -26,20 +37,15 @@ export function UsageTrendChart({
   const { locale, t } = useI18n()
   const rows: UsageChartRow[] = history.daily.flatMap((day) => {
     const date = parseUsageDay(day.day)
-    return [
-      {
-        id: `claude-${day.day}`,
+    return CHART_PROVIDERS.map(({ key, label, index }) => {
+      const entry = day.byProvider[index]
+      return {
+        id: `${key}-${day.day}`,
         date,
-        provider: 'Claude Code',
-        value: metric === 'cost' ? day.byProvider[0].costUsd : day.byProvider[0].totalTokens,
-      },
-      {
-        id: `codex-${day.day}`,
-        date,
-        provider: 'Codex',
-        value: metric === 'cost' ? day.byProvider[1].costUsd : day.byProvider[1].totalTokens,
-      },
-    ]
+        provider: label,
+        value: entry ? (metric === 'cost' ? entry.costUsd : entry.totalTokens) : 0,
+      }
+    })
   })
 
   const definition = defineChart({
@@ -98,8 +104,8 @@ export function UsageTrendChart({
       },
     },
     color: {
-      domain: ['Claude Code', 'Codex'],
-      range: ['#d97757', 'var(--provider-codex)'],
+      domain: CHART_PROVIDERS.map((provider) => provider.label),
+      range: CHART_PROVIDERS.map((provider) => provider.color),
     },
     focus: 'group-x',
     maxFocusDistance: Number.POSITIVE_INFINITY,

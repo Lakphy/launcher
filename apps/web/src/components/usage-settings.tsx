@@ -7,6 +7,7 @@ import type {
   ProviderDay,
   ProviderSlice,
   UsageHistory,
+  UsageProvider,
   UsageWindow,
 } from '@launcher/client'
 import { useState, type ReactNode } from 'react'
@@ -22,6 +23,26 @@ import { cn } from '@/lib/utils'
 
 type UsageView = 'daily' | 'monthly' | 'projects'
 type UsageBreakdown = 'model' | 'day'
+
+const USAGE_PROVIDERS: ReadonlyArray<{
+  id: UsageProvider
+  label: string
+  index: number
+  iconClass: string
+  barClass: string
+}> = [
+  { id: 'claude', label: 'Claude Code', index: 0, iconClass: 'text-[#d97757]', barClass: 'bg-[#d97757]' },
+  { id: 'codex', label: 'Codex', index: 1, iconClass: 'text-foreground', barClass: 'bg-[var(--provider-codex)]' },
+  { id: 'antigravity', label: 'Antigravity', index: 2, iconClass: 'text-[var(--provider-antigravity)]', barClass: 'bg-[var(--provider-antigravity)]' },
+]
+
+function usageProviderMeta(provider: UsageProvider) {
+  return USAGE_PROVIDERS.find((entry) => entry.id === provider) ?? USAGE_PROVIDERS[0]
+}
+
+function usageProviderDay(byProvider: ProviderDay[], index: number): ProviderDay {
+  return byProvider[index] ?? { costUsd: 0, totalTokens: 0 }
+}
 
 const USAGE_WINDOWS: Array<{ window: UsageWindow; labelKey: string }> = [
   { window: { trailingDays: 7 }, labelKey: 'usage.last_7_days' },
@@ -143,8 +164,9 @@ function DailyUsage({
               value={metric}
               onChange={(next) => onMetricChange(next as UsageMetric)}
             />
-            <ProviderLegend provider="claude" label="Claude Code" />
-            <ProviderLegend provider="codex" label="Codex" />
+            {USAGE_PROVIDERS.map((provider) => (
+              <ProviderLegend key={provider.id} label={provider.label} provider={provider.id} />
+            ))}
           </div>
           <div className="mt-2 min-w-0">
             <UsageTrendChart history={history} metric={metric} />
@@ -216,15 +238,16 @@ function ProviderSummary({ provider, metric }: { provider: ProviderSlice; metric
         share: formatPercent(share, locale),
         cost: formatMoney(provider.costUsd, locale),
       })
+  const meta = usageProviderMeta(provider.provider)
   return (
     <div>
       <div className="flex items-center gap-2">
-        <ProviderIcon className={cn('size-3.5', provider.provider === 'claude' ? 'text-[#d97757]' : 'text-foreground')} provider={provider.provider} />
-        <div className="min-w-0 flex-1 truncate text-[12.5px]">{provider.provider === 'claude' ? 'Claude Code' : 'Codex'}</div>
+        <ProviderIcon className={cn('size-3.5', meta.iconClass)} provider={provider.provider} />
+        <div className="min-w-0 flex-1 truncate text-[12.5px]">{meta.label}</div>
         <div className="text-[12.5px] tabular-nums">{value}</div>
       </div>
       <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-[var(--inset)]">
-        <div className={cn('h-full rounded-full', provider.provider === 'claude' ? 'bg-[#d97757]' : 'bg-[var(--provider-codex)]')} style={{ width: `${Math.max(0, Math.min(100, share * 100))}%` }} />
+        <div className={cn('h-full rounded-full', meta.barClass)} style={{ width: `${Math.max(0, Math.min(100, share * 100))}%` }} />
       </div>
       <div className="mt-1 text-[10.5px] text-[var(--text-tertiary)]">{detail}</div>
     </div>
@@ -271,7 +294,7 @@ function ModelTable({ models }: { models: ModelSlice[] }) {
       {models.length ? models.map((model) => (
         <div className="flex min-w-[500px] items-center gap-3 border-b py-2 text-[11.5px]" key={`${model.provider}:${model.model}`}>
           <span className="flex min-w-0 flex-1 items-center gap-2">
-            <ProviderIcon className={cn('size-3', model.provider === 'claude' ? 'text-[#d97757]' : 'text-foreground')} provider={model.provider} />
+            <ProviderIcon className={cn('size-3', usageProviderMeta(model.provider).iconClass)} provider={model.provider} />
             <span className="truncate">{model.model}</span>
           </span>
           <span className="w-20 text-right tabular-nums">{formatMoney(model.costUsd, locale)}</span>
@@ -287,13 +310,26 @@ function DayTable({ days }: { days: DaySlice[] }) {
   const { locale, t } = useI18n()
   return (
     <UsageTable
-      columns={<><span className="flex-1">{t('usage.day')}</span><span className="w-20 text-right">Claude Code</span><span className="w-20 text-right">Codex</span><span className="w-20 text-right">{t('usage.total')}</span><span className="w-20 text-right">{t('usage.tokens')}</span></>}
+      headerClassName="min-w-[680px]"
+      columns={(
+        <>
+          <span className="flex-1">{t('usage.day')}</span>
+          {USAGE_PROVIDERS.map((provider) => (
+            <span className="w-20 text-right" key={provider.id}>{provider.label}</span>
+          ))}
+          <span className="w-20 text-right">{t('usage.total')}</span>
+          <span className="w-20 text-right">{t('usage.tokens')}</span>
+        </>
+      )}
     >
       {days.length ? [...days].reverse().slice(0, 8).map((day) => (
-        <div className="flex min-w-[600px] items-center gap-3 border-b py-2 text-[11.5px]" key={day.day}>
+        <div className="flex min-w-[680px] items-center gap-3 border-b py-2 text-[11.5px]" key={day.day}>
           <span className="flex-1">{formatDay(day.day, locale)}</span>
-          <span className="w-20 text-right tabular-nums text-[var(--text-tertiary)]">{formatMoney(day.byProvider[0].costUsd, locale)}</span>
-          <span className="w-20 text-right tabular-nums text-[var(--text-tertiary)]">{formatMoney(day.byProvider[1].costUsd, locale)}</span>
+          {USAGE_PROVIDERS.map((provider) => (
+            <span className="w-20 text-right tabular-nums text-[var(--text-tertiary)]" key={provider.id}>
+              {formatMoney(usageProviderDay(day.byProvider, provider.index).costUsd, locale)}
+            </span>
+          ))}
           <span className="w-20 text-right tabular-nums">{formatMoney(day.costUsd, locale)}</span>
           <span className="w-20 text-right tabular-nums text-[var(--text-tertiary)]">{formatNumber(day.totalTokens, locale)}</span>
         </div>
@@ -302,10 +338,18 @@ function DayTable({ days }: { days: DaySlice[] }) {
   )
 }
 
-function UsageTable({ columns, children }: { columns: ReactNode; children: ReactNode }) {
+function UsageTable({
+  columns,
+  children,
+  headerClassName = 'min-w-[500px]',
+}: {
+  columns: ReactNode
+  children: ReactNode
+  headerClassName?: string
+}) {
   return (
     <div>
-      <div className="flex min-w-[500px] items-center gap-3 border-b pb-[7px] text-[10.5px] text-[var(--text-tertiary)]">{columns}</div>
+      <div className={cn('flex items-center gap-3 border-b pb-[7px] text-[10.5px] text-[var(--text-tertiary)]', headerClassName)}>{columns}</div>
       {children}
     </div>
   )
@@ -395,8 +439,11 @@ function MonthUsageRow({
       </div>
       <UsageSplitBar byProvider={month.byProvider} byCost={byCost} length={peak ? usageValue(month, byCost) / peak : 0} />
       <div className="mt-1.5 flex items-center gap-3 text-[9.5px] text-[var(--text-tertiary)]">
-        <ProviderValue provider="claude" value={providerValue(month.byProvider[0], byCost)} byCost={byCost} locale={locale} />
-        <ProviderValue provider="codex" value={providerValue(month.byProvider[1], byCost)} byCost={byCost} locale={locale} />
+        {USAGE_PROVIDERS.map((provider) => {
+          const entry = usageProviderDay(month.byProvider, provider.index)
+          if (entry.totalTokens === 0 && entry.costUsd <= 0) return null
+          return <ProviderValue byCost={byCost} key={provider.id} locale={locale} provider={provider.id} value={providerValue(entry, byCost)} />
+        })}
         <span className="min-w-0 flex-1 truncate text-right">{topModelsLabel(month.topModels)}</span>
       </div>
     </div>
@@ -495,8 +542,11 @@ function ProjectUsageRow({
       <div className="mt-0.5 truncate text-[10.5px] text-[var(--text-tertiary)]">{caption}</div>
       <UsageSplitBar byProvider={project.byProvider} byCost={byCost} length={peak ? usageValue(project, byCost) / peak : 0} />
       <div className="mt-1.5 flex items-center gap-3 text-[9.5px] text-[var(--text-tertiary)]">
-        <ProviderValue provider="claude" value={providerValue(project.byProvider[0], byCost)} byCost={byCost} locale={locale} />
-        <ProviderValue provider="codex" value={providerValue(project.byProvider[1], byCost)} byCost={byCost} locale={locale} />
+        {USAGE_PROVIDERS.map((provider) => {
+          const entry = usageProviderDay(project.byProvider, provider.index)
+          if (entry.totalTokens === 0 && entry.costUsd <= 0) return null
+          return <ProviderValue byCost={byCost} key={provider.id} locale={locale} provider={provider.id} value={providerValue(entry, byCost)} />
+        })}
         <span className="min-w-0 flex-1 truncate text-right">{topModelsLabel(project.topModels)}</span>
       </div>
     </div>
@@ -521,15 +571,18 @@ function UsageListCard({ title, caption, total, action, children }: { title: str
   )
 }
 
-function UsageSplitBar({ byProvider, byCost, length }: { byProvider: [ProviderDay, ProviderDay]; byCost: boolean; length: number }) {
-  const claude = providerValue(byProvider[0], byCost)
-  const codex = providerValue(byProvider[1], byCost)
-  const total = claude + codex
+function UsageSplitBar({ byProvider, byCost, length }: { byProvider: ProviderDay[]; byCost: boolean; length: number }) {
+  const segments = USAGE_PROVIDERS.map((provider) => ({
+    ...provider,
+    value: providerValue(usageProviderDay(byProvider, provider.index), byCost),
+  }))
+  const total = segments.reduce((sum, segment) => sum + segment.value, 0)
   return (
     <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[var(--inset)]">
       <div className="flex h-full min-w-px overflow-hidden rounded-full" style={{ width: `${Math.max(0, Math.min(100, length * 100))}%` }}>
-        <div className="h-full bg-[#d97757]" style={{ width: `${total ? claude / total * 100 : 0}%` }} />
-        <div className="h-full bg-[var(--provider-codex)]" style={{ width: `${total ? codex / total * 100 : 0}%` }} />
+        {segments.map((segment) => (
+          <div className={cn('h-full', segment.barClass)} key={segment.id} style={{ width: `${total ? segment.value / total * 100 : 0}%` }} />
+        ))}
       </div>
     </div>
   )
@@ -542,12 +595,16 @@ function MonthActivityStrip({ history, month, byCost }: { history: UsageHistory;
     <div className="flex h-5 w-[168px] shrink-0 items-end gap-px" aria-hidden="true">
       {days.map((day) => {
         const value = byCost ? day.costUsd : day.totalTokens
-        const claude = providerValue(day.byProvider[0], byCost)
-        const total = claude + providerValue(day.byProvider[1], byCost)
+        const segments = USAGE_PROVIDERS.map((provider) => ({
+          ...provider,
+          value: providerValue(usageProviderDay(day.byProvider, provider.index), byCost),
+        }))
+        const total = segments.reduce((sum, segment) => sum + segment.value, 0)
         return (
           <div className="flex h-full min-w-px flex-1 flex-col-reverse overflow-hidden rounded-t-[1px] bg-[var(--inset)]" key={day.day}>
-            <div className="w-full bg-[var(--provider-codex)]" style={{ height: `${peak ? value / peak * 100 * (total ? 1 - claude / total : 0) : 0}%` }} />
-            <div className="w-full bg-[#d97757]" style={{ height: `${peak ? value / peak * 100 * (total ? claude / total : 0) : 0}%` }} />
+            {segments.map((segment) => (
+              <div className={cn('w-full', segment.barClass)} key={segment.id} style={{ height: `${peak && total ? value / peak * 100 * (segment.value / total) : 0}%` }} />
+            ))}
           </div>
         )
       })}
@@ -561,23 +618,23 @@ function ProviderValue({
   byCost,
   locale,
 }: {
-  provider: 'claude' | 'codex'
+  provider: UsageProvider
   value: number
   byCost: boolean
   locale: AppLocale
 }) {
   return (
     <span className="flex items-center gap-1.5">
-      <ProviderIcon className={cn('size-[11px]', provider === 'claude' ? 'text-[#d97757]' : 'text-foreground')} provider={provider} />
+      <ProviderIcon className={cn('size-[11px]', usageProviderMeta(provider).iconClass)} provider={provider} />
       {byCost ? formatMoney(value, locale) : formatNumber(value, locale)}
     </span>
   )
 }
 
-function ProviderLegend({ provider, label }: { provider: 'claude' | 'codex'; label: string }) {
+function ProviderLegend({ provider, label }: { provider: UsageProvider; label: string }) {
   return (
     <span className="flex items-center gap-1.5 text-[10.5px] text-[var(--text-secondary)]">
-      <ProviderIcon className={cn('size-3', provider === 'claude' ? 'text-[#d97757]' : 'text-foreground')} provider={provider} />
+      <ProviderIcon className={cn('size-3', usageProviderMeta(provider).iconClass)} provider={provider} />
       {label}
     </span>
   )

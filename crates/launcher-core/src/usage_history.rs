@@ -1,9 +1,10 @@
 //! Historical token and cost usage for the settings Usage page, scanned from
 //! the provider CLIs' own on-disk session transcripts (Claude Code's
-//! `~/.claude/projects` and Codex's `~/.codex/sessions`) the way T3 Code and
-//! `ccusage` do it, so usage covers turns driven outside Launcher too. Costs are
-//! priced against LiteLLM's model rate table, fetched at most daily and cached
-//! beside the app database.
+//! `~/.claude/projects`, Codex's `~/.codex/sessions`, and Antigravity's
+//! `~/.gemini/antigravity{,-cli}/brain/*/.system_generated/logs/transcript.jsonl`)
+//! the way T3 Code and `ccusage` do it, so usage covers turns driven outside
+//! Launcher too. Costs are priced against LiteLLM's model rate table, fetched
+//! at most daily and cached beside the app database.
 //!
 //! Everything here blocks on the filesystem and (for the rate table) the
 //! network, and must run on the background executor. Render reads only the
@@ -17,12 +18,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{Datelike as _, Local, NaiveDate, TimeZone as _, Utc};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 pub use launcher_protocol::usage_history::{
     CostQuality, DaySlice, MONTHLY_WINDOW, ModelSlice, MonthSlice, PricingStatus, ProjectSlice,
     ProviderDay, ProviderSlice, TokenTotals, UsageHistory, UsageProvider, UsageWindow,
-    WINDOW_CHOICES,
+    WINDOW_CHOICES, provider_day,
 };
 
 /// Files whose mtime predates the window start by more than this are skipped
@@ -61,6 +63,9 @@ fn might_carry_usage(line: &str, provider: UsageProvider) -> bool {
     match provider {
         UsageProvider::Claude => line.contains("\"usage\""),
         UsageProvider::Codex => line.contains("\"token_count\""),
+        UsageProvider::Antigravity => {
+            line.contains("\"input_tokens\"") || line.contains("\"output_tokens\"")
+        }
     }
 }
 
@@ -355,6 +360,104 @@ fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Option<UsageRecor
     })
 }
 
+/// Rolling state for one Antigravity `transcript.jsonl` file. `PLANNER_RESPONSE`
+/// lines carry the model slug (`gemini-4-neon-high`, `claude-opus-5-5-medium`,
+/// etc.) and token counts; `CHECKPOINT` compaction steps carry tokens without
+/// repeating `model`, so the most recent model is carried forward.
+struct AntigravityScanState {
+    session_id: String,
+    last_model: String,
+}
+
+impl AntigravityScanState {
+    fn new(session_id: String) -> Self {
+        Self {
+            session_id,
+            last_model: String::new(),
+        }
+    }
+}
+
+/// Extracts `<conversation_id>` from
+/// `<root>/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`.
+fn antigravity_session_id_from_path(path: &Path) -> String {
+    path.ancestors()
+        .nth(3)
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Parses one line of an Antigravity `transcript.jsonl` log.
+///
+/// Antigravity records `input_tokens` exclusive of `cache_read_tokens` (the
+/// same split as Claude), alongside `output_tokens`, `step_index`, and
+/// `created_at`. Cross-root duplicates (if a conversation exists under both
+/// `~/.gemini/antigravity` and `~/.gemini/antigravity-cli`) are eliminated by
+/// `dedupe_key`.
+fn parse_antigravity_line(line: &str, state: &mut AntigravityScanState) -> Option<UsageRecord> {
+    let record: Value = serde_json::from_str(line).ok()?;
+    let model = record
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    if let Some(model) = model {
+        state.last_model = model.to_owned();
+    }
+
+    let uncached_input = int(record.get("input_tokens"));
+    let cached_input = int(record.get("cache_read_tokens"));
+    let cache_creation = int(record
+        .get("cache_creation_tokens")
+        .or_else(|| record.get("cache_creation_input_tokens")));
+    let output = int(record.get("output_tokens"));
+    let reasoning = int(record
+        .get("thinking_tokens")
+        .or_else(|| record.get("reasoning_tokens")))
+    .min(output);
+    let totals = TokenTotals {
+        uncached_input,
+        cached_input,
+        cache_creation,
+        output,
+        reasoning,
+    };
+    if totals.total() == 0 {
+        return None;
+    }
+
+    let timestamp_ms =
+        parse_timestamp_ms(record.get("created_at").or_else(|| record.get("timestamp")))?;
+    let effective_model = model.unwrap_or(&state.last_model);
+    if effective_model.is_empty() {
+        return None;
+    }
+
+    let dedupe_key = (!state.session_id.is_empty())
+        .then(|| record.get("step_index").and_then(Value::as_u64))
+        .flatten()
+        .map(|step_index| format!("agy:{}:{step_index}", state.session_id));
+
+    Some(UsageRecord {
+        provider: UsageProvider::Antigravity,
+        timestamp_ms,
+        model: effective_model.to_owned(),
+        session_id: state.session_id.clone(),
+        // Transcript lines omit the workspace directory; `scan` resolves it
+        // from `conversation_summaries.db` without polluting the file cache.
+        project: String::new(),
+        totals,
+        reported_cost_usd: record
+            .get("cost_usd")
+            .or_else(|| record.get("costUSD"))
+            .and_then(Value::as_f64)
+            .filter(|cost| cost.is_finite()),
+        dedupe_key,
+    })
+}
+
 /* ------------------------------------------------------------------------- */
 /* Pricing                                                                   */
 /* ------------------------------------------------------------------------- */
@@ -409,12 +512,35 @@ fn normalize_model_name(model: &str) -> String {
     }
 }
 
+const EFFORT_SUFFIXES: [&str; 6] = ["-xhigh", "-high", "-medium", "-low", "-minimal", "-max"];
+
+fn strip_effort_suffix(model: &str) -> Option<&str> {
+    EFFORT_SUFFIXES
+        .iter()
+        .find_map(|suffix| model.strip_suffix(suffix))
+}
+
 fn lookup_rate<'a>(table: &'a RateTable, model: &str) -> Option<&'a ModelRate> {
     let normalized = normalize_model_name(model);
     if normalized.is_empty() || UNPRICEABLE_MODELS.contains(&normalized.as_str()) {
         return None;
     }
-    table.rates.get(&normalized)
+    if let Some(rate) = table.rates.get(&normalized) {
+        return Some(rate);
+    }
+    // Antigravity encodes reasoning effort as a slug suffix (for example
+    // `gemini-4-neon-high` or `claude-opus-5-5-medium`), while LiteLLM lists
+    // rates under the base model slug.
+    let base = strip_effort_suffix(&normalized)
+        .filter(|base| !base.is_empty() && !UNPRICEABLE_MODELS.contains(base))?;
+    if let Some(rate) = table.rates.get(base) {
+        return Some(rate);
+    }
+    if base.contains('.') {
+        let dashed = base.replace('.', "-");
+        return table.rates.get(&dashed);
+    }
+    None
 }
 
 /// Projects the LiteLLM document into a rate table. Entries without both an
@@ -558,18 +684,142 @@ pub struct FileCacheEntry {
 
 pub type ScanCache = HashMap<PathBuf, FileCacheEntry>;
 
-/// The transcript root scanned for one provider.
-fn provider_root(provider: UsageProvider) -> Option<PathBuf> {
+/// The transcript roots scanned for one provider.
+fn provider_roots(provider: UsageProvider) -> Vec<PathBuf> {
     match provider {
         UsageProvider::Claude => match std::env::var_os("CLAUDE_CONFIG_DIR") {
-            Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir).join("projects")),
-            _ => dirs::home_dir().map(|home| home.join(".claude/projects")),
+            Some(dir) if !dir.is_empty() => vec![PathBuf::from(dir).join("projects")],
+            _ => dirs::home_dir()
+                .map(|home| vec![home.join(".claude/projects")])
+                .unwrap_or_default(),
         },
         UsageProvider::Codex => match std::env::var_os("CODEX_HOME") {
-            Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir).join("sessions")),
-            _ => dirs::home_dir().map(|home| home.join(".codex/sessions")),
+            Some(dir) if !dir.is_empty() => vec![PathBuf::from(dir).join("sessions")],
+            _ => dirs::home_dir()
+                .map(|home| vec![home.join(".codex/sessions")])
+                .unwrap_or_default(),
+        },
+        UsageProvider::Antigravity => match std::env::var_os("ANTIGRAVITY_HOME") {
+            Some(dir) if !dir.is_empty() => vec![PathBuf::from(dir)],
+            _ => dirs::home_dir()
+                .map(|home| {
+                    vec![
+                        home.join(".gemini/antigravity"),
+                        home.join(".gemini/antigravity-cli"),
+                    ]
+                })
+                .unwrap_or_default(),
         },
     }
+}
+
+/// Lists Antigravity compact `transcript.jsonl` files under
+/// `<root>/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`
+/// modified at or after `since_ms`. Direct stat avoids recursing into
+/// unrelated `conversations/`, recordings, or `transcript_full.jsonl` files.
+fn list_antigravity_transcripts(
+    root: &Path,
+    since_ms: i64,
+    found: &mut Vec<(PathBuf, u64, i64)>,
+) -> usize {
+    let brain = root.join("brain");
+    let Ok(entries) = std::fs::read_dir(&brain) else {
+        return 0;
+    };
+    let mut skipped = 0;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let path = entry
+            .path()
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let mtime_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or(0);
+        if mtime_ms < since_ms {
+            skipped += 1;
+            continue;
+        }
+        found.push((path, metadata.len(), mtime_ms));
+    }
+    skipped
+}
+
+fn parse_antigravity_workspace_uris(raw: &str, project_roots: &[PathBuf]) -> Option<String> {
+    let uris: Vec<String> = serde_json::from_str(raw).ok()?;
+    let paths: Vec<PathBuf> = uris
+        .into_iter()
+        .filter_map(|uri| {
+            if uri.starts_with("file://") {
+                url::Url::parse(&uri).ok()?.to_file_path().ok()
+            } else if !uri.is_empty() {
+                Some(PathBuf::from(uri))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    // Prefer a URI under a known Launcher project root when a conversation
+    // lists multiple aliases (such as `/var/...` alongside `/private/var/...`).
+    let preferred = paths
+        .iter()
+        .find(|path| project_roots.iter().any(|root| path.starts_with(root)))
+        .or_else(|| paths.first())?;
+    Some(preferred.display().to_string())
+}
+
+/// Loads `conversation_id -> workspace path` from Antigravity's read-only
+/// `conversation_summaries.db`. Fails soft to an empty map if the database is
+/// missing, locked, or its schema changes.
+fn load_antigravity_projects(root: &Path, project_roots: &[PathBuf]) -> HashMap<String, String> {
+    let db_path = root.join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return HashMap::new();
+    }
+    let Ok(connection) = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return HashMap::new();
+    };
+    let _ = connection.busy_timeout(Duration::from_millis(500));
+    let Ok(mut statement) = connection.prepare(
+        "SELECT conversation_id, workspace_uris FROM conversation_summaries \
+         WHERE workspace_uris != '' AND workspace_uris != '[]'",
+    ) else {
+        return HashMap::new();
+    };
+    let Ok(rows) = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) else {
+        return HashMap::new();
+    };
+    let mut projects = HashMap::new();
+    for row in rows.flatten() {
+        let (conversation_id, workspace_uris) = row;
+        if let Some(path) = parse_antigravity_workspace_uris(&workspace_uris, project_roots) {
+            projects.insert(conversation_id, path);
+        }
+    }
+    projects
 }
 
 /// Lists `.jsonl` transcripts under `root` modified at or after `since_ms`.
@@ -626,6 +876,8 @@ fn read_transcript_records(path: &Path, provider: UsageProvider) -> Option<Vec<U
     let mut line = String::new();
     let mut records = Vec::new();
     let mut codex_state = CodexScanState::new();
+    let mut antigravity_state = (provider == UsageProvider::Antigravity)
+        .then(|| AntigravityScanState::new(antigravity_session_id_from_path(path)));
     let mut seen_in_file = HashSet::new();
 
     loop {
@@ -667,6 +919,21 @@ fn read_transcript_records(path: &Path, provider: UsageProvider) -> Option<Vec<U
                     records.push(record);
                 }
             }
+            UsageProvider::Antigravity => {
+                if !might_carry_usage(&line, provider) {
+                    continue;
+                }
+                if let Some(state) = antigravity_state.as_mut()
+                    && let Some(record) = parse_antigravity_line(&line, state)
+                {
+                    if let Some(key) = &record.dedupe_key {
+                        if !seen_in_file.insert(key.clone()) {
+                            continue;
+                        }
+                    }
+                    records.push(record);
+                }
+            }
         }
     }
     Some(records)
@@ -693,16 +960,32 @@ struct Bucket {
     reported_records: u64,
 }
 
+fn empty_by_provider() -> Vec<ProviderDay> {
+    vec![ProviderDay::default(); UsageProvider::ALL.len()]
+}
+
 /// Per-project accumulation, keyed by the resolved project path.
-#[derive(Default)]
 struct ProjectAccumulator {
     cost_usd: f64,
     total_tokens: u64,
-    by_provider: [ProviderDay; 2],
+    by_provider: Vec<ProviderDay>,
     sessions: HashSet<(UsageProvider, String)>,
     /// Cost per model, for the row's "top models" caption.
     models: HashMap<String, f64>,
     last_day: Option<NaiveDate>,
+}
+
+impl Default for ProjectAccumulator {
+    fn default() -> Self {
+        Self {
+            cost_usd: 0.0,
+            total_tokens: 0,
+            by_provider: empty_by_provider(),
+            sessions: HashSet::new(),
+            models: HashMap::new(),
+            last_day: None,
+        }
+    }
 }
 
 /// Folds records into `(day, provider, model)` buckets with global cross-file
@@ -755,7 +1038,17 @@ impl Aggregator {
             .unwrap_or_else(|| cwd.to_owned())
     }
 
+    #[cfg(test)]
     fn add(&mut self, record: &UsageRecord, rates: &RateTable) {
+        self.add_with_project(record, None, rates);
+    }
+
+    fn add_with_project(
+        &mut self,
+        record: &UsageRecord,
+        project_override: Option<&str>,
+        rates: &RateTable,
+    ) {
         if let Some(key) = &record.dedupe_key {
             if !self.seen.insert(key.clone()) {
                 return;
@@ -812,7 +1105,8 @@ impl Aggregator {
         }
 
         let tokens = record.totals.total();
-        let project_key = self.resolve_project(&record.project);
+        let raw_project = project_override.unwrap_or(record.project.as_str());
+        let project_key = self.resolve_project(raw_project);
         let project = self.projects.entry(project_key).or_default();
         project.cost_usd += cost_usd;
         project.total_tokens += tokens;
@@ -855,58 +1149,77 @@ pub fn scan(
     let mut errors = Vec::new();
 
     for provider in UsageProvider::ALL {
-        let Some(root) = provider_root(provider) else {
-            continue;
-        };
-        if !root.is_dir() {
-            // Provider never used on this machine; zero usage, not an error.
-            continue;
-        }
-        let mut files = Vec::new();
-        skipped_files += list_transcript_files(&root, mtime_cutoff_ms, &mut files);
-        if files.is_empty() && std::fs::read_dir(&root).is_err() {
-            errors.push(format!(
-                "{} transcripts at {} could not be read.",
-                provider.label(),
-                root.display()
-            ));
-            continue;
-        }
-        for (path, size, mtime_ms) in files {
-            scanned_files += 1;
-            let cached = cache.get(&path);
-            // Provider is part of the identity: if both providers were ever
-            // pointed at one directory, a hit parsed by the other parser must
-            // not be reused.
-            let records = match cached {
-                Some(entry)
-                    if entry.size == size
-                        && entry.mtime_ms == mtime_ms
-                        && entry.provider == provider =>
-                {
-                    &entry.records
+        for root in provider_roots(provider) {
+            if !root.is_dir() {
+                // Provider never used on this machine; zero usage, not an error.
+                continue;
+            }
+            let mut files = Vec::new();
+            let scan_root = if provider == UsageProvider::Antigravity {
+                let brain = root.join("brain");
+                if !brain.is_dir() {
+                    continue;
                 }
-                _ => match read_transcript_records(&path, provider) {
-                    Some(records) => {
-                        &cache
-                            .entry(path)
-                            .insert_entry(FileCacheEntry {
-                                size,
-                                mtime_ms,
-                                provider,
-                                records,
-                            })
-                            .into_mut()
-                            .records
-                    }
-                    // A read failure is not an empty transcript: caching it
-                    // under this (size, mtime) would silently drop the file's
-                    // usage until it changes.
-                    None => continue,
-                },
+                skipped_files += list_antigravity_transcripts(&root, mtime_cutoff_ms, &mut files);
+                brain
+            } else {
+                skipped_files += list_transcript_files(&root, mtime_cutoff_ms, &mut files);
+                root.clone()
             };
-            for record in records {
-                aggregator.add(record, rates);
+            if files.is_empty() && std::fs::read_dir(&scan_root).is_err() {
+                errors.push(format!(
+                    "{} transcripts at {} could not be read.",
+                    provider.label(),
+                    scan_root.display()
+                ));
+                continue;
+            }
+            let antigravity_projects = if provider == UsageProvider::Antigravity && !files.is_empty()
+            {
+                load_antigravity_projects(&root, project_roots)
+            } else {
+                HashMap::new()
+            };
+            for (path, size, mtime_ms) in files {
+                scanned_files += 1;
+                let cached = cache.get(&path);
+                // Provider is part of the identity: if both providers were ever
+                // pointed at one directory, a hit parsed by the other parser must
+                // not be reused.
+                let records = match cached {
+                    Some(entry)
+                        if entry.size == size
+                            && entry.mtime_ms == mtime_ms
+                            && entry.provider == provider =>
+                    {
+                        &entry.records
+                    }
+                    _ => match read_transcript_records(&path, provider) {
+                        Some(records) => {
+                            &cache
+                                .entry(path)
+                                .insert_entry(FileCacheEntry {
+                                    size,
+                                    mtime_ms,
+                                    provider,
+                                    records,
+                                })
+                                .into_mut()
+                                .records
+                        }
+                        // A read failure is not an empty transcript: caching it
+                        // under this (size, mtime) would silently drop the file's
+                        // usage until it changes.
+                        None => continue,
+                    },
+                };
+                for record in records {
+                    let project_override = (provider == UsageProvider::Antigravity
+                        && record.project.is_empty())
+                    .then(|| antigravity_projects.get(&record.session_id).map(String::as_str))
+                    .flatten();
+                    aggregator.add_with_project(record, project_override, rates);
+                }
             }
         }
     }
@@ -968,7 +1281,7 @@ fn derive_history(
             day: *day,
             cost_usd: 0.0,
             total_tokens: 0,
-            by_provider: [ProviderDay::default(); 2],
+            by_provider: empty_by_provider(),
         });
         day_entry.cost_usd += bucket.cost_usd;
         day_entry.total_tokens += tokens;
@@ -1028,7 +1341,7 @@ fn derive_history(
                 first_day: first_of_month(day.day),
                 cost_usd: 0.0,
                 total_tokens: 0,
-                by_provider: [ProviderDay::default(); 2],
+                by_provider: empty_by_provider(),
                 sessions: 0,
                 active_days: 0,
                 top_models: Vec::new(),
@@ -1669,5 +1982,118 @@ mod tests {
         assert_eq!(days[0], since);
         assert_eq!(days[2], until);
         assert_eq!(enumerate_days(until, since), Vec::<NaiveDate>::new());
+    }
+
+    #[test]
+    fn antigravity_lines_parse_tokens_dedupe_and_carry_model_for_checkpoints() {
+        let mut state = AntigravityScanState::new("conv-123".to_owned());
+        let user_line = r#"{"type":"USER_INPUT","step_index":0,"created_at":"2026-12-05T18:45:35Z","content":"hi"}"#;
+        assert!(parse_antigravity_line(user_line, &mut state).is_none());
+
+        let planner_line = r#"{"type":"PLANNER_RESPONSE","step_index":4,"created_at":"2026-12-05T18:45:43Z",
+            "model":"gemini-4-neon-high","input_tokens":2616,"output_tokens":114,
+            "cache_read_tokens":13230,"source":"MODEL","status":"DONE"}"#
+            .replace('\n', " ");
+        let planner = parse_antigravity_line(&planner_line, &mut state)
+            .expect("planner response carries token usage");
+        assert_eq!(planner.provider, UsageProvider::Antigravity);
+        assert_eq!(planner.model, "gemini-4-neon-high");
+        assert_eq!(planner.session_id, "conv-123");
+        assert_eq!(planner.dedupe_key.as_deref(), Some("agy:conv-123:4"));
+        // input_tokens is already exclusive of cache_read_tokens.
+        assert_eq!(planner.totals.uncached_input, 2616);
+        assert_eq!(planner.totals.cached_input, 13230);
+        assert_eq!(planner.totals.output, 114);
+        assert_eq!(planner.totals.total(), 2616 + 13230 + 114);
+
+        // CHECKPOINT compaction steps omit `model` and reuse the session's active model.
+        let checkpoint_line = r#"{"type":"CHECKPOINT","step_index":371,"created_at":"2026-12-05T19:00:00Z",
+            "input_tokens":4052,"output_tokens":4698,"cache_read_tokens":432936,
+            "source":"SYSTEM","status":"DONE"}"#
+            .replace('\n', " ");
+        let checkpoint = parse_antigravity_line(&checkpoint_line, &mut state)
+            .expect("checkpoint inherits last planner model");
+        assert_eq!(checkpoint.model, "gemini-4-neon-high");
+        assert_eq!(checkpoint.dedupe_key.as_deref(), Some("agy:conv-123:371"));
+        assert_eq!(checkpoint.totals.uncached_input, 4052);
+        assert_eq!(checkpoint.totals.cached_input, 432936);
+        assert_eq!(checkpoint.totals.output, 4698);
+    }
+
+    #[test]
+    fn antigravity_effort_suffixes_resolve_base_model_rates() {
+        let rates = rate_table(&[
+            ("gemini-4-neon", FLAT_RATE),
+            ("claude-opus-5-5", FLAT_RATE),
+            ("gemini-3-8-flash", FLAT_RATE),
+            ("opus", FLAT_RATE),
+        ]);
+        assert!(lookup_rate(&rates, "gemini-4-neon-high").is_some());
+        assert!(lookup_rate(&rates, "gemini-4-neon-xhigh").is_some());
+        assert!(lookup_rate(&rates, "claude-opus-5-5-medium").is_some());
+        assert!(lookup_rate(&rates, "gemini-3.8-flash-low").is_some());
+        assert!(
+            lookup_rate(&rates, "opus-high").is_none(),
+            "stripping effort must not price a bare unpriceable family name"
+        );
+    }
+
+    #[test]
+    fn antigravity_brain_listing_and_summary_db_resolve_projects() {
+        let root = std::env::temp_dir().join(format!(
+            "launcher-agy-usage-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let log_dir = root
+            .join("brain")
+            .join("conv-abc")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let compact = log_dir.join("transcript.jsonl");
+        let full = log_dir.join("transcript_full.jsonl");
+        std::fs::write(
+            &compact,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-05T18:45:35Z","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20,"cache_read_tokens":50}"#,
+        )
+        .unwrap();
+        std::fs::write(&full, "{}").unwrap();
+
+        let db = Connection::open(root.join("conversation_summaries.db")).unwrap();
+        db.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries (conversation_id, workspace_uris) VALUES (?1, ?2)",
+            [
+                "conv-abc",
+                r#"["file:///Users/me/other","file:///Users/me/dev/my%20app/sub"]"#,
+            ],
+        )
+        .unwrap();
+        drop(db);
+
+        let mut found = Vec::new();
+        let skipped = list_antigravity_transcripts(&root, 0, &mut found);
+        assert_eq!(skipped, 0);
+        assert_eq!(found.len(), 1, "only compact transcript.jsonl is scanned");
+        assert_eq!(found[0].0, compact);
+        assert_eq!(antigravity_session_id_from_path(&found[0].0), "conv-abc");
+
+        let project_roots = [PathBuf::from("/Users/me/dev/my app")];
+        let projects = load_antigravity_projects(&root, &project_roots);
+        assert_eq!(
+            projects.get("conv-abc").map(String::as_str),
+            Some("/Users/me/dev/my app/sub")
+        );
+
+        let records = read_transcript_records(&compact, UsageProvider::Antigravity)
+            .expect("transcript parses");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].session_id, "conv-abc");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
