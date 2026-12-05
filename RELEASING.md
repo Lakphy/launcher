@@ -75,9 +75,7 @@ words, don't do it casually.
 
 ### 2. Developer ID signing + notarization
 
-Copy `.env.example` to `.env` and replace the signing and analytics
-placeholders. Bun loads these values before Cargo compiles the release, so the
-analytics endpoint and website ID are embedded in the executable. The script
+Copy `.env.example` to `.env` and replace the signing placeholder. The script
 notarizes with the `NOTARY` keychain profile by default. On a fresh machine:
 
 ```sh
@@ -222,8 +220,6 @@ Repository secrets are optional. A missing secret skips that signature and the r
 | `APPLE_APP_SPECIFIC_PASSWORD` | app-specific password for that Apple ID |
 | `APPLE_TEAM_ID` | Developer Team ID |
 | `SPARKLE_PRIVATE_KEY` | EdDSA private key. Unset skips the signed update feeds. |
-| `LAUNCHER_ANALYTICS_ENDPOINT` | embedded only when both analytics values are set |
-| `LAUNCHER_ANALYTICS_WEBSITE_ID` | embedded only when both analytics values are set |
 | `WINDOWS_CERTIFICATE` | optional Authenticode `.pfx`, base64. Unset ships an unsigned Windows installer. |
 | `WINDOWS_CERTIFICATE_PASSWORD` | password for that `.pfx` |
 ### Options

@@ -53,8 +53,6 @@ Options:
 
 Environment:
   LAUNCHER_SIGNING_IDENTITY         Developer ID identity; unset skips to ad-hoc
-  LAUNCHER_ANALYTICS_ENDPOINT       optional analytics endpoint embedded at build
-  LAUNCHER_ANALYTICS_WEBSITE_ID     optional analytics website ID embedded at build
   LAUNCHER_DOWNLOAD_URL_PREFIX      base URL for archive links
                                 (default: ${defaultDownloadUrlPrefix})
   SPARKLE_BIN                   Sparkle tools dir (default: the bundle.sh cache
@@ -139,8 +137,6 @@ const notaryProfile =
   defaultNotaryProfile;
 const explicitBuildNumber =
   values["build-number"] ?? process.env.LAUNCHER_BUILD_NUMBER;
-const analyticsEndpoint = process.env.LAUNCHER_ANALYTICS_ENDPOINT?.trim();
-const analyticsWebsiteId = process.env.LAUNCHER_ANALYTICS_WEBSITE_ID?.trim();
 const localOnly = values.local ?? false;
 const downloadUrlPrefix =
   process.env.LAUNCHER_DOWNLOAD_URL_PREFIX ?? defaultDownloadUrlPrefix;
@@ -159,11 +155,6 @@ const fullRelease = !localOnly && !adhoc && !skipNotarize;
 if (explicitBuildNumber && !/^\d+(?:\.\d+){0,2}$/.test(explicitBuildNumber)) {
   throw new Error(
     "--build-number must contain one to three period-separated integers.",
-  );
-}
-if (!analyticsEndpoint || !analyticsWebsiteId) {
-  console.warn(
-    "Analytics endpoint is not configured. This build will not send usage data.",
   );
 }
 
@@ -363,7 +354,7 @@ try {
       ? "Assembling the app bundle"
       : "Building and assembling the app bundle",
   );
-  await $`env LAUNCHER_CODESIGN_IDENTITY=${identity} LAUNCHER_ANALYTICS_ENDPOINT=${analyticsEndpoint ?? ""} LAUNCHER_ANALYTICS_WEBSITE_ID=${analyticsWebsiteId ?? ""} LAUNCHER_SKIP_CARGO_BUILD=${values["skip-build"] ? "1" : "0"} ${join(projectRoot, "scripts", "bundle.sh")} release`;
+  await $`env LAUNCHER_CODESIGN_IDENTITY=${identity} LAUNCHER_SKIP_CARGO_BUILD=${values["skip-build"] ? "1" : "0"} ${join(projectRoot, "scripts", "bundle.sh")} release`;
   for (const artifact of [
     join(contentsDirectory, "MacOS", executableName),
     bundledDaemonExecutable,

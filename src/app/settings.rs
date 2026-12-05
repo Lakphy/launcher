@@ -254,15 +254,6 @@ impl Launcher {
         let updater_available = cx
             .try_global::<crate::updater::UpdaterState>()
             .is_some_and(|updater| updater.0.is_some());
-        let analytics_enabled = self.state.analytics_enabled;
-        let analytics_toggle = toggle_switch(
-            "anonymous-analytics-toggle",
-            analytics_enabled,
-            false,
-            theme,
-            cx,
-            move |this, _, cx| this.set_analytics_enabled(!analytics_enabled, cx),
-        );
         div()
             .child(
                 div()
@@ -289,42 +280,6 @@ impl Launcher {
                             .text_color(theme.text_secondary)
                             .child(tr!("settings.local_by_default_description")),
                     ),
-            )
-            .child(
-                div()
-                    .mt(px(15.0))
-                    .w_full()
-                    .min_h(px(60.0))
-                    .px(px(20.0))
-                    .py(px(12.0))
-                    .rounded(tokens::radius::lg())
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.raised)
-                    .flex()
-                    .items_center()
-                    .gap(px(24.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(tokens::font::headline())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(tr!("settings.share_anonymous_usage_data")),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(5.0))
-                                    .text_size(tokens::font::subhead())
-                                    .line_height(sp(18.0))
-                                    .text_color(theme.text_secondary)
-                                    .child(tr!("settings.share_anonymous_usage_data_description")),
-                            ),
-                    )
-                    .child(analytics_toggle),
             )
             .child(
                 div()
@@ -420,13 +375,6 @@ impl Launcher {
                 )
             })
             .into_any_element()
-    }
-
-    fn set_analytics_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.state.analytics_enabled = enabled;
-        self.analytics.set_enabled(enabled);
-        self.save();
-        cx.notify();
     }
 
     fn set_automatic_updates_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {

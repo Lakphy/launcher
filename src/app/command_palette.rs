@@ -828,7 +828,7 @@ impl Launcher {
                 AppPage::General,
                 "settings.general",
                 "icons/settings.svg",
-                "settings preferences general local privacy updates",
+                "settings preferences general local updates",
             ),
             (
                 AppPage::Appearance,
@@ -1426,7 +1426,6 @@ impl Launcher {
             let project = Project::from_path(summary.cwd.clone());
             let project_id = project.id;
             self.state.projects.push(project);
-            self.analytics.track(crate::analytics::Event::ProjectAdded);
             project_id
         };
         let provider = summary.provider();

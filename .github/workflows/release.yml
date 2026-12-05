@@ -117,9 +117,6 @@ jobs:
         run: rm -f target/release/launcher-*.tar.gz
 
       - name: Bundle
-        env:
-          LAUNCHER_ANALYTICS_ENDPOINT: ${{ secrets.LAUNCHER_ANALYTICS_ENDPOINT }}
-          LAUNCHER_ANALYTICS_WEBSITE_ID: ${{ secrets.LAUNCHER_ANALYTICS_WEBSITE_ID }}
         run: ./scripts/bundle-linux.sh
 
       - uses: actions/upload-artifact@v7
@@ -180,9 +177,6 @@ jobs:
         run: rm -f target/release/launcher-*.tar.gz
 
       - name: Bundle
-        env:
-          LAUNCHER_ANALYTICS_ENDPOINT: ${{ secrets.LAUNCHER_ANALYTICS_ENDPOINT }}
-          LAUNCHER_ANALYTICS_WEBSITE_ID: ${{ secrets.LAUNCHER_ANALYTICS_WEBSITE_ID }}
         run: ./scripts/bundle-linux.sh
 
       - uses: actions/upload-artifact@v7
@@ -229,8 +223,6 @@ jobs:
 
       - name: Bundle
         env:
-          LAUNCHER_ANALYTICS_ENDPOINT: ${{ secrets.LAUNCHER_ANALYTICS_ENDPOINT }}
-          LAUNCHER_ANALYTICS_WEBSITE_ID: ${{ secrets.LAUNCHER_ANALYTICS_WEBSITE_ID }}
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: bun scripts/bundle-windows.ts
@@ -281,8 +273,6 @@ jobs:
 
       - name: Bundle
         env:
-          LAUNCHER_ANALYTICS_ENDPOINT: ${{ secrets.LAUNCHER_ANALYTICS_ENDPOINT }}
-          LAUNCHER_ANALYTICS_WEBSITE_ID: ${{ secrets.LAUNCHER_ANALYTICS_WEBSITE_ID }}
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: bun scripts/bundle-windows.ts
@@ -480,8 +470,6 @@ jobs:
       - name: Release
         env:
           LAUNCHER_SIGNING_IDENTITY: ${{ secrets.LAUNCHER_SIGNING_IDENTITY }}
-          LAUNCHER_ANALYTICS_ENDPOINT: ${{ secrets.LAUNCHER_ANALYTICS_ENDPOINT }}
-          LAUNCHER_ANALYTICS_WEBSITE_ID: ${{ secrets.LAUNCHER_ANALYTICS_WEBSITE_ID }}
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
           args=(--local)
