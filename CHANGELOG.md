@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.1.1]
+
+- Remove all product analytics telemetry and the anonymous usage-sharing setting across Desktop and Web.
+- Unify the monochrome macOS shell, floating canvas, titlebar, and UI design tokens.
+- Fix coding-agent CLI discovery on machines with slow shell profiles.
+
 ## [0.1.0]
 
 - Add daemon-managed account quota tracking and history across supported providers, including balances, rate-limit windows, and banked resets.
