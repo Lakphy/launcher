@@ -213,37 +213,33 @@ pub(super) fn render_message_footer(
     let theme = *theme;
     let message_id = message.id;
     let copy_launcher = launcher.clone();
-    let footer_color = if theme.is_dark {
-        gpui::hsla(126.93 / 360.0, 0.000_000_1, 0.543_95, 1.0)
-    } else {
-        theme.text_ghost
-    };
+    let footer_color = theme.text_tertiary;
     let timestamp = div()
-        .h(px(27.0))
-        .px(px(4.0))
+        .h(tokens::size::toolbar_button())
+        .px(tokens::space::xs())
         .flex()
         .items_center()
-        .text_size(sp(12.5))
-        .line_height(sp(14.0))
+        .text_size(tokens::font::caption())
+        .line_height(tokens::font::caption_line())
         .text_color(footer_color)
         .child(format_message_time(footer_time));
     let copy_button = div()
         .id(SharedString::from(format!("copy-message-{message_id}")))
-        .w(px(27.0))
-        .h(px(27.0))
-        .rounded(px(8.0))
+        .size(tokens::size::toolbar_button())
+        .rounded(tokens::radius::sm())
         .flex()
         .items_center()
         .justify_center()
-        .cursor_default()
-        .hover(|element| element.bg(theme.overlay_strong))
+        .cursor_pointer()
+        .hover(|element| element.bg(theme.overlay))
+        .active(|element| element.bg(theme.overlay_strong))
         .child(icon(
             if copied {
                 "icons/check.svg"
             } else {
                 "icons/copy.svg"
             },
-            14.0,
+            tokens::size::ICON_SM,
             footer_color,
         ))
         .tooltip(Tooltip::text(if copied {
@@ -259,10 +255,10 @@ pub(super) fn render_message_footer(
         });
     let mut footer = div()
         .w_full()
-        .h(px(27.0))
+        .h(tokens::size::toolbar_button())
         .flex()
         .items_center()
-        .gap(px(1.0))
+        .gap(px(2.0))
         .when(!force_visible, |element| {
             element
                 .invisible()
@@ -284,13 +280,12 @@ pub(super) fn render_message_footer(
             };
             let fork_button = div()
                 .id(SharedString::from(format!("fork-response-{message_id}")))
-                .w(px(27.0))
-                .h(px(27.0))
-                .rounded(px(8.0))
+                .size(tokens::size::toolbar_button())
+                .rounded(tokens::radius::sm())
                 .flex()
                 .items_center()
                 .justify_center()
-                .cursor_default()
+                .when(!action.enabled, |element| element.cursor_default())
                 .when(!action.enabled && !action.preparing, |element| {
                     element.opacity(0.45)
                 })
@@ -302,7 +297,9 @@ pub(super) fn render_message_footer(
                 }));
             footer = footer.child(if action.enabled {
                 fork_button
-                    .hover(|element| element.bg(theme.overlay_strong))
+                    .cursor_pointer()
+                    .hover(|element| element.bg(theme.overlay))
+                    .active(|element| element.bg(theme.overlay_strong))
                     .on_click(move |_, _, cx| {
                         let _ = fork_launcher.update(cx, |this, cx| {
                             this.fork_session_from_response(
@@ -326,15 +323,15 @@ pub(super) fn render_message_footer(
                 .id(SharedString::from(format!(
                     "user-message-action-{message_id}"
                 )))
-                .w(px(27.0))
-                .h(px(27.0))
-                .rounded(px(8.0))
+                .size(tokens::size::toolbar_button())
+                .rounded(tokens::radius::sm())
                 .flex()
                 .items_center()
                 .justify_center()
-                .cursor_default()
-                .hover(|element| element.bg(theme.overlay_strong))
-                .child(icon("icons/rewind.svg", 14.0, footer_color))
+                .cursor_pointer()
+                .hover(|element| element.bg(theme.overlay))
+                .active(|element| element.bg(theme.overlay_strong))
+                .child(icon("icons/rewind.svg", tokens::size::ICON_SM, footer_color))
                 .tooltip(Tooltip::text(tr_cow!("session.revert_to_here")))
                 .on_click(move |_, window, cx| {
                     let _ = edit_launcher.update(cx, |this, cx| {
@@ -358,7 +355,7 @@ pub(super) struct MessageRender<'a> {
     pub(super) assistant_message_action: Option<AssistantMessageAction>,
     pub(super) user_message_action: Option<UserMessageAction>,
     pub(super) user_message_viewport: Option<&'a UserMessageScrollViewport>,
-    pub(super) message_edit_input: Option<Entity<ComposerInput>>,
+    pub(super) message_edit_input: Option<(Entity<ComposerInput>, bool)>,
     pub(super) attachment_menus: Vec<ContextMenuHandle>,
     pub(super) attachment_images: Vec<Option<Arc<gpui::Image>>>,
     /// Captured from the selected daemon before the virtualized row is built.
@@ -408,7 +405,7 @@ fn render_sent_message_attachments(
             )))
             .w(px(96.0))
             .h(px(80.0))
-            .rounded(px(9.0))
+            .rounded(tokens::radius::md())
             .overflow_hidden()
             .border_1()
             .border_color(theme.border)
@@ -417,6 +414,7 @@ fn render_sent_message_attachments(
             .tab_index(0)
             .focus_visible(|style| style.border_color(theme.accent))
             .tooltip(Tooltip::text(attachment.name.clone()));
+        let tile_inner_radius = px(tokens::radius::concentric(tokens::radius::MD, 1.0));
         if attachment.is_image {
             let key_menu = menu.clone();
             if let Some(attachment_image) = attachment_image.as_ref() {
@@ -432,7 +430,8 @@ fn render_sent_message_attachments(
                             "message-{message_id}-attachment-{index}-preview"
                         )))
                         .size_full()
-                        .cursor_default()
+                        .rounded(tile_inner_radius)
+                        .cursor_pointer()
                         .on_click(move |_, window, cx| {
                             let _ = preview_launcher.update(cx, |this, cx| {
                                 this.open_image_preview(
@@ -447,6 +446,7 @@ fn render_sent_message_attachments(
                         .child(
                             img(attachment_image.clone())
                                 .size_full()
+                                .rounded(tile_inner_radius)
                                 .object_fit(ObjectFit::Cover),
                         ),
                 );
@@ -501,7 +501,7 @@ fn render_sent_message_attachments(
                             .w_full()
                             .truncate()
                             .text_center()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::caption())
                             .text_color(theme.text_secondary)
                             .child(attachment.name.clone()),
                     ),
@@ -596,7 +596,7 @@ pub(super) fn render_message(params: MessageRender, cx: &mut App) -> AnyElement 
             ) {
                 column = column.child(attachments);
             }
-            if let Some(edit_input) = message_edit_input {
+            if let Some((edit_input, edit_focused)) = message_edit_input {
                 let can_submit = !edit_input.read(cx).content(cx).trim().is_empty()
                     || !message.attachments.is_empty();
                 let cancel_launcher = launcher.clone();
@@ -605,15 +605,24 @@ pub(super) fn render_message(params: MessageRender, cx: &mut App) -> AnyElement 
                     div()
                         .w_full()
                         .max_w(px(540.0))
-                        .rounded(px(12.0))
-                        .bg(theme.raised)
+                        .rounded(tokens::radius::lg())
+                        .border_1()
+                        .border_color(if edit_focused {
+                            theme.input_border_focus
+                        } else {
+                            theme.border
+                        })
+                        .when(!edit_focused, |card| {
+                            card.hover(|style| style.border_color(theme.border_strong))
+                        })
+                        .bg(theme.composer)
                         .pt(px(9.0))
                         .pb(px(8.0))
                         .child(edit_input)
                         .child(
                             div()
                                 .mt(px(7.0))
-                                .px(px(12.0))
+                                .px(tokens::space::md())
                                 .flex()
                                 .justify_end()
                                 .gap(px(6.0))
@@ -622,17 +631,17 @@ pub(super) fn render_message(params: MessageRender, cx: &mut App) -> AnyElement 
                                         .id(SharedString::from(format!(
                                             "cancel-message-edit-{message_id}"
                                         )))
-                                        .h(px(26.0))
+                                        .h(tokens::size::control_md())
                                         .px(px(10.0))
-                                        .rounded(px(7.0))
+                                        .rounded(tokens::radius::sm())
                                         .border_1()
                                         .border_color(theme.border)
                                         .bg(theme.overlay)
                                         .flex()
                                         .items_center()
-                                        .text_size(sp(12.5))
+                                        .text_size(tokens::font::body())
                                         .text_color(theme.text_secondary)
-                                        .cursor_default()
+                                        .cursor_pointer()
                                         .hover(|element| element.bg(theme.overlay_strong))
                                         .child(tr_cow!("common.cancel"))
                                         .on_click(move |_, window, cx| {
@@ -646,9 +655,9 @@ pub(super) fn render_message(params: MessageRender, cx: &mut App) -> AnyElement 
                                         .id(SharedString::from(format!(
                                             "submit-message-edit-{message_id}"
                                         )))
-                                        .h(px(26.0))
-                                        .px(px(11.0))
-                                        .rounded(px(7.0))
+                                        .h(tokens::size::control_md())
+                                        .px(px(12.0))
+                                        .rounded(tokens::radius::sm())
                                         .bg(if can_submit {
                                             theme.inverse
                                         } else {
@@ -656,7 +665,7 @@ pub(super) fn render_message(params: MessageRender, cx: &mut App) -> AnyElement 
                                         })
                                         .flex()
                                         .items_center()
-                                        .text_size(sp(12.5))
+                                        .text_size(tokens::font::body())
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if can_submit {
                                             theme.on_inverse
@@ -665,7 +674,7 @@ pub(super) fn render_message(params: MessageRender, cx: &mut App) -> AnyElement 
                                         })
                                         .when(can_submit, |element| {
                                             element
-                                                .cursor_default()
+                                                .cursor_pointer()
                                                 .hover(|element| element.opacity(0.9))
                                         })
                                         .child(tr_cow!("common.send"))
@@ -692,14 +701,14 @@ pub(super) fn render_message(params: MessageRender, cx: &mut App) -> AnyElement 
                             .min_w_0()
                             .relative()
                             .overflow_hidden()
-                            .rounded(px(12.0))
+                            .rounded(tokens::radius::lg())
                             .border_1()
-                            .border_color(theme.raised)
-                            .bg(theme.raised)
-                            .px(px(11.0))
-                            .py(px(7.0))
-                            .text_size(sp(14.0))
-                            .line_height(sp(20.0))
+                            .border_color(theme.bubble)
+                            .bg(theme.bubble)
+                            .px(px(14.0))
+                            .py(px(9.0))
+                            .text_size(tokens::font::headline())
+                            .line_height(tokens::font::headline_line())
                             .child(
                                 div()
                                     .min_w_0()
@@ -729,13 +738,13 @@ pub(super) fn render_message(params: MessageRender, cx: &mut App) -> AnyElement 
                                         body.child(scrollbar::edge_fade(
                                             viewport.scroll_handle.clone(),
                                             scrollbar::FadeEdge::Top,
-                                            theme.raised,
+                                            theme.bubble,
                                         ))
                                         .child(
                                             scrollbar::edge_fade(
                                                 viewport.scroll_handle.clone(),
                                                 scrollbar::FadeEdge::Bottom,
-                                                theme.raised,
+                                                theme.bubble,
                                             ),
                                         )
                                     }),
@@ -852,12 +861,12 @@ pub(super) fn render_message(params: MessageRender, cx: &mut App) -> AnyElement 
         }
         MessageRole::System => div().w_full().flex().justify_center().child(
             div()
-                .px(px(10.0))
-                .py(px(4.0))
+                .px(tokens::space::md())
+                .py(tokens::space::xs())
                 .rounded_full()
                 .bg(theme.overlay)
-                .text_size(sp(12.5))
-                .line_height(sp(16.0))
+                .text_size(tokens::font::subhead())
+                .line_height(tokens::font::subhead_line())
                 .child(md::render::plain_text(
                     content.clone(),
                     md::render::SANS_FAMILY,

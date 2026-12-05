@@ -119,10 +119,9 @@ const MIN_WINDOW_HEIGHT: f32 = 680.0;
 const TITLEBAR_GRAB_WIDTH: f32 = 160.0;
 const TITLEBAR_GRAB_HEIGHT: f32 = 22.0;
 /// Equal inset of the macOS traffic lights from the window's left and top
-/// edges. GPUI uses `x` as the close button's left origin and `y` as the
-/// padding above the buttons, inside a titlebar container pinned to the
-/// top of the window, so the same value is the top inset.
-const TRAFFIC_LIGHT_INSET: f32 = 16.0;
+/// edges, derived from the unified titlebar height so the buttons sit
+/// vertically centered inside the titlebar with identical top and left insets.
+const TRAFFIC_LIGHT_INSET: f32 = crate::ui::tokens::size::MACOS_TRAFFIC_LIGHT_INSET;
 
 /// Reopen the main window where the user last left it, on the display it was
 /// left on. GPUI window bounds are display-relative, so the persisted frame is
@@ -211,7 +210,6 @@ pub fn run() {
             crate::input::init(cx);
             crate::ui::menu::init(cx);
             crate::app::init_composer_autocomplete(cx);
-            crate::app::init_settings_keys(cx);
             crate::app::init_command_palette(cx);
             crate::app::init_commit_dialog_keys(cx);
             crate::app::init_goal_dialog_keys(cx);

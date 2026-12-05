@@ -60,10 +60,14 @@ use crate::query::{Query, QueryCache};
 use crate::review_diff::{Snapshot as ReviewDiffSnapshot, Source as ReviewDiffSource};
 use crate::terminal::TerminalView;
 use crate::theme::{Theme, ThemePreference, sp};
+use crate::ui::button::{ButtonSize, ButtonVariant, button, outlined_icon_button};
+use crate::ui::segmented;
+use crate::ui::skeleton;
 use crate::ui::text_field::TextField;
 use crate::ui::{
-    MenuChip, ProjectNameSelector, activity_icon, activity_noun, contain_scroll, file_icon, icon,
-    icon_button, motion, provider_color, provider_mark, status_color, toggle_switch,
+    ActivationExt, MenuChip, ProjectNameSelector, activity_icon, activity_noun, contain_scroll,
+    file_icon, icon, icon_button, motion, provider_color, provider_mark, status_color,
+    toggle_switch, tokens, toolbar_icon_button,
 };
 use crate::{
     CancelTaskSwitch, CancelTurn, CloseFind, CloseWindow, ConfirmTaskSwitch, CopySelection,
@@ -75,16 +79,16 @@ use crate::{
 };
 
 #[cfg(target_os = "macos")]
-const TRAFFIC_LIGHT_CLEARANCE: f32 = 86.0;
+const TRAFFIC_LIGHT_CLEARANCE: f32 = crate::ui::tokens::size::MACOS_TRAFFIC_LIGHT_CLEARANCE;
 #[cfg(not(target_os = "macos"))]
-const TRAFFIC_LIGHT_CLEARANCE: f32 = 8.0;
+const TRAFFIC_LIGHT_CLEARANCE: f32 = crate::ui::tokens::size::WINDOW_EDGE_INSET;
 const CONTENT_MAX_WIDTH: f32 = 720.0;
 /// Menu-registry id of the composer's model picker, shared by its render site
 /// and the primary-modifier `/` toggle action.
 const MODEL_PICKER_MENU_ID: &str = "provider-model-picker";
 const BRANCH_PICKER_MENU_ID: &str = "workspace-branch-picker";
 const BRANCH_PICKER_ROW_HEIGHT: f32 = 26.0;
-const SIDEBAR_MIN_WIDTH: f32 = 180.0;
+const SIDEBAR_MIN_WIDTH: f32 = 216.0;
 const SIDEBAR_MAX_WIDTH: f32 = 420.0;
 const UPDATER_BUTTON_COLLAPSED_WIDTH: f32 = 20.0;
 const UPDATER_BUTTON_EXPANDED_WIDTH: f32 = 58.0;
@@ -247,6 +251,10 @@ const DASHBOARD_LINKS: [DashboardLink; 2] = [
 impl AppPage {
     fn is_dashboard(self) -> bool {
         matches!(self, Self::Usage | Self::Quota)
+    }
+
+    fn is_settings(self) -> bool {
+        !self.is_dashboard()
     }
 
     /// Computer Use is still experimental, so only development builds expose
@@ -817,13 +825,13 @@ fn traits_choice(theme: Theme, label: String, is_default: bool, selected: bool) 
                         .h(px(18.0))
                         .px(px(5.0))
                         .flex_none()
-                        .rounded(px(4.0))
+                        .rounded(tokens::radius::xs())
                         .border_1()
                         .border_color(theme.border_strong)
                         .bg(theme.overlay)
                         .flex()
                         .items_center()
-                        .text_size(sp(12.5))
+                        .text_size(tokens::font::subhead())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_tertiary)
                         .child(tr!("common.default")),
@@ -1097,7 +1105,6 @@ pub struct Launcher {
     command_palette: command_palette::CommandPaletteUi,
     task_switcher: task_switcher::TaskSwitcherUi,
     model_search: Entity<TextInput>,
-    settings_search: Entity<TextInput>,
     daemon_port_input: Entity<TextInput>,
     daemon_origins_input: Entity<TextInput>,
     daemon_reconfigure_pending: bool,
@@ -1673,6 +1680,7 @@ mod sidebar;
 mod skills_page;
 mod streaming;
 mod task_switcher;
+mod titlebar;
 mod transcript;
 mod transcript_search;
 mod transcript_view;
@@ -1690,7 +1698,6 @@ use components::*;
 pub use goal_dialog::init as init_goal_dialog_keys;
 pub use image_preview::init as init_image_preview_keys;
 use project_picker::ProjectPickerSite;
-pub use settings::init as init_settings_keys;
 pub use sidebar::init as init_sidebar_keys;
 use sidebar::{SidebarGroup, SidebarRow};
 pub use skills_page::init as init_skills_keys;
@@ -2049,11 +2056,6 @@ impl Launcher {
                 .clear_on_escape()
                 .placeholder(tr!("input.search_projects"))
         });
-        let settings_search = cx.new(|cx| {
-            TextInput::new(window, cx)
-                .clear_on_escape()
-                .placeholder(tr!("settings.search"))
-        });
         let daemon_port = state.daemon_exposure.port.to_string();
         let daemon_origins = state.daemon_exposure.allowed_origins_text();
         let daemon_port_input = cx.new(|cx| {
@@ -2128,8 +2130,8 @@ impl Launcher {
                 window.display(cx).and_then(|display| display.uuid().ok()),
             ));
         }
+        let initial_sidebar_width = if sidebar_visible { sidebar_width } else { 0.0 };
         crate::theme::apply_theme_preference(state.theme, window, cx);
-        crate::platform::set_sidebar_material_width(window, sidebar_width);
         let project_paths = state
             .projects
             .iter()
@@ -2478,7 +2480,7 @@ impl Launcher {
                         this.schedule_composer_draft_save(cx);
                         cx.notify();
                     }
-                    ComposerEvent::Focus => {}
+                    ComposerEvent::Focus => cx.notify(),
                     ComposerEvent::BackspaceOnEmpty => {
                         if this.composer_attachments.pop().is_some() {
                             this.schedule_composer_draft_save(cx);
@@ -2487,6 +2489,11 @@ impl Launcher {
                     }
                 },
             )
+            .detach();
+            let composer_focus = composer.read(cx).focus();
+            cx.on_blur(&composer_focus, window, |_, _, cx| {
+                cx.notify();
+            })
             .detach();
 
             cx.subscribe(
@@ -2607,15 +2614,6 @@ impl Launcher {
             .detach();
             cx.subscribe(
                 &branch_create_input,
-                |_: &mut Self, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Edited) {
-                        cx.notify();
-                    }
-                },
-            )
-            .detach();
-            cx.subscribe(
-                &settings_search,
                 |_: &mut Self, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Edited) {
                         cx.notify();
@@ -2787,7 +2785,6 @@ impl Launcher {
                 branch_search,
                 branch_create_input,
                 project_search,
-                settings_search,
                 daemon_port_input,
                 daemon_origins_input,
                 daemon_reconfigure_pending: false,
@@ -2935,7 +2932,7 @@ impl Launcher {
                 right_panel_width,
                 sidebar_slide: None,
                 right_panel_slide: None,
-                sidebar_rendered_width: if sidebar_visible { sidebar_width } else { 0.0 },
+                sidebar_rendered_width: initial_sidebar_width,
                 right_panel_rendered_width: if right_panel_visible {
                     right_panel_width
                 } else {

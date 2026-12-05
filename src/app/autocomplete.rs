@@ -439,7 +439,7 @@ impl Launcher {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .text_size(sp(12.5))
+                    .text_size(tokens::font::subhead())
                     .text_color(theme.text_tertiary)
                     .child(crate::ui::motion::spin(icon(
                         "icons/loader-circle.svg",
@@ -466,11 +466,10 @@ impl Launcher {
                             .occlude()
                             .w(card_bounds.size.width)
                             .max_h(px(302.0))
-                            .rounded(px(11.0))
+                            .rounded(tokens::radius::md())
                             .border_1()
                             .border_color(theme.border_strong)
                             .bg(theme.raised)
-                            .shadow_lg()
                             .flex()
                             .flex_col()
                             .overflow_hidden()
@@ -501,11 +500,11 @@ impl Launcher {
             .id(index)
             .h(px(30.0))
             .px(px(8.0))
-            .rounded(px(6.0))
+            .rounded(tokens::radius::sm())
             .flex()
             .items_center()
             .gap(px(8.0))
-            .cursor_default()
+            .cursor_pointer()
             .when(highlighted, |element| element.bg(theme.overlay_strong))
             .hover(|element| element.bg(theme.overlay))
             .on_mouse_down(
@@ -537,7 +536,7 @@ impl Launcher {
                             .flex_none()
                             .max_w(px(260.0))
                             .truncate()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
                             .child(matched_text(
                                 composer_text,
                                 name_ranges,
@@ -550,7 +549,7 @@ impl Launcher {
                         element.child(
                             div()
                                 .flex_none()
-                                .text_size(sp(12.5))
+                                .text_size(tokens::font::subhead())
                                 .text_color(theme.text_ghost)
                                 .child(hint),
                         )
@@ -560,7 +559,7 @@ impl Launcher {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
                             .text_color(theme.text_tertiary)
                             .child(SharedString::from(command.description.clone())),
                     )
@@ -569,12 +568,12 @@ impl Launcher {
                             .h(px(18.0))
                             .px(px(5.0))
                             .flex_none()
-                            .rounded(px(4.0))
+                            .rounded(tokens::radius::xs())
                             .border_1()
                             .border_color(theme.border)
                             .flex()
                             .items_center()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_tertiary)
                             .child(command.scope.label()),
@@ -605,7 +604,7 @@ impl Launcher {
                             .flex_none()
                             .max_w(px(300.0))
                             .truncate()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
                             .child(matched_text(
                                 name.to_owned(),
                                 highlight_byte_ranges(name, &scored.positions, name_char_offset),
@@ -620,7 +619,7 @@ impl Launcher {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(sp(12.5))
+                                .text_size(tokens::font::subhead())
                                 .child(matched_text(
                                     parent.to_owned(),
                                     highlight_byte_ranges(parent, &scored.positions, 0),

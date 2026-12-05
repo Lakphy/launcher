@@ -34,14 +34,15 @@ const MESSAGE_SEARCH_LIMIT: usize = 50;
 const MESSAGE_SEARCH_CACHE_CAPACITY: usize = 24;
 const PAGE_STEP: isize = 7;
 const MESSAGE_SEARCH_DEBOUNCE: Duration = Duration::from_millis(90);
-const SEARCH_ROW_HEIGHT: f32 = 60.0;
-const SECTION_HEADER_HEIGHT: f32 = 30.0;
+const SEARCH_ROW_HEIGHT: f32 = 48.0;
+const SECTION_HEADER_HEIGHT: f32 = 26.0;
 const PROVIDER_SECTION_TOP_MARGIN: f32 = 8.0;
-const RESULT_ROW_HEIGHT: f32 = 44.0;
-const CONTENT_RESULT_ROW_HEIGHT: f32 = 60.0;
-const EMPTY_RESULTS_HEIGHT: f32 = 180.0;
+const RESULT_ROW_HEIGHT: f32 = 36.0;
+const CONTENT_RESULT_ROW_HEIGHT: f32 = 52.0;
+const EMPTY_RESULTS_HEIGHT: f32 = 160.0;
 const RESULTS_BOTTOM_PADDING: f32 = 8.0;
-const MAX_CARD_HEIGHT: f32 = 480.0;
+const MAX_CARD_WIDTH: f32 = 560.0;
+const MAX_CARD_HEIGHT: f32 = 440.0;
 
 /// Bind list navigation beneath the focused one-line input. This is registered
 /// after the input's bindings, although the more-specific key context would
@@ -239,9 +240,9 @@ fn palette_content_match_text(
     theme: Theme,
 ) -> StyledText {
     let (source_label, source_color) = match matched.source {
-        MessageRole::User => (tr!("command_palette.you"), theme.gauge),
+        MessageRole::User => (tr!("command_palette.you"), theme.text),
         MessageRole::Assistant | MessageRole::System => {
-            (tr!("command_palette.agent"), theme.success)
+            (tr!("command_palette.agent"), theme.text_tertiary)
         }
     };
     let label = format!("{source_label}: ");
@@ -369,6 +370,7 @@ pub(super) struct CommandPaletteUi {
     provider_session_generation: u64,
     selected: usize,
     scroll: ScrollHandle,
+    scrollbar: Rc<ScrollbarState>,
     matcher: Matcher,
 }
 
@@ -394,6 +396,7 @@ impl CommandPaletteUi {
             provider_session_generation: 0,
             selected: 0,
             scroll: ScrollHandle::new(),
+            scrollbar: ScrollbarState::new(),
             matcher: crate::composer_complete::matcher(),
         }
     }
@@ -1688,12 +1691,11 @@ impl Launcher {
 
         let mut results = div()
             .id("command-palette-results")
-            .h(px(results_height))
-            .flex_none()
+            .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.command_palette.scroll)
-            .px(px(8.0))
-            .pb(px(8.0));
+            .px(tokens::space::sm())
+            .pb(px(RESULTS_BOTTOM_PADDING));
 
         if show_placeholder_state {
             let error = resume_view
@@ -1744,7 +1746,7 @@ impl Launcher {
                     .child(
                         div()
                             .mt(px(12.0))
-                            .text_size(sp(13.0))
+                            .text_size(tokens::font::body())
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_secondary)
                             .child(title),
@@ -1754,7 +1756,7 @@ impl Launcher {
                             div()
                                 .max_w(px(540.0))
                                 .mt(px(5.0))
-                                .text_size(sp(12.5))
+                                .text_size(tokens::font::subhead())
                                 .text_color(theme.text_tertiary)
                                 .child(hint),
                         )
@@ -1774,7 +1776,7 @@ impl Launcher {
                                 ))
                                 .child(
                                     div()
-                                        .text_size(sp(12.5))
+                                        .text_size(tokens::font::subhead())
                                         .text_color(theme.text_secondary)
                                         .child(provider.display_name().to_owned()),
                                 ),
@@ -1788,15 +1790,15 @@ impl Launcher {
                                 .mt(px(12.0))
                                 .h(px(28.0))
                                 .px(px(9.0))
-                                .rounded(px(8.0))
+                                .rounded(tokens::radius::sm())
                                 .border_1()
                                 .border_color(theme.border)
                                 .flex()
                                 .items_center()
                                 .gap(px(7.0))
-                                .cursor_default()
+                                .cursor_pointer()
                                 .hover(|button| button.bg(theme.overlay))
-                                .active(|button| button.opacity(0.82))
+                                .active(|button| button.bg(theme.overlay_strong))
                                 .child(provider_mark(
                                     provider,
                                     13.0,
@@ -1804,7 +1806,7 @@ impl Launcher {
                                 ))
                                 .child(
                                     div()
-                                        .text_size(sp(12.5))
+                                        .text_size(tokens::font::subhead())
                                         .text_color(theme.text_secondary)
                                         .child(provider.display_name().to_owned()),
                                 )
@@ -1825,12 +1827,13 @@ impl Launcher {
                         results = results.child(
                             div()
                                 .h(px(SECTION_HEADER_HEIGHT))
-                                .px(px(9.0))
-                                .pt(px(10.0))
+                                .px(tokens::space::sm())
+                                .pt(px(6.0))
                                 .flex()
                                 .items_center()
-                                .text_size(sp(12.5))
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(tokens::font::caption())
+                                .line_height(tokens::font::caption_line())
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_tertiary)
                                 .child(item.section.label()),
                         );
@@ -1840,15 +1843,25 @@ impl Launcher {
 
                 let highlighted = index == selected;
                 let icon_color = match item.icon {
-                    PaletteIcon::Asset(_) => theme.text_secondary,
-                    PaletteIcon::Provider(provider) => provider_color(&theme, provider),
+                    PaletteIcon::Asset(_) if highlighted => theme.text,
+                    PaletteIcon::Asset(_) => theme.text_tertiary,
+                    PaletteIcon::Provider(provider) => {
+                        if highlighted {
+                            provider_color(&theme, provider)
+                        } else {
+                            theme.text_tertiary
+                        }
+                    }
                 };
                 // A provider row renders through `provider_mark`; an asset row
                 // stays a plain tinted icon.
                 let row_mark = match item.icon {
-                    PaletteIcon::Asset(path) => icon(path, 16.0, icon_color).into_any_element(),
+                    PaletteIcon::Asset(path) => {
+                        icon(path, tokens::size::ICON_MD, icon_color).into_any_element()
+                    }
                     PaletteIcon::Provider(provider) => {
-                        provider_mark(provider, 16.0, icon_color).into_any_element()
+                        provider_mark(provider, tokens::size::ICON_MD, icon_color)
+                            .into_any_element()
                     }
                 };
                 let importing = match &item.action {
@@ -1874,21 +1887,17 @@ impl Launcher {
                             |row| row.mt(px(PROVIDER_SECTION_TOP_MARGIN)),
                         )
                         .h(px(command_palette_row_height(item)))
-                        .px(px(11.0))
-                        .rounded(px(9.0))
-                        .border_1()
-                        .border_color(if highlighted {
-                            theme.border_strong
-                        } else {
-                            gpui::transparent_black()
-                        })
+                        .px(tokens::space::sm())
+                        .rounded(px(tokens::radius::concentric(tokens::radius::LG, 8.0)))
                         .flex()
                         .items_center()
-                        .gap(px(10.0))
-                        .cursor_default()
-                        .when(highlighted, |row| row.bg(theme.overlay_strong))
-                        .hover(|row| row.bg(theme.overlay))
-                        .active(|row| row.opacity(0.82))
+                        .gap(tokens::space::sm())
+                        .cursor_pointer()
+                        .when(highlighted, |row| row.bg(theme.sidebar_item_background))
+                        .when(!highlighted, |row| {
+                            row.hover(|row| row.bg(theme.sidebar_item_hover))
+                        })
+                        .active(|row| row.bg(theme.sidebar_item_active))
                         .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
                             if *hovering {
                                 this.set_command_palette_selection(index, cx);
@@ -1900,13 +1909,17 @@ impl Launcher {
                         }))
                         .child(
                             div()
-                                .size(px(20.0))
+                                .size(tokens::size::control_xs())
                                 .flex_none()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .child(if importing {
-                                    motion::spin(icon("icons/loader-circle.svg", 16.0, icon_color))
+                                    motion::spin(icon(
+                                        "icons/loader-circle.svg",
+                                        tokens::size::ICON_MD,
+                                        icon_color,
+                                    ))
                                 } else {
                                     row_mark
                                 }),
@@ -1929,7 +1942,8 @@ impl Launcher {
                                             div()
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_size(sp(14.0))
+                                                .text_size(tokens::font::body())
+                                                .line_height(tokens::font::body_line())
                                                 .font_weight(if highlighted {
                                                     FontWeight::MEDIUM
                                                 } else {
@@ -1947,7 +1961,7 @@ impl Launcher {
                                                 div()
                                                     .min_w_0()
                                                     .truncate()
-                                                    .text_size(sp(12.5))
+                                                    .text_size(tokens::font::subhead())
                                                     .text_color(theme.text_tertiary)
                                                     .child(detail),
                                             )
@@ -1960,7 +1974,7 @@ impl Launcher {
                                             .w_full()
                                             .overflow_hidden()
                                             .whitespace_nowrap()
-                                            .text_size(sp(12.5))
+                                            .text_size(tokens::font::subhead())
                                             .child(palette_content_match_text(
                                                 &matched,
                                                 &search_query,
@@ -1973,16 +1987,23 @@ impl Launcher {
                         .when_some(shortcut, |row, shortcut| {
                             row.child(
                                 div()
-                                    .h(px(22.0))
-                                    .min_w(px(28.0))
-                                    .px(px(7.0))
-                                    .rounded(px(7.0))
+                                    .h(px(20.0))
+                                    .min_w(px(22.0))
+                                    .px(px(6.0))
+                                    .rounded(tokens::radius::xs())
+                                    .border_1()
+                                    .border_color(theme.border)
                                     .flex_none()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .bg(theme.overlay_strong)
-                                    .text_size(sp(12.5))
+                                    .bg(if highlighted {
+                                        theme.surface
+                                    } else {
+                                        theme.overlay
+                                    })
+                                    .text_size(tokens::font::caption())
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_tertiary)
                                     .child(shortcut),
                             )
@@ -1990,6 +2011,81 @@ impl Launcher {
                 );
             }
         }
+
+        let in_subview = self.command_palette.view != CommandPaletteView::Commands;
+        let search_leading: AnyElement = if in_subview {
+            div()
+                .id("command-palette-back")
+                .size(tokens::size::control_xs())
+                .flex_none()
+                .rounded(tokens::radius::xs())
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|button| button.bg(theme.overlay))
+                .active(|button| button.bg(theme.overlay_strong))
+                .tooltip(Tooltip::text(tr!("settings.back")))
+                .child(icon(
+                    "icons/arrow-left.svg",
+                    tokens::size::ICON_MD,
+                    theme.text_secondary,
+                ))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.dismiss_command_palette(window, cx);
+                    cx.stop_propagation();
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .size(tokens::size::control_xs())
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(
+                    "icons/search.svg",
+                    tokens::size::ICON_MD,
+                    theme.text_tertiary,
+                ))
+                .into_any_element()
+        };
+        let search_clear = (!search_query.is_empty()).then(|| {
+            div()
+                .id("command-palette-clear")
+                .size(tokens::size::control_xs())
+                .flex_none()
+                .rounded(tokens::radius::xs())
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|button| button.bg(theme.overlay))
+                .active(|button| button.bg(theme.overlay_strong))
+                .child(icon(
+                    "icons/x.svg",
+                    tokens::size::ICON_SM,
+                    theme.text_tertiary,
+                ))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.command_palette
+                        .search
+                        .update(cx, |input, cx| input.clear(cx));
+                    this.command_palette_query_edited("", cx);
+                    let focus = this.command_palette.search.read(cx).focus();
+                    window.focus(&focus, cx);
+                    cx.stop_propagation();
+                }))
+        });
+        let results_viewport = div()
+            .h(px(results_height))
+            .flex_none()
+            .relative()
+            .child(results)
+            .child(scrollbar::vertical(
+                &self.command_palette.scroll,
+                &self.command_palette.scrollbar,
+            ));
 
         let card =
             div()
@@ -2021,12 +2117,13 @@ impl Launcher {
                     this.dismiss_command_palette(window, cx)
                 }))
                 .w_full()
-                .max_w(px(680.0))
+                .max_w(px(MAX_CARD_WIDTH))
                 .h(px(card_height))
                 .overflow_hidden()
-                .rounded(px(15.0))
+                .rounded(tokens::radius::lg())
+                .border_1()
+                .border_color(theme.border_strong)
                 .bg(theme.raised)
-                .shadow_xl()
                 .relative()
                 .flex()
                 .flex_col()
@@ -2034,35 +2131,42 @@ impl Launcher {
                 .child(
                     div()
                         .h(px(SEARCH_ROW_HEIGHT))
-                        .px(px(19.0))
+                        .px(tokens::space::lg())
                         .flex_none()
                         .flex()
                         .items_center()
+                        .gap(tokens::space::sm())
                         .border_b_1()
                         .border_color(theme.border)
-                        .text_size(sp(15.5))
+                        .text_size(tokens::font::headline())
+                        .line_height(tokens::font::headline_line())
                         .text_color(theme.text)
+                        .child(search_leading)
                         .child(
                             div()
                                 .min_w_0()
                                 .flex_1()
                                 .child(self.command_palette.search.clone()),
-                        ),
+                        )
+                        .when(results_pending && !show_loading_state, |header| {
+                            header.child(motion::spin(icon(
+                                "icons/loader-circle.svg",
+                                tokens::size::ICON_SM,
+                                theme.text_tertiary,
+                            )))
+                        })
+                        .children(search_clear),
                 )
-                .child(results);
+                .child(results_viewport);
 
-        let scrim = if theme.is_dark {
-            gpui::hsla(0.0, 0.0, 0.0, 0.26)
-        } else {
-            gpui::hsla(0.0, 0.0, 0.0, 0.14)
-        };
+        let scrim = tokens::scrim::modal(&theme);
         let layer = div()
             .id("command-palette-layer")
             .absolute()
             .inset_0()
             .occlude()
             .bg(scrim)
-            .px(px(24.0))
+            .px(tokens::space::xxl())
             .pt(px(top))
             .flex()
             .items_start()

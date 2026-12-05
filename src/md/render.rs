@@ -34,6 +34,8 @@ use gpui::{
 };
 use regex::Regex;
 
+use crate::ui::tokens;
+
 use super::highlight::{self, Lang, TokenClass};
 use super::mend::PENDING_LINK_URL;
 use super::parser::{Block, IncrementalParser, InlineRun, ListItem, TableAlign, TopBlock};
@@ -221,18 +223,11 @@ pub struct Palette {
 
 impl Palette {
     pub fn from_theme(theme: &Theme) -> Self {
-        let search_yellow = gpui::hsla(
-            48.0 / 360.0,
-            0.95,
-            if theme.is_dark { 0.48 } else { 0.55 },
-            1.0,
-        );
-        let active_search_orange = gpui::hsla(
-            30.0 / 360.0,
-            1.0,
-            if theme.is_dark { 0.50 } else { 0.54 },
-            1.0,
-        );
+        let search_tint = if theme.is_dark {
+            gpui::hsla(0.0, 0.0, 1.0, 1.0)
+        } else {
+            gpui::hsla(0.0, 0.0, 0.04, 1.0)
+        };
         Self {
             text: theme.text,
             secondary: theme.text_secondary,
@@ -244,12 +239,8 @@ impl Palette {
             code_text: theme.code_text,
             code_wash: theme.code_wash,
             selection: theme.selection,
-            search_match: search_yellow.opacity(if theme.is_dark { 0.18 } else { 0.20 }),
-            active_search_match: active_search_orange.opacity(if theme.is_dark {
-                0.78
-            } else {
-                0.70
-            }),
+            search_match: search_tint.opacity(if theme.is_dark { 0.14 } else { 0.10 }),
+            active_search_match: search_tint.opacity(if theme.is_dark { 0.30 } else { 0.24 }),
             accent: theme.accent,
             added: theme.success,
             removed: theme.danger,
@@ -257,19 +248,19 @@ impl Palette {
         }
     }
 
-    /// Token colors. Deliberately restrained: three hues plus muted comments,
-    /// so a code block still reads as part of a graphite transcript. Shared with
-    /// the code editor, so both surfaces colour code identically.
+    /// Monochrome token hierarchy: primary ink for keywords, mid-tones for
+    /// types/functions/literals, and muted gray for comments. Shared with the
+    /// code editor so both surfaces stay strictly black/white/gray.
     pub fn token(&self, class: TokenClass) -> Hsla {
         let dark = self.is_dark;
         match class {
-            TokenClass::Keyword => hue(dark, 0xC98BC0, 0x9A4B92),
-            TokenClass::Literal => hue(dark, 0xD9A05B, 0x9A6019),
-            TokenClass::String => hue(dark, 0x94C08A, 0x3F7A36),
+            TokenClass::Keyword => self.text,
+            TokenClass::Literal => hue(dark, 0xA1A1AA, 0x52525B),
+            TokenClass::String => hue(dark, 0xB4B4BC, 0x3F3F46),
             TokenClass::Comment => self.ghost,
-            TokenClass::Number => hue(dark, 0xD9A05B, 0x9A6019),
-            TokenClass::Type => hue(dark, 0x8FB8D9, 0x2F6690),
-            TokenClass::Function => hue(dark, 0x8FB8D9, 0x2F6690),
+            TokenClass::Number => hue(dark, 0xA1A1AA, 0x52525B),
+            TokenClass::Type => hue(dark, 0xD4D4D8, 0x27272A),
+            TokenClass::Function => hue(dark, 0xD4D4D8, 0x27272A),
             TokenClass::Meta => self.tertiary,
             TokenClass::Added => self.added,
             TokenClass::Removed => self.removed,
@@ -1527,7 +1518,7 @@ fn checkbox(checked: bool, ctx: &Ctx) -> AnyElement {
         .size(px(box_size))
         .my(px(((ctx.metrics.line_height - box_size) / 2.0).max(0.0)))
         .flex_none()
-        .rounded(px(3.0))
+        .rounded(tokens::radius::xs())
         .border_1()
         .border_color(if checked {
             ctx.palette.accent
@@ -1570,7 +1561,7 @@ fn render_image(url: &str, alt: &str, ctx: &Ctx) -> AnyElement {
             image
                 .max_w(relative(1.0))
                 .max_h(px(MAX_HEIGHT))
-                .rounded(px(6.0))
+                .rounded(tokens::radius::sm())
                 .object_fit(gpui::ObjectFit::ScaleDown),
         )
         .when(!alt.trim().is_empty(), |element| {
@@ -1671,15 +1662,18 @@ fn render_code_block(language: Option<&str>, code: &str, ctx: &Ctx) -> AnyElemen
             key.row, key.index
         )))
         .tab_index(0)
-        .size(px(24.0))
+        .size(tokens::size::control_sm())
         .flex_none()
-        .rounded(px(5.0))
+        .rounded(tokens::radius::sm())
+        .border_1()
+        .border_color(gpui::transparent_black())
         .flex()
         .items_center()
         .justify_center()
-        .cursor_default()
-        .focus_visible(|style| style.border_1().border_color(ctx.palette.accent))
+        .cursor_pointer()
+        .focus_visible(|style| style.border_color(ctx.palette.accent))
         .hover(|style| style.bg(ctx.palette.overlay))
+        .active(|style| style.bg(ctx.palette.overlay))
         .child(crate::ui::icon(
             if copied {
                 "icons/check.svg"
@@ -1719,7 +1713,7 @@ fn render_code_block(language: Option<&str>, code: &str, ctx: &Ctx) -> AnyElemen
         .tab_stop(false)
         .w_full()
         .min_w_0()
-        .rounded(px(8.0))
+        .rounded(crate::ui::tokens::radius::md())
         .border_1()
         .border_color(ctx.palette.border)
         .bg(ctx.palette.inset)
@@ -1836,16 +1830,22 @@ fn render_table(
     let mut table = div()
         .w_full()
         .min_w_0()
-        .rounded(px(8.0))
+        .rounded(crate::ui::tokens::radius::md())
         .border_1()
         .border_color(ctx.palette.border)
         .overflow_hidden()
         .flex()
         .flex_col();
 
+    let table_inner_radius = px(crate::ui::tokens::radius::concentric(
+        crate::ui::tokens::radius::MD,
+        1.0,
+    ));
     if !header.is_empty() {
         table = table.child(
-            table_row(header, &widths, align, ctx, FontWeight::SEMIBOLD, true)
+            table_row(header, &widths, align, ctx, FontWeight::SEMIBOLD, !rows.is_empty())
+                .rounded_t(table_inner_radius)
+                .when(rows.is_empty(), |row| row.rounded_b(table_inner_radius))
                 .bg(ctx.palette.overlay),
         );
     }

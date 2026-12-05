@@ -3208,6 +3208,10 @@ impl ComposerInput {
         self.focus_handle.clone()
     }
 
+    pub fn is_visually_focused(&self, window: &Window, cx: &App) -> bool {
+        self.input.read(cx).is_visually_focused(window)
+    }
+
     pub fn content<'a>(&self, cx: &'a App) -> &'a str {
         self.input.read(cx).content()
     }

@@ -955,18 +955,6 @@ fn reusable_surface_index(
     }
 }
 
-#[derive(Clone, Copy)]
-enum TabScrollFadeSide {
-    Left,
-    Right,
-}
-
-fn tab_scroll_fade_visibility(offset_x: Pixels, max_offset: Pixels) -> (bool, bool) {
-    let scrolled = -offset_x;
-    let threshold = px(0.5);
-    (scrolled > threshold, max_offset - scrolled > threshold)
-}
-
 fn fade_safe_tab_offset(
     current_offset: Pixels,
     max_offset: Pixels,
@@ -1023,54 +1011,6 @@ fn tab_scroll_reveal_guard(
     )
     .absolute()
     .size_full()
-}
-
-fn tab_scroll_fade(
-    scroll_handle: ScrollHandle,
-    side: TabScrollFadeSide,
-    surface: Hsla,
-) -> impl IntoElement {
-    canvas(
-        move |bounds, _, _| {
-            let (show_left, show_right) =
-                tab_scroll_fade_visibility(scroll_handle.offset().x, scroll_handle.max_offset().x);
-            let visible = match side {
-                TabScrollFadeSide::Left => show_left,
-                TabScrollFadeSide::Right => show_right,
-            };
-            visible.then(|| {
-                let transparent = surface.opacity(0.0);
-                let background = match side {
-                    TabScrollFadeSide::Left => linear_gradient(
-                        90.0,
-                        linear_color_stop(surface, 0.0),
-                        linear_color_stop(transparent, 1.0),
-                    ),
-                    TabScrollFadeSide::Right => linear_gradient(
-                        90.0,
-                        linear_color_stop(transparent, 0.0),
-                        linear_color_stop(surface, 1.0),
-                    ),
-                };
-                fill(bounds, background)
-            })
-        },
-        |_, fade, window, _| {
-            if let Some(fade) = fade {
-                window.paint_quad(fade);
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .bottom_0()
-    .when(matches!(side, TabScrollFadeSide::Left), |element| {
-        element.left_0()
-    })
-    .when(matches!(side, TabScrollFadeSide::Right), |element| {
-        element.right_0()
-    })
-    .w(px(TAB_SCROLL_FADE_WIDTH))
 }
 
 #[allow(clippy::items_after_test_module)]
@@ -1691,23 +1631,6 @@ mod tests {
     }
 
     #[test]
-    fn tab_scroll_fades_only_show_toward_hidden_content() {
-        assert_eq!(
-            tab_scroll_fade_visibility(px(0.0), px(120.0)),
-            (false, true)
-        );
-        assert_eq!(
-            tab_scroll_fade_visibility(px(-40.0), px(120.0)),
-            (true, true)
-        );
-        assert_eq!(
-            tab_scroll_fade_visibility(px(-120.0), px(120.0)),
-            (true, false)
-        );
-        assert_eq!(tab_scroll_fade_visibility(px(0.0), px(0.0)), (false, false));
-    }
-
-    #[test]
     fn selected_tab_offset_clears_fade_overlays() {
         assert_eq!(
             fade_safe_tab_offset(
@@ -2108,7 +2031,9 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(active) = self.right_panel_active_surface {
+        if self.active_page.is_none()
+            && let Some(active) = self.right_panel_active_surface
+        {
             self.close_right_panel_surface(active, cx);
             if self.right_panel_surfaces.is_empty() {
                 let focus_handle = self.composer_focus(cx);
@@ -2121,19 +2046,7 @@ impl Launcher {
 
     pub(super) fn render_right_panel_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = Theme::current(cx);
-        div()
-            .id("toggle-right-panel")
-            .w(px(26.0))
-            .h(px(26.0))
-            .flex_none()
-            .rounded(px(6.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_default()
-            .hover(|element| element.bg(theme.overlay))
-            .active(|element| element.bg(theme.overlay_strong))
-            .child(icon("icons/panel-right.svg", 14.0, theme.text_tertiary))
+        toolbar_icon_button("toggle-right-panel", "icons/panel-right.svg", theme)
             .tooltip(|window, cx| Tooltip::new(tr!("right_panel.toggle")).build(window, cx))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
@@ -2213,12 +2126,34 @@ impl Launcher {
             .flex()
             .flex_col()
             .min_w_0()
-            .border_l_1()
-            .border_color(theme.border_strong)
-            .bg(theme.surface)
             .relative()
             .child(self.render_right_panel_header(window, cx))
-            .child(body)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .pr(tokens::size::window_edge_inset())
+                    .pb(tokens::size::window_edge_inset())
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("right-panel-floating-surface")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .bg(theme.surface)
+                            .rounded(tokens::radius::lg())
+                            .border_1()
+                            .border_color(theme.border)
+                            .overflow_hidden()
+                            .relative()
+                            .child(body),
+                    ),
+            )
             .child(self.render_panel_resize_handle(
                 "right-panel-resize-handle",
                 PanelResizeTarget::RightPanel,
@@ -2405,16 +2340,16 @@ impl Launcher {
             tabs = tabs.child(
                 div()
                     .id(SharedString::from(format!("right-panel-tab-{index}")))
-                    .h(px(28.0))
+                    .h(tokens::size::control_md())
                     .min_w(px(100.0))
                     .max_w(px(176.0))
-                    .px(px(8.0))
-                    .rounded(px(6.0))
+                    .px(tokens::space::sm())
+                    .rounded(tokens::radius::sm())
                     .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .cursor_default()
+                    .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -2423,16 +2358,18 @@ impl Launcher {
                         element.hover(|element| element.bg(theme.overlay))
                     })
                     .child(if uses_file_icon {
-                        file_icon(icon_path, 13.0).into_any_element()
+                        file_icon(icon_path, tokens::size::ICON_SM).into_any_element()
                     } else {
-                        icon(icon_path, 13.0, theme.text_secondary).into_any_element()
+                        icon(icon_path, tokens::size::ICON_SM, theme.text_secondary)
+                            .into_any_element()
                     })
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
                             .truncate()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
+                            .when(active, |el| el.font_weight(FontWeight::MEDIUM))
                             .text_color(if active {
                                 theme.text
                             } else {
@@ -2461,14 +2398,17 @@ impl Launcher {
                     .child(
                         div()
                             .id(SharedString::from(format!("close-right-panel-tab-{index}")))
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .rounded(px(4.0))
+                            .size(tokens::size::control_xs())
+                            .rounded(tokens::radius::xs())
                             .flex()
                             .items_center()
                             .justify_center()
                             .hover(|element| element.bg(theme.overlay_strong))
-                            .child(icon("icons/x.svg", 10.0, theme.text_tertiary))
+                            .child(icon(
+                                "icons/x.svg",
+                                tokens::size::ICON_XS,
+                                theme.text_tertiary,
+                            ))
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
                                 let _ = close_weak.update(cx, |this, cx| {
@@ -2490,13 +2430,13 @@ impl Launcher {
 
         let mut header = div()
             .id("right-panel-header")
-            .h(px(48.0))
+            .h(tokens::size::titlebar_height())
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(6.0))
-            .pl(px(10.0))
-            .pr(px(14.0))
+            .gap(px(4.0))
+            .pl(px(0.0))
+            .pr(tokens::size::window_edge_inset())
             .child(
                 div()
                     .relative()
@@ -2511,17 +2451,7 @@ impl Launcher {
                             tab_index,
                             cx.entity().downgrade(),
                         ))
-                    })
-                    .child(tab_scroll_fade(
-                        self.right_panel_tabs_scroll_handle.clone(),
-                        TabScrollFadeSide::Left,
-                        theme.surface,
-                    ))
-                    .child(tab_scroll_fade(
-                        self.right_panel_tabs_scroll_handle.clone(),
-                        TabScrollFadeSide::Right,
-                        theme.surface,
-                    )),
+                    }),
             );
 
         if !self.right_panel_surfaces.is_empty() {
@@ -2601,16 +2531,18 @@ impl Launcher {
                     .items_center()
                     .child(
                         div()
-                            .text_size(sp(13.0))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(tokens::font::title())
+                            .line_height(tokens::font::title_line())
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text)
                             .child(tr!("right_panel.open_surface")),
                     )
                     .child(
                         div()
-                            .mt(px(5.0))
-                            .text_size(sp(12.5))
-                            .text_color(theme.text_tertiary)
+                            .mt(tokens::space::xs())
+                            .text_size(tokens::font::body())
+                            .line_height(tokens::font::body_line())
+                            .text_color(theme.text_secondary)
                             .child(tr!("right_panel.choose_surface")),
                     )
                     .child(
@@ -2664,35 +2596,40 @@ impl Launcher {
                 "right-panel-card-{}",
                 label.to_lowercase()
             )))
-            .h(px(112.0))
+            .h(px(116.0))
             .flex_1()
             .min_w_0()
             .p(px(14.0))
-            .rounded(px(8.0))
+            .rounded(tokens::radius::md())
             .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.composer)
+            .border_color(theme.border)
+            .bg(theme.raised)
             .flex()
             .flex_col()
             .items_start()
-            .cursor_default()
-            .hover(|element| element.bg(theme.raised).border_color(theme.text_ghost))
+            .cursor_pointer()
+            .hover(|element| {
+                element
+                    .bg(theme.raised.blend(theme.overlay))
+                    .border_color(theme.border_strong)
+            })
             .active(|element| element.bg(theme.overlay_strong))
-            .child(icon(icon_path, 18.0, theme.text_secondary))
+            .child(icon(icon_path, tokens::size::ICON_LG, theme.text_secondary))
             .child(
                 div()
-                    .mt(px(12.0))
-                    .text_size(sp(12.5))
-                    .font_weight(FontWeight::MEDIUM)
+                    .mt(tokens::space::md())
+                    .text_size(tokens::font::headline())
+                    .line_height(tokens::font::headline_line())
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
                     .child(label),
             )
             .child(
                 div()
-                    .mt(px(4.0))
-                    .text_size(sp(12.5))
-                    .line_height(sp(15.0))
-                    .text_color(theme.text_tertiary)
+                    .mt(tokens::space::xs())
+                    .text_size(tokens::font::subhead())
+                    .line_height(tokens::font::subhead_line())
+                    .text_color(theme.text_secondary)
                     .whitespace_normal()
                     .line_clamp(2)
                     .text_overflow(gpui::TextOverflow::Truncate("...".into()))
@@ -2748,11 +2685,11 @@ impl Launcher {
                 .mx(px(8.0))
                 .pl(px(8.0 + entry.depth as f32 * 16.0))
                 .pr(px(8.0))
-                .rounded(px(6.0))
+                .rounded(tokens::radius::sm())
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .cursor_default()
+                .cursor_pointer()
                 .when(selected, |element| element.bg(theme.overlay_strong))
                 .hover(|element| element.bg(theme.overlay))
                 .child(if is_dir {
@@ -2777,7 +2714,7 @@ impl Launcher {
                         .min_w_0()
                         .flex_1()
                         .truncate()
-                        .text_size(sp(12.5))
+                        .text_size(tokens::font::subhead())
                         .text_color(theme.text_secondary)
                         .child(entry.name),
                 );
@@ -2818,7 +2755,7 @@ impl Launcher {
                             .min_w_0()
                             .flex_1()
                             .truncate()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_secondary)
                             .child(project_name),
@@ -2883,15 +2820,18 @@ impl Launcher {
                 .id("file-markdown-preview-toggle")
                 .track_focus(&focus)
                 .tab_index(0)
-                .size(px(26.0))
-                .rounded(px(7.0))
+                .size(tokens::size::control_md())
+                .rounded(tokens::radius::sm())
+                .border_1()
+                .border_color(gpui::transparent_black())
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
-                .cursor_default()
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .cursor_pointer()
+                .focus_visible(|style| style.border_color(theme.accent))
                 .hover(|style| style.bg(theme.overlay))
+                .active(|style| style.bg(theme.overlay_strong))
                 .child(icon(icon_path, 12.0, theme.text_tertiary))
                 .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_markdown_preview(cx)))
@@ -2925,7 +2865,7 @@ impl Launcher {
                             .min_w_0()
                             .flex_1()
                             .truncate()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
                             .text_color(theme.text_secondary)
                             .child(relative_path.clone()),
                     )
@@ -3230,6 +3170,7 @@ impl Launcher {
             .min_h_0()
             .flex()
             .flex_col()
+            .rounded_b(px(tokens::radius::concentric(tokens::radius::LG, 1.0)))
             .bg(theme.surface)
             .font_family(md::render::MONO_FAMILY)
             .text_size(px(text_size))
@@ -3325,6 +3266,7 @@ impl Launcher {
             .flex_1()
             .min_h_0()
             .relative()
+            .rounded_b(px(tokens::radius::concentric(tokens::radius::LG, 1.0)))
             .bg(theme.surface)
             .child(
                 div()
@@ -3508,13 +3450,7 @@ impl Launcher {
                     )
                     .into_any_element()
             }
-            None if self.right_panel_diff_loading => self
-                .render_right_panel_empty_message(
-                    tr!("diff.loading"),
-                    tr!("diff.loading_description"),
-                    cx,
-                )
-                .into_any_element(),
+            None if self.right_panel_diff_loading => render_right_panel_diff_skeleton(&theme),
             None if self.right_panel_diff_error.is_some() => self
                 .render_right_panel_empty_message(
                     tr!("diff.unavailable"),
@@ -3629,15 +3565,18 @@ impl Launcher {
             .id("right-panel-diff-refresh")
             .track_focus(&refresh_focus)
             .tab_index(0)
-            .size(px(28.0))
-            .rounded(px(7.0))
+            .size(tokens::size::toolbar_button())
+            .rounded(tokens::radius::sm())
+            .border_1()
+            .border_color(gpui::transparent_black())
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .cursor_pointer()
+            .focus_visible(|style| style.border_color(theme.accent))
             .hover(|style| style.bg(theme.overlay))
+            .active(|style| style.bg(theme.overlay_strong))
             .child(refresh_icon)
             .tooltip(|window, cx| Tooltip::new(tr!("diff.refresh")).build(window, cx))
             .on_click(cx.listener(|this, _, _, cx| this.refresh_right_panel_diff(cx)))
@@ -3660,14 +3599,14 @@ impl Launcher {
             .child(source)
             .child(
                 div()
-                    .text_size(sp(12.5))
+                    .text_size(tokens::font::subhead())
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.success)
                     .child(format!("+{additions}")),
             )
             .child(
                 div()
-                    .text_size(sp(12.5))
+                    .text_size(tokens::font::subhead())
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.danger)
                     .child(format!("-{deletions}")),
@@ -3675,7 +3614,7 @@ impl Launcher {
             .when(truncated, |row| {
                 row.child(
                     div()
-                        .text_size(sp(12.5))
+                        .text_size(tokens::font::subhead())
                         .text_color(theme.warning)
                         .child(tr!("diff.truncated")),
                 )
@@ -3885,18 +3824,20 @@ impl Launcher {
                     .flex()
                     .items_center()
                     .bg(theme.overlay)
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .child(tr!("diff.unmodified_lines", count = gap.count()))
                     .when(expandable, |label| {
                         label
                             .tab_index(0)
-                            .cursor_default()
-                            .focus_visible(|style| style.border_1().border_color(theme.accent))
+                            .cursor_pointer()
+                            .focus_visible(|style| style.border_color(theme.accent))
                             .hover(|style| {
                                 style
                                     .bg(theme.overlay_strong)
                                     .text_color(theme.text_secondary)
                             })
-                            .active(|style| style.bg(theme.overlay))
+                            .active(|style| style.bg(theme.overlay_strong))
                             .tooltip(Tooltip::text(tr!("diff.expand_context")))
                             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                                 let direction = if event.modifiers().shift {
@@ -4044,14 +3985,16 @@ impl Launcher {
             .flex()
             .items_center()
             .justify_center()
-            .cursor_default()
+            .cursor_pointer()
+            .border_1()
+            .border_color(gpui::transparent_black())
             .when(compact_half, |button| button.h(px(16.0)).flex_none())
             .when(border_bottom, |button| {
                 button.border_b_1().border_color(theme.border)
             })
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
-            .hover(|style| style.bg(theme.overlay_strong))
-            .active(|style| style.bg(theme.overlay))
+            .focus_visible(|style| style.border_color(theme.accent))
+            .hover(|style| style.bg(theme.overlay))
+            .active(|style| style.bg(theme.overlay_strong))
             .tooltip(Tooltip::text(tooltip))
             .child(icon(icon_path, 11.0, theme.text_tertiary))
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
@@ -4144,7 +4087,9 @@ impl Launcher {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .focus_visible(|style| style.border_color(theme.accent))
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         this.right_panel_diff_tree_key_down(event, window, cx)
                     }))
@@ -4207,11 +4152,11 @@ impl Launcher {
                         .min_w_0()
                         .pl(px(7.0 + depth as f32 * 14.0))
                         .pr(px(7.0))
-                        .rounded(px(5.0))
+                        .rounded(tokens::radius::sm())
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .cursor_default()
+                        .cursor_pointer()
                         .when(cursor, |row| row.bg(theme.overlay_strong))
                         .when(!cursor, |row| row.hover(|row| row.bg(theme.overlay)))
                         .child(icon(
@@ -4229,7 +4174,7 @@ impl Launcher {
                                 .min_w_0()
                                 .flex_1()
                                 .truncate()
-                                .text_size(sp(12.5))
+                                .text_size(tokens::font::subhead())
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text_secondary)
                                 .child(name),
@@ -4272,11 +4217,11 @@ impl Launcher {
                             .min_w_0()
                             .pl(px(23.0 + depth as f32 * 14.0))
                             .pr(px(7.0))
-                            .rounded(px(5.0))
+                            .rounded(tokens::radius::sm())
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .cursor_default()
+                            .cursor_pointer()
                             .when(selected && cursor, |row| row.bg(theme.overlay_strong))
                             .when(selected ^ cursor, |row| row.bg(theme.overlay))
                             .when(!selected && !cursor, |row| {
@@ -4291,7 +4236,7 @@ impl Launcher {
                                     .min_w_0()
                                     .flex_1()
                                     .truncate()
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
                                     .text_color(if selected {
                                         theme.text
                                     } else {
@@ -4305,13 +4250,13 @@ impl Launcher {
                                     .w(px(18.0))
                                     .h(px(18.0))
                                     .flex_none()
-                                    .rounded(px(4.0))
+                                    .rounded(tokens::radius::xs())
                                     .border_1()
                                     .border_color(status_color.opacity(0.65))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::caption())
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(status_color)
                                     .child(status),
@@ -4346,7 +4291,8 @@ impl Launcher {
             .pb(px(32.0))
             .child(
                 div()
-                    .text_size(sp(13.0))
+                    .text_size(tokens::font::body())
+                    .line_height(tokens::font::body_line())
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.text)
                     .child(title),
@@ -4356,8 +4302,8 @@ impl Launcher {
                     .mt(px(6.0))
                     .max_w(px(300.0))
                     .text_center()
-                    .text_size(sp(12.5))
-                    .line_height(sp(17.0))
+                    .text_size(tokens::font::subhead())
+                    .line_height(tokens::font::subhead_line())
                     .text_color(theme.text_tertiary)
                     .child(description),
             )
@@ -4796,4 +4742,45 @@ impl Launcher {
         }
         cx.stop_propagation();
     }
+}
+
+/// Loading skeleton for the right-panel diff view while `git diff` runs off
+/// the UI thread, shaped like a file header + hunk rows + file-tree rail.
+fn render_right_panel_diff_skeleton(theme: &Theme) -> AnyElement {
+    let hunk_card = || {
+        div()
+            .rounded(tokens::radius::md())
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface)
+            .p(tokens::space::md())
+            .flex()
+            .flex_col()
+            .gap(tokens::space::sm())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(tokens::space::sm())
+                    .child(skeleton::line(160.0, 11.0, theme))
+                    .child(div().flex_1())
+                    .child(skeleton::line(36.0, 10.0, theme)),
+            )
+            .child(skeleton::line_full(10.0, theme))
+            .child(skeleton::line(240.0, 10.0, theme))
+            .child(skeleton::line(190.0, 10.0, theme))
+    };
+
+    skeleton::pulse(
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .p(tokens::space::lg())
+            .flex()
+            .flex_col()
+            .gap(tokens::space::md())
+            .child(hunk_card())
+            .child(hunk_card()),
+    )
 }

@@ -805,20 +805,17 @@ impl Launcher {
         });
         let trigger = div()
             .id("environment-summary-trigger")
-            .size(px(28.0))
+            .size(tokens::size::toolbar_button())
             .relative()
-            .rounded(px(7.0))
+            .rounded(tokens::radius::sm())
+            .border_1()
+            .border_color(gpui::transparent_black())
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .cursor_default()
-            .focus_visible(|style| {
-                style
-                    .bg(theme.overlay)
-                    .border_1()
-                    .border_color(theme.accent)
-            })
+            .cursor_pointer()
+            .focus_visible(|style| style.bg(theme.overlay).border_color(theme.accent))
             .hover(|style| style.bg(theme.overlay))
             .when(handle.is_open(), |style| style.bg(theme.overlay_strong))
             .tooltip(Tooltip::text(if summary.is_empty() {
@@ -826,7 +823,11 @@ impl Launcher {
             } else {
                 summary
             }))
-            .child(icon("icons/info.svg", 15.0, theme.text_tertiary))
+            .child(icon(
+                "icons/info.svg",
+                tokens::size::ICON_MD,
+                theme.text_secondary,
+            ))
             .when(has_live_work, |trigger| {
                 trigger.child(
                     div()
@@ -842,22 +843,19 @@ impl Launcher {
                 .id("header-git-status")
                 .track_focus(&focus)
                 .tab_index(0)
-                .h(px(28.0))
-                .px(px(7.0))
-                .rounded(px(7.0))
+                .h(tokens::size::toolbar_button())
+                .px(tokens::space::sm())
+                .rounded(tokens::radius::sm())
+                .border_1()
+                .border_color(gpui::transparent_black())
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .cursor_default()
-                .text_size(sp(12.5))
+                .cursor_pointer()
+                .text_size(tokens::font::subhead())
                 .font_weight(FontWeight::MEDIUM)
-                .focus_visible(|style| {
-                    style
-                        .bg(theme.overlay)
-                        .border_1()
-                        .border_color(theme.accent)
-                })
+                .focus_visible(|style| style.bg(theme.overlay).border_color(theme.accent))
                 .hover(|style| style.bg(theme.overlay))
                 .active(|style| style.bg(theme.overlay_strong))
                 .when(additions > 0, |button| {
@@ -1003,19 +1001,16 @@ impl Launcher {
             .tab_index(0)
             .h_full()
             .px(px(6.0))
-            .rounded_tl(px(6.0))
-            .rounded_bl(px(6.0))
+            .rounded_tl(tokens::radius::sm())
+            .rounded_bl(tokens::radius::sm())
+            .border_1()
+            .border_color(gpui::transparent_black())
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .cursor_default()
-            .focus_visible(|style| {
-                style
-                    .bg(theme.overlay)
-                    .border_1()
-                    .border_color(theme.accent)
-            })
+            .cursor_pointer()
+            .focus_visible(|style| style.bg(theme.overlay).border_color(theme.accent))
             .hover(|style| style.bg(theme.overlay))
             .active(|style| style.bg(theme.overlay_strong))
             .tooltip(Tooltip::text(tr!("open_in.open", app = preferred_label)))
@@ -1037,21 +1032,19 @@ impl Launcher {
         let caret = div()
             .id("header-open-in-caret")
             .h_full()
-            .w(px(18.0))
-            .rounded_tr(px(6.0))
-            .rounded_br(px(6.0))
+            .w(tokens::size::control_xs())
+            .rounded_tr(tokens::radius::sm())
+            .rounded_br(tokens::radius::sm())
+            .border_1()
+            .border_color(gpui::transparent_black())
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .cursor_default()
-            .focus_visible(|style| {
-                style
-                    .bg(theme.overlay)
-                    .border_1()
-                    .border_color(theme.accent)
-            })
+            .cursor_pointer()
+            .focus_visible(|style| style.bg(theme.overlay).border_color(theme.accent))
             .hover(|style| style.bg(theme.overlay))
+            .active(|style| style.bg(theme.overlay_strong))
             .when(handle.is_open(), |style| style.bg(theme.overlay_strong))
             .tooltip(Tooltip::text(tr!("open_in.choose")))
             .child(icon("icons/chevron-down.svg", 11.0, theme.text_tertiary));
@@ -1085,7 +1078,7 @@ impl Launcher {
         Some(
             div()
                 .h(px(28.0))
-                .rounded(px(7.0))
+                .rounded(tokens::radius::sm())
                 .border_1()
                 .border_color(theme.border_strong)
                 .flex_none()
@@ -1125,7 +1118,7 @@ impl Launcher {
                         .child(icon(work_kind_icon(key.kind), 22.0, theme.text_ghost))
                         .child(
                             div()
-                                .text_size(sp(12.5))
+                                .text_size(tokens::font::subhead())
                                 .text_color(theme.text_secondary)
                                 .child(tr!("background.no_work")),
                         ),
@@ -1164,15 +1157,15 @@ impl Launcher {
                     .tab_index(0)
                     .h(px(26.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(tokens::radius::sm())
                     .border_1()
                     .border_color(theme.border_strong)
                     .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .cursor_default()
-                    .text_size(sp(12.5))
+                    .cursor_pointer()
+                    .text_size(tokens::font::subhead())
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.text_secondary)
                     .hover(|style| style.bg(theme.danger.opacity(0.10)))
@@ -1202,7 +1195,7 @@ impl Launcher {
             .w_full()
             .flex()
             .flex_col()
-            .rounded(px(9.0))
+            .rounded(tokens::radius::md())
             .border_1()
             .border_color(theme.border)
             .overflow_hidden()
@@ -1230,7 +1223,7 @@ impl Launcher {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text)
                                     .child(single_line_label(&item.title)),
@@ -1240,7 +1233,7 @@ impl Launcher {
                                     .flex()
                                     .items_center()
                                     .gap(px(5.0))
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
                                     .text_color(theme.text_tertiary)
                                     .child(rendered_work_status_icon(
                                         item.status,
@@ -1313,13 +1306,13 @@ impl Launcher {
                     .gap(px(3.0))
                     .child(
                         div()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
                             .text_color(theme.text_tertiary)
                             .child(label),
                     )
                     .child(
                         div()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
                             .font_family(md::render::MONO_FAMILY)
                             .text_color(theme.text_secondary)
                             .child(value),
@@ -1361,7 +1354,7 @@ impl Launcher {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_size(sp(12.5))
+                        .text_size(tokens::font::subhead())
                         .text_color(theme.text_tertiary)
                         .child(tr!("background.output"))
                         .when(item.output_truncated, |header| {
@@ -1372,7 +1365,7 @@ impl Launcher {
                     div()
                         .relative()
                         .max_h(px(320.0))
-                        .rounded(px(6.0))
+                        .rounded(tokens::radius::sm())
                         .overflow_hidden()
                         .bg(theme.terminal)
                         .child(md::render::frame_reset(selection.clone()))
@@ -1390,7 +1383,7 @@ impl Launcher {
                                     move |_, _, cx| contain_scroll(&scroll, cx)
                                 })
                                 .p(px(8.0))
-                                .text_size(sp(12.5))
+                                .text_size(tokens::font::subhead())
                                 .line_height(sp(15.0))
                                 .font_family(md::render::MONO_FAMILY)
                                 .text_color(theme.text_secondary)
@@ -1507,12 +1500,11 @@ fn render_background_summary_card(
         .id("background-summary-card")
         .track_focus(handle.focus_handle())
         .w(px(300.0))
-        .rounded(px(12.0))
+        .rounded(tokens::radius::md())
         .border_1()
         .border_color(theme.border_strong)
         .overflow_hidden()
         .bg(theme.raised)
-        .shadow_lg()
         .child(content)
         .into_any_element()
 }
@@ -1581,12 +1573,12 @@ fn render_task_identifier_row(
         .track_focus(focus)
         .tab_index(0)
         .size(px(24.0))
-        .rounded(px(6.0))
+        .rounded(tokens::radius::sm())
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .cursor_default()
+        .cursor_pointer()
         .focus_visible(|style| {
             style
                 .bg(theme.overlay)
@@ -1627,7 +1619,7 @@ fn render_task_identifier_row(
         .child(
             div().h(px(20.0)).px(px(8.0)).flex().items_center().child(
                 div()
-                    .text_size(sp(12.0))
+                    .text_size(tokens::font::subhead())
                     .text_color(theme.text_tertiary)
                     .child(label),
             ),
@@ -1637,7 +1629,7 @@ fn render_task_identifier_row(
                 .w_full()
                 .h(px(28.0))
                 .pl(px(8.0))
-                .rounded(px(6.0))
+                .rounded(tokens::radius::sm())
                 .bg(theme.inset)
                 .flex()
                 .items_center()
@@ -1646,7 +1638,7 @@ fn render_task_identifier_row(
                         .min_w_0()
                         .flex_1()
                         .truncate()
-                        .text_size(sp(11.5))
+                        .text_size(tokens::font::caption())
                         .font_family(md::render::MONO_FAMILY)
                         .text_color(theme.text_secondary)
                         .child(value),
@@ -1715,7 +1707,7 @@ fn render_environment_summary_section(
                 .px(px(8.0))
                 .flex()
                 .items_center()
-                .text_size(sp(13.5))
+                .text_size(tokens::font::headline())
                 .text_color(theme.text_tertiary)
                 .child(tr!("environment.title")),
         )
@@ -1760,14 +1752,18 @@ fn render_environment_action_row(
         .min_h(px(32.0))
         .w_full()
         .px(px(8.0))
-        .rounded(px(8.0))
+        .rounded(tokens::radius::sm())
+        .border_1()
+        .border_color(gpui::transparent_black())
         .flex()
         .items_center()
         .gap(px(10.0))
-        .cursor_default()
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .when(!enabled, |row| row.cursor_default())
+        .focus_visible(|style| style.border_color(theme.accent))
         .when(enabled, |row| {
-            row.hover(|style| style.bg(theme.overlay_strong))
+            row.cursor_pointer()
+                .hover(|style| style.bg(theme.overlay))
+                .active(|style| style.bg(theme.overlay_strong))
         })
         .child(indicator)
         .child(
@@ -1775,7 +1771,7 @@ fn render_environment_action_row(
                 .min_w_0()
                 .flex_1()
                 .truncate()
-                .text_size(sp(13.5))
+                .text_size(tokens::font::headline())
                 .text_color(foreground)
                 .child(label),
         )
@@ -1817,7 +1813,7 @@ fn render_background_summary_section(
         .child(
             div()
                 .px(px(8.0))
-                .text_size(sp(13.0))
+                .text_size(tokens::font::body())
                 .text_color(theme.text_tertiary)
                 .child(label),
         )
@@ -1865,12 +1861,12 @@ fn render_background_summary_row(
             .track_focus(&entry.stop_focus)
             .tab_index(0)
             .size(px(24.0))
-            .rounded(px(6.0))
+            .rounded(tokens::radius::sm())
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .cursor_default()
+            .cursor_pointer()
             .opacity(0.0)
             .group_hover(group_name.clone(), |style| style.opacity(1.0))
             .hover(|style| style.bg(theme.overlay_strong))
@@ -1925,16 +1921,19 @@ fn render_background_summary_row(
         .h(px(32.0))
         .w_full()
         .px(px(8.0))
-        .rounded(px(8.0))
+        .rounded(tokens::radius::sm())
+        .border_1()
+        .border_color(gpui::transparent_black())
         .flex()
         .items_center()
         .gap(px(9.0))
-        .cursor_default()
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
-        .hover(|style| style.bg(theme.overlay_strong))
+        .cursor_pointer()
+        .focus_visible(|style| style.border_color(theme.accent))
+        .hover(|style| style.bg(theme.overlay))
+        .active(|style| style.bg(theme.overlay_strong))
         .child(icon(
             work_kind_icon(item.key.kind),
-            14.0,
+            tokens::size::ICON_MD,
             theme.text_secondary,
         ))
         .child(
@@ -1942,7 +1941,11 @@ fn render_background_summary_row(
                 .min_w_0()
                 .flex_1()
                 .truncate()
-                .text_size(px(if is_process { 12.5 } else { 13.5 }))
+                .text_size(if is_process {
+                    tokens::font::subhead()
+                } else {
+                    tokens::font::body()
+                })
                 .text_color(if is_process {
                     theme.text_secondary
                 } else {

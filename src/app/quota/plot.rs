@@ -12,6 +12,7 @@ use gpui::{
 
 use crate::model::ProviderKind;
 use crate::theme::{Theme, sp};
+use crate::ui::tokens;
 
 use super::model::{Observation, QuotaAxis, QuotaHistory, Reading, format_local_datetime};
 
@@ -228,10 +229,13 @@ impl RenderOnce for QuotaPlot {
             .relative()
             .w_full()
             .h(px(height))
+            .rounded(tokens::radius::sm())
+            .border_1()
+            .border_color(gpui::transparent_black())
             .track_focus(&inspector.read(cx).focus)
             .tab_index(0)
             .tab_stop(true)
-            .focus_visible(|s| s.border_1().border_color(theme.gauge))
+            .focus_visible(|s| s.border_color(theme.accent))
             .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
                 let at = geometry
                     .get()
@@ -279,7 +283,7 @@ impl RenderOnce for QuotaPlot {
                 .flex_col()
                 .justify_between()
                 .text_right()
-                .text_size(sp(11.))
+                .text_size(tokens::font::caption())
                 .children((0..=4).rev().map(|step| {
                     let mut label = axis.tick(step);
                     if step == 4
@@ -555,15 +559,14 @@ fn sample_readout(
         .max_w(gpui::relative(0.5))
         .px(px(10.))
         .py(px(7.))
-        .rounded(px(7.))
+        .rounded(crate::ui::tokens::radius::sm())
         .border_1()
         .border_color(theme.border_strong)
         .bg(theme.composer)
-        .shadow_md()
         .flex()
         .flex_col()
         .gap(px(4.))
-        .text_size(sp(12.))
+        .text_size(tokens::font::subhead())
         .child(
             div()
                 .text_color(theme.text_secondary)

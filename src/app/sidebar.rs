@@ -142,12 +142,12 @@ fn session_date_group_for_dates(session_date: NaiveDate, today: NaiveDate) -> Se
 fn session_group_header(theme: &Theme) -> Div {
     div()
         .h(px(SIDEBAR_GROUP_HEADER_HEIGHT))
-        .px(px(8.0))
+        .px(tokens::space::sm())
         .flex()
         .items_center()
-        .text_size(sp(13.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme.text_secondary)
+        .text_size(tokens::font::subhead())
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.text_tertiary)
 }
 
 fn append_sidebar_group_rows(
@@ -209,7 +209,6 @@ const SIDEBAR_SESSION_CARD_HEIGHT: f32 = 51.0;
 const SIDEBAR_SESSION_ROW_GAP: f32 = 1.0;
 const SIDEBAR_SESSION_ROW_HEIGHT: f32 = SIDEBAR_SESSION_CARD_HEIGHT + SIDEBAR_SESSION_ROW_GAP;
 const SIDEBAR_ACTION_ROW_HEIGHT: f32 = 32.0;
-const SIDEBAR_SEARCH_BOTTOM_GAP: f32 = 10.0;
 const SIDEBAR_GROUP_HEADER_HEIGHT: f32 = 28.0;
 const SIDEBAR_GROUP_HEADER_BOTTOM_GAP: f32 = 2.0;
 const SIDEBAR_SHOW_MORE_ROW_HEIGHT: f32 = 30.0;
@@ -335,8 +334,6 @@ pub(super) fn format_time_ago(seconds: u64) -> String {
 /// One row of the virtualized sidebar session history.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SidebarRow {
-    /// Opens the window-wide command palette and scrolls with history.
-    Search,
     /// Label above project groups. Not a control: it only names the history
     /// and hosts the sidebar actions on its right.
     HistoryLabel,
@@ -358,7 +355,6 @@ fn sidebar_session_row_index(rows: &[SidebarRow], session_id: Uuid) -> Option<us
 
 fn sidebar_row_height(row: SidebarRow) -> Pixels {
     px(match row {
-        SidebarRow::Search => SIDEBAR_ACTION_ROW_HEIGHT + SIDEBAR_SEARCH_BOTTOM_GAP,
         SidebarRow::HistoryLabel | SidebarRow::Header(_) => {
             SIDEBAR_GROUP_HEADER_HEIGHT + SIDEBAR_GROUP_HEADER_BOTTOM_GAP
         }
@@ -413,193 +409,7 @@ fn reveal_sidebar_list_row(list: &ListState, rows: &[SidebarRow], index: usize) 
 }
 
 impl Launcher {
-    pub(super) fn window_drag_region(
-        &self,
-        region: Stateful<Div>,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        // Windows drags from the hit test, not from a mouse-move handler:
-        // `DefWindowProc` moves the window once the region reports itself as
-        // caption, and performs the user's configured double-click action.
-        #[cfg(target_os = "windows")]
-        let region = region.window_control_area(gpui::WindowControlArea::Drag);
-
-        region
-            .on_click(|event, window, _| {
-                if event.click_count() == 2 {
-                    crate::platform::titlebar_double_click(window);
-                }
-            })
-            .on_mouse_down_out(cx.listener(|this, _, _, _| {
-                this.header_drag_armed = false;
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.header_drag_armed = true;
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.header_drag_armed = false;
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, _, window, _| {
-                if this.header_drag_armed {
-                    this.header_drag_armed = false;
-                    crate::platform::start_window_move(window);
-                }
-            }))
-    }
     // ── Sidebar ────────────────────────────────────────────────────────────
-
-    fn render_fps_counter(&self, cx: &mut Context<Self>) -> Div {
-        let theme = Theme::current(cx);
-        let fps = self.fps_value;
-        let dot = if fps == 0 {
-            theme.text_ghost
-        } else if fps >= 55 {
-            theme.success
-        } else if fps >= 30 {
-            theme.warning
-        } else {
-            theme.danger
-        };
-        div()
-            .flex_none()
-            .h(px(26.0))
-            .px(px(6.0))
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .text_size(sp(12.5))
-            .line_height(sp(0.0))
-            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot))
-            .child(
-                div()
-                    .text_color(theme.text_tertiary)
-                    .font_family(crate::md::render::MONO_FAMILY)
-                    .child(SharedString::from(format!("{fps} FPS"))),
-            )
-    }
-
-    fn render_sidebar_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let theme = Theme::current(cx);
-        div()
-            .id("toggle-sidebar")
-            .w(px(26.0))
-            .h(px(26.0))
-            .flex_none()
-            .rounded(px(6.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_default()
-            .hover(|element| element.bg(theme.overlay))
-            .active(|element| element.bg(theme.overlay_strong))
-            .child(icon("icons/panel-left.svg", 14.0, theme.text_tertiary))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.set_sidebar_visible(!this.sidebar_visible, cx);
-            }))
-    }
-
-    pub(super) fn render_history_button(
-        &self,
-        id: &'static str,
-        icon_path: &'static str,
-        enabled: bool,
-        navigate_back: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let theme = Theme::current(cx);
-        div()
-            .id(id)
-            .w(px(26.0))
-            .h(px(26.0))
-            .flex_none()
-            .rounded(px(6.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_default()
-            .when(!enabled, |element| element.opacity(0.35))
-            .when(enabled, |element| {
-                element
-                    .hover(|element| element.bg(theme.overlay))
-                    .active(|element| element.bg(theme.overlay_strong))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        if navigate_back {
-                            this.navigate_back_action(&NavigateBack, window, cx);
-                        } else {
-                            this.navigate_forward_action(&NavigateForward, window, cx);
-                        }
-                    }))
-            })
-            .child(icon(icon_path, 14.0, theme.text_tertiary))
-    }
-
-    pub(super) fn render_sidebar_titlebar(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        div()
-            .id("sidebar-titlebar")
-            .h(px(48.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .children(self.render_client_window_controls(
-                super::window_chrome::WindowControlSide::Left,
-                window,
-                cx,
-            ))
-            .child(
-                self.window_drag_region(
-                    div()
-                        .id("sidebar-traffic-light-drag-region")
-                        .w(px(TRAFFIC_LIGHT_CLEARANCE))
-                        .h_full()
-                        .flex_none(),
-                    cx,
-                ),
-            )
-            .child(self.render_sidebar_toggle(cx))
-            .child(
-                div()
-                    .ml(px(6.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .child(self.render_history_button(
-                        "navigate-back",
-                        "icons/arrow-left.svg",
-                        self.active_page.is_some() || !self.session_navigation.back.is_empty(),
-                        true,
-                        cx,
-                    ))
-                    .child(self.render_history_button(
-                        "navigate-forward",
-                        "icons/arrow-right.svg",
-                        self.active_page.is_none() && !self.session_navigation.forward.is_empty(),
-                        false,
-                        cx,
-                    )),
-            )
-            .child(self.window_drag_region(
-                div().id("sidebar-titlebar-drag-region").h_full().flex_1(),
-                cx,
-            ))
-    }
 
     fn render_sidebar_header_actions(&self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
@@ -611,19 +421,24 @@ impl Launcher {
         let options = dropdown_menu(
             div()
                 .id("sidebar-options")
-                .w(px(20.0))
-                .h(px(20.0))
-                .rounded(px(6.0))
+                .size(tokens::size::control_sm())
+                .rounded(tokens::radius::sm())
+                .border_1()
+                .border_color(gpui::transparent_black())
                 .flex()
                 .items_center()
                 .justify_center()
-                .cursor_default()
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+    .cursor_pointer()
+                .focus_visible(|style| style.border_color(theme.accent))
                 .when(menu_open, |element| element.bg(theme.overlay_strong))
                 .hover(|element| element.bg(theme.overlay))
                 .active(|element| element.bg(theme.overlay_strong))
                 .tooltip(Tooltip::text(tr!("sidebar.options")))
-                .child(icon("icons/list-filter.svg", 14.0, theme.text_secondary)),
+                .child(icon(
+                    "icons/list-filter.svg",
+                    tokens::size::ICON_SM,
+                    theme.text_secondary,
+                )),
             "sidebar-options-menu",
             &menu,
             MenuAlign::BelowLeft,
@@ -681,18 +496,23 @@ impl Launcher {
         let add_project = div()
             .id("add-project")
             .tab_index(0)
-            .w(px(20.0))
-            .h(px(22.0))
-            .rounded(px(6.0))
+            .size(tokens::size::control_sm())
+            .rounded(tokens::radius::sm())
+            .border_1()
+            .border_color(gpui::transparent_black())
             .flex()
             .items_center()
             .justify_center()
-            .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+.cursor_pointer()
+            .focus_visible(|style| style.border_color(theme.accent))
             .hover(|element| element.bg(theme.overlay))
             .active(|element| element.bg(theme.overlay_strong))
             .tooltip(Tooltip::text(tr!("project.new_project")))
-            .child(icon("icons/folder-new.svg", 14.0, theme.text_secondary))
+            .child(icon(
+                "icons/folder-new.svg",
+                tokens::size::ICON_SM,
+                theme.text_secondary,
+            ))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
@@ -751,29 +571,31 @@ impl Launcher {
             .w_full()
             .h(px(SIDEBAR_ACTION_ROW_HEIGHT))
             .flex_none()
-            .px(px(4.0))
-            .rounded(px(7.0))
+            .px(px(6.0))
+            .rounded(tokens::radius::sm())
+            .border_1()
+            .border_color(gpui::transparent_black())
             .flex()
             .items_center()
-            .gap(px(10.0))
-            .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
-            .hover(|element| element.bg(theme.sidebar_item_background))
-            .active(|element| element.bg(theme.overlay_strong))
+            .gap(tokens::space::sm())
+.cursor_pointer()
+            .focus_visible(|style| style.border_color(theme.accent))
+            .hover(|element| element.bg(theme.sidebar_item_hover))
+            .active(|element| element.bg(theme.sidebar_item_active))
             .child(
                 div()
-                    .size(px(20.0))
+                    .size(tokens::size::control_xs())
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(icon_path, 14.0, theme.text_secondary)),
+                    .child(icon(icon_path, tokens::size::ICON_MD, theme.text_secondary)),
             )
             .child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_size(sp(13.0))
+                    .text_size(tokens::font::body())
                     .text_color(theme.text_secondary)
                     .child(label),
             )
@@ -807,9 +629,15 @@ impl Launcher {
         )
         .when(self.active_page == Some(link.page), |el| {
             el.bg(theme.sidebar_item_background)
-                .pr(px(8.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text)
+                .pr(tokens::space::sm())
                 .child(div().flex_1())
-                .child(icon("icons/chevron-right.svg", 12.0, theme.text_secondary))
+                .child(icon(
+                    "icons/chevron-right.svg",
+                    tokens::size::ICON_XS,
+                    theme.text_secondary,
+                ))
         })
         .on_click(
             cx.listener(move |this, _, window, cx| this.open_dashboard(link.page, window, cx)),
@@ -822,30 +650,6 @@ impl Launcher {
                 cx.stop_propagation();
             }
         }))
-    }
-
-    fn render_sidebar_search(&self, cx: &mut Context<Self>) -> Div {
-        let search = self
-            .render_sidebar_action_row(
-                "sidebar-search",
-                "icons/search.svg",
-                tr!("sidebar.search"),
-                cx,
-            )
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_command_palette_action(&ToggleCommandPalette, window, cx);
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.toggle_command_palette_action(&ToggleCommandPalette, window, cx);
-                    cx.stop_propagation();
-                }
-            }));
-        div()
-            .w_full()
-            .h(px(SIDEBAR_ACTION_ROW_HEIGHT + SIDEBAR_SEARCH_BOTTOM_GAP))
-            .flex_none()
-            .child(search)
     }
 
     fn start_available_update(&mut self, cx: &mut Context<Self>) {
@@ -870,7 +674,7 @@ impl Launcher {
         }
 
         let theme = Theme::current(cx);
-        let foreground = rgb(0xFFFFFF).into();
+        let foreground = theme.on_inverse;
         let available = status == crate::updater::UpdateStatus::Available;
         let button = div()
             .id("sidebar-update")
@@ -881,17 +685,20 @@ impl Launcher {
             .flex_none()
             .overflow_hidden()
             .rounded_full()
+            .border_1()
+            .border_color(gpui::transparent_black())
             .relative()
-            .cursor_default()
-            .bg(theme.gauge)
+            .when(!available, |button| button.cursor_default())
+            .bg(theme.accent)
             .text_color(foreground)
-            .text_size(sp(12.5))
-            .font_weight(FontWeight::MEDIUM)
+            .text_size(tokens::font::caption())
+            .font_weight(FontWeight::SEMIBOLD)
             .when(available, |button| {
                 button
+                    .cursor_pointer()
                     .hover(|style| style.opacity(0.92))
-                    .focus_visible(|style| style.border_1().border_color(rgb(0xFFFFFF)))
-                    .active(|style| style.opacity(0.8))
+                    .focus_visible(|style| style.border_color(theme.border_strong))
+                    .active(|style| style.opacity(0.84))
                     .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
                         this.set_updater_button_hovered(*hovering, cx);
                     }))
@@ -973,27 +780,14 @@ impl Launcher {
         let theme = Theme::current(cx);
         div()
             .flex_none()
-            .h(px(40.0))
-            .px(px(10.0))
+            .h(tokens::size::titlebar_height())
+            .px(tokens::size::window_edge_inset())
             .flex()
             .items_center()
             .child(
-                div()
-                    .id("open-settings")
+                toolbar_icon_button("open-settings", "icons/settings.svg", theme)
                     .tab_index(0)
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .flex_none()
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_default()
-                    .hover(|element| element.bg(theme.overlay))
-                    .active(|element| element.bg(theme.overlay_strong))
                     .tooltip(Tooltip::text(tr_cow!("common.settings")))
-                    .child(icon("icons/settings.svg", 14.0, theme.text_tertiary))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_settings_action(&OpenSettings, window, cx);
                     })),
@@ -1107,9 +901,6 @@ impl Launcher {
     ) -> Div {
         let theme = Theme::current(cx);
         self.ensure_sidebar_branch_labels(cx);
-        let is_resizing = self
-            .panel_resize_drag
-            .is_some_and(|drag| drag.target == PanelResizeTarget::Sidebar);
 
         let rows = self.sidebar_rows_cached(Local::now().date_naive(), unix_time());
         self.sync_sidebar_rows(&rows);
@@ -1145,16 +936,13 @@ impl Launcher {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(if is_resizing {
-                theme.sidebar_drag_background
-            } else {
-                theme.sidebar
-            })
-            .child(self.render_sidebar_titlebar(window, cx))
+            .bg(theme.sidebar)
+            .child(self.render_layout_titlebar(window, cx))
             .child(
                 div()
                     .flex_none()
-                    .px(px(10.0))
+                    .px(tokens::size::window_edge_inset())
+                    .pb(px(10.0))
                     .flex()
                     .flex_col()
                     .tab_group()
@@ -1172,7 +960,10 @@ impl Launcher {
                     .min_h_0()
                     .relative()
                     .child(
-                        div().px(px(10.0)).size_full().child(
+                        div()
+                            .px(tokens::size::window_edge_inset())
+                            .size_full()
+                            .child(
                             list(
                                 self.sidebar_list_state.clone(),
                                 move |index, _window, cx| {
@@ -1306,7 +1097,7 @@ impl Launcher {
             .collect::<Vec<_>>();
         sort_sidebar_sessions(&mut sorted_sessions, self.state.sidebar_ordering);
 
-        let mut rows = vec![SidebarRow::Search];
+        let mut rows = Vec::new();
         match self.state.sidebar_grouping {
             SidebarGrouping::Updated => {
                 let mut grouped_sessions: [Vec<Uuid>; 6] = std::array::from_fn(|_| Vec::new());
@@ -1418,16 +1209,15 @@ impl Launcher {
             return div().into_any_element();
         };
         match *row {
-            SidebarRow::Search => self.render_sidebar_search(cx).into_any_element(),
             SidebarRow::HistoryLabel => self.render_sidebar_history_label(cx).into_any_element(),
             SidebarRow::Header(group) => {
                 let has_expanded_children = rows.get(index + 1).is_some_and(|row| {
                     matches!(row, SidebarRow::Session(_) | SidebarRow::ShowMore(_))
                 });
-                // Search is always row 0, so the first date header is row 1.
-                // Project grouping hosts the same actions on the history label.
+                // The first date header sits at row 0; project grouping hosts
+                // the same actions on the history label.
                 let show_header_actions =
-                    self.state.sidebar_grouping == SidebarGrouping::Updated && index == 1;
+                    self.state.sidebar_grouping == SidebarGrouping::Updated && index == 0;
                 self.render_sidebar_group_header(
                     group,
                     show_header_actions,
@@ -1517,11 +1307,11 @@ impl Launcher {
                         .w_0()
                         .h(px(22.0))
                         .overflow_hidden()
-                        .rounded(px(4.0))
+                        .rounded(tokens::radius::xs())
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor_default()
+            .cursor_pointer()
                         .opacity(0.0)
                         .group_hover(group_name.clone(), |style| style.w(px(20.0)).opacity(1.0))
                         .focus_visible(|style| {
@@ -1560,11 +1350,18 @@ impl Launcher {
             .group(group_name)
             .relative()
             .w_full()
-            .rounded(px(6.0))
-            .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
-            .hover(|style| style.bg(theme.sidebar_item_background))
-            .active(|style| style.bg(theme.overlay_strong))
+            .rounded(tokens::radius::sm())
+            .border_1()
+            .border_color(gpui::transparent_black())
+.cursor_pointer()
+            .when(show_folder_icon, |el| {
+                el.text_size(tokens::font::body())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_secondary)
+            })
+            .focus_visible(|style| style.border_color(theme.accent))
+            .hover(|style| style.bg(theme.sidebar_item_hover))
+            .active(|style| style.bg(theme.sidebar_item_active))
             .child(
                 div()
                     .flex_1()
@@ -1591,17 +1388,6 @@ impl Launcher {
             .when(show_header_actions, |element| {
                 element.child(self.render_sidebar_header_actions(cx))
             })
-            .when(show_folder_icon && has_expanded_children, |element| {
-                element.child(
-                    div()
-                        .absolute()
-                        .left(px(SIDEBAR_GROUP_GUIDE_X))
-                        .top(px(19.0))
-                        .bottom(px(-2.0))
-                        .w(px(1.0))
-                        .bg(theme.border),
-                )
-            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_sidebar_group(group, cx);
             }))
@@ -1624,9 +1410,24 @@ impl Launcher {
             }));
 
         div()
+            .relative()
             .w_full()
             .pb(px(SIDEBAR_GROUP_HEADER_BOTTOM_GAP))
             .child(header)
+            .when(show_folder_icon && has_expanded_children, |element| {
+                // Anchor on the borderless row wrapper — matching session and
+                // show-more rows — so the header's 1px focus border never
+                // offsets the guide horizontally or leaves a 1px vertical seam.
+                element.child(
+                    div()
+                        .absolute()
+                        .left(px(SIDEBAR_GROUP_GUIDE_X))
+                        .top(px(21.0))
+                        .bottom_0()
+                        .w(px(1.0))
+                        .bg(theme.border),
+                )
+            })
     }
 
     fn open_new_task_for_sidebar_group(
@@ -1660,8 +1461,8 @@ impl Launcher {
             .tab_index(0)
             .tab_stop(true)
             .flex_none()
-            .cursor_default()
-            .text_size(sp(12.5))
+.cursor_pointer()
+            .text_size(tokens::font::subhead())
             .text_color(theme.text_tertiary)
             .focus_visible(|style| style.text_color(theme.text))
             .hover(|style| style.text_color(theme.text))
@@ -1695,7 +1496,7 @@ impl Launcher {
                     .h(px(15.0))
                     .border_l_1()
                     .border_b_1()
-                    .rounded_bl(px(4.0))
+                    .rounded_bl(tokens::radius::xs())
                     .border_color(theme.border),
             )
     }
@@ -1919,13 +1720,13 @@ impl Launcher {
                 .flex_1()
                 .min_w_0()
                 .px(px(4.0))
-                .rounded(px(4.0))
+                .rounded(tokens::radius::xs())
                 .border_1()
                 .border_color(theme.accent)
                 .bg(theme.inset)
                 .flex()
                 .items_center()
-                .text_size(sp(13.5))
+                .text_size(tokens::font::body())
                 .text_color(theme.text)
                 .child(rename_input)
                 .into_any_element()
@@ -1936,7 +1737,8 @@ impl Launcher {
                 .whitespace_normal()
                 .line_clamp(1)
                 .text_overflow(gpui::TextOverflow::Truncate("...".into()))
-                .text_size(sp(13.5))
+                .text_size(tokens::font::body())
+                .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
                 .text_color(theme.text)
                 .child(SharedString::from(localized_session_title(session)))
                 .into_any_element()
@@ -1951,24 +1753,28 @@ impl Launcher {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(3.0))
             .pl(px(left_padding))
-            .pr(px(8.0))
+            .pr(tokens::space::sm())
             .py(px(7.0))
-            .rounded(px(7.0))
-            .cursor_default()
+            .rounded(tokens::radius::sm())
+            .border_1()
+            .border_color(gpui::transparent_black())
+.cursor_pointer()
             .when(selected, |element| {
                 element.bg(theme.sidebar_item_background)
             })
-            .hover(|element| element.bg(theme.sidebar_item_background))
-            .active(|element| element.bg(theme.sidebar_item_background))
+            .when(!selected, |element| {
+                element.hover(|element| element.bg(theme.sidebar_item_hover))
+            })
+            .active(|element| element.bg(theme.sidebar_item_active))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
                     .overflow_hidden()
-                    .line_height(sp(18.0))
+                    .line_height(tokens::font::body_line())
                     .child(title)
                     .when(working, |element| {
                         element.child(motion::spin_slow(icon(
@@ -2004,11 +1810,11 @@ impl Launcher {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .text_size(sp(if grouped_by_project { 12.5 } else { 13.0 }))
-                    .line_height(sp(15.0))
+                    .text_size(tokens::font::subhead())
+                    .line_height(tokens::font::subhead_line())
                     .when_some(detail_label, |element, label| {
                         element
-                            .child(icon(detail_icon, 12.5, theme.text_tertiary))
+                            .child(icon(detail_icon, tokens::size::ICON_XS, theme.text_tertiary))
                             .child(
                                 div()
                                     .flex_1()
@@ -2025,11 +1831,11 @@ impl Launcher {
                             element.child(
                                 div()
                                     .flex_none()
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::caption())
                                     .text_color(if session.is_busy() {
-                                        theme.text_tertiary
+                                        theme.text_secondary
                                     } else {
-                                        theme.text_ghost
+                                        theme.text_tertiary
                                     })
                                     .child(SharedString::from(label)),
                             )
@@ -2040,7 +1846,7 @@ impl Launcher {
                 element
                     .track_focus(&row_focus)
                     .tab_index(0)
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .focus_visible(|style| style.border_color(theme.accent))
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                         let key = event.keystroke.key.as_str();
                         if matches!(key, "enter" | "space") {
@@ -2108,154 +1914,6 @@ impl Launcher {
             .into_any_element()
     }
 
-    // ── Header ─────────────────────────────────────────────────────────────
-
-    pub(super) fn render_header(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = Theme::current(cx);
-        let session = self.selected_session();
-        let title = session
-            .map(localized_session_title)
-            .unwrap_or_else(|| tr!("session.new_task"));
-        let agent_preset_label = session
-            .filter(|session| session.provider == ProviderKind::DeepSeek && session.has_started())
-            .and_then(|session| self.agent_preset_label_for_session(session));
-        let left_window_controls = (!self.sidebar_visible)
-            .then(|| {
-                self.render_client_window_controls(
-                    super::window_chrome::WindowControlSide::Left,
-                    window,
-                    cx,
-                )
-            })
-            .flatten();
-        let right_window_controls = (!self.right_panel_visible)
-            .then(|| {
-                self.render_client_window_controls(
-                    super::window_chrome::WindowControlSide::Right,
-                    window,
-                    cx,
-                )
-            })
-            .flatten();
-        div()
-            .id("window-header")
-            .h(px(48.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .children(left_window_controls)
-            // The header starts where the sidebar ends, so until the sidebar
-            // is wide enough to host the traffic lights itself the header has
-            // to clear them. Steady state with the sidebar open adds nothing;
-            // a sidebar sliding in shrinks the inset as it takes the lights
-            // over, which is what keeps the title from passing under them.
-            .pl(if self.sidebar_visible {
-                px(14.0 + (TRAFFIC_LIGHT_CLEARANCE - self.sidebar_rendered_width).max(0.0))
-            } else {
-                px(0.0)
-            })
-            .pr(px(14.0))
-            .when(!self.sidebar_visible, |element| {
-                element
-                    .child(
-                        self.window_drag_region(
-                            div()
-                                .id("header-traffic-light-drag-region")
-                                .w(px(TRAFFIC_LIGHT_CLEARANCE - 8.0))
-                                .h_full()
-                                .flex_none(),
-                            cx,
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(self.render_sidebar_toggle(cx))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .child(self.render_history_button(
-                                        "navigate-back",
-                                        "icons/arrow-left.svg",
-                                        !self.session_navigation.back.is_empty(),
-                                        true,
-                                        cx,
-                                    ))
-                                    .child(self.render_history_button(
-                                        "navigate-forward",
-                                        "icons/arrow-right.svg",
-                                        !self.session_navigation.forward.is_empty(),
-                                        false,
-                                        cx,
-                                    )),
-                            ),
-                    )
-            })
-            .child(
-                self.window_drag_region(
-                    div()
-                        .id("header-title-drag-region")
-                        .h_full()
-                        .min_w_0()
-                        .flex_shrink(1.0)
-                        .flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(sp(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text)
-                                .child(SharedString::from(title)),
-                        )
-                        .children(agent_preset_label.map(|label| {
-                            div()
-                                .h(px(22.0))
-                                .max_w(px(180.0))
-                                .px(px(6.0))
-                                .rounded(px(6.0))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .bg(theme.overlay)
-                                .text_size(sp(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text_secondary)
-                                .child(icon("icons/bot.svg", 10.5, theme.text_tertiary))
-                                .child(div().min_w_0().truncate().child(SharedString::from(label)))
-                        })),
-                    cx,
-                ),
-            )
-            .child(
-                self.window_drag_region(
-                    div().id("header-center-drag-region").h_full().flex_1(),
-                    cx,
-                ),
-            )
-            .child(self.render_background_work_summary(cx))
-            .when(!self.right_panel_visible, |element| {
-                element
-                    .when(self.fps_counter_visible, |element| {
-                        element.child(self.render_fps_counter(cx))
-                    })
-                    .child(self.render_right_panel_toggle(cx))
-            })
-            .children(right_window_controls)
-    }
-
     // ── Empty states ───────────────────────────────────────────────────────
 
     pub(super) fn render_empty_state(&self, cx: &mut Context<Self>) -> Div {
@@ -2272,29 +1930,30 @@ impl Launcher {
                 .child(icon("icons/sparkle.svg", 24.0, theme.accent))
                 .child(
                     div()
-                        .mt(px(16.0))
-                        .text_size(sp(20.0))
-                        .font_weight(FontWeight::MEDIUM)
+                        .mt(tokens::space::lg())
+                        .text_size(tokens::font::page_title())
+                        .line_height(tokens::font::page_title_line())
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text)
                         .child(tr_cow!("onboarding.open_project_to_begin")),
                 )
                 .child(
                     div()
-                        .mt(px(8.0))
+                        .mt(tokens::space::sm())
                         .max_w(px(380.0))
                         .text_center()
-                        .text_size(sp(12.5))
-                        .line_height(sp(19.0))
-                        .text_color(theme.text_tertiary)
+                        .text_size(tokens::font::body())
+                        .line_height(tokens::font::body_line())
+                        .text_color(theme.text_secondary)
                         .child(tr_cow!("onboarding.description")),
                 )
                 .child(
                     div()
-                        .mt(px(20.0))
+                        .mt(tokens::space::xl())
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(tokens::space::sm())
                         .tab_index(0)
                         .tab_group()
                         .tab_stop(false)
@@ -2303,19 +1962,21 @@ impl Launcher {
                                 .id("onboarding-add-project")
                                 .track_focus(&self.onboarding_add_project_focus)
                                 .tab_index(0)
-                                .focus_visible(|style| style.border_1().border_color(theme.accent))
-                                .h(px(32.0))
-                                .px(px(14.0))
+                                .border_1()
+                                .border_color(gpui::transparent_black())
+                                .focus_visible(|style| style.border_color(theme.accent))
+                                .h(tokens::size::control_lg())
+                                .px(tokens::space::lg())
                                 .rounded_full()
                                 .flex()
                                 .items_center()
-                                .cursor_default()
+                    .cursor_pointer()
                                 .bg(theme.inverse)
                                 .text_color(theme.on_inverse)
-                                .text_size(sp(12.5))
+                                .text_size(tokens::font::body())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .hover(|element| element.opacity(0.9))
-                                .active(|element| element.opacity(0.8))
+                                .active(|element| element.bg(theme.sidebar_item_active))
                                 .child(tr_cow!("onboarding.open_project_folder"))
                                 .on_click(cx.listener(|this, _, _, cx| this.add_project(cx)))
                                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -2330,19 +1991,25 @@ impl Launcher {
                                 .id("onboarding-projectless")
                                 .track_focus(&self.onboarding_projectless_focus)
                                 .tab_index(1)
-                                .focus_visible(|style| style.border_1().border_color(theme.accent))
-                                .h(px(30.0))
-                                .px(px(12.0))
+                                .border_1()
+                                .border_color(gpui::transparent_black())
+                                .focus_visible(|style| style.border_color(theme.accent))
+                                .h(tokens::size::control_md())
+                                .px(tokens::space::md())
                                 .rounded_full()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
-                                .cursor_default()
+                    .cursor_pointer()
                                 .text_color(theme.text_secondary)
-                                .text_size(sp(12.5))
+                                .text_size(tokens::font::body())
                                 .hover(|element| element.bg(theme.overlay))
                                 .active(|element| element.bg(theme.overlay_strong))
-                                .child(icon("icons/x.svg", 11.0, theme.text_tertiary))
+                                .child(icon(
+                                    "icons/x.svg",
+                                    tokens::size::ICON_XS,
+                                    theme.text_tertiary,
+                                ))
                                 .child(tr_cow!("project.no_project"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.create_projectless_session(cx);
@@ -2389,8 +2056,9 @@ impl Launcher {
                     .mt(px(14.0))
                     .flex()
                     .items_baseline()
-                    .text_size(sp(20.0))
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(tokens::font::page_title())
+                    .line_height(tokens::font::page_title_line())
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
                     .when(projectless_selected, |element| {
                         element.child(tr_cow!("onboarding.what_should_we_build"))
@@ -2405,7 +2073,7 @@ impl Launcher {
     }
 }
 
-fn localized_session_title(session: &AgentSession) -> String {
+pub(super) fn localized_session_title(session: &AgentSession) -> String {
     let title = session.display_title();
     if title == AgentSession::DEFAULT_TITLE {
         tr!("session.new_task")
@@ -2679,15 +2347,15 @@ mod tests {
     fn selected_session_uses_nearest_bottom_edge_for_an_unmeasured_lower_row() {
         let target = Uuid::from_u128(31);
         let group = SidebarGroup::Updated(SessionDateGroup::Today);
-        let mut rows = vec![SidebarRow::Search, SidebarRow::Header(group)];
+        let mut rows = vec![SidebarRow::Header(group)];
         rows.extend((1..=40).map(|id| SidebarRow::Session(Uuid::from_u128(id))));
         rows.push(SidebarRow::GroupSpacer);
 
         let index = sidebar_session_row_index(&rows, target).unwrap();
         let offset = sidebar_bottom_aligned_offset(&rows, index, px(400.0));
 
-        assert_eq!(index, 32);
-        assert_eq!(offset.item_ix, 25);
+        assert_eq!(index, 31);
+        assert_eq!(offset.item_ix, 24);
         assert_eq!(offset.offset_in_item, px(16.0));
         let visible_height = rows[offset.item_ix..=index]
             .iter()

@@ -337,7 +337,7 @@ impl Launcher {
             };
             return div()
                 .mt(px(16.))
-                .text_size(sp(13.))
+                .text_size(tokens::font::body())
                 .text_color(theme.text_secondary)
                 .child(message)
                 .into_any_element();
@@ -371,20 +371,23 @@ impl Launcher {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .h(px(32.))
-                    .px(px(9.))
-                    .rounded(px(6.))
+                    .h(px(tokens::size::ROW_STANDARD))
+                    .px(px(10.))
+                    .rounded(tokens::radius::sm())
                     .border_1()
-                    .border_color(theme.surface)
+                    .border_color(gpui::transparent_black())
                     .cursor_pointer()
-                    .text_size(sp(12.5))
+                    .text_size(tokens::font::subhead())
+                    .line_height(tokens::font::subhead_line())
                     .text_color(match (no_data, selected) {
                         (true, false) => muted_label,
                         (false, true) => theme.text,
                         _ => theme.text_secondary,
                     })
                     .when(selected, |el| {
-                        el.bg(theme.overlay).border_color(theme.border_strong)
+                        el.bg(theme.overlay)
+                            .border_color(theme.border_strong)
+                            .font_weight(FontWeight::MEDIUM)
                     })
                     .hover(|el| {
                         let style = el.bg(theme.overlay);
@@ -394,7 +397,8 @@ impl Launcher {
                             style
                         }
                     })
-                    .focus_visible(|el| el.border_color(theme.gauge))
+                    .active(|el| el.bg(theme.overlay_strong))
+                    .focus_visible(|el| el.border_color(theme.accent))
                     .child(provider_mark(agent, 15., mark_color))
                     .child(agent.short_name())
                     .when(no_data, |el| el.child("–"))
@@ -419,34 +423,26 @@ impl Launcher {
             );
         }
         let selected_pending = self.plan_usage_pending.contains_key(&provider);
-        let refresh = div()
-            .id("quota-refresh")
-            .track_focus(&self.quota_page.refresh_focus)
-            .tab_index(0)
-            .tab_stop(true)
-            .border_1()
-            .border_color(theme.border_strong)
-            .rounded(px(6.))
-            .px(px(10.))
-            .h(px(28.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .focus_visible(|s| s.border_color(theme.accent))
-            .hover(|s| s.bg(theme.overlay))
-            .child(icon("icons/rotate-cw.svg", 13., theme.text_secondary))
-            .child(if selected_pending {
-                tr!("quota.refreshing")
-            } else {
-                tr!("common.refresh")
-            })
-            .on_click(cx.listener(|s, _, _, cx| s.refresh_quotas(cx)))
-            .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
-                if activation_key(e) {
-                    s.refresh_quotas(cx);
-                    cx.stop_propagation();
-                }
-            }));
+        let refresh = button(
+            "quota-refresh",
+            ButtonVariant::Secondary,
+            ButtonSize::Md,
+            false,
+            &theme,
+        )
+        .track_focus(&self.quota_page.refresh_focus)
+        .tab_stop(true)
+        .child(icon(
+            "icons/rotate-cw.svg",
+            tokens::size::ICON_SM,
+            theme.text_secondary,
+        ))
+        .child(if selected_pending {
+            tr!("quota.refreshing")
+        } else {
+            tr!("common.refresh")
+        })
+        .on_activation(cx, |s, _, cx| s.refresh_quotas(cx));
         let selected = self.quota_page.range;
         let weak = cx.entity().downgrade();
         let handle = self.menu_handle("quota-range", cx);
@@ -498,12 +494,12 @@ impl Launcher {
             .gap(px(8.))
             .child(
                 div()
-                    .text_size(sp(17.))
+                    .text_size(tokens::font::title())
                     .text_color(theme.text)
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(provider.display_name()),
             )
-            .children(plan_label.map(|label| div().text_size(sp(12.)).child(label.clone())));
+            .children(plan_label.map(|label| div().text_size(tokens::font::subhead()).child(label.clone())));
         let chart_height = (f32::from(window.viewport_size().height) * 0.44).clamp(265., 480.);
         let mut page = div()
             .tab_group()
@@ -512,7 +508,7 @@ impl Launcher {
             .flex_col()
             .gap(px(16.))
             .mt(px(12.))
-            .text_size(sp(12.5))
+            .text_size(tokens::font::subhead())
             .text_color(theme.text_secondary)
             .child(tabs)
             .child(
@@ -526,22 +522,21 @@ impl Launcher {
             );
         if let Some(editor) = &self.quota_page.range_editor {
             let field = |id: &'static str, label: String, input: &Entity<TextInput>| {
-                div().flex().flex_col().gap(px(3.)).child(label).child(
-                    div()
-                        .id(id)
-                        .track_focus(&input.read(cx).focus())
-                        .tab_index(0)
-                        .tab_stop(true)
-                        .focus_visible(|s| s.border_color(theme.accent))
-                        .w(px(160.))
-                        .h(px(28.))
-                        .px(px(5.))
-                        .border_1()
-                        .border_color(theme.border_strong)
-                        .rounded(px(5.))
-                        .text_color(theme.text)
-                        .child(input.clone()),
-                )
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(tokens::space::xs())
+                    .child(
+                        div()
+                            .text_size(tokens::font::subhead())
+                            .text_color(theme.text_secondary)
+                            .child(label),
+                    )
+                    .child(
+                        TextField::new(id, input.clone())
+                            .w(px(160.0))
+                            .invalid(editor.invalid),
+                    )
             };
             page = page.child(
                 div()
@@ -567,27 +562,16 @@ impl Launcher {
                     ))
                     .child(field("quota-end", tr!("quota.range_end"), &editor.end))
                     .child(
-                        div()
-                            .id("quota-apply")
-                            .tab_index(0)
-                            .tab_stop(true)
-                            .h(px(28.))
-                            .px(px(10.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(theme.border_strong)
-                            .focus_visible(|s| s.border_color(theme.accent))
-                            .hover(|s| s.bg(theme.overlay))
-                            .flex()
-                            .items_center()
-                            .child(tr!("quota.apply"))
-                            .on_click(cx.listener(|this, _, _, cx| this.apply_quota_range(cx)))
-                            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
-                                if activation_key(e) {
-                                    this.apply_quota_range(cx);
-                                    cx.stop_propagation();
-                                }
-                            })),
+                        button(
+                            "quota-apply",
+                            ButtonVariant::Secondary,
+                            ButtonSize::Md,
+                            false,
+                            &theme,
+                        )
+                        .tab_stop(true)
+                        .child(tr!("quota.apply"))
+                        .on_activation(cx, |this, _, cx| this.apply_quota_range(cx)),
                     ),
             );
             if editor.invalid {
@@ -647,11 +631,11 @@ impl Launcher {
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(sp(21.))
+                                    .text_size(tokens::font::page_title())
                                     .text_color(theme.text)
                                     .child(series.formatted(latest.value)),
                             )
-                            .child(div().text_size(sp(11.)).child(stamp)),
+                            .child(div().text_size(tokens::font::caption()).child(stamp)),
                     );
                 }
                 page = page.child(
@@ -663,7 +647,7 @@ impl Launcher {
                         .bg(theme.composer)
                         .border_1()
                         .border_color(theme.border)
-                        .rounded(px(12.))
+                        .rounded(tokens::radius::lg())
                         .px(px(18.))
                         .py(px(16.))
                         .child(legend.pb(px(14.)).border_b_1().border_color(theme.border))
@@ -679,7 +663,7 @@ impl Launcher {
                         .child(
                             div()
                                 .mt(px(10.))
-                                .text_size(sp(11.))
+                                .text_size(tokens::font::caption())
                                 .text_color(theme.text_secondary)
                                 .child(tr!("quota.legend")),
                         ),
@@ -695,11 +679,36 @@ impl Launcher {
                 }
             }
         } else if self.quota_page.error.is_none() {
-            page = page.child(tr!("quota.loading"));
+            page = page.child(quota_skeleton(&theme));
         }
-        page.child(div().text_size(sp(11.5)).child(tr!("quota.cadence")))
-            .into_any_element()
+        page.child(
+            div()
+                .text_size(tokens::font::caption())
+                .line_height(tokens::font::caption_line())
+                .text_color(theme.text_tertiary)
+                .child(tr!("quota.cadence")),
+        )
+        .into_any_element()
     }
+}
+
+fn quota_skeleton(theme: &Theme) -> AnyElement {
+    skeleton::pulse(
+        div()
+            .flex()
+            .flex_col()
+            .gap(tokens::space::md())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(tokens::space::lg())
+                    .child(skeleton::line(120.0, 12.0, theme))
+                    .child(skeleton::line(96.0, 12.0, theme)),
+            )
+            .child(skeleton::block(220.0, tokens::radius::md(), theme))
+            .child(skeleton::line(210.0, 9.0, theme)),
+    )
 }
 
 fn render_anchor_card(anchor: &QuotaAnchor, now: i64, theme: Theme) -> impl IntoElement {
@@ -728,11 +737,11 @@ fn render_anchor_card(anchor: &QuotaAnchor, now: i64, theme: Theme) -> impl Into
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(sp(21.))
+                        .text_size(tokens::font::page_title())
                         .text_color(theme.text)
                         .child(format!("{remaining:.0}%")),
                 )
-                .children(subtitle.map(|s| div().text_size(sp(11.)).child(s))),
+                .children(subtitle.map(|s| div().text_size(tokens::font::caption()).child(s))),
         );
         style += 1;
     }
@@ -754,7 +763,7 @@ fn render_anchor_card(anchor: &QuotaAnchor, now: i64, theme: Theme) -> impl Into
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(sp(21.))
+                        .text_size(tokens::font::page_title())
                         .text_color(theme.text)
                         .child(format!("{:.2} {}", balance.remaining, balance.display_unit())),
                 ),
@@ -770,10 +779,10 @@ fn render_anchor_card(anchor: &QuotaAnchor, now: i64, theme: Theme) -> impl Into
         .bg(theme.composer)
         .border_1()
         .border_color(theme.border)
-        .rounded(px(12.))
+        .rounded(tokens::radius::lg())
         .px(px(18.))
         .py(px(16.))
-        .child(div().text_size(sp(12.)).child(tr!(
+        .child(div().text_size(tokens::font::subhead()).child(tr!(
             "quota.last_observed",
             time = format_local_datetime(anchor.at, "%Y-%m-%d %H:%M")
         )));
@@ -866,8 +875,4 @@ fn reset_grant_row(grant: &crate::usage::ResetGrant, theme: Theme) -> impl IntoE
         )
         .children(grant.description.clone())
         .child(dates)
-}
-
-fn activation_key(e: &KeyDownEvent) -> bool {
-    !e.keystroke.modifiers.modified() && matches!(e.keystroke.key.as_str(), "enter" | "space")
 }

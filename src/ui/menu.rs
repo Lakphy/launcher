@@ -78,8 +78,8 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-use crate::theme::{Theme, sp};
-use crate::ui::icon;
+use crate::theme::Theme;
+use crate::ui::{icon, tokens};
 
 /// One row of a menu.
 #[derive(Clone)]
@@ -997,12 +997,11 @@ impl RenderOnce for MenuCard {
             .id(self.id)
             .min_w(px(176.0))
             .max_w(px(320.0))
-            .py(px(4.0))
-            .rounded(px(9.0))
+            .py(tokens::space::xs())
+            .rounded(tokens::radius::md())
             .border_1()
             .border_color(theme.border_strong)
             .bg(theme.raised)
-            .shadow_lg()
             .flex()
             .flex_col();
 
@@ -1052,12 +1051,11 @@ impl RenderOnce for MenuCard {
                 .ml(px(-4.0))
                 .min_w(px(176.0))
                 .max_w(px(320.0))
-                .py(px(4.0))
-                .rounded(px(9.0))
+                .py(tokens::space::xs())
+                .rounded(tokens::radius::md())
                 .border_1()
                 .border_color(theme.border_strong)
                 .bg(theme.raised)
-                .shadow_lg()
                 .flex()
                 .flex_col();
             for (index, item) in submenu_items.into_iter().enumerate() {
@@ -1096,12 +1094,12 @@ fn render_menu_item(
             .bg(theme.border)
             .into_any_element(),
         MenuItem::Header(label) => div()
-            .px(px(10.0))
+            .px(px(12.0))
             .pt(px(6.0))
-            .pb(px(2.0))
-            .text_size(sp(12.5))
-            .line_height(sp(14.0))
-            .font_weight(FontWeight::MEDIUM)
+            .pb(px(3.0))
+            .text_size(tokens::font::caption())
+            .line_height(tokens::font::caption_line())
+            .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.text_tertiary)
             .child(label)
             .into_any_element(),
@@ -1128,14 +1126,18 @@ fn render_menu_item(
             .text_color(color)
             .when(selected, |element| element.font_weight(FontWeight::MEDIUM))
             .when_some(item_icon, |element, path| {
-                element.child(icon(path, 12.0, color))
+                element.child(icon(path, tokens::size::ICON_SM, color))
             })
             .when_some(image, |element, image| {
                 element.child(img(image).size(px(16.0)).flex_none())
             })
             .child(div().flex_1().min_w_0().truncate().child(label))
             .when(selected, |element| {
-                element.child(icon("icons/check.svg", 11.0, theme.text_tertiary))
+                element.child(icon(
+                    "icons/check.svg",
+                    tokens::size::ICON_XS,
+                    theme.text_secondary,
+                ))
             });
             track_pointer_highlight(entry, index, in_submenu, disabled, handle).into_any_element()
         }
@@ -1158,7 +1160,7 @@ fn render_menu_item(
             let hover_handle = handle.clone();
             let click_handle = handle.clone();
             row(index, highlighted, theme, handle, None)
-                .cursor_default()
+                .cursor_pointer()
                 .hover(move |element| element.bg(hover))
                 .text_color(theme.text_secondary)
                 .on_hover(move |hovered, window, _| {
@@ -1251,19 +1253,19 @@ fn row(
     let highlight = theme.overlay_strong;
     div()
         .id(index)
-        .mx(px(4.0))
-        .px(px(8.0))
-        .min_h(px(26.0))
-        .rounded(px(6.0))
+        .mx(tokens::space::xs())
+        .px(tokens::space::sm())
+        .min_h(px(tokens::size::ROW_COMPACT))
+        .rounded(tokens::radius::sm())
         .flex()
         .items_center()
-        .gap(px(8.0))
-        .text_size(sp(12.5))
-        .line_height(sp(15.0))
+        .gap(tokens::space::sm())
+        .text_size(tokens::font::body())
+        .line_height(tokens::font::body_line())
         .when(highlighted, |element| element.bg(highlight))
         .when_some(on_click, |element, on_click| {
             element
-                .cursor_default()
+                .cursor_pointer()
                 .hover(move |element| element.bg(hover))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     handle.close(window, cx);

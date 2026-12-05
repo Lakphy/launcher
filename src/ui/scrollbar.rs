@@ -426,9 +426,9 @@ where
         },
     )
     .absolute()
-    .top_0()
+    .top(px(6.0))
+    .bottom(px(6.0))
     .right_0()
-    .h_full()
     .w(px(TRACK_WIDTH))
 }
 

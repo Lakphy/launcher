@@ -800,7 +800,7 @@ impl Launcher {
         &self,
         pane_width: f32,
         writable: bool,
-        window: &Window,
+        _window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let search = self.file_search.as_ref().filter(|search| search.open)?;
@@ -836,59 +836,56 @@ impl Launcher {
             .items_center()
             .gap(px(4.0))
             .child(
-                self.find_input_box(
-                    "find-query",
-                    &search.query,
-                    input_width,
-                    search.invalid,
-                    window,
-                    cx,
-                )
-                .child(find_toggle(
-                    "find-toggle-case",
-                    "icons/case-sensitive.svg",
-                    tr!(
-                        "find.match_case",
-                        shortcut = crate::platform::primary_shortcut("⌥⌘C", "Ctrl+Alt+C")
-                    ),
-                    search.case_sensitive,
-                    theme,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_file_search_flag(SearchFlagKind::CaseSensitive, cx);
-                    }),
-                ))
-                .child(find_toggle(
-                    "find-toggle-word",
-                    "icons/whole-word.svg",
-                    tr!(
-                        "find.match_whole_word",
-                        shortcut = crate::platform::primary_shortcut("⌥⌘W", "Ctrl+Alt+W")
-                    ),
-                    search.whole_word,
-                    theme,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_file_search_flag(SearchFlagKind::WholeWord, cx);
-                    }),
-                ))
-                .child(find_toggle(
-                    "find-toggle-regex",
-                    "icons/regex.svg",
-                    tr!(
-                        "find.use_regex",
-                        shortcut = crate::platform::primary_shortcut("⌥⌘R", "Ctrl+Alt+R")
-                    ),
-                    search.use_regex,
-                    theme,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_file_search_flag(SearchFlagKind::Regex, cx);
-                    }),
-                )),
+                TextField::new("find-query", search.query.clone())
+                    .compact()
+                    .invalid(search.invalid)
+                    .w(px(input_width))
+                    .flex_none()
+                    .trailing(find_toggle(
+                        "find-toggle-case",
+                        "icons/case-sensitive.svg",
+                        tr!(
+                            "find.match_case",
+                            shortcut = crate::platform::primary_shortcut("⌥⌘C", "Ctrl+Alt+C")
+                        ),
+                        search.case_sensitive,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_file_search_flag(SearchFlagKind::CaseSensitive, cx);
+                        }),
+                    ))
+                    .trailing(find_toggle(
+                        "find-toggle-word",
+                        "icons/whole-word.svg",
+                        tr!(
+                            "find.match_whole_word",
+                            shortcut = crate::platform::primary_shortcut("⌥⌘W", "Ctrl+Alt+W")
+                        ),
+                        search.whole_word,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_file_search_flag(SearchFlagKind::WholeWord, cx);
+                        }),
+                    ))
+                    .trailing(find_toggle(
+                        "find-toggle-regex",
+                        "icons/regex.svg",
+                        tr!(
+                            "find.use_regex",
+                            shortcut = crate::platform::primary_shortcut("⌥⌘R", "Ctrl+Alt+R")
+                        ),
+                        search.use_regex,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_file_search_flag(SearchFlagKind::Regex, cx);
+                        }),
+                    )),
             )
             .child(
                 div()
                     .min_w(px(56.0))
                     .flex_none()
-                    .text_size(sp(12.5))
+                    .text_size(tokens::font::subhead())
                     .whitespace_nowrap()
                     .text_color(if count_is_bad {
                         theme.danger
@@ -934,15 +931,13 @@ impl Launcher {
             div()
                 .flex()
                 .items_center()
-                .gap(px(4.0))
-                .child(self.find_input_box(
-                    "find-replace",
-                    &search.replace,
-                    input_width,
-                    false,
-                    window,
-                    cx,
-                ))
+                .gap(tokens::space::xs())
+                .child(
+                    TextField::new("find-replace", search.replace.clone())
+                        .compact()
+                        .w(px(input_width))
+                        .flex_none(),
+                )
                 .child(find_bar_button(
                     "replace-one",
                     "icons/replace.svg",
@@ -984,16 +979,17 @@ impl Launcher {
                 .child(
                     div()
                         .id("find-toggle-replace")
-                        .w(px(18.0))
-                        .h(px(24.0))
+                        .w(tokens::size::control_xs())
+                        .h(tokens::size::control_sm())
                         .flex_none()
-                        .rounded(px(4.0))
+                        .rounded(tokens::radius::xs())
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor_default()
+                        .when(!writable, |element| element.cursor_default())
                         .when(writable, |element| {
                             element
+                                .cursor_pointer()
                                 .hover(|element| element.bg(theme.overlay))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(search) =
@@ -1036,43 +1032,6 @@ impl Launcher {
         )
     }
 
-    /// One input box of the find bar: a bordered inset field that carries the
-    /// focus ring, with optional trailing children (the query's toggles).
-    fn find_input_box(
-        &self,
-        id: &'static str,
-        input: &Entity<TextInput>,
-        width: f32,
-        invalid: bool,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let theme = Theme::current(cx);
-        let focused = input.read(cx).is_visually_focused(window);
-        div()
-            .id(id)
-            .w(px(width))
-            .flex_none()
-            .min_h(px(24.0))
-            .px(px(5.0))
-            .py(px(2.0))
-            .rounded(px(5.0))
-            .border_1()
-            .border_color(if invalid {
-                theme.danger
-            } else if focused {
-                theme.accent
-            } else {
-                theme.border_strong
-            })
-            .bg(theme.inset)
-            .flex()
-            .items_center()
-            .gap(px(2.0))
-            .text_size(sp(12.5))
-            .line_height(sp(16.0))
-            .child(div().min_w_0().flex_1().child(input.clone()))
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1082,8 +1041,7 @@ enum SearchFlagKind {
     Regex,
 }
 
-/// A small square toggle inside the find input, VS Code style: quiet when
-/// off, accent-tinted when on.
+/// A compact square toggle inside the find input: quiet when off, accent-tinted when on.
 fn find_toggle(
     id: &'static str,
     icon_path: &'static str,
@@ -1094,13 +1052,13 @@ fn find_toggle(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(18.0))
+        .size(tokens::size::control_xs())
         .flex_none()
-        .rounded(px(4.0))
+        .rounded(tokens::radius::xs())
         .flex()
         .items_center()
         .justify_center()
-        .cursor_default()
+        .cursor_pointer()
         // The border is always present so toggling never shifts the glyph.
         .border_1()
         .border_color(if active {
@@ -1110,11 +1068,13 @@ fn find_toggle(
         })
         .when(active, |element| element.bg(theme.accent.opacity(0.22)))
         .when(!active, |element| {
-            element.hover(|element| element.bg(theme.overlay_strong))
+            element
+                .hover(|element| element.bg(theme.overlay))
+                .active(|element| element.bg(theme.overlay_strong))
         })
         .child(icon(
             icon_path,
-            12.0,
+            tokens::size::ICON_SM,
             if active {
                 theme.text
             } else {
@@ -1139,16 +1099,18 @@ fn find_bar_button(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(22.0))
+        .size(tokens::size::control_sm())
         .flex_none()
-        .rounded(px(5.0))
+        .rounded(tokens::radius::sm())
+        .border_1()
+        .border_color(gpui::transparent_black())
         .flex()
         .items_center()
         .justify_center()
-        .cursor_default()
+        .when(!enabled, |element| element.cursor_default())
         .child(icon(
             icon_path,
-            12.0,
+            tokens::size::ICON_SM,
             if enabled {
                 theme.text_secondary
             } else {
@@ -1158,6 +1120,7 @@ fn find_bar_button(
         .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
         .when(enabled, |element| {
             element
+                .cursor_pointer()
                 .hover(|element| element.bg(theme.overlay))
                 .active(|element| element.bg(theme.overlay_strong))
                 .on_click(move |event, window, cx| {

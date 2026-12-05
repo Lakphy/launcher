@@ -3,8 +3,8 @@ use gpui::WindowButtonLayout;
 #[cfg(target_os = "windows")]
 use gpui::WindowControlArea;
 use gpui::{
-    AnyElement, BoxShadow, Context, Decorations, Div, Hsla, IntoElement, MouseButton, ResizeEdge,
-    Tiling, Window, div, prelude::*, px, transparent_black,
+    AnyElement, Context, Decorations, Div, IntoElement, MouseButton, ResizeEdge, Tiling, Window,
+    div, prelude::*, px, transparent_black,
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use gpui::{KeyDownEvent, WindowButton};
@@ -65,21 +65,6 @@ impl Launcher {
             .when(!tiling.left, |frame| frame.border_l(border))
             .when(!tiling.right, |frame| frame.border_r(border))
             .border_color(theme.border_strong)
-            .when(!tiling.is_tiled(), |frame| {
-                frame.shadow(vec![
-                    BoxShadow::new(
-                        px(0.0),
-                        px(0.0),
-                        Hsla {
-                            h: 0.0,
-                            s: 0.0,
-                            l: 0.0,
-                            a: if theme.is_dark { 0.5 } else { 0.25 },
-                        },
-                    )
-                    .blur_radius(inset / 2.0),
-                ])
-            })
             .child(content);
 
         div()
@@ -240,14 +225,17 @@ fn client_window_button(
         .size(px(26.0))
         .flex_none()
         .rounded_full()
+        .border_1()
+        .border_color(gpui::transparent_black())
         .flex()
         .items_center()
         .justify_center()
-        .cursor_default()
+        .when(!enabled, |control| control.cursor_default())
         .opacity(if enabled { 1.0 } else { 0.45 })
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .focus_visible(|style| style.border_color(theme.accent))
         .when(enabled, |control| {
             control
+                .cursor_pointer()
                 .hover(move |style| {
                     if button == WindowButton::Close {
                         style.bg(theme.danger_soft)

@@ -506,7 +506,7 @@ impl Launcher {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(sp(12.5))
+                    .text_size(tokens::font::subhead())
                     .text_color(theme.text_ghost)
                     .child(SharedString::from(footer)),
             )
@@ -713,14 +713,14 @@ impl Launcher {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_tertiary)
                             .child(SharedString::from(label.to_uppercase())),
                     )
                     .child(
                         div()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
                             .text_color(theme.text_ghost)
                             .child(SharedString::from(count.to_string())),
                     )
@@ -760,34 +760,36 @@ impl Launcher {
                 div()
                     .id(SharedString::from(format!("skill-item-{}", skill.row_key)))
                     .tab_index(0)
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .focus_visible(|style| style.border_color(theme.accent))
                     .w_full()
                     .px(px(9.0))
                     .py(px(7.0))
-                    .rounded(px(8.0))
-                    .cursor_default()
+                    .rounded(tokens::radius::sm())
+                    .cursor_pointer()
                     .when(selected, |element| {
                         element.bg(theme.sidebar_item_background)
                     })
                     .when(!selected, |element| {
-                        element.hover(|element| element.bg(theme.overlay))
+                        element.hover(|element| element.bg(theme.sidebar_item_hover))
                     })
+                    .active(|element| element.bg(theme.sidebar_item_active))
                     .flex()
                     .items_center()
                     .gap(px(9.0))
                     .child(
                         div()
-                            .w(px(26.0))
-                            .h(px(26.0))
+                            .size(tokens::size::control_md())
                             .flex_none()
-                            .rounded(px(6.0))
+                            .rounded(tokens::radius::sm())
                             .bg(theme.overlay)
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(icon(
                                 skill_icon(skill),
-                                13.0,
+                                tokens::size::ICON_SM,
                                 theme
                                     .text_secondary
                                     .opacity(if enabled { 1.0 } else { 0.45 }),
@@ -807,7 +809,7 @@ impl Launcher {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(sp(12.5))
+                                            .text_size(tokens::font::body())
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if enabled {
                                                 theme.text
@@ -820,7 +822,8 @@ impl Launcher {
                                         element.child(
                                             div()
                                                 .flex_none()
-                                                .text_size(sp(12.5))
+                                                .text_size(tokens::font::caption())
+                                                .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.warning)
                                                 .child(tr!("skills.disabled_badge")),
                                         )
@@ -829,7 +832,7 @@ impl Launcher {
                             .child(
                                 div()
                                     .mt(px(1.0))
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
                                     .text_color(theme.text_tertiary)
                                     .truncate()
                                     .child(SharedString::from(if skill.description.is_empty() {
@@ -865,40 +868,17 @@ impl Launcher {
         };
         let caption = format!("{} · {}", skill.sources_label(), scope_caption);
 
-        let toggle = div()
-            .id(SharedString::from(format!(
-                "skill-enabled-{}",
-                skill.row_key
-            )))
-            .tab_index(0)
-            .focus_visible(|style| style.border_color(theme.accent))
-            .w(px(36.0))
-            .h(px(20.0))
-            .p(px(2.0))
-            .flex_none()
-            .rounded_full()
-            .cursor_default()
-            .bg(if enabled { theme.inverse } else { theme.inset })
-            .border_1()
-            .border_color(if enabled {
-                theme.inverse
-            } else {
-                theme.border_strong
-            })
-            .flex()
-            .items_center()
-            .when(enabled, |element| element.justify_end())
-            .child(div().w(px(14.0)).h(px(14.0)).rounded_full().bg(if enabled {
-                theme.on_inverse
-            } else {
-                theme.text_tertiary
-            }))
-            .on_click(cx.listener({
-                let dir = dir.clone();
-                move |this, _, _, cx| {
-                    this.toggle_skill_enabled(dir.clone(), !enabled, cx);
-                }
-            }));
+        let toggle_dir = dir.clone();
+        let toggle = toggle_switch(
+            SharedString::from(format!("skill-enabled-{}", skill.row_key)),
+            enabled,
+            false,
+            *theme,
+            cx,
+            move |this, _, cx| {
+                this.toggle_skill_enabled(toggle_dir.clone(), !enabled, cx);
+            },
+        );
 
         let mut contents = Vec::new();
         if skill.supporting_files == 1 {
@@ -961,24 +941,8 @@ impl Launcher {
         }
 
         let action_button = |id: SharedString, icon_path: &'static str, label: String| {
-            div()
-                .id(id)
-                .tab_index(0)
-                .focus_visible(|style| style.border_color(theme.accent))
-                .h(px(26.0))
-                .px(px(10.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(theme.border_strong)
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(5.0))
-                .cursor_default()
-                .text_size(sp(12.5))
-                .text_color(theme.text_secondary)
-                .hover(|element| element.bg(theme.overlay))
-                .child(icon(icon_path, 11.0, theme.text_tertiary))
+            button(id, ButtonVariant::Secondary, ButtonSize::Md, false, theme)
+                .child(icon(icon_path, tokens::size::ICON_SM, theme.text_tertiary))
                 .child(SharedString::from(label))
         };
 
@@ -1040,44 +1004,26 @@ impl Launcher {
             }
         }));
 
-        let delete_button = div()
-            .id(SharedString::from(format!(
-                "skill-delete-{}",
-                skill.row_key
-            )))
-            .tab_index(0)
-            .focus_visible(|style| style.border_color(theme.accent))
-            .h(px(26.0))
-            .px(px(10.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(if armed {
+        let delete_button = button(
+            SharedString::from(format!("skill-delete-{}", skill.row_key)),
+            if armed {
+                ButtonVariant::DestructiveArmed
+            } else {
+                ButtonVariant::Destructive
+            },
+            ButtonSize::Md,
+            false,
+            theme,
+        )
+        .child(icon(
+            "icons/trash.svg",
+            tokens::size::ICON_SM,
+            if armed {
                 theme.danger
             } else {
-                theme.border_strong
-            })
-            .when(armed, |element| element.bg(theme.danger.opacity(0.12)))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(5.0))
-            .cursor_default()
-            .text_size(sp(12.5))
-            .text_color(if armed {
-                theme.danger
-            } else {
-                theme.text_secondary
-            })
-            .hover(|element| element.bg(theme.overlay).text_color(theme.danger))
-            .child(icon(
-                "icons/trash.svg",
-                11.0,
-                if armed {
-                    theme.danger
-                } else {
-                    theme.text_tertiary
-                },
-            ))
+                theme.text_tertiary
+            },
+        ))
             .child(if armed {
                 tr!("skills.confirm_delete")
             } else {
@@ -1128,7 +1074,7 @@ impl Launcher {
                 .child(
                     div()
                         .font_family(crate::md::render::MONO_FAMILY)
-                        .text_size(sp(12.5))
+                        .text_size(tokens::font::subhead())
                         .text_color(theme.text_ghost)
                         .child("SKILL.md"),
                 )
@@ -1172,7 +1118,7 @@ impl Launcher {
                             .w(px(38.0))
                             .h(px(38.0))
                             .flex_none()
-                            .rounded(px(9.0))
+                            .rounded(tokens::radius::sm())
                             .bg(theme.overlay)
                             .flex()
                             .items_center()
@@ -1198,7 +1144,7 @@ impl Launcher {
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(sp(15.0))
+                                            .text_size(tokens::font::title())
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if enabled {
                                                 theme.text
@@ -1211,7 +1157,7 @@ impl Launcher {
                                         element.child(
                                             div()
                                                 .flex_none()
-                                                .text_size(sp(12.5))
+                                                .text_size(tokens::font::subhead())
                                                 .text_color(theme.warning)
                                                 .child(tr!("skills.disabled_badge")),
                                         )
@@ -1220,7 +1166,7 @@ impl Launcher {
                             .child(
                                 div()
                                     .mt(px(2.0))
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
                                     .text_color(theme.text_tertiary)
                                     .truncate()
                                     .child(SharedString::from(caption)),
@@ -1231,7 +1177,7 @@ impl Launcher {
             .child(
                 div()
                     .mt(px(14.0))
-                    .text_size(sp(12.5))
+                    .text_size(tokens::font::subhead())
                     .line_height(sp(17.0))
                     .text_color(theme.text_secondary)
                     .child(SharedString::from(if skill.description.is_empty() {
@@ -1249,7 +1195,7 @@ impl Launcher {
                         .items_center()
                         .gap(px(6.0))
                         .child(icon("icons/alert.svg", 11.0, theme.warning))
-                        .child(div().text_size(sp(12.5)).text_color(theme.warning).child(
+                        .child(div().text_size(tokens::font::subhead()).text_color(theme.warning).child(
                             SharedString::from(if skill.duplicates == 1 {
                                 tr!("skills.duplicate_one")
                             } else {
@@ -1300,7 +1246,7 @@ fn skills_empty_state(theme: &Theme) -> Div {
             div()
                 .w(px(44.0))
                 .h(px(44.0))
-                .rounded(px(11.0))
+                .rounded(tokens::radius::md())
                 .bg(theme.overlay)
                 .flex()
                 .items_center()
@@ -1309,7 +1255,7 @@ fn skills_empty_state(theme: &Theme) -> Div {
         )
         .child(
             div()
-                .text_size(sp(13.0))
+                .text_size(tokens::font::body())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text)
                 .child(tr!("skills.empty_title")),
@@ -1317,7 +1263,7 @@ fn skills_empty_state(theme: &Theme) -> Div {
         .child(
             div()
                 .max_w(px(420.0))
-                .text_size(sp(12.5))
+                .text_size(tokens::font::subhead())
                 .line_height(sp(17.0))
                 .text_color(theme.text_secondary)
                 .text_center()
@@ -1337,7 +1283,7 @@ fn skills_detail_placeholder(theme: &Theme) -> Div {
         .child(icon("icons/package.svg", 22.0, theme.text_ghost))
         .child(
             div()
-                .text_size(sp(12.5))
+                .text_size(tokens::font::subhead())
                 .text_color(theme.text_ghost)
                 .child(tr!("skills.select_placeholder")),
         )
@@ -1357,7 +1303,7 @@ fn skill_info_row(theme: &Theme, label: String, value: AnyElement, last: bool) -
             div()
                 .w(px(84.0))
                 .flex_none()
-                .text_size(sp(12.5))
+                .text_size(tokens::font::subhead())
                 .text_color(theme.text_tertiary)
                 .child(SharedString::from(label)),
         )
@@ -1366,7 +1312,7 @@ fn skill_info_row(theme: &Theme, label: String, value: AnyElement, last: bool) -
 
 fn plain_info_value(theme: &Theme, value: String) -> AnyElement {
     div()
-        .text_size(sp(12.5))
+        .text_size(tokens::font::subhead())
         .text_color(theme.text_secondary)
         .child(SharedString::from(value))
         .into_any_element()
@@ -1397,7 +1343,7 @@ fn skills_status_row(theme: &Theme, message: String) -> Div {
     div()
         .px(px(18.0))
         .py(px(16.0))
-        .text_size(sp(12.5))
+        .text_size(tokens::font::subhead())
         .text_color(theme.text_tertiary)
         .child(SharedString::from(message))
 }

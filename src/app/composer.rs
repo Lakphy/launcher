@@ -5,8 +5,9 @@ use base64::Engine as _;
 
 const COMPUTER_USE_PREVIEW_WIDTH: f32 = 304.0;
 const COMPUTER_USE_PREVIEW_HEIGHT: f32 = 172.0;
-const COMPUTER_USE_PREVIEW_RADIUS: f32 = 12.0;
-const COMPUTER_USE_PREVIEW_INNER_RADIUS: f32 = COMPUTER_USE_PREVIEW_RADIUS - 1.0;
+const COMPUTER_USE_PREVIEW_RADIUS: f32 = tokens::radius::MD;
+const COMPUTER_USE_PREVIEW_INNER_RADIUS: f32 =
+    tokens::radius::concentric(COMPUTER_USE_PREVIEW_RADIUS, 1.0);
 
 struct ComputerUsePreviewDrag {
     cursor_offset: Cell<gpui::Point<Pixels>>,
@@ -99,13 +100,13 @@ impl Launcher {
                         "permission-{}-{}",
                         permission.request_id, option.id
                     )))
-                    .h(px(28.0))
-                    .px(px(13.0))
-                    .rounded(px(7.0))
+                    .h(tokens::size::control_md())
+                    .px(px(14.0))
+                    .rounded(tokens::radius::sm())
                     .flex()
                     .items_center()
-                    .cursor_default()
-                    .text_size(sp(12.5))
+                    .cursor_pointer()
+                    .text_size(tokens::font::body())
                     .font_weight(FontWeight::SEMIBOLD)
                     .when(allow, |element| {
                         element
@@ -133,22 +134,22 @@ impl Launcher {
                     .w_full()
                     .max_w(px(CONTENT_MAX_WIDTH))
                     .mx_auto()
-                    .p(px(12.0))
-                    .rounded(px(12.0))
+                    .p(tokens::space::md())
+                    .rounded(tokens::radius::lg())
                     .border_1()
                     .border_color(theme.border_strong)
                     .bg(theme.raised)
-                    .shadow_md()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
-                            .child(icon("icons/alert.svg", 13.0, theme.warning))
+                            .gap(tokens::space::sm())
+                            .child(icon("icons/alert.svg", tokens::size::ICON_MD, theme.warning))
                             .child(
                                 div()
-                                    .text_size(sp(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(tokens::font::headline())
+                                    .line_height(tokens::font::headline_line())
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
                                     .child(SharedString::from(permission.title.clone())),
                             ),
@@ -156,15 +157,15 @@ impl Launcher {
                     .child(
                         div()
                             .id("permission-detail")
-                            .mt(px(8.0))
+                            .mt(tokens::space::sm())
                             .max_h(px(92.0))
                             .overflow_y_scroll()
-                            .p(px(8.0))
-                            .rounded(px(7.0))
+                            .p(tokens::space::sm())
+                            .rounded(tokens::radius::md())
                             .bg(theme.inset)
                             .font_family(crate::md::render::MONO_FAMILY)
-                            .text_size(sp(12.5))
-                            .line_height(sp(16.0))
+                            .text_size(tokens::font::subhead())
+                            .line_height(tokens::font::subhead_line())
                             .text_color(theme.text_secondary)
                             .whitespace_normal()
                             .child(SharedString::from(permission.detail.clone())),
@@ -211,23 +212,23 @@ impl Launcher {
                     .tab_stop(true)
                     .min_h(px(36.0))
                     .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
+                    .py(px(6.0))
+                    .rounded(tokens::radius::md())
                     .border_1()
                     .border_color(if is_selected {
-                        theme.accent.opacity(0.34)
+                        theme.accent.opacity(0.38)
                     } else {
                         theme.border.opacity(0.0)
                     })
                     .bg(if is_selected {
-                        theme.accent.opacity(0.08)
+                        theme.accent.opacity(0.09)
                     } else {
                         theme.overlay
                     })
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .cursor_default()
+                    .gap(tokens::space::sm())
+                    .cursor_pointer()
                     .focus_visible(|style| style.border_color(theme.accent))
                     .when(!is_selected, |row| {
                         row.hover(|style| style.border_color(theme.border).bg(theme.overlay_strong))
@@ -239,16 +240,17 @@ impl Launcher {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::body())
+                                    .line_height(tokens::font::body_line())
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text)
                                     .child(SharedString::from(option.label.clone())),
                             )
                             .children(option.description.as_ref().map(|description| {
                                 div()
-                                    .mt(px(1.0))
-                                    .text_size(sp(12.5))
-                                    .line_height(sp(15.0))
+                                    .mt(px(2.0))
+                                    .text_size(tokens::font::subhead())
+                                    .line_height(tokens::font::subhead_line())
                                     .text_color(theme.text_secondary)
                                     .whitespace_normal()
                                     .child(SharedString::from(description.clone()))
@@ -285,16 +287,18 @@ impl Launcher {
                 .track_focus(&focus)
                 .tab_index(0)
                 .tab_stop(true)
-                .h(px(26.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
+                .h(tokens::size::control_md())
+                .px(px(10.0))
+                .rounded(tokens::radius::sm())
+                .border_1()
+                .border_color(gpui::transparent_black())
                 .flex()
                 .items_center()
-                .cursor_default()
-                .text_size(sp(12.5))
+                .cursor_pointer()
+                .text_size(tokens::font::body())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text_tertiary)
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .focus_visible(|style| style.border_color(theme.accent))
                 .hover(|style| style.bg(theme.overlay).text_color(theme.text_secondary))
                 .active(|style| style.opacity(0.8))
                 .child(tr!("user_input.back"))
@@ -313,13 +317,15 @@ impl Launcher {
             .track_focus(&next_focus)
             .tab_index(0)
             .tab_stop(can_continue)
-            .h(px(26.0))
-            .px(px(10.0))
-            .rounded(px(6.0))
+            .h(tokens::size::control_md())
+            .px(tokens::space::md())
+            .rounded(tokens::radius::sm())
+            .border_1()
+            .border_color(gpui::transparent_black())
             .flex()
             .items_center()
-            .cursor_default()
-            .text_size(sp(12.5))
+            .when(!can_continue, |button| button.cursor_default())
+            .text_size(tokens::font::body())
             .font_weight(FontWeight::SEMIBOLD)
             .bg(if can_continue {
                 theme.inverse
@@ -333,7 +339,8 @@ impl Launcher {
             })
             .when(can_continue, |button| {
                 button
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .cursor_pointer()
+                    .focus_visible(|style| style.border_color(theme.accent))
                     .hover(|style| style.opacity(0.9))
                     .active(|style| style.opacity(0.8))
                     .on_click(cx.listener(|this, _, _, cx| this.advance_user_input(cx)))
@@ -352,13 +359,13 @@ impl Launcher {
 
         let progress = (pending.questions.len() > 1).then(|| {
             div()
-                .h(px(18.0))
+                .h(px(20.0))
                 .px(px(6.0))
-                .rounded(px(5.0))
+                .rounded(tokens::radius::xs())
                 .bg(theme.overlay)
                 .flex()
                 .items_center()
-                .text_size(sp(12.5))
+                .text_size(tokens::font::caption())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text_tertiary)
                 .child(tr!(
@@ -368,18 +375,18 @@ impl Launcher {
                 ))
         });
 
-        div().flex_none().px(px(20.0)).pb(px(8.0)).child(
+        div().flex_none().px(tokens::space::xl()).pb(tokens::space::sm()).child(
             div()
                 .id(SharedString::from(format!("user-input-{request_id}")))
                 .w_full()
                 .max_w(px(CONTENT_MAX_WIDTH))
                 .mx_auto()
                 .px(px(14.0))
-                .pt(px(12.0))
+                .pt(tokens::space::md())
                 .pb(px(10.0))
-                .rounded(px(13.0))
+                .rounded(tokens::radius::lg())
                 .border_1()
-                .border_color(theme.border)
+                .border_color(theme.border_strong)
                 .bg(theme.composer)
                 .tab_index(0)
                 .tab_group()
@@ -388,10 +395,11 @@ impl Launcher {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(tokens::space::sm())
                         .child(
                             div()
-                                .text_size(sp(12.5))
+                                .text_size(tokens::font::caption())
+                                .line_height(tokens::font::caption_line())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_tertiary)
                                 .child(SharedString::from(question.header.clone())),
@@ -401,9 +409,9 @@ impl Launcher {
                 .child(
                     div()
                         .mt(px(5.0))
-                        .text_size(sp(13.0))
-                        .line_height(sp(18.0))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(tokens::font::headline())
+                        .line_height(tokens::font::headline_line())
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text)
                         .whitespace_normal()
                         .child(SharedString::from(question.question.clone())),
@@ -418,7 +426,7 @@ impl Launcher {
                         }))
                         .h(px(34.0))
                         .px(px(10.0))
-                        .rounded(px(8.0))
+                        .rounded(tokens::radius::sm())
                         .border_1()
                         .border_color(if has_custom {
                             theme.accent.opacity(0.34)
@@ -433,7 +441,7 @@ impl Launcher {
                         .flex()
                         .items_center()
                         .gap(px(7.0))
-                        .text_size(sp(12.5))
+                        .text_size(tokens::font::subhead())
                         .line_height(sp(16.0))
                         .child(icon(
                             "icons/pencil.svg",
@@ -480,13 +488,13 @@ impl Launcher {
                         "computer-permission-{}-{decision}",
                         permission.request.call_id
                     )))
-                    .h(px(29.0))
-                    .px(px(13.0))
-                    .rounded(px(7.0))
+                    .h(tokens::size::control_md())
+                    .px(px(14.0))
+                    .rounded(tokens::radius::sm())
                     .flex()
                     .items_center()
-                    .cursor_default()
-                    .text_size(sp(12.5))
+                    .cursor_pointer()
+                    .text_size(tokens::font::body())
                     .font_weight(FontWeight::SEMIBOLD)
                     .when(primary, |element| {
                         element
@@ -509,48 +517,49 @@ impl Launcher {
             );
         }
 
-        div().px(px(20.0)).pb(px(8.0)).child(
+        div().px(tokens::space::xl()).pb(tokens::space::sm()).child(
             div()
                 .w_full()
                 .max_w(px(CONTENT_MAX_WIDTH))
                 .mx_auto()
-                .p(px(13.0))
-                .rounded(px(12.0))
+                .p(px(14.0))
+                .rounded(tokens::radius::lg())
                 .border_1()
-                .border_color(theme.warning.opacity(0.5))
+                .border_color(theme.warning.opacity(0.45))
                 .bg(theme.raised)
-                .shadow_md()
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(9.0))
-                        .child(icon("icons/globe.svg", 14.0, theme.warning))
+                        .gap(tokens::space::sm())
+                        .child(icon("icons/globe.svg", tokens::size::ICON_MD, theme.warning))
                         .child(
                             div()
-                                .text_size(sp(12.5))
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(tokens::font::headline())
+                                .line_height(tokens::font::headline_line())
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
                                 .child(tr!("computer_use.allow_control", app = &target.app_name)),
                         ),
                 )
                 .child(
                     div()
-                        .mt(px(7.0))
-                        .text_size(sp(12.5))
-                        .line_height(sp(14.0))
+                        .mt(px(6.0))
+                        .text_size(tokens::font::subhead())
+                        .line_height(tokens::font::subhead_line())
                         .text_color(theme.text_secondary)
                         .child(tr!("computer_use.screenshot_shared")),
                 )
                 .child(
                     div()
-                        .mt(px(8.0))
-                        .p(px(9.0))
-                        .rounded(px(8.0))
+                        .mt(tokens::space::sm())
+                        .p(px(10.0))
+                        .rounded(tokens::radius::md())
                         .bg(theme.inset)
                         .child(
                             div()
-                                .text_size(sp(12.5))
+                                .text_size(tokens::font::body())
+                                .line_height(tokens::font::body_line())
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text)
                                 .truncate()
@@ -558,8 +567,9 @@ impl Launcher {
                         )
                         .child(
                             div()
-                                .mt(px(4.0))
-                                .text_size(sp(12.5))
+                                .mt(tokens::space::xs())
+                                .text_size(tokens::font::subhead())
+                                .line_height(tokens::font::subhead_line())
                                 .text_color(theme.text_secondary)
                                 .child(SharedString::from(permission.request.summary())),
                         )
@@ -567,7 +577,8 @@ impl Launcher {
                             element.child(
                                 div()
                                     .mt(px(5.0))
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.warning)
                                     .child(tr!("computer_use.sensitive_action")),
                             )
@@ -575,8 +586,9 @@ impl Launcher {
                 )
                 .child(
                     div()
-                        .mt(px(7.0))
-                        .text_size(sp(12.5))
+                        .mt(tokens::space::sm())
+                        .text_size(tokens::font::caption())
+                        .line_height(tokens::font::caption_line())
                         .text_color(theme.text_tertiary)
                         .child(if target.persistable() {
                             tr!("computer_use.bundle_id", id = &target.bundle_id)
@@ -681,14 +693,6 @@ impl Launcher {
                             theme.border
                         })
                         .bg(theme.raised)
-                        .shadow(vec![
-                            gpui::BoxShadow::new(
-                                px(0.0),
-                                px(4.0),
-                                gpui::black().opacity(if theme.is_dark { 0.32 } else { 0.16 }),
-                            )
-                            .blur_radius(px(16.0)),
-                        ])
                         .occlude()
                         .cursor(gpui::CursorStyle::OpenHand)
                         .focus_visible(|style| style.border_color(theme.accent))
@@ -756,7 +760,7 @@ impl Launcher {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(sp(12.0))
+                                            .text_size(tokens::font::subhead())
                                             .text_color(theme.text_secondary)
                                             .child(tr!("computer_use.preparing_preview")),
                                     )
@@ -801,7 +805,7 @@ impl Launcher {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .cursor_default()
+                                        .cursor_pointer()
                                         .hover(|style| style.bg(gpui::white().opacity(0.16)))
                                         .active(|style| style.bg(gpui::white().opacity(0.24)))
                                         .tooltip(Tooltip::text(tr!("common.close")))
@@ -821,7 +825,7 @@ impl Launcher {
                                         .flex_1()
                                         .min_w_0()
                                         .pt(px(5.0))
-                                        .text_size(sp(12.0))
+                                        .text_size(tokens::font::subhead())
                                         .line_height(sp(16.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(gpui::white())
@@ -882,8 +886,8 @@ impl Launcher {
 
         if !picker_enabled {
             return div()
-                .h(px(24.0))
-                .px(px(7.0))
+                .h(tokens::size::control_md())
+                .px(px(6.0))
                 .flex()
                 .items_center()
                 .gap(px(6.0))
@@ -1038,6 +1042,8 @@ impl Launcher {
                     return model_picker_empty_state(&theme, &empty_focus, popover, weak.clone());
                 }
 
+                let picker_inner_radius =
+                    px(tokens::radius::concentric(tokens::radius::LG, 1.0));
                 let mut sidebar = div()
                     .w(px(50.0))
                     .h_full()
@@ -1045,11 +1051,11 @@ impl Launcher {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(tokens::space::xs())
                     .p(px(5.0))
-                    .rounded_tl(px(12.0))
-                    .rounded_bl(px(12.0))
-                    .bg(theme.canvas)
+                    .rounded_tl(picker_inner_radius)
+                    .rounded_bl(picker_inner_radius)
+                    .bg(theme.inset)
                     .border_r_1()
                     .border_color(theme.border);
 
@@ -1061,11 +1067,11 @@ impl Launcher {
                             .id("model-tab-favorites")
                             .w(px(38.0))
                             .h(px(38.0))
-                            .rounded(px(7.0))
+                            .rounded(tokens::radius::sm())
                             .flex()
                             .items_center()
                             .justify_center()
-                            .cursor_default()
+                            .cursor_pointer()
                             .when(favorites_selected, |element| {
                                 element.bg(theme.overlay_strong)
                             })
@@ -1117,11 +1123,11 @@ impl Launcher {
                             .id(SharedString::from(format!("model-tab-{}", kind.id())))
                             .w(px(38.0))
                             .h(px(38.0))
-                            .rounded(px(7.0))
+                            .rounded(tokens::radius::sm())
                             .flex()
                             .items_center()
                             .justify_center()
-                            .cursor_default()
+                            .cursor_pointer()
                             .when(selected, |element| element.bg(theme.overlay_strong))
                             .when(!usable, |element| element.opacity(0.35))
                             .when(usable, |element| {
@@ -1161,7 +1167,7 @@ impl Launcher {
                             .w_full()
                             .h(px(34.0))
                             .px(px(10.0))
-                            .rounded(px(9.0))
+                            .rounded(tokens::radius::sm())
                             .bg(theme.raised)
                             .flex()
                             .items_center()
@@ -1196,7 +1202,7 @@ impl Launcher {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
                             .text_color(theme.text_ghost)
                             .child(label),
                     );
@@ -1225,11 +1231,11 @@ impl Launcher {
                             )))
                             .h(px(58.0))
                             .px(px(12.0))
-                            .rounded(px(9.0))
+                            .rounded(tokens::radius::sm())
                             .flex()
                             .items_center()
                             .gap(px(10.0))
-                            .cursor_default()
+                            .cursor_pointer()
                             // Reserved on every row so highlighting one cannot
                             // resize it and shift the list by a pixel.
                             .border_1()
@@ -1250,7 +1256,7 @@ impl Launcher {
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(sp(13.0))
+                                            .text_size(tokens::font::body())
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.text)
                                             .child(SharedString::from(model.name.clone())),
@@ -1269,7 +1275,7 @@ impl Launcher {
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .text_size(sp(12.5))
+                                                    .text_size(tokens::font::subhead())
                                                     .text_color(theme.text_tertiary)
                                                     .child(SharedString::from(subtitle)),
                                             ),
@@ -1284,7 +1290,7 @@ impl Launcher {
                                     )))
                                     .w(px(28.0))
                                     .h(px(28.0))
-                                    .rounded(px(6.0))
+                                    .rounded(tokens::radius::sm())
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1334,12 +1340,11 @@ impl Launcher {
                 div()
                     .w(px(460.0))
                     .h(px(390.0))
-                    .rounded(px(13.0))
+                    .rounded(tokens::radius::lg())
                     .overflow_hidden()
                     .border_1()
                     .border_color(theme.border_strong)
                     .bg(theme.raised)
-                    .shadow_lg()
                     .flex()
                     // The filter field keeps focus and the selected row is only
                     // drawn, never focused — the same split Zed's picker uses.
@@ -1380,8 +1385,8 @@ impl Launcher {
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .rounded_tr(px(12.0))
-                            .rounded_br(px(12.0))
+                            .rounded_tr(picker_inner_radius)
+                            .rounded_br(picker_inner_radius)
                             .bg(theme.surface)
                             .child(search_input)
                             .child(
@@ -1745,7 +1750,7 @@ impl Launcher {
                                             div()
                                                 .w_full()
                                                 .truncate()
-                                                .text_size(sp(12.5))
+                                                .text_size(tokens::font::subhead())
                                                 .font_weight(if selected {
                                                     FontWeight::SEMIBOLD
                                                 } else {
@@ -1758,7 +1763,7 @@ impl Launcher {
                                             div()
                                                 .w_full()
                                                 .mt(px(2.0))
-                                                .text_size(sp(12.5))
+                                                .text_size(tokens::font::subhead())
                                                 .line_height(sp(14.0))
                                                 .whitespace_normal()
                                                 .text_color(theme.text_tertiary)
@@ -1858,7 +1863,7 @@ impl Launcher {
                                             div()
                                                 .w_full()
                                                 .truncate()
-                                                .text_size(sp(12.5))
+                                                .text_size(tokens::font::subhead())
                                                 .font_weight(if selected {
                                                     FontWeight::SEMIBOLD
                                                 } else {
@@ -1871,7 +1876,7 @@ impl Launcher {
                                             div()
                                                 .w_full()
                                                 .mt(px(2.0))
-                                                .text_size(sp(12.5))
+                                                .text_size(tokens::font::subhead())
                                                 .line_height(sp(14.0))
                                                 .whitespace_normal()
                                                 .overflow_hidden()
@@ -1922,15 +1927,15 @@ impl Launcher {
         Some(
             div()
                 .id("composer-goal")
-                .h(px(24.0))
-                .px(px(7.0))
-                .rounded(px(6.0))
+                .h(tokens::size::control_md())
+                .px(px(6.0))
+                .rounded(tokens::radius::sm())
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .cursor_default()
-                .text_size(sp(12.5))
-                .line_height(sp(14.0))
+                .cursor_pointer()
+                .text_size(tokens::font::subhead())
+                .line_height(tokens::font::subhead_line())
                 .text_color(color)
                 .child(icon("icons/target.svg", 10.5, color))
                 .child(div().max_w(px(220.0)).truncate().child(label))
@@ -2367,7 +2372,7 @@ impl Launcher {
                 .relative()
                 .w(px(64.0))
                 .h(px(64.0))
-                .rounded(px(8.0))
+                .rounded(tokens::radius::sm())
                 .overflow_hidden()
                 .border_1()
                 .border_color(theme.border)
@@ -2392,6 +2397,7 @@ impl Launcher {
                     .flatten()
             });
             let can_reveal = !self.daemon.is_remote();
+            let tile_inner_radius = px(tokens::radius::concentric(tokens::radius::SM, 1.0));
             if attachment.is_image {
                 if let Some(attachment_image) = attachment_image.as_ref() {
                     let preview_image = attachment_image.clone();
@@ -2402,7 +2408,8 @@ impl Launcher {
                                 "composer-attachment-{index}-preview"
                             )))
                             .size_full()
-                            .cursor_default()
+                            .rounded(tile_inner_radius)
+                            .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_image_preview(
                                     preview_image.clone(),
@@ -2415,6 +2422,7 @@ impl Launcher {
                             .child(
                                 img(attachment_image.clone())
                                     .size_full()
+                                    .rounded(tile_inner_radius)
                                     .object_fit(ObjectFit::Cover),
                             ),
                     );
@@ -2444,7 +2452,7 @@ impl Launcher {
                                 div()
                                     .max_w_full()
                                     .truncate()
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
                                     .text_color(theme.text_tertiary)
                                     .child(attachment.name.clone()),
                             ),
@@ -2476,18 +2484,19 @@ impl Launcher {
                     .absolute()
                     .top(px(3.0))
                     .right(px(3.0))
-                    .w(px(16.0))
-                    .h(px(16.0))
+                    .size(tokens::size::control_xs())
                     .tab_index(0)
-                    .rounded(px(5.0))
+                    .rounded(tokens::radius::xs())
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_default()
-                    .bg(theme.canvas.opacity(0.8))
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
-                    .hover(|element| element.bg(theme.canvas.opacity(0.95)))
-                    .active(|element| element.opacity(0.8))
+                    .cursor_pointer()
+                    .bg(theme.canvas.opacity(0.84))
+                    .focus_visible(|style| style.border_color(theme.accent))
+                    .hover(|element| element.bg(theme.canvas.opacity(0.96)))
+                    .active(|element| element.bg(theme.overlay_strong))
                     .child(icon("icons/x.svg", 9.0, theme.text_secondary))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -2531,7 +2540,7 @@ impl Launcher {
         }
         let theme = Theme::current(cx);
         let steerable = self.session_can_steer(session);
-        let mut list = div().flex().flex_col().py(px(4.0));
+        let mut list = div().flex().flex_col().p(tokens::space::xs()).gap(px(2.0));
         for message in &session.queued_messages {
             let message_id = message.id;
             let content = if message.visible_content().trim().is_empty() {
@@ -2545,61 +2554,34 @@ impl Launcher {
                 message.visible_content().to_owned()
             };
             let steer_control = steerable.then(|| {
-                div()
-                    .id(SharedString::from(format!(
-                        "queued-message-steer-{message_id}"
-                    )))
-                    .h(px(24.0))
-                    .px(px(7.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .cursor_default()
-                    .tab_index(0)
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
-                    .hover(|element| element.bg(theme.overlay_strong))
-                    .active(|element| element.opacity(0.8))
-                    .text_size(sp(12.5))
-                    .text_color(theme.text_secondary)
-                    .child(icon(
-                        "icons/corner-down-right.svg",
-                        11.0,
-                        theme.text_secondary,
-                    ))
-                    .child(tr!("composer.steer"))
-                    .tooltip(Tooltip::text(tr!("composer.steer_current")))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.steer_queued_message(session_id, message_id, cx);
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.steer_queued_message(session_id, message_id, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
+                button(
+                    SharedString::from(format!("queued-message-steer-{message_id}")),
+                    ButtonVariant::Ghost,
+                    ButtonSize::Sm,
+                    false,
+                    &theme,
+                )
+                .child(icon(
+                    "icons/corner-down-right.svg",
+                    tokens::size::ICON_XS,
+                    theme.text_secondary,
+                ))
+                .child(tr!("composer.steer"))
+                .tooltip(Tooltip::text(tr!("composer.steer_current")))
+                .on_activation(cx, move |this, _, cx| {
+                    this.steer_queued_message(session_id, message_id, cx);
+                })
             });
             let menu_handle = self.menu_handle(format!("queued-message-menu-{message_id}"), cx);
             let menu_open = menu_handle.is_open();
             let weak = cx.entity().downgrade();
             let more_control = dropdown_menu(
-                div()
-                    .id(SharedString::from(format!(
-                        "queued-message-more-{message_id}"
-                    )))
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_default()
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
-                    .when(menu_open, |element| element.bg(theme.overlay_strong))
-                    .hover(|element| element.bg(theme.overlay_strong))
-                    .active(|element| element.opacity(0.8))
-                    .child(icon("icons/ellipsis.svg", 12.5, theme.text_secondary)),
+                icon_button(
+                    SharedString::from(format!("queued-message-more-{message_id}")),
+                    "icons/ellipsis.svg",
+                    theme,
+                )
+                .when(menu_open, |element| element.bg(theme.overlay_strong)),
                 SharedString::from(format!("queued-message-more-menu-{message_id}")),
                 &menu_handle,
                 MenuAlign::BelowRight,
@@ -2626,14 +2608,17 @@ impl Launcher {
                 div()
                     .id(SharedString::from(format!("queued-message-{message_id}")))
                     .h(px(30.0))
-                    .pl(px(12.0))
-                    .pr(px(6.0))
+                    .pl(px(8.0))
+                    .pr(px(4.0))
+                    .rounded(px(tokens::radius::concentric(tokens::radius::LG, 5.0)))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .flex()
                     .items_center()
                     .gap(px(9.0))
-                    .cursor_default()
+                    .cursor_pointer()
                     .tab_index(0)
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .focus_visible(|style| style.border_color(theme.accent))
                     .hover(|element| element.bg(theme.overlay))
                     .tooltip(Tooltip::text(tr!("composer.edit_in_composer")))
                     .child(icon("icons/queue.svg", 12.0, theme.text_tertiary))
@@ -2642,7 +2627,7 @@ impl Launcher {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
                             .text_color(theme.text)
                             .child(SharedString::from(content)),
                     )
@@ -2659,11 +2644,11 @@ impl Launcher {
                                     )))
                                     .w(px(24.0))
                                     .h(px(24.0))
-                                    .rounded(px(6.0))
+                                    .rounded(tokens::radius::sm())
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .cursor_default()
+                                    .cursor_pointer()
                                     .tab_index(0)
                                     .focus_visible(|style| {
                                         style.border_1().border_color(theme.accent)
@@ -2712,15 +2697,13 @@ impl Launcher {
                     .px(px(14.0))
                     .child(
                         div()
-                            .rounded_tl(px(12.0))
-                            .rounded_tr(px(12.0))
+                            .rounded_tl(tokens::radius::lg())
+                            .rounded_tr(tokens::radius::lg())
                             .border_t_1()
                             .border_l_1()
                             .border_r_1()
-                            .border_color(theme.border)
+                            .border_color(theme.border_strong)
                             .bg(theme.composer)
-                            // Row hover fills are full-width rectangles; clip
-                            // them to the card's rounded corners.
                             .overflow_hidden()
                             .child(list),
                     ),
@@ -2765,21 +2748,33 @@ impl Launcher {
         // stage as attachment chips. The wash arrives pre-blended because a
         // drag-over refinement replaces the card's fill rather than
         // compositing over it.
+        let composer_focused = self.composer.read(cx).is_visually_focused(window, cx);
         let drop_wash = theme.composer.blend(theme.overlay_strong);
         let drop_ring = theme.accent.opacity(0.7);
-        div().flex_none().px(px(20.0)).child(
+        div().flex_none().px(tokens::space::xl()).child(
             div()
                 .w_full()
                 .max_w(px(CONTENT_MAX_WIDTH))
                 .mx_auto()
-                .rounded(px(13.0))
+                .rounded(tokens::radius::lg())
                 .border_1()
-                .border_color(theme.border)
+                .border_color(if composer_focused {
+                    theme.input_border_focus
+                } else {
+                    theme.border
+                })
+                .when(!composer_focused, |card| {
+                    card.hover(|style| style.border_color(theme.border_strong))
+                })
                 .bg(theme.composer)
                 // Horizontal insets live on each row (and inside the field's
                 // scroll viewport, via `padding_x`) rather than on the card,
                 // so the field's overlay scrollbar can hug the card's edge.
-                .py(px(10.0))
+                // Bottom inset matches the toolbar row's horizontal inset
+                // (8 pt), keeping every control concentric with the 14 pt card
+                // radius (14 - 8 = 6 pt).
+                .pt(tokens::space::md())
+                .pb(tokens::space::sm())
                 .drag_over::<ExternalPaths>(move |style, _, _, _| {
                     style.bg(drop_wash).border_color(drop_ring)
                 })
@@ -2820,16 +2815,16 @@ impl Launcher {
                 .when(!self.composer_attachments.is_empty(), |card| {
                     card.child(self.render_composer_attachments(cx))
                 })
-                .child(div().pt(px(2.0)).child(self.composer.clone()))
+                .child(self.composer.clone())
                 .child(
                     div()
-                        .mt(px(8.0))
-                        .px(px(10.0))
+                        .mt(tokens::space::sm())
+                        .px(tokens::space::sm())
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
-                        .text_size(sp(12.5))
-                        .line_height(sp(14.0))
+                        .gap(tokens::space::xs())
+                        .text_size(tokens::font::subhead())
+                        .line_height(tokens::font::subhead_line())
                         .child(self.render_provider_model_control(cx))
                         .children(self.render_model_traits_control(cx))
                         .children(self.render_agent_preset_control(cx))
@@ -2839,8 +2834,7 @@ impl Launcher {
                         .child(match submit_action {
                             ComposerSubmitAction::Preparing => div()
                                 .id("send-or-stop")
-                                .w(px(26.0))
-                                .h(px(26.0))
+                                .size(tokens::size::toolbar_button())
                                 .rounded_full()
                                 .flex()
                                 .items_center()
@@ -2849,7 +2843,7 @@ impl Launcher {
                                 .bg(theme.overlay_strong)
                                 .child(motion::spin(icon(
                                     "icons/loader-circle.svg",
-                                    15.0,
+                                    tokens::size::ICON_MD,
                                     theme.text_secondary,
                                 )))
                                 .tooltip(Tooltip::text(tr!("composer.preparing_task"))),
@@ -2861,27 +2855,26 @@ impl Launcher {
                                 .child(
                                     div()
                                         .id("send-or-stop")
-                                        .w(px(26.0))
-                                        .h(px(26.0))
+                                        .size(tokens::size::toolbar_button())
                                         .rounded_full()
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .cursor_default()
+                                        .cursor_pointer()
                                         .bg(theme.overlay_strong)
                                         .hover(|element| element.bg(theme.danger_soft))
                                         .active(|element| element.opacity(0.8))
                                         .when(escape_stop_armed, |element| {
                                             element.child(
                                                 div()
-                                                    .text_size(sp(12.5))
+                                                    .text_size(tokens::font::caption())
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.text)
                                                     .child("Esc"),
                                             )
                                         })
                                         .when(!escape_stop_armed, |element| {
-                                            element.child(icon("icons/stop.svg", 18.0, theme.text))
+                                            element.child(icon("icons/stop.svg", 16.0, theme.text))
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.cancel_turn(cx);
@@ -2891,19 +2884,18 @@ impl Launcher {
                                     element.child(
                                         div()
                                             .id("queue-follow-up")
-                                            .w(px(26.0))
-                                            .h(px(26.0))
+                                            .size(tokens::size::toolbar_button())
                                             .rounded_full()
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .cursor_default()
+                                            .cursor_pointer()
                                             .bg(theme.inverse)
                                             .hover(|element| element.opacity(0.9))
                                             .active(|element| element.opacity(0.8))
                                             .child(icon(
                                                 "icons/arrow-up.svg",
-                                                16.0,
+                                                tokens::size::ICON_MD,
                                                 theme.on_inverse,
                                             ))
                                             .tooltip(Tooltip::text(tr!("composer.queue_followup")))
@@ -2922,8 +2914,7 @@ impl Launcher {
                                 }),
                             ComposerSubmitAction::Send => div()
                                 .id("send-or-stop")
-                                .w(px(26.0))
-                                .h(px(26.0))
+                                .size(tokens::size::toolbar_button())
                                 .rounded_full()
                                 .flex()
                                 .items_center()
@@ -2935,13 +2926,13 @@ impl Launcher {
                                 })
                                 .when(can_send, |element| {
                                     element
-                                        .cursor_default()
+                                        .cursor_pointer()
                                         .hover(|element| element.opacity(0.9))
                                         .active(|element| element.opacity(0.8))
                                 })
                                 .child(icon(
                                     "icons/arrow-up.svg",
-                                    16.0,
+                                    tokens::size::ICON_MD,
                                     if can_send {
                                         theme.on_inverse
                                     } else {
@@ -3041,7 +3032,7 @@ impl Launcher {
             } else {
                 selected_branch.clone()
             })
-            .caret(false)
+            .caret(branch_enabled)
             .disabled(!branch_enabled)
             .selected(branch_enabled && handle.is_open())
             .max_w(px(210.0));
@@ -3104,7 +3095,7 @@ impl Launcher {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
-                                .text_size(sp(13.0))
+                                .text_size(tokens::font::body())
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text)
                                 .child(icon("icons/plus.svg", 14.0, theme.text_secondary))
@@ -3115,7 +3106,7 @@ impl Launcher {
                                 .mt(px(12.0))
                                 .h(px(36.0))
                                 .px(px(10.0))
-                                .rounded(px(9.0))
+                                .rounded(tokens::radius::sm())
                                 .border_1()
                                 .border_color(theme.border_strong)
                                 .bg(theme.surface)
@@ -3126,7 +3117,7 @@ impl Launcher {
                         .child(
                             div()
                                 .mt(px(9.0))
-                                .text_size(sp(12.5))
+                                .text_size(tokens::font::subhead())
                                 .text_color(theme.text_tertiary)
                                 .child(tr!("branches.create_hint")),
                         )
@@ -3140,7 +3131,7 @@ impl Launcher {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
                             .text_color(theme.text_ghost)
                             .child(tr!("branches.none_found"))
                             .into_any_element()
@@ -3188,16 +3179,17 @@ impl Launcher {
                                         .w_full()
                                         .h(px(BRANCH_PICKER_ROW_HEIGHT))
                                         .px(px(8.0))
-                                        .rounded(px(6.0))
+                                        .rounded(tokens::radius::sm())
                                         .flex()
                                         .items_center()
                                         .gap(px(8.0))
-                                        .cursor_default()
+                                        .when(disabled, |element| element.cursor_default())
                                         .when(highlighted, |element| {
                                             element.bg(theme.overlay_strong)
                                         })
                                         .when(!disabled, |element| {
                                             element
+                                                .cursor_pointer()
                                                 .hover(|element| element.bg(theme.overlay))
                                                 .active(|element| element.opacity(0.85))
                                         })
@@ -3207,7 +3199,7 @@ impl Launcher {
                                                 .min_w_0()
                                                 .flex_1()
                                                 .truncate()
-                                                .text_size(sp(12.5))
+                                                .text_size(tokens::font::subhead())
                                                 .line_height(sp(15.0))
                                                 .text_color(color)
                                                 .child(SharedString::from(branch.name.clone())),
@@ -3254,11 +3246,11 @@ impl Launcher {
                             .mx(px(4.0))
                             .h(px(BRANCH_PICKER_ROW_HEIGHT))
                             .px(px(8.0))
-                            .rounded(px(6.0))
+                            .rounded(tokens::radius::sm())
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .cursor_default()
+                            .cursor_pointer()
                             .when(
                                 highlight.and_then(|index| actions.get(index))
                                     == Some(&BranchPickerAction::Create),
@@ -3269,7 +3261,7 @@ impl Launcher {
                             .child(icon("icons/plus.svg", 12.0, theme.text_secondary))
                             .child(
                                 div()
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
                                     .line_height(sp(15.0))
                                     .text_color(theme.text)
                                     .child(tr!("branches.create_and_checkout_ellipsis")),
@@ -3297,14 +3289,20 @@ impl Launcher {
                                 .child(
                                     div()
                                         .w_full()
-                                        .h(px(34.0))
+                                        .h(tokens::size::control_lg())
                                         .px(px(10.0))
-                                        .rounded(px(9.0))
-                                        .bg(theme.surface)
+                                        .rounded(tokens::radius::md())
+                                        .bg(theme.inset)
+                                        .border_1()
+                                        .border_color(theme.border)
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
-                                        .child(icon("icons/search.svg", 15.0, theme.text_secondary))
+                                        .gap(tokens::space::sm())
+                                        .child(icon(
+                                            "icons/search.svg",
+                                            tokens::size::ICON_MD,
+                                            theme.text_tertiary,
+                                        ))
                                         .child(div().flex_1().min_w_0().child(search.clone())),
                                 ),
                         )
@@ -3312,9 +3310,10 @@ impl Launcher {
                             div()
                                 .px(px(14.0))
                                 .pt(px(3.0))
-                                .pb(px(7.0))
-                                .text_size(sp(12.5))
-                                .font_weight(FontWeight::MEDIUM)
+                                .pb(px(6.0))
+                                .text_size(tokens::font::caption())
+                                .line_height(tokens::font::caption_line())
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_tertiary)
                                 .child(tr!("branches.title")),
                         )
@@ -3331,12 +3330,11 @@ impl Launcher {
                 div()
                     .w(px(360.0))
                     .max_h(px(390.0))
-                    .rounded(px(13.0))
+                    .rounded(tokens::radius::lg())
                     .overflow_hidden()
                     .border_1()
                     .border_color(theme.border_strong)
                     .bg(theme.raised)
-                    .shadow_lg()
                     .flex()
                     .flex_col()
                     .on_action(move |_: &SelectNextEntry, _, cx| {
@@ -3406,7 +3404,7 @@ impl Launcher {
         let project_trigger = MenuChip::new("workspace-project")
             .icon("icons/folder.svg", theme.text_tertiary)
             .label(project_name)
-            .caret(false)
+            .caret(can_configure_workspace)
             .disabled(!can_configure_workspace)
             .selected(can_configure_workspace && project_handle.is_open())
             .max_w(px(190.0));
@@ -3441,7 +3439,7 @@ impl Launcher {
         let worktree_trigger = MenuChip::new("workspace-worktree")
             .icon(workspace_icon, theme.text_tertiary)
             .label(workspace_label)
-            .caret(false)
+            .caret(can_configure_workspace)
             .disabled(!can_configure_workspace)
             .selected(can_configure_workspace && worktree_handle.is_open())
             .max_w(px(180.0));
@@ -3497,18 +3495,18 @@ impl Launcher {
                     .w_full()
                     .max_w(px(CONTENT_MAX_WIDTH))
                     .mx_auto()
-                    .h(px(28.0))
-                    // The chip contributes 7px, lining its icon up with the
-                    // composer's 10px padding plus the controls' 7px inset.
-                    .pl(px(10.0))
-                    .pr(px(10.0))
+                    .h(tokens::size::control_md())
+                    // The chip contributes 6px, lining its icon up with the
+                    // composer's 8px toolbar inset plus 6px chip inset (14px =
+                    // the text field's horizontal padding).
+                    .px(tokens::space::sm())
                     .flex()
                     .items_center()
                     .gap(px(2.0))
                     .tab_index(0)
                     .tab_group()
                     .tab_stop(false)
-                    .text_size(sp(12.5))
+                    .text_size(tokens::font::subhead())
                     .line_height(sp(14.0))
                     .child(project_selector)
                     .child(worktree_selector)
@@ -3773,40 +3771,43 @@ fn model_picker_empty_state(
     let click_launcher = launcher.clone();
     div()
         .w(px(320.0))
-        .rounded(px(13.0))
+        .rounded(tokens::radius::lg())
         .overflow_hidden()
         .border_1()
         .border_color(theme.border_strong)
         .bg(theme.raised)
-        .shadow_lg()
         .flex()
         .flex_col()
         .items_center()
         .gap(px(9.0))
-        .px(px(24.0))
+        .px(tokens::space::xxl())
         .py(px(22.0))
         .child(
             div()
                 .w(px(40.0))
                 .h(px(40.0))
-                .rounded(px(10.0))
+                .rounded(tokens::radius::md())
                 .bg(theme.overlay)
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon("icons/bot.svg", 19.0, theme.text_tertiary)),
+                .child(icon(
+                    "icons/bot.svg",
+                    tokens::size::ICON_LG,
+                    theme.text_tertiary,
+                )),
         )
         .child(
             div()
-                .text_size(sp(12.5))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(tokens::font::headline())
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text)
                 .child(tr!("models.no_providers_title")),
         )
         .child(
             div()
-                .text_size(sp(12.5))
-                .line_height(sp(17.0))
+                .text_size(tokens::font::body())
+                .line_height(tokens::font::body_line())
                 .text_center()
                 .text_color(theme.text_secondary)
                 .child(tr!("models.no_providers_description")),
@@ -3819,19 +3820,23 @@ fn model_picker_empty_state(
                 .tab_stop(true)
                 .focus_visible(|style| style.border_color(theme.accent))
                 .mt(px(3.0))
-                .h(px(28.0))
-                .px(px(11.0))
-                .rounded(px(7.0))
+                .h(tokens::size::control_md())
+                .px(px(12.0))
+                .rounded(tokens::radius::sm())
                 .border_1()
                 .border_color(theme.border_strong)
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .cursor_default()
-                .text_size(sp(12.5))
-                .text_color(theme.text_secondary)
+                .cursor_pointer()
+                .text_size(tokens::font::body())
+                .text_color(theme.text)
                 .hover(|element| element.bg(theme.overlay))
-                .child(icon("icons/settings.svg", 11.0, theme.text_tertiary))
+                .child(icon(
+                    "icons/settings.svg",
+                    tokens::size::ICON_SM,
+                    theme.text_tertiary,
+                ))
                 .child(tr!("models.open_provider_settings"))
                 .on_click(move |_, window, cx| {
                     open_provider_settings_from_picker(&click_launcher, &click_popover, window, cx);

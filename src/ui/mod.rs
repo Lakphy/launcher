@@ -1,14 +1,17 @@
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Hsla, Img, InteractiveElement, Interactivity,
     KeyDownEvent, ParentElement, PathBuilder, Pixels, RenderOnce, ScrollHandle, SharedString,
-    Stateful, StyleRefinement, Styled, Svg, Window, canvas, div, img, point, prelude::*, px, rgb,
-    svg,
+    Stateful, StyleRefinement, Styled, Svg, Window, canvas, div, img, point, prelude::*, px, svg,
 };
 
+pub mod button;
 pub mod menu;
 pub mod motion;
 pub mod scrollbar;
+pub mod segmented;
+pub mod skeleton;
 pub mod text_field;
+pub mod tokens;
 pub mod tooltip;
 
 use crate::model::{ActivityKind, ProviderKind, SessionStatus};
@@ -33,20 +36,46 @@ pub fn file_icon(path: &'static str, size: f32) -> Img {
     img(path).w(sp(size)).h(sp(size)).flex_none()
 }
 
-/// A compact ghost icon button: the only button shape outside the composer's
-/// bespoke send control.
+/// A compact ghost icon button sized above macOS's 20 pt hit-target floor.
 pub fn icon_button(id: impl Into<ElementId>, path: &'static str, theme: Theme) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(22.0))
-        .rounded(px(6.0))
+        .size(tokens::size::control_sm())
+        .rounded(tokens::radius::sm())
+        .border_1()
+        .border_color(gpui::transparent_black())
         .flex()
         .items_center()
         .justify_center()
-        .cursor_default()
+        .cursor_pointer()
+        .focus_visible(|style| style.border_color(theme.accent))
         .hover(|element| element.bg(theme.overlay))
         .active(|element| element.bg(theme.overlay_strong))
-        .child(icon(path, 13.0, theme.text_tertiary))
+        .child(icon(path, tokens::size::ICON_SM, theme.text_tertiary))
+}
+
+/// Standard macOS 28 × 28 pt toolbar icon button used in window headers and
+/// titlebar chrome.
+pub fn toolbar_icon_button(
+    id: impl Into<ElementId>,
+    path: &'static str,
+    theme: Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(tokens::size::toolbar_button())
+        .flex_none()
+        .rounded(tokens::radius::sm())
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .focus_visible(|style| style.border_color(theme.accent))
+        .hover(|element| element.bg(theme.overlay))
+        .active(|element| element.bg(theme.overlay_strong))
+        .child(icon(path, tokens::size::ICON_MD, theme.text_secondary))
 }
 
 /// Keeps a wheel gesture in a nested scrollable while it can consume the
@@ -133,23 +162,30 @@ where
         .p(px(2.0))
         .flex_none()
         .rounded_full()
-        .cursor_default()
-        .when(disabled, |element| element.opacity(0.55))
-        .bg(if on { theme.inverse } else { theme.inset })
+        .when(disabled, |element| element.cursor_default().opacity(0.55))
+        .when(!disabled, |element| element.cursor_pointer())
+        .bg(if on { theme.accent } else { theme.inset })
         .border_1()
         .border_color(if on {
-            theme.inverse
+            theme.accent
         } else {
             theme.border_strong
         })
         .flex()
         .items_center()
         .when(on, |element| element.justify_end())
-        .child(div().w(px(14.0)).h(px(14.0)).rounded_full().bg(if on {
-            theme.on_inverse
-        } else {
-            theme.text_tertiary
-        }));
+        .child(
+            div()
+                .size(px(14.0))
+                .rounded_full()
+                .bg(if on {
+                    theme.on_inverse
+                } else if theme.is_dark {
+                    theme.text_secondary
+                } else {
+                    theme.text_tertiary
+                }),
+        );
 
     if disabled {
         base
@@ -158,28 +194,9 @@ where
     }
 }
 
-/// Brand hue for each provider's official mark.
-pub fn provider_color(theme: &Theme, provider: ProviderKind) -> Hsla {
-    match provider {
-        ProviderKind::Amp => rgb(0xF34E3F).into(),
-        ProviderKind::Claude => rgb(0xD97757).into(),
-        ProviderKind::DeepSeek => rgb(0x4D6BFE).into(),
-        ProviderKind::Antigravity
-        | ProviderKind::Codex
-        | ProviderKind::Cursor
-        | ProviderKind::Fx
-        | ProviderKind::OpenCode
-        | ProviderKind::Grok
-        | ProviderKind::Kimi
-        | ProviderKind::OhMyPi
-        | ProviderKind::Pi => {
-            if theme.is_dark {
-                rgb(0xF3F3F3).into()
-            } else {
-                rgb(0x34363B).into()
-            }
-        }
-    }
+/// Monochrome ink for provider marks, matching the app's black/white/gray palette.
+pub fn provider_color(theme: &Theme, _provider: ProviderKind) -> Hsla {
+    theme.text
 }
 
 /// Recognizable provider marks, matching the model picker vocabulary.
@@ -351,41 +368,57 @@ impl RenderOnce for MenuChip {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = Theme::current(cx);
         self.base
-            .h(self
-                .height
-                .unwrap_or(if self.outlined { px(30.0) } else { px(26.0) }))
-            .px(if self.outlined { px(10.0) } else { px(7.0) })
-            .rounded(if self.outlined { px(7.0) } else { px(6.0) })
+            .h(self.height.unwrap_or(tokens::size::control_md()))
+            .px(if self.outlined { px(10.0) } else { px(6.0) })
+            .rounded(tokens::radius::sm())
+            .border_1()
+            .border_color(if self.outlined {
+                theme.border_strong
+            } else {
+                gpui::transparent_black()
+            })
             .flex()
             .items_center()
             .gap(px(6.0))
-            .text_size(sp(13.0))
-            .line_height(sp(16.0))
-            .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .text_size(if self.outlined {
+                tokens::font::body()
+            } else {
+                tokens::font::subhead()
+            })
+            .line_height(tokens::font::subhead_line())
+            .focus_visible(|style| style.border_color(theme.accent))
             .when(self.outlined, |element| {
-                element
-                    .border_1()
-                    .border_color(theme.border_strong)
-                    .bg(self.background.unwrap_or(theme.raised))
+                element.bg(self.background.unwrap_or(theme.raised))
             })
-            .when(self.selected, |element| element.bg(theme.overlay))
+            .when(self.selected, |element| element.bg(theme.overlay_strong))
             .when(!self.disabled, |element| {
-                element.hover(|element| element.bg(theme.overlay))
+                element
+                    .cursor_pointer()
+                    .hover(|element| element.bg(theme.overlay))
             })
-            .when(self.disabled, |element| element.opacity(0.7))
+            .when(self.disabled, |element| {
+                element.cursor_default().opacity(0.65)
+            })
             .when_some(self.icon, |element, (path, color)| {
-                element.child(icon(path, 12.0, color))
+                element.child(icon(path, tokens::size::ICON_SM, color))
             })
             .child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_color(theme.text_secondary)
+                    .text_color(if self.selected {
+                        theme.text
+                    } else {
+                        theme.text_secondary
+                    })
                     .child(self.label),
             )
             .when(self.caret, |element| {
-                element.child(icon("icons/chevron-down.svg", 10.5, theme.text_ghost))
+                element.child(icon(
+                    "icons/chevron-down.svg",
+                    tokens::size::ICON_XS,
+                    theme.text_tertiary,
+                ))
             })
     }
 }
@@ -445,8 +478,11 @@ impl RenderOnce for ProjectNameSelector {
         self.base
             .relative()
             .flex_none()
-            .cursor_default()
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .rounded(tokens::radius::xs())
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .cursor_pointer()
+            .focus_visible(|style| style.border_color(theme.accent))
             .child(self.label)
             .child(
                 canvas(

@@ -9,7 +9,8 @@ use gpui::{
     div, px,
 };
 
-use crate::theme::{Theme, sp};
+use crate::theme::Theme;
+use crate::ui::tokens;
 
 /// A single-line hint.
 pub struct Tooltip {
@@ -43,21 +44,20 @@ impl Render for Tooltip {
         let theme = Theme::current(cx);
         // The outer wrapper is transparent and only offsets the card from the
         // cursor; the shadow needs a parent that does not clip it.
-        div().pt(px(4.0)).pl(px(2.0)).child(
+        div().pt(tokens::space::xs()).pl(px(2.0)).child(
             div()
-                .px(px(7.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
+                .px(tokens::space::sm())
+                .py(px(5.0))
+                .rounded(tokens::radius::sm())
                 .border_1()
                 .border_color(theme.border_strong)
                 .bg(theme.raised)
-                .shadow_md()
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .text_size(sp(12.5))
-                .line_height(sp(15.0))
-                .text_color(theme.text_secondary)
+                .text_size(tokens::font::subhead())
+                .line_height(tokens::font::subhead_line())
+                .text_color(theme.text)
                 .child(self.label.clone()),
         )
     }

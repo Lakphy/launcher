@@ -1868,17 +1868,13 @@ fn model_picker_highlight_wraps_at_both_ends() {
 }
 
 #[test]
-fn settings_search_filters_pages_for_arrow_cycling() {
+fn settings_navigation_lists_visible_pages_in_order() {
     use super::AppPage;
 
-    let pages = |query: &str| {
-        visible_settings_pages(query)
-            .map(|(page, ..)| page)
-            .collect::<Vec<_>>()
-    };
+    let pages = visible_settings_pages()
+        .map(|(page, ..)| page)
+        .collect::<Vec<_>>();
 
-    // An empty query keeps every page in sidebar order, so the arrows cycle
-    // the full navigation even before anything is typed.
     let mut all_pages = vec![
         AppPage::General,
         AppPage::Appearance,
@@ -1889,24 +1885,11 @@ fn settings_search_filters_pages_for_arrow_cycling() {
     if cfg!(debug_assertions) {
         all_pages.push(AppPage::ComputerUse);
     }
-    assert_eq!(pages(""), all_pages);
-
-    assert_eq!(pages("theme"), vec![AppPage::Appearance]);
-    assert_eq!(pages("skill"), vec![AppPage::Skills]);
-    assert!(pages("quota").is_empty());
+    assert_eq!(pages, all_pages);
     assert_eq!(
         super::DASHBOARD_LINKS.map(|link| link.page),
         [AppPage::Usage, AppPage::Quota]
     );
-
-    // A keyword shared across pages keeps them all reachable.
-    let mut codex_pages = vec![AppPage::Providers, AppPage::Skills];
-    if cfg!(debug_assertions) {
-        codex_pages.push(AppPage::ComputerUse);
-    }
-    assert_eq!(pages("codex"), codex_pages);
-
-    assert_eq!(pages("no such setting"), vec![]);
 }
 
 #[test]

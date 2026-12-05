@@ -438,12 +438,9 @@ pub fn hide_window(window: &mut Window) {
 
 #[cfg(target_os = "macos")]
 thread_local! {
-    static SIDEBAR_TINT_VIEW: std::cell::RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSView>>> =
+    static SHELL_TINT_VIEW: std::cell::RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSView>>> =
         const { std::cell::RefCell::new(None) };
 }
-
-#[cfg(target_os = "macos")]
-const SIDEBAR_WIDTH: f64 = 252.0;
 
 pub fn start_window_move(window: &Window) {
     window.start_window_move();
@@ -523,10 +520,14 @@ pub fn configure_sidebar_material(window: &Window, dark: bool) {
             return;
         }
 
-        let channel = if dark { 0x18 } else { 0xF3 } as f64 / 255.0;
-        let tint = NSColor::colorWithSRGBRed_green_blue_alpha(channel, channel, channel, 0.92);
+        let (r, g, b, alpha) = if dark {
+            (0x16 as f64 / 255.0, 0x16 as f64 / 255.0, 0x18 as f64 / 255.0, 0.68)
+        } else {
+            (0xFA as f64 / 255.0, 0xFA as f64 / 255.0, 0xFA as f64 / 255.0, 0.64)
+        };
+        let tint = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, alpha);
 
-        SIDEBAR_TINT_VIEW.with_borrow_mut(|slot| {
+        SHELL_TINT_VIEW.with_borrow_mut(|slot| {
             let needs_new_view = slot.as_ref().is_none_or(|tint_view| {
                 tint_view
                     .window()
@@ -534,10 +535,15 @@ pub fn configure_sidebar_material(window: &Window, dark: bool) {
                     .is_none_or(|window| !std::ptr::eq(window, native_window.as_ref()))
             });
             if needs_new_view {
-                let mut frame = content_view.bounds();
-                frame.size.width = SIDEBAR_WIDTH;
+                // Span the full window behind GPUI's Metal view so the sidebar,
+                // transparent main/right-panel titlebars, and floating canvas
+                // gutters all reveal one seamless macOS frosted glass shell.
+                let frame = content_view.bounds();
                 let tint_view = NSView::initWithFrame(NSView::alloc(main_thread), frame);
-                tint_view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
+                tint_view.setAutoresizingMask(
+                    NSAutoresizingMaskOptions::ViewWidthSizable
+                        | NSAutoresizingMaskOptions::ViewHeightSizable,
+                );
                 tint_view.setWantsLayer(true);
                 content_view.addSubview_positioned_relativeTo(
                     &tint_view,
@@ -556,46 +562,6 @@ pub fn configure_sidebar_material(window: &Window, dark: bool) {
 
 #[cfg(not(target_os = "macos"))]
 pub fn configure_sidebar_material(_: &Window, _: bool) {}
-
-#[cfg(target_os = "macos")]
-pub fn set_sidebar_material_width(window: &Window, width: f32) {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::NSView;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    let Some(_main_thread) = MainThreadMarker::new() else {
-        return;
-    };
-
-    unsafe {
-        let view = handle.ns_view.cast::<NSView>().as_ref();
-        let Some(native_window) = view.window() else {
-            return;
-        };
-        SIDEBAR_TINT_VIEW.with_borrow(|slot| {
-            let Some(tint_view) = slot.as_ref().filter(|tint_view| {
-                tint_view
-                    .window()
-                    .as_deref()
-                    .is_some_and(|window| std::ptr::eq(window, native_window.as_ref()))
-            }) else {
-                return;
-            };
-            let mut frame = tint_view.frame();
-            frame.size.width = width.into();
-            tint_view.setFrame(frame);
-        });
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn set_sidebar_material_width(_: &Window, _: f32) {}
 
 /// Follow macOS when `dark` is `None`, otherwise force the native titlebar,
 /// traffic lights, menus, and vibrancy to the selected appearance.

@@ -394,23 +394,25 @@ impl Launcher {
             .w_full()
             .max_w(px(420.0))
             .overflow_hidden()
-            .rounded(px(18.0))
-            .bg(theme.composer)
-            .shadow_xl()
+            .rounded(tokens::radius::lg())
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.raised)
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .h(px(48.0))
-                    .px(px(16.0))
+                    .h(px(44.0))
+                    .px(tokens::space::lg())
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(9.0))
-                    .text_size(sp(14.0))
+                    .gap(tokens::space::sm())
+                    .text_size(tokens::font::headline())
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
-                    .child(icon("icons/target.svg", 15.0, theme.text))
+                    .child(icon("icons/target.svg", tokens::size::ICON_MD, theme.text))
                     .child(div().child(tr!("goal.title")))
                     .when_some(status_line, |header, (label, color, usage)| {
                         header
@@ -419,9 +421,10 @@ impl Launcher {
                                     .flex_none()
                                     .px(px(7.0))
                                     .py(px(2.0))
-                                    .rounded(px(9.0))
+                                    .rounded_full()
                                     .bg(theme.overlay)
-                                    .text_size(sp(12.0))
+                                    .text_size(tokens::font::caption())
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(color)
                                     .child(label),
                             )
@@ -430,7 +433,7 @@ impl Launcher {
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(sp(12.0))
+                                        .text_size(tokens::font::subhead())
                                         .text_color(theme.text_secondary)
                                         .child(usage),
                                 )
@@ -442,7 +445,7 @@ impl Launcher {
                     .h(px(112.0))
                     .px(px(16.0))
                     .py(px(10.0))
-                    .text_size(sp(14.0))
+                    .text_size(tokens::font::headline())
                     .line_height(sp(21.0))
                     .text_color(theme.text)
                     .child(dialog.objective.clone()),
@@ -452,7 +455,7 @@ impl Launcher {
                 div()
                     .px(px(20.0))
                     .pb(px(10.0))
-                    .text_size(sp(12.5))
+                    .text_size(tokens::font::subhead())
                     .line_height(sp(16.0))
                     .text_color(theme.warning)
                     .child(tr!("goal.replace_notice")),
@@ -505,11 +508,7 @@ impl Launcher {
             .child(div().mx(px(8.0)).h(px(1.0)).bg(theme.border))
             .child(actions_column);
 
-        let scrim = if theme.is_dark {
-            gpui::hsla(0.0, 0.0, 0.0, 0.34)
-        } else {
-            gpui::hsla(0.0, 0.0, 0.0, 0.16)
-        };
+        let scrim = tokens::scrim::modal(&theme);
         let layer = div()
             .id("goal-dialog-layer")
             .absolute()
@@ -553,16 +552,20 @@ fn render_goal_action_row(
         .h(px(38.0))
         .w_full()
         .px(px(10.0))
-        .rounded(px(9.0))
+        .rounded(tokens::radius::sm())
+        .border_1()
+        .border_color(gpui::transparent_black())
         .flex()
         .items_center()
         .gap(px(10.0))
-        .cursor_default()
-        .text_size(sp(14.0))
+        .when(!enabled, |row| row.cursor_default())
+        .text_size(tokens::font::headline())
         .text_color(foreground)
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .focus_visible(|style| style.border_color(theme.accent))
         .when(enabled, |row| {
-            row.hover(|style| style.bg(theme.overlay_strong))
+            row.cursor_pointer()
+                .hover(|style| style.bg(theme.overlay))
+                .active(|style| style.bg(theme.overlay_strong))
         })
         .child(icon(icon_path, 15.0, foreground))
         .child(div().min_w_0().flex_1().truncate().child(label))
@@ -572,13 +575,13 @@ fn render_goal_action_row(
                     .h(px(22.0))
                     .min_w(px(34.0))
                     .px(px(7.0))
-                    .rounded(px(11.0))
+                    .rounded(tokens::radius::xs())
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
                     .bg(theme.overlay_strong)
-                    .text_size(sp(12.5))
+                    .text_size(tokens::font::subhead())
                     .text_color(if enabled {
                         theme.text_secondary
                     } else {

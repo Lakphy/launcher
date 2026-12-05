@@ -34,21 +34,28 @@ fn native_override(preference: ThemePreference) -> Option<bool> {
     }
 }
 
-/// Launcher's visual language, take two: neutral graphite surfaces in the spirit
-/// of Cursor — color is reserved for meaning. On macOS the sidebar's semantic
-/// tint is installed as a native layer above Sidebar vibrancy; keeping this
-/// GPUI surface clear avoids incorrectly accumulating the alpha of nested Metal
-/// backgrounds. Selected, hovered, and pressed rows remain a 6% neutral layer.
+/// Launcher's visual language: a monochrome black/white/gray palette where
+/// hierarchy comes from surface contrast, hairline borders, and typography
+/// weight rather than chromatic accents. On macOS the sidebar's neutral tint is
+/// installed as a native translucent layer above Sidebar vibrancy; keeping the
+/// GPUI surface clear lets system vibrancy breathe without double-blending.
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub is_dark: bool,
     pub canvas: Hsla,
     pub sidebar: Hsla,
-    pub sidebar_drag_background: Hsla,
+    /// Selected sidebar row fill.
     pub sidebar_item_background: Hsla,
+    /// Pointer hover fill on an unselected sidebar row.
+    pub sidebar_item_hover: Hsla,
+    /// Active press fill on a sidebar row.
+    pub sidebar_item_active: Hsla,
     pub surface: Hsla,
     pub raised: Hsla,
     pub composer: Hsla,
+    /// User message bubble fill — distinct from both `surface` and elevated
+    /// white/raised cards so bubbles read cleanly in light and dark modes.
+    pub bubble: Hsla,
     pub inset: Hsla,
     /// Terminal screen surface: paper-white in light mode, near-black in dark.
     pub terminal: Hsla,
@@ -57,29 +64,29 @@ pub struct Theme {
 
     pub border: Hsla,
     pub border_strong: Hsla,
-    pub sidebar_border: Hsla,
+    /// Strengthened border for focused text inputs and the composer card.
+    pub input_border_focus: Hsla,
 
     pub text: Hsla,
     pub text_secondary: Hsla,
     pub text_tertiary: Hsla,
     pub text_ghost: Hsla,
 
-    /// Brand coral. Logo, caret, live-activity pulses — nothing structural.
+    /// Monochrome primary accent: caret, active switches, checkboxes, focus
+    /// rings, and live-activity pulses. Pair solid `bg(theme.accent)` fills
+    /// with `theme.on_inverse` foreground ink so both themes stay legible.
     pub accent: Hsla,
     pub resize_handle: Hsla,
-    /// Meter fills in the usage panel. Quota-meter blue by convention;
-    /// warning/danger take over as a lane fills.
+    /// Neutral monochrome meter fill in the usage popover.
     pub gauge: Hsla,
 
-    /// Text-selection wash. Painted *under* the glyphs, so it stays
-    /// translucent and deliberately reads as the familiar browser blue rather
-    /// than as brand color.
+    /// Text-selection wash painted *under* the glyphs.
     pub selection: Hsla,
     /// Inline `code` foreground and its rounded wash.
     pub code_text: Hsla,
     pub code_wash: Hsla,
 
-    /// Light fill for primary buttons (send, allow), dark glyph on top.
+    /// High-contrast fill for primary submit controls (send, allow).
     pub inverse: Hsla,
     pub on_inverse: Hsla,
 
@@ -102,94 +109,98 @@ impl Theme {
     pub fn dark() -> Self {
         Self {
             is_dark: true,
-            canvas: rgb(0x1A1A1A).into(),
+            canvas: rgb(0x161618).into(),
             sidebar: if cfg!(target_os = "macos") {
                 transparent_black()
             } else {
-                rgb(0x181818).into()
+                rgb(0x161618).into()
             },
-            sidebar_drag_background: rgb(0x181818).into(),
-            sidebar_item_background: hsla(0.0, 0.0, 0.941, 0.06),
-            surface: rgb(0x1A1A1A).into(),
-            raised: rgb(0x232323).into(),
-            composer: rgb(0x212121).into(),
-            inset: rgb(0x151515).into(),
-            terminal: rgb(0x151515).into(),
-            overlay: hsla(220.0 / 360.0, 0.10, 0.90, 0.05),
-            overlay_strong: hsla(220.0 / 360.0, 0.10, 0.90, 0.09),
+            sidebar_item_background: hsla(0.0, 0.0, 1.0, 0.11),
+            sidebar_item_hover: hsla(0.0, 0.0, 1.0, 0.055),
+            sidebar_item_active: hsla(0.0, 0.0, 1.0, 0.16),
+            surface: rgb(0x1B1B1E).into(),
+            raised: rgb(0x26262B).into(),
+            composer: rgb(0x222226).into(),
+            bubble: rgb(0x26262B).into(),
+            inset: rgb(0x141416).into(),
+            terminal: rgb(0x141416).into(),
+            overlay: hsla(0.0, 0.0, 1.0, 0.06),
+            overlay_strong: hsla(0.0, 0.0, 1.0, 0.11),
 
-            border: hsla(220.0 / 360.0, 0.10, 0.90, 0.07),
-            border_strong: hsla(220.0 / 360.0, 0.10, 0.90, 0.14),
-            sidebar_border: hsla(126.93 / 360.0, 0.000_000_1, 0.16077, 1.0),
+            border: hsla(0.0, 0.0, 1.0, 0.08),
+            border_strong: hsla(0.0, 0.0, 1.0, 0.15),
+            input_border_focus: hsla(0.0, 0.0, 1.0, 0.32),
 
-            text: rgb(0xE2E2E2).into(),
-            text_secondary: rgb(0xA3A3A3).into(),
-            text_tertiary: rgb(0x7D7D7D).into(),
-            text_ghost: rgb(0x575757).into(),
+            text: rgb(0xECECEE).into(),
+            text_secondary: rgb(0xABABB2).into(),
+            text_tertiary: rgb(0x8F8F98).into(),
+            text_ghost: rgb(0x6C6C75).into(),
 
-            accent: rgb(0xE2795B).into(),
-            resize_handle: rgb(0x3B82F6).into(),
-            gauge: rgb(0x3B82F6).into(),
+            accent: rgb(0xF2F2F4).into(),
+            resize_handle: rgb(0xA1A1AA).into(),
+            gauge: rgb(0xD4D4D8).into(),
 
-            selection: hsla(211.0 / 360.0, 1.0, 0.50, 0.55),
-            code_text: rgb(0xE0A882).into(),
-            code_wash: hsla(220.0 / 360.0, 0.10, 0.90, 0.08),
+            selection: hsla(0.0, 0.0, 1.0, 0.20),
+            code_text: rgb(0xECECEE).into(),
+            code_wash: hsla(0.0, 0.0, 1.0, 0.09),
 
-            inverse: rgb(0xE7E9EC).into(),
-            on_inverse: rgb(0x17181C).into(),
+            inverse: rgb(0xF2F2F4).into(),
+            on_inverse: rgb(0x141416).into(),
 
-            warning: rgb(0xE0B36A).into(),
-            success: rgb(0x62C987).into(),
-            favorite: rgb(0xEAB308).into(),
-            danger: rgb(0xE2726A).into(),
-            danger_soft: hsla(4.0 / 360.0, 0.55, 0.63, 0.10),
+            warning: rgb(0xA1A1AA).into(),
+            success: rgb(0xE4E4E7).into(),
+            favorite: rgb(0xF2F2F4).into(),
+            danger: rgb(0xD4D4D8).into(),
+            danger_soft: hsla(0.0, 0.0, 1.0, 0.11),
         }
     }
 
     pub fn light() -> Self {
         Self {
             is_dark: false,
-            canvas: rgb(0xF6F5F6).into(),
+            canvas: rgb(0xFFFFFF).into(),
             sidebar: if cfg!(target_os = "macos") {
                 transparent_black()
             } else {
-                rgb(0xF3F3F3).into()
+                rgb(0xFAFAFA).into()
             },
-            sidebar_drag_background: rgb(0xF3F3F3).into(),
-            sidebar_item_background: hsla(0.0, 0.0, 0.078, 0.06),
-            surface: rgb(0xF6F5F6).into(),
-            raised: rgb(0xECECEC).into(),
+            sidebar_item_background: hsla(0.0, 0.0, 0.04, 0.08),
+            sidebar_item_hover: hsla(0.0, 0.0, 0.04, 0.04),
+            sidebar_item_active: hsla(0.0, 0.0, 0.04, 0.12),
+            surface: rgb(0xFFFFFF).into(),
+            raised: rgb(0xFFFFFF).into(),
             composer: rgb(0xFFFFFF).into(),
-            inset: rgb(0xE6E6E6).into(),
+            bubble: rgb(0xF4F4F5).into(),
+            inset: rgb(0xFAFAFA).into(),
             terminal: rgb(0xFFFFFF).into(),
-            overlay: hsla(220.0 / 360.0, 0.10, 0.12, 0.05),
-            overlay_strong: hsla(220.0 / 360.0, 0.10, 0.12, 0.09),
+            overlay: hsla(0.0, 0.0, 0.04, 0.04),
+            overlay_strong: hsla(0.0, 0.0, 0.04, 0.08),
 
-            border: hsla(220.0 / 360.0, 0.10, 0.12, 0.08),
-            border_strong: hsla(220.0 / 360.0, 0.10, 0.12, 0.15),
-            sidebar_border: hsla(0.0, 0.0, 0.078, 0.12),
+            border: hsla(0.0, 0.0, 0.04, 0.09),
+            border_strong: hsla(0.0, 0.0, 0.04, 0.15),
+            input_border_focus: hsla(0.0, 0.0, 0.04, 0.30),
 
-            text: rgb(0x242424).into(),
-            text_secondary: rgb(0x666666).into(),
-            text_tertiary: rgb(0x858585).into(),
-            text_ghost: rgb(0xA4A4A4).into(),
+            text: rgb(0x0A0A0B).into(),
+            text_secondary: rgb(0x0A0A0B).into(),
+            text_tertiary: rgb(0x52525B).into(),
+            text_ghost: rgb(0x8A8A93).into(),
 
-            accent: rgb(0xC85F44).into(),
-            resize_handle: rgb(0x2563EB).into(),
-            gauge: rgb(0x2563EB).into(),
+            accent: rgb(0x0A0A0B).into(),
+            resize_handle: rgb(0x52525B).into(),
+            gauge: rgb(0x18181B).into(),
 
-            selection: hsla(211.0 / 360.0, 1.0, 0.50, 0.35),
-            code_text: rgb(0x9A5528).into(),
-            code_wash: hsla(220.0 / 360.0, 0.10, 0.12, 0.07),
+            selection: hsla(0.0, 0.0, 0.04, 0.14),
+            code_text: rgb(0x0A0A0B).into(),
+            code_wash: hsla(0.0, 0.0, 0.04, 0.06),
 
-            inverse: rgb(0x202227).into(),
-            on_inverse: rgb(0xF8F8F9).into(),
+            inverse: rgb(0x0A0A0B).into(),
+            on_inverse: rgb(0xFFFFFF).into(),
 
-            warning: rgb(0xA66B20).into(),
-            success: rgb(0x2F8F52).into(),
-            favorite: rgb(0xCA8A04).into(),
-            danger: rgb(0xC64A42).into(),
-            danger_soft: hsla(4.0 / 360.0, 0.55, 0.52, 0.10),
+            warning: rgb(0x52525B).into(),
+            success: rgb(0x18181B).into(),
+            favorite: rgb(0x0A0A0B).into(),
+            danger: rgb(0x27272A).into(),
+            danger_soft: hsla(0.0, 0.0, 0.04, 0.09),
         }
     }
 }
@@ -229,4 +240,96 @@ pub fn apply_theme_preference(preference: ThemePreference, window: &mut Window, 
     );
     crate::platform::configure_sidebar_material(window, is_dark);
     window.refresh();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relative_luminance(color: Hsla) -> f32 {
+        let rgba: gpui::Rgba = color.into();
+        let linear = |c: f32| {
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(rgba.r) + 0.7152 * linear(rgba.g) + 0.0722 * linear(rgba.b)
+    }
+
+    fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+        let l1 = relative_luminance(a);
+        let l2 = relative_luminance(b);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn readable_ink_tiers_meet_wcag_aa_on_primary_surfaces() {
+        for theme in [Theme::dark(), Theme::light()] {
+            for surface in [theme.surface, theme.raised, theme.composer] {
+                assert!(contrast_ratio(theme.text, surface) >= 12.0);
+                assert!(contrast_ratio(theme.text_secondary, surface) >= 6.0);
+                assert!(contrast_ratio(theme.text_tertiary, surface) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn surface_hierarchy_is_preserved_in_both_themes() {
+        let dark = Theme::dark();
+        assert!(relative_luminance(dark.raised) > relative_luminance(dark.surface));
+        assert!(relative_luminance(dark.composer) > relative_luminance(dark.surface));
+        assert!(relative_luminance(dark.surface) > relative_luminance(dark.inset));
+
+        let light = Theme::light();
+        assert_eq!(light.surface, rgb(0xFFFFFF).into());
+        assert_eq!(light.raised, rgb(0xFFFFFF).into());
+        assert_eq!(light.composer, rgb(0xFFFFFF).into());
+        #[cfg(target_os = "macos")]
+        assert_eq!(light.sidebar, transparent_black());
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(light.sidebar, rgb(0xFAFAFA).into());
+        assert_eq!(light.text, rgb(0x0A0A0B).into());
+        assert_eq!(light.text_secondary, rgb(0x0A0A0B).into());
+        assert!(relative_luminance(light.bubble) < relative_luminance(light.surface));
+    }
+
+    #[test]
+    fn sidebar_states_are_distinct() {
+        for theme in [Theme::dark(), Theme::light()] {
+            assert!(theme.sidebar_item_hover.a < theme.sidebar_item_background.a);
+            assert!(theme.sidebar_item_background.a < theme.sidebar_item_active.a);
+        }
+    }
+
+    #[test]
+    fn core_theme_palette_is_monochrome() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let swatches = [
+                theme.accent,
+                theme.resize_handle,
+                theme.gauge,
+                theme.input_border_focus,
+                theme.selection,
+                theme.code_text,
+                theme.code_wash,
+                theme.warning,
+                theme.success,
+                theme.favorite,
+                theme.danger,
+                theme.danger_soft,
+            ];
+            for swatch in swatches {
+                assert!(
+                    swatch.s <= 0.12,
+                    "expected monochrome swatch, got saturation {}",
+                    swatch.s
+                );
+            }
+            assert!(theme.border.a < theme.border_strong.a);
+            assert!(theme.border_strong.a < theme.input_border_focus.a);
+        }
+    }
 }

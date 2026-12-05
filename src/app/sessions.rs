@@ -516,7 +516,11 @@ impl Launcher {
             return;
         }
         self.right_panel_visible = visible;
-        self.right_panel_slide = self.begin_panel_slide(self.right_panel_rendered_width, cx);
+        self.right_panel_slide = if self.active_page.is_none() {
+            self.begin_panel_slide(self.right_panel_rendered_width, cx)
+        } else {
+            None
+        };
         if visible {
             self.analytics
                 .track(crate::analytics::Event::RightPanelOpened);
@@ -567,10 +571,12 @@ impl Launcher {
     /// What the panel actually occupies this frame is
     /// [`Launcher::sidebar_rendered_width`] / [`Launcher::right_panel_rendered_width`].
     pub(super) fn effective_panel_widths(&self, window: &Window) -> (f32, f32) {
+        let right_panel_active = self.active_page.is_none()
+            && (self.right_panel_visible || self.right_panel_slide.is_some());
         fitted_panel_widths(
             f32::from(window.viewport_size().width),
             self.sidebar_visible || self.sidebar_slide.is_some(),
-            self.right_panel_visible || self.right_panel_slide.is_some(),
+            right_panel_active,
             self.sidebar_width,
             self.right_panel_width,
         )
@@ -590,7 +596,6 @@ impl Launcher {
             PanelResizeTarget::Sidebar => {
                 self.sidebar_slide = None;
                 self.sidebar_width = sidebar_width;
-                crate::platform::set_sidebar_material_width(window, sidebar_width);
                 sidebar_width
             }
             PanelResizeTarget::RightPanel => {
@@ -636,7 +641,6 @@ impl Launcher {
                     return;
                 }
                 self.sidebar_width = width;
-                crate::platform::set_sidebar_material_width(window, width);
             }
             PanelResizeTarget::RightPanel => {
                 let maximum = RIGHT_PANEL_MAX_WIDTH

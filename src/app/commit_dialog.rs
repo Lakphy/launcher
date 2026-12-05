@@ -556,43 +556,49 @@ impl Launcher {
                 .when(include_enabled, |row| row.tab_index(0))
                 .h(px(44.0))
                 .w_full()
-                .px(px(12.0))
-                .rounded(px(9.0))
+                .px(tokens::space::md())
+                .rounded(tokens::radius::md())
+                .border_1()
+                .border_color(gpui::transparent_black())
                 .flex()
                 .items_center()
                 .gap(px(10.0))
-                .cursor_default()
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
+                .when(!include_enabled, |row| row.cursor_default())
+                .focus_visible(|style| style.border_color(theme.accent))
                 .when(include_enabled, |row| {
-                    row.hover(|style| style.bg(theme.overlay))
+                    row.cursor_pointer().hover(|style| style.bg(theme.overlay))
                 })
                 .child(
                     div()
-                        .size(px(15.0))
-                        .rounded(px(4.0))
+                        .size(px(16.0))
+                        .rounded(tokens::radius::xs())
                         .border_1()
                         .border_color(if include_unstaged {
-                            theme.border_strong
+                            theme.accent
                         } else {
-                            theme.text_ghost
+                            theme.border_strong
                         })
                         .bg(if include_unstaged {
-                            theme.composer
+                            theme.accent
                         } else {
-                            gpui::transparent_black()
+                            theme.inset
                         })
                         .flex()
                         .items_center()
                         .justify_center()
                         .when(include_unstaged, |checkbox| {
-                            checkbox.child(icon("icons/check.svg", 12.0, theme.text))
+                            checkbox.child(icon(
+                                "icons/check.svg",
+                                tokens::size::ICON_XS,
+                                theme.on_inverse,
+                            ))
                         }),
                 )
                 .child(
                     div()
                         .min_w_0()
                         .flex_1()
-                        .text_size(sp(14.0))
+                        .text_size(tokens::font::body())
                         .text_color(if include_enabled {
                             theme.text
                         } else {
@@ -606,7 +612,7 @@ impl Launcher {
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .text_size(sp(13.5))
+                        .text_size(tokens::font::body())
                         .font_weight(FontWeight::MEDIUM)
                         .child(
                             div()
@@ -718,23 +724,25 @@ impl Launcher {
             .w_full()
             .max_w(px(420.0))
             .overflow_hidden()
-            .rounded(px(18.0))
-            .bg(theme.composer)
-            .shadow_xl()
+            .rounded(tokens::radius::lg())
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.raised)
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .h(px(48.0))
-                    .px(px(16.0))
+                    .h(px(44.0))
+                    .px(tokens::space::lg())
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(9.0))
-                    .text_size(sp(14.0))
+                    .gap(tokens::space::sm())
+                    .text_size(tokens::font::headline())
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
-                    .child(icon("icons/git-branch.svg", 15.0, theme.text))
+                    .child(icon("icons/git-branch.svg", tokens::size::ICON_MD, theme.text))
                     .child(div().min_w_0().truncate().child(branch)),
             )
             .child(
@@ -742,7 +750,7 @@ impl Launcher {
                     .h(px(112.0))
                     .px(px(16.0))
                     .py(px(10.0))
-                    .text_size(sp(14.0))
+                    .text_size(tokens::font::headline())
                     .line_height(sp(21.0))
                     .text_color(theme.text)
                     .child(message),
@@ -753,7 +761,7 @@ impl Launcher {
                     div()
                         .px(px(20.0))
                         .pb(px(10.0))
-                        .text_size(sp(12.5))
+                        .text_size(tokens::font::subhead())
                         .line_height(sp(16.0))
                         .text_color(theme.danger)
                         .child(error),
@@ -771,18 +779,14 @@ impl Launcher {
                     .child(push),
             );
 
-        let scrim = if theme.is_dark {
-            gpui::hsla(0.0, 0.0, 0.0, 0.34)
-        } else {
-            gpui::hsla(0.0, 0.0, 0.0, 0.16)
-        };
+        let scrim = tokens::scrim::modal(&theme);
         let layer = div()
             .id("commit-dialog-layer")
             .absolute()
             .inset_0()
             .occlude()
             .bg(scrim)
-            .p(px(24.0))
+            .p(tokens::space::xxl())
             .flex()
             .items_center()
             .justify_center()
@@ -829,16 +833,20 @@ fn render_commit_action_row(
         .h(px(38.0))
         .w_full()
         .px(px(10.0))
-        .rounded(px(9.0))
+        .rounded(tokens::radius::sm())
+        .border_1()
+        .border_color(gpui::transparent_black())
         .flex()
         .items_center()
         .gap(px(10.0))
-        .cursor_default()
-        .text_size(sp(14.0))
+        .when(!enabled, |row| row.cursor_default())
+        .text_size(tokens::font::headline())
         .text_color(foreground)
-        .focus_visible(|style| style.border_1().border_color(theme.accent))
+        .focus_visible(|style| style.border_color(theme.accent))
         .when(enabled, |row| {
-            row.hover(|style| style.bg(theme.overlay_strong))
+            row.cursor_pointer()
+                .hover(|style| style.bg(theme.overlay))
+                .active(|style| style.bg(theme.overlay_strong))
         })
         .child(indicator)
         .child(div().min_w_0().flex_1().truncate().child(label))
@@ -848,13 +856,13 @@ fn render_commit_action_row(
                     .h(px(22.0))
                     .min_w(px(34.0))
                     .px(px(7.0))
-                    .rounded(px(11.0))
+                    .rounded(tokens::radius::xs())
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
                     .bg(theme.overlay_strong)
-                    .text_size(sp(12.5))
+                    .text_size(tokens::font::subhead())
                     .text_color(if enabled {
                         theme.text_secondary
                     } else {

@@ -1,4 +1,3 @@
-use super::composer::next_picker_highlight;
 use super::*;
 
 const SETTINGS_CONTENT_MAX_WIDTH: f32 = 760.0;
@@ -7,137 +6,47 @@ const SETTINGS_CONTENT_MAX_WIDTH: f32 = 760.0;
 /// two-column layout and needs the extra room for the chart.
 const SETTINGS_USAGE_MAX_WIDTH: f32 = 1024.0;
 
-/// Key context the settings sidebar declares around its search field.
-const SETTINGS_SIDEBAR_CONTEXT: &str = "SettingsSidebar";
-
-/// The search field while focused inside the sidebar. The field holds real
-/// focus the whole time — the sidebar's selection is only drawn — so `up` and
-/// `down` have to be claimed from under it, and only a binding can do that:
-/// they arrive as actions, which consume the keystroke before the field sees
-/// it.
-const SETTINGS_SEARCH_CONTEXT: &str = "SettingsSidebar > TextInput";
-
-/// The sidebar's rows in display order, each with the keyword haystack the
-/// search field filters against.
-const SETTINGS_PAGES: [(AppPage, &str, &str, &str); 6] = [
-    (
-        AppPage::General,
-        "settings.general",
-        "icons/settings.svg",
-        "settings.general_keywords",
-    ),
+/// The sidebar's rows in display order.
+const SETTINGS_PAGES: [(AppPage, &str, &str); 6] = [
+    (AppPage::General, "settings.general", "icons/settings.svg"),
     (
         AppPage::Appearance,
         "settings.appearance",
         "icons/appearance.svg",
-        "settings.appearance_keywords",
     ),
-    (
-        AppPage::Providers,
-        "settings.providers",
-        "icons/bot.svg",
-        "settings.providers_keywords",
-    ),
-    (
-        AppPage::Skills,
-        "settings.skills",
-        "icons/package.svg",
-        "settings.skills_keywords",
-    ),
-    (
-        AppPage::Daemon,
-        "settings.daemon",
-        "icons/server.svg",
-        "settings.daemon_keywords",
-    ),
+    (AppPage::Providers, "settings.providers", "icons/bot.svg"),
+    (AppPage::Skills, "settings.skills", "icons/package.svg"),
+    (AppPage::Daemon, "settings.daemon", "icons/server.svg"),
     (
         AppPage::ComputerUse,
         "settings.computer_use",
         "icons/cursor-spark.svg",
-        "settings.computer_use_keywords",
     ),
 ];
 
-/// Bind the search field's list-navigation keys. Called once at startup.
-pub fn init(cx: &mut App) {
-    use gpui::KeyBinding;
-    cx.bind_keys([
-        KeyBinding::new("down", SelectNextEntry, Some(SETTINGS_SEARCH_CONTEXT)),
-        KeyBinding::new("up", SelectPreviousEntry, Some(SETTINGS_SEARCH_CONTEXT)),
-    ]);
-}
-
-/// The sidebar rows the query leaves visible, in display order. `query` must
-/// already be trimmed and lowercased; when it is empty every page matches.
-pub(super) fn visible_settings_pages(
-    query: &str,
-) -> impl Iterator<Item = (AppPage, String, &'static str)> + '_ {
+/// The visible settings sidebar rows in display order.
+pub(super) fn visible_settings_pages() -> impl Iterator<Item = (AppPage, String, &'static str)> {
     SETTINGS_PAGES
         .into_iter()
         .filter(|(page, ..)| page.is_visible_in_navigation())
-        .filter_map(move |(page, label_key, icon, keywords_key)| {
-            let label = crate::i18n::translate(label_key);
-            let keywords = crate::i18n::translate(keywords_key).to_lowercase();
-            (query.is_empty() || keywords.contains(query)).then_some((page, label, icon))
-        })
+        .map(|(page, label_key, icon)| (page, crate::i18n::translate(label_key), icon))
 }
 
 impl Launcher {
-    pub(super) fn render_page(
+    /// Settings navigation rendered inside the shared left layout sidebar when
+    /// a settings route is active. Width, collapse slide, resize handle, and
+    /// macOS vibrancy are owned by the shell layout in `render.rs`.
+    pub(super) fn render_settings_sidebar(
         &self,
-        page: AppPage,
-        navigation: Option<Div>,
+        width: f32,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = Theme::current(cx);
-
-        div()
-            .key_context("Launcher")
-            .track_focus(&self.page_focus)
-            .on_action(|_: &CloseWindow, window, _| crate::platform::hide_window(window))
-            .on_action(cx.listener(Self::new_session_action))
-            .on_action(cx.listener(Self::new_project_action))
-            .on_action(cx.listener(Self::open_settings_action))
-            .on_action(cx.listener(Self::toggle_sidebar_action))
-            .on_action(cx.listener(Self::toggle_right_panel_action))
-            .on_action(cx.listener(Self::toggle_command_palette_action))
-            .on_action(cx.listener(Self::toggle_fps_counter_action))
-            .on_action(cx.listener(Self::navigate_back_action))
-            .on_action(cx.listener(Self::navigate_forward_action))
-            .on_action(cx.listener(Self::focus_composer_action))
-            .on_action(cx.listener(Self::cancel_turn_action))
-            .capture_any_mouse_down(cx.listener(Self::navigation_mouse_down))
-            .size_full()
-            .flex()
-            .when(!page.is_dashboard(), |el| el.bg(theme.canvas))
-            .text_color(theme.text)
-            .font_family(".SystemUIFont")
-            .when(page.is_dashboard(), |el| {
-                el.on_mouse_move(cx.listener(Self::resize_panel_mouse_move))
-                    .capture_any_mouse_up(cx.listener(Self::finish_panel_resize))
-            })
-            .children(navigation)
-            .child(self.render_page_content(page, window, cx).relative().when(
-                page.is_dashboard() && self.sidebar_visible,
-                |el| {
-                    el.child(self.render_panel_resize_handle(
-                        "sidebar-resize-handle",
-                        PanelResizeTarget::Sidebar,
-                        cx,
-                    ))
-                },
-            ))
-            .into_any_element()
-    }
-
-    pub(super) fn render_settings_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    ) -> Div {
         let theme = Theme::current(cx);
         let current_page = self.active_page.unwrap_or(AppPage::General);
-        let query = self.settings_search_query(cx);
-        let mut navigation = div().flex().flex_col().gap(px(3.0));
+        let mut navigation = div().flex().flex_col().gap(px(3.0)).tab_group();
 
-        for (page, label, icon_path) in visible_settings_pages(&query) {
+        for (page, label, icon_path) in visible_settings_pages() {
             let selected = current_page == page;
             navigation = navigation.child(
                 div()
@@ -145,196 +54,128 @@ impl Launcher {
                         "settings-tab-{}",
                         label.to_lowercase()
                     )))
-                    .h(px(36.0))
-                    .px(px(11.0))
-                    .rounded(px(8.0))
+                    .tab_index(0)
+                    .h(px(tokens::size::ROW_STANDARD))
+                    .px(px(6.0))
+                    .rounded(tokens::radius::sm())
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
-                    .cursor_default()
-                    .text_size(sp(13.0))
+                    .gap(tokens::space::sm())
+                    .cursor_pointer()
+                    .text_size(tokens::font::body())
+                    .when(selected, |element| element.font_weight(FontWeight::MEDIUM))
                     .text_color(if selected {
                         theme.text
                     } else {
                         theme.text_secondary
                     })
+                    .focus_visible(|style| style.border_color(theme.accent))
                     .when(selected, |element| {
                         element.bg(theme.sidebar_item_background)
                     })
-                    .hover(|element| element.bg(theme.sidebar_item_background))
-                    .active(|element| element.bg(theme.sidebar_item_background))
-                    .child(icon(
-                        icon_path,
-                        15.0,
-                        if selected {
-                            theme.text_secondary
-                        } else {
-                            theme.text_tertiary
-                        },
-                    ))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .when(!selected, |element| {
+                        element.hover(|element| element.bg(theme.sidebar_item_hover))
+                    })
+                    .active(|element| element.bg(theme.sidebar_item_active))
+                    .child(
+                        div()
+                            .size(tokens::size::control_xs())
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(
+                                icon_path,
+                                tokens::size::ICON_MD,
+                                if selected {
+                                    theme.text
+                                } else {
+                                    theme.text_tertiary
+                                },
+                            )),
+                    )
+                    .child(div().min_w_0().truncate().child(label))
+                    .on_activation(cx, move |this, _, cx| {
                         this.open_page(page, cx);
-                    })),
+                    }),
             );
         }
 
         div()
-            .key_context(SETTINGS_SIDEBAR_CONTEXT)
-            .on_action(cx.listener(|this, _: &SelectNextEntry, _, cx| {
-                this.cycle_settings_page("down", cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectPreviousEntry, _, cx| {
-                this.cycle_settings_page("up", cx);
-            }))
-            .w(px(DEFAULT_SIDEBAR_WIDTH))
+            .w(px(width))
             .h_full()
             .flex_none()
             .flex()
             .flex_col()
             .bg(theme.sidebar)
-            .child(self.render_settings_sidebar_titlebar(window, cx))
+            .child(self.render_layout_titlebar(window, cx))
             .child(
-                div().px(px(12.0)).child(
+                div().px(tokens::size::window_edge_inset()).child(
                     div()
                         .id("settings-back")
-                        .h(px(34.0))
-                        .px(px(9.0))
-                        .rounded(px(8.0))
+                        .tab_index(0)
+                        .h(px(tokens::size::ROW_STANDARD))
+                        .px(px(6.0))
+                        .rounded(tokens::radius::sm())
+                        .border_1()
+                        .border_color(gpui::transparent_black())
                         .flex()
                         .items_center()
-                        .gap(px(9.0))
-                        .cursor_default()
-                        .text_size(sp(13.0))
+                        .gap(tokens::space::sm())
+                        .cursor_pointer()
+                        .text_size(tokens::font::body())
                         .text_color(theme.text_secondary)
-                        .hover(|element| element.bg(theme.overlay))
-                        .active(|element| element.bg(theme.overlay_strong))
-                        .child(icon("icons/arrow-left.svg", 15.0, theme.text_tertiary))
-                        .child(tr!("settings.back"))
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .focus_visible(|style| style.border_color(theme.accent))
+                        .hover(|element| element.bg(theme.sidebar_item_hover))
+                        .active(|element| element.bg(theme.sidebar_item_active))
+                        .child(
+                            div()
+                                .size(tokens::size::control_xs())
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(
+                                    "icons/arrow-left.svg",
+                                    tokens::size::ICON_MD,
+                                    theme.text_tertiary,
+                                )),
+                        )
+                        .child(div().min_w_0().truncate().child(tr!("settings.back")))
+                        .on_activation(cx, |this, window, cx| {
                             this.active_page = None;
                             let focus_handle = this.composer_focus(cx);
                             window.focus(&focus_handle, cx);
                             cx.notify();
-                        })),
+                        }),
                 ),
             )
-            .child(
-                div().px(px(12.0)).pt(px(8.0)).child(
-                    TextField::new("settings-search-field", self.settings_search.clone())
-                        .icon("icons/search.svg", 13.0),
-                ),
-            )
-            .child(div().h(px(18.0)))
-            .child(div().px(px(12.0)).child(navigation))
+            .child(div().h(px(10.0)))
+            .child(div().px(tokens::size::window_edge_inset()).child(navigation))
     }
 
-    /// The search field's content, normalized the way the page filter expects.
-    fn settings_search_query(&self, cx: &App) -> String {
-        self.settings_search
-            .read(cx)
-            .content()
-            .trim()
-            .to_lowercase()
-    }
-
-    /// Step the selected page through the rows the search leaves visible,
-    /// wrapping at both ends. The field keeps focus so typing keeps narrowing
-    /// the list; the landing page renders immediately, so there is no separate
-    /// confirm step. A selection filtered out by the query re-enters the list
-    /// from whichever end matches the key.
-    fn cycle_settings_page(&mut self, key: &str, cx: &mut Context<Self>) {
-        let query = self.settings_search_query(cx);
-        let pages = visible_settings_pages(&query)
-            .map(|(page, ..)| page)
-            .collect::<Vec<_>>();
-        let current_page = self.active_page.unwrap_or(AppPage::General);
-        let current = pages.iter().position(|page| *page == current_page);
-        let Some(next) = next_picker_highlight(current, pages.len(), key) else {
-            return;
-        };
-        self.open_page(pages[next], cx);
-    }
-
-    fn render_settings_sidebar_titlebar(
+    /// Floating surface body for every non-chat page (dashboards and settings).
+    /// Mounted inside the shell's shared floating card (`main-floating-surface`),
+    /// which owns the white/surface fill, rounding, hairline border, and insets.
+    pub(super) fn render_page_body(
         &self,
+        page: AppPage,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let left_window_controls = self.render_client_window_controls(
-            super::window_chrome::WindowControlSide::Left,
-            window,
-            cx,
-        );
-        // Only as tall as whatever actually sits in it: macOS's native
-        // traffic lights, or the client-side buttons a Linux desktop puts on
-        // this side. Windows keeps all three on the far side, and a desktop
-        // like GNOME keeps none here, so there is nothing to clear and the
-        // strip is only somewhere to drag the window by — the content
-        // column's own titlebar carries the rest of that job.
-        let height = if cfg!(target_os = "macos") || left_window_controls.is_some() {
-            48.0
-        } else {
-            12.0
-        };
-
-        div()
-            .id("settings-sidebar-titlebar")
-            .h(px(height))
-            .flex_none()
-            .flex()
-            .items_center()
-            .children(left_window_controls)
-            .child(
-                self.window_drag_region(
-                    div()
-                        .id("settings-sidebar-traffic-light-drag-region")
-                        .w(px(TRAFFIC_LIGHT_CLEARANCE))
-                        .h_full()
-                        .flex_none(),
-                    cx,
-                ),
-            )
-            .child(
-                self.render_settings_drag_region("settings-sidebar-titlebar-drag-region", cx)
-                    .h(px(height))
-                    .flex_1(),
-            )
-    }
-
-    fn render_page_content(&self, page: AppPage, window: &Window, cx: &mut Context<Self>) -> Div {
-        let theme = Theme::current(cx);
-        let right_window_controls = self.render_client_window_controls(
-            super::window_chrome::WindowControlSide::Right,
-            window,
-            cx,
-        );
-        // The Skills page is a mail-style split that owns the whole content
-        // column — no page title, no titlebar strip, no width cap, no card.
-        // Window dragging stays with the sidebar's own titlebar region.
+    ) -> Div {
+        // The Skills page is a mail-style split that owns the whole floating
+        // card — no width cap.
         if page == AppPage::Skills {
             return div()
+                .track_focus(&self.page_focus)
                 .flex_1()
-                .h_full()
-                .min_w_0()
+                .min_h_0()
+                .w_full()
                 .flex()
                 .flex_col()
-                .border_l_1()
-                .border_color(theme.sidebar_border)
-                .bg(theme.surface)
-                .children(right_window_controls.map(|controls| {
-                    self.render_settings_drag_region("settings-skills-titlebar", cx)
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .child(controls)
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .child(self.render_skills_settings(cx)),
-                );
+                .child(self.render_skills_settings(cx));
         }
         // The Monthly and Projects list views own their own scrolling, so
         // their pages fill the viewport instead of riding the shared scroll
@@ -344,13 +185,18 @@ impl Launcher {
                 self.usage_view,
                 UsageViewMode::Monthly | UsageViewMode::Projects
             );
-        // The titlebar strip is transparent; once content slides under it, a
-        // hairline marks the boundary so the clip edge reads as a header
-        // rather than a glitch.
-        let content_scrolled = !fills_viewport && self.settings_scroll.offset().y < px(-1.0);
+        // Each page body keeps its own top margin (6px on Usage, 12px on Quota,
+        // 15px on settings forms); top padding normalizes them all to a uniform
+        // 20px inset beneath the floating card's top border.
+        let top_padding = match page {
+            AppPage::Usage => px(14.0),
+            AppPage::Quota => px(8.0),
+            _ => px(5.0),
+        };
 
         let inner = div()
             .w_full()
+            .pt(top_padding)
             .when(page != AppPage::Quota, |el| {
                 el.max_w(px(if page == AppPage::Usage {
                     SETTINGS_USAGE_MAX_WIDTH
@@ -362,24 +208,6 @@ impl Launcher {
             .when(fills_viewport, |element| {
                 element.h_full().min_h_0().flex().flex_col()
             })
-            .child(
-                div()
-                    .pt(px(2.0))
-                    .flex_none()
-                    .text_size(sp(18.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text)
-                    .child(match page {
-                        AppPage::General => tr!("settings.general"),
-                        AppPage::Providers => tr!("settings.providers"),
-                        AppPage::Skills => tr!("settings.skills"),
-                        AppPage::Usage => tr!("settings.usage"),
-                        AppPage::Quota => tr!("settings.quota"),
-                        AppPage::Daemon => tr!("settings.daemon"),
-                        AppPage::ComputerUse => tr!("settings.computer_use"),
-                        AppPage::Appearance => tr!("settings.appearance"),
-                    }),
-            )
             .child(match page {
                 AppPage::General => self.render_general_settings(cx),
                 AppPage::Providers => self.render_providers_settings(cx),
@@ -392,59 +220,33 @@ impl Launcher {
             });
 
         div()
+            .track_focus(&self.page_focus)
             .flex_1()
-            .h_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .border_l_1()
-            .border_color(theme.sidebar_border)
-            .bg(theme.surface)
+            .min_h_0()
+            .w_full()
+            .relative()
             .child(
                 div()
-                    .h(px(48.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .child(if page.is_dashboard() && !self.sidebar_visible {
-                        self.render_sidebar_titlebar(window, cx).flex_1()
-                    } else {
-                        self.render_settings_drag_region("settings-content-titlebar", cx)
-                            .flex_1()
-                    })
-                    .children(right_window_controls)
-                    .when(content_scrolled, |element| {
-                        element.border_b_1().border_color(theme.border)
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .child(
-                        div()
-                            .id("settings-content-scroll")
-                            .size_full()
-                            .when(!fills_viewport, |element| {
-                                element
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.settings_scroll)
-                                    .pb(px(48.0))
-                            })
-                            .when(fills_viewport, |element| {
-                                element.min_h_0().flex().flex_col()
-                            })
-                            .px(px(32.0))
-                            .child(inner),
-                    )
+                    .id("settings-content-scroll")
+                    .size_full()
                     .when(!fills_viewport, |element| {
-                        element.child(scrollbar::vertical(
-                            &self.settings_scroll,
-                            &self.settings_scrollbar,
-                        ))
-                    }),
+                        element
+                            .overflow_y_scroll()
+                            .track_scroll(&self.settings_scroll)
+                            .pb(px(48.0))
+                    })
+                    .when(fills_viewport, |element| {
+                        element.min_h_0().flex().flex_col()
+                    })
+                    .px(px(32.0))
+                    .child(inner),
             )
+            .when(!fills_viewport, |element| {
+                element.child(scrollbar::vertical(
+                    &self.settings_scroll,
+                    &self.settings_scrollbar,
+                ))
+            })
     }
 
     fn render_general_settings(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -468,11 +270,13 @@ impl Launcher {
                     .w_full()
                     .px(px(20.0))
                     .py(px(14.0))
-                    .rounded(px(13.0))
+                    .rounded(tokens::radius::lg())
+                    .border_1()
+                    .border_color(theme.border)
                     .bg(theme.raised)
                     .child(
                         div()
-                            .text_size(sp(13.5))
+                            .text_size(tokens::font::headline())
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text)
                             .child(tr!("settings.local_by_default")),
@@ -480,7 +284,7 @@ impl Launcher {
                     .child(
                         div()
                             .mt(px(5.0))
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
                             .line_height(sp(18.0))
                             .text_color(theme.text_secondary)
                             .child(tr!("settings.local_by_default_description")),
@@ -493,7 +297,9 @@ impl Launcher {
                     .min_h(px(60.0))
                     .px(px(20.0))
                     .py(px(12.0))
-                    .rounded(px(13.0))
+                    .rounded(tokens::radius::lg())
+                    .border_1()
+                    .border_color(theme.border)
                     .bg(theme.raised)
                     .flex()
                     .items_center()
@@ -504,7 +310,7 @@ impl Launcher {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(sp(13.5))
+                                    .text_size(tokens::font::headline())
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text)
                                     .child(tr!("settings.share_anonymous_usage_data")),
@@ -512,7 +318,7 @@ impl Launcher {
                             .child(
                                 div()
                                     .mt(px(5.0))
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
                                     .line_height(sp(18.0))
                                     .text_color(theme.text_secondary)
                                     .child(tr!("settings.share_anonymous_usage_data_description")),
@@ -527,7 +333,9 @@ impl Launcher {
                     .min_h(px(60.0))
                     .px(px(20.0))
                     .py(px(12.0))
-                    .rounded(px(13.0))
+                    .rounded(tokens::radius::lg())
+                    .border_1()
+                    .border_color(theme.border)
                     .bg(theme.raised)
                     .flex()
                     .items_center()
@@ -538,7 +346,7 @@ impl Launcher {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(sp(13.5))
+                                    .text_size(tokens::font::headline())
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text)
                                     .child(tr!("settings.render_math")),
@@ -546,7 +354,7 @@ impl Launcher {
                             .child(
                                 div()
                                     .mt(px(5.0))
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
                                     .line_height(sp(18.0))
                                     .text_color(theme.text_secondary)
                                     .child(tr!("settings.render_math_description")),
@@ -581,7 +389,9 @@ impl Launcher {
                         .min_h(px(60.0))
                         .px(px(20.0))
                         .py(px(12.0))
-                        .rounded(px(13.0))
+                        .rounded(tokens::radius::lg())
+                        .border_1()
+                        .border_color(theme.border)
                         .bg(theme.raised)
                         .flex()
                         .items_center()
@@ -592,7 +402,7 @@ impl Launcher {
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .text_size(sp(13.5))
+                                        .text_size(tokens::font::headline())
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.text)
                                         .child(tr!("settings.automatic_updates")),
@@ -600,7 +410,7 @@ impl Launcher {
                                 .child(
                                     div()
                                         .mt(px(5.0))
-                                        .text_size(sp(12.5))
+                                        .text_size(tokens::font::subhead())
                                         .line_height(sp(18.0))
                                         .text_color(theme.text_secondary)
                                         .child(tr!("settings.automatic_updates_description")),
@@ -638,11 +448,13 @@ impl Launcher {
                 .w_full()
                 .px(px(20.0))
                 .py(px(16.0))
-                .rounded(px(13.0))
+                .rounded(tokens::radius::lg())
+                .border_1()
+                .border_color(theme.border)
                 .bg(theme.raised)
                 .child(
                     div()
-                        .text_size(sp(13.5))
+                        .text_size(tokens::font::headline())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text)
                         .child(tr!("daemon.external_title")),
@@ -650,7 +462,7 @@ impl Launcher {
                 .child(
                     div()
                         .mt(px(5.0))
-                        .text_size(sp(12.5))
+                        .text_size(tokens::font::subhead())
                         .line_height(sp(18.0))
                         .text_color(theme.text_secondary)
                         .child(tr!("daemon.external_description")),
@@ -675,211 +487,120 @@ impl Launcher {
         );
 
         let apply_disabled = pending || !fields_dirty;
-        let apply_button = div()
-            .id("apply-daemon-settings")
-            .tab_index(0)
-            .h(px(29.0))
-            .px(px(11.0))
-            .rounded(px(7.0))
-            .border_1()
-            .border_color(theme.border_strong)
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_default()
-            .text_size(sp(12.5))
-            .text_color(theme.text_secondary)
-            .opacity(if apply_disabled { 0.55 } else { 1.0 })
-            .focus_visible(|style| style.border_color(theme.accent))
-            .when(!apply_disabled, |element| {
-                element
-                    .hover(|element| element.bg(theme.overlay))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.apply_daemon_exposure_fields(cx);
-                    }))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if !event.keystroke.modifiers.modified()
-                            && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                        {
-                            this.apply_daemon_exposure_fields(cx);
-                            cx.stop_propagation();
-                        }
-                    }))
+        let apply_button = button(
+            "apply-daemon-settings",
+            ButtonVariant::Secondary,
+            ButtonSize::Md,
+            apply_disabled,
+            &theme,
+        )
+        .when(!apply_disabled, |element| {
+            element.on_activation(cx, |this, _, cx| {
+                this.apply_daemon_exposure_fields(cx);
             })
-            .child(if pending {
-                tr!("daemon.restarting")
-            } else {
-                tr!("daemon.apply")
-            });
+        })
+        .child(if pending {
+            tr!("daemon.restarting")
+        } else {
+            tr!("daemon.apply")
+        });
 
         let copy_url_feedback_id = "daemon-url";
         let url_copied = self.control_was_copied(copy_url_feedback_id);
         let copy_url = websocket_url.clone();
-        let copy_url_button = div()
-            .id("copy-daemon-url")
-            .tab_index(0)
-            .h(px(27.0))
-            .px(px(9.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(theme.border_strong)
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .cursor_default()
-            .text_size(sp(12.5))
-            .text_color(theme.text_secondary)
-            .focus_visible(|style| style.border_color(theme.accent))
-            .hover(|element| element.bg(theme.overlay))
-            .child(icon(
-                if url_copied {
-                    "icons/check.svg"
-                } else {
-                    "icons/copy.svg"
-                },
-                11.0,
-                theme.text_tertiary,
-            ))
-            .child(if url_copied {
-                tr!("common.copied")
+        let copy_url_button = button(
+            "copy-daemon-url",
+            ButtonVariant::Secondary,
+            ButtonSize::Md,
+            false,
+            &theme,
+        )
+        .child(icon(
+            if url_copied {
+                "icons/check.svg"
             } else {
-                tr!("common.copy")
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                this.show_control_copied(copy_url_feedback_id, cx);
-            }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if !event.keystroke.modifiers.modified()
-                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                {
-                    cx.write_to_clipboard(ClipboardItem::new_string(websocket_url.clone()));
-                    this.show_control_copied(copy_url_feedback_id, cx);
-                    cx.stop_propagation();
-                }
-            }));
+                "icons/copy.svg"
+            },
+            tokens::size::ICON_SM,
+            theme.text_tertiary,
+        ))
+        .child(if url_copied {
+            tr!("common.copied")
+        } else {
+            tr!("common.copy")
+        })
+        .on_activation(cx, move |this, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+            this.show_control_copied(copy_url_feedback_id, cx);
+        });
 
         let copy_token_feedback_id = "daemon-token";
         let token_copied = self.control_was_copied(copy_token_feedback_id);
         let click_token = token.clone();
-        let key_token = token.clone();
         let token_revealed = self.daemon_token_revealed;
-        let reveal_token_button = div()
-            .id("reveal-daemon-token")
-            .tab_index(0)
-            .size(px(27.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(theme.border_strong)
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_default()
-            .text_color(theme.text_secondary)
-            .focus_visible(|style| style.border_color(theme.accent))
-            .hover(|element| element.bg(theme.overlay))
-            .active(|element| element.bg(theme.overlay_strong))
-            .child(icon(
-                if token_revealed {
-                    "icons/eye-off.svg"
-                } else {
-                    "icons/eye.svg"
-                },
-                12.0,
-                theme.text_tertiary,
-            ))
-            .tooltip(Tooltip::text(if token_revealed {
-                tr!("daemon.hide_token")
+        let reveal_token_button = outlined_icon_button(
+            "reveal-daemon-token",
+            ButtonSize::Md,
+            false,
+            &theme,
+        )
+        .text_color(theme.text_secondary)
+        .child(icon(
+            if token_revealed {
+                "icons/eye-off.svg"
             } else {
-                tr!("daemon.reveal_token")
-            }))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.daemon_token_revealed = !this.daemon_token_revealed;
-                cx.notify();
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if !event.keystroke.modifiers.modified()
-                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                {
-                    this.daemon_token_revealed = !this.daemon_token_revealed;
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }));
-        let copy_token_button = div()
-            .id("copy-daemon-token")
-            .tab_index(0)
-            .h(px(27.0))
-            .px(px(9.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(theme.border_strong)
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .cursor_default()
-            .text_size(sp(12.5))
-            .text_color(theme.text_secondary)
-            .focus_visible(|style| style.border_color(theme.accent))
-            .hover(|element| element.bg(theme.overlay))
-            .child(icon(
-                if token_copied {
-                    "icons/check.svg"
-                } else {
-                    "icons/copy.svg"
-                },
-                11.0,
-                theme.text_tertiary,
-            ))
-            .child(if token_copied {
-                tr!("common.copied")
+                "icons/eye.svg"
+            },
+            tokens::size::ICON_SM,
+            theme.text_tertiary,
+        ))
+        .tooltip(Tooltip::text(if token_revealed {
+            tr!("daemon.hide_token")
+        } else {
+            tr!("daemon.reveal_token")
+        }))
+        .on_activation(cx, |this, _, cx| {
+            this.daemon_token_revealed = !this.daemon_token_revealed;
+            cx.notify();
+        });
+        let copy_token_button = button(
+            "copy-daemon-token",
+            ButtonVariant::Secondary,
+            ButtonSize::Md,
+            false,
+            &theme,
+        )
+        .child(icon(
+            if token_copied {
+                "icons/check.svg"
             } else {
-                tr!("common.copy")
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(click_token.clone()));
-                this.show_control_copied(copy_token_feedback_id, cx);
-            }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if !event.keystroke.modifiers.modified()
-                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                {
-                    cx.write_to_clipboard(ClipboardItem::new_string(key_token.clone()));
-                    this.show_control_copied(copy_token_feedback_id, cx);
-                    cx.stop_propagation();
-                }
-            }));
+                "icons/copy.svg"
+            },
+            tokens::size::ICON_SM,
+            theme.text_tertiary,
+        ))
+        .child(if token_copied {
+            tr!("common.copied")
+        } else {
+            tr!("common.copy")
+        })
+        .on_activation(cx, move |this, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(click_token.clone()));
+            this.show_control_copied(copy_token_feedback_id, cx);
+        });
 
-        let regenerate_button = div()
-            .id("regenerate-daemon-token")
-            .tab_index(0)
-            .h(px(27.0))
-            .px(px(9.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(theme.border_strong)
-            .flex()
-            .items_center()
-            .cursor_default()
-            .text_size(sp(12.5))
-            .text_color(theme.text_secondary)
-            .opacity(if pending { 0.55 } else { 1.0 })
-            .focus_visible(|style| style.border_color(theme.accent))
-            .when(!pending, |element| {
-                element
-                    .hover(|element| element.bg(theme.overlay))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.regenerate_daemon_token(cx);
-                    }))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if !event.keystroke.modifiers.modified()
-                            && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                        {
-                            this.regenerate_daemon_token(cx);
-                            cx.stop_propagation();
-                        }
-                    }))
+        let regenerate_button = button(
+            "regenerate-daemon-token",
+            ButtonVariant::Secondary,
+            ButtonSize::Md,
+            pending,
+            &theme,
+        )
+        .when(!pending, |element| {
+            element.on_activation(cx, |this, _, cx| {
+                this.regenerate_daemon_token(cx);
             })
+        })
             .child(tr!("daemon.regenerate_token"));
 
         div()
@@ -893,7 +614,9 @@ impl Launcher {
                     .min_h(px(66.0))
                     .px(px(20.0))
                     .py(px(13.0))
-                    .rounded(px(13.0))
+                    .rounded(tokens::radius::lg())
+                    .border_1()
+                    .border_color(theme.border)
                     .bg(theme.raised)
                     .flex()
                     .items_center()
@@ -909,7 +632,7 @@ impl Launcher {
                                     .gap(px(7.0))
                                     .child(
                                         div()
-                                            .text_size(sp(13.5))
+                                            .text_size(tokens::font::headline())
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.text)
                                             .child(tr!("daemon.expose_title")),
@@ -919,7 +642,7 @@ impl Launcher {
                                             .px(px(6.0))
                                             .py(px(2.0))
                                             .rounded_full()
-                                            .text_size(sp(12.5))
+                                            .text_size(tokens::font::subhead())
                                             .text_color(if enabled {
                                                 theme.success
                                             } else {
@@ -940,7 +663,7 @@ impl Launcher {
                                     .mt(px(5.0))
                                     .min_w_0()
                                     .whitespace_normal()
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
                                     .line_height(sp(18.0))
                                     .text_color(theme.text_secondary)
                                     .child(tr!("daemon.expose_description")),
@@ -953,11 +676,13 @@ impl Launcher {
                     div()
                         .px(px(20.0))
                         .py(px(15.0))
-                        .rounded(px(13.0))
+                        .rounded(tokens::radius::lg())
+                        .border_1()
+                        .border_color(theme.border)
                         .bg(theme.raised)
                         .child(
                             div()
-                                .text_size(sp(13.5))
+                                .text_size(tokens::font::headline())
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text)
                                 .child(tr!("daemon.connection_title")),
@@ -967,7 +692,7 @@ impl Launcher {
                                 .mt(px(4.0))
                                 .min_w_0()
                                 .whitespace_normal()
-                                .text_size(sp(12.5))
+                                .text_size(tokens::font::subhead())
                                 .line_height(sp(16.0))
                                 .text_color(theme.text_secondary)
                                 .child(tr!("daemon.connection_description")),
@@ -984,7 +709,7 @@ impl Launcher {
                                         .min_w_0()
                                         .child(
                                             div()
-                                                .text_size(sp(12.5))
+                                                .text_size(tokens::font::subhead())
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.text)
                                                 .child(tr!("daemon.port")),
@@ -993,7 +718,7 @@ impl Launcher {
                                             div()
                                                 .mt(px(3.0))
                                                 .whitespace_normal()
-                                                .text_size(sp(12.5))
+                                                .text_size(tokens::font::subhead())
                                                 .line_height(sp(14.0))
                                                 .text_color(theme.text_tertiary)
                                                 .child(tr!("daemon.port_description")),
@@ -1021,7 +746,7 @@ impl Launcher {
                                         .min_w_0()
                                         .child(
                                             div()
-                                                .text_size(sp(12.5))
+                                                .text_size(tokens::font::subhead())
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.text)
                                                 .child(tr!("daemon.allowed_origins")),
@@ -1030,7 +755,7 @@ impl Launcher {
                                             div()
                                                 .mt(px(3.0))
                                                 .whitespace_normal()
-                                                .text_size(sp(12.5))
+                                                .text_size(tokens::font::subhead())
                                                 .line_height(sp(14.0))
                                                 .text_color(theme.text_tertiary)
                                                 .child(tr!("daemon.allowed_origins_description")),
@@ -1055,11 +780,13 @@ impl Launcher {
                     div()
                         .px(px(20.0))
                         .py(px(15.0))
-                        .rounded(px(13.0))
+                        .rounded(tokens::radius::lg())
+                        .border_1()
+                        .border_color(theme.border)
                         .bg(theme.raised)
                         .child(
                             div()
-                                .text_size(sp(13.5))
+                                .text_size(tokens::font::headline())
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text)
                                 .child(tr!("daemon.credentials_title")),
@@ -1069,7 +796,7 @@ impl Launcher {
                                 .mt(px(4.0))
                                 .min_w_0()
                                 .whitespace_normal()
-                                .text_size(sp(12.5))
+                                .text_size(tokens::font::subhead())
                                 .line_height(sp(16.0))
                                 .text_color(theme.text_secondary)
                                 .child(tr!("daemon.credentials_description")),
@@ -1085,7 +812,7 @@ impl Launcher {
                                     div()
                                         .w(px(80.0))
                                         .flex_none()
-                                        .text_size(sp(12.5))
+                                        .text_size(tokens::font::subhead())
                                         .text_color(theme.text_tertiary)
                                         .child(tr!("daemon.websocket_url")),
                                 )
@@ -1095,7 +822,7 @@ impl Launcher {
                                         .min_w_0()
                                         .truncate()
                                         .font_family(".SystemUIFontMonospaced")
-                                        .text_size(sp(12.5))
+                                        .text_size(tokens::font::subhead())
                                         .text_color(theme.text)
                                         .child(SharedString::from(format!(
                                             "ws://{}:{port}",
@@ -1116,7 +843,7 @@ impl Launcher {
                                     div()
                                         .w(px(80.0))
                                         .flex_none()
-                                        .text_size(sp(12.5))
+                                        .text_size(tokens::font::subhead())
                                         .text_color(theme.text_tertiary)
                                         .child(tr!("daemon.token")),
                                 )
@@ -1126,7 +853,7 @@ impl Launcher {
                                         .min_w_0()
                                         .truncate()
                                         .font_family(".SystemUIFontMonospaced")
-                                        .text_size(sp(12.5))
+                                        .text_size(tokens::font::subhead())
                                         .text_color(theme.text)
                                         .child(SharedString::from(if token_revealed {
                                             token.clone()
@@ -1143,7 +870,7 @@ impl Launcher {
                                 .mt(px(7.0))
                                 .px(px(10.0))
                                 .py(px(8.0))
-                                .rounded(px(8.0))
+                                .rounded(tokens::radius::sm())
                                 .bg(theme.inset)
                                 .w_full()
                                 .min_w_0()
@@ -1155,7 +882,7 @@ impl Launcher {
                                         .flex_1()
                                         .min_w_0()
                                         .whitespace_normal()
-                                        .text_size(sp(12.5))
+                                        .text_size(tokens::font::subhead())
                                         .line_height(sp(15.0))
                                         .text_color(theme.text_secondary)
                                         .child(tr!("daemon.security_warning")),
@@ -1432,8 +1159,10 @@ impl Launcher {
             .w_full()
             .flex()
             .flex_col()
-            .rounded(px(13.0))
+            .rounded(tokens::radius::lg())
             .overflow_hidden()
+            .border_1()
+            .border_color(theme.border)
             .bg(theme.raised)
             .child(
                 div()
@@ -1450,7 +1179,7 @@ impl Launcher {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(sp(13.5))
+                                    .text_size(tokens::font::headline())
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text)
                                     .child(tr!("settings.theme")),
@@ -1458,7 +1187,7 @@ impl Launcher {
                             .child(
                                 div()
                                     .mt(px(5.0))
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
                                     .line_height(sp(18.0))
                                     .text_color(theme.text_secondary)
                                     .child(tr!("settings.theme_description")),
@@ -1482,7 +1211,7 @@ impl Launcher {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(sp(13.5))
+                                    .text_size(tokens::font::headline())
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text)
                                     .child(tr!("language.title")),
@@ -1490,7 +1219,7 @@ impl Launcher {
                             .child(
                                 div()
                                     .mt(px(5.0))
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
                                     .line_height(sp(18.0))
                                     .text_color(theme.text_secondary)
                                     .child(tr!("language.description")),
@@ -1514,7 +1243,7 @@ impl Launcher {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(sp(13.5))
+                                    .text_size(tokens::font::headline())
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text)
                                     .child(tr!("settings.ui_font_size")),
@@ -1522,7 +1251,7 @@ impl Launcher {
                             .child(
                                 div()
                                     .mt(px(5.0))
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
                                     .line_height(sp(18.0))
                                     .text_color(theme.text_secondary)
                                     .child(tr!("settings.ui_font_size_description")),
@@ -1546,7 +1275,7 @@ impl Launcher {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(sp(13.5))
+                                    .text_size(tokens::font::headline())
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text)
                                     .child(tr!("settings.code_font_size")),
@@ -1554,7 +1283,7 @@ impl Launcher {
                             .child(
                                 div()
                                     .mt(px(5.0))
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
                                     .line_height(sp(18.0))
                                     .text_color(theme.text_secondary)
                                     .child(tr!("settings.code_font_size_description")),
@@ -1631,14 +1360,14 @@ impl Launcher {
             .focus_visible(|style| style.border_color(theme.accent))
             .h(px(28.0))
             .px(px(11.0))
-            .rounded(px(7.0))
+            .rounded(tokens::radius::sm())
             .border_1()
             .border_color(theme.border_strong)
             .flex()
             .items_center()
             .gap(px(6.0))
-            .cursor_default()
-            .text_size(sp(12.5))
+            .cursor_pointer()
+            .text_size(tokens::font::subhead())
             .text_color(theme.text_secondary)
             .opacity(if checking { 0.6 } else { 1.0 })
             .hover(|element| element.bg(theme.overlay))
@@ -1727,10 +1456,9 @@ impl Launcher {
                 theme,
             )
             .tab_index(0)
-            .focus_visible(|style| style.border_1().border_color(theme.accent))
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_activation(cx, move |this, window, cx| {
                 this.toggle_provider_expanded(kind, window, cx);
-            }));
+            });
 
             let header = div()
                 .flex()
@@ -1742,7 +1470,7 @@ impl Launcher {
                         .w(px(30.0))
                         .h(px(30.0))
                         .flex_none()
-                        .rounded(px(7.0))
+                        .rounded(tokens::radius::sm())
                         .bg(theme.overlay)
                         .flex()
                         .items_center()
@@ -1776,7 +1504,7 @@ impl Launcher {
                                 .gap(px(7.0))
                                 .child(
                                     div()
-                                        .text_size(sp(12.5))
+                                        .text_size(tokens::font::subhead())
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if installed {
                                             theme.text
@@ -1789,7 +1517,7 @@ impl Launcher {
                                     element.child(
                                         div()
                                             .font_family(crate::md::render::MONO_FAMILY)
-                                            .text_size(sp(12.5))
+                                            .text_size(tokens::font::subhead())
                                             .text_color(theme.text_tertiary)
                                             .child(SharedString::from(format!("v{version}"))),
                                     )
@@ -1798,7 +1526,7 @@ impl Launcher {
                         .child(
                             div()
                                 .mt(px(3.0))
-                                .text_size(sp(12.5))
+                                .text_size(tokens::font::subhead())
                                 .text_color(theme.text_tertiary)
                                 .child(detail),
                         ),
@@ -1826,7 +1554,9 @@ impl Launcher {
             .w_full()
             .px(px(20.0))
             .py(px(14.0))
-            .rounded(px(13.0))
+            .rounded(tokens::radius::lg())
+            .border_1()
+            .border_color(theme.border)
             .bg(theme.raised)
             .child(
                 div()
@@ -1839,7 +1569,7 @@ impl Launcher {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(sp(13.5))
+                                    .text_size(tokens::font::headline())
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text)
                                     .child(tr!("providers.coding_agents")),
@@ -1847,7 +1577,7 @@ impl Launcher {
                             .child(
                                 div()
                                     .mt(px(5.0))
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
                                     .line_height(sp(18.0))
                                     .text_color(theme.text_secondary)
                                     .child(tr!("providers.description")),
@@ -1864,7 +1594,7 @@ impl Launcher {
                             .when_some(checked_label, |element, label| {
                                 element.child(
                                     div()
-                                        .text_size(sp(12.5))
+                                        .text_size(tokens::font::subhead())
                                         .text_color(theme.text_ghost)
                                         .child(SharedString::from(label)),
                                 )
@@ -1906,14 +1636,14 @@ impl Launcher {
             .focus_visible(|style| style.border_color(theme.accent))
             .h(px(29.0))
             .px(px(10.0))
-            .rounded(px(7.0))
+            .rounded(tokens::radius::sm())
             .border_1()
             .border_color(theme.border_strong)
             .flex()
             .flex_none()
             .items_center()
-            .cursor_default()
-            .text_size(sp(12.5))
+            .cursor_pointer()
+            .text_size(tokens::font::subhead())
             .text_color(theme.text_secondary)
             .hover(|element| element.bg(theme.overlay))
             .child(tr!("common.reset"))
@@ -1931,14 +1661,14 @@ impl Launcher {
             .gap(px(5.0))
             .child(
                 div()
-                    .text_size(sp(12.5))
+                    .text_size(tokens::font::subhead())
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.text)
                     .child(tr!("providers.binary_path")),
             )
             .child(
                 div()
-                    .text_size(sp(12.5))
+                    .text_size(tokens::font::subhead())
                     .line_height(sp(15.0))
                     .text_color(theme.text_tertiary)
                     .child(SharedString::from(tr!(
@@ -1964,7 +1694,7 @@ impl Launcher {
             )
             .child(
                 div()
-                    .text_size(sp(12.5))
+                    .text_size(tokens::font::subhead())
                     .text_color(theme.text_ghost)
                     .child(SharedString::from(caption)),
             )
@@ -2094,7 +1824,7 @@ impl Launcher {
             allowed_apps = allowed_apps.child(
                 div()
                     .py(px(12.0))
-                    .text_size(sp(12.5))
+                    .text_size(tokens::font::subhead())
                     .text_color(theme.text_tertiary)
                     .child(tr!("computer_use.no_always_allowed_apps")),
             );
@@ -2117,9 +1847,9 @@ impl Launcher {
                                 .w(px(32.0))
                                 .h(px(32.0))
                                 .flex_none()
-                                .rounded(px(7.0))
+                                .rounded(tokens::radius::sm())
                                 .when_some(app_icon, |element, app_icon| {
-                                    element.child(img(app_icon).size_full().rounded(px(7.0)))
+                                    element.child(img(app_icon).size_full().rounded(tokens::radius::sm()))
                                 }),
                         )
                         .child(
@@ -2128,7 +1858,7 @@ impl Launcher {
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .text_size(sp(12.5))
+                                        .text_size(tokens::font::subhead())
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.text)
                                         .child(SharedString::from(grant.app_name.clone())),
@@ -2136,30 +1866,24 @@ impl Launcher {
                                 .child(
                                     div()
                                         .mt(px(2.0))
-                                        .text_size(sp(12.5))
+                                        .text_size(tokens::font::subhead())
                                         .text_color(theme.text_tertiary)
                                         .truncate()
                                         .child(SharedString::from(grant.bundle_id.clone())),
                                 ),
                         )
                         .child(
-                            div()
-                                .id(SharedString::from(format!("revoke-computer-app-{key}")))
-                                .h(px(25.0))
-                                .px(px(9.0))
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(theme.border_strong)
-                                .flex()
-                                .items_center()
-                                .cursor_default()
-                                .text_size(sp(12.5))
-                                .text_color(theme.text_secondary)
-                                .hover(|element| element.bg(theme.overlay).text_color(theme.danger))
-                                .child(tr!("common.revoke"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.revoke_computer_app(&key, cx);
-                                })),
+                            button(
+                                SharedString::from(format!("revoke-computer-app-{key}")),
+                                ButtonVariant::Destructive,
+                                ButtonSize::Md,
+                                false,
+                                &theme,
+                            )
+                            .child(tr!("common.revoke"))
+                            .on_activation(cx, move |this, _, cx| {
+                                this.revoke_computer_app(&key, cx);
+                            }),
                         ),
                 );
             }
@@ -2175,7 +1899,9 @@ impl Launcher {
                 div()
                     .px(px(20.0))
                     .py(px(14.0))
-                    .rounded(px(13.0))
+                    .rounded(tokens::radius::lg())
+                    .border_1()
+                    .border_color(theme.border)
                     .bg(theme.raised)
                     .flex()
                     .items_center()
@@ -2186,7 +1912,7 @@ impl Launcher {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(sp(13.5))
+                                    .text_size(tokens::font::headline())
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text)
                                     .child(tr!("computer_use.allow_apps")),
@@ -2194,7 +1920,7 @@ impl Launcher {
                             .child(
                                 div()
                                     .mt(px(5.0))
-                                    .text_size(sp(12.5))
+                                    .text_size(tokens::font::subhead())
                                     .line_height(sp(18.0))
                                     .text_color(theme.text_secondary)
                                     .child(tr!("computer_use.availability")),
@@ -2214,11 +1940,13 @@ impl Launcher {
                     div()
                         .px(px(20.0))
                         .py(px(14.0))
-                        .rounded(px(13.0))
+                        .rounded(tokens::radius::lg())
+                        .border_1()
+                        .border_color(theme.border)
                         .bg(theme.raised)
                         .child(
                             div()
-                                .text_size(sp(13.5))
+                                .text_size(tokens::font::headline())
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text)
                                 .child(tr!("computer_use.macos_access")),
@@ -2226,7 +1954,7 @@ impl Launcher {
                         .child(
                             div()
                                 .mt(px(4.0))
-                                .text_size(sp(12.5))
+                                .text_size(tokens::font::subhead())
                                 .text_color(theme.text_secondary)
                                 .child(SharedString::from(tr!(
                                     "computer_use.helper_access",
@@ -2255,14 +1983,14 @@ impl Launcher {
                                     .id("recheck-computer-permissions")
                                     .h(px(28.0))
                                     .px(px(11.0))
-                                    .rounded(px(7.0))
+                                    .rounded(tokens::radius::sm())
                                     .border_1()
                                     .border_color(theme.border_strong)
                                     .text_color(theme.text_secondary)
                                     .flex()
                                     .items_center()
-                                    .cursor_default()
-                                    .text_size(sp(12.5))
+                                    .cursor_pointer()
+                                    .text_size(tokens::font::subhead())
                                     .opacity(if pending { 0.6 } else { 1.0 })
                                     .child(if pending {
                                         tr!("common.checking")
@@ -2281,11 +2009,13 @@ impl Launcher {
                     div()
                         .px(px(20.0))
                         .py(px(14.0))
-                        .rounded(px(13.0))
+                        .rounded(tokens::radius::lg())
+                        .border_1()
+                        .border_color(theme.border)
                         .bg(theme.raised)
                         .child(
                             div()
-                                .text_size(sp(13.5))
+                                .text_size(tokens::font::headline())
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text)
                                 .child(tr!("computer_use.desktop_access")),
@@ -2293,7 +2023,7 @@ impl Launcher {
                         .child(
                             div()
                                 .mt(px(5.0))
-                                .text_size(sp(12.5))
+                                .text_size(tokens::font::subhead())
                                 .line_height(sp(18.0))
                                 .text_color(theme.text_secondary)
                                 .child(if cfg!(target_os = "windows") {
@@ -2308,11 +2038,13 @@ impl Launcher {
                 div()
                     .px(px(20.0))
                     .py(px(14.0))
-                    .rounded(px(13.0))
+                    .rounded(tokens::radius::lg())
+                    .border_1()
+                    .border_color(theme.border)
                     .bg(theme.raised)
                     .child(
                         div()
-                            .text_size(sp(13.5))
+                            .text_size(tokens::font::headline())
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text)
                             .child(tr!("computer_use.always_allowed_apps")),
@@ -2320,7 +2052,7 @@ impl Launcher {
                     .child(
                         div()
                             .mt(px(4.0))
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
                             .text_color(theme.text_secondary)
                             .child(tr!("computer_use.always_allowed_apps_description")),
                     )
@@ -2417,47 +2149,6 @@ impl Launcher {
         None
     }
 
-    fn render_settings_drag_region(
-        &self,
-        id: &'static str,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let region = div().id(id);
-        // Windows drags from the hit test rather than a mouse-move handler.
-        #[cfg(target_os = "windows")]
-        let region = region.window_control_area(gpui::WindowControlArea::Drag);
-
-        region
-            .h(px(48.0))
-            .flex_none()
-            .on_click(|event, window, _| {
-                if event.click_count() == 2 {
-                    crate::platform::titlebar_double_click(window);
-                }
-            })
-            .on_mouse_down_out(cx.listener(|this, _, _, _| {
-                this.header_drag_armed = false;
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.header_drag_armed = true;
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.header_drag_armed = false;
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, _, window, _| {
-                if this.header_drag_armed {
-                    this.header_drag_armed = false;
-                    crate::platform::start_window_move(window);
-                }
-            }))
-    }
-
     fn set_theme_preference(
         &mut self,
         preference: ThemePreference,
@@ -2500,9 +2191,6 @@ impl Launcher {
         });
         self.project_search.update(cx, |input, cx| {
             input.set_placeholder(tr!("input.search_projects"), cx)
-        });
-        self.settings_search.update(cx, |input, cx| {
-            input.set_placeholder(tr!("settings.search"), cx)
         });
         self.skills_search.update(cx, |input, cx| {
             input.set_placeholder(tr!("skills.search"), cx)
@@ -2585,35 +2273,23 @@ fn permission_status_row(
     let status = if granted {
         div()
             .id(id)
-            .h(px(25.0))
+            .h(tokens::size::control_md())
             .px(px(4.0))
-            .rounded(px(6.0))
+            .rounded(tokens::radius::sm())
             .flex()
             .items_center()
             .gap(px(5.0))
-            .cursor_default()
-            .text_size(sp(12.5))
+            .text_size(tokens::font::subhead())
+            .font_weight(FontWeight::MEDIUM)
             .text_color(theme.success)
-            .child(icon("icons/check.svg", 12.0, theme.success))
+            .child(icon("icons/check.svg", tokens::size::ICON_SM, theme.success))
             .child(tr!("computer_use.access_granted"))
     } else {
-        div()
-            .id(id)
-            .h(px(25.0))
-            .px(px(9.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(theme.border_strong)
-            .flex()
-            .items_center()
-            .cursor_default()
-            .text_size(sp(12.5))
-            .text_color(theme.text_secondary)
-            .hover(|element| element.bg(theme.overlay).text_color(theme.text))
+        button(id, ButtonVariant::Secondary, ButtonSize::Md, false, &theme)
             .child(tr!("computer_use.grant_access"))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_activation(cx, move |this, _, cx| {
                 this.request_computer_permissions(true, cx);
-            }))
+            })
     };
 
     div()
@@ -2630,7 +2306,7 @@ fn permission_status_row(
                 .min_w_0()
                 .child(
                     div()
-                        .text_size(sp(12.5))
+                        .text_size(tokens::font::subhead())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text)
                         .child(name),
@@ -2638,7 +2314,7 @@ fn permission_status_row(
                 .child(
                     div()
                         .mt(px(2.0))
-                        .text_size(sp(12.5))
+                        .text_size(tokens::font::subhead())
                         .text_color(theme.text_tertiary)
                         .child(description),
                 ),

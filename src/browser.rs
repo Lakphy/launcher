@@ -259,6 +259,28 @@ mod host {
         pub fn new(webview: wry::WebView, on_responder_change: Box<dyn Fn(bool)>) -> Self {
             let wk: Retained<WKWebView> = Retained::into_super(webview.webview());
             lower_below_scene_overlay(&wk);
+            // Clip the native webview's bottom corners concentrically with the
+            // floating right-panel card so pages never poke past the card edge.
+            wk.setWantsLayer(true);
+            if let Some(layer) = wk.layer() {
+                let inner_radius = crate::ui::tokens::radius::concentric(
+                    crate::ui::tokens::radius::LG,
+                    1.0,
+                ) as f64;
+                // `objc2-quartz-core`'s typed `setCornerRadius` is gated on
+                // `objc2-core-foundation`; send the selector directly with
+                // 64-bit `CGFloat` (`f64`).
+                let _: () = unsafe { msg_send![&*layer, setCornerRadius: inner_radius] };
+                layer.setMasksToBounds(true);
+                let bottom_corners = if wk.isFlipped() {
+                    objc2_quartz_core::CACornerMask::LayerMinXMaxYCorner
+                        | objc2_quartz_core::CACornerMask::LayerMaxXMaxYCorner
+                } else {
+                    objc2_quartz_core::CACornerMask::LayerMinXMinYCorner
+                        | objc2_quartz_core::CACornerMask::LayerMaxXMinYCorner
+                };
+                layer.setMaskedCorners(bottom_corners);
+            }
             let responder_observer = wk
                 .window()
                 .map(|window| ResponderObserver::new(window, on_responder_change));
@@ -1988,15 +2010,17 @@ impl BrowserView {
         let base = div()
             .id(id)
             .size(px(26.0))
-            .rounded(px(6.0))
+            .rounded(crate::ui::tokens::radius::sm())
             .flex_none()
             .flex()
             .items_center()
-            .justify_center()
-            .cursor_default();
+            .justify_center();
         if !enabled {
-            return base.child(icon(icon_path, 14.0, theme.text_ghost));
+            return base
+                .cursor_default()
+                .child(icon(icon_path, 14.0, theme.text_ghost));
         }
+        let base = base.cursor_pointer();
         base.hover(|element| element.bg(theme.overlay))
             .active(|element| element.bg(theme.overlay_strong))
             .child(icon(icon_path, 14.0, theme.text_secondary))
@@ -2127,7 +2151,7 @@ impl BrowserView {
             .child(
                 div()
                     .mt(px(14.0))
-                    .text_size(sp(13.0))
+                    .text_size(crate::ui::tokens::font::body())
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme.text)
                     .child(tr!("browser.browse_web")),
@@ -2137,7 +2161,7 @@ impl BrowserView {
                     .mt(px(6.0))
                     .max_w(px(310.0))
                     .text_center()
-                    .text_size(sp(12.5))
+                    .text_size(crate::ui::tokens::font::subhead())
                     .line_height(sp(17.0))
                     .text_color(theme.text_tertiary)
                     .whitespace_normal()
@@ -2162,7 +2186,7 @@ impl BrowserView {
             .child(
                 div()
                     .mt(px(14.0))
-                    .text_size(sp(13.0))
+                    .text_size(crate::ui::tokens::font::body())
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme.text)
                     .child(tr!("browser.unavailable")),
@@ -2172,7 +2196,7 @@ impl BrowserView {
                     .mt(px(6.0))
                     .max_w(px(340.0))
                     .text_center()
-                    .text_size(sp(12.5))
+                    .text_size(crate::ui::tokens::font::subhead())
                     .line_height(sp(17.0))
                     .text_color(theme.text_tertiary)
                     .whitespace_normal()
@@ -2283,6 +2307,10 @@ impl BrowserView {
             .flex_1()
             .min_h_0()
             .relative()
+            .rounded_b(px(crate::ui::tokens::radius::concentric(
+                crate::ui::tokens::radius::LG,
+                1.0,
+            )))
             .bg(theme.surface)
             .child(
                 canvas(

@@ -265,20 +265,19 @@ impl Launcher {
                         .id("transcript-scroll-to-bottom")
                         .track_focus(&focus)
                         .tab_index(0)
-                        .size(px(32.0))
+                        .size(px(34.0))
                         .rounded_full()
                         .border_1()
                         .border_color(theme.border_strong)
-                        .bg(theme.composer)
-                        .shadow_xs()
+                        .bg(theme.raised)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor_default()
+                        .cursor_pointer()
                         .focus_visible(|style| style.border_color(theme.accent))
-                        .hover(|style| style.bg(theme.raised))
+                        .hover(|style| style.bg(theme.composer))
                         .active(|style| style.bg(theme.overlay_strong))
-                        .child(icon("icons/arrow-down.svg", 16.0, theme.text))
+                        .child(icon("icons/arrow-down.svg", tokens::size::ICON_MD, theme.text))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.scroll_transcript_to_bottom(cx);
                             cx.stop_propagation();
@@ -607,11 +606,10 @@ impl Render for ConversationNavigationRail {
                 .w(px(320.0))
                 .max_h(px(preview_height))
                 .overflow_hidden()
-                .rounded(px(14.0))
+                .rounded(tokens::radius::lg())
                 .border_1()
                 .border_color(theme.border_strong)
                 .bg(theme.raised)
-                .shadow_lg()
                 .px(px(15.0))
                 .py(px(12.0))
                 .flex()
@@ -621,7 +619,7 @@ impl Render for ConversationNavigationRail {
                     div()
                         .w_full()
                         .truncate()
-                        .text_size(sp(14.0))
+                        .text_size(tokens::font::headline())
                         .line_height(sp(20.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text)
@@ -634,7 +632,7 @@ impl Render for ConversationNavigationRail {
                             .max_h(px(60.0))
                             .overflow_hidden()
                             .whitespace_normal()
-                            .text_size(sp(13.0))
+                            .text_size(tokens::font::body())
                             .line_height(sp(20.0))
                             .text_color(theme.text_tertiary)
                             .child(SharedString::from(turn.response.clone())),
@@ -709,7 +707,7 @@ impl ConversationNavigationRail {
             .flex_none()
             .flex()
             .items_center()
-            .cursor_default()
+            .cursor_pointer()
             .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
                 if *hovering {
                     this.hovered_turn = Some(message_id);
@@ -733,10 +731,12 @@ impl ConversationNavigationRail {
                     .pl(px(2.0))
                     .flex()
                     .items_center()
-                    .rounded(px(4.0))
+                    .rounded(tokens::radius::xs())
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .track_focus(&focus_handle)
                     .tab_index(turn_index as isize)
-                    .focus_visible(|style| style.border_1().border_color(theme.accent))
+                    .focus_visible(|style| style.border_color(theme.accent))
                     .on_key_down(cx.listener(move |this, event, window, cx| {
                         this.navigation_rail_key_down(message_id, event, window, cx);
                     }))
@@ -909,15 +909,16 @@ impl Launcher {
             .id(SharedString::from(id))
             .track_focus(&focus)
             .tab_index(0)
-            .size(px(20.0))
+            .size(tokens::size::control_xs())
             .flex_none()
-            .rounded(px(5.0))
+            .rounded(tokens::radius::xs())
             .flex()
             .items_center()
             .justify_center()
-            .cursor_default()
+            .cursor_pointer()
             .focus_visible(|button| button.bg(theme.overlay_strong))
-            .hover(|button| button.bg(theme.overlay_strong))
+            .hover(|button| button.bg(theme.overlay))
+            .active(|button| button.bg(theme.overlay_strong))
             .child(icon(
                 "icons/file-bottom-left-arrow.svg",
                 14.0,
@@ -1263,7 +1264,10 @@ impl Launcher {
                                 edit.session_id == action.session_id
                                     && edit.message_id == action.message_id
                             })
-                            .map(|edit| edit.input.clone())
+                            .map(|edit| {
+                                let focused = edit.input.read(cx).is_visually_focused(window, cx);
+                                (edit.input.clone(), focused)
+                            })
                     });
                     let attachment_menus = (0..message.attachments.len())
                         .map(|index| {
@@ -1524,38 +1528,23 @@ impl Launcher {
 
         let review_focus =
             self.transcript_control_focus(format!("changed-files-review-{turn_id}"), cx);
-        let review = div()
-            .id(SharedString::from(format!(
-                "changed-files-review-{turn_id}"
-            )))
-            .track_focus(&review_focus)
-            .tab_index(0)
-            .h(px(28.0))
-            .px(px(10.0))
-            .rounded(px(7.0))
-            .border_1()
-            .border_color(theme.border_strong)
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .cursor_default()
-            .text_size(sp(12.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.text_secondary)
-            .focus_visible(|style| style.border_color(theme.accent))
-            .hover(|style| style.bg(theme.overlay_strong).text_color(theme.text))
-            .active(|style| style.bg(theme.overlay))
-            .child(icon("icons/file-diff.svg", 12.0, theme.text_tertiary))
-            .child(tr_cow!("transcript.review_changes"))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_turn_diff(turn_id, cx);
-            }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.open_turn_diff(turn_id, cx);
-                    cx.stop_propagation();
-                }
-            }));
+        let review = button(
+            SharedString::from(format!("changed-files-review-{turn_id}")),
+            ButtonVariant::Secondary,
+            ButtonSize::Md,
+            false,
+            &theme,
+        )
+        .track_focus(&review_focus)
+        .child(icon(
+            "icons/file-diff.svg",
+            tokens::size::ICON_SM,
+            theme.text_tertiary,
+        ))
+        .child(tr_cow!("transcript.review_changes"))
+        .on_activation(cx, move |this, _, cx| {
+            this.open_turn_diff(turn_id, cx);
+        });
 
         let title = if files.len() == 1 {
             tr!("transcript.changed_file", count = files.len())
@@ -1566,32 +1555,38 @@ impl Launcher {
             .id(SharedString::from(format!("changed-files-card-{turn_id}")))
             .w_full()
             .min_w_0()
-            .rounded(px(12.0))
+            .rounded(tokens::radius::lg())
             .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.overlay)
+            .border_color(theme.border)
+            .bg(theme.surface)
             .tab_index(0)
             .tab_group()
             .tab_stop(false)
             .overflow_hidden()
             .child(
                 div()
-                    .min_h(px(58.0))
-                    .px(px(12.0))
-                    .py(px(9.0))
+                    .min_h(px(56.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(tokens::space::md())
                     .child(
                         div()
-                            .size(px(36.0))
+                            .size(px(32.0))
                             .flex_none()
-                            .rounded(px(9.0))
-                            .bg(theme.overlay_strong)
+                            .rounded(tokens::radius::sm())
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.inset)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(icon("icons/file-diff.svg", 16.0, theme.text_tertiary)),
+                            .child(icon(
+                                "icons/file-diff.svg",
+                                tokens::size::ICON_MD,
+                                theme.text_tertiary,
+                            )),
                     )
                     .child(
                         div()
@@ -1603,8 +1598,9 @@ impl Launcher {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(sp(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(tokens::font::headline())
+                                    .line_height(tokens::font::headline_line())
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
                                     .child(title),
                             )
@@ -1613,8 +1609,9 @@ impl Launcher {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .text_size(sp(12.5))
-                                    .line_height(sp(14.0))
+                                    .text_size(tokens::font::subhead())
+                                    .line_height(tokens::font::subhead_line())
+                                    .font_weight(FontWeight::MEDIUM)
                                     .child(
                                         div()
                                             .text_color(theme.success)
@@ -1640,11 +1637,11 @@ impl Launcher {
         for file in files.iter().take(visible_count) {
             file_rows = file_rows.child(
                 div()
-                    .h(px(31.0))
-                    .px(px(12.0))
+                    .h(px(34.0))
+                    .px(px(14.0))
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(tokens::space::sm())
                     .child(
                         div()
                             .id(SharedString::from(format!(
@@ -1654,22 +1651,24 @@ impl Launcher {
                             .min_w_0()
                             .flex_1()
                             .truncate()
-                            .text_size(sp(12.5))
-                            .text_color(theme.text_secondary)
+                            .text_size(tokens::font::body())
+                            .text_color(theme.text)
                             .tooltip(Tooltip::text(file.path.clone()))
                             .child(file.path.clone()),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.success)
                             .child(format!("+{}", file.additions)),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .text_size(sp(12.5))
+                            .text_size(tokens::font::subhead())
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.danger)
                             .child(format!("-{}", file.deletions)),
                     ),
@@ -1688,6 +1687,7 @@ impl Launcher {
                     count = files.len() - CHANGED_FILES_PREVIEW_LIMIT
                 )
             };
+            let toggle_bottom_radius = px(tokens::radius::concentric(tokens::radius::LG, 1.0));
             card = card.child(
                 div()
                     .id(SharedString::from(format!(
@@ -1695,20 +1695,21 @@ impl Launcher {
                     )))
                     .track_focus(&toggle_focus)
                     .tab_index(0)
-                    .h(px(34.0))
-                    .px(px(12.0))
+                    .h(px(36.0))
+                    .px(px(14.0))
+                    .rounded_b(toggle_bottom_radius)
                     .border_t_1()
                     .border_color(theme.border)
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .cursor_default()
-                    .text_size(sp(12.5))
+                    .cursor_pointer()
+                    .text_size(tokens::font::body())
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text_secondary)
+                    .text_color(theme.text)
                     .focus_visible(|style| style.bg(theme.overlay_strong))
-                    .hover(|style| style.bg(theme.overlay_strong).text_color(theme.text))
-                    .active(|style| style.bg(theme.overlay))
+                    .hover(|style| style.bg(theme.overlay))
+                    .active(|style| style.bg(theme.overlay_strong))
                     .child(SharedString::from(label))
                     .when(clipped, |row| {
                         row.child(
@@ -1716,7 +1717,8 @@ impl Launcher {
                                 .min_w_0()
                                 .truncate()
                                 .font_weight(FontWeight::NORMAL)
-                                .text_color(theme.text_ghost)
+                                .text_size(tokens::font::subhead())
+                                .text_color(theme.text_tertiary)
                                 .child(tr!(
                                     "transcript.showing_first_files",
                                     count = CHANGED_FILES_EXPANDED_LIMIT,
@@ -1731,7 +1733,7 @@ impl Launcher {
                         } else {
                             "icons/chevron-right.svg"
                         },
-                        11.0,
+                        tokens::size::ICON_XS,
                         theme.text_tertiary,
                     ))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1778,9 +1780,9 @@ impl Launcher {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .cursor_default()
-                    .text_size(sp(13.5))
-                    .line_height(sp(18.0))
+                    .cursor_pointer()
+                    .text_size(tokens::font::subhead())
+                    .line_height(tokens::font::subhead_line())
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.text_tertiary)
                     .child(SharedString::from(label))
@@ -1829,8 +1831,8 @@ impl Launcher {
             .child(working_wave_dots(theme.text_tertiary))
             .child(
                 div()
-                    .text_size(sp(13.5))
-                    .line_height(sp(18.0))
+                    .text_size(tokens::font::subhead())
+                    .line_height(tokens::font::subhead_line())
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.text_tertiary)
                     .child(SharedString::from(label)),
@@ -1930,9 +1932,9 @@ impl Launcher {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .text_size(sp(12.5))
-                    .line_height(sp(16.0))
-                    .cursor_default()
+                    .text_size(tokens::font::subhead())
+                    .line_height(tokens::font::subhead_line())
+                    .cursor_pointer()
                     .focus_visible(|style| style.text_color(theme.text))
                     .hover(|style| style.text_color(theme.text))
                     .child(
@@ -1965,8 +1967,11 @@ impl Launcher {
         if !expanded {
             return cluster.into_any_element();
         }
-        // `Theme::overlay` is 5% alpha and GPUI's `opacity` multiplies it.
-        let activity_surface = theme.surface.blend(theme.overlay.opacity(0.7));
+        let activity_surface = if theme.is_dark {
+            theme.surface.blend(theme.overlay.opacity(0.7))
+        } else {
+            theme.surface
+        };
         let activity_hover_surface = theme.surface.blend(theme.overlay);
         let activity_active_surface = theme.surface.blend(theme.overlay_strong.opacity(0.72));
         let mut items = div()
@@ -1998,16 +2003,17 @@ impl Launcher {
                     .id(SharedString::from(format!("activity-background-{id}")))
                     .track_focus(&focus)
                     .tab_index(0)
-                    .h(px(20.0))
+                    .h(tokens::size::control_xs())
                     .px(px(6.0))
-                    .rounded(px(5.0))
+                    .rounded(tokens::radius::xs())
                     .border_1()
-                    .border_color(theme.border_strong)
+                    .border_color(theme.border)
                     .flex_none()
                     .flex()
                     .items_center()
-                    .cursor_default()
-                    .text_size(sp(12.5))
+                    .cursor_pointer()
+                    .text_size(tokens::font::caption())
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(color)
                     .focus_visible(|style| style.border_color(theme.accent))
                     .hover(|style| style.bg(theme.overlay_strong))
@@ -2068,13 +2074,14 @@ impl Launcher {
                     .copied()
                     .unwrap_or(reasoning_live);
             let item_focus = self.transcript_control_focus(format!("activity-item-{id}"), cx);
+            let activity_inner_radius = px(tokens::radius::concentric(tokens::radius::MD, 1.0));
             let mut item = div()
                 .w_full()
                 .min_w_0()
                 .overflow_hidden()
-                .rounded(px(9.0))
+                .rounded(tokens::radius::md())
                 .border_1()
-                .border_color(theme.border_strong)
+                .border_color(theme.border)
                 .bg(activity_surface)
                 .flex()
                 .flex_col()
@@ -2083,23 +2090,25 @@ impl Launcher {
                         .id(SharedString::from(format!("activity-item-{id}")))
                         // The parent owns a 1px border on each edge, so a
                         // 28px row makes the visible activity header 30px.
-                        .h(px(28.0))
-                        .px(px(8.0))
+                        .h(tokens::size::control_md())
+                        .px(px(10.0))
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
-                        .rounded_tl(px(8.0))
-                        .rounded_tr(px(8.0))
+                        .gap(tokens::space::sm())
+                        .rounded_tl(activity_inner_radius)
+                        .rounded_tr(activity_inner_radius)
                         .when(!item_expanded, |element| {
-                            element.rounded_bl(px(8.0)).rounded_br(px(8.0))
+                            element
+                                .rounded_bl(activity_inner_radius)
+                                .rounded_br(activity_inner_radius)
                         })
-                        .text_size(sp(12.5))
-                        .line_height(sp(16.0))
+                        .text_size(tokens::font::subhead())
+                        .line_height(tokens::font::subhead_line())
                         .when(has_detail, |element| {
                             element
                                 .track_focus(&item_focus)
                                 .tab_index(0)
-                                .cursor_default()
+                                .cursor_pointer()
                                 .focus_visible(|element| element.bg(activity_hover_surface))
                                 .hover(|element| element.bg(activity_hover_surface))
                                 .active(|element| element.bg(activity_active_surface))
@@ -2372,13 +2381,14 @@ impl Launcher {
                                                 id,
                                                 section_kind.id()
                                             )))
-                                            .size(px(20.0))
-                                            .rounded(px(5.0))
+                                            .size(tokens::size::control_xs())
+                                            .rounded(tokens::radius::xs())
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .cursor_default()
-                                            .hover(|button| button.bg(theme.overlay_strong))
+                                            .cursor_pointer()
+                                            .hover(|button| button.bg(theme.overlay))
+                                            .active(|button| button.bg(theme.overlay_strong))
                                             .child(icon(
                                                 if copied {
                                                     "icons/check.svg"
@@ -2563,15 +2573,17 @@ impl Launcher {
                     .child(SharedString::from(note)),
             );
         }
+        let diff_bottom_radius = px(tokens::radius::concentric(tokens::radius::MD, 1.0));
         div()
             .w_full()
             .min_w_0()
             .relative()
             .max_h(px(ACTIVITY_DIFF_MAX_HEIGHT))
+            .rounded_b(diff_bottom_radius)
             .overflow_hidden()
             .border_t_1()
-            .border_color(theme.border_strong)
-            .child(rows)
+            .border_color(theme.border)
+            .child(rows.pb(tokens::space::xs()))
             .child(scrollbar::edge_fade(
                 viewport.scroll_handle.clone(),
                 scrollbar::FadeEdge::Top,
@@ -2837,8 +2849,8 @@ fn render_activity_image(
             .w(px(ACTIVITY_IMAGE_WIDTH))
             .max_w(gpui::relative(1.0))
             .max_h(px(ACTIVITY_IMAGE_HEIGHT))
-            .mt(px(8.0))
-            .rounded(px(4.0))
+            .mt(tokens::space::sm())
+            .rounded(tokens::radius::xs())
             .object_fit(ObjectFit::Contain)
             .into_any_element();
     }
@@ -2850,8 +2862,8 @@ fn render_activity_image(
             .w(px(ACTIVITY_IMAGE_WIDTH))
             .max_w(gpui::relative(1.0))
             .h(px(80.0))
-            .mt(px(8.0))
-            .rounded(px(4.0))
+            .mt(tokens::space::sm())
+            .rounded(tokens::radius::xs())
             .bg(theme.inset)
             .flex()
             .items_center()
@@ -2868,8 +2880,8 @@ fn render_activity_image(
     .w(px(ACTIVITY_IMAGE_WIDTH))
     .max_w(gpui::relative(1.0))
     .max_h(px(ACTIVITY_IMAGE_HEIGHT))
-    .mt(px(8.0))
-    .rounded(px(4.0))
+    .mt(tokens::space::sm())
+    .rounded(tokens::radius::xs())
     .object_fit(ObjectFit::Contain)
     .into_any_element()
 }

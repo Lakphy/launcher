@@ -1195,7 +1195,7 @@ impl Render for TerminalView {
             screen = screen.child(
                 div()
                     .p(px(12.0))
-                    .text_size(sp(12.5))
+                    .text_size(crate::ui::tokens::font::subhead())
                     .line_height(sp(17.0))
                     .text_color(if self.error.is_some() {
                         theme.danger
@@ -1272,12 +1272,17 @@ impl Render for TerminalView {
             )
         });
 
+        let inner_radius = px(crate::ui::tokens::radius::concentric(
+            crate::ui::tokens::radius::LG,
+            1.0,
+        ));
         let grid = div()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .px(px(TERMINAL_PADDING_X))
             .py(px(TERMINAL_PADDING_Y))
+            .rounded_b(inner_radius)
             .bg(theme.terminal)
             .overflow_hidden()
             .flex()
@@ -1295,6 +1300,7 @@ impl Render for TerminalView {
             .min_w_0()
             .flex()
             .flex_col()
+            .rounded(inner_radius)
             .bg(theme.terminal)
             .child(
                 div()
@@ -1304,6 +1310,7 @@ impl Render for TerminalView {
                     .flex()
                     .items_center()
                     .gap(px(7.0))
+                    .rounded_t(inner_radius)
                     .border_b_1()
                     .border_color(theme.border)
                     .bg(theme.surface)
@@ -1323,14 +1330,14 @@ impl Render for TerminalView {
                             .min_w_0()
                             .flex_1()
                             .truncate()
-                            .text_size(sp(12.5))
+                            .text_size(crate::ui::tokens::font::subhead())
                             .text_color(theme.text_secondary)
                             .child(SharedString::from(title.to_owned())),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .text_size(sp(12.5))
+                            .text_size(crate::ui::tokens::font::subhead())
                             .text_color(theme.text_tertiary)
                             .child(directory),
                     ),
