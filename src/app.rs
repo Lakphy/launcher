@@ -36,7 +36,7 @@ use crate::model::{
     PendingPermission, Project, ProviderKind, ProviderModel, ProviderProbe, ProviderResumeCursor,
     ProviderSessionHistory, ProviderSessionSummary, QueuedMessage, ReasoningBlock, RuntimeMode,
     SessionStatus, SessionWorkspace, TranscriptBlock, TurnStatus, UserInputAnswer,
-    UserInputQuestion, compact_path, unix_time, unix_time_millis,
+    UserInputQuestion, unix_time, unix_time_millis,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -62,6 +62,7 @@ use crate::terminal::TerminalView;
 use crate::theme::{Theme, ThemePreference, sp};
 use crate::ui::button::{ButtonSize, ButtonVariant, button, outlined_icon_button};
 use crate::ui::segmented;
+use crate::ui::sidebar as sidebar_ui;
 use crate::ui::skeleton;
 use crate::ui::text_field::TextField;
 use crate::ui::{
@@ -223,7 +224,6 @@ enum BranchPickerAction {
 enum AppPage {
     General,
     Providers,
-    Skills,
     Usage,
     Quota,
     Daemon,
@@ -261,6 +261,19 @@ impl AppPage {
 
     fn is_settings(self) -> bool {
         !self.is_dashboard()
+    }
+
+    /// Stable element ID for a page's left-sidebar navigation row.
+    fn sidebar_item_id(self) -> &'static str {
+        match self {
+            Self::General => "settings-tab-general",
+            Self::Providers => "settings-tab-providers",
+            Self::Usage => "sidebar-nav-usage",
+            Self::Quota => "sidebar-nav-quota",
+            Self::Daemon => "settings-tab-daemon",
+            Self::ComputerUse => "settings-tab-computer-use",
+            Self::Appearance => "settings-tab-appearance",
+        }
     }
 
     /// Computer Use is still experimental, so only development builds expose
@@ -1112,6 +1125,7 @@ pub struct Launcher {
     model_search: Entity<TextInput>,
     daemon_port_input: Entity<TextInput>,
     daemon_origins_input: Entity<TextInput>,
+    daemon_web_password_input: Entity<TextInput>,
     daemon_reconfigure_pending: bool,
     daemon_token_revealed: bool,
     page_focus: FocusHandle,
@@ -1427,8 +1441,7 @@ pub struct Launcher {
     right_panel_diff_tree_scrollbar: Rc<ScrollbarState>,
     right_panel_editor_scroll_handle: ScrollHandle,
     right_panel_editor_scrollbar: Rc<ScrollbarState>,
-    /// Rendered-markdown preview of the visible file editor, cached per path
-    /// the way `skills_detail_markdown` caches the skill document.
+    /// Rendered-markdown preview of the visible file editor, cached per path.
     file_preview_markdown: RefCell<Option<(String, MarkdownView)>>,
     file_preview_selection: TranscriptSelection,
     file_preview_scroll_handle: ScrollHandle,
@@ -1472,46 +1485,13 @@ pub struct Launcher {
     /// swapping in frozen page pixels while an overlay is open.
     scene_overlay_enabled: bool,
     active_page: Option<AppPage>,
-    /// The Skills page's library snapshot, scanned off-thread. Frames read
-    /// only this; `None` means the first scan has not landed yet.
-    skills_catalog: Option<Rc<crate::skills::SkillsCatalog>>,
-    /// Bumped per scan; a result from a superseded scan is discarded.
-    skills_scan_generation: u64,
-    skills_scan_pending: bool,
-    /// When the current catalog landed, for the reopen-staleness check.
-    skills_scanned_at: Option<Instant>,
-    /// Filter query over the Skills page's rows.
-    skills_search: Entity<TextInput>,
-    /// Virtualized list over the filtered skill rows.
-    skills_list_state: ListState,
-    skills_scrollbar: Rc<ScrollbarState>,
-    /// The rows the list currently draws — sections and catalog indices —
-    /// refreshed once per frame rather than per row.
-    skills_rows: RefCell<Vec<skills_page::SkillsRow>>,
-    /// The skill directory the detail pane shows. `None` falls back to the
-    /// first visible row, so the pane never opens empty.
-    skills_selected: Option<PathBuf>,
-    /// Parsed markdown for the selected skill's document, keyed by the skill
-    /// directory it was built from. One entry: only one detail shows at once.
-    skills_detail_markdown: RefCell<Option<(PathBuf, MarkdownView)>>,
-    /// Text selection over the detail pane's rendered document. Its own
-    /// registry, like the toast's, so it can never join a drag to another
-    /// surface's text.
-    skills_selection: TranscriptSelection,
-    /// Scroll position of the detail pane, tracked so it can draw a
-    /// scrollbar and land at the top when the selection moves.
-    skills_detail_scroll: ScrollHandle,
-    skills_detail_scrollbar: Rc<ScrollbarState>,
-    /// Source the list is narrowed to; `None` shows every ecosystem.
-    skills_source_filter: Option<crate::skills::SkillSource>,
-    /// The skill directory whose delete button is armed for its confirming
-    /// second click.
-    skills_delete_arming: Option<PathBuf>,
     /// Scroll position of the settings content column, tracked so the pane
     /// can draw a scrollbar and mark the titlebar boundary once content
     /// slides under it.
     settings_scroll: ScrollHandle,
     settings_scrollbar: Rc<ScrollbarState>,
+    settings_sidebar_scroll: ScrollHandle,
+    settings_sidebar_scrollbar: Rc<ScrollbarState>,
     header_drag_armed: bool,
     toast: Option<ToastState>,
     toast_generation: u64,
@@ -1684,7 +1664,6 @@ mod runtime;
 mod sessions;
 mod settings;
 mod sidebar;
-mod skills_page;
 mod streaming;
 mod task_switcher;
 mod titlebar;
@@ -1707,7 +1686,6 @@ pub use image_preview::init as init_image_preview_keys;
 use project_picker::ProjectPickerSite;
 pub use sidebar::init as init_sidebar_keys;
 use sidebar::{SidebarGroup, SidebarRow};
-pub use skills_page::init as init_skills_keys;
 use streaming::*;
 use transcript::*;
 use transcript_view::ConversationNavigationRail;
@@ -2056,17 +2034,17 @@ impl Launcher {
             input.set_content(daemon_port, cx);
             input
         });
+        let daemon_web_password_input = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .password()
+                .placeholder(tr!("daemon.web_password_hint"))
+        });
         let daemon_origins_input = cx.new(|cx| {
             let mut input = TextInput::new(window, cx)
                 .select_all_on_focus_click()
                 .placeholder(tr!("daemon.allowed_origins_placeholder"));
             input.set_content(daemon_origins, cx);
             input
-        });
-        let skills_search = cx.new(|cx| {
-            TextInput::new(window, cx)
-                .clear_on_escape()
-                .placeholder(tr!("skills.search"))
         });
         let session_rename_input = cx.new(|cx| TextInput::new(window, cx));
         let provider_path_input = cx.new(|cx| {
@@ -2404,11 +2382,6 @@ impl Launcher {
                     if this.active_page == Some(AppPage::ComputerUse) {
                         this.request_computer_permissions(false, cx);
                     }
-                    // Skill files are routinely edited in another app; coming
-                    // back to the window is the moment to re-read them.
-                    if this.active_page == Some(AppPage::Skills) {
-                        this.ensure_skills_catalog(true, cx);
-                    }
                 }
             })
             .detach();
@@ -2613,6 +2586,15 @@ impl Launcher {
                 },
             )
             .detach();
+            cx.subscribe(
+                &daemon_web_password_input,
+                |this: &mut Self, _, event: &InputEvent, cx| match event {
+                    InputEvent::Submit(_) => this.configure_web_ui(true, cx),
+                    InputEvent::Edited => cx.notify(),
+                    _ => {}
+                },
+            )
+            .detach();
             for input in [&daemon_port_input, &daemon_origins_input] {
                 cx.subscribe(
                     input,
@@ -2624,12 +2606,6 @@ impl Launcher {
                 )
                 .detach();
             }
-            cx.subscribe(&skills_search, |_: &mut Self, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Edited) {
-                    cx.notify();
-                }
-            })
-            .detach();
             cx.subscribe(
                 &session_rename_input,
                 |this: &mut Self, _, event: &InputEvent, cx| match event {
@@ -2778,6 +2754,7 @@ impl Launcher {
                 project_search,
                 daemon_port_input,
                 daemon_origins_input,
+                daemon_web_password_input,
                 daemon_reconfigure_pending: false,
                 daemon_token_revealed: false,
                 page_focus,
@@ -2977,23 +2954,10 @@ impl Launcher {
                 right_panel_pending_browser_focus: None,
                 scene_overlay_enabled,
                 active_page: None,
-                skills_catalog: None,
-                skills_scan_generation: 0,
-                skills_scan_pending: false,
-                skills_scanned_at: None,
-                skills_search,
-                skills_list_state: ListState::new(0, ListAlignment::Top, px(512.0)),
-                skills_scrollbar: ScrollbarState::new(),
-                skills_rows: RefCell::new(Vec::new()),
-                skills_selected: None,
-                skills_detail_markdown: RefCell::new(None),
-                skills_selection: TranscriptSelection::default(),
-                skills_detail_scroll: ScrollHandle::new(),
-                skills_detail_scrollbar: ScrollbarState::new(),
-                skills_source_filter: None,
-                skills_delete_arming: None,
                 settings_scroll: ScrollHandle::new(),
                 settings_scrollbar: ScrollbarState::new(),
+                settings_sidebar_scroll: ScrollHandle::new(),
+                settings_sidebar_scrollbar: ScrollbarState::new(),
                 header_drag_armed: false,
                 toast: startup_toast.map(|message| ToastState {
                     message,
@@ -3092,9 +3056,6 @@ impl Launcher {
             // discovery for every CLI it finds, including nvm/fnm-managed
             // installs.
             this.refresh_provider_detection(None);
-            // The skill library too: the Skills settings page must open onto
-            // data, not a scan.
-            this.ensure_skills_catalog(false, cx);
             // And the header's "open project in app" targets, so its menu
             // lists installed apps and icons without ever probing on a frame.
             this.detect_open_in_apps(cx);

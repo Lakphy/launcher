@@ -25,6 +25,27 @@ fn run() -> anyhow::Result<()> {
     // before any provider or workspace subprocess can inherit the daemon's
     // environment.
     unsafe { std::env::remove_var(DAEMON_TOKEN_ENV) };
+    let web_ui = match std::env::var_os(launcher_protocol::web_password::WEB_PASSWORD_ENV) {
+        Some(value) => {
+            unsafe { std::env::remove_var(launcher_protocol::web_password::WEB_PASSWORD_ENV) };
+            let password =
+                serde_json::from_str(value.to_str().context("invalid Web UI verifier")?)?;
+            let app = std::env::var_os(launcher_protocol::APP_EXECUTABLE_ENV)
+                .context("Web UI requires bundled application resources")?;
+            let directory = std::path::Path::new(&app)
+                .parent()
+                .context("invalid app path")?;
+            let assets = if cfg!(target_os = "macos") {
+                directory.join("../Resources/web-ui")
+            } else if cfg!(target_os = "linux") && !cfg!(debug_assertions) {
+                directory.join("../share/launcher/web-ui")
+            } else {
+                directory.join("resources/web-ui")
+            };
+            Some(Arc::new(launcher_core::WebUi::new(assets, password)?))
+        }
+        None => None,
+    };
     let listener = TcpListener::bind(&arguments.bind)
         .with_context(|| format!("could not bind Launcher daemon to {}", arguments.bind))?;
     let address = listener.local_addr()?;
@@ -71,6 +92,7 @@ fn run() -> anyhow::Result<()> {
             allowed_origins: arguments.allowed_origins.into_iter().collect(),
             allow_shutdown: arguments.parent_pid.is_some(),
             enable_background_quota: true,
+            web_ui,
         },
     )
 }

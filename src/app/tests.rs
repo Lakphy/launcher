@@ -1879,7 +1879,6 @@ fn settings_navigation_lists_visible_pages_in_order() {
         AppPage::General,
         AppPage::Appearance,
         AppPage::Providers,
-        AppPage::Skills,
         AppPage::Daemon,
     ];
     if cfg!(debug_assertions) {

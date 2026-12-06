@@ -843,12 +843,6 @@ impl Launcher {
                 "settings preferences providers agents models cli",
             ),
             (
-                AppPage::Skills,
-                "settings.skills",
-                "icons/package.svg",
-                "settings preferences skills library create disable agent skill",
-            ),
-            (
                 AppPage::Daemon,
                 "settings.daemon",
                 "icons/server.svg",

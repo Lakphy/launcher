@@ -6,6 +6,7 @@ description = "Versioned, transport-neutral wire contract shared by Launcher cli
 license = "GPL-3.0-only"
 
 [dependencies]
+ring = "0.17"
 strum_macros = "0.27"
 anyhow = "1.0"
 base64 = "0.22"

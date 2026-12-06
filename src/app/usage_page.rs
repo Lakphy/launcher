@@ -65,9 +65,6 @@ impl Launcher {
             self.open_quota_history(cx);
             self.maybe_refresh_plan_usage(cx);
         }
-        if page == AppPage::Skills {
-            self.ensure_skills_catalog(false, cx);
-        }
         cx.notify();
     }
 

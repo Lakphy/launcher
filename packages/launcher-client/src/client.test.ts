@@ -28,7 +28,10 @@ class FakeSocket implements WebSocketLike {
     this.sent.push(data);
   }
 
-  close(): void {
+  close(code = 1000): void {
+    if (code !== 1000 && (code < 3000 || code > 4999)) {
+      throw new Error("Invalid browser WebSocket close code");
+    }
     this.readyState = 3;
   }
 
@@ -83,6 +86,31 @@ async function connect(client: LauncherClient, sockets: FakeSocket[]): Promise<F
 }
 
 describe("LauncherClient", () => {
+  test("reconnects a remembered web login using its ticket", async () => {
+    const sockets: FakeSocket[] = [];
+    const urls: string[] = [];
+    const client = new LauncherClient({
+      address: "localhost:34123", token: "initial password", webLogin: "remember",
+      webSocketFactory: (url) => {
+        urls.push(url);
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    const first = client.connect();
+    sockets[0]!.open();
+    expect(JSON.parse(sockets[0]!.sent[0]!).token).toBe("initial password");
+    sockets[0]!.receive({ type: "hello", protocolVersion: PROTOCOL_VERSION, daemonVersion: "test", rememberedSession: "signed ticket" });
+    await first;
+    expect(client.rememberedSession).toBe("signed ticket");
+    client.disconnect();
+    await connect(client, sockets);
+    expect(JSON.parse(sockets[1]!.sent[0]!).token).toBe("signed ticket");
+    expect(urls).toEqual(["ws://localhost:34123/web/v1?remember", "ws://localhost:34123/web/v1?resume"]);
+    client.disconnect();
+  });
+
   test("reports connection state changes, including remote closure", async () => {
     const { client, sockets } = fixture();
     const states: string[] = [];

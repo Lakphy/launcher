@@ -27,10 +27,14 @@ export interface WebSocketLike {
   addEventListener(type: "close", listener: (event: CloseEvent) => void): void;
 }
 
+type WebLogin = "password" | "remember" | "resume";
+
 export interface LauncherClientOptions {
   /** A daemon address (`127.0.0.1:34123`) or complete ws(s) URL. */
   address: string;
   token: string;
+  /** Only set by the same-origin, bundled Web UI. */
+  webLogin?: WebLogin;
   clientId?: string;
   requestTimeoutMs?: number;
   /** How long a handshake may take before the attempt fails as `timeout`. */
@@ -100,7 +104,8 @@ export class LauncherClient {
   readonly clientId: string;
 
   private readonly address: string;
-  private readonly token: string;
+  private token: string;
+  private webLogin?: WebLogin;
   private readonly requestTimeoutMs: number;
   private readonly connectTimeoutMs: number;
   private readonly socketFactory: (url: string) => WebSocketLike;
@@ -124,6 +129,7 @@ export class LauncherClient {
   constructor(options: LauncherClientOptions) {
     this.address = options.address;
     this.token = options.token;
+    this.webLogin = options.webLogin;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 120_000;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 15_000;
     this.socketFactory =
@@ -144,6 +150,10 @@ export class LauncherClient {
       });
     this.now = options.now ?? Date.now;
     this.clientId = options.clientId ?? this.randomUUID();
+  }
+
+  get rememberedSession(): string | null {
+    return this.webLogin === "resume" ? this.token : null;
   }
 
   get connected(): boolean {
@@ -175,7 +185,7 @@ export class LauncherClient {
     const generation = ++this.connectionGeneration;
     let socket: WebSocketLike;
     try {
-      socket = this.socketFactory(daemonUrl(this.address));
+      socket = this.socketFactory(daemonUrl(this.address, this.webLogin));
     } catch (error) {
       this.setConnectionState("disconnected");
       return Promise.reject(asError(error));
@@ -241,8 +251,17 @@ export class LauncherClient {
                   `daemon protocol ${message.protocolVersion} does not match client protocol ${PROTOCOL_VERSION}`,
                 ),
               );
-              socket.close(1002, "protocol version mismatch");
+              socket.close(4002, "protocol version mismatch");
               return;
+            }
+            if (this.webLogin === "remember") {
+              if (!message.rememberedSession) {
+                failHandshake(new LauncherConnectionError("handshake", "Daemon did not issue a remembered session"));
+                socket.close(4002, "missing remembered session");
+                return;
+              }
+              this.token = message.rememberedSession;
+              this.webLogin = "resume";
             }
             handshakeSettled = true;
             established = true;
@@ -254,7 +273,7 @@ export class LauncherClient {
           }
           if (message.type === "rejected") {
             failHandshake(rejectionError(message.message));
-            socket.close(1008, "authentication rejected");
+            socket.close(4008, "authentication rejected");
             return;
           }
           failHandshake(
@@ -263,7 +282,7 @@ export class LauncherClient {
               "Launcher daemon sent an invalid handshake response",
             ),
           );
-          socket.close(1002, "invalid handshake");
+          socket.close(4002, "invalid handshake");
           return;
         }
         this.handleMessage(message);
@@ -493,11 +512,11 @@ export class LauncherClient {
   }
 }
 
-export function daemonUrl(address: string): string {
+export function daemonUrl(address: string, webLogin?: WebLogin): string {
   const normalized = /^(?:ws|wss):\/\//.test(address) ? address : `ws://${address}`;
   const url = new URL(normalized);
-  url.pathname = "/v1";
-  url.search = "";
+  url.pathname = webLogin ? "/web/v1" : "/v1";
+  url.search = webLogin && webLogin !== "password" ? webLogin : "";
   url.hash = "";
   return url.toString();
 }

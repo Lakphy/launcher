@@ -304,29 +304,6 @@
     animation: markdown-stream-veil var(--markdown-veil-duration) linear both;
     animation-delay: var(--markdown-veil-delay);
   }
-
-  .skill-markdown > * + * { margin-top: 0.65rem; }
-  .skill-markdown h1,
-  .skill-markdown h2,
-  .skill-markdown h3 { @apply font-semibold text-foreground; }
-  .skill-markdown h1 { @apply text-[15px]; }
-  .skill-markdown h2 { @apply text-[13.5px]; }
-  .skill-markdown h3 { @apply text-[12px]; }
-  .skill-markdown ul { @apply ml-4 list-disc space-y-0.5; }
-  .skill-markdown ol { @apply ml-4 list-decimal space-y-0.5; }
-  .skill-markdown blockquote { @apply border-l-2 pl-3 text-[var(--text-tertiary)]; }
-  .skill-markdown a { @apply underline underline-offset-2 hover:text-foreground; }
-  .skill-markdown code:not(pre code) {
-    color: var(--code-text);
-    background: var(--code-wash);
-    @apply rounded px-1 py-0.5 font-mono text-[0.9em];
-  }
-  .skill-markdown pre {
-    @apply max-w-full overflow-x-auto rounded-lg border bg-[var(--inset)] p-3 font-mono text-[10.5px] leading-[17px];
-  }
-  .skill-markdown table { @apply block max-w-full overflow-x-auto border-collapse; }
-  .skill-markdown th,
-  .skill-markdown td { @apply border px-2 py-1 text-left; }
 }
 
 @media (prefers-color-scheme: dark) {

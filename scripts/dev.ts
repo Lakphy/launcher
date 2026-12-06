@@ -23,6 +23,8 @@ const watchedDirectories = [
   "assets",
   "resources",
   "locales",
+  "apps/web/src",
+  "packages/launcher-client/src",
   "scripts",
 ];
 const watchedFiles = ["Cargo.toml", "Cargo.lock", "build.rs"];
@@ -325,6 +327,7 @@ async function build(target: BuildTarget): Promise<boolean> {
   }
   if (!isMacOS) {
     try {
+      await $`bun scripts/bundle-web.ts ${join(targetDir, "debug/resources/web-ui")}`;
       await bundleComputerUse(
         join(targetDir, "debug"),
         join(targetDir, "debug", "resources"),

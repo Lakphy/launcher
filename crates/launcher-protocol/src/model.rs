@@ -3531,21 +3531,6 @@ pub fn unix_time_millis() -> u64 {
         .unwrap_or_default()
 }
 
-pub fn compact_path(path: &Path) -> String {
-    let components = path
-        .components()
-        .filter_map(|component| component.as_os_str().to_str())
-        .collect::<Vec<_>>();
-    if components.len() <= 3 {
-        return path.display().to_string();
-    }
-    format!(
-        "…/{}/{}",
-        components[components.len() - 2],
-        components[components.len() - 1]
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

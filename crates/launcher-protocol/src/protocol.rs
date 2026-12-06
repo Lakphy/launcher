@@ -14,12 +14,11 @@ use crate::model::{
 use crate::persistence::{ComposerDraftChange, ComposerDrafts, SessionMessageMatch};
 use crate::provider_session::{ProviderSessionFork, ProviderSessionForkRequest};
 use crate::settings::DaemonSettings;
-use crate::skills::SkillsCatalog;
 use crate::usage::PlanUsage;
 use crate::usage_history::{UsageHistory, UsageWindow};
 use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 48 * 1024 * 1024;
 pub const DAEMON_TOKEN_ENV: &str = "LAUNCHER_DAEMON_TOKEN";
 pub const DAEMON_ADDRESS_ENV: &str = "LAUNCHER_DAEMON_ADDRESS";
@@ -174,16 +173,6 @@ pub enum Command {
     LoadUsageHistory {
         window: UsageWindow,
         project_roots: Vec<PathBuf>,
-    },
-    LoadSkills {
-        projects: Vec<(String, PathBuf)>,
-    },
-    SetSkillsEnabled {
-        dirs: Vec<PathBuf>,
-        enabled: bool,
-    },
-    TrashSkills {
-        dirs: Vec<PathBuf>,
     },
     LoadTaskState,
     SaveTaskState {
@@ -364,6 +353,9 @@ pub enum ServerMessage {
     Hello {
         protocol_version: u32,
         daemon_version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        remembered_session: Option<String>,
     },
     Rejected {
         message: String,
@@ -445,9 +437,6 @@ pub enum ResponsePayload {
     },
     UsageHistory {
         history: UsageHistory,
-    },
-    SkillsCatalog {
-        catalog: SkillsCatalog,
     },
     TaskState {
         projects: Vec<Project>,
@@ -572,7 +561,7 @@ mod tests {
 
         assert_eq!(json["type"], "forkSessionFromResponse");
         assert_eq!(json["turnCount"], 7);
-        assert_eq!(PROTOCOL_VERSION, 7);
+        assert_eq!(PROTOCOL_VERSION, 8);
     }
 
     #[test]
@@ -581,7 +570,7 @@ mod tests {
 
         assert_eq!(json["type"], "rewindSessionToMessage");
         assert_eq!(json["turnCount"], 4);
-        assert_eq!(PROTOCOL_VERSION, 7);
+        assert_eq!(PROTOCOL_VERSION, 8);
     }
 
     #[test]

@@ -364,11 +364,6 @@ pub fn reveal_in_file_manager(path: &std::path::Path, cx: &gpui::App) {
     cx.reveal_path(path);
 }
 
-/// Open `path` with its default application — a document in its editor.
-pub fn open_with_default_app(path: &std::path::Path, cx: &gpui::App) {
-    cx.open_with_system(path);
-}
-
 /// Decode the embedded desktop icon once. X11 consumes the RGBA pixels from
 /// `WindowOptions`; Wayland associates the window through `app_id` and its
 /// installed desktop entry.

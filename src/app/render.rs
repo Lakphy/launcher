@@ -337,13 +337,23 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (sidebar_width, _) = self.effective_panel_widths(window);
-        if self.is_settings_route() {
-            self.render_settings_sidebar(sidebar_width, window, cx)
-                .into_any_element()
+        let (header, body) = if self.is_settings_route() {
+            (
+                self.render_settings_sidebar_header(cx).into_any_element(),
+                self.render_settings_sidebar_body(cx).into_any_element(),
+            )
         } else {
-            self.render_sidebar(sidebar_width, window, cx)
-                .into_any_element()
-        }
+            (
+                self.render_sidebar_header(cx).into_any_element(),
+                self.render_sidebar_body(window, cx).into_any_element(),
+            )
+        };
+        sidebar_ui::SidebarShell::new(sidebar_width)
+            .titlebar(self.render_layout_titlebar(window, cx))
+            .header(header)
+            .body(body)
+            .footer(self.render_sidebar_footer(cx))
+            .into_any_element()
     }
 
     /// [`LauncherPane`] delegate for the transcript island.

@@ -19,6 +19,7 @@ cargo build --locked --release \
   --package launcher-computer-use --bin launcher_computer_use
 
 package_dir="$staging/$package"
+bun scripts/bundle-web.ts "$package_dir/share/launcher/web-ui"
 bun scripts/cua-driver.ts bundle "$package_dir/bin" "$package_dir/share/launcher" release
 install -Dm755 "$target_dir/release/launcher" "$package_dir/bin/launcher"
 install -Dm755 "$target_dir/release/launcher-updater" "$package_dir/bin/launcher-updater"

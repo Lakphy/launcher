@@ -441,6 +441,7 @@ try {
     join(mountedContents, "MacOS", executableName),
     mountedDaemon,
     mountedJsRepl,
+    join(mountedContents, "Resources", "web-ui", "index.html"),
     join(
       mountedContents,
       "Resources",

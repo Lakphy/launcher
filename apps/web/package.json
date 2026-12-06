@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite dev",
     "build": "vite build && tsc --noEmit",
+    "build:bundled": "vite build --mode bundled --config vite.bundled.config.ts",
     "preview": "vite preview",
     "deploy": "bun run build && wrangler deploy",
     "typecheck": "tsc --noEmit",
@@ -43,6 +44,7 @@
     "@egoist/tailwindcss-icons": "^1.9.2",
     "@rolldown/plugin-babel": "^0.2.3",
     "@tailwindcss/vite": "^4.2.2",
+    "@types/bun": "latest",
     "@types/d3-scale": "4.0.9",
     "@types/node": "^22.5.4",
     "@types/react": "^19.0.8",

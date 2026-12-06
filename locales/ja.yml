@@ -83,8 +83,6 @@ settings.computer_use: コンピュータ操作
 settings.general_keywords: 一般 ローカル プロジェクト 会話 アップデート 自動 バージョン 数学 数式 math latex
 settings.appearance_keywords: 外観 テーマ システム ライト ダーク 言語 英語 中国語 簡体字 日本語 フォント サイズ 文字 エディタ
 settings.providers_keywords: プロバイダー エージェント モデル CLI バージョン インストール 検出 antigravity agy claude codex cursor opencode amp grok pi
-settings.skills: スキル
-settings.skills_keywords: スキル ライブラリ エージェント 無効 有効 削除 antigravity agy claude codex cursor opencode pi amp 共有
 settings.usage_keywords: 使用状況 トークン コスト 支出 キャッシュ 日別 グラフ モデル 内訳 履歴 antigravity agy claude codex
 settings.daemon_keywords: デーモン サーバー リモート ウェブ ネットワーク 公開 オリジン トークン ポート websocket
 settings.computer_use_keywords: コンピュータ 操作 画面収録 アクセシビリティ アプリ 制御 codex
@@ -97,6 +95,15 @@ daemon.status_exposed: 公開中
 daemon.status_restarting: 再起動中
 daemon.connection_title: リスナーアクセス
 daemon.connection_description: ブラウザのオリジンは完全一致が必要です。複数指定する場合はカンマで区切ります。
+daemon.web_enable: Web UI を有効にする
+daemon.web_hide_password: パスワードを隠す
+daemon.web_show_password: パスワードを表示
+daemon.web_password: 接続パスワード
+daemon.web_password_hint: 8 文字以上のパスワードを入力
+daemon.web_hint: パスワードを設定してブラウザーからのアクセスを有効にします。HTTP は信頼できるネットワーク内で使用し、外部からは TLS プロキシ経由で HTTPS を使用してください。
+daemon.web_open: Web UI を開く
+daemon.web_login_hint: Launcher で設定した接続パスワードを入力してください。
+daemon.web_login_failed: パスワードを確認し、少し待ってからもう一度お試しください。
 daemon.port: ポート
 daemon.port_description: 公開中は、すべてのネットワークインターフェイスのこのポートで待ち受けます。
 daemon.port_placeholder: "34123"
@@ -137,6 +144,10 @@ daemon.token_copied: デーモントークンをコピーしました
 web.connect_title: Launcher デーモンに接続
 web.connect_description: デスクトップアプリの「設定 → デーモン」に表示されるリモートリスナー URL とトークンを入力してください。
 web.token_placeholder: デーモンアクセストークン
+web.remember_me: ログイン状態を保持
+web.remember_login_hint: このブラウザーでログイン状態を 30 日間保持します。
+web.remember_expired: ログインの有効期限が切れました。パスワードをもう一度入力してください。
+web.remember_unavailable: このブラウザーにログイン情報を保存できません。「ログイン状態を保持」をオフにして再試行してください。
 web.remember_device: このデバイスに保存
 web.remember_device_description: 保存しない場合、ブラウザセッションの終了時に認証情報が消去されます。
 web.connect: 接続
@@ -535,51 +546,6 @@ command_scope.user: ユーザー
 command_scope.skill: スキル
 command_scope.builtin: 組み込み
 command_scope.launcher: launcher
-
-skills.search: スキルを検索…
-skills.count_one: 1 個のスキル
-skills.count_many: "%{count} 個のスキル"
-skills.count_disabled: "無効 %{count} 件"
-skills.filter_caption: "%{total} 件中 %{shown} 件を表示"
-skills.scanning: スキルフォルダをスキャン中…
-skills.no_match: 検索に一致するスキルはありません
-skills.section_user: ユーザー
-skills.source_shared: 共有
-skills.scope_user_detail: すべてのプロジェクトで利用可能
-skills.scope_in_project: "%{project} 内"
-skills.filter_all: すべてのスキル
-skills.select_placeholder: スキルを選択
-skills.detail_invoke: 呼び出し
-skills.detail_location: 場所
-skills.detail_contents: 内容
-skills.detail_updated: 更新日時
-skills.no_description: 説明なし
-skills.disabled_badge: 無効
-skills.file_count_one: 補助ファイル 1 件
-skills.file_count_many: "補助ファイル %{count} 件"
-skills.updated_just_now: たった今
-skills.updated_minutes: "%{count} 分前"
-skills.updated_hours: "%{count} 時間前"
-skills.updated_days: "%{count} 日前"
-skills.allowed_tools: ツール
-skills.duplicate_one: 同名のスキルが他の 1 か所にもあります — 最も限定的な場所にあるスキルが優先されます
-skills.duplicate_many: "同名のスキルが他の %{count} か所にもあります — 最も限定的な場所にあるスキルが優先されます"
-skills.open_file: SKILL.md を開く
-skills.reveal: ファイルマネージャーで表示
-skills.copy_path: パスをコピー
-skills.path_copied: パスをコピーしました
-skills.delete: 削除
-skills.confirm_delete: 削除を確認
-skills.deleted_toast: "「%{name}」をゴミ箱に移動しました"
-skills.delete_failed: "スキルを削除できませんでした：%{error}"
-skills.toggle_failed: "スキルを更新できませんでした：%{error}"
-skills.empty_title: スキルはまだありません
-skills.empty_description: スキルは SKILL.md を含むフォルダです。デプロイ手順やレビューチェックリストのように、どのエージェントでも読み込める再利用可能な指示をまとめられます。Claude Code、Codex、その他のエージェント向けにインストールされたスキルがここに表示され、/name で呼び出せます。
-skills.library: スキルライブラリ
-skills.details: スキルの詳細
-skills.section_user_skills: ユーザースキル
-skills.enable_named: "%{name} を有効にする"
-skills.disable_named: "%{name} を無効にする"
 
 commands.fast_description: 高速モードを切り替え
 commands.fast_enabled: 高速モードを有効にしました

@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query'
-import { LauncherClient } from '@launcher/client'
+import { LauncherClient, LauncherConnectionError } from '@launcher/client'
 import {
   createContext,
   useCallback,
@@ -10,6 +10,9 @@ import {
   type ReactNode,
 } from 'react'
 import {
+  clearRememberedLogin,
+  readRememberedLogin,
+  storeRememberedLogin,
   clearStoredConnection,
   loadStoredConnection,
   storeConnection,
@@ -17,6 +20,8 @@ import {
   type ConnectionConfig,
 } from './connection'
 import { translate, useI18n } from './i18n'
+
+export const bundledWebUI = import.meta.env.MODE === 'bundled'
 
 export type ConnectionPhase =
   | 'booting'
@@ -49,21 +54,22 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
   const bootstrapped = useRef(false)
 
   const open = useCallback(
-    async (candidate: ConnectionConfig) => {
-      const normalized = validateConnectionConfig(
-        candidate,
-        (key) => translate(locale, key),
-      )
+    async (candidate: ConnectionConfig, resume = false) => {
+      const normalized = bundledWebUI
+        ? { address: window.location.origin.replace(/^http/, 'ws'), token: candidate.token, remember: candidate.remember }
+        : validateConnectionConfig(candidate, (key) => translate(locale, key))
       const attempt = ++generation.current
       client?.disconnect()
       queryClient.clear()
       setPhase('connecting')
       setError(null)
-      setConfig(normalized)
+      setConfig(bundledWebUI ? { ...normalized, token: '' } : normalized)
 
+      const webLogin = bundledWebUI ? (resume ? 'resume' : normalized.remember ? 'remember' : 'password') : undefined
       const next = new LauncherClient({
         address: normalized.address,
         token: normalized.token,
+        webLogin,
       })
       setClient(next)
       try {
@@ -72,14 +78,29 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
           next.disconnect()
           return
         }
-        storeConnection(normalized)
+        if (!bundledWebUI) {
+          storeConnection(normalized)
+        } else if (webLogin === 'remember' && next.rememberedSession) {
+          try {
+            storeRememberedLogin(next.rememberedSession)
+          } catch {
+            next.disconnect()
+            throw new Error(translate(locale, 'web.remember_unavailable'))
+          }
+        } else if (webLogin === 'password') {
+          clearRememberedLogin()
+        }
         setPhase('connected')
       } catch (cause) {
         if (generation.current !== attempt) return
-        const message = cause instanceof Error ? cause.message : String(cause)
+        const rejected = cause instanceof LauncherConnectionError && cause.kind === 'rejected'
+        if (resume && rejected && readRememberedLogin() === normalized.token) clearRememberedLogin()
+        const message = bundledWebUI && rejected
+          ? translate(locale, resume ? 'web.remember_expired' : 'daemon.web_login_failed')
+          : cause instanceof Error ? cause.message : String(cause)
         setError(message)
         setPhase('error')
-        throw cause
+        throw new Error(message, { cause })
       }
     },
     [client, locale, queryClient],
@@ -88,7 +109,12 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (bootstrapped.current) return
     bootstrapped.current = true
-    const stored = loadStoredConnection()
+    const remembered = bundledWebUI ? readRememberedLogin() : null
+    if (remembered) {
+      void open({ address: '', token: remembered, remember: true }, true).catch(() => {})
+      return
+    }
+    const stored = bundledWebUI ? null : loadStoredConnection()
     if (!stored) {
       setPhase('disconnected')
       return
@@ -155,6 +181,11 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
 
   const disconnect = useCallback(() => {
     ++generation.current
+    if (bundledWebUI) {
+      clearRememberedLogin()
+      setClient(null)
+      setConfig(null)
+    }
     client?.disconnect()
     setPhase('disconnected')
     setError(null)

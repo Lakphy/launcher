@@ -4,7 +4,6 @@ pub(super) fn page_title(page: AppPage) -> String {
     match page {
         AppPage::General => tr!("settings.general"),
         AppPage::Providers => tr!("settings.providers"),
-        AppPage::Skills => tr!("settings.skills"),
         AppPage::Usage => tr!("settings.usage"),
         AppPage::Quota => tr!("settings.quota"),
         AppPage::Daemon => tr!("settings.daemon"),

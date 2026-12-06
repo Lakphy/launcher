@@ -46,7 +46,7 @@ mod updater;
 
 pub use launcher_client::{
     checkpoint, command_env, composer_complete, git_branch, git_commit, i18n, identity, model,
-    model_catalog, persistence, projectless, skills, usage, usage_history, worktree,
+    model_catalog, persistence, projectless, usage, usage_history, worktree,
 };
 
 use gpui::{
@@ -218,7 +218,6 @@ pub fn run() {
             crate::app::init_goal_dialog_keys(cx);
             crate::app::init_image_preview_keys(cx);
             crate::app::init_sidebar_keys(cx);
-            crate::app::init_skills_keys(cx);
             crate::theme::init(cx);
             crate::platform::init_reduce_motion(cx);
 

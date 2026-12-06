@@ -7,7 +7,7 @@ const SETTINGS_CONTENT_MAX_WIDTH: f32 = 760.0;
 const SETTINGS_USAGE_MAX_WIDTH: f32 = 1024.0;
 
 /// The sidebar's rows in display order.
-const SETTINGS_PAGES: [(AppPage, &str, &str); 6] = [
+const SETTINGS_PAGES: [(AppPage, &str, &str); 5] = [
     (AppPage::General, "settings.general", "icons/settings.svg"),
     (
         AppPage::Appearance,
@@ -15,7 +15,6 @@ const SETTINGS_PAGES: [(AppPage, &str, &str); 6] = [
         "icons/appearance.svg",
     ),
     (AppPage::Providers, "settings.providers", "icons/bot.svg"),
-    (AppPage::Skills, "settings.skills", "icons/package.svg"),
     (AppPage::Daemon, "settings.daemon", "icons/server.svg"),
     (
         AppPage::ComputerUse,
@@ -33,127 +32,62 @@ pub(super) fn visible_settings_pages() -> impl Iterator<Item = (AppPage, String,
 }
 
 impl Launcher {
-    /// Settings navigation rendered inside the shared left layout sidebar when
-    /// a settings route is active. Width, collapse slide, resize handle, and
-    /// macOS vibrancy are owned by the shell layout in `render.rs`.
-    pub(super) fn render_settings_sidebar(
-        &self,
-        width: f32,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    /// Top action slot for the shared left sidebar while a settings route is
+    /// active. Shell geometry, titlebar, section gap, and footer live in
+    /// `crate::ui::sidebar::SidebarShell` via `render.rs`.
+    pub(super) fn render_settings_sidebar_header(&self, cx: &mut Context<Self>) -> Div {
+        let theme = Theme::current(cx);
+        sidebar_ui::nav_list().child(
+            sidebar_ui::nav_item(
+                "settings-back",
+                "icons/arrow-left.svg",
+                tr!("settings.back"),
+                false,
+                &theme,
+            )
+            .on_activation(cx, |this, window, cx| {
+                this.active_page = None;
+                let focus_handle = this.composer_focus(cx);
+                window.focus(&focus_handle, cx);
+                cx.notify();
+            }),
+        )
+    }
+
+    /// Scrollable settings navigation rendered inside the shared left sidebar
+    /// body slot.
+    pub(super) fn render_settings_sidebar_body(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = Theme::current(cx);
         let current_page = self.active_page.unwrap_or(AppPage::General);
-        let mut navigation = div().flex().flex_col().gap(px(3.0)).tab_group();
+        let mut navigation = sidebar_ui::nav_list();
 
         for (page, label, icon_path) in visible_settings_pages() {
             let selected = current_page == page;
             navigation = navigation.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "settings-tab-{}",
-                        label.to_lowercase()
-                    )))
-                    .tab_index(0)
-                    .h(px(tokens::size::ROW_STANDARD))
-                    .px(px(6.0))
-                    .rounded(tokens::radius::sm())
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .flex()
-                    .items_center()
-                    .gap(tokens::space::sm())
-                    .cursor_pointer()
-                    .text_size(tokens::font::body())
-                    .when(selected, |element| element.font_weight(FontWeight::MEDIUM))
-                    .text_color(if selected {
-                        theme.text
-                    } else {
-                        theme.text_secondary
-                    })
-                    .focus_visible(|style| style.border_color(theme.accent))
-                    .when(selected, |element| {
-                        element.bg(theme.sidebar_item_background)
-                    })
-                    .when(!selected, |element| {
-                        element.hover(|element| element.bg(theme.sidebar_item_hover))
-                    })
-                    .active(|element| element.bg(theme.sidebar_item_active))
-                    .child(
-                        div()
-                            .size(tokens::size::control_xs())
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(
-                                icon_path,
-                                tokens::size::ICON_MD,
-                                if selected {
-                                    theme.text
-                                } else {
-                                    theme.text_tertiary
-                                },
-                            )),
-                    )
-                    .child(div().min_w_0().truncate().child(label))
+                sidebar_ui::nav_item(page.sidebar_item_id(), icon_path, label, selected, &theme)
                     .on_activation(cx, move |this, _, cx| {
                         this.open_page(page, cx);
                     }),
             );
         }
 
-        div()
-            .w(px(width))
-            .h_full()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .bg(theme.sidebar)
-            .child(self.render_layout_titlebar(window, cx))
-            .child(
-                div().px(tokens::size::window_edge_inset()).child(
-                    div()
-                        .id("settings-back")
-                        .tab_index(0)
-                        .h(px(tokens::size::ROW_STANDARD))
-                        .px(px(6.0))
-                        .rounded(tokens::radius::sm())
-                        .border_1()
-                        .border_color(gpui::transparent_black())
-                        .flex()
-                        .items_center()
-                        .gap(tokens::space::sm())
-                        .cursor_pointer()
-                        .text_size(tokens::font::body())
-                        .text_color(theme.text_secondary)
-                        .focus_visible(|style| style.border_color(theme.accent))
-                        .hover(|element| element.bg(theme.sidebar_item_hover))
-                        .active(|element| element.bg(theme.sidebar_item_active))
-                        .child(
-                            div()
-                                .size(tokens::size::control_xs())
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon(
-                                    "icons/arrow-left.svg",
-                                    tokens::size::ICON_MD,
-                                    theme.text_tertiary,
-                                )),
-                        )
-                        .child(div().min_w_0().truncate().child(tr!("settings.back")))
-                        .on_activation(cx, |this, window, cx| {
-                            this.active_page = None;
-                            let focus_handle = this.composer_focus(cx);
-                            window.focus(&focus_handle, cx);
-                            cx.notify();
-                        }),
-                ),
-            )
-            .child(div().h(px(10.0)))
-            .child(div().px(tokens::size::window_edge_inset()).child(navigation))
+        let scrolled = self.settings_sidebar_scroll.offset().y < px(-0.5);
+        sidebar_ui::scroll_body(
+            "settings-sidebar-scroll",
+            scrolled,
+            div()
+                .id("settings-sidebar-viewport")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.settings_sidebar_scroll)
+                .px(px(sidebar_ui::PADDING_X))
+                .child(navigation),
+            scrollbar::vertical(
+                &self.settings_sidebar_scroll,
+                &self.settings_sidebar_scrollbar,
+            ),
+            &theme,
+        )
     }
 
     /// Floating surface body for every non-chat page (dashboards and settings).
@@ -165,18 +99,6 @@ impl Launcher {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        // The Skills page is a mail-style split that owns the whole floating
-        // card — no width cap.
-        if page == AppPage::Skills {
-            return div()
-                .track_focus(&self.page_focus)
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(self.render_skills_settings(cx));
-        }
         // The Monthly and Projects list views own their own scrolling, so
         // their pages fill the viewport instead of riding the shared scroll
         // container.
@@ -211,7 +133,6 @@ impl Launcher {
             .child(match page {
                 AppPage::General => self.render_general_settings(cx),
                 AppPage::Providers => self.render_providers_settings(cx),
-                AppPage::Skills => self.render_skills_settings(cx),
                 AppPage::Usage => self.render_usage_settings(cx),
                 AppPage::Quota => self.render_quota_settings(window, cx),
                 AppPage::Daemon => self.render_daemon_settings(cx),
@@ -620,6 +541,9 @@ impl Launcher {
                     .child(exposure_toggle),
             )
             .when(enabled, |column| {
+                column.child(self.render_web_ui_settings(cx))
+            })
+            .when(enabled, |column| {
                 column.child(
                     div()
                         .px(px(20.0))
@@ -841,6 +765,160 @@ impl Launcher {
             .into_any_element()
     }
 
+    fn render_web_ui_settings(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = Theme::current(cx);
+        let enabled = self.state.daemon_exposure.web_ui_enabled;
+        let pending = self.daemon_reconfigure_pending;
+        let port = self.state.daemon_exposure.port;
+        let network_url = format!("http://{}:{port}/", self.daemon_hostname);
+        let local_url = format!("http://localhost:{port}/");
+        let change_password =
+            enabled && !pending && !self.daemon_web_password_input.read(cx).content().is_empty();
+        let toggle = toggle_switch(
+            "daemon-web-ui",
+            enabled,
+            pending,
+            theme,
+            cx,
+            move |this, _, cx| this.configure_web_ui(!enabled, cx),
+        );
+        div()
+            .px(px(20.0))
+            .py(px(15.0))
+            .rounded(tokens::radius::lg())
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.raised)
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(tokens::font::headline())
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(tr!("daemon.web_enable")),
+                    )
+                    .child(toggle),
+            )
+            .child(
+                div()
+                    .text_size(tokens::font::subhead())
+                    .text_color(theme.text_secondary)
+                    .child(tr!("daemon.web_hint")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(tokens::font::subhead())
+                            .child(tr!("daemon.web_password")),
+                    )
+                    .child(
+                        TextField::new(
+                            "daemon-web-password",
+                            self.daemon_web_password_input.clone(),
+                        )
+                        .flex_1(),
+                    )
+                    .when(enabled, |row| {
+                        row.child(
+                            button(
+                                "daemon-web-change",
+                                ButtonVariant::Secondary,
+                                ButtonSize::Md,
+                                !change_password,
+                                &theme,
+                            )
+                            .child(tr!("daemon.apply"))
+                            .when(change_password, |button| {
+                                button.on_activation(cx, |this, _, cx| {
+                                    this.configure_web_ui(true, cx)
+                                })
+                            }),
+                        )
+                    }),
+            )
+            .when(enabled, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            button(
+                                "daemon-web-open",
+                                ButtonVariant::Secondary,
+                                ButtonSize::Md,
+                                pending,
+                                &theme,
+                            )
+                            .child(tr!("daemon.web_open"))
+                            .when(!pending, |button| {
+                                button.on_activation(cx, move |_, _, cx| cx.open_url(&local_url))
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(tokens::font::subhead())
+                                .child(network_url.clone()),
+                        )
+                        .child(
+                            button(
+                                "daemon-web-copy",
+                                ButtonVariant::Secondary,
+                                ButtonSize::Md,
+                                pending,
+                                &theme,
+                            )
+                            .child(if self.control_was_copied("daemon-web-link") {
+                                tr!("common.copied")
+                            } else {
+                                tr!("common.copy")
+                            })
+                            .when(!pending, |button| {
+                                button.on_activation(cx, move |this, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        network_url.clone(),
+                                    ));
+                                    this.show_control_copied("daemon-web-link", cx);
+                                })
+                            }),
+                        ),
+                )
+            })
+    }
+
+    pub(super) fn configure_web_ui(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let mut settings = self.state.daemon_exposure.clone();
+        if !settings.enabled || self.daemon_reconfigure_pending {
+            return;
+        }
+        let value = self.daemon_web_password_input.read(cx).content();
+        let password = (enabled && !value.is_empty()).then(|| value.to_string());
+        if enabled
+            && ((password.is_none() && settings.web_password.is_none())
+                || password
+                    .as_ref()
+                    .is_some_and(|value| value.trim().is_empty() || value.chars().count() < 8))
+        {
+            self.show_toast(tr!("daemon.web_password_hint"));
+            return;
+        }
+        settings.web_ui_enabled = enabled;
+        self.apply_daemon_configuration(settings, password, cx);
+    }
+
     fn daemon_exposure_from_fields(
         &self,
         cx: &App,
@@ -891,6 +969,7 @@ impl Launcher {
         } else {
             let mut settings = self.state.daemon_exposure.clone();
             settings.enabled = false;
+            settings.web_ui_enabled = false;
             settings
         };
         self.apply_daemon_exposure(settings, cx);
@@ -925,7 +1004,18 @@ impl Launcher {
         settings: launcher_client::DaemonExposureSettings,
         cx: &mut Context<Self>,
     ) {
-        if self.daemon_reconfigure_pending || settings == self.state.daemon_exposure {
+        self.apply_daemon_configuration(settings, None, cx)
+    }
+
+    fn apply_daemon_configuration(
+        &mut self,
+        mut settings: launcher_client::DaemonExposureSettings,
+        password: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.daemon_reconfigure_pending
+            || (password.is_none() && settings == self.state.daemon_exposure)
+        {
             return;
         }
         if self.daemon.is_remote() {
@@ -952,16 +1042,22 @@ impl Launcher {
 
         self.daemon_reconfigure_pending = true;
         let daemon = self.daemon.clone();
-        let applied = settings.clone();
-        let restart = cx
-            .background_executor()
-            .spawn(async move { daemon.reconfigure(settings) });
+        let restart = cx.background_executor().spawn(async move {
+            if let Some(password) = password {
+                settings.web_password = Some(
+                    launcher_protocol::web_password::WebPassword::from_password(&password),
+                );
+            }
+            daemon.reconfigure(settings.clone()).map(|()| settings)
+        });
         cx.spawn(async move |this, cx| {
             let result = restart.await;
             let _ = this.update(cx, |this, cx| {
                 this.daemon_reconfigure_pending = false;
                 match result {
-                    Ok(()) => {
+                    Ok(applied) => {
+                        this.daemon_web_password_input
+                            .update(cx, |input, cx| input.clear(cx));
                         this.state.daemon_exposure = applied.clone();
                         this.runtimes.clear();
                         this.daemon_port_input.update(cx, |input, cx| {
@@ -1290,8 +1386,6 @@ impl Launcher {
         self.right_panel_diff_list_state.reset(line_count);
         self.right_panel_diff_tree_list_state
             .reset(self.right_panel_diff_tree_rows.borrow().len());
-        self.skills_list_state
-            .reset(self.skills_rows.borrow().len());
     }
 
     fn render_providers_settings(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2139,9 +2233,6 @@ impl Launcher {
         });
         self.project_search.update(cx, |input, cx| {
             input.set_placeholder(tr!("input.search_projects"), cx)
-        });
-        self.skills_search.update(cx, |input, cx| {
-            input.set_placeholder(tr!("skills.search"), cx)
         });
         self.provider_path_input.update(cx, |input, cx| {
             input.set_placeholder(tr!("input.detected_automatically"), cx)

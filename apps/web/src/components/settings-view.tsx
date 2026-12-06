@@ -7,7 +7,6 @@ import type {
 import { useEffect, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { ControlMenu } from '@/components/control-menu'
-import { SkillsSettings } from '@/components/skills-settings'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { QuotaSettings } from '@/components/quota-settings'
@@ -22,7 +21,7 @@ import {
   daemonKeys,
   updateDaemonSettings,
 } from '@/lib/daemon-api'
-import { useDaemon } from '@/lib/daemon-context'
+import { bundledWebUI, useDaemon } from '@/lib/daemon-context'
 import {
   applyThemeChoice,
   readThemeChoice,
@@ -39,7 +38,6 @@ export type SettingsPageId =
   | 'general'
   | 'appearance'
   | 'providers'
-  | 'skills'
   | 'usage'
   | 'quota'
   | 'daemon'
@@ -55,7 +53,6 @@ export const SETTINGS_PAGES: Array<{
   { id: 'general', label: 'General', labelKey: 'settings.general', icon: 'settings', keywords: 'general local projects conversations', keywordsKey: 'settings.general_keywords' },
   { id: 'appearance', label: 'Appearance', labelKey: 'settings.appearance', icon: 'appearance', keywords: 'appearance theme system light dark language', keywordsKey: 'settings.appearance_keywords' },
   { id: 'providers', label: 'Providers', labelKey: 'settings.providers', icon: 'bot', keywords: 'providers agents models cli version install detect antigravity agy claude codex cursor opencode amp grok pi omp oh my pi kimi', keywordsKey: 'settings.providers_keywords' },
-  { id: 'skills', label: 'Skills', labelKey: 'settings.skills', icon: 'package', keywords: 'skills library agent disable enable delete shared', keywordsKey: 'settings.skills_keywords' },
   { id: 'usage', label: 'Usage', labelKey: 'settings.usage', icon: 'chartColumn', keywords: 'usage tokens cost spend cache daily monthly project model history', keywordsKey: 'settings.usage_keywords' },
   { id: 'quota', label: 'Quota', labelKey: 'settings.quota', icon: 'chartQuota', keywords: 'quota limits balance credits remaining history resets', keywordsKey: 'settings.quota_keywords' },
   { id: 'daemon', label: 'Daemon', labelKey: 'settings.daemon', icon: 'server', keywords: 'daemon server remote web network connection url token websocket', keywordsKey: 'settings.daemon_keywords' },
@@ -146,26 +143,19 @@ export function SettingsView({
           ))}
         </nav>
       </aside>
-      <main className={cn(
-        'min-w-0 flex-1 border-l bg-background',
-        page === 'skills' ? 'overflow-hidden' : 'overflow-y-auto px-8 pb-12 pt-5',
-      )}>
-        {page === 'skills' ? (
-          <SkillsSettings projects={projects} />
-        ) : (
-          <div className={cn(
-            'mx-auto w-full',
-            page === 'quota' ? 'max-w-[1180px]' : page === 'usage' ? 'max-w-[1024px]' : 'max-w-[760px]',
-          )}>
-            <h1 className="text-[18px] font-medium">{activePage?.localizedLabel}</h1>
-            {page === 'general' && <GeneralSettings />}
-            {page === 'appearance' && <AppearanceSettings />}
-            {page === 'providers' && <ProvidersSettings />}
-            {page === 'usage' && <UsageSettings projects={projects} />}
-            {page === 'quota' && <QuotaSettings />}
-            {page === 'daemon' && <DaemonSettings />}
-          </div>
-        )}
+      <main className="min-w-0 flex-1 overflow-y-auto border-l bg-background px-8 pb-12 pt-5">
+        <div className={cn(
+          'mx-auto w-full',
+          page === 'quota' ? 'max-w-[1180px]' : page === 'usage' ? 'max-w-[1024px]' : 'max-w-[760px]',
+        )}>
+          <h1 className="text-[18px] font-medium">{activePage?.localizedLabel}</h1>
+          {page === 'general' && <GeneralSettings />}
+          {page === 'appearance' && <AppearanceSettings />}
+          {page === 'providers' && <ProvidersSettings />}
+          {page === 'usage' && <UsageSettings projects={projects} />}
+          {page === 'quota' && <QuotaSettings />}
+          {page === 'daemon' && <DaemonSettings />}
+        </div>
       </main>
     </div>
   )
@@ -477,12 +467,12 @@ function DaemonSettings() {
         <SettingText title={t('daemon.credentials_title')} description={t('daemon.web_connection_description')} />
         <div className="mt-4 divide-y rounded-xl border bg-background px-3">
           <DetailRow label={t('daemon.websocket_url')} value={config?.address ?? t('daemon.not_configured')} copy />
-          <DetailRow
+          {!bundledWebUI && <DetailRow
             copy={Boolean(config?.token)}
             label={t('daemon.token')}
             secret={Boolean(config?.token)}
             value={config?.token ?? t('daemon.not_configured')}
-          />
+          />}
           <DetailRow label={t('daemon.status')} value={t(`daemon.phase_${phase}`)} />
         </div>
         {error && <p className="mt-3 text-[11.5px] text-destructive">{error}</p>}

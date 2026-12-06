@@ -15,8 +15,6 @@ pub enum ButtonVariant {
     Ghost,
     /// Bordered destructive button (turns danger on hover).
     Destructive,
-    /// Armed/confirmed destructive state (tinted danger fill + danger border).
-    DestructiveArmed,
 }
 
 /// Standard button heights aligned to [`tokens::size`].
@@ -56,11 +54,6 @@ pub fn button(
         ButtonVariant::Secondary => (theme.border_strong, Some(theme.surface), theme.text),
         ButtonVariant::Ghost => (gpui::transparent_black(), None, theme.text_secondary),
         ButtonVariant::Destructive => (theme.border_strong, Some(theme.surface), theme.text_secondary),
-        ButtonVariant::DestructiveArmed => (
-            theme.danger,
-            Some(theme.danger.opacity(0.12)),
-            theme.danger,
-        ),
     };
 
     div()
@@ -81,9 +74,7 @@ pub fn button(
         .line_height(line_height)
         .font_weight(match variant {
             ButtonVariant::Ghost => FontWeight::NORMAL,
-            ButtonVariant::Secondary
-            | ButtonVariant::Destructive
-            | ButtonVariant::DestructiveArmed => FontWeight::MEDIUM,
+            ButtonVariant::Secondary | ButtonVariant::Destructive => FontWeight::MEDIUM,
         })
         .text_color(text_color)
         .focus_visible(|style| style.border_color(theme.accent))
@@ -100,9 +91,6 @@ pub fn button(
                 ButtonVariant::Destructive => element
                     .hover(|style| style.bg(theme.overlay).text_color(theme.danger))
                     .active(|style| style.bg(theme.overlay_strong).text_color(theme.danger)),
-                ButtonVariant::DestructiveArmed => element
-                    .hover(|style| style.bg(theme.danger.opacity(0.18)))
-                    .active(|style| style.bg(theme.danger.opacity(0.24))),
             }
         })
 }

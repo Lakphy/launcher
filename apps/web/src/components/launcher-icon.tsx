@@ -39,7 +39,6 @@ export const LAUNCHER_ICONS = {
   loaderCircle: 'i-launcher-loader-circle',
   lock: 'i-launcher-lock',
   lockOpen: 'i-launcher-lock-open',
-  package: 'i-launcher-package',
   paperclip: 'i-launcher-paperclip',
   panelLeft: 'i-launcher-panel-left',
   panelRight: 'i-launcher-panel-right',

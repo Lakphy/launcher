@@ -9,6 +9,7 @@ pub mod menu;
 pub mod motion;
 pub mod scrollbar;
 pub mod segmented;
+pub mod sidebar;
 pub mod skeleton;
 pub mod text_field;
 pub mod tokens;
@@ -561,7 +562,6 @@ mod tests {
             "icons/x.svg",
             "icons/bot.svg",
             "icons/rotate-cw.svg",
-            "icons/package.svg",
             "icons/trash.svg",
         ];
         for provider in ProviderKind::ALL {

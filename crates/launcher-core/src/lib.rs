@@ -51,7 +51,6 @@ pub mod pi_session;
 pub mod projectless;
 mod provider_maintenance;
 pub mod settings;
-pub mod skills;
 mod slash_command_catalog;
 pub mod terminal;
 pub mod theme;
@@ -63,6 +62,8 @@ pub mod worktree;
 mod fs_ext;
 mod protocol;
 mod server;
+mod web_ui;
+pub use web_ui::WebUi;
 
 pub use protocol::{
     APP_EXECUTABLE_ENV, ClientMessage, Command, DAEMON_ADDRESS_ENV, DAEMON_TOKEN_ENV, DaemonReady,

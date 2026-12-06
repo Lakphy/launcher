@@ -59,16 +59,20 @@ function RootComponent() {
 }
 
 function RootDocument({ children }: { children: ReactNode }) {
+  const app = (
+    <>
+      <DaemonProvider><RuntimeProvider>{children}</RuntimeProvider></DaemonProvider>
+      <Toaster position="top-center" richColors closeButton />
+    </>
+  )
+  if (import.meta.env.MODE === 'bundled') return app
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
         <HeadContent />
       </head>
       <body>
-        <DaemonProvider>
-          <RuntimeProvider>{children}</RuntimeProvider>
-        </DaemonProvider>
-        <Toaster position="top-center" richColors closeButton />
+        {app}
         <Scripts />
       </body>
     </html>

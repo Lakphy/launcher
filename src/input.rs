@@ -642,6 +642,7 @@ pub struct TextInput {
     focus_handle: FocusHandle,
     mode: FieldMode,
     read_only: bool,
+    password: bool,
     /// Enter submits this multi-line field instead of inserting a newline;
     /// Shift+Enter still breaks the line. (One-line fields always submit.)
     submit_on_enter: bool,
@@ -767,6 +768,7 @@ impl TextInput {
             focus_handle,
             mode: FieldMode::SingleLine,
             read_only: false,
+            password: false,
             submit_on_enter: false,
             auto_height: false,
             accepts_media_paste: false,
@@ -915,6 +917,34 @@ impl TextInput {
     pub fn media_paste(mut self) -> Self {
         self.accepts_media_paste = true;
         self
+    }
+
+    pub fn password(mut self) -> Self {
+        self.password = true;
+        self
+    }
+
+    // GPUI indexes shaped text in UTF-8 bytes. The mask has one bullet per scalar.
+    fn display_offset(&self, offset: usize) -> usize {
+        if self.password {
+            self.content[..self.content.floor_char_boundary(offset)]
+                .chars()
+                .count()
+                * '•'.len_utf8()
+        } else {
+            offset
+        }
+    }
+
+    fn content_offset(&self, index: usize) -> usize {
+        if self.password {
+            self.content
+                .char_indices()
+                .nth(index / '•'.len_utf8())
+                .map_or(self.content.len(), |(byte, _)| byte)
+        } else {
+            index.min(self.content.len())
+        }
     }
 
     /// Make Escape clear the field first, the filter-field convention: only
@@ -1073,7 +1103,8 @@ impl TextInput {
     /// field has painted once.
     pub fn position_for_offset(&self, offset: usize) -> Option<(Point<Pixels>, Pixels)> {
         let layout = self.last_layout.as_ref()?;
-        let position = layout.position_for_index(offset.min(self.content.len()))?;
+        let position =
+            layout.position_for_index(self.display_offset(offset.min(self.content.len())))?;
         Some((position, layout.line_height()))
     }
 
@@ -1913,6 +1944,9 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.password {
+            return;
+        }
         if self.selected_range.is_empty() {
             // Nothing here to copy. The composer holds focus almost all the
             // time, so propagating lets an outer handler — the transcript's
@@ -1926,6 +1960,9 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.password {
+            return;
+        }
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
@@ -2104,10 +2141,11 @@ impl TextInput {
         let Some(layout) = self.last_layout.as_ref() else {
             return 0;
         };
-        layout
-            .index_for_position(position)
-            .unwrap_or_else(|index| index)
-            .min(self.content.len())
+        self.content_offset(
+            layout
+                .index_for_position(position)
+                .unwrap_or_else(|index| index),
+        )
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -2235,7 +2273,11 @@ impl EntityInputHandler for TextInput {
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
-        Some(self.content[range].to_string())
+        Some(if self.password {
+            "•".repeat(self.content[range].encode_utf16().count())
+        } else {
+            self.content[range].to_string()
+        })
     }
 
     fn selected_text_range(
@@ -2364,8 +2406,8 @@ impl EntityInputHandler for TextInput {
     ) -> Option<Bounds<Pixels>> {
         let layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
-        let start = layout.position_for_index(range.start)?;
-        let end = layout.position_for_index(range.end)?;
+        let start = layout.position_for_index(self.display_offset(range.start))?;
+        let end = layout.position_for_index(self.display_offset(range.end))?;
         let line_height = layout.line_height();
         if start.y == end.y {
             Some(Bounds::from_corners(
@@ -2387,10 +2429,11 @@ impl EntityInputHandler for TextInput {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         let layout = self.last_layout.as_ref()?;
-        let utf8_index = layout
-            .index_for_position(point)
-            .unwrap_or_else(|index| index)
-            .min(self.content.len());
+        let utf8_index = self.content_offset(
+            layout
+                .index_for_position(point)
+                .unwrap_or_else(|index| index),
+        );
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -2569,9 +2612,9 @@ impl InputElement {
             (
                 input.is_visually_focused(window),
                 (
-                    input.selected_range.start,
-                    input.cursor_offset(),
-                    input.selected_range.end,
+                    input.display_offset(input.selected_range.start),
+                    input.display_offset(input.cursor_offset()),
+                    input.display_offset(input.selected_range.end),
                 ),
                 !input.content.is_empty() && input.selected_range == (0..input.content.len()),
                 input.scroll_offset,
@@ -2768,14 +2811,22 @@ impl Element for InputElement {
         let style = window.text_style();
         let theme = Theme::current(cx);
         let content_is_empty = content.is_empty();
+        let display_range =
+            |r: &Range<usize>| input.display_offset(r.start)..input.display_offset(r.end);
+        let selected = display_range(&input.selected_range);
+        let marked = input.marked_range.as_ref().map(display_range);
         let (display_text, text_color, selected_range, marked_range) = if content_is_empty {
             (input.placeholder.clone(), theme.text_ghost, None, None)
         } else {
             (
-                content,
+                if input.password {
+                    "•".repeat(content.chars().count()).into()
+                } else {
+                    content
+                },
                 style.color,
-                Some(&input.selected_range),
-                input.marked_range.as_ref(),
+                Some(&selected),
+                marked.as_ref(),
             )
         };
         let base_run = TextRun {
@@ -2870,7 +2921,7 @@ impl Element for InputElement {
                         layout.bounds().top() + layout.line_height() * navigation.visual_row as f32,
                     )
                 })
-                .or_else(|| layout.position_for_index(cursor));
+                .or_else(|| layout.position_for_index(input.display_offset(cursor)));
             let quad = (input.selected_range.is_empty() && cursor_visible)
                 .then_some(cursor_position)
                 .flatten()
@@ -2966,6 +3017,7 @@ impl Render for TextInput {
             .key_context("TextInput")
             .id("composer-field")
             .track_focus(&self.focus_handle(cx))
+            .when(self.password, |field| field.tab_index(0))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))

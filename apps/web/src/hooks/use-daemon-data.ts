@@ -10,7 +10,6 @@ import {
   listSessionTurnRefs,
   listComposerFiles,
   loadComposerDrafts,
-  loadSkills,
   loadDaemonSettings,
   loadTaskState,
   loadUsageHistory,
@@ -212,15 +211,6 @@ export function useProviderDetections(enabled = true) {
     })),
   })
   return collectProviderQueries(queries)
-}
-
-export function useSkills(projects: Parameters<typeof loadSkills>[1]) {
-  const { client, config, phase } = useDaemon()
-  return useQuery({
-    queryKey: daemonKeys.skills(config?.address ?? 'disconnected'),
-    queryFn: () => loadSkills(requireClient(client), projects),
-    enabled: phase === 'connected' && Boolean(client && config),
-  })
 }
 
 export function useUsageHistory(

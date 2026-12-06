@@ -385,23 +385,6 @@ impl Backend for LauncherBackend {
                 );
                 Ok(ResponsePayload::UsageHistory { history })
             }
-            Command::LoadSkills { projects } => {
-                let locations = crate::skills::skill_locations(&projects);
-                Ok(ResponsePayload::SkillsCatalog {
-                    catalog: crate::skills::scan_skills(&locations),
-                })
-            }
-            Command::SetSkillsEnabled { dirs, enabled } => {
-                for dir in dirs {
-                    crate::skills::set_skill_enabled(&dir, enabled)
-                        .map_err(|error| anyhow!(error))?;
-                }
-                Ok(ResponsePayload::Ack)
-            }
-            Command::TrashSkills { dirs } => {
-                crate::skills::trash_skills(&dirs).map_err(|error| anyhow!(error))?;
-                Ok(ResponsePayload::Ack)
-            }
             Command::LoadTaskState => {
                 let state = self.task_state.lock();
                 Ok(ResponsePayload::TaskState {
@@ -1904,9 +1887,6 @@ fn handle_driver_command(
         | Command::FetchPlanUsage { .. }
         | Command::ProbeComputerPermissions { .. }
         | Command::LoadUsageHistory { .. }
-        | Command::LoadSkills { .. }
-        | Command::SetSkillsEnabled { .. }
-        | Command::TrashSkills { .. }
         | Command::LoadTaskState
         | Command::SaveTaskState { .. }
         | Command::RemoveSession

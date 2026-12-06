@@ -208,7 +208,6 @@ fn updater_button_available_content(
 const SIDEBAR_SESSION_CARD_HEIGHT: f32 = 51.0;
 const SIDEBAR_SESSION_ROW_GAP: f32 = 1.0;
 const SIDEBAR_SESSION_ROW_HEIGHT: f32 = SIDEBAR_SESSION_CARD_HEIGHT + SIDEBAR_SESSION_ROW_GAP;
-const SIDEBAR_ACTION_ROW_HEIGHT: f32 = 32.0;
 const SIDEBAR_GROUP_HEADER_HEIGHT: f32 = 28.0;
 const SIDEBAR_GROUP_HEADER_BOTTOM_GAP: f32 = 2.0;
 const SIDEBAR_SHOW_MORE_ROW_HEIGHT: f32 = 30.0;
@@ -557,99 +556,32 @@ impl Launcher {
             )
     }
 
-    fn render_sidebar_action_row(
-        &self,
-        id: &'static str,
-        icon_path: &'static str,
-        label: String,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let theme = Theme::current(cx);
-        div()
-            .id(id)
-            .tab_index(0)
-            .w_full()
-            .h(px(SIDEBAR_ACTION_ROW_HEIGHT))
-            .flex_none()
-            .px(px(6.0))
-            .rounded(tokens::radius::sm())
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .flex()
-            .items_center()
-            .gap(tokens::space::sm())
-.cursor_pointer()
-            .focus_visible(|style| style.border_color(theme.accent))
-            .hover(|element| element.bg(theme.sidebar_item_hover))
-            .active(|element| element.bg(theme.sidebar_item_active))
-            .child(
-                div()
-                    .size(tokens::size::control_xs())
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(icon_path, tokens::size::ICON_MD, theme.text_secondary)),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(tokens::font::body())
-                    .text_color(theme.text_secondary)
-                    .child(label),
-            )
-    }
-
     fn render_sidebar_new_session(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        self.render_sidebar_action_row(
+        let theme = Theme::current(cx);
+        sidebar_ui::nav_item(
             "sidebar-new-session",
             "icons/compose.svg",
             tr!("menu.new_task"),
-            cx,
+            false,
+            &theme,
         )
-        .on_click(cx.listener(|this, _, window, cx| {
+        .on_activation(cx, |this, window, cx| {
             this.new_session_action(&NewSession, window, cx);
-        }))
-        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                this.new_session_action(&NewSession, window, cx);
-                cx.stop_propagation();
-            }
-        }))
+        })
     }
 
     fn render_dashboard_link(&self, link: DashboardLink, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = Theme::current(cx);
-        self.render_sidebar_action_row(
-            link.label_key,
+        sidebar_ui::nav_item(
+            link.page.sidebar_item_id(),
             link.icon,
             crate::i18n::translate(link.label_key),
-            cx,
+            self.active_page == Some(link.page),
+            &theme,
         )
-        .when(self.active_page == Some(link.page), |el| {
-            el.bg(theme.sidebar_item_background)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text)
-                .pr(tokens::space::sm())
-                .child(div().flex_1())
-                .child(icon(
-                    "icons/chevron-right.svg",
-                    tokens::size::ICON_XS,
-                    theme.text_secondary,
-                ))
+        .on_activation(cx, move |this, window, cx| {
+            this.open_dashboard(link.page, window, cx);
         })
-        .on_click(
-            cx.listener(move |this, _, window, cx| this.open_dashboard(link.page, window, cx)),
-        )
-        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-            if !event.keystroke.modifiers.modified()
-                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-            {
-                this.open_dashboard(link.page, window, cx);
-                cx.stop_propagation();
-            }
-        }))
     }
 
     fn start_available_update(&mut self, cx: &mut Context<Self>) {
@@ -776,22 +708,22 @@ impl Launcher {
         )
     }
 
-    fn render_sidebar_footer(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_sidebar_footer(&self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
         div()
-            .flex_none()
-            .h(tokens::size::titlebar_height())
-            .px(tokens::size::window_edge_inset())
+            .w_full()
             .flex()
             .items_center()
-            .child(
-                toolbar_icon_button("open-settings", "icons/settings.svg", theme)
-                    .tab_index(0)
-                    .tooltip(Tooltip::text(tr_cow!("common.settings")))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_settings_action(&OpenSettings, window, cx);
-                    })),
-            )
+            .when(!self.is_settings_route(), |footer| {
+                footer.child(
+                    toolbar_icon_button("open-settings", "icons/settings.svg", theme)
+                        .tab_index(0)
+                        .tooltip(Tooltip::text(tr_cow!("common.settings")))
+                        .on_activation(cx, |this, window, cx| {
+                            this.open_settings_action(&OpenSettings, window, cx);
+                        }),
+                )
+            })
             .child(div().flex_1())
             .when_some(self.render_updater_button(cx), |footer, button| {
                 footer.child(button)
@@ -893,12 +825,21 @@ impl Launcher {
         }
     }
 
-    pub(super) fn render_sidebar(
+    pub(super) fn render_sidebar_header(&self, cx: &mut Context<Self>) -> Div {
+        sidebar_ui::nav_list()
+            .child(self.render_sidebar_new_session(cx))
+            .children(
+                DASHBOARD_LINKS
+                    .into_iter()
+                    .map(|link| self.render_dashboard_link(link, cx)),
+            )
+    }
+
+    pub(super) fn render_sidebar_body(
         &self,
-        width: f32,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let theme = Theme::current(cx);
         self.ensure_sidebar_branch_labels(cx);
 
@@ -930,73 +871,26 @@ impl Launcher {
             self.sidebar_list_state.scroll_px_offset_for_scrollbar().y < px(-0.5);
         let entity = cx.entity().downgrade();
 
-        div()
-            .w(px(width))
-            .h_full()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .bg(theme.sidebar)
-            .child(self.render_layout_titlebar(window, cx))
-            .child(
-                div()
-                    .flex_none()
-                    .px(tokens::size::window_edge_inset())
-                    .pb(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .tab_group()
-                    .child(self.render_sidebar_new_session(cx))
-                    .children(
-                        DASHBOARD_LINKS
-                            .into_iter()
-                            .map(|link| self.render_dashboard_link(link, cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .id("sidebar-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .child(
-                        div()
-                            .px(tokens::size::window_edge_inset())
-                            .size_full()
-                            .child(
-                            list(
-                                self.sidebar_list_state.clone(),
-                                move |index, _window, cx| {
-                                    entity
-                                        .upgrade()
-                                        .map(|entity| {
-                                            entity.update(cx, |this, cx| {
-                                                this.sidebar_row(index, &rows, cx)
-                                            })
-                                        })
-                                        .unwrap_or_else(|| div().into_any_element())
-                                },
-                            )
-                            .size_full(),
-                        ),
-                    )
-                    .child(scrollbar::vertical(
-                        &self.sidebar_list_state,
-                        &self.sidebar_scrollbar,
-                    ))
-                    .when(history_scrolled, |scroll| {
-                        scroll.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .w_full()
-                                .h(px(1.0))
-                                .bg(theme.border),
-                        )
-                    }),
-            )
-            .child(self.render_sidebar_footer(cx))
+        sidebar_ui::scroll_body(
+            "sidebar-scroll",
+            history_scrolled,
+            div().px(px(sidebar_ui::PADDING_X)).size_full().child(
+                list(
+                    self.sidebar_list_state.clone(),
+                    move |index, _window, cx| {
+                        entity
+                            .upgrade()
+                            .map(|entity| {
+                                entity.update(cx, |this, cx| this.sidebar_row(index, &rows, cx))
+                            })
+                            .unwrap_or_else(|| div().into_any_element())
+                    },
+                )
+                .size_full(),
+            ),
+            scrollbar::vertical(&self.sidebar_list_state, &self.sidebar_scrollbar),
+            &theme,
+        )
     }
 
     /// Keep a newly selected task visible without disturbing the sidebar when

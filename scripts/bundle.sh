@@ -161,6 +161,10 @@ if [ ! -d "$sparkle_framework_source" ]; then
   mv "$sparkle_staging" "$sparkle_cache_entry"
 fi
 
+# Build assets before replacing the previous signed app.
+web_staging="$cargo_target_dir/$profile/web-ui"
+rm -rf "$web_staging"
+bun scripts/bundle-web.ts "$web_staging"
 rm -rf "$bundle"
 mkdir -p "$contents/MacOS" "$contents/Resources/computer-use" "$contents/Resources/skills/launcher-computer-use" "$contents/Helpers"
 cp "$cargo_target_dir/$profile/launcher" "$contents/MacOS/$app_name"
@@ -170,6 +174,7 @@ if [ "$profile" = "release" ]; then
   cp "$cargo_target_dir/$profile/launcher-daemon" "$daemon_executable"
   chmod 755 "$daemon_executable"
 fi
+mv "$web_staging" "$contents/Resources/web-ui"
 cp resources/Info.plist "$contents/Info.plist"
 cp "resources/$icon_file" "$contents/Resources/AppIcon.icns"
 cp resources/computer-use/pi-extension.ts "$contents/Resources/computer-use/pi-extension.ts"

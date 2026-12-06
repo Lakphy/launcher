@@ -1,6 +1,18 @@
 # Launcher Web
 
-Browser client for an existing Launcher daemon. The Cloudflare Worker serves the
+Launcher Desktop ships this client. In **Settings → Daemon**, enable daemon
+exposure, enter a connection password (at least eight characters), then turn on
+**Enable Web UI**. Open it on this computer or copy the network link to another
+device. The page connects to the same host and port. Select **Remember me** to stay signed in on this browser for 30 days, including
+after a daemon restart. The browser saves a signed session ticket. Changing the
+password invalidates every previous ticket. With the box unchecked, reloading
+the page asks for the password again.
+Changing the password or disabling the Web UI restarts the managed daemon
+and disconnects existing clients. Use HTTP on a trusted network only. For
+remote access, forward both HTTP and WebSocket traffic through an HTTPS proxy
+that preserves the original Host header.
+
+The separately hosted browser client also supports existing daemons. The Cloudflare Worker serves the
 TanStack Start application only; it does not start, proxy, or store credentials
 for a daemon.
 

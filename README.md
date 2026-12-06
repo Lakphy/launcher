@@ -93,8 +93,12 @@ copy its stable authentication token. It remains loopback-only by default.
 When connected to a daemon managed outside the desktop process, Launcher never
 interprets daemon paths on the client machine. The local folder picker and PTY
 are therefore unavailable until the protocol gains daemon-host picker and
-terminal-stream endpoints; files, diffs, Git, skills, usage, task state, and
+terminal-stream endpoints; files, diffs, Git, usage, task state, and
 attachments already use daemon RPC.
+
+To use the bundled Web UI, enable daemon exposure in Settings → Daemon, set a
+connection password, enable Web UI, and open the link. The daemon serves the
+page and its WebSocket on the configured port. Web UI is off by default.
 
 Release apps bundle and sign `launcher-daemon`. Development keeps the daemon at
 `target/debug/launcher-debug-daemon`, allowing provider-only edits to rebuild and
@@ -154,7 +158,7 @@ bun run dev
 ```
 
 The embedded browser and experimental computer-use integration currently
-remain macOS-only. Agent sessions, projects, transcripts, skills, usage,
+remain macOS-only. Agent sessions, projects, transcripts, usage,
 diffs, file editing, and the terminal run natively on Linux and Windows.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and checks.

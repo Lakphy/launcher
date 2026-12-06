@@ -34,6 +34,8 @@ pub const DEFAULT_EXPOSED_DAEMON_PORT: u16 = 34_123;
 #[serde(default)]
 pub struct DaemonExposureSettings {
     pub enabled: bool,
+    pub web_ui_enabled: bool,
+    pub web_password: Option<launcher_protocol::web_password::WebPassword>,
     pub port: u16,
     pub allowed_origins: Vec<String>,
     pub token: String,
@@ -43,6 +45,8 @@ impl Default for DaemonExposureSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            web_ui_enabled: false,
+            web_password: None,
             port: DEFAULT_EXPOSED_DAEMON_PORT,
             allowed_origins: vec!["http://localhost:3001".into()],
             token: Self::new_token(),
@@ -162,6 +166,15 @@ impl DaemonProcess {
             .arg(std::process::id().to_string());
         if settings.enabled {
             command.arg("--allow-non-loopback");
+        }
+        let verifier_env = launcher_protocol::web_password::WEB_PASSWORD_ENV;
+        command.env_remove(verifier_env);
+        if settings.enabled && settings.web_ui_enabled {
+            let password = settings
+                .web_password
+                .as_ref()
+                .context("Web UI requires a password")?;
+            command.env(verifier_env, serde_json::to_string(password)?);
         }
         for origin in &settings.allowed_origins {
             command.arg("--allow-origin").arg(origin);

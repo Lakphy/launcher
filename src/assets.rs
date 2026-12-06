@@ -165,7 +165,6 @@ const ICONS: &[(&str, &[u8])] = icons![
     "loader-circle",
     "lock",
     "lock-open",
-    "package",
     "panel-left",
     "panel-right",
     "pencil",

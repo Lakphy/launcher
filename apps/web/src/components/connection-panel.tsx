@@ -4,7 +4,7 @@ import { Input } from '@/components/ui/input'
 import { StartupScreen } from '@/components/startup-screen'
 import { LauncherIcon } from '@/components/launcher-icon'
 import { useDocumentTitle } from '@/hooks/use-document-title'
-import { useDaemon } from '@/lib/daemon-context'
+import { bundledWebUI, useDaemon } from '@/lib/daemon-context'
 import { useI18n } from '@/lib/i18n'
 import launcherAppIconUrl from '../../../../resources/app-icon.png'
 
@@ -40,6 +40,10 @@ export function ConnectionPanel({ title }: { title?: string } = {}) {
     }
   }
 
+  const visibilityLabel = bundledWebUI
+    ? t(tokenRevealed ? 'daemon.web_hide_password' : 'daemon.web_show_password')
+    : t(tokenRevealed ? 'daemon.hide_token' : 'daemon.reveal_token')
+
   return (
     <main className="flex min-h-dvh w-full items-center justify-center overflow-y-auto bg-background p-5 pb-12">
       <div className="w-full max-w-[520px]">
@@ -52,13 +56,13 @@ export function ConnectionPanel({ title }: { title?: string } = {}) {
           />
           <h1 className="mt-3 text-xl font-medium tracking-tight">{t('web.connect_title')}</h1>
           <p className="mx-auto mt-2 max-w-sm text-[12.5px] leading-[19px] text-[var(--text-tertiary)]">
-            {t('web.connect_description')}
+            {t(bundledWebUI ? 'daemon.web_login_hint' : 'web.connect_description')}
           </p>
         </div>
 
         <section className="mt-6 rounded-[13px] bg-[var(--raised)] p-5">
           <form className="space-y-4" onSubmit={submit}>
-            <label className="grid gap-1.5 sm:grid-cols-[120px_1fr] sm:items-center">
+            {!bundledWebUI && <label className="grid gap-1.5 sm:grid-cols-[120px_1fr] sm:items-center">
               <span className="text-[12px] font-medium">{t('daemon.websocket_url')}</span>
               <Input
                 autoCapitalize="none"
@@ -69,27 +73,28 @@ export function ConnectionPanel({ title }: { title?: string } = {}) {
                 value={address}
                 onChange={(event) => setAddress(event.target.value)}
               />
-            </label>
+            </label>}
             <div className="grid gap-1.5 sm:grid-cols-[120px_1fr] sm:items-center">
               <label className="text-[12px] font-medium" htmlFor="daemon-connection-token">
-                {t('daemon.token')}
+                {t(bundledWebUI ? 'daemon.web_password' : 'daemon.token')}
               </label>
               <div className="relative">
                 <Input
                   autoComplete="current-password"
                   className="bg-card pr-10"
                   id="daemon-connection-token"
-                  placeholder={t('web.token_placeholder')}
+                  placeholder={t(bundledWebUI ? 'daemon.web_password' : 'web.token_placeholder')}
+                  required
                   type={tokenRevealed ? 'text' : 'password'}
                   value={token}
                   onChange={(event) => setToken(event.target.value)}
                 />
                 <Button
-                  aria-label={t(tokenRevealed ? 'daemon.hide_token' : 'daemon.reveal_token')}
+                  aria-label={visibilityLabel}
                   aria-pressed={tokenRevealed}
                   className="absolute right-1 top-1 size-7 text-[var(--text-tertiary)]"
                   size="icon-sm"
-                  title={t(tokenRevealed ? 'daemon.hide_token' : 'daemon.reveal_token')}
+                  title={visibilityLabel}
                   type="button"
                   variant="ghost"
                   onClick={() => setTokenRevealed((revealed) => !revealed)}
@@ -106,9 +111,9 @@ export function ConnectionPanel({ title }: { title?: string } = {}) {
                 onChange={(event) => setRemember(event.target.checked)}
               />
               <span>
-                {t('web.remember_device')}
+                {t(bundledWebUI ? 'web.remember_me' : 'web.remember_device')}
                 <span className="mt-0.5 block text-[10.5px] leading-4 text-[var(--text-tertiary)]">
-                  {t('web.remember_device_description')}
+                  {t(bundledWebUI ? 'web.remember_login_hint' : 'web.remember_device_description')}
                 </span>
               </span>
             </label>
@@ -126,12 +131,12 @@ export function ConnectionPanel({ title }: { title?: string } = {}) {
           </form>
         </section>
 
-        <div className="mt-3 flex gap-2 rounded-lg bg-accent px-3 py-2 text-[10.5px] leading-4 text-[var(--text-tertiary)]">
+        {!bundledWebUI && <div className="mt-3 flex gap-2 rounded-lg bg-accent px-3 py-2 text-[10.5px] leading-4 text-[var(--text-tertiary)]">
           <LauncherIcon className="mt-0.5 size-3.5 shrink-0" name="lock" />
           <p>
             {t('web.security_warning')}
           </p>
-        </div>
+        </div>}
       </div>
     </main>
   )

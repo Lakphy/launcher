@@ -4,6 +4,21 @@ export interface ConnectionConfig {
   remember: boolean
 }
 
+// Origin-scoped so other services on the same host but different ports cannot read it.
+const REMEMBERED_LOGIN_KEY = 'launcher.web.remembered-session.v1'
+
+export function readRememberedLogin(): string | null {
+  try { return window.localStorage.getItem(REMEMBERED_LOGIN_KEY) } catch { return null }
+}
+
+export function storeRememberedLogin(ticket: string): void {
+  window.localStorage.setItem(REMEMBERED_LOGIN_KEY, ticket)
+}
+
+export function clearRememberedLogin(): void {
+  if (readRememberedLogin() !== null) window.localStorage.removeItem(REMEMBERED_LOGIN_KEY)
+}
+
 const SESSION_KEY = 'launcher.remote.session.v1'
 const PERSISTENT_KEY = 'launcher.remote.persistent.v1'
 

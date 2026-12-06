@@ -96,6 +96,7 @@
         "@egoist/tailwindcss-icons": "^1.9.2",
         "@rolldown/plugin-babel": "^0.2.3",
         "@tailwindcss/vite": "^4.2.2",
+        "@types/bun": "latest",
         "@types/d3-scale": "4.0.9",
         "@types/node": "^22.5.4",
         "@types/react": "^19.0.8",

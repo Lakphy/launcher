@@ -162,10 +162,6 @@ settings.appearance_keywords:
   en: appearance theme system light dark language english chinese simplified font size text editor
 settings.providers_keywords:
   en: providers agents models cli version install detect antigravity agy claude codex cursor opencode amp grok pi
-settings.skills:
-  en: Skills
-settings.skills_keywords:
-  en: skills skill library agent disable enable delete antigravity agy claude codex cursor opencode pi amp shared
 settings.usage_keywords:
   en: usage tokens cost spend cache daily chart model breakdown history antigravity agy claude codex
 settings.daemon_keywords:
@@ -190,6 +186,24 @@ daemon.connection_title:
   en: Listener access
 daemon.connection_description:
   en: Browser origins must match exactly. Separate multiple origins with commas.
+daemon.web_enable:
+  en: Enable Web UI
+daemon.web_hide_password:
+  en: Hide password
+daemon.web_show_password:
+  en: Show password
+daemon.web_password:
+  en: Connection password
+daemon.web_password_hint:
+  en: Enter a password of at least 8 characters
+daemon.web_hint:
+  en: Set a password, then enable browser access. Use HTTP only on a trusted network, or use HTTPS through a TLS proxy.
+daemon.web_open:
+  en: Open Web UI
+daemon.web_login_hint:
+  en: Enter the connection password set in Launcher.
+daemon.web_login_failed:
+  en: Password rejected. Check the password and try again in a moment.
 daemon.port:
   en: Port
 daemon.port_description:
@@ -270,6 +284,14 @@ web.connect_description:
   en: Enter the remote listener URL and token from Desktop Settings → Daemon.
 web.token_placeholder:
   en: Daemon access token
+web.remember_me:
+  en: Remember me
+web.remember_login_hint:
+  en: Stay signed in on this browser for 30 days.
+web.remember_expired:
+  en: Please enter your password to sign in again.
+web.remember_unavailable:
+  en: This browser could not save your login. Turn off Remember me to continue.
 web.remember_device:
   en: Remember on this device
 web.remember_device_description:
@@ -1040,95 +1062,6 @@ command_scope.builtin:
   en: built-in
 command_scope.launcher:
   en: launcher
-
-skills.search:
-  en: Search skills…
-skills.count_one:
-  en: 1 skill
-skills.count_many:
-  en: "%{count} skills"
-skills.count_disabled:
-  en: "%{count} disabled"
-skills.filter_caption:
-  en: "%{shown} of %{total} shown"
-skills.scanning:
-  en: Scanning skill folders…
-skills.no_match:
-  en: No skills match your search
-skills.section_user:
-  en: User
-skills.source_shared:
-  en: Shared
-skills.scope_user_detail:
-  en: available in every project
-skills.scope_in_project:
-  en: "in %{project}"
-skills.filter_all:
-  en: All skills
-skills.select_placeholder:
-  en: Select a skill
-skills.detail_invoke:
-  en: Invoke
-skills.detail_location:
-  en: Location
-skills.detail_contents:
-  en: Contents
-skills.detail_updated:
-  en: Updated
-skills.no_description:
-  en: No description
-skills.disabled_badge:
-  en: Disabled
-skills.file_count_one:
-  en: 1 supporting file
-skills.file_count_many:
-  en: "%{count} supporting files"
-skills.updated_just_now:
-  en: Just now
-skills.updated_minutes:
-  en: "%{count}m ago"
-skills.updated_hours:
-  en: "%{count}h ago"
-skills.updated_days:
-  en: "%{count}d ago"
-skills.allowed_tools:
-  en: Tools
-skills.duplicate_one:
-  en: Same name in 1 other location — the most specific copy wins
-skills.duplicate_many:
-  en: "Same name in %{count} other locations — the most specific copy wins"
-skills.open_file:
-  en: Open SKILL.md
-skills.reveal:
-  en: Show in File Manager
-skills.copy_path:
-  en: Copy Path
-skills.path_copied:
-  en: Path copied
-skills.delete:
-  en: Delete
-skills.confirm_delete:
-  en: Confirm delete
-skills.deleted_toast:
-  en: "Moved “%{name}” to the Trash"
-skills.delete_failed:
-  en: "Couldn’t delete the skill: %{error}"
-skills.toggle_failed:
-  en: "Couldn’t update the skill: %{error}"
-skills.empty_title:
-  en: No skills yet
-skills.empty_description:
-  en: A skill is a folder with a SKILL.md — reusable instructions any agent can load, like a deploy runbook or a review checklist. Skills installed for Claude Code, Codex, and every other agent show up here, invoked as /name.
-skills.library:
-  en: Skills library
-skills.details:
-  en: Skill details
-skills.section_user_skills:
-  en: User skills
-skills.enable_named:
-  en: Enable %{name}
-skills.disable_named:
-  en: Disable %{name}
 
 commands.fast_description:
   en: Toggle fast mode

@@ -55,6 +55,7 @@ pub struct ServerOptions {
     /// do not; React Native does and identifies itself with `x-launcher-client`.
     /// An empty set therefore still permits native clients only.
     pub allowed_origins: HashSet<String>,
+    pub web_ui: Option<Arc<crate::WebUi>>,
     /// Only a daemon owned by the desktop process should accept the global
     /// shutdown control message. Service-managed daemons keep running when an
     /// authenticated client disconnects.
@@ -665,56 +666,70 @@ fn handle_connection(
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_HANDSHAKE_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_HANDSHAKE_MESSAGE_BYTES));
-    let allowed_origins = options.allowed_origins.clone();
-    let mut socket = accept_hdr_with_config(
-        stream,
-        move |request: &HandshakeRequest, response: HandshakeResponse| {
-            validate_handshake(request, response, &allowed_origins)
-        },
-        Some(config),
-    )
-    .context("WebSocket handshake failed")?;
+    let (mut socket, web_login) = if let Some(web) = &options.web_ui {
+        let Some(upgraded) = web.accept(stream, config, &options.allowed_origins)? else {
+            return Ok(());
+        };
+        upgraded
+    } else {
+        let allowed_origins = options.allowed_origins.clone();
+        let socket = accept_hdr_with_config(
+            stream,
+            move |request: &HandshakeRequest, response: HandshakeResponse| {
+                validate_handshake(request, response, &allowed_origins)
+            },
+            Some(config),
+        )
+        .context("WebSocket handshake failed")?;
+        (socket, None)
+    };
     let hello = read_client_message(&mut socket)?;
-    let resume_from = match hello {
-        ClientMessage::Hello {
-            protocol_version,
-            token,
-            resume_from,
-            ..
-        } if protocol_version == PROTOCOL_VERSION && token_matches(expected_token, &token) => {
-            resume_from
-        }
-        ClientMessage::Hello {
-            protocol_version, ..
-        } if protocol_version != PROTOCOL_VERSION => {
-            launcher_diagnostics::Event::new("connection.protocol_mismatch").emit();
-            write_json(
-                &mut socket,
-                &ServerMessage::Rejected {
-                    message: format!(
-                        "protocol {protocol_version} is unsupported; expected {PROTOCOL_VERSION}"
-                    ),
-                },
-            )?;
-            return Ok(());
-        }
-        ClientMessage::Hello { .. } => {
-            launcher_diagnostics::Event::new("connection.authentication_failed").emit();
-            write_json(
-                &mut socket,
-                &ServerMessage::Rejected {
-                    message: "authentication failed".into(),
-                },
-            )?;
-            return Ok(());
-        }
-        _ => bail!("first daemon message was not a hello"),
+    let ClientMessage::Hello {
+        protocol_version,
+        token,
+        resume_from,
+        ..
+    } = hello
+    else {
+        bail!("first daemon message was not a hello");
+    };
+    if protocol_version != PROTOCOL_VERSION {
+        launcher_diagnostics::Event::new("connection.protocol_mismatch").emit();
+        write_json(
+            &mut socket,
+            &ServerMessage::Rejected {
+                message: format!(
+                    "protocol {protocol_version} is unsupported; expected {PROTOCOL_VERSION}"
+                ),
+            },
+        )?;
+        return Ok(());
+    }
+    let login = match web_login {
+        Some(mode) => options
+            .web_ui
+            .as_ref()
+            .context("Web UI is disabled")?
+            .login(mode, expected_token, &token),
+        None if token_matches(expected_token, &token) => Ok(None),
+        None => Err(()),
+    };
+    let Ok(remembered_session) = login else {
+        launcher_diagnostics::Event::new("connection.authentication_failed").emit();
+        write_json(
+            &mut socket,
+            &ServerMessage::Rejected {
+                message: "authentication failed".into(),
+            },
+        )?;
+        return Ok(());
     };
     write_json(
         &mut socket,
         &ServerMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
             daemon_version: env!("CARGO_PKG_VERSION").into(),
+            remembered_session,
         },
     )?;
     socket.set_config(|config| {
@@ -756,7 +771,7 @@ fn handle_connection(
                     dispatcher.dispatch(request, outgoing.clone(), subscriber_id);
                 }
                 Ok(ClientMessage::Shutdown) => {
-                    if options.allow_shutdown {
+                    if options.allow_shutdown && web_login.is_none() {
                         write_json(&mut socket, &ServerMessage::ShuttingDown)?;
                         shutdown.store(true, Ordering::Release);
                         break;
@@ -797,7 +812,7 @@ fn handle_connection(
     Ok(())
 }
 
-fn validate_handshake(
+pub(crate) fn validate_handshake(
     request: &HandshakeRequest,
     response: HandshakeResponse,
     allowed_origins: &HashSet<String>,
@@ -1291,6 +1306,120 @@ mod tests {
                 _ => Ok(ResponsePayload::Ack),
             }
         }
+    }
+
+    #[test]
+    fn bundled_web_ui_serves_routes_and_isolates_password_login() {
+        use launcher_protocol::web_password::WebPassword;
+        use std::io::{Read, Write};
+        use tungstenite::client::IntoClientRequest;
+
+        let directory = std::env::temp_dir().join(format!("launcher-web-ui-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(directory.join("assets")).unwrap();
+        std::fs::write(directory.join("index.html"), "web shell").unwrap();
+        std::fs::write(directory.join("assets/main.js"), "web asset").unwrap();
+        let password = "a test password";
+        let token = "native capability";
+        let web =
+            crate::WebUi::new(directory.clone(), WebPassword::from_password(password)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = stop.clone();
+        let server = std::thread::spawn(move || {
+            serve(
+                listener,
+                token.into(),
+                Arc::new(TestBackend::default()),
+                done,
+                ServerOptions {
+                    web_ui: Some(Arc::new(web)),
+                    ..ServerOptions::default()
+                },
+            )
+            .unwrap()
+        });
+
+        let get = |path: &str| {
+            let mut stream = TcpStream::connect(address).unwrap();
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: {address}\r\n\r\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        assert!(get("/").ends_with("web shell"));
+        assert!(get("/settings/general").ends_with("web shell"));
+        assert!(get("/assets/main.js").ends_with("web asset"));
+        assert!(get("/assets/../index.html").starts_with("HTTP/1.1 404"));
+        assert!(get("/missing").starts_with("HTTP/1.1 404"));
+
+        let open = |path: &str, origin: &str| {
+            let mut request = format!("ws://{address}{path}")
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert(ORIGIN, origin.parse().unwrap());
+            tungstenite::client(request, TcpStream::connect(address).unwrap())
+        };
+        let origin = format!("http://{address}");
+        assert!(open("/web/v1", "https://unrelated.example").is_err());
+        assert!(open("/v1", &origin).is_err());
+        let login = |path: &str, secret: &str| {
+            let (mut socket, _) = open(path, &origin).unwrap();
+            write_json(
+                &mut socket,
+                &ClientMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    token: secret.into(),
+                    client_id: Uuid::new_v4(),
+                    resume_from: Vec::new(),
+                },
+            )
+            .unwrap();
+            serde_json::from_str::<ServerMessage>(socket.read().unwrap().to_text().unwrap())
+                .unwrap()
+        };
+        assert!(matches!(
+            login("/web/v1", password),
+            ServerMessage::Hello {
+                remembered_session: None,
+                ..
+            }
+        ));
+        let ServerMessage::Hello {
+            remembered_session: Some(ticket),
+            ..
+        } = login("/web/v1?remember", password)
+        else {
+            panic!("remembered login did not issue a ticket");
+        };
+        assert!(matches!(
+            login("/web/v1?resume", &ticket),
+            ServerMessage::Hello {
+                remembered_session: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            login("/web/v1?resume", password),
+            ServerMessage::Rejected { .. }
+        ));
+        assert!(DaemonClient::connect(&address.to_string(), ticket).is_err());
+        assert!(matches!(
+            login("/web/v1", token),
+            ServerMessage::Rejected { .. }
+        ));
+        assert!(matches!(
+            login("/web/v1", password),
+            ServerMessage::Rejected { .. }
+        )); // cooldown
+        assert!(DaemonClient::connect(&address.to_string(), token.into()).is_ok());
+        assert!(DaemonClient::connect(&address.to_string(), password.into()).is_err());
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

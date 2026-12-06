@@ -23,7 +23,6 @@ import type {
   RuntimeMode,
   SessionMessageMatch,
   SlashCommand,
-  SkillsCatalog,
   UsageHistory,
   UsageWindow,
   LauncherClient,
@@ -52,7 +51,6 @@ export const daemonKeys = {
     ['daemon', address, 'quota-history'] as const,
   quotaHistory: (address: string, provider: ProviderKind) =>
     ['daemon', address, 'quota-history', provider] as const,
-  skills: (address: string) => ['daemon', address, 'skills'] as const,
   usage: (address: string, window: UsageWindow) =>
     ['daemon', address, 'usage', JSON.stringify(window)] as const,
   workspace: (address: string, cwd: string) =>
@@ -198,32 +196,6 @@ export async function probeProvider(
     'providerProbe',
   )
   return { ...response.probe, version: response.version }
-}
-
-export async function loadSkills(
-  client: LauncherClient,
-  projects: Project[],
-): Promise<SkillsCatalog> {
-  const response = expectResponse(
-    await client.request({
-      type: 'loadSkills',
-      projects: projects.map((project) => [project.name, project.path]),
-    }),
-    'skillsCatalog',
-  )
-  return response.catalog
-}
-
-export async function setSkillsEnabled(
-  client: LauncherClient,
-  dirs: string[],
-  enabled: boolean,
-): Promise<void> {
-  expectResponse(await client.request({ type: 'setSkillsEnabled', dirs, enabled }), 'ack')
-}
-
-export async function trashSkills(client: LauncherClient, dirs: string[]): Promise<void> {
-  expectResponse(await client.request({ type: 'trashSkills', dirs }), 'ack')
 }
 
 export async function loadUsageHistory(
