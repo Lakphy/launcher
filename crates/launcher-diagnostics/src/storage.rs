@@ -137,12 +137,12 @@ mod tests {
         files.retry = None;
         files.write(&3);
         assert_eq!(files.lost, 2);
+        drop(files);
         assert_eq!(
             fs::read_to_string(fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path())
                 .unwrap(),
             "3\n"
         );
-        drop(files);
         fs::remove_dir_all(dir).unwrap();
     }
 
