@@ -16,6 +16,11 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.1.3]
+
+- Update a provider’s CLI and refresh its available models from the desktop model picker.
+- Add rotating local diagnostic logs for the desktop app and daemon to help troubleshoot provider failures, slow requests, and performance issues.
+
 ## [0.1.2]
 
 - Include Antigravity (`agy`) transcripts, token/cost pricing, and project attribution in Usage history across Desktop and Web.
