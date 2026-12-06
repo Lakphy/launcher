@@ -16,6 +16,13 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.2.0]
+
+- Redesign provider settings into a dedicated two-column management view per coding agent, covering General, Models, Built-in Commands, Usage, Quota, Skills, and MCP servers.
+- Add full create, edit, toggle, and delete management for local provider Skills and MCP servers across supported agents with lossless config preservation and secret redaction.
+- Expand native slash command support across coding agents (`/compact`, `/review`, `/stats`, `/rename`, `/mode`, `/effort`, `/fork`, `/rewind`, `/diff`, `/files`, `/terminal`, `/commit`, `/branch`, `/skills`, `/mcp`, `/usage`, `/quota`, `/settings`) with provider-scoped composer autocomplete.
+- Improve embedded right-panel browser memory and responsiveness with lazy WebView initialization and background LRU suspension.
+
 ## [0.1.4]
 
 - Open the bundled Web UI from Settings → launcher-daemon and connect from a browser with a password. Web access is off by default.
