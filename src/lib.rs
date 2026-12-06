@@ -195,8 +195,12 @@ impl LauncherApplicationExt for Application {
 }
 
 pub fn run() {
-    let daemon = crate::daemon::start_process()
-        .unwrap_or_else(|error| panic!("failed to start Launcher daemon: {error:#}"));
+    launcher_diagnostics::start("desktop", env!("CARGO_PKG_VERSION"));
+    let started = std::time::Instant::now();
+    let daemon = crate::daemon::start_process().unwrap_or_else(|error| {
+        launcher_diagnostics::failed("daemon.start_failed", error.root_cause());
+        panic!("failed to start Launcher daemon: {error:#}")
+    });
     gpui_platform::application()
         .with_assets(crate::assets::Assets)
         .with_main_window_reopen()
@@ -406,7 +410,11 @@ pub fn run() {
             // A Linux handoff retains the previous prefix until this freshly
             // relaunched build has successfully opened its main window.
             crate::updater::signal_relaunch_ready();
+            let mut event = launcher_diagnostics::Event::new("desktop.window_ready");
+            event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+            event.emit();
         });
+    launcher_diagnostics::finish();
 }
 
 /// Rebuild the native menu bar in the active locale. GPUI menus own their

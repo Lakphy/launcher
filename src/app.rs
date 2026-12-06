@@ -200,6 +200,12 @@ enum ModelPickerTab {
     Provider(ProviderKind),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProviderAction {
+    UpdateClient,
+    RefreshModels,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum BranchPickerMode {
     #[default]
@@ -1125,10 +1131,12 @@ pub struct Launcher {
     updater_button_animation_from_reveal: f32,
     updater_button_animation_generation: u64,
     probes: Vec<ProviderProbe>,
-    provider_probe_tx: Sender<ProviderProbe>,
-    provider_probe_events: Receiver<ProviderProbe>,
+    provider_probe_tx: Sender<(u64, ProviderProbe)>,
+    provider_probe_events: Receiver<(u64, ProviderProbe)>,
+    provider_actions: HashMap<ProviderKind, ProviderAction>,
     provider_model_discoveries: HashSet<ProviderKind>,
-    provider_model_discoveries_pending: HashSet<ProviderKind>,
+    provider_model_discoveries_pending: HashMap<ProviderKind, u64>,
+    provider_catalog_generation: u64,
     /// CLI version per provider, probed off-thread. Missing key means the
     /// probe has not answered yet; `None` means it ran and found nothing.
     provider_versions: HashMap<ProviderKind, Option<String>>,
@@ -1229,7 +1237,7 @@ pub struct Launcher {
     /// Keyboard cursor over the model picker's filtered rows. `None` means the
     /// keyboard has not moved yet, so `enter` takes the first row.
     model_picker_highlight: Option<usize>,
-    model_picker_scroll: ScrollHandle,
+    model_picker_scroll: ListState,
     model_picker_scrollbar: Rc<ScrollbarState>,
     /// Focus for the picker's no-providers state. The panel takes focus on
     /// open so `escape` has a focused descendant to dispatch up from, and
@@ -1844,6 +1852,7 @@ impl Launcher {
                 self.show_success_toast(tr!("updater.up_to_date"));
             }
             crate::updater::UpdaterEvent::Failed(error) => {
+                launcher_diagnostics::failure("updater.failed", &error);
                 self.updater_status = crate::updater::UpdateStatus::Idle;
                 self.reset_updater_button_animation();
                 self.show_toast(tr!("updater.failed", error = error));
@@ -2508,6 +2517,7 @@ impl Launcher {
             // made inside the debounce window is durable before the process
             // exits. Filesystem work still stays off the UI thread.
             cx.on_app_quit(|this, cx| {
+                launcher_diagnostics::Event::new("desktop.quit_requested").emit();
                 this.capture_current_composer_draft(cx);
                 this.composer_draft_save_generation =
                     this.composer_draft_save_generation.saturating_add(1);
@@ -2545,7 +2555,7 @@ impl Launcher {
                             this.reveal_selected_picker_model();
                         } else {
                             this.model_picker_highlight = Some(0);
-                            this.model_picker_scroll.scroll_to_item(0);
+                            this.model_picker_scroll.scroll_to_reveal_item(0);
                         }
                         cx.notify();
                     }
@@ -2789,8 +2799,10 @@ impl Launcher {
                 probes,
                 provider_probe_tx,
                 provider_probe_events,
+                provider_actions: HashMap::new(),
                 provider_model_discoveries: HashSet::new(),
-                provider_model_discoveries_pending: HashSet::new(),
+                provider_model_discoveries_pending: HashMap::new(),
+                provider_catalog_generation: 0,
                 provider_versions: HashMap::new(),
                 provider_version_tx,
                 provider_version_events,
@@ -2836,7 +2848,7 @@ impl Launcher {
                 open_in_apps: Rc::new(Vec::new()),
                 model_picker_tab,
                 model_picker_highlight: None,
-                model_picker_scroll: ScrollHandle::new(),
+                model_picker_scroll: ListState::new(0, ListAlignment::Top, px(116.0)),
                 model_picker_scrollbar: ScrollbarState::new(),
                 model_picker_empty_focus,
                 branch_picker_mode: BranchPickerMode::Browse,

@@ -903,7 +903,9 @@ impl StateStore {
     }
 
     pub fn load_or_fresh(&self, cwd: PathBuf) -> PersistedState {
-        let mut state = match self.load() {
+        let mut state = match self.load().inspect_err(|error| {
+            launcher_diagnostics::failed("state.load_fallback", error);
+        }) {
             Ok(state) => {
                 self.task_state_loaded.store(true, Ordering::Release);
                 state
@@ -929,7 +931,9 @@ impl StateStore {
                 .iter_mut()
                 .find(|session| session.id == selected)
         {
-            let _ = self.hydrate(session);
+            if let Err(error) = self.hydrate(session) {
+                launcher_diagnostics::failed("state.hydrate_failed", &error);
+            }
         }
         state
     }

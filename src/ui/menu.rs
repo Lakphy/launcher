@@ -42,7 +42,9 @@ actions!(
         SelectPreviousEntry,
         SelectNextTab,
         SelectPreviousTab,
-        ConfirmEntry
+        ConfirmEntry,
+        UpdatePickerClient,
+        RefreshPickerModels
     ]
 );
 
@@ -69,6 +71,16 @@ const PANEL_FIELD_CONTEXT: &str = "LauncherMenu > TextInput";
 pub fn init(cx: &mut App) {
     use gpui::KeyBinding;
     cx.bind_keys([
+        KeyBinding::new(
+            "secondary-shift-u",
+            UpdatePickerClient,
+            Some("ProviderModelPicker"),
+        ),
+        KeyBinding::new(
+            "secondary-r",
+            RefreshPickerModels,
+            Some("ProviderModelPicker"),
+        ),
         KeyBinding::new("escape", DismissMenu, Some(MENU_CONTEXT)),
         KeyBinding::new("down", SelectNextEntry, Some(PANEL_FIELD_CONTEXT)),
         KeyBinding::new("up", SelectPreviousEntry, Some(PANEL_FIELD_CONTEXT)),

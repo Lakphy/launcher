@@ -1413,7 +1413,8 @@ impl Launcher {
     }
 
     pub(super) fn request_provider_model_discovery(&mut self, provider: ProviderKind) {
-        if !provider.supports_model_discovery()
+        if self.provider_actions.contains_key(&provider)
+            || !provider.supports_model_discovery()
             || self.provider_model_discoveries.contains(&provider)
         {
             return;
@@ -1426,7 +1427,10 @@ impl Launcher {
             return;
         };
         self.provider_model_discoveries.insert(provider);
-        self.provider_model_discoveries_pending.insert(provider);
+        self.provider_catalog_generation += 1;
+        let generation = self.provider_catalog_generation;
+        self.provider_model_discoveries_pending
+            .insert(provider, generation);
         let provider_probe_tx = self.provider_probe_tx.clone();
         let event_wake = self.event_wake_tx.clone();
         let daemon = self.daemon.client();
@@ -1447,7 +1451,7 @@ impl Launcher {
                     Ok(launcher_client::ResponsePayload::ProviderProbe { probe, .. }) => probe,
                     _ => probe,
                 };
-                if provider_probe_tx.send(discovered).is_ok() {
+                if provider_probe_tx.send((generation, discovered)).is_ok() {
                     signal_event_pump(&event_wake);
                 }
             })
@@ -1464,11 +1468,135 @@ impl Launcher {
     /// The stale catalog stays on screen until the fresh probe lands, so an
     /// open menu never blanks into a loading state while it refreshes.
     pub(super) fn refresh_provider_model_discovery(&mut self, provider: ProviderKind) {
-        if self.provider_model_discoveries_pending.contains(&provider) {
+        if self
+            .provider_model_discoveries_pending
+            .contains_key(&provider)
+        {
             return;
         }
         self.provider_model_discoveries.remove(&provider);
         self.request_provider_model_discovery(provider);
+    }
+
+    pub(super) fn provider_action_available(
+        &self,
+        provider: ProviderKind,
+        action: ProviderAction,
+    ) -> bool {
+        self.provider_probe(provider)
+            .is_some_and(|probe| probe.installed)
+            && !self.provider_actions.contains_key(&provider)
+            && self.provider_detection_remaining == 0
+            && !self
+                .provider_model_discoveries_pending
+                .contains_key(&provider)
+            && match action {
+                ProviderAction::UpdateClient => {
+                    !self.provider_version_probes_pending.contains(&provider)
+                }
+                ProviderAction::RefreshModels => provider.supports_model_discovery(),
+            }
+    }
+
+    pub(super) fn run_provider_action(
+        &mut self,
+        provider: ProviderKind,
+        action: ProviderAction,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.provider_action_available(provider, action) {
+            return;
+        }
+        let Some(path) = self
+            .provider_probe(provider)
+            .and_then(|probe| probe.path.clone())
+        else {
+            return;
+        };
+        let binary_override = self.state.provider_binary_overrides.get(&provider).cloned();
+        let command = match action {
+            ProviderAction::UpdateClient => launcher_client::Command::UpdateProviderClient {
+                provider,
+                expected_path: path.clone(),
+            },
+            ProviderAction::RefreshModels => launcher_client::Command::RefreshProviderModels {
+                provider,
+                binary_override: binary_override.clone(),
+            },
+        };
+        self.provider_actions.insert(provider, action);
+        let daemon = self.daemon.client();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match daemon.request(Uuid::nil(), Uuid::nil(), command)? {
+                        launcher_client::ResponsePayload::ProviderProbe { probe, version } => {
+                            Ok((probe, version))
+                        }
+                        _ => anyhow::bail!("Unexpected provider response"),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.provider_actions.remove(&provider);
+                cx.notify();
+                if this.state.provider_binary_overrides.get(&provider) != binary_override.as_ref()
+                    || this
+                        .provider_probe(provider)
+                        .and_then(|probe| probe.path.as_ref())
+                        != Some(&path)
+                {
+                    this.refresh_provider_detection(Some(provider));
+                    return;
+                }
+                let name = provider.display_name();
+                match (action, result) {
+                    (ProviderAction::UpdateClient, Ok((probe, version))) => {
+                        this.provider_versions.insert(provider, version);
+                        if let Some(existing) =
+                            this.probes.iter_mut().find(|p| p.provider == provider)
+                        {
+                            existing.path = probe.path;
+                            existing.installed = probe.installed;
+                        }
+                        this.show_success_toast(tr!("models.client_updated", provider = name));
+                        this.refresh_provider_model_discovery(provider);
+                    }
+                    (ProviderAction::RefreshModels, Ok((probe, _))) => {
+                        let count = probe.models.len();
+                        if let Some(existing) =
+                            this.probes.iter_mut().find(|p| p.provider == provider)
+                        {
+                            *existing = probe;
+                        }
+                        if this.model_picker_tab == ModelPickerTab::Provider(provider)
+                            && this.model_search.read(cx).content().trim().is_empty()
+                        {
+                            this.model_picker_highlight = None;
+                            this.reveal_selected_picker_model();
+                        }
+                        this.show_success_toast(tr!(
+                            "models.refreshed",
+                            provider = name,
+                            count = count
+                        ));
+                    }
+                    (ProviderAction::RefreshModels, Err(error)) => this.show_toast(tr!(
+                        "models.refresh_failed",
+                        provider = name,
+                        error = error.to_string()
+                    )),
+                    (ProviderAction::UpdateClient, Err(error)) => this.show_toast(tr!(
+                        "models.update_failed",
+                        provider = name,
+                        error = error.to_string()
+                    )),
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Ask every installed CLI for its version, one short-lived subprocess per
@@ -1478,7 +1606,7 @@ impl Launcher {
         let targets = self
             .probes
             .iter()
-            .filter(|probe| probe.installed)
+            .filter(|probe| probe.installed && !self.provider_actions.contains_key(&probe.provider))
             .map(|probe| probe.provider)
             .collect::<Vec<_>>();
         for provider in targets {
@@ -1603,7 +1731,15 @@ impl Launcher {
                 .iter_mut()
                 .find(|existing| existing.provider == provider)
             {
-                if self.provider_model_discoveries_pending.contains(&provider) {
+                if existing.path != probe.path {
+                    self.provider_model_discoveries_pending.remove(&provider);
+                }
+                if existing.path == probe.path
+                    && (self
+                        .provider_model_discoveries_pending
+                        .contains_key(&provider)
+                        || self.provider_actions.contains_key(&provider))
+                {
                     // A manual refresh may overlap an older live discovery.
                     // Keep that newer catalog while still accepting PATH
                     // detection from this response.
@@ -1710,6 +1846,12 @@ impl Launcher {
             .save(&mut self.state)
             .err()
             .map(|error| error.to_string());
+        if let Some(error) = &daemon_error {
+            launcher_diagnostics::failure("settings.save_failed", error);
+        }
+        if let Some(error) = &app_error {
+            launcher_diagnostics::failure("state.save_failed", error);
+        }
         if let Some(error) = daemon_error.or(app_error) {
             self.show_toast(tr!("errors.save_local_state", error = error));
         } else {
@@ -3581,6 +3723,7 @@ impl Launcher {
     pub(super) fn drain_event_pump(&mut self, cx: &mut Context<Self>) -> EventPumpSchedule {
         // `|` on purpose: a busy provider must not starve the other result
         // queues just because its own drain reported a change first.
+        let started = Instant::now();
         let drivers_changed = self.drain_driver_events(cx);
         let providers_changed =
             self.drain_provider_probe_events() | self.drain_provider_detection_events();
@@ -3608,6 +3751,7 @@ impl Launcher {
         // A finished turn asks for a checkpoint from a handler with no
         // `Context`; this is where that `git` work leaves the UI thread.
         self.start_pending_checkpoint_captures(cx);
+        launcher_diagnostics::drained(started.elapsed());
 
         if self
             .runtimes
@@ -3624,7 +3768,10 @@ impl Launcher {
 
     pub(super) fn drain_provider_probe_events(&mut self) -> bool {
         let mut changed = false;
-        while let Ok(probe) = self.provider_probe_events.try_recv() {
+        while let Ok((generation, probe)) = self.provider_probe_events.try_recv() {
+            if self.provider_model_discoveries_pending.get(&probe.provider) != Some(&generation) {
+                continue;
+            }
             self.provider_model_discoveries_pending
                 .remove(&probe.provider);
             if let Some(existing) = self
@@ -3666,6 +3813,7 @@ impl Launcher {
             };
             let follow_up_remeasure = std::mem::take(&mut runtime.stream_remeasure_pending);
             Self::collect_runtime_events(&mut runtime);
+            launcher_diagnostics::pending(runtime.pending_events.len());
             let mut runtime_changed = false;
             let mut background_changed = false;
             let mut markdown_changed = false;

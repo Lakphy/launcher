@@ -488,6 +488,15 @@ common.close: 閉じる
 common.default: デフォルト
 
 composer.no_providers: 送信するにはプロバイダーをインストールするか有効にしてください
+models.update_client: "クライアントを更新"
+models.updating_client: "更新中…"
+models.refresh: "モデルを再取得"
+models.refreshing: "取得中…"
+models.version_unknown: "バージョン不明"
+models.client_updated: "%{provider} の更新が完了しました"
+models.refreshed: "%{provider} から %{count} 件のモデルを取得しました"
+models.refresh_failed: "%{provider} のモデルを取得できませんでした。%{error}"
+models.update_failed: "%{provider} を更新できませんでした。%{error}"
 models.none_found: モデルが見つかりません
 models.favorite_hint: モデルにスターを付けると、ここに固定できます
 models.loading: モデルを読み込み中…

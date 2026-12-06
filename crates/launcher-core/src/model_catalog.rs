@@ -128,6 +128,17 @@ pub fn discover_catalog(
     provider: ProviderKind,
     binary: &Path,
 ) -> (Vec<ProviderModel>, Vec<ProviderAgentPreset>) {
+    let (models, presets) = discover_live_catalog(provider, binary);
+    let models = models
+        .unwrap_or_else(|| cached_models(provider).unwrap_or_else(|| fallback_models(provider)));
+    (models, presets)
+}
+
+/// A manual refresh must distinguish a live answer from the offline fallback.
+pub(crate) fn discover_live_catalog(
+    provider: ProviderKind,
+    binary: &Path,
+) -> (Option<Vec<ProviderModel>>, Vec<ProviderAgentPreset>) {
     let (discovered, discovered_presets) = match provider {
         // Amp exposes stable agent modes rather than a model inventory. Keep
         // the picker aligned with the modes advertised by the current CLI.
@@ -145,13 +156,11 @@ pub fn discover_catalog(
         ProviderKind::OhMyPi => (discover_pi_models(binary, PiDialect::OhMyPi), None),
     };
     let models = if discovered.is_empty() {
-        // A failed or empty probe keeps the last successful discovery over
-        // the hardcoded catalog, so one bad CLI run can't shrink the picker.
-        cached_models(provider).unwrap_or_else(|| fallback_models(provider))
+        None
     } else {
         let models = deduplicate(discovered);
         write_cached_models(provider, &models);
-        models
+        Some(models)
     };
     let presets = discovered_presets.unwrap_or_else(|| fallback_agent_presets(provider));
     (models, presets)
@@ -200,9 +209,13 @@ fn write_models_file(path: &Path, models: &[ProviderModel]) -> std::io::Result<(
     }
     // Write-then-rename so a crash mid-write can't leave a torn file for the
     // next launch to trip over.
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, serde_json::to_vec(models)?)?;
-    std::fs::rename(temporary, path)
+    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = std::fs::write(&temporary, serde_json::to_vec(models)?)
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
 }
 
 /// Claude Code's sessionless SDK initialization response carries the exact
@@ -1479,6 +1492,7 @@ fn discover_codex_models(binary: &Path) -> Vec<ProviderModel> {
 
     let mut models = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut complete = false;
     for request_id in 1..=32_u64 {
         let params = cursor
             .as_ref()
@@ -1494,18 +1508,22 @@ fn discover_codex_models(binary: &Path) -> Vec<ProviderModel> {
         let Some(response) = recv_rpc_response(&rx, request_id, CODEX_RPC_TIMEOUT) else {
             break;
         };
+        if !response.pointer("/result/data").is_some_and(Value::is_array) {
+            break;
+        }
         models.extend(parse_codex_model_response(&response));
         cursor = response
             .pointer("/result/nextCursor")
             .and_then(Value::as_str)
             .map(str::to_owned);
         if cursor.is_none() {
+            complete = true;
             break;
         }
     }
     let _ = child.kill();
     let _ = child.wait();
-    models
+    if complete { models } else { Vec::new() }
 }
 
 fn parse_codex_model_response(response: &Value) -> Vec<ProviderModel> {

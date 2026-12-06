@@ -19,6 +19,7 @@ path = "src/bin/launcher-debug-daemon.rs"
 required-features = ["dev-binary"]
 
 [dependencies]
+launcher-diagnostics = { path = "../launcher-diagnostics" }
 anyhow = "1.0"
 serde_json = "1.0"
 launcher-core = { path = "../launcher-core" }

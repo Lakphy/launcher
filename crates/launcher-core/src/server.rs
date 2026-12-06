@@ -601,6 +601,7 @@ pub fn serve(
         shutdown.clone(),
         options.enable_background_quota,
     );
+    launcher_diagnostics::Event::new("daemon.serving").emit();
     let dispatcher = Arc::new(RequestDispatcher::new(backend.clone(), hub.clone()));
     let options = Arc::new(options);
     let active_connections = Arc::new(AtomicUsize::new(0));
@@ -628,6 +629,10 @@ pub fn serve(
                         if let Err(error) =
                             handle_connection(stream, &token, dispatcher, hub, shutdown, &options)
                         {
+                            launcher_diagnostics::failed(
+                                "connection.failed",
+                                error.root_cause(),
+                            );
                             eprintln!("launcher-daemon connection ended: {error:#}");
                         }
                     })
@@ -682,6 +687,7 @@ fn handle_connection(
         ClientMessage::Hello {
             protocol_version, ..
         } if protocol_version != PROTOCOL_VERSION => {
+            launcher_diagnostics::Event::new("connection.protocol_mismatch").emit();
             write_json(
                 &mut socket,
                 &ServerMessage::Rejected {
@@ -693,6 +699,7 @@ fn handle_connection(
             return Ok(());
         }
         ClientMessage::Hello { .. } => {
+            launcher_diagnostics::Event::new("connection.authentication_failed").emit();
             write_json(
                 &mut socket,
                 &ServerMessage::Rejected {
@@ -726,6 +733,7 @@ fn handle_connection(
     let (outgoing, outgoing_rx) = bounded(MAX_QUEUED_MESSAGES_PER_SUBSCRIBER);
     let (subscriber, kicked) = Subscriber::new(outgoing.clone());
     let subscriber_id = hub.subscribe(&resume_from, subscriber);
+    launcher_diagnostics::Event::new("connection.accepted").emit();
     // A short SO_RCVTIMEO can be reported as a connection reset on Windows
     // while the socket is still open. A few of those are ignored; a peer that
     // is actually gone keeps failing and the connection still ends.
@@ -733,6 +741,7 @@ fn handle_connection(
 
     'connection: while !shutdown.load(Ordering::Acquire) {
         if kicked.try_recv().is_ok() {
+            launcher_diagnostics::Event::new("connection.subscriber_dropped").emit();
             break;
         }
         while let Ok(message) = outgoing_rx.try_recv() {
@@ -761,6 +770,7 @@ fn handle_connection(
                 }
                 Ok(ClientMessage::Hello { .. }) => {}
                 Err(error) => {
+                    launcher_diagnostics::Event::new("connection.invalid_message").emit();
                     eprintln!("launcher-daemon ignored invalid message: {error}");
                 }
             },
@@ -1005,7 +1015,55 @@ fn handle_request(
         if starts_runtime {
             hub.begin_runtime(session_id, runtime_id);
         }
-        let outcome = match backend.handle(request, hub.event_sink(session_id, runtime_id)) {
+        let operation = request.command.operation_name();
+        let provider = match &request.command {
+            Command::ProbeProvider { provider, .. }
+            | Command::FetchPlanUsage { provider, .. }
+            | Command::LoadQuotaHistory { provider }
+            | Command::ListProviderSessions { provider, .. } => Some(provider.id()),
+            _ => None,
+        };
+        let turn = match &request.command {
+            Command::Prompt { turn_id, .. } => *turn_id,
+            _ => None,
+        };
+        let user_action = matches!(
+            request.command,
+            Command::Prompt { .. } | Command::Cancel | Command::Respond { .. } | Command::CloseSession
+        );
+        let started = std::time::Instant::now();
+        let result = backend.handle(request, hub.event_sink(session_id, runtime_id));
+        let elapsed = started.elapsed();
+        launcher_diagnostics::request_handled();
+        if result.is_err() || starts_runtime || user_action || elapsed >= Duration::from_millis(250) {
+            let name = if result.is_err() {
+                "rpc.failed"
+            } else if starts_runtime {
+                "rpc.runtime_started"
+            } else if user_action {
+                "rpc.completed"
+            } else {
+                "rpc.slow"
+            };
+            let mut event = launcher_diagnostics::Event::scoped(name, session_id, runtime_id);
+            event.provider = provider;
+            event.turn = turn;
+            event.operation = Some(operation);
+            event.request = (!notification).then_some(request_id);
+            event.elapsed_ms = Some(elapsed.as_millis() as u64);
+            if let Err(error) = &result {
+                event.describe_error(error.root_cause());
+                event.sqlite_code = error
+                    .downcast_ref::<rusqlite::Error>()
+                    .and_then(rusqlite::Error::sqlite_error)
+                    .map(|err| err.extended_code);
+                event.os_error = error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error);
+            }
+            event.emit();
+        }
+        let outcome = match result {
             Ok(payload) => ResponseOutcome::Ok { payload },
             Err(error) => ResponseOutcome::Error {
                 error: RpcError::from(error),

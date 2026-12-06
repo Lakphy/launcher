@@ -396,6 +396,7 @@ impl Render for Launcher {
         // Panel geometry first: the browser sync right below reads whether a
         // panel is mid-slide, and settling here rather than at the point of
         // use keeps the pane islands and the transcript on one set of widths.
+        launcher_diagnostics::rendered();
         let panels = self.settle_panel_slides(window);
         if panels.sliding {
             // The manual drive for the width tweens — the same scheduling

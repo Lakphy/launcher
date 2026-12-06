@@ -60,8 +60,14 @@ pub fn discover_provider_models(mut probe: ProviderProbe) -> ProviderProbe {
 /// normalized value rather than subprocess output.
 pub fn probe_provider_version(binary: &Path) -> Option<String> {
     let mut command = crate::command_env::command(binary);
-    let command = command.arg("--version").stdin(std::process::Stdio::null());
-    let output = crate::command_env::output(command).ok()?;
+    let output = crate::command_env::run_capture(
+        command.arg("--version"),
+        std::time::Duration::from_secs(8),
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),

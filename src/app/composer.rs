@@ -3,6 +3,8 @@ use super::*;
 use anyhow::Context as _;
 use base64::Engine as _;
 
+const MODEL_PICKER_ROW_HEIGHT: f32 = 36.0;
+
 const COMPUTER_USE_PREVIEW_WIDTH: f32 = 304.0;
 const COMPUTER_USE_PREVIEW_HEIGHT: f32 = 172.0;
 const COMPUTER_USE_PREVIEW_RADIUS: f32 = tokens::radius::MD;
@@ -911,10 +913,7 @@ impl Launcher {
         let searching = !normalized_query.is_empty();
         let selected_tab = self.model_picker_tab;
         let selected_model = selected_model.map(str::to_owned);
-        let probes = self.probes.clone();
-        let disabled_providers = self.state.disabled_providers.clone();
-        let pending_discoveries = self.provider_model_discoveries_pending.clone();
-        let favorites = self.state.favorite_models.clone();
+        let discovering = matches!(selected_tab, ModelPickerTab::Provider(kind) if self.provider_model_discoveries_pending.contains_key(&kind));
         let weak = cx.entity().downgrade();
         let search = self.model_search.clone();
         let search_focus = search.read(cx).focus_handle(cx);
@@ -943,15 +942,14 @@ impl Launcher {
                         let locked = this
                             .selected_session()
                             .is_some_and(|session| !session.messages.is_empty());
-                        let provider =
-                            if !locked && this.state.disabled_providers.contains(&provider) {
-                                ProviderKind::ALL
-                                    .into_iter()
-                                    .find(|kind| this.provider_enabled(*kind))
-                                    .unwrap_or(provider)
-                            } else {
-                                provider
-                            };
+                        let provider = if !locked && !this.provider_enabled(provider) {
+                            ProviderKind::ALL
+                                .into_iter()
+                                .find(|kind| this.provider_enabled(*kind))
+                                .unwrap_or(provider)
+                        } else {
+                            provider
+                        };
                         this.model_picker_tab = ModelPickerTab::Provider(provider);
                         // Opening re-runs the tab's catalog discovery so models
                         // authored since launch appear without a restart; the
@@ -1000,9 +998,9 @@ impl Launcher {
         // `enter` selects.
         let available_models = Rc::new(if handle.is_open() {
             visible_picker_models(
-                &probes,
-                &favorites,
-                &disabled_providers,
+                &self.probes,
+                &self.state.favorite_models,
+                &self.state.disabled_providers,
                 locked_provider,
                 selected_tab,
                 &normalized_query,
@@ -1010,10 +1008,37 @@ impl Launcher {
         } else {
             Vec::new()
         });
+        let rail = if handle.is_open() {
+            ProviderKind::ALL
+                .into_iter()
+                .filter(|kind| {
+                    picker_rail_shows_provider(
+                        &self.probes,
+                        &self.state.disabled_providers,
+                        locked_provider,
+                        *kind,
+                    )
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let favorites = Rc::new(if handle.is_open() {
+            self.state.favorite_models.clone()
+        } else {
+            Vec::new()
+        });
+        let action_provider = match selected_tab {
+            ModelPickerTab::Provider(kind) if !searching && rail.contains(&kind) => Some(kind),
+            _ => None,
+        };
         let highlight = self
             .model_picker_highlight
             .filter(|index| *index < available_models.len());
         let scroll = self.model_picker_scroll.clone();
+        if handle.is_open() && scroll.item_count() != available_models.len() {
+            scroll.reset_with_uniform_height(available_models.len(), px(MODEL_PICKER_ROW_HEIGHT));
+        }
         let scrollbar_state = self.model_picker_scrollbar.clone();
 
         // With nothing to pick from, naming a model the app cannot run would
@@ -1034,7 +1059,7 @@ impl Launcher {
             trigger.caret(false).selected(handle.is_open()),
             &handle,
             MenuAlign::AboveLeft,
-            move |popover, _window, _cx| {
+            move |popover, _window, cx| {
                 let popover = popover.clone();
                 let available_models = available_models.clone();
 
@@ -1042,10 +1067,11 @@ impl Launcher {
                     return model_picker_empty_state(&theme, &empty_focus, popover, weak.clone());
                 }
 
-                let picker_inner_radius =
-                    px(tokens::radius::concentric(tokens::radius::LG, 1.0));
+                let picker_inner_radius = px(tokens::radius::concentric(tokens::radius::LG, 1.0));
                 let mut sidebar = div()
-                    .w(px(50.0))
+                    .id("model-provider-rail")
+                    .overflow_y_scroll()
+                    .w(px(46.0))
                     .h_full()
                     .flex_none()
                     .flex()
@@ -1065,8 +1091,9 @@ impl Launcher {
                     .child(
                         div()
                             .id("model-tab-favorites")
-                            .w(px(38.0))
-                            .h(px(38.0))
+                            .w(px(34.0))
+                            .h(px(34.0))
+                            .flex_none()
                             .rounded(tokens::radius::sm())
                             .flex()
                             .items_center()
@@ -1094,35 +1121,27 @@ impl Launcher {
                                 });
                             }),
                     )
-                    .child(div().w(px(34.0)).h(px(1.0)).my(px(3.0)).bg(theme.border));
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(34.0))
+                            .h(px(1.0))
+                            .my(px(3.0))
+                            .bg(theme.border),
+                    );
 
                 // One predicate with the `tab` cycle, so clicking and cycling
                 // agree on which tabs are usable.
-                let rail_tabs = visible_picker_tabs(&probes, &disabled_providers, locked_provider);
-                for kind in ProviderKind::ALL {
-                    // A provider with no CLI on the machine, or one switched
-                    // off in the Providers settings, leaves the rail entirely
-                    // rather than sitting there dimmed: a tab that can never
-                    // open only advertises a choice settings already ruled
-                    // out. Being locked out by the current session is a
-                    // different claim — that tab stays, dimmed, because it is
-                    // true only until the next session.
-                    if !picker_rail_shows_provider(
-                        &probes,
-                        &disabled_providers,
-                        locked_provider,
-                        kind,
-                    ) {
-                        continue;
-                    }
-                    let usable = rail_tabs.contains(&ModelPickerTab::Provider(kind));
+                for &kind in &rail {
+                    let usable = locked_provider.is_none_or(|provider| provider == kind);
                     let selected = selected_tab == ModelPickerTab::Provider(kind) && !searching;
                     let tab_weak = weak.clone();
                     sidebar = sidebar.child(
                         div()
                             .id(SharedString::from(format!("model-tab-{}", kind.id())))
-                            .w(px(38.0))
-                            .h(px(38.0))
+                            .w(px(34.0))
+                            .h(px(34.0))
+                            .flex_none()
                             .rounded(tokens::radius::sm())
                             .flex()
                             .items_center()
@@ -1154,19 +1173,33 @@ impl Launcher {
                     );
                 }
 
+                let refresh_button = action_provider
+                    .filter(|kind| kind.supports_model_discovery())
+                    .and_then(|kind| {
+                        weak.update(cx, |this, cx| {
+                            this.model_picker_action_button(
+                                kind,
+                                ProviderAction::RefreshModels,
+                                &theme,
+                                cx,
+                            )
+                        })
+                        .ok()
+                    });
                 let search_input = div()
-                    .h(px(52.0))
+                    .h(px(46.0))
                     .px(px(12.0))
-                    .pt(px(10.0))
-                    .pb(px(8.0))
+                    .pt(px(7.0))
+                    .pb(px(7.0))
                     .flex_none()
                     .flex()
                     .items_center()
                     .child(
                         div()
-                            .w_full()
+                            .min_w_0()
+                            .flex_1()
                             .h(px(34.0))
-                            .px(px(10.0))
+                            .px(px(4.0))
                             .rounded(tokens::radius::sm())
                             .bg(theme.raised)
                             .flex()
@@ -1174,62 +1207,71 @@ impl Launcher {
                             .gap(px(8.0))
                             .child(icon("icons/search.svg", 15.0, theme.text_secondary))
                             .child(div().flex_1().min_w_0().child(search.clone())),
-                    );
+                    )
+                    .children(refresh_button);
 
-                let mut rows = div()
-                    .id("model-picker-list")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&scroll)
-                    .p(px(9.0));
-                if available_models.is_empty() {
+                let rows = if available_models.is_empty() {
                     let label = if searching {
                         tr!("models.none_found")
                     } else if selected_tab == ModelPickerTab::Favorites {
                         tr!("models.favorite_hint")
-                    } else if matches!(
-                        selected_tab,
-                        ModelPickerTab::Provider(provider)
-                            if pending_discoveries.contains(&provider)
-                    ) {
+                    } else if discovering {
                         tr!("models.loading")
                     } else {
                         tr!("models.none_reported")
                     };
-                    rows = rows.child(
-                        div()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(tokens::font::subhead())
-                            .text_color(theme.text_ghost)
-                            .child(label),
-                    );
-                }
-
-                for (row_index, (kind, model)) in available_models.iter().enumerate() {
-                    let kind = *kind;
-                    let is_selected =
-                        kind == provider && selected_model.as_deref() == Some(model.id.as_str());
-                    let is_highlighted = highlight == Some(row_index);
-                    let is_favorite = favorites
-                        .iter()
-                        .any(|favorite| favorite.provider == kind && favorite.model == model.id);
-                    let model_id = model.id.clone();
-                    let select_weak = weak.clone();
-                    let select_popover = popover.clone();
-                    let favorite_model_id = model.id.clone();
-                    let favorite_weak = weak.clone();
-                    let subtitle = model_picker_subtitle(kind, model.sub_provider.as_deref());
-                    rows = rows.child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(tokens::font::subhead())
+                        .text_color(theme.text_ghost)
+                        .child(label)
+                        .into_any_element()
+                } else {
+                    let models = available_models.clone();
+                    let favorites = favorites.clone();
+                    let selected_model = selected_model.clone();
+                    let weak = weak.clone();
+                    let popover = popover.clone();
+                    list(scroll.clone(), move |row_index, _, _| {
+                        let Some((kind, model)) = models.get(row_index) else {
+                            return div().into_any_element();
+                        };
+                        let kind = *kind;
+                        let is_selected = kind == provider
+                            && selected_model.as_deref() == Some(model.id.as_str());
+                        let is_highlighted = highlight == Some(row_index);
+                        let is_favorite = favorites.iter().any(|favorite| {
+                            favorite.provider == kind && favorite.model == model.id
+                        });
+                        let model_id = model.id.clone();
+                        let select_weak = weak.clone();
+                        let select_popover = popover.clone();
+                        let favorite_model_id = model.id.clone();
+                        let favorite_weak = weak.clone();
+                        let detail = if action_provider.is_none() {
+                            Some(model_picker_subtitle(kind, model.sub_provider.as_deref()))
+                        } else {
+                            model
+                                .sub_provider
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|name| {
+                                    !name.is_empty()
+                                        && !name.eq_ignore_ascii_case(kind.short_name())
+                                })
+                                .map(str::to_owned)
+                        };
                         div()
                             .id(SharedString::from(format!(
                                 "model-row-{}-{}",
                                 kind.id(),
                                 model.id
                             )))
-                            .h(px(58.0))
+                            .w_full()
+                            .h(px(MODEL_PICKER_ROW_HEIGHT))
                             .px(px(12.0))
                             .rounded(tokens::radius::sm())
                             .flex()
@@ -1249,38 +1291,40 @@ impl Launcher {
                             })
                             .hover(|element| element.bg(theme.overlay))
                             .active(|element| element.opacity(0.85))
+                            .when(action_provider.is_none(), |row| {
+                                row.child(provider_mark(kind, 14.0, provider_color(&theme, kind)))
+                            })
                             .child(
                                 div()
                                     .min_w_0()
                                     .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .truncate()
                                             .text_size(tokens::font::body())
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text)
+                                            .when(is_selected, |name| {
+                                                name.font_weight(FontWeight::SEMIBOLD)
+                                            })
                                             .child(SharedString::from(model.name.clone())),
                                     )
-                                    .child(
-                                        div()
-                                            .mt(px(4.0))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(provider_mark(
-                                                kind,
-                                                10.5,
-                                                provider_color(&theme, kind).opacity(0.85),
-                                            ))
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(tokens::font::subhead())
-                                                    .text_color(theme.text_tertiary)
-                                                    .child(SharedString::from(subtitle)),
-                                            ),
-                                    ),
+                                    .when_some(detail, |row, detail| {
+                                        row.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(tokens::font::subhead())
+                                                .text_color(theme.text_tertiary)
+                                                .child(detail),
+                                        )
+                                    }),
                             )
+                            .when(is_selected, |row| {
+                                row.child(icon("icons/check.svg", 13.0, theme.text_secondary))
+                            })
                             .child(
                                 div()
                                     .id(SharedString::from(format!(
@@ -1288,6 +1332,7 @@ impl Launcher {
                                         kind.id(),
                                         model.id
                                     )))
+                                    .flex_none()
                                     .w(px(28.0))
                                     .h(px(28.0))
                                     .rounded(tokens::radius::sm())
@@ -1324,9 +1369,13 @@ impl Launcher {
                                     this.choose_model(kind, model_id.clone(), cx);
                                 });
                                 select_popover.close(window, cx);
-                            }),
-                    );
-                }
+                            })
+                            .into_any_element()
+                    })
+                    .size_full()
+                    .py(px(4.0))
+                    .into_any_element()
+                };
 
                 let next_models = available_models.clone();
                 let previous_models = available_models.clone();
@@ -1337,8 +1386,32 @@ impl Launcher {
                 let previous_tab_weak = weak.clone();
                 let confirm_weak = weak.clone();
                 let confirm_popover = popover.clone();
+                let footer = action_provider.and_then(|kind| {
+                    weak.update(cx, |this, cx| this.model_picker_footer(kind, &theme, cx))
+                        .ok()
+                });
+                let update_weak = weak.clone();
+                let refresh_weak = weak.clone();
                 div()
-                    .w(px(460.0))
+                    .when_some(action_provider, |panel, kind| {
+                        panel
+                            .key_context("ProviderModelPicker")
+                            .on_action(move |_: &crate::ui::menu::UpdatePickerClient, _, cx| {
+                                let _ = update_weak.update(cx, |this, cx| {
+                                    this.run_provider_action(kind, ProviderAction::UpdateClient, cx)
+                                });
+                            })
+                            .on_action(move |_: &crate::ui::menu::RefreshPickerModels, _, cx| {
+                                let _ = refresh_weak.update(cx, |this, cx| {
+                                    this.run_provider_action(
+                                        kind,
+                                        ProviderAction::RefreshModels,
+                                        cx,
+                                    )
+                                });
+                            })
+                    })
+                    .w(px(420.0))
                     .h(px(390.0))
                     .rounded(tokens::radius::lg())
                     .overflow_hidden()
@@ -1394,13 +1467,110 @@ impl Launcher {
                                     .flex_1()
                                     .min_h_0()
                                     .relative()
-                                    .child(rows)
+                                    .child(div().size_full().px(px(8.0)).child(rows))
                                     .child(scrollbar::vertical(&scroll, &scrollbar_state)),
-                            ),
+                            )
+                            .children(footer),
                     )
                     .into_any_element()
             },
         )
+    }
+
+    fn model_picker_footer(
+        &self,
+        kind: ProviderKind,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let version = match self.provider_versions.get(&kind).and_then(Option::as_deref) {
+            Some(version) => format!("v{version}"),
+            None if self.provider_version_probes_pending.contains(&kind) => tr!("common.checking"),
+            None => tr!("models.version_unknown"),
+        };
+        div()
+            .tab_group()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .border_t_1()
+            .border_color(theme.border)
+            .child(provider_mark(kind, 14.0, provider_color(theme, kind)))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(tokens::font::subhead())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_secondary)
+                    .child(kind.display_name()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(tokens::font::subhead())
+                    .text_color(theme.text_tertiary)
+                    .child(version),
+            )
+            .child(self.model_picker_action_button(kind, ProviderAction::UpdateClient, theme, cx))
+    }
+
+    fn model_picker_action_button(
+        &self,
+        kind: ProviderKind,
+        action: ProviderAction,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let pending = self.provider_actions.get(&kind) == Some(&action);
+        let (id, glyph, label, shortcut) = match action {
+            ProviderAction::UpdateClient => (
+                "model-picker-update-client",
+                "icons/download.svg",
+                if pending {
+                    tr!("models.updating_client")
+                } else {
+                    tr!("models.update_client")
+                },
+                if cfg!(target_os = "macos") {
+                    "⌘⇧U"
+                } else {
+                    "Ctrl+Shift+U"
+                },
+            ),
+            ProviderAction::RefreshModels => (
+                "model-picker-refresh-models",
+                "icons/rotate-cw.svg",
+                if pending || self.provider_model_discoveries_pending.contains_key(&kind) {
+                    tr!("models.refreshing")
+                } else {
+                    tr!("models.refresh")
+                },
+                if cfg!(target_os = "macos") {
+                    "⌘R"
+                } else {
+                    "Ctrl+R"
+                },
+            ),
+        };
+        let disabled = !self.provider_action_available(kind, action);
+        let focus = self.transcript_control_focus(id, cx);
+        button(id, ButtonVariant::Ghost, ButtonSize::Sm, disabled, theme)
+            .track_focus(&focus)
+            .tab_stop(!disabled)
+            .tooltip(Tooltip::text(format!("{label} ({shortcut})")))
+            .child(icon(glyph, 12.0, theme.text_secondary))
+            .child(label)
+            .when(!disabled, |button| {
+                button.on_activation(cx, move |this, _, cx| {
+                    this.run_provider_action(kind, action, cx);
+                })
+            })
     }
 
     /// Move the picker's drawn selection. Nothing is focused: the filter field
@@ -1418,7 +1588,7 @@ impl Launcher {
             return;
         };
         self.model_picker_highlight = Some(next);
-        self.model_picker_scroll.scroll_to_item(next);
+        self.model_picker_scroll.scroll_to_reveal_item(next);
         cx.notify();
     }
 
@@ -1450,11 +1620,8 @@ impl Launcher {
     /// Bring the current model's row into view whenever the picker shows the
     /// unfiltered list — on open, on a cleared query, and on tab switches.
     ///
-    /// The request parks in the scroll handle until the row list next paints,
-    /// so it may be issued from the open toggle before the deferred panel
-    /// exists, and a tab whose models are still loading reveals the row once
-    /// they arrive. Without a row to reveal it falls back to the top, so a
-    /// scroll offset from an earlier open never leaks into a fresh list.
+    /// Seed the virtual list with known row heights before revealing a row
+    /// on a newly selected tab. An absent selection starts at the top.
     pub(super) fn reveal_selected_picker_model(&self) {
         let session = self.selected_session();
         let provider = session.map(|session| session.provider).unwrap_or_default();
@@ -1462,18 +1629,25 @@ impl Launcher {
         let locked_provider = session
             .filter(|session| !session.messages.is_empty())
             .map(|session| session.provider);
-        let index = visible_picker_models(
+        let models = visible_picker_models(
             &self.probes,
             &self.state.favorite_models,
             &self.state.disabled_providers,
             locked_provider,
             self.model_picker_tab,
             "",
-        )
-        .iter()
-        .position(|(kind, model)| *kind == provider && selected_model == Some(model.id.as_str()))
-        .unwrap_or(0);
-        self.model_picker_scroll.scroll_to_item(index);
+        );
+        if self.model_picker_scroll.item_count() != models.len() {
+            self.model_picker_scroll
+                .reset_with_uniform_height(models.len(), px(MODEL_PICKER_ROW_HEIGHT));
+        }
+        let index = models
+            .iter()
+            .position(|(kind, model)| {
+                *kind == provider && selected_model == Some(model.id.as_str())
+            })
+            .unwrap_or(0);
+        self.model_picker_scroll.scroll_to_reveal_item(index);
     }
 
     /// Take the row the selection is on, defaulting to the first so `enter`
@@ -3933,17 +4107,16 @@ pub(super) fn visible_picker_models(
     let mut models = probes
         .iter()
         .filter(|probe| probe.installed)
+        .filter(|probe| locked_provider.is_none_or(|kind| kind == probe.provider))
+        .filter(|probe| {
+            !disabled_providers.contains(&probe.provider) || locked_provider == Some(probe.provider)
+        })
         .flat_map(|probe| {
             probe
                 .models
                 .iter()
-                .cloned()
                 .map(move |model| (probe.provider, model))
         })
-        .filter(|(kind, _)| locked_provider.is_none() || locked_provider == Some(*kind))
-        // Switched-off providers keep serving the session already locked to
-        // them, but offer nothing to new work — including favorites.
-        .filter(|(kind, _)| !disabled_providers.contains(kind) || locked_provider == Some(*kind))
         .filter(|(kind, model)| {
             if searching {
                 let searchable = format!(
@@ -3965,6 +4138,7 @@ pub(super) fn visible_picker_models(
                 ModelPickerTab::Provider(provider) => provider == *kind,
             }
         })
+        .map(|(kind, model)| (kind, model.clone()))
         .collect::<Vec<_>>();
     if !searching && selected_tab == ModelPickerTab::Favorites {
         models.sort_by_key(|(kind, model)| {

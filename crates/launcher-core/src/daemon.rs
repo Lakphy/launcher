@@ -46,6 +46,7 @@ fn trim_resident_transcripts(state: &mut PersistedState, pinned: &HashSet<Uuid>)
 
 pub struct LauncherBackend {
     sessions: Mutex<HashMap<Uuid, (Uuid, DriverHandle)>>,
+    updating_providers: Mutex<HashSet<ProviderKind>>,
     terminals: Mutex<HashMap<Uuid, (Uuid, crate::terminal::DaemonTerminal)>>,
     #[cfg(all(test, unix))]
     terminal_shell: Option<alacritty_terminal::tty::Shell>,
@@ -92,6 +93,7 @@ impl LauncherBackend {
         ));
         Ok(Self {
             sessions: Mutex::new(HashMap::new()),
+            updating_providers: Mutex::default(),
             terminals: Mutex::new(HashMap::new()),
             #[cfg(all(test, unix))]
             terminal_shell: None,
@@ -285,8 +287,61 @@ impl Backend for LauncherBackend {
                 if discover_models {
                     probe = crate::model::discover_provider_models(probe);
                 }
-                self.quota.remember_cli_version(provider, version.as_deref());
+                self.quota
+                    .remember_cli_version(provider, version.as_deref());
                 Ok(ResponsePayload::ProviderProbe { probe, version })
+            }
+            Command::UpdateProviderClient {
+                provider,
+                expected_path,
+            } => {
+                ensure_shell_environment();
+                let settings = self.settings.get();
+                let binary_override = settings
+                    .provider_binary_overrides
+                    .get(&provider)
+                    .map(String::as_str);
+                let probe = crate::model::provider_probe(provider, binary_override);
+                if probe.path.as_ref() != Some(&expected_path) {
+                    bail!(
+                        "The configured {} executable has changed. Refresh provider detection and try again.",
+                        provider.display_name()
+                    );
+                }
+                if !self.updating_providers.lock().insert(provider) {
+                    bail!("{} is already updating", provider.display_name());
+                }
+                let updated = crate::provider_maintenance::update_client(provider, &expected_path);
+                self.updating_providers.lock().remove(&provider);
+                updated?;
+                let probe = crate::model::provider_probe(provider, binary_override);
+                let version = probe
+                    .path
+                    .as_deref()
+                    .and_then(crate::model::probe_provider_version);
+                self.quota
+                    .remember_cli_version(provider, version.as_deref());
+                Ok(ResponsePayload::ProviderProbe { probe, version })
+            }
+            Command::RefreshProviderModels {
+                provider,
+                binary_override,
+            } => {
+                ensure_shell_environment();
+                let mut probe = crate::model::provider_probe(provider, binary_override.as_deref());
+                let binary = probe
+                    .path
+                    .as_deref()
+                    .context("Agent client is no longer installed")?;
+                crate::provider_maintenance::refresh_catalog_source(provider, binary)?;
+                let (models, presets) =
+                    crate::model_catalog::discover_live_catalog(provider, binary);
+                probe.models = models.context("The client returned no live model list")?;
+                probe.agent_presets = presets;
+                Ok(ResponsePayload::ProviderProbe {
+                    probe,
+                    version: None,
+                })
             }
             Command::LoadQuotaHistory { provider } => {
                 let (samples, providers_with_data) = self
@@ -811,7 +866,12 @@ impl Backend for LauncherBackend {
                 std::thread::Builder::new()
                     .name(format!("launcher-daemon-events-{session_id}"))
                     .spawn(move || {
+                        let mut timing = ProviderTiming::default();
                         while let Ok(event) = event_receiver.recv() {
+                            if let Some(record) = timing.observe(&event, provider, session_id, runtime_id)
+                            {
+                                record.emit();
+                            }
                             let event = match event {
                                 DriverEvent::PlanUsageUpdated(plan) => {
                                     let Some(merged) = quota.record_live_update(provider, plan)
@@ -1837,6 +1897,8 @@ fn handle_driver_command(
         | Command::Start { .. }
         | Command::GetSettings
         | Command::UpdateSettings { .. }
+        | Command::UpdateProviderClient { .. }
+        | Command::RefreshProviderModels { .. }
         | Command::ProbeProvider { .. }
         | Command::LoadQuotaHistory { .. }
         | Command::FetchPlanUsage { .. }
@@ -1886,6 +1948,78 @@ pub fn encode_enum<T: Serialize>(value: T) -> anyhow::Result<String> {
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| anyhow!("protocol enum did not serialize as a string"))
+}
+
+/// Observes lifecycle boundaries on the forwarding thread. Text, reasoning
+/// and tool payloads never cross into diagnostics. Only the first delta
+/// of each provider turn produces a timing record.
+#[derive(Default)]
+struct ProviderTiming {
+    started: Option<std::time::Instant>,
+    awaiting_output: bool,
+    output_bytes: u64,
+}
+
+impl ProviderTiming {
+    fn observe(
+        &mut self,
+        event: &DriverEvent,
+        provider: crate::model::ProviderKind,
+        session: Uuid,
+        runtime: Uuid,
+    ) -> Option<launcher_diagnostics::Event> {
+        let mut elapsed = None;
+        let mut cause = None;
+        let name = match event {
+            DriverEvent::Connected { .. } => "provider.connected",
+            // A parked provider can wake and announce the same turn again.
+            DriverEvent::TurnStarted if self.started.is_some() => "provider.turn_continued",
+            DriverEvent::TurnStarted => {
+                self.started = Some(std::time::Instant::now());
+                self.awaiting_output = true;
+                self.output_bytes = 0;
+                "provider.turn_started"
+            }
+            DriverEvent::TextDelta(text) | DriverEvent::ReasoningDelta(text) => {
+                self.output_bytes = self.output_bytes.saturating_add(text.len() as u64);
+                if !self.awaiting_output || text.is_empty() {
+                    return None;
+                }
+                self.awaiting_output = false;
+                elapsed = self.started.map(|t| t.elapsed());
+                "provider.first_output"
+            }
+            DriverEvent::TurnFinished { success, summary } => {
+                self.awaiting_output = false;
+                elapsed = self.started.take().map(|t| t.elapsed());
+                if *success {
+                    "provider.turn_completed"
+                } else {
+                    cause = summary.as_deref();
+                    "provider.turn_failed"
+                }
+            }
+            DriverEvent::TurnParked => "provider.turn_parked",
+            DriverEvent::Error(message) => {
+                cause = Some(message.as_str());
+                "provider.error"
+            }
+            DriverEvent::Permission { .. } => "provider.permission_requested",
+            DriverEvent::UserInputRequested { .. } => "provider.input_requested",
+            DriverEvent::ProcessExited => "provider.process_exited",
+            _ => return None,
+        };
+        let total_bytes =
+            matches!(event, DriverEvent::TurnFinished { .. }).then_some(self.output_bytes);
+        let mut event = launcher_diagnostics::Event::scoped(name, session, runtime);
+        event.output_bytes = total_bytes;
+        event.provider = Some(provider.id());
+        if let Some(message) = cause {
+            event.describe(message);
+        }
+        event.elapsed_ms = elapsed.map(|duration| duration.as_millis() as u64);
+        Some(event)
+    }
 }
 
 fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
@@ -2156,6 +2290,33 @@ struct TurnFinishedWire {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_reports_first_delta_once_and_preserves_provider_payloads() {
+        let mut timing = ProviderTiming::default();
+        let session = Uuid::new_v4();
+        let runtime = Uuid::new_v4();
+        let mut record = |event| {
+            timing.observe(&event, crate::model::ProviderKind::Codex, session, runtime)
+        };
+        assert!(record(DriverEvent::TurnStarted).is_some());
+        assert!(record(DriverEvent::TextDelta(String::new())).is_none());
+        let first = record(DriverEvent::ReasoningDelta("private reasoning".into())).unwrap();
+        let first = serde_json::to_value(first).unwrap();
+        assert_eq!(first["name"], "provider.first_output");
+        assert!(!first.to_string().contains("private reasoning"));
+        assert!(record(DriverEvent::TextDelta("abc".into())).is_none());
+        assert!(record(DriverEvent::TurnParked).is_some());
+        assert!(record(DriverEvent::TurnStarted).is_some());
+        assert!(record(DriverEvent::TextDelta("more".into())).is_none());
+        let end = record(DriverEvent::TurnFinished {
+            success: true,
+            summary: None,
+        }).unwrap();
+        assert_eq!(end.output_bytes, Some(24));
+        assert_eq!(end.session, Some(session));
+        assert_eq!(end.runtime, Some(runtime));
+    }
 
     #[test]
     fn stale_runtime_projection_keeps_newer_transcript_cursor() {

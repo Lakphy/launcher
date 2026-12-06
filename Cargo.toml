@@ -7,8 +7,9 @@ license = "GPL-3.0-only"
 repository = "https://github.com/Lakphy/launcher"
 
 [workspace]
-members = ["crates/launcher-client", "crates/launcher-core", "crates/launcher-daemon", "crates/launcher-protocol", "crates/launcher-computer-use"]
+members = ["crates/launcher-diagnostics", "crates/launcher-client", "crates/launcher-core", "crates/launcher-daemon", "crates/launcher-protocol", "crates/launcher-computer-use"]
 default-members = [
+  "crates/launcher-diagnostics",
   ".",
   "crates/launcher-client",
   "crates/launcher-core",
@@ -19,6 +20,7 @@ default-members = [
 resolver = "2"
 
 [dependencies]
+launcher-diagnostics = { path = "crates/launcher-diagnostics" }
 alacritty_terminal = { version = "0.26", default-features = false }
 anyhow = "1.0"
 base64 = "0.22"

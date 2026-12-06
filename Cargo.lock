@@ -3935,6 +3935,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "launcher-client",
+ "launcher-diagnostics",
  "launcher-protocol",
  "libc",
  "nucleo-matcher",
@@ -3978,6 +3979,7 @@ dependencies = [
  "anyhow",
  "crossbeam-channel",
  "dirs",
+ "launcher-diagnostics",
  "launcher-protocol",
  "libc",
  "nucleo-matcher",
@@ -4011,6 +4013,7 @@ dependencies = [
  "crossbeam-channel",
  "dirs",
  "launcher-client",
+ "launcher-diagnostics",
  "launcher-protocol",
  "libc",
  "nucleo-matcher",
@@ -4037,10 +4040,23 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "launcher-core",
+ "launcher-diagnostics",
  "launcher-protocol",
  "libc",
  "serde_json",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "launcher-diagnostics"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "dirs",
+ "libc",
+ "serde",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -4056,6 +4072,7 @@ dependencies = [
  "serde",
  "serde_json",
  "similar",
+ "strum_macros 0.27.2",
  "ts-rs",
  "uuid",
 ]

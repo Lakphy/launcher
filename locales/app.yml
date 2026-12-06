@@ -948,6 +948,24 @@ common.default:
 composer.no_providers:
   en: Install or switch on a provider to send
 
+models.update_client:
+  en: "Update client"
+models.updating_client:
+  en: "Updating…"
+models.refresh:
+  en: "Refresh models"
+models.refreshing:
+  en: "Refreshing…"
+models.version_unknown:
+  en: "Version unknown"
+models.client_updated:
+  en: "%{provider} update complete"
+models.refreshed:
+  en: "%{provider} reported %{count} models"
+models.refresh_failed:
+  en: "Could not refresh %{provider} models. %{error}"
+models.update_failed:
+  en: "Could not update %{provider}. %{error}"
 models.none_found:
   en: No models found
 models.favorite_hint:

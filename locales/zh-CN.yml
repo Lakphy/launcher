@@ -463,6 +463,15 @@ permission.agent_wants_to: 智能体想要执行 %{action}
 common.close: 关闭
 common.default: 默认
 composer.no_providers: 请安装或启用一个服务商后再发送
+models.update_client: "更新客户端"
+models.updating_client: "正在更新…"
+models.refresh: "刷新模型"
+models.refreshing: "正在刷新…"
+models.version_unknown: "版本未知"
+models.client_updated: "%{provider} 客户端更新完成"
+models.refreshed: "已从 %{provider} 获取 %{count} 个模型"
+models.refresh_failed: "刷新 %{provider} 模型失败。%{error}"
+models.update_failed: "更新 %{provider} 失败。%{error}"
 models.none_found: 未找到模型
 models.favorite_hint: 为模型加星标即可固定在这里
 models.loading: 正在加载模型…

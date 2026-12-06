@@ -76,6 +76,7 @@ pub struct ReplayCursor {
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
+#[derive(strum_macros::IntoStaticStr)]
 pub enum Command {
     /// Resolve the daemon-owned provider runtime for an existing task.
     ///
@@ -146,6 +147,15 @@ pub enum Command {
         binary_override: Option<String>,
         discover_models: bool,
         probe_version: bool,
+    },
+    /// Only update the installation the picker actually showed.
+    UpdateProviderClient {
+        provider: ProviderKind,
+        expected_path: PathBuf,
+    },
+    RefreshProviderModels {
+        provider: ProviderKind,
+        binary_override: Option<String>,
     },
     LoadQuotaHistory {
         provider: ProviderKind,
@@ -269,6 +279,16 @@ pub enum Command {
     },
     CloseTerminal,
     CloseSession,
+}
+
+impl Command {
+    /// Stable operation name without reading or formatting the request body.
+    pub fn operation_name(&self) -> &'static str {
+        match self {
+            Self::Workspace { operation } => operation.into(),
+            other => other.into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]

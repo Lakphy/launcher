@@ -1,0 +1,476 @@
+//! Best-effort, process-local diagnostics. Producers can only submit bounded
+//! metadata. One independent worker owns the filesystem and periodic sampling.
+mod storage;
+
+use crossbeam_channel::{Receiver, Sender, bounded};
+use serde::Serialize;
+use std::fmt::{self, Write as _};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+const PERIOD: Duration = Duration::from_secs(30);
+static QUEUE: OnceLock<Sender<Message>> = OnceLock::new();
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+static RENDERS: AtomicU64 = AtomicU64::new(0);
+static DRAINS: AtomicU64 = AtomicU64::new(0);
+static MAX_DRAIN_US: AtomicU64 = AtomicU64::new(0);
+static MAX_PENDING: AtomicU64 = AtomicU64::new(0);
+static REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Serialize)]
+pub struct Event {
+    name: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_error: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    io_kind: Option<String>,
+    #[serde(skip)]
+    hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_excerpt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sqlite_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+}
+
+impl Event {
+    pub fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            operation: None,
+            provider: None,
+            cause: None,
+            os_error: None,
+            io_kind: None,
+            hint: None,
+            error_excerpt: None,
+            sqlite_code: None,
+            turn: None,
+            output_bytes: None,
+            session: None,
+            runtime: None,
+            request: None,
+            elapsed_ms: None,
+            line: None,
+            file: None,
+        }
+    }
+
+    pub fn scoped(name: &'static str, session: Uuid, runtime: Uuid) -> Self {
+        let mut event = Self::new(name);
+        event.session = (!session.is_nil()).then_some(session);
+        event.runtime = (!runtime.is_nil()).then_some(runtime);
+        event
+    }
+
+    pub fn describe(&mut self, text: &str) {
+        self.hint = Some(text[..text.floor_char_boundary(text.len().min(768))].to_owned());
+    }
+
+    pub fn describe_error(&mut self, error: &(dyn std::error::Error + 'static)) {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            self.os_error = io.raw_os_error();
+            self.io_kind = Some(format!("{:?}", io.kind()));
+        }
+        self.hint = Some(error_prefix(error));
+    }
+
+    fn classify(&mut self, include_excerpt: bool) {
+        if let Some(hint) = self.hint.take() {
+            self.cause = Some(cause(&hint));
+            if include_excerpt && !looks_sensitive(&hint) {
+                self.error_excerpt = Some(hint);
+            }
+        }
+    }
+
+    pub fn emit(self) {
+        if let Some(queue) = QUEUE.get() {
+            let _ = submit(queue, Message::Event(now_ms(), self), &DROPPED);
+        }
+    }
+}
+
+// The explicit detail mode is for local reproduction. Suppress whole excerpts
+// with common credential markers rather than guessing where a secret ends.
+fn looks_sensitive(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "authorization",
+        "bearer ",
+        "token",
+        "password",
+        "secret",
+        "api_key",
+        "api-key",
+        "apikey",
+        "cookie",
+        "private key",
+        "sk-",
+        "ghp_",
+        "github_pat_",
+        "://",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+// Provider errors can contain prompts, credentials, filenames and whole
+// command lines. Match a bounded prefix and only export known categories.
+fn cause(message: &str) -> &'static str {
+    let prefix =
+        message[..message.floor_char_boundary(768.min(message.len()))].to_ascii_lowercase();
+    for (needle, category) in [
+        ("permission denied", "permission_denied"),
+        ("operation not permitted", "permission_denied"),
+        ("unauthorized", "authentication"),
+        ("authentication", "authentication"),
+        ("401 unauthorized", "authentication"),
+        ("http 401", "authentication"),
+        ("403 forbidden", "forbidden"),
+        ("http 403", "forbidden"),
+        ("429 too many", "rate_limited"),
+        ("http 429", "rate_limited"),
+        ("rate limit", "rate_limited"),
+        ("quota", "quota"),
+        ("timed out", "timeout"),
+        ("timeout", "timeout"),
+        ("no space", "disk_full"),
+        ("database is locked", "database_busy"),
+        ("database disk image is malformed", "database_corrupt"),
+        ("read-only", "read_only"),
+        ("not found", "not_found"),
+        ("no such file", "not_found"),
+        ("connection refused", "connection_refused"),
+        ("connection reset", "connection_reset"),
+        ("disconnected", "disconnected"),
+        ("closed", "closed"),
+        ("invalid", "invalid_data"),
+        ("unsupported", "unsupported"),
+        ("cancel", "cancelled"),
+        ("exited", "process_exit"),
+    ] {
+        if prefix.contains(needle) {
+            return category;
+        }
+    }
+    "unclassified"
+}
+
+/// Formatting may encounter an error containing an entire rejected prompt.
+/// Stop the formatter at the same byte limit as the classifier.
+fn error_prefix(error: &dyn std::error::Error) -> String {
+    struct Prefix(String);
+    impl fmt::Write for Prefix {
+        fn write_str(&mut self, part: &str) -> fmt::Result {
+            let bytes = part.len().min(768 - self.0.len());
+            self.0.push_str(&part[..part.floor_char_boundary(bytes)]);
+            if bytes < part.len() {
+                Err(fmt::Error)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let mut prefix = Prefix(String::new());
+    let _ = write!(prefix, "{error}");
+    prefix.0
+}
+
+pub fn failed(name: &'static str, error: &(dyn std::error::Error + 'static)) {
+    let mut event = Event::new(name);
+    event.describe_error(error);
+    event.emit();
+}
+
+pub fn failure(name: &'static str, message: &str) {
+    let mut event = Event::new(name);
+    event.describe(message);
+    event.emit();
+}
+
+pub fn rendered() {
+    RENDERS.fetch_add(1, Relaxed);
+}
+
+pub fn drained(elapsed: Duration) {
+    DRAINS.fetch_add(1, Relaxed);
+    MAX_DRAIN_US.fetch_max(elapsed.as_micros() as u64, Relaxed);
+}
+
+pub fn pending(count: usize) {
+    MAX_PENDING.fetch_max(count as u64, Relaxed);
+}
+pub fn request_handled() {
+    REQUESTS.fetch_add(1, Relaxed);
+}
+
+enum Message {
+    Event(u64, Event),
+    Flush(Sender<()>),
+}
+
+fn submit(queue: &Sender<Message>, msg: Message, dropped: &AtomicU64) -> bool {
+    if queue.try_send(msg).is_err() {
+        dropped.fetch_add(1, Relaxed);
+        return false;
+    }
+    true
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn start(role: &'static str, version: &'static str) {
+    let (tx, rx) = bounded(512);
+    if QUEUE.set(tx).is_err() {
+        return;
+    }
+    if std::thread::Builder::new()
+        .name("launcher-diagnostics".into())
+        .spawn(move || run(role, version, rx))
+        .is_err()
+    {
+        return;
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let mut event = Event::new("process.panic");
+        if let Some(location) = info.location() {
+            event.line = Some(location.line());
+            event.file = location
+                .file()
+                .rsplit(['/', '\\'])
+                .next()
+                .map(str::to_owned);
+        }
+        event.emit();
+        previous(info);
+    }));
+    Event::new("process.start").emit();
+}
+
+/// Bound the last drain after the event loop has returned. Never called by a
+/// request, renderer, panic hook or provider worker.
+pub fn finish() {
+    Event::new("process.stop").emit();
+    let (tx, rx) = bounded(1);
+    if let Some(queue) = QUEUE.get()
+        && queue.try_send(Message::Flush(tx)).is_ok()
+    {
+        let _ = rx.recv_timeout(Duration::from_millis(100));
+    }
+}
+
+#[derive(Serialize)]
+struct Record<'a, T> {
+    timestamp_ms: u64,
+    process: &'static str,
+    pid: u32,
+    run_id: Uuid,
+    version: &'static str,
+    #[serde(flatten)]
+    event: &'a T,
+}
+
+#[derive(Serialize)]
+struct Sample {
+    name: &'static str,
+    window_ms: u64,
+    renders: u64,
+    pump_drains: u64,
+    max_drain_us: u64,
+    max_pending_events: u64,
+    rpc_requests: u64,
+    dropped_queue: u64,
+    dropped_writer: u64,
+    #[cfg(unix)]
+    process_resources: Option<Resources>,
+}
+
+#[cfg(unix)]
+#[derive(Serialize)]
+struct Resources {
+    cpu_total_ms: u64,
+    peak_rss_bytes: u64,
+    #[cfg(target_os = "macos")]
+    resident_bytes: Option<u64>,
+}
+
+#[cfg(unix)]
+fn resources() -> Option<Resources> {
+    let mut usage = std::mem::MaybeUninit::uninit();
+    // getrusage initializes the supplied buffer on success.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let usage = unsafe { usage.assume_init() };
+    let ms = |v: libc::timeval| v.tv_sec as u64 * 1000 + v.tv_usec as u64 / 1000;
+    let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
+    Some(Resources {
+        cpu_total_ms: ms(usage.ru_utime) + ms(usage.ru_stime),
+        peak_rss_bytes: usage.ru_maxrss as u64 * unit,
+        #[cfg(target_os = "macos")]
+        resident_bytes: resident_bytes(),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn resident_bytes() -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // PROC_PIDTASKINFO writes this structure. A partial response or failed
+    // sample must not expose uninitialized fields.
+    let bytes = unsafe {
+        libc::proc_pidinfo(
+            std::process::id() as libc::pid_t,
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if bytes == size {
+        Some(unsafe { info.assume_init() }.pti_resident_size)
+    } else {
+        None
+    }
+}
+
+fn run(role: &'static str, version: &'static str, rx: Receiver<Message>) {
+    let Some(dir) = storage::directory() else {
+        return;
+    };
+    let mut files = storage::Files::new(dir.join(role));
+    let include_excerpt =
+        std::env::var_os("LAUNCHER_LOG_ERROR_DETAILS").is_some_and(|value| value == "1");
+    let run_id = Uuid::new_v4();
+    let pid = std::process::id();
+    let mut last = Instant::now();
+    loop {
+        match rx.recv_deadline(last + PERIOD) {
+            Ok(Message::Event(timestamp_ms, mut event)) => {
+                event.classify(include_excerpt);
+                files.write(&Record {
+                    timestamp_ms,
+                    process: role,
+                    pid,
+                    run_id,
+                    version,
+                    event: &event,
+                });
+            }
+            Ok(Message::Flush(done)) => {
+                let _ = done.try_send(());
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+        }
+        if last.elapsed() >= PERIOD {
+            let sample = Sample {
+                name: "performance.window",
+                window_ms: last.elapsed().as_millis() as u64,
+                renders: RENDERS.swap(0, Relaxed),
+                pump_drains: DRAINS.swap(0, Relaxed),
+                max_drain_us: MAX_DRAIN_US.swap(0, Relaxed),
+                max_pending_events: MAX_PENDING.swap(0, Relaxed),
+                rpc_requests: REQUESTS.swap(0, Relaxed),
+                dropped_queue: DROPPED.load(Relaxed),
+                dropped_writer: files.lost,
+                #[cfg(unix)]
+                process_resources: resources(),
+            };
+            last = Instant::now();
+            files.write(&Record {
+                timestamp_ms: now_ms(),
+                process: role,
+                pid,
+                run_id,
+                version,
+                event: &sample,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saturation_drops_without_a_reader() {
+        let (tx, _rx) = bounded(1);
+        let dropped = AtomicU64::new(0);
+        assert!(submit(
+            &tx,
+            Message::Event(0, Event::new("first")),
+            &dropped
+        ));
+        assert!(!submit(
+            &tx,
+            Message::Event(0, Event::new("second")),
+            &dropped
+        ));
+        assert_eq!(dropped.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn diagnostic_excerpt_requires_opt_in_and_skips_credentials() {
+        let mut event = Event::new("provider.error");
+        event.describe("remote service rejected the request");
+        event.classify(true);
+        assert_eq!(
+            event.error_excerpt.as_deref(),
+            Some("remote service rejected the request")
+        );
+
+        let mut event = Event::new("provider.error");
+        event.describe("Authorization: Bearer private-value");
+        event.classify(true);
+        assert!(
+            !serde_json::to_string(&event)
+                .unwrap()
+                .contains("private-value")
+        );
+        assert!(event.error_excerpt.is_none());
+    }
+
+    #[test]
+    fn freeform_messages_never_enter_records() {
+        let mut event = Event::new("provider.error");
+        event.describe("permission denied reading /private/secret");
+        assert!(!serde_json::to_string(&event).unwrap().contains("secret"));
+        event.classify(false);
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains("permission_denied"));
+        assert!(!json.contains("secret"));
+        assert_eq!(cause(&"私".repeat(400)), "unclassified");
+    }
+}

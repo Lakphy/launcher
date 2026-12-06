@@ -186,6 +186,7 @@ impl DaemonClient {
         if self.inner.disconnected.load(Ordering::Acquire) {
             bail!("Launcher daemon is disconnected");
         }
+        let operation = command.operation_name();
         let request_id = Uuid::new_v4();
         let (response, response_rx) = bounded(1);
         self.inner.pending.lock().insert(request_id, response);
@@ -209,6 +210,16 @@ impl DaemonClient {
             Ok(Err(error)) => Err(anyhow!(error.message)),
             Err(error) => {
                 self.inner.pending.lock().remove(&request_id);
+                let mut event =
+                    launcher_diagnostics::Event::scoped("rpc.wait_failed", session_id, runtime_id);
+                event.operation = Some(operation);
+                event.request = Some(request_id);
+                event.cause = Some(if error.is_timeout() {
+                    "timeout"
+                } else {
+                    "disconnected"
+                });
+                event.emit();
                 Err(anyhow!("timed out waiting for Launcher daemon: {error}"))
             }
         }
@@ -298,6 +309,7 @@ fn run_client(
             Ok(Message::Text(text)) => {
                 reset_streak = 0;
                 let Ok(message) = serde_json::from_str::<ServerMessage>(text.as_ref()) else {
+                    launcher_diagnostics::Event::new("connection.invalid_response").emit();
                     continue;
                 };
                 match message {
@@ -387,6 +399,7 @@ fn run_client(
         }
     }
 
+    launcher_diagnostics::Event::new("connection.closed").emit();
     inner.disconnected.store(true, Ordering::Release);
     let pending = std::mem::take(&mut *inner.pending.lock());
     for (_, response) in pending {

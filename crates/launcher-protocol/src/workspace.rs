@@ -46,6 +46,7 @@ pub struct WorkingTreeEntry {
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
+#[derive(strum_macros::IntoStaticStr)]
 pub enum WorkspaceOperation {
     ListTree {
         #[ts(type = "string")]

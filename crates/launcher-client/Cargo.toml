@@ -6,6 +6,7 @@ description = "Rust client and daemon process supervisor for Launcher"
 license = "GPL-3.0-only"
 
 [dependencies]
+launcher-diagnostics = { path = "../launcher-diagnostics" }
 anyhow = "1.0"
 crossbeam-channel = "0.5"
 dirs = "6.0"

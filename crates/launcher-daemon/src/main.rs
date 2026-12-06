@@ -8,6 +8,16 @@ use anyhow::{Context as _, anyhow, bail};
 use launcher_protocol::{DAEMON_TOKEN_ENV, DaemonReady, PROTOCOL_VERSION};
 
 fn main() -> anyhow::Result<()> {
+    launcher_diagnostics::start("daemon", env!("CARGO_PKG_VERSION"));
+    let outcome = run();
+    if let Err(error) = &outcome {
+        launcher_diagnostics::failed("daemon.failed", error.root_cause());
+    }
+    launcher_diagnostics::finish();
+    outcome
+}
+
+fn run() -> anyhow::Result<()> {
     let arguments = Arguments::parse(std::env::args().skip(1))?;
     let token = std::env::var(DAEMON_TOKEN_ENV)
         .context("Launcher daemon authentication token is missing")?;

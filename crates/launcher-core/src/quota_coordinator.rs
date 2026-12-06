@@ -197,13 +197,22 @@ impl QuotaCoordinator {
             generation,
             finished: false,
         };
+        let started = Instant::now();
         let result = fetcher();
+        if let Err(error) = &result {
+            let mut event = launcher_diagnostics::Event::new("quota.fetch_failed");
+            event.provider = Some(provider.id());
+            event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+            event.describe_error(error.root_cause());
+            event.emit();
+        }
         let still_valid = self.settings.quota_revision(provider) == Some(revision);
         let outcome = if still_valid {
             if let Err(error) = self
                 .history
                 .record(provider, result.as_ref().ok().and_then(Option::as_ref))
             {
+                launcher_diagnostics::failed("quota.save_failed", error.root_cause());
                 eprintln!(
                     "launcher-daemon: failed to persist quota history for {}: {error:#}",
                     provider.id()
@@ -264,6 +273,7 @@ impl QuotaCoordinator {
         let merged = merge_live_plan_usage(previous.as_ref(), incoming);
 
         if let Err(error) = self.history.record(provider, Some(&merged)) {
+            launcher_diagnostics::failed("quota.save_failed", error.root_cause());
             eprintln!(
                 "launcher-daemon: failed to persist live quota update for {}: {error:#}",
                 provider.id()
