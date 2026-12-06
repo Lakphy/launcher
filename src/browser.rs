@@ -246,13 +246,14 @@ mod host {
     /// The wry webview plus deduplication state, so per-frame syncs only call
     /// into AppKit when geometry or visibility actually changed.
     pub(super) struct WebviewHost {
+        /// Watches the window's first responder; placed first so Rust drops
+        /// (and unregisters KVO) before `wry::WebView` tears down the view.
+        _responder_observer: Option<Retained<ResponderObserver>>,
         pub webview: wry::WebView,
         wk: Retained<WKWebView>,
         last_bounds: Cell<Option<(i32, i32, i32, i32)>>,
         visible: Cell<bool>,
-        /// Watches the window's first responder; dropped (and unregistered)
-        /// with the host.
-        _responder_observer: Option<Retained<ResponderObserver>>,
+        suspended: Cell<bool>,
     }
 
     impl WebviewHost {
@@ -285,12 +286,22 @@ mod host {
                 .window()
                 .map(|window| ResponderObserver::new(window, on_responder_change));
             Self {
+                _responder_observer: responder_observer,
                 webview,
                 wk,
                 last_bounds: Cell::new(None),
                 visible: Cell::new(false),
-                _responder_observer: responder_observer,
+                suspended: Cell::new(false),
             }
+        }
+
+        pub fn mark_suspended(&self) {
+            self.suspended.set(true);
+            self.set_visible(false);
+        }
+
+        pub fn is_suspended(&self) -> bool {
+            self.suspended.get()
         }
 
         pub fn wk(&self) -> &WKWebView {
@@ -346,6 +357,16 @@ mod host {
                     .downcast_ref::<NSView>()
                     .is_some_and(|responder| responder.isDescendantOf(view))
             })
+        }
+    }
+
+    impl Drop for WebviewHost {
+        fn drop(&mut self) {
+            // Halt in-flight loads and timers before `wry::WebView` removes the
+            // view from its superview so WebKit can reclaim the page promptly.
+            if objc2::MainThreadMarker::new().is_some() {
+                unsafe { self.wk.stopLoading() };
+            }
         }
     }
 
@@ -1178,11 +1199,20 @@ pub struct BrowserView {
     host: Option<Rc<WebviewHost>>,
     /// Why the webview could not be created, shown in place of the page.
     host_error: Option<String>,
+    /// Incremented whenever the native host is suspended so stale callbacks
+    /// queued from a previous `WKWebView` / `WebView2` instance are ignored.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    host_generation: u64,
+    /// True while WebView2's async environment/controller creation is in flight.
+    #[cfg(target_os = "windows")]
+    host_creating: bool,
     /// Somewhere to navigate to as soon as the host lands. WebView2's
     /// controller is created asynchronously, so the surface can be asked to
     /// open a URL before it has anything to open it in.
     #[cfg(target_os = "windows")]
     pending_url: Option<String>,
+    #[cfg(target_os = "windows")]
+    pending_focus: bool,
     /// A navigation has been requested at least once: the surface shows the
     /// page area instead of the start hint, and the native view may be shown.
     navigation_requested: bool,
@@ -1208,6 +1238,9 @@ pub struct BrowserView {
     snapshot_pending: bool,
     /// Discards snapshot completions that land after their occlusion ended.
     snapshot_epoch: u64,
+    /// True once a post-render `window.defer` resume has been scheduled for
+    /// this suspended tab, preventing duplicate deferred creations.
+    resume_scheduled: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1219,10 +1252,11 @@ impl BrowserView {
                 .placeholder(tr!("input.search_or_enter_address"))
         });
 
-        let submit_subscription = cx.subscribe(
+        let submit_subscription = cx.subscribe_in(
             &address,
-            |this: &mut Self, address, event: &InputEvent, cx| match event {
-                InputEvent::Submit(text) => this.navigate_to_input(text.clone(), cx),
+            window,
+            |this: &mut Self, address, event: &InputEvent, window, cx| match event {
+                InputEvent::Submit(text) => this.navigate_to_input(text.clone(), window, cx),
                 // Search-mode fields never emit a steer; nothing to do here.
                 InputEvent::Edited => {
                     // Edits from the page echo itself also land here (events
@@ -1286,13 +1320,27 @@ impl BrowserView {
             }
         });
 
-        let mut this = Self {
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let host_error = Some(tr!("browser.unavailable_on_platform"));
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let host_error = None;
+
+        // Do not allocate a native WKWebView / WebView2 until the user actually
+        // navigates to a URL: an empty browser tab renders a pure GPUI start
+        // page and costs zero browser process memory.
+        Self {
             focus_handle,
             address,
             host: None,
-            host_error: None,
+            host_error,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            host_generation: 0,
+            #[cfg(target_os = "windows")]
+            host_creating: false,
             #[cfg(target_os = "windows")]
             pending_url: None,
+            #[cfg(target_os = "windows")]
+            pending_focus: false,
             navigation_requested: false,
             current_url: None,
             page_title: None,
@@ -1306,10 +1354,110 @@ impl BrowserView {
             snapshot: None,
             snapshot_pending: false,
             snapshot_epoch: 0,
+            resume_scheduled: false,
             _subscriptions: vec![submit_subscription, focus_in_address, focus_out_surface],
+        }
+    }
+
+    /// Whether this tab currently owns a live (or initializing) native webview
+    /// host in memory.
+    pub fn has_live_webview(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.host.is_some() || self.host_creating
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.host.is_some()
+        }
+    }
+
+    /// Whether this tab has a navigated URL whose native webview was suspended
+    /// in the background and needs to be recreated when it becomes visible.
+    pub fn needs_resume(&self) -> bool {
+        self.navigation_requested
+            && self.current_url.is_some()
+            && !self.has_live_webview()
+            && self.host_error.is_none()
+    }
+
+    /// Mark a suspended tab as having a deferred resume in flight. Returns
+    /// `true` once per suspension so `sync_browser_webviews` schedules only one
+    /// `window.defer` callback instead of creating a native webview inside
+    /// `Launcher::render`.
+    pub fn claim_deferred_resume(&mut self) -> bool {
+        if !self.needs_resume() || self.resume_scheduled {
+            return false;
+        }
+        self.resume_scheduled = true;
+        true
+    }
+
+    /// Clear `resume_scheduled` if the tab became inactive before the deferred
+    /// resume fired.
+    pub fn cancel_deferred_resume(&mut self) {
+        self.resume_scheduled = false;
+    }
+
+    /// Drop the native webview host to free WebKit / WebView2 memory while
+    /// keeping the tab's URL, title, and address bar intact for later resume.
+    ///
+    /// Called from the frame-top `sync_browser_webviews` pass for inactive
+    /// background tabs, so this intentionally avoids `cx.notify()` to prevent
+    /// recursive root re-renders mid-frame.
+    pub fn suspend_webview(&mut self, cx: &mut Context<Self>) {
+        self.resume_scheduled = false;
+        if !self.has_live_webview() {
+            return;
+        }
+        if let Some(host) = self.host.clone() {
+            if host.native_focus_within() {
+                self.reclaim_native_keyboard(cx);
+            }
+            #[cfg(target_os = "macos")]
+            host.mark_suspended();
+            #[cfg(target_os = "windows")]
+            host.set_visible(false);
+        }
+        self.host = None;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            self.host_generation = self.host_generation.wrapping_add(1);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.host_creating = false;
+            self.pending_url = None;
+            self.pending_focus = false;
+        }
+        self.loading = false;
+        self.can_go_back = false;
+        self.can_go_forward = false;
+        self.was_natively_focused = false;
+        self.snapshot = None;
+        self.snapshot_pending = false;
+        self.snapshot_epoch += 1;
+    }
+
+    /// Recreate the native webview for a previously suspended tab and reload
+    /// its last committed URL. Runs outside `render()` via `window.defer`.
+    pub fn resume_webview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.resume_scheduled = false;
+        if !self.needs_resume() {
+            return;
+        }
+        let Some(url) = self.current_url.clone() else {
+            return;
         };
-        this.build_webview(window, cx);
-        this
+        self.ensure_webview(window, cx);
+        self.load_url_in_host(url, false, false, true, cx);
+    }
+
+    fn ensure_webview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_live_webview() || self.host_error.is_some() {
+            return;
+        }
+        self.build_webview(window, cx);
     }
 
     pub fn refresh_localized_text(&mut self, cx: &mut Context<Self>) {
@@ -1333,6 +1481,16 @@ impl BrowserView {
     fn build_webview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use wry::dpi::{LogicalPosition, LogicalSize};
 
+        // Ensure GPUI's overlay plane exists before attaching the native
+        // WKWebView so `lower_below_scene_overlay` places it beneath menus and
+        // tooltips. Idempotent once already enabled.
+        if let Err(error) = window.enable_scene_overlay() {
+            let mut event = launcher_diagnostics::Event::new("browser.scene_overlay_failed");
+            event.describe(&error.to_string());
+            event.emit();
+        }
+
+        let generation = self.host_generation;
         let deferred = Deferred {
             executor: cx.foreground_executor().clone(),
             cx: cx.to_async(),
@@ -1357,7 +1515,9 @@ impl BrowserView {
                     .spawn(async move {
                         let _ = window_handle.update(&mut cx, |_, window, cx| {
                             let _ = view.update(cx, |this, cx| {
-                                this.native_responder_changed(user_gesture, window, cx);
+                                if this.host_generation == generation {
+                                    this.native_responder_changed(user_gesture, window, cx);
+                                }
                             });
                         });
                     })
@@ -1381,15 +1541,27 @@ impl BrowserView {
                     wry::PageLoadEvent::Started => PageLoad::Started,
                     wry::PageLoadEvent::Finished => PageLoad::Finished,
                 };
-                on_page_load.update(move |this, cx| this.page_load_changed(event, url, cx));
+                on_page_load.update(move |this, cx| {
+                    if this.host_generation == generation {
+                        this.page_load_changed(event, url, cx);
+                    }
+                });
             })
             .with_document_title_changed_handler(move |title| {
-                on_title.update(move |this, cx| this.title_changed(title, cx));
+                on_title.update(move |this, cx| {
+                    if this.host_generation == generation {
+                        this.title_changed(title, cx);
+                    }
+                });
             })
             .with_new_window_req_handler(move |url, _features| {
                 // One surface, one page: pop-ups and `target="_blank"` links
                 // navigate in place instead of spawning windows.
-                on_new_window.update(move |this, cx| this.navigate_to_url(url, cx));
+                on_new_window.update(move |this, cx| {
+                    if this.host_generation == generation {
+                        this.navigate_to_url(url, cx);
+                    }
+                });
                 wry::NewWindowResponse::Deny
             })
             .with_download_started_handler(|url, destination| {
@@ -1410,7 +1582,14 @@ impl BrowserView {
             Ok(webview) => {
                 self.host = Some(Rc::new(WebviewHost::new(webview, on_responder_change)))
             }
-            Err(error) => self.host_error = Some(error.to_string()),
+            Err(error) => {
+                let message = error.to_string();
+                let mut event = launcher_diagnostics::Event::new("browser.webview_create_failed");
+                event.describe(&message);
+                event.emit();
+                self.host_error = Some(message);
+                cx.notify();
+            }
         }
     }
 
@@ -1456,19 +1635,32 @@ impl BrowserView {
     fn build_webview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let parent = window_hwnd(window);
         if parent == 0 {
-            self.host_error = Some("the window has no native handle".to_owned());
+            let message = "the window has no native handle".to_owned();
+            let mut event = launcher_diagnostics::Event::new("browser.webview_create_failed");
+            event.describe(&message);
+            event.emit();
+            self.host_error = Some(message);
+            cx.notify();
             return;
         }
         // The portal is a visual GPUI keeps between its own base and overlay
         // planes, so the page composites under menus rather than over them.
+        // `create_native_surface` enables the scene overlay on demand.
         let surface = match window.create_native_surface() {
             Ok(surface) => surface,
             Err(error) => {
-                self.host_error = Some(error.to_string());
+                let message = error.to_string();
+                let mut event = launcher_diagnostics::Event::new("browser.webview_create_failed");
+                event.describe(&message);
+                event.emit();
+                self.host_error = Some(message);
+                cx.notify();
                 return;
             }
         };
 
+        self.host_creating = true;
+        let generation = self.host_generation;
         let deferred = Deferred {
             executor: cx.foreground_executor().clone(),
             cx: cx.to_async(),
@@ -1487,43 +1679,82 @@ impl BrowserView {
             surface,
             host::Callbacks {
                 page_load: Box::new(move |event, url| {
-                    on_page_load.update(move |this, cx| this.page_load_changed(event, url, cx));
+                    on_page_load.update(move |this, cx| {
+                        if this.host_generation == generation {
+                            this.page_load_changed(event, url, cx);
+                        }
+                    });
                 }),
                 url_changed: Box::new(move |url| {
-                    on_url.update(move |this, cx| this.source_changed(url, cx));
+                    on_url.update(move |this, cx| {
+                        if this.host_generation == generation {
+                            this.source_changed(url, cx);
+                        }
+                    });
                 }),
                 title: Box::new(move |title| {
-                    on_title.update(move |this, cx| this.title_changed(title, cx));
+                    on_title.update(move |this, cx| {
+                        if this.host_generation == generation {
+                            this.title_changed(title, cx);
+                        }
+                    });
                 }),
                 open_url: Box::new(move |url| {
-                    on_new_window.update(move |this, cx| this.navigate_to_url(url, cx));
+                    on_new_window.update(move |this, cx| {
+                        if this.host_generation == generation {
+                            this.navigate_to_url(url, cx);
+                        }
+                    });
                 }),
                 cursor_changed: Box::new(move || {
-                    on_cursor.update(|_, cx| cx.notify());
+                    on_cursor.update(move |this, cx| {
+                        if this.host_generation == generation {
+                            cx.notify();
+                        }
+                    });
                 }),
                 focus_changed: Box::new(move || {
-                    on_focus.update(|_, cx| cx.notify());
+                    on_focus.update(move |this, cx| {
+                        if this.host_generation == generation {
+                            cx.notify();
+                        }
+                    });
                 }),
             },
             Box::new(move |outcome| {
-                on_ready.update(move |this, cx| this.webview_ready(outcome, cx));
+                on_ready.update(move |this, cx| this.webview_ready(generation, outcome, cx));
             }),
         );
     }
 
     /// The composition controller finished being created — or failed to be.
     #[cfg(target_os = "windows")]
-    fn webview_ready(&mut self, outcome: Result<Rc<WebviewHost>, String>, cx: &mut Context<Self>) {
+    fn webview_ready(
+        &mut self,
+        generation: u64,
+        outcome: Result<Rc<WebviewHost>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.host_generation {
+            return;
+        }
+        self.host_creating = false;
         match outcome {
             Ok(host) => {
                 self.host = Some(host);
                 // A URL typed before the page existed waits here rather than
                 // being dropped on the floor.
                 if let Some(url) = self.pending_url.take() {
-                    self.navigate_to_url(url, cx);
+                    let focus = std::mem::take(&mut self.pending_focus);
+                    self.load_url_in_host(url, focus, false, true, cx);
                 }
             }
-            Err(error) => self.host_error = Some(error),
+            Err(error) => {
+                let mut event = launcher_diagnostics::Event::new("browser.webview_create_failed");
+                event.describe(&error);
+                event.emit();
+                self.host_error = Some(error);
+            }
         }
         cx.notify();
     }
@@ -1602,7 +1833,7 @@ impl BrowserView {
         self.address_dirty = false;
     }
 
-    fn navigate_to_input(&mut self, raw: String, cx: &mut Context<Self>) {
+    fn navigate_to_input(&mut self, raw: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = resolve_address(&raw) else {
             return;
         };
@@ -1610,32 +1841,84 @@ impl BrowserView {
             AddressTarget::Url(url) => url,
             AddressTarget::Search(query) => search_url(&query),
         };
-        self.navigate_to_url(url, cx);
+        self.host_error = None;
+        self.ensure_webview(window, cx);
+        self.load_url_in_host(url, true, true, true, cx);
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub fn navigate_to_url(&mut self, url: String, cx: &mut Context<Self>) {
+    fn navigate_to_url(&mut self, url: String, cx: &mut Context<Self>) {
+        self.load_url_in_host(url, true, true, true, cx);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn load_url_in_host(
+        &mut self,
+        url: String,
+        focus: bool,
+        clear_address_dirty: bool,
+        notify: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(host) = &self.host else {
             #[cfg(target_os = "windows")]
-            {
-                self.pending_url = Some(url);
+            if self.host_creating {
+                self.pending_url = Some(url.clone());
+                self.pending_focus = focus;
+                self.navigation_requested = true;
+                self.loading = true;
+                self.current_url = Some(url);
+                if clear_address_dirty {
+                    self.address_dirty = false;
+                }
+                self.echo_page_url(cx);
+                if notify {
+                    cx.notify();
+                }
             }
             return;
         };
-        if host.webview.load_url(&url).is_err() {
+        if let Err(error) = host.webview.load_url(&url) {
+            let message = error.to_string();
+            let mut event = launcher_diagnostics::Event::new("browser.load_url_failed");
+            event.describe(&message);
+            event.emit();
+            self.loading = false;
+            self.host_error = Some(message);
+            if !self.navigation_requested {
+                self.host = None;
+            }
+            if notify {
+                cx.notify();
+            }
             return;
         }
+        self.host_error = None;
         self.navigation_requested = true;
         self.loading = true;
         self.current_url = Some(url);
-        self.address_dirty = false;
+        if clear_address_dirty {
+            self.address_dirty = false;
+        }
         self.echo_page_url(cx);
-        self.focus_page(cx);
-        cx.notify();
+        if focus {
+            self.focus_page(cx);
+        }
+        if notify {
+            cx.notify();
+        }
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    pub fn navigate_to_url(&mut self, _url: String, _cx: &mut Context<Self>) {}
+    fn load_url_in_host(
+        &mut self,
+        _url: String,
+        _focus: bool,
+        _clear_address_dirty: bool,
+        _notify: bool,
+        _cx: &mut Context<Self>,
+    ) {
+    }
 
     /// Hand the keyboard to the page. `makeFirstResponder` runs responder
     /// callbacks synchronously and this is reached from inside an entity
@@ -1645,7 +1928,9 @@ impl BrowserView {
         if let Some(host) = self.host.clone() {
             _cx.foreground_executor()
                 .spawn(async move {
-                    let _ = host.webview.focus();
+                    if !host.is_suspended() {
+                        let _ = host.webview.focus();
+                    }
                 })
                 .detach();
         }
@@ -1658,6 +1943,8 @@ impl BrowserView {
                     host.focus_page();
                 })
                 .detach();
+        } else if self.host_creating {
+            self.pending_focus = true;
         }
     }
 
@@ -1825,9 +2112,13 @@ impl BrowserView {
             _cx.foreground_executor()
                 .spawn(async move {
                     #[cfg(target_os = "macos")]
-                    let _ = host.webview.focus_parent();
+                    if host.native_focus_within() {
+                        let _ = host.webview.focus_parent();
+                    }
                     #[cfg(target_os = "windows")]
-                    host.focus_parent();
+                    if host.native_focus_within() {
+                        host.focus_parent();
+                    }
                 })
                 .detach();
         }
@@ -2690,5 +2981,15 @@ mod tests {
             .unwrap();
         assert_eq!(next.file_name().unwrap().to_str().unwrap(), "file (2).txt");
         std::fs::remove_dir_all(unique).unwrap();
+    }
+
+    #[gpui::test]
+    fn new_browser_tab_defers_native_webview_creation(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| BrowserView::new(window, cx));
+        view.read_with(cx, |browser, _| {
+            assert!(!browser.has_live_webview());
+            assert!(!browser.needs_resume());
+            assert_eq!(browser.tab_label(), None);
+        });
     }
 }

@@ -231,6 +231,7 @@ export function Composer({
   const availableCommands = mergeComposerCommands(
     composerCommands.data ?? [],
     session.available_commands ?? [],
+    session.provider,
   )
   const autocompleteTrigger = inputFocused ? detectComposerTrigger(prompt, cursor) : null
   const autocompleteKey = autocompleteTrigger

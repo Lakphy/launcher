@@ -172,6 +172,7 @@ impl Launcher {
     fn activate_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
         let session_changed = self.state.selected_session != Some(session_id);
         if session_changed {
+            self.pending_window_command = None;
             self.capture_and_save_current_composer_draft(cx);
             self.store_selected_right_panel_state();
         }
@@ -939,6 +940,7 @@ impl Launcher {
             session.model = Some(model.clone());
             if provider_changed {
                 session.agent_preset = None;
+                session.available_commands.clear();
             }
             session.reasoning_effort.clone_from(&reasoning_effort);
             session.service_tier.clone_from(&service_tier);

@@ -56,7 +56,7 @@ fn attach_driver(
         supports_steer,
     } = response
     else {
-        anyhow::bail!("Launcher daemon returned an invalid runtime attachment response");
+        anyhow::bail!("launcher-daemon returned an invalid runtime attachment response");
     };
     let Some(runtime_id) = runtime_id else {
         return Ok(None);
@@ -88,7 +88,7 @@ fn load_remote_task_state(
         ..
     } = response
     else {
-        anyhow::bail!("Launcher daemon returned an invalid task-state response");
+        anyhow::bail!("launcher-daemon returned an invalid task-state response");
     };
     for session in &mut sessions {
         session.detail_loaded = false;
@@ -1088,7 +1088,7 @@ impl Launcher {
             if !self.provider_enabled(provider) {
                 continue;
             }
-            if self.active_page == Some(AppPage::Quota) {
+            if self.is_viewing_quota() {
                 reload_chart |= self.quota_page.provider == Some(provider)
                     || self.quota_page.has_observations.get(&provider) != Some(&true);
             }
@@ -1104,7 +1104,7 @@ impl Launcher {
         if reload_chart {
             self.load_quota_history(cx);
         }
-        self.active_page == Some(AppPage::Quota)
+        self.is_viewing_quota()
     }
 
     fn drain_task_state_sync_events(&mut self, cx: &mut Context<Self>) -> bool {
@@ -2272,6 +2272,9 @@ impl Launcher {
             message_id,
             turn_count,
         } = action;
+        if self.active_page.is_some() || self.state.selected_session != Some(session_id) {
+            return;
+        }
         let Some((message_index, initial_message, attachments)) = self
             .state
             .sessions
@@ -2338,6 +2341,7 @@ impl Launcher {
         });
         self.hide_toast();
         self.remeasure_transcript_message(message_index);
+        self.reveal_transcript_message(message_index);
         let focus_handle = input.read(cx).focus();
         window.focus(&focus_handle, cx);
         cx.notify();

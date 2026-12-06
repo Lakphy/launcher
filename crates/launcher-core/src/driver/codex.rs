@@ -70,6 +70,7 @@ enum CommandMessage {
         control_id: String,
     },
     GeneratedTitle(String),
+    Rename(String),
     Shutdown,
 }
 
@@ -293,6 +294,7 @@ impl CodexDriver {
         let pending_steers = Arc::new(Mutex::new(HashMap::<u64, String>::new()));
         let background_rpcs = Arc::new(Mutex::new(BackgroundRpcState::default()));
         let goal_rpcs = Arc::new(Mutex::new(GoalRpcState::default()));
+        let pending_control = Arc::new(Mutex::new(PendingControlRpcs::default()));
         let title_generation = Arc::new(Mutex::new(CodexTitleGeneration {
             enabled: provider_session_id.is_none(),
             launched: false,
@@ -306,6 +308,7 @@ impl CodexDriver {
         let writer_pending_steers = pending_steers.clone();
         let writer_background_rpcs = background_rpcs.clone();
         let writer_goal_rpcs = goal_rpcs.clone();
+        let writer_pending_control = pending_control.clone();
         let writer_title_generation = title_generation.clone();
         let writer_events = events.clone();
         let cwd_string = cwd.display().to_string();
@@ -423,38 +426,77 @@ impl CodexDriver {
                                 let _ = writer_events.send(DriverEvent::Error(tr!(
                                     "errors.codex_thread_open_incomplete"
                                 )));
+                                let _ = writer_events.send(DriverEvent::TurnFinished {
+                                    success: false,
+                                    summary: Some(tr!("errors.codex_thread_open_incomplete")),
+                                });
                                 continue;
                             };
-                            {
-                                let mut title = writer_title_generation.lock();
-                                if title.enabled && !title.launched && title.pending.is_none() {
-                                    title.pending = Some(CodexTitleRequest {
-                                        prompt: text.clone(),
-                                    });
-                                }
-                            }
                             next_request_id += 1;
-                            let mut params = turn_start_params(
-                                &thread_id,
-                                text,
-                                approval_policy,
-                                approvals_reviewer,
-                                sandbox,
-                            );
-                            if let Some(model) = model.as_deref() {
-                                params["model"] = json!(model);
+                            let request_id = next_request_id;
+                            let trimmed = text.trim();
+                            if trimmed == "/compact" {
+                                writer_pending_control.lock().turns.insert(
+                                    request_id,
+                                    (PendingTurnKind::Compact, Instant::now()),
+                                );
+                                emit_codex_rpc_diagnostic("driver.rpc_dispatched", "compact", None, None);
+                                json!({
+                                    "method": "thread/compact/start",
+                                    "id": request_id,
+                                    "params": { "threadId": thread_id }
+                                })
+                            } else if let Some(review_target) = parse_codex_review_command(trimmed)
+                            {
+                                writer_pending_control.lock().turns.insert(
+                                    request_id,
+                                    (PendingTurnKind::Review, Instant::now()),
+                                );
+                                emit_codex_rpc_diagnostic("driver.rpc_dispatched", "review", None, None);
+                                json!({
+                                    "method": "review/start",
+                                    "id": request_id,
+                                    "params": {
+                                        "threadId": thread_id,
+                                        "delivery": "inline",
+                                        "target": review_target,
+                                    }
+                                })
+                            } else {
+                                {
+                                    let mut title = writer_title_generation.lock();
+                                    if title.enabled && !title.launched && title.pending.is_none() {
+                                        title.pending = Some(CodexTitleRequest {
+                                            prompt: text.clone(),
+                                        });
+                                    }
+                                }
+                                writer_pending_control.lock().turns.insert(
+                                    request_id,
+                                    (PendingTurnKind::Prompt, Instant::now()),
+                                );
+                                let mut params = turn_start_params(
+                                    &thread_id,
+                                    text,
+                                    approval_policy,
+                                    approvals_reviewer,
+                                    sandbox,
+                                );
+                                if let Some(model) = model.as_deref() {
+                                    params["model"] = json!(model);
+                                }
+                                if let Some(reasoning_effort) = reasoning_effort.as_deref() {
+                                    params["effort"] = json!(reasoning_effort);
+                                }
+                                if let Some(service_tier) = service_tier.as_deref() {
+                                    params["serviceTier"] = json!(service_tier);
+                                }
+                                json!({
+                                    "method": "turn/start",
+                                    "id": request_id,
+                                    "params": params
+                                })
                             }
-                            if let Some(reasoning_effort) = reasoning_effort.as_deref() {
-                                params["effort"] = json!(reasoning_effort);
-                            }
-                            if let Some(service_tier) = service_tier.as_deref() {
-                                params["serviceTier"] = json!(service_tier);
-                            }
-                            json!({
-                                "method": "turn/start",
-                                "id": next_request_id,
-                                "params": params
-                            })
                         }
                         CommandMessage::Steer(text) => {
                             let (thread_id, active_turn_id) = (
@@ -706,6 +748,12 @@ impl CodexDriver {
                         }
                         CommandMessage::GeneratedTitle(title) => {
                             let Some(thread_id) = wait_for_thread_id(&writer_thread_id) else {
+                                emit_codex_rpc_diagnostic(
+                                    "driver.rpc_failed",
+                                    "rename",
+                                    None,
+                                    Some("timeout waiting for thread id"),
+                                );
                                 continue;
                             };
                             // Update Launcher even if persisting the name back to
@@ -714,15 +762,73 @@ impl CodexDriver {
                             let _ = writer_events
                                 .send(DriverEvent::AutoTitleUpdated(Some(title.clone())));
                             next_request_id += 1;
+                            writer_pending_control
+                                .lock()
+                                .renames
+                                .insert(next_request_id, Instant::now());
                             json!({
                                 "method": "thread/name/set",
                                 "id": next_request_id,
                                 "params": {"threadId": thread_id, "name": title}
                             })
                         }
+                        CommandMessage::Rename(title) => {
+                            let Some(thread_id) = wait_for_thread_id(&writer_thread_id) else {
+                                emit_codex_rpc_diagnostic(
+                                    "driver.rpc_failed",
+                                    "rename",
+                                    None,
+                                    Some("timeout waiting for thread id"),
+                                );
+                                continue;
+                            };
+                            next_request_id += 1;
+                            writer_pending_control
+                                .lock()
+                                .renames
+                                .insert(next_request_id, Instant::now());
+                            emit_codex_rpc_diagnostic("driver.rpc_dispatched", "rename", None, None);
+                            json!({
+                                "method": "thread/name/set",
+                                "id": next_request_id,
+                                "params": {
+                                    "threadId": thread_id,
+                                    "name": title,
+                                }
+                            })
+                        }
                         CommandMessage::Shutdown => break,
                     };
                     if let Err(error) = write_json_line(&mut stdin, &message) {
+                        if let Some(id) = message.get("id").and_then(Value::as_u64) {
+                            let mut control = writer_pending_control.lock();
+                            if let Some((kind, started)) = control.turns.remove(&id) {
+                                emit_codex_rpc_diagnostic(
+                                    "driver.rpc_failed",
+                                    kind.operation_name(),
+                                    Some(started.elapsed()),
+                                    Some("transport write failed"),
+                                );
+                                if kind == PendingTurnKind::Prompt {
+                                    writer_title_generation.lock().pending = None;
+                                }
+                                let _ = writer_events.send(DriverEvent::TurnFinished {
+                                    success: false,
+                                    summary: Some(tr!(
+                                        "errors.provider_transport_write",
+                                        provider = "Codex",
+                                        error = error
+                                    )),
+                                });
+                            } else if let Some(started) = control.renames.remove(&id) {
+                                emit_codex_rpc_diagnostic(
+                                    "driver.rpc_failed",
+                                    "rename",
+                                    Some(started.elapsed()),
+                                    Some("transport write failed"),
+                                );
+                            }
+                        }
                         let _ = writer_events.send(DriverEvent::Error(tr!(
                             "errors.provider_transport_write",
                             provider = "Codex",
@@ -740,13 +846,17 @@ impl CodexDriver {
         let reader_pending_steers = pending_steers.clone();
         let reader_background_rpcs = background_rpcs.clone();
         let reader_goal_rpcs = goal_rpcs.clone();
+        let reader_pending_control = pending_control;
         let reader_title_generation = title_generation;
         let reader_commands = commands.clone();
         let reader_events = events.clone();
         let reader_thread = thread::Builder::new()
             .name("launcher-codex-reader".into())
             .spawn(move || {
-                let mut stream_state = CodexStreamState::default();
+                let mut stream_state = CodexStreamState {
+                    pending_control: reader_pending_control,
+                    ..CodexStreamState::default()
+                };
                 for line in BufReader::new(stdout).lines() {
                     match line {
                         Ok(line) if !line.trim().is_empty() => {
@@ -1042,6 +1152,10 @@ impl DriverControl for CodexDriver {
 
     fn goal(&self, operation: GoalOperation) {
         let _ = self.commands.send(CommandMessage::Goal(operation));
+    }
+
+    fn rename(&self, title: String) {
+        let _ = self.commands.send(CommandMessage::Rename(title));
     }
 
     fn apply_options(&self, options: SessionOptions) -> bool {
@@ -1351,6 +1465,45 @@ const CODEX_CITATION_START: char = '\u{e200}';
 const CODEX_CITATION_END: char = '\u{e201}';
 const CODEX_CITATION_SEPARATOR: char = '\u{e202}';
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PendingTurnKind {
+    Prompt,
+    Compact,
+    Review,
+}
+
+impl PendingTurnKind {
+    fn operation_name(self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::Compact => "compact",
+            Self::Review => "review",
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingControlRpcs {
+    turns: HashMap<u64, (PendingTurnKind, Instant)>,
+    renames: HashMap<u64, Instant>,
+}
+
+fn emit_codex_rpc_diagnostic(
+    name: &'static str,
+    operation: &'static str,
+    elapsed: Option<Duration>,
+    error_hint: Option<&str>,
+) {
+    let mut event = launcher_diagnostics::Event::new(name);
+    event.provider = Some("codex");
+    event.operation = Some(operation);
+    event.elapsed_ms = elapsed.map(|d| d.as_millis() as u64);
+    if let Some(hint) = error_hint {
+        event.describe(hint);
+    }
+    event.emit();
+}
+
 #[derive(Default)]
 struct CodexStreamState {
     citations: HashMap<String, String>,
@@ -1359,6 +1512,13 @@ struct CodexStreamState {
     next_citation_number: usize,
     /// Item id and part index of the reasoning chunk currently streaming.
     reasoning_part: Option<(String, u64)>,
+    emitted_text: bool,
+    saw_compaction_item: bool,
+    compaction_completed: bool,
+    compaction_error: Option<String>,
+    active_turn_is_compact: bool,
+    turn_finished: bool,
+    pending_control: Arc<Mutex<PendingControlRpcs>>,
 }
 
 impl CodexStreamState {
@@ -1368,6 +1528,11 @@ impl CodexStreamState {
         self.citation_buffer.clear();
         self.next_citation_number = 1;
         self.reasoning_part = None;
+        self.emitted_text = false;
+        self.saw_compaction_item = false;
+        self.compaction_completed = false;
+        self.compaction_error = None;
+        self.turn_finished = false;
     }
 
     fn capture_citations(&mut self, item: &Value) {
@@ -1623,7 +1788,6 @@ fn codex_subagent_work(item: &Value) -> Vec<BackgroundWorkItem> {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn handle_codex_message(
     value: Value,
     thread_id: &Mutex<Option<String>>,
@@ -1777,6 +1941,40 @@ fn handle_codex_message(
     }
 
     let Some(method) = value.get("method").and_then(Value::as_str) else {
+        if let Some(id) = value.get("id").and_then(Value::as_u64) {
+            let pending_turn = stream_state.pending_control.lock().turns.remove(&id);
+            if let Some((kind, started)) = pending_turn {
+                if let Some(error) = value.pointer("/error/message").and_then(Value::as_str) {
+                    emit_codex_rpc_diagnostic(
+                        "driver.rpc_failed",
+                        kind.operation_name(),
+                        Some(started.elapsed()),
+                        Some(error),
+                    );
+                    let _ = events.send(DriverEvent::Error(error.to_owned()));
+                    let _ = events.send(DriverEvent::TurnFinished {
+                        success: false,
+                        summary: Some(error.to_owned()),
+                    });
+                } else if kind == PendingTurnKind::Compact {
+                    stream_state.active_turn_is_compact = true;
+                }
+                return;
+            }
+            let pending_rename = stream_state.pending_control.lock().renames.remove(&id);
+            if let Some(started) = pending_rename {
+                if let Some(error) = value.pointer("/error/message").and_then(Value::as_str) {
+                    emit_codex_rpc_diagnostic(
+                        "driver.rpc_failed",
+                        "rename",
+                        Some(started.elapsed()),
+                        Some(error),
+                    );
+                    let _ = events.send(DriverEvent::Error(error.to_owned()));
+                }
+                return;
+            }
+        }
         if let Some(error) = value.pointer("/error/message").and_then(Value::as_str) {
             let _ = events.send(DriverEvent::Error(error.to_owned()));
         }
@@ -1800,6 +1998,7 @@ fn handle_codex_message(
             if let Some(delta) = params.get("delta").and_then(Value::as_str) {
                 let delta = stream_state.rewrite_citation_delta(delta);
                 if !delta.is_empty() {
+                    stream_state.emitted_text = true;
                     let _ = events.send(DriverEvent::TextDelta(delta));
                 }
             }
@@ -1864,9 +2063,50 @@ fn handle_codex_message(
                         work,
                     )));
                 }
+                let item_type = item.get("type").and_then(Value::as_str);
+                if item_type == Some("contextCompaction") {
+                    stream_state.saw_compaction_item = true;
+                    if complete {
+                        stream_state.compaction_completed = true;
+                        if codex_item_failed(item) {
+                            stream_state.compaction_error = item
+                                .pointer("/error/message")
+                                .or_else(|| item.get("error"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .or_else(|| Some(tr!("activity.compaction_failed")));
+                        }
+                    }
+                }
+                if complete
+                    && item_type == Some("exitedReviewMode")
+                    && !stream_state.emitted_text
+                    && let Some(review_text) = item
+                        .get("review")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                {
+                    let rewritten = stream_state.rewrite_citation_delta(review_text);
+                    stream_state.citation_buffer.clear();
+                    if !rewritten.is_empty() {
+                        stream_state.emitted_text = true;
+                        let _ = events.send(DriverEvent::TextDelta(rewritten));
+                    }
+                }
                 let kind = codex_activity_kind(item);
                 if let Some(kind) = kind {
-                    let title = codex_item_title(item);
+                    let title = if item_type == Some("contextCompaction") {
+                        if complete {
+                            tr!("activity.compacted_context")
+                        } else {
+                            tr!("activity.compacting_context")
+                        }
+                    } else {
+                        codex_item_title(item)
+                    };
                     let output = codex_item_output(item);
                     let image_urls = codex_item_image_urls(item);
                     let detail = codex_item_detail(item, output.as_deref());
@@ -1890,19 +2130,51 @@ fn handle_codex_message(
         }
         "turn/completed" => {
             stream_state.citation_buffer.clear();
+            stream_state.saw_compaction_item = false;
+            stream_state.compaction_completed = false;
+            stream_state.compaction_error = None;
+            stream_state.active_turn_is_compact = false;
             *turn_id.lock() = None;
-            let status = params
-                .pointer("/turn/status")
-                .and_then(Value::as_str)
-                .unwrap_or("completed");
-            let error = params
-                .pointer("/turn/error/message")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let _ = events.send(DriverEvent::TurnFinished {
-                success: status == "completed",
-                summary: error,
-            });
+            if !stream_state.turn_finished {
+                stream_state.turn_finished = true;
+                let status = params
+                    .pointer("/turn/status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("completed");
+                let error = params
+                    .pointer("/turn/error/message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let _ = events.send(DriverEvent::TurnFinished {
+                    success: status == "completed",
+                    summary: error,
+                });
+            }
+        }
+        "thread/status/changed" => {
+            // Standalone `thread/compact/start` runs a `contextCompaction` item
+            // and transitions the main thread back to `idle` without sending
+            // `turn/completed`. Verify `threadId` so subagent threads cannot
+            // settle the main turn, and propagate any compaction item failure.
+            let current_thread_id = thread_id.lock().clone();
+            let same_thread = params.get("threadId").and_then(Value::as_str)
+                == current_thread_id.as_deref();
+            if same_thread
+                && params.pointer("/status/type").and_then(Value::as_str) == Some("idle")
+                && (stream_state.active_turn_is_compact || stream_state.compaction_completed)
+                && stream_state.saw_compaction_item
+                && !stream_state.turn_finished
+                && turn_id.lock().is_some()
+            {
+                let summary = stream_state.compaction_error.take();
+                let success = summary.is_none();
+                stream_state.saw_compaction_item = false;
+                stream_state.compaction_completed = false;
+                stream_state.active_turn_is_compact = false;
+                stream_state.turn_finished = true;
+                *turn_id.lock() = None;
+                let _ = events.send(DriverEvent::TurnFinished { success, summary });
+            }
         }
         "thread/name/updated" => {
             let current_thread_id = thread_id.lock().clone();
@@ -2097,6 +2369,35 @@ fn codex_plan_usage(snapshot: Option<&Value>) -> Option<crate::usage::PlanUsage>
     })
 }
 
+fn parse_codex_review_command(trimmed: &str) -> Option<Value> {
+    let rest = if trimmed == "/review" {
+        ""
+    } else if let Some(after) = trimmed.strip_prefix("/review") {
+        let first = after.chars().next()?;
+        if !first.is_whitespace() {
+            return None;
+        }
+        after.trim()
+    } else {
+        return None;
+    };
+    if rest.is_empty() {
+        return Some(json!({ "type": "uncommittedChanges" }));
+    }
+    if let Some((head, tail)) = rest.split_once(char::is_whitespace) {
+        let arg = tail.trim();
+        if !arg.is_empty() && !arg.chars().any(char::is_whitespace) {
+            if head == "branch" {
+                return Some(json!({ "type": "baseBranch", "branch": arg }));
+            }
+            if head == "commit" {
+                return Some(json!({ "type": "commit", "sha": arg }));
+            }
+        }
+    }
+    Some(json!({ "type": "custom", "instructions": rest }))
+}
+
 fn codex_activity_kind(item: &Value) -> Option<ActivityKind> {
     let item_type = item
         .get("type")
@@ -2112,6 +2413,8 @@ fn codex_activity_kind(item: &Value) -> Option<ActivityKind> {
         Some(ActivityKind::FileChange)
     } else if item_type.contains("websearch") {
         Some(ActivityKind::Search)
+    } else if item_type == "contextcompaction" || item_type == "enteredreviewmode" {
+        Some(ActivityKind::Plan)
     } else if item_type.contains("plan") || item_type.contains("todo") {
         Some(ActivityKind::Plan)
     } else if item_type.contains("tool") || item_type.contains("collab") {
@@ -2148,6 +2451,15 @@ fn codex_item_title(item: &Value) -> String {
             .filter(|title| !title.is_empty())
     {
         return title.to_owned();
+    }
+    if item.get("type").and_then(Value::as_str) == Some("enteredReviewMode") {
+        return item
+            .get("review")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|review| !review.is_empty())
+            .map(|review| tr!("activity.review_with_scope", scope = review))
+            .unwrap_or_else(|| tr!("activity.review"));
     }
     if let Some(name) = item.get("tool").and_then(Value::as_str) {
         return split_camel_case(name);
@@ -3829,5 +4141,171 @@ mod tests {
 
         assert!(codex_plan_usage(Some(&json!({"planType": "plus"}))).is_none());
         assert!(codex_plan_usage(None).is_none());
+    }
+
+    #[test]
+    fn parse_codex_review_command_maps_targets() {
+        assert_eq!(
+            parse_codex_review_command("/review"),
+            Some(json!({"type": "uncommittedChanges"}))
+        );
+        assert_eq!(
+            parse_codex_review_command("/review   "),
+            Some(json!({"type": "uncommittedChanges"}))
+        );
+        assert_eq!(
+            parse_codex_review_command("/review branch main"),
+            Some(json!({"type": "baseBranch", "branch": "main"}))
+        );
+        assert_eq!(
+            parse_codex_review_command("/review commit abc1234"),
+            Some(json!({"type": "commit", "sha": "abc1234"}))
+        );
+        assert_eq!(
+            parse_codex_review_command("/review focus on error handling"),
+            Some(json!({"type": "custom", "instructions": "focus on error handling"}))
+        );
+        // Natural language starting with "branch" or "commit" stays custom instructions.
+        assert_eq!(
+            parse_codex_review_command("/review branch switching logic in git.rs"),
+            Some(json!({"type": "custom", "instructions": "branch switching logic in git.rs"}))
+        );
+        assert_eq!(
+            parse_codex_review_command("/review commit message formatting"),
+            Some(json!({"type": "custom", "instructions": "commit message formatting"}))
+        );
+        assert_eq!(parse_codex_review_command("/reviews"), None);
+        assert_eq!(parse_codex_review_command("please /review"), None);
+    }
+
+    #[test]
+    fn codex_compact_turn_settles_on_idle_without_turn_completed() {
+        let thread_id = Mutex::new(Some("thread-1".to_owned()));
+        let turn_id = Mutex::new(None);
+        let turn_ids = Mutex::new(Vec::new());
+        let pending_rollbacks = Mutex::new(HashMap::new());
+        let pending_steers = Mutex::new(HashMap::new());
+        let background_rpcs = Mutex::new(BackgroundRpcState::default());
+        let goal_rpcs = Mutex::new(GoalRpcState::default());
+        let (commands, _command_rx) = unbounded();
+        let (events, event_rx) = unbounded();
+        let mut stream_state = CodexStreamState::default();
+
+        for frame in [
+            json!({"method": "turn/started", "params": {"turn": {"id": "turn-compact"}}}),
+            json!({
+                "method": "item/started",
+                "params": {"item": {"type": "contextCompaction", "id": "cmp-1"}}
+            }),
+            json!({
+                "method": "item/completed",
+                "params": {"item": {"type": "contextCompaction", "id": "cmp-1"}}
+            }),
+            // A different thread going idle must not settle the main thread.
+            json!({
+                "method": "thread/status/changed",
+                "params": {"threadId": "subagent-thread", "status": {"type": "idle"}}
+            }),
+            json!({
+                "method": "thread/status/changed",
+                "params": {"threadId": "thread-1", "status": {"type": "idle"}}
+            }),
+        ] {
+            handle_codex_message(
+                frame,
+                &thread_id,
+                &turn_id,
+                &turn_ids,
+                &pending_rollbacks,
+                &pending_steers,
+                &background_rpcs,
+                &goal_rpcs,
+                &commands,
+                &events,
+                &mut stream_state,
+            );
+        }
+
+        assert!(matches!(event_rx.recv().unwrap(), DriverEvent::TurnStarted));
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            DriverEvent::RichActivity(item) if !item.complete
+        ));
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            DriverEvent::RichActivity(item) if item.complete
+        ));
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            DriverEvent::TurnFinished { success: true, .. }
+        ));
+        assert!(turn_id.lock().is_none());
+    }
+
+    #[test]
+    fn codex_rpc_errors_only_settle_tracked_turns_not_renames() {
+        let thread_id = Mutex::new(Some("thread-1".to_owned()));
+        let turn_id = Mutex::new(None);
+        let turn_ids = Mutex::new(Vec::new());
+        let pending_rollbacks = Mutex::new(HashMap::new());
+        let pending_steers = Mutex::new(HashMap::new());
+        let background_rpcs = Mutex::new(BackgroundRpcState::default());
+        let goal_rpcs = Mutex::new(GoalRpcState::default());
+        let (commands, _command_rx) = unbounded();
+        let (events, event_rx) = unbounded();
+        let mut stream_state = CodexStreamState::default();
+        stream_state
+            .pending_control
+            .lock()
+            .renames
+            .insert(11, Instant::now());
+        stream_state
+            .pending_control
+            .lock()
+            .turns
+            .insert(12, (PendingTurnKind::Compact, Instant::now()));
+
+        // Failed rename while idle emits Error only (NO spurious TurnFinished).
+        handle_codex_message(
+            json!({"id": 11, "error": {"message": "rename rejected"}}),
+            &thread_id,
+            &turn_id,
+            &turn_ids,
+            &pending_rollbacks,
+            &pending_steers,
+            &background_rpcs,
+            &goal_rpcs,
+            &commands,
+            &events,
+            &mut stream_state,
+        );
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            DriverEvent::Error(msg) if msg == "rename rejected"
+        ));
+        assert!(event_rx.try_recv().is_err());
+
+        // Failed tracked compact RPC settles TurnFinished { success: false }.
+        handle_codex_message(
+            json!({"id": 12, "error": {"message": "compact unavailable"}}),
+            &thread_id,
+            &turn_id,
+            &turn_ids,
+            &pending_rollbacks,
+            &pending_steers,
+            &background_rpcs,
+            &goal_rpcs,
+            &commands,
+            &events,
+            &mut stream_state,
+        );
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            DriverEvent::Error(msg) if msg == "compact unavailable"
+        ));
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            DriverEvent::TurnFinished { success: false, .. }
+        ));
     }
 }

@@ -40,7 +40,7 @@ impl DaemonSettingsStore {
                     launcher_diagnostics::Event::new("settings.invalid_json").emit();
                     let backup = quarantine_corrupt_settings(&path)?;
                     eprintln!(
-                        "Launcher daemon moved invalid settings to {}: {error}",
+                        "launcher-daemon moved invalid settings to {}: {error}",
                         backup.display()
                     );
                     (DaemonSettings::default(), true)

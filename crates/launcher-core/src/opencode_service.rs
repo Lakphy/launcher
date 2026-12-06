@@ -636,7 +636,7 @@ fn revalidate(service: &Arc<OpenCodeService>, may_spawn: bool) -> anyhow::Result
 /// Starts a background service and waits for it to register.
 ///
 /// `serve --service` short-circuits on a healthy incumbent, so it is
-/// idempotent and safe to race — including against a second Launcher daemon, which
+/// idempotent and safe to race — including against a second launcher-daemon, which
 /// happens routinely when a release build and `Launcher Debug.app` run side by
 /// side. In that race the in-process condvar does nothing at all, and the
 /// pid-checked rediscovery below is the only thing that converges both
@@ -669,7 +669,7 @@ fn spawn_service(binary: &Path) -> anyhow::Result<(ServiceRegistration, Endpoint
         }
         if Instant::now() >= deadline {
             // A non-zero exit is deliberately NOT fatal on its own: losing the
-            // race to another Launcher daemon looks exactly like that, and the
+            // race to another launcher-daemon looks exactly like that, and the
             // winner's service can still be seconds away from healthy.
             match exit {
                 Some(status) => bail!(

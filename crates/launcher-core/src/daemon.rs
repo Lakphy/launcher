@@ -343,6 +343,134 @@ impl Backend for LauncherBackend {
                     version: None,
                 })
             }
+            Command::InspectProvider {
+                provider,
+                project_root,
+                binary_override,
+            } => {
+                ensure_shell_environment();
+                let snapshot = crate::provider_inspect::inspect_provider(
+                    provider,
+                    project_root.as_deref(),
+                    binary_override.as_deref(),
+                );
+                Ok(ResponsePayload::ProviderInspection { snapshot })
+            }
+            Command::ReadProviderSkill {
+                provider,
+                project_root,
+                path,
+            } => {
+                ensure_shell_environment();
+                let document = crate::provider_config_edit::read_provider_skill(
+                    provider,
+                    project_root.as_deref(),
+                    &path,
+                )?;
+                Ok(ResponsePayload::ProviderSkillDocument { document })
+            }
+            Command::UpsertProviderSkill {
+                provider,
+                project_root,
+                scope,
+                original_path,
+                name,
+                description,
+                body,
+            } => {
+                ensure_shell_environment();
+                crate::provider_config_edit::upsert_provider_skill(
+                    provider,
+                    project_root.as_deref(),
+                    &scope,
+                    original_path.as_deref(),
+                    &name,
+                    &description,
+                    &body,
+                )?;
+                Ok(ResponsePayload::Ack)
+            }
+            Command::DeleteProviderSkill {
+                provider,
+                project_root,
+                path,
+            } => {
+                ensure_shell_environment();
+                crate::provider_config_edit::delete_provider_skill(
+                    provider,
+                    project_root.as_deref(),
+                    &path,
+                )?;
+                Ok(ResponsePayload::Ack)
+            }
+            Command::ReadProviderMcp {
+                provider,
+                project_root,
+                name,
+                scope,
+                config_path,
+            } => {
+                ensure_shell_environment();
+                let config = crate::provider_config_edit::read_provider_mcp(
+                    provider,
+                    project_root.as_deref(),
+                    &name,
+                    &scope,
+                    config_path.as_deref(),
+                )?;
+                Ok(ResponsePayload::ProviderMcpConfig { config })
+            }
+            Command::UpsertProviderMcp {
+                provider,
+                project_root,
+                original_name,
+                config,
+            } => {
+                ensure_shell_environment();
+                crate::provider_config_edit::upsert_provider_mcp(
+                    provider,
+                    project_root.as_deref(),
+                    original_name.as_deref(),
+                    &config,
+                )?;
+                Ok(ResponsePayload::Ack)
+            }
+            Command::DeleteProviderMcp {
+                provider,
+                project_root,
+                name,
+                scope,
+                config_path,
+            } => {
+                ensure_shell_environment();
+                crate::provider_config_edit::delete_provider_mcp(
+                    provider,
+                    project_root.as_deref(),
+                    &name,
+                    &scope,
+                    config_path.as_deref(),
+                )?;
+                Ok(ResponsePayload::Ack)
+            }
+            Command::SetProviderMcpEnabled {
+                provider,
+                project_root,
+                name,
+                scope,
+                config_path,
+                enabled,
+            } => {
+                ensure_shell_environment();
+                crate::provider_config_edit::set_provider_mcp_enabled(
+                    provider,
+                    project_root.as_deref(),
+                    &name,
+                    &scope,
+                    config_path.as_deref(),
+                    enabled,
+                )?;
+                Ok(ResponsePayload::Ack)
+            }
             Command::LoadQuotaHistory { provider } => {
                 let (samples, providers_with_data) = self
                     .quota_history
@@ -1837,6 +1965,7 @@ fn handle_driver_command(
             answers,
         } => driver.respond_user_input(request_id, answers),
         Command::Goal { operation } => driver.goal(operation),
+        Command::RenameSession { title } => driver.rename(title),
         Command::RunComputerTool { request } => {
             driver.run_computer_tool(crate::computer_use::ComputerToolRequest {
                 call_id: request.call_id,
@@ -1882,6 +2011,14 @@ fn handle_driver_command(
         | Command::UpdateSettings { .. }
         | Command::UpdateProviderClient { .. }
         | Command::RefreshProviderModels { .. }
+        | Command::InspectProvider { .. }
+        | Command::ReadProviderSkill { .. }
+        | Command::UpsertProviderSkill { .. }
+        | Command::DeleteProviderSkill { .. }
+        | Command::ReadProviderMcp { .. }
+        | Command::UpsertProviderMcp { .. }
+        | Command::DeleteProviderMcp { .. }
+        | Command::SetProviderMcpEnabled { .. }
         | Command::ProbeProvider { .. }
         | Command::LoadQuotaHistory { .. }
         | Command::FetchPlanUsage { .. }

@@ -29,7 +29,8 @@ pub(crate) fn discover(
     binary: &Path,
     project_root: &Path,
 ) -> Option<Vec<SlashCommand>> {
-    match provider {
+    let started = Instant::now();
+    let result = match provider {
         ProviderKind::Amp => discover_amp(binary, project_root),
         ProviderKind::Claude => discover_claude(binary, project_root),
         ProviderKind::Codex => discover_codex(binary, project_root),
@@ -45,8 +46,23 @@ pub(crate) fn discover(
         | ProviderKind::DeepSeek
         | ProviderKind::Fx
         | ProviderKind::Grok
-        | ProviderKind::Kimi => None,
+        | ProviderKind::Kimi => return None,
+    };
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if result.is_none() {
+        let mut event = launcher_diagnostics::Event::new("catalog.discover_failed");
+        event.provider = Some(provider.id());
+        event.operation = Some("discover_commands");
+        event.elapsed_ms = Some(elapsed_ms);
+        event.emit();
+    } else if elapsed_ms >= 2_000 {
+        let mut event = launcher_diagnostics::Event::new("catalog.discover_slow");
+        event.provider = Some(provider.id());
+        event.operation = Some("discover_commands");
+        event.elapsed_ms = Some(elapsed_ms);
+        event.emit();
     }
+    result
 }
 
 fn discover_amp(binary: &Path, project_root: &Path) -> Option<Vec<SlashCommand>> {
@@ -96,11 +112,31 @@ fn discover_codex(binary: &Path, project_root: &Path) -> Option<Vec<SlashCommand
             "capabilities": {"experimentalApi": true}
         }
     });
+    let deadline = Instant::now() + CLI_PROBE_TIMEOUT;
     let commands = if write_json_line(&mut stdin, &initialize).is_ok()
-        && recv_rpc_response(&rx, 0, CLI_PROBE_TIMEOUT).is_some()
+        && recv_rpc_response_until(&rx, 0, deadline).is_some()
         && write_json_line(&mut stdin, &json!({"method": "initialized", "params": {}})).is_ok()
     {
-        let mut commands = Vec::new();
+        let mut commands = vec![
+            SlashCommand {
+                name: "compact".to_owned(),
+                description: crate::i18n::translate("commands.compact_description"),
+                scope: CommandScope::Builtin,
+                argument_hint: None,
+                template: None,
+                bridged: false,
+                description_key: Some("commands.compact_description".to_owned()),
+            },
+            SlashCommand {
+                name: "review".to_owned(),
+                description: crate::i18n::translate("commands.review_description"),
+                scope: CommandScope::Builtin,
+                argument_hint: Some("[branch <name>|commit <sha>|<instructions>]".to_owned()),
+                template: None,
+                bridged: false,
+                description_key: Some("commands.review_description".to_owned()),
+            },
+        ];
         // Codex does not publish a TUI command registry, but it does publish
         // the effective feature set backing the native commands Launcher bridges.
         // Availability therefore comes from the installed CLI/config rather
@@ -111,7 +147,7 @@ fn discover_codex(binary: &Path, project_root: &Path) -> Option<Vec<SlashCommand
             "params": {"cursor": null, "limit": COMMAND_CATALOG_CAP, "threadId": null}
         });
         if write_json_line(&mut stdin, &feature_request).is_ok()
-            && let Some(value) = recv_rpc_response(&rx, 1, CLI_PROBE_TIMEOUT)
+            && let Some(value) = recv_rpc_response_until(&rx, 1, deadline)
         {
             commands.extend(parse_codex_command_features(&value));
         }
@@ -123,7 +159,7 @@ fn discover_codex(binary: &Path, project_root: &Path) -> Option<Vec<SlashCommand
             "params": {"cwds": [cwd.as_ref()]}
         });
         if write_json_line(&mut stdin, &request).is_ok() {
-            if let Some(value) = recv_rpc_response(&rx, 2, CLI_PROBE_TIMEOUT) {
+            if let Some(value) = recv_rpc_response_until(&rx, 2, deadline) {
                 commands.extend(parse_codex_skills(&value, project_root));
             }
         }
@@ -138,11 +174,12 @@ fn discover_codex(binary: &Path, project_root: &Path) -> Option<Vec<SlashCommand
 }
 
 fn discover_opencode(binary: &Path, project_root: &Path) -> Option<Vec<SlashCommand>> {
-    // The registry is directory-scoped, not session-scoped. Seed the new-task
-    // composer too, without creating a disposable provider session.
+    // Read-only catalog discovery must never spawn an OpenCode background
+    // server; attach only when one is already running and fall back to
+    // filesystem command/skill scanning otherwise.
     let directory = std::fs::canonicalize(project_root).ok()?;
     let directory = directory.to_string_lossy();
-    let service = crate::opencode_service::shared(binary).ok()?;
+    let service = crate::opencode_service::attached(binary).ok().flatten()?;
     let endpoint = service.endpoint();
     let commands = crate::opencode_api::list_commands(&endpoint, Some(&directory)).ok()?;
     Some(opencode_commands(commands))
@@ -165,7 +202,30 @@ fn discover_pi(binary: &Path, project_root: &Path) -> Option<Vec<SlashCommand>> 
         },
         &[("PI_SKIP_VERSION_CHECK", "1")],
     )?;
-    Some(parse_pi_commands(&value))
+    let mut commands = parse_pi_commands(&value);
+    if !commands.iter().any(|c| c.name == "compact") {
+        commands.push(SlashCommand {
+            name: "compact".to_owned(),
+            description: crate::i18n::translate("commands.compact_description"),
+            scope: CommandScope::Builtin,
+            argument_hint: Some("[instructions]".to_owned()),
+            template: None,
+            bridged: false,
+            description_key: Some("commands.compact_description".to_owned()),
+        });
+    }
+    if !commands.iter().any(|c| c.name == "stats") {
+        commands.push(SlashCommand {
+            name: "stats".to_owned(),
+            description: crate::i18n::translate("commands.stats_description"),
+            scope: CommandScope::Builtin,
+            argument_hint: None,
+            template: None,
+            bridged: false,
+            description_key: Some("commands.stats_description".to_owned()),
+        });
+    }
+    Some(commands)
 }
 
 fn discover_oh_my_pi(binary: &Path, project_root: &Path) -> Option<Vec<SlashCommand>> {
@@ -237,6 +297,8 @@ fn parse_codex_command_features(value: &Value) -> Vec<SlashCommand> {
                     scope: CommandScope::Builtin,
                     argument_hint: None,
                     template: None,
+                    bridged: true,
+                    description_key: Some("commands.fast_description".to_owned()),
                 }),
                 "goals" => Some(SlashCommand {
                     name: "goal".to_owned(),
@@ -244,6 +306,8 @@ fn parse_codex_command_features(value: &Value) -> Vec<SlashCommand> {
                     scope: CommandScope::Builtin,
                     argument_hint: Some("[<objective>|clear|edit|pause|resume]".to_owned()),
                     template: None,
+                    bridged: true,
+                    description_key: Some("commands.goal_description".to_owned()),
                 }),
                 _ => None,
             },
@@ -403,6 +467,8 @@ fn command(
             .map(str::trim)
             .filter(|template| !template.is_empty())
             .map(str::to_owned),
+        bridged: false,
+        description_key: None,
     })
 }
 
@@ -470,11 +536,37 @@ fn probe_json_lines(
 }
 
 fn read_json_lines(reader: impl Read, tx: mpsc::Sender<Value>) {
-    for line in BufReader::new(reader).lines().map_while(Result::ok) {
+    let mut buffered = BufReader::new(reader);
+    let mut line = Vec::new();
+    let max_line = MAX_CAPTURE_BYTES + 1;
+    loop {
+        line.clear();
+        let Ok(read) = buffered
+            .by_ref()
+            .take(max_line as u64)
+            .read_until(b'\n', &mut line)
+        else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
         if line.len() > MAX_CAPTURE_BYTES {
+            // Drain the remainder of an oversized line without buffering it.
+            let mut discard = [0_u8; 4096];
+            if !line.ends_with(b"\n") {
+                loop {
+                    match buffered.read(&mut discard) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) if discard[..n].contains(&b'\n') => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
             continue;
         }
-        if let Ok(value) = serde_json::from_str(&line)
+        if let Ok(text) = std::str::from_utf8(&line)
+            && let Ok(value) = serde_json::from_str(text)
             && tx.send(value).is_err()
         {
             break;
@@ -482,12 +574,11 @@ fn read_json_lines(reader: impl Read, tx: mpsc::Sender<Value>) {
     }
 }
 
-fn recv_matching(
+fn recv_matching_until(
     rx: &Receiver<Value>,
-    timeout: Duration,
+    deadline: Instant,
     matches: impl Fn(&Value) -> bool,
 ) -> Option<Value> {
-    let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.checked_duration_since(Instant::now())?;
         let value = rx.recv_timeout(remaining).ok()?;
@@ -497,8 +588,16 @@ fn recv_matching(
     }
 }
 
-fn recv_rpc_response(rx: &Receiver<Value>, id: u64, timeout: Duration) -> Option<Value> {
-    recv_matching(rx, timeout, |value| {
+fn recv_matching(
+    rx: &Receiver<Value>,
+    timeout: Duration,
+    matches: impl Fn(&Value) -> bool,
+) -> Option<Value> {
+    recv_matching_until(rx, Instant::now() + timeout, matches)
+}
+
+fn recv_rpc_response_until(rx: &Receiver<Value>, id: u64, deadline: Instant) -> Option<Value> {
+    recv_matching_until(rx, deadline, |value| {
         value.get("id").and_then(Value::as_u64) == Some(id)
     })
 }

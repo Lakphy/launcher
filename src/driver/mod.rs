@@ -44,7 +44,7 @@ pub(crate) fn start_remote(
     };
     let supports_steer = match client.request(session_id, runtime_id, command) {
         Ok(launcher_client::ResponsePayload::Started { supports_steer }) => supports_steer,
-        Ok(_) => anyhow::bail!("Launcher daemon returned an invalid start response"),
+        Ok(_) => anyhow::bail!("launcher-daemon returned an invalid start response"),
         Err(error) => return Err(error),
     };
     connect_remote(
@@ -123,7 +123,7 @@ fn connect_remote(
                             let event = match launcher_client::event_from_wire(sequenced.event) {
                                 Ok(event) => event,
                                 Err(error) => DriverEvent::Error(format!(
-                                    "Launcher daemon sent an invalid event: {error}"
+                                    "launcher-daemon sent an invalid event: {error}"
                                 )),
                             };
                             let process_exited = matches!(&event, DriverEvent::ProcessExited);
@@ -182,7 +182,7 @@ fn connect_remote(
                     }
                     Ok(_) => {
                         let _ = forwarding_events.send(DriverEvent::Error(
-                            "Launcher daemon returned an invalid runtime attachment response"
+                            "launcher-daemon returned an invalid runtime attachment response"
                                 .into(),
                         ));
                         break;
@@ -226,8 +226,15 @@ impl RemoteDriverControl {
     fn notify(&self, command: launcher_client::Command) {
         let client = self.client.lock().clone();
         if let Err(error) = client.notify(self.session_id, self.runtime_id, command) {
+            let mut event = launcher_diagnostics::Event::scoped(
+                "rpc.notify_failed",
+                self.session_id,
+                self.runtime_id,
+            );
+            event.describe_error(error.as_ref());
+            event.emit();
             let _ = self.events.send(DriverEvent::Error(format!(
-                "Launcher daemon command failed: {error}"
+                "launcher-daemon command failed: {error}"
             )));
         }
     }
@@ -297,6 +304,10 @@ impl DriverControl for RemoteDriverControl {
         self.notify(launcher_client::Command::Goal { operation });
     }
 
+    fn rename(&self, title: String) {
+        self.notify(launcher_client::Command::RenameSession { title });
+    }
+
     fn run_computer_tool(&self, request: ComputerToolRequest) {
         self.notify(launcher_client::Command::RunComputerTool {
             request: launcher_client::WireComputerToolRequest {
@@ -353,7 +364,7 @@ impl DriverControl for RemoteDriverControl {
                 .map(serde_json::from_value)
                 .transpose()
                 .map_err(Into::into),
-            _ => anyhow::bail!("Launcher daemon returned an invalid rollback response"),
+            _ => anyhow::bail!("launcher-daemon returned an invalid rollback response"),
         }
     }
 
@@ -367,7 +378,7 @@ impl DriverControl for RemoteDriverControl {
             launcher_client::ResponsePayload::Cursor {
                 cursor: Some(cursor),
             } => serde_json::from_value(cursor).map_err(Into::into),
-            _ => anyhow::bail!("Launcher daemon returned an invalid fork response"),
+            _ => anyhow::bail!("launcher-daemon returned an invalid fork response"),
         }
     }
 

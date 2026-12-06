@@ -57,13 +57,14 @@ pub(super) enum AutocompleteRow {
     File(Scored<FileEntry>),
 }
 
-/// Filter results for one (kind, query, source index) — the popup's rows are
-/// recomputed on a keystroke, not on every frame the caret blinks.
+/// Filter results for one (kind, query, source generation) — the popup's rows
+/// are recomputed on a keystroke, not on every frame the caret blinks.
 struct ResultsMemo {
     kind: TriggerKind,
     query: String,
-    /// `Rc::as_ptr` identity of the source index the rows were filtered from.
-    source: usize,
+    /// Monotonic generation of the source index the rows were filtered from,
+    /// avoiding `Rc::as_ptr` allocator-reuse ABA.
+    generation: u64,
     rows: Rc<Vec<AutocompleteRow>>,
 }
 
@@ -117,21 +118,18 @@ impl Launcher {
             .map(std::path::Path::to_path_buf)
         else {
             self.slash_command_index = Rc::new(Vec::new());
+            self.slash_command_index_generation = self.slash_command_index_generation.wrapping_add(1);
             self.slash_command_index_key = None;
             self.slash_command_index_loading = false;
-            self.mention_file_index = Rc::new(Vec::new());
+            self.mention_file_index = Arc::new(Vec::new());
+            self.mention_file_index_generation = self.mention_file_index_generation.wrapping_add(1);
             self.mention_file_index_path = None;
             self.mention_file_index_loading = false;
+            self.composer_autocomplete.results.borrow_mut().take();
             return;
         };
-        let provider = self
-            .selected_session()
-            .map(|session| session.provider)
-            .unwrap_or(self.state.last_provider);
-        let reported = self
-            .selected_session()
-            .map(|session| session.available_commands.clone())
-            .unwrap_or_default();
+        let provider = self.active_composer_provider();
+        let reported = self.reported_commands_for_provider(provider);
         let binary_override = self.state.provider_binary_overrides.get(&provider).cloned();
 
         let command_key = (provider, project_path.clone(), binary_override.clone());
@@ -140,8 +138,11 @@ impl Launcher {
                 self.slash_command_index = Rc::new(composer_complete::merge_reported_commands(
                     &commands, &reported,
                 ));
+                self.slash_command_index_generation =
+                    self.slash_command_index_generation.wrapping_add(1);
                 self.slash_command_index_key = Some(command_key);
                 self.slash_command_index_loading = false;
+                self.composer_autocomplete.results.borrow_mut().take();
             }
             Query::Pending => {
                 self.slash_command_index_loading = true;
@@ -149,19 +150,25 @@ impl Launcher {
                 // meanwhile must not be another provider's list.
                 if self.slash_command_index_key.as_ref() != Some(&command_key) {
                     self.slash_command_index = Rc::new(Vec::new());
+                    self.slash_command_index_generation =
+                        self.slash_command_index_generation.wrapping_add(1);
                     self.slash_command_index_key = None;
+                    self.composer_autocomplete.results.borrow_mut().take();
                 }
             }
             Query::Missing(token) => {
                 self.slash_command_index_loading = true;
                 if self.slash_command_index_key.as_ref() != Some(&command_key) {
                     self.slash_command_index = Rc::new(Vec::new());
+                    self.slash_command_index_generation =
+                        self.slash_command_index_generation.wrapping_add(1);
                     self.slash_command_index_key = None;
+                    self.composer_autocomplete.results.borrow_mut().take();
                 }
                 let path = project_path.clone();
                 let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
                 cx.spawn(async move |launcher, cx| {
-                    let commands = cx
+                    let result = cx
                         .background_executor()
                         .spawn(async move {
                             match workspace.request(
@@ -173,16 +180,32 @@ impl Launcher {
                             ) {
                                 Ok(launcher_client::WorkspaceResult::SlashCommands {
                                     commands,
-                                }) => commands,
-                                Ok(_) | Err(_) => Vec::new(),
+                                }) => Ok(commands),
+                                Ok(_) => Err("unexpected daemon response for slash commands".to_owned()),
+                                Err(error) => Err(error.to_string()),
                             }
                         })
                         .await;
                     launcher
                         .update(cx, |launcher, cx| {
-                            if launcher.slash_commands.fulfill(token, commands) {
-                                launcher.refresh_composer_sources(cx);
-                                cx.notify();
+                            match result {
+                                Ok(commands) => {
+                                    if launcher.slash_commands.fulfill(token, commands) {
+                                        launcher.refresh_composer_sources(cx);
+                                        cx.notify();
+                                    }
+                                }
+                                Err(error) => {
+                                    let mut event = launcher_diagnostics::Event::new(
+                                        "autocomplete.discover_commands_failed",
+                                    );
+                                    event.provider = Some(provider.id());
+                                    event.describe(&error);
+                                    event.emit();
+                                    launcher.slash_commands.abandon(token);
+                                    launcher.slash_command_index_loading = false;
+                                    cx.notify();
+                                }
                             }
                         })
                         .ok();
@@ -193,27 +216,35 @@ impl Launcher {
 
         match self.mention_files.read(&project_path) {
             Query::Ready(files) => {
-                self.mention_file_index = files.as_ref().clone().into();
+                if !Arc::ptr_eq(&self.mention_file_index, &files) {
+                    self.mention_file_index = Arc::clone(&files);
+                    self.mention_file_index_generation =
+                        self.mention_file_index_generation.wrapping_add(1);
+                }
                 self.mention_file_index_path = Some(project_path);
                 self.mention_file_index_loading = false;
             }
             Query::Pending => {
                 self.mention_file_index_loading = true;
                 if self.mention_file_index_path.as_ref() != Some(&project_path) {
-                    self.mention_file_index = Rc::new(Vec::new());
+                    self.mention_file_index = Arc::new(Vec::new());
+                    self.mention_file_index_generation =
+                        self.mention_file_index_generation.wrapping_add(1);
                     self.mention_file_index_path = None;
                 }
             }
             Query::Missing(token) => {
                 self.mention_file_index_loading = true;
                 if self.mention_file_index_path.as_ref() != Some(&project_path) {
-                    self.mention_file_index = Rc::new(Vec::new());
+                    self.mention_file_index = Arc::new(Vec::new());
+                    self.mention_file_index_generation =
+                        self.mention_file_index_generation.wrapping_add(1);
                     self.mention_file_index_path = None;
                 }
                 let path = project_path.clone();
                 let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
                 cx.spawn(async move |launcher, cx| {
-                    let files = cx
+                    let result = cx
                         .background_executor()
                         .spawn(async move {
                             match workspace.request(
@@ -223,17 +254,32 @@ impl Launcher {
                                 },
                             ) {
                                 Ok(launcher_client::WorkspaceResult::ProjectFiles { entries }) => {
-                                    entries
+                                    Ok(entries)
                                 }
-                                Ok(_) | Err(_) => Vec::new(),
+                                Ok(_) => Err("unexpected daemon response for project files".to_owned()),
+                                Err(error) => Err(error.to_string()),
                             }
                         })
                         .await;
                     launcher
                         .update(cx, |launcher, cx| {
-                            if launcher.mention_files.fulfill(token, files) {
-                                launcher.refresh_composer_sources(cx);
-                                cx.notify();
+                            match result {
+                                Ok(files) => {
+                                    if launcher.mention_files.fulfill(token, files) {
+                                        launcher.refresh_composer_sources(cx);
+                                        cx.notify();
+                                    }
+                                }
+                                Err(error) => {
+                                    let mut event = launcher_diagnostics::Event::new(
+                                        "autocomplete.list_files_failed",
+                                    );
+                                    event.describe(&error);
+                                    event.emit();
+                                    launcher.mention_files.abandon(token);
+                                    launcher.mention_file_index_loading = false;
+                                    cx.notify();
+                                }
                             }
                         })
                         .ok();
@@ -249,10 +295,7 @@ impl Launcher {
             .selected_workspace_path()
             .map(std::path::Path::to_path_buf)
         {
-            let provider = self
-                .selected_session()
-                .map(|session| session.provider)
-                .unwrap_or(self.state.last_provider);
+            let provider = self.active_composer_provider();
             let binary_override = self.state.provider_binary_overrides.get(&provider).cloned();
             self.slash_commands
                 .invalidate(&(provider, path.clone(), binary_override));
@@ -289,14 +332,16 @@ impl Launcher {
     /// The filtered rows for `trigger`, shared by the popup body, the keyboard
     /// cursor and `enter` so an index always means the same row everywhere.
     fn autocomplete_rows(&self, trigger: &Trigger) -> Rc<Vec<AutocompleteRow>> {
-        let source = match trigger.kind {
-            TriggerKind::Command => Rc::as_ptr(&self.slash_command_index) as usize,
-            TriggerKind::File => Rc::as_ptr(&self.mention_file_index) as usize,
+        let generation = match trigger.kind {
+            TriggerKind::Command => self.slash_command_index_generation,
+            TriggerKind::File => self.mention_file_index_generation,
         };
         {
             let memo = self.composer_autocomplete.results.borrow();
             if let Some(memo) = memo.as_ref().filter(|memo| {
-                memo.kind == trigger.kind && memo.query == trigger.query && memo.source == source
+                memo.kind == trigger.kind
+                    && memo.query == trigger.query
+                    && memo.generation == generation
             }) {
                 return memo.rows.clone();
             }
@@ -324,7 +369,7 @@ impl Launcher {
         *self.composer_autocomplete.results.borrow_mut() = Some(ResultsMemo {
             kind: trigger.kind,
             query: trigger.query.clone(),
-            source,
+            generation,
             rows: rows.clone(),
         });
         rows
@@ -382,7 +427,7 @@ impl Launcher {
         if matches!(row, AutocompleteRow::Command(_)) {
             let mut submission = self.composer.read(cx).content(cx).to_owned();
             submission.replace_range(trigger.range.clone(), &insert);
-            if self.execute_local_composer_command(&submission, cx) {
+            if self.execute_local_composer_command(&submission, true, cx) {
                 return;
             }
         }
@@ -561,7 +606,9 @@ impl Launcher {
                             .truncate()
                             .text_size(tokens::font::subhead())
                             .text_color(theme.text_tertiary)
-                            .child(SharedString::from(command.description.clone())),
+                            .child(SharedString::from(
+                                composer_complete::localized_command_description(command),
+                            )),
                     )
                     .child(
                         div()

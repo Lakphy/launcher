@@ -78,13 +78,13 @@ settings.general: 一般
 settings.appearance: 外観
 settings.providers: プロバイダー
 settings.usage: 使用状況
-settings.daemon: デーモン
+settings.daemon: launcher-daemon
 settings.computer_use: コンピュータ操作
 settings.general_keywords: 一般 ローカル プロジェクト 会話 アップデート 自動 バージョン 数学 数式 math latex
 settings.appearance_keywords: 外観 テーマ システム ライト ダーク 言語 英語 中国語 簡体字 日本語 フォント サイズ 文字 エディタ
 settings.providers_keywords: プロバイダー エージェント モデル CLI バージョン インストール 検出 antigravity agy claude codex cursor opencode amp grok pi
 settings.usage_keywords: 使用状況 トークン コスト 支出 キャッシュ 日別 グラフ モデル 内訳 履歴 antigravity agy claude codex
-settings.daemon_keywords: デーモン サーバー リモート ウェブ ネットワーク 公開 オリジン トークン ポート websocket
+settings.daemon_keywords: launcher-daemon デーモン サーバー リモート ウェブ ネットワーク 公開 オリジン トークン ポート settings preferences server remote web network origin token port websocket
 settings.computer_use_keywords: コンピュータ 操作 画面収録 アクセシビリティ アプリ 制御 codex
 settings.back: 戻る
 settings.search: 設定を検索
@@ -141,8 +141,8 @@ daemon.settings_applied: デーモンのアクセス設定を更新しました
 daemon.restart_failed: デーモンを再起動できませんでした：%{error}
 daemon.url_copied: WebSocket URL をコピーしました
 daemon.token_copied: デーモントークンをコピーしました
-web.connect_title: Launcher デーモンに接続
-web.connect_description: デスクトップアプリの「設定 → デーモン」に表示されるリモートリスナー URL とトークンを入力してください。
+web.connect_title: launcher-daemonに接続
+web.connect_description: デスクトップアプリの「設定 → launcher-daemon」に表示されるリモートリスナー URL とトークンを入力してください。
 web.token_placeholder: デーモンアクセストークン
 web.remember_me: ログイン状態を保持
 web.remember_login_hint: このブラウザーでログイン状態を 30 日間保持します。
@@ -550,8 +550,41 @@ command_scope.launcher: launcher
 commands.fast_description: 高速モードを切り替え
 commands.fast_enabled: 高速モードを有効にしました
 commands.fast_disabled: 高速モードを無効にしました
+commands.fast_unavailable: 現在のモデルは高速モードに対応していません
 commands.goal_description: このタスクが継続して追求するゴールを設定
 commands.resume_description: ターミナルのエージェントセッションを再開
+commands.compact_description: 会話履歴を圧縮してコンテキストを解放
+commands.stats_description: 現在の Pi セッションのトークン数とコスト統計を表示
+commands.review_description: 未コミットの変更・ブランチ・コミット・指定範囲をレビュー
+commands.model_description: プロバイダーやモデルを切り替え
+commands.new_description: 新しいタスクセッションを開始
+commands.clear_description: 新しいセッションを開いて会話をクリア
+commands.mode_description: アクセスモードを切り替えまたは指定（ask / edits / auto / full）
+commands.effort_description: 現在のモデルの推論強度を切り替えまたは指定
+commands.rename_description: 現在のセッション名を変更
+commands.diff_description: Git 差分ビューを開く
+commands.files_description: ワークスペースのファイルブラウザを開く
+commands.terminal_description: 統合ターミナルを開く・フォーカス
+commands.commit_description: Git コミットダイアログを開く
+commands.branch_description: Git ブランチ選択を開く
+commands.usage_description: トークン使用量統計を開く
+commands.quota_description: プロバイダーのクォータとレート制限を開く
+commands.skills_description: このプロバイダーで検出されたスキルを表示
+commands.mcp_description: このプロバイダーの MCP サーバーを表示
+commands.settings_description: 現在のプロバイダー設定を開く
+commands.fork_description: 最新の応答から会話をフォーク
+commands.rewind_description: 前のターンまで巻き戻して編集
+commands.mode_switched: アクセスモードを %{mode} に変更しました
+commands.invalid_mode: 不明なアクセスモード「%{value}」（ask / edits / auto / full を指定）
+commands.effort_switched: 推論強度を %{effort} に変更しました
+commands.effort_unavailable: 現在のモデルには推論強度オプションがありません
+commands.invalid_effort: "不明な推論強度「%{value}」（利用可能: %{options}）"
+commands.nothing_to_fork: フォークできる完了済みターンがありません
+commands.nothing_to_rewind: 巻き戻せるターンがありません
+commands.invalid_rewind: 無効なターン数「%{value}」（正の整数を指定してください）
+commands.rename_usage: "使い方: /rename <新しいタイトル>"
+commands.renamed: セッション名を「%{title}」に変更しました
+commands.branch_unavailable: このワークスペースでは Git ブランチ切り替えを利用できません
 goal.title: ゴール
 goal.objective_placeholder: このタスクは何を目指し続けるべきですか？
 goal.set: ゴールを設定
@@ -669,7 +702,7 @@ errors.task_already_forking: このタスクはすでにフォーク中です
 errors.task_already_rewinding: このタスクはすでに巻き戻し中です
 errors.no_live_runtime: このタスクには実行中のエージェントがありません
 errors.unexpected_daemon_response: "デーモンから %{expected} が返るはずでしたが、%{actual} を受信しました"
-errors.daemon_disconnected: Launcher デーモンに接続されていません
+errors.daemon_disconnected: launcher-daemonに接続されていません
 errors.path_outside_workspace: このパスはデーモンホスト上の現在のワークスペース外にあります
 errors.rename_task: "タスクの名前を変更できませんでした：%{error}"
 errors.remove_task: "タスクを削除できませんでした：%{error}"
@@ -1136,3 +1169,134 @@ quota.cli_failed: "%{provider} usage で取得できません。CLI のバージ
 quota.agy_version: 取得には Antigravity CLI 1.1.11 以降が必要です。
 quota.agy_failed: Antigravity で利用枠を取得できません。CLI のログイン状態を確認してください。
 quota.refreshing: 取得中…
+
+provider_page.section_general: 一般
+provider_page.section_models: モデル
+provider_page.section_modes: モード
+provider_page.section_commands: 組み込みコマンド
+provider_page.section_usage: 使用量
+provider_page.section_quota: 利用枠
+provider_page.section_skills: スキル
+provider_page.section_mcp: MCP
+provider_page.filter_placeholder: 絞り込み…
+provider_page.status_installed: インストール済み
+provider_page.status_not_installed: 未インストール
+provider_page.status_disabled: 無効
+provider_page.toggle_enabled: 有効
+provider_page.toggle_disabled: 無効
+provider_page.general_subtitle: "%{provider} の実行ファイルパス、バージョン更新、機能を設定します。"
+provider_page.installation_title: インストールとバージョン
+provider_page.cli_command_hint: "CLI コマンド: %{command}"
+provider_page.redetect: 再検出
+provider_page.update_cli: CLI を更新
+provider_page.version_label: 現在のバージョン
+provider_page.resolved_path_label: 検出された実行ファイル
+provider_page.reveal_in_finder: Finder で表示
+provider_page.capabilities_title: 機能と環境
+provider_page.config_dir_label: 設定ディレクトリ
+provider_page.cap_model_discovery: モデル自動検出
+provider_page.cap_fork: 会話のフォーク
+provider_page.cap_rollback: ターンの巻き戻し
+provider_page.cap_usage_history: 使用履歴の集計
+provider_page.cap_quota: 利用枠の監視
+provider_page.cap_mcp: MCP サーバー
+provider_page.cap_computer_use: コンピュータ操作
+provider_page.models_subtitle: "%{provider} で利用可能な %{count} 件のモデル。星マークでお気に入りに固定できます。"
+provider_page.modes_subtitle: Amp で利用可能な実行モードとティアです。
+provider_page.agent_presets_title: エージェントプリセット
+provider_page.default_badge: デフォルト
+provider_page.reasoning_label: 推論レベル
+provider_page.favorite_model: お気に入りに追加
+provider_page.unfavorite_model: お気に入りから削除
+provider_page.no_models: モデルが見つかりません
+provider_page.no_models_hint: モデル一覧を更新するか、CLI のインストールとログインを確認してください。
+provider_page.no_filter_matches: 一致する項目がありません
+provider_page.no_filter_matches_hint: 別のキーワードを試すか、絞り込みをクリアしてください。
+provider_page.commands_subtitle: Launcher の入力欄で `/` から呼び出せるスラッシュコマンド一覧です。
+provider_page.commands_session_scoped_note: "%{provider} はセッション開始後に組み込みコマンドを通知します。セッションを開始または再開すると一覧が更新されます。"
+provider_page.cmd_mode_launcher: Launcher 組み込み
+provider_page.cmd_mode_bridged: Launcher 連携
+provider_page.cmd_mode_native: ネイティブ
+provider_page.cmd_mode_template: テンプレート
+provider_page.use_command: 入力欄へ
+provider_page.insert_in_composer: 入力欄に挿入
+provider_page.no_commands: コマンドが見つかりません
+provider_page.command_dirs_title: コマンドディレクトリ
+provider_page.usage_subtitle: "%{provider} のローカル履歴から集計したトークン数と推定コストです。"
+provider_page.usage_unsupported: 使用履歴は利用できません
+provider_page.usage_unsupported_hint: このプロバイダーのローカル履歴スキャンはまだ対応していません。
+provider_page.open_full_usage: 詳細な使用量
+provider_page.active_days_label: アクティブ日数
+provider_page.quota_subtitle: "%{provider} のアカウント利用枠、残高、観測履歴です。"
+provider_page.open_full_quota: 詳細な利用枠
+provider_page.skills_subtitle: "%{provider} が認識するスキルです。Launcher の入力欄から `/` で呼び出せます。"
+provider_page.no_skills: スキルが見つかりません
+provider_page.no_skills_hint: 下のスキルディレクトリに SKILL.md フォルダを追加して更新してください。
+provider_page.skill_dirs_title: スキルディレクトリ
+provider_page.source_plugin: プラグイン
+provider_page.source_cross_tool: 共通規格
+provider_page.source_cli: CLI 通知
+provider_page.mcp_subtitle: "%{provider} で設定・認識されている MCP サーバーです。"
+provider_page.no_mcp_servers: MCP サーバーが設定されていません
+provider_page.no_mcp_servers_hint: "%{provider} の設定ファイルまたは CLI で MCP サーバーを追加して更新してください。"
+provider_page.mcp_config_files_title: MCP 設定ファイル
+provider_page.source_label: "ソース: %{source}"
+provider_page.sidebar_disabled: 無効
+provider_page.sidebar_not_installed: 未インストール
+common.edit: 編集
+common.delete: 削除
+common.save: 保存
+common.saving: 保存中…
+common.loading: 読み込み中…
+provider_page.new_skill: 新規スキル
+provider_page.edit_skill: スキルを編集
+provider_page.add_mcp: MCP を追加
+provider_page.edit_mcp: MCP サーバーを編集
+provider_page.confirm_delete: 削除を確定
+provider_page.read_only: 読み取り専用
+provider_page.scope_user: ユーザー全体
+provider_page.scope_project: 現在のプロジェクト
+provider_page.field_scope: スコープ
+provider_page.field_skill_name: スキル名（スラッグ）
+provider_page.field_skill_description: 説明
+provider_page.field_skill_body: 指示内容（SKILL.md）
+provider_page.skill_name_placeholder: 例 deploy-check
+provider_page.skill_description_placeholder: / 補完に表示される短い説明
+provider_page.skill_body_placeholder: このスキルの Markdown 指示を入力…
+provider_page.field_mcp_name: サーバー名
+provider_page.field_mcp_transport: トランスポート
+provider_page.field_mcp_command: コマンド
+provider_page.field_mcp_args: 引数
+provider_page.field_mcp_env: 環境変数（任意）
+provider_page.field_mcp_url: エンドポイント URL
+provider_page.field_mcp_headers: HTTP ヘッダー（任意）
+provider_page.mcp_name_placeholder: 例 context7
+provider_page.mcp_command_placeholder: 例 npx または uvx
+provider_page.mcp_args_placeholder: 例 -y @upstash/context7-mcp
+provider_page.mcp_env_placeholder: 1 行ごとに KEY=VALUE
+provider_page.mcp_url_placeholder: "https://example.com/mcp"
+provider_page.mcp_headers_placeholder: "1 行ごとに Key: Value または KEY=VALUE"
+provider_page.validation_skill_name_required: スキル名を入力してください。
+provider_page.validation_mcp_name_required: MCP サーバー名を入力してください。
+provider_page.validation_mcp_command_required: stdio サーバーのコマンドを入力してください。
+provider_page.validation_mcp_url_required: 有効な http:// または https:// の URL を入力してください。
+provider_page.skill_created: "スキル「%{name}」を作成しました"
+provider_page.skill_updated: "スキル「%{name}」を更新しました"
+provider_page.skill_deleted: "スキル「%{name}」を削除しました"
+provider_page.mcp_created: "MCP サーバー「%{name}」を追加しました"
+provider_page.mcp_updated: "MCP サーバー「%{name}」を更新しました"
+provider_page.mcp_deleted: "MCP サーバー「%{name}」を削除しました"
+provider_page.inspection_failed: プロバイダー情報の読み込みに失敗しました
+provider_page.retry: 再試行
+provider_page.editor_load_failed: 編集用にこの項目を読み込めませんでした
+provider_page.usage_load_failed: 使用履歴の読み込みに失敗しました
+activity.review: レビュー
+activity.review_with_scope: "レビュー: %{scope}"
+pi_stats.title: Pi セッション統計
+pi_stats.messages: "メッセージ: ユーザー %{user} 件、アシスタント %{assistant} 件（ツール呼び出し %{tools} 回）"
+pi_stats.tokens: "トークン: 合計 %{total}（入力 %{input}、出力 %{output}、キャッシュ読込 %{cache_read}、キャッシュ書込 %{cache_write}）"
+pi_stats.cost: "コスト: $%{cost}"
+pi_stats.unavailable: この Pi セッションの統計情報は利用できません。
+commands.commit_in_progress: Git コミットが進行中です
+commands.rename_unchanged: "セッションタイトルはすでに「%{title}」です"
+commands.no_active_session: 対象のセッションがありません

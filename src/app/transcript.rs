@@ -385,6 +385,18 @@ impl Launcher {
         self.remeasure_transcript_row(TranscriptRowKind::Message(message_index));
     }
 
+    pub(super) fn reveal_transcript_message(&self, message_index: usize) {
+        self.sync_transcript_rows();
+        let row = self
+            .transcript_row_kinds
+            .borrow()
+            .iter()
+            .position(|kind| *kind == TranscriptRowKind::Message(message_index));
+        if let Some(row) = row {
+            self.active_transcript_rows().scroll_to_reveal_item(row);
+        }
+    }
+
     pub(super) fn remeasure_changed_files(&self, turn_id: Uuid) {
         let target = self
             .selected_session()

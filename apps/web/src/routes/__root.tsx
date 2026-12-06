@@ -14,7 +14,7 @@ import appCss from '@/styles.css?url'
 
 const TITLE = 'Launcher Web'
 const DESCRIPTION =
-  'Connect securely to a Launcher daemon and continue your coding-agent tasks from the browser.'
+  'Connect securely to launcher-daemon and continue your coding-agent tasks from the browser.'
 
 export const Route = createRootRouteWithContext<{
   queryClient: QueryClient

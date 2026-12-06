@@ -20,7 +20,7 @@ fn main() -> anyhow::Result<()> {
 fn run() -> anyhow::Result<()> {
     let arguments = Arguments::parse(std::env::args().skip(1))?;
     let token = std::env::var(DAEMON_TOKEN_ENV)
-        .context("Launcher daemon authentication token is missing")?;
+        .context("launcher-daemon authentication token is missing")?;
     // The bearer capability belongs only to this server process. Remove it
     // before any provider or workspace subprocess can inherit the daemon's
     // environment.
@@ -47,7 +47,7 @@ fn run() -> anyhow::Result<()> {
         None => None,
     };
     let listener = TcpListener::bind(&arguments.bind)
-        .with_context(|| format!("could not bind Launcher daemon to {}", arguments.bind))?;
+        .with_context(|| format!("could not bind launcher-daemon to {}", arguments.bind))?;
     let address = listener.local_addr()?;
     ensure_bind_allowed(address, arguments.allow_non_loopback)?;
     let ready = DaemonReady {
@@ -75,9 +75,17 @@ fn run() -> anyhow::Result<()> {
     }
 
     let task_path = launcher_core::persistence::StateStore::default_path();
+    let client_settings_path = task_path.with_file_name("settings.json");
+    let daemon_language = std::fs::read_to_string(&client_settings_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.get("language").cloned())
+        .and_then(|value| serde_json::from_value::<launcher_core::i18n::AppLanguage>(value).ok())
+        .unwrap_or_default();
+    launcher_core::i18n::set_language(daemon_language);
     let settings = launcher_core::DaemonSettingsStore::open_with_legacy(
         launcher_core::DaemonSettings::default_path(),
-        [task_path.with_file_name("settings.json")],
+        [client_settings_path],
     )
     .context("could not load daemon settings")?;
     let task_store = launcher_core::persistence::StateStore::daemon(task_path);

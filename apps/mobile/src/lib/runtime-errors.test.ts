@@ -7,13 +7,13 @@ import {
 
 describe('isDaemonDisconnectError', () => {
   test('recognizes the client transport messages emitted during a dropped link', () => {
-    expect(isDaemonDisconnectError(new Error('Launcher daemon disconnected'))).toBe(true);
-    expect(isDaemonDisconnectError('Launcher daemon is disconnected')).toBe(true);
+    expect(isDaemonDisconnectError(new Error('launcher-daemon disconnected'))).toBe(true);
+    expect(isDaemonDisconnectError('launcher-daemon is disconnected')).toBe(true);
     expect(isDaemonDisconnectError('Launcher client disconnected')).toBe(true);
   });
 
   test('does not swallow a real daemon or agent error', () => {
-    expect(isDaemonDisconnectError('timed out waiting for Launcher daemon')).toBe(false);
+    expect(isDaemonDisconnectError('timed out waiting for launcher-daemon')).toBe(false);
     expect(isDaemonDisconnectError('Provider process exited')).toBe(false);
     expect(isDaemonDisconnectError(null)).toBe(false);
   });
@@ -22,7 +22,7 @@ describe('isDaemonDisconnectError', () => {
 describe('clearDaemonDisconnectErrors', () => {
   test('removes only stale transport errors after reconnecting', () => {
     const errors = {
-      disconnected: 'Launcher daemon disconnected',
+      disconnected: 'launcher-daemon disconnected',
       provider: 'Provider process exited',
     };
 

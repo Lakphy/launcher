@@ -128,6 +128,10 @@ impl DriverHandle {
         self.inner.goal(operation);
     }
 
+    pub fn rename(&self, title: String) {
+        self.inner.rename(title);
+    }
+
     pub fn run_computer_tool(&self, request: ComputerToolRequest) {
         self.inner.run_computer_tool(request);
     }
@@ -167,6 +171,10 @@ pub trait DriverControl: Send + Sync {
     /// Providers without persisted goals ignore the request; the UI only
     /// offers goal controls where the provider reports one.
     fn goal(&self, _operation: GoalOperation) {}
+    /// Persist a renamed session/thread title natively when the provider
+    /// supports it (Codex `thread/name/set`, Pi `set_session_name`). Other
+    /// providers ignore the request.
+    fn rename(&self, _title: String) {}
     fn run_computer_tool(&self, _request: ComputerToolRequest) {}
     fn reject_computer_tool(&self, _request: ComputerToolRequest, _reason: String) {}
     /// Applies changed turn options to the live session, returning whether the

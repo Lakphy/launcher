@@ -78,6 +78,44 @@ pub(super) fn composer_submit_action(
     }
 }
 
+fn normalize_command_token(raw: &str) -> String {
+    raw.split(|ch: char| ch.is_whitespace() || ch == '_' || ch == '-')
+        .filter(|part| !part.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn parse_runtime_mode_arg(raw: &str) -> Option<RuntimeMode> {
+    match normalize_command_token(raw).as_str() {
+        "ask" | "supervised" | "plan" => Some(RuntimeMode::Ask),
+        "edits" | "edit" | "auto-accept-edits" | "auto-edits" | "accept-edits" => {
+            Some(RuntimeMode::AutoAcceptEdits)
+        }
+        "auto" => Some(RuntimeMode::Auto),
+        "full" | "full-access" | "yolo" | "bypass" => Some(RuntimeMode::FullAccess),
+        _ => None,
+    }
+}
+
+fn match_reasoning_effort_arg<'a>(
+    options: &'a [crate::model::ProviderModelOption],
+    raw: &str,
+) -> Option<&'a crate::model::ProviderModelOption> {
+    let normalized = normalize_command_token(raw);
+    let alias = match normalized.as_str() {
+        "extra-high" | "extrahigh" => "xhigh",
+        "med" => "medium",
+        "min" => "minimal",
+        other => other,
+    };
+    options.iter().find(|option| {
+        let id = normalize_command_token(&option.id);
+        let label = normalize_command_token(&option.label);
+        id == normalized || id == alias || label == normalized || label == alias
+    })
+}
+
 impl Launcher {
     // ── Permission ─────────────────────────────────────────────────────────
 
@@ -2343,7 +2381,7 @@ impl Launcher {
         prompt: &str,
         cx: &mut Context<Self>,
     ) -> Option<ComposerSubmission> {
-        if self.execute_local_composer_command(prompt, cx) {
+        if self.execute_local_composer_command(prompt, false, cx) {
             return None;
         }
         // Nothing installed or switched on can run this. Refuse before the
@@ -2385,11 +2423,128 @@ impl Launcher {
     pub(super) fn execute_local_composer_command(
         &mut self,
         prompt: &str,
+        from_autocomplete: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         self.execute_resume_composer_command(prompt, cx)
             || self.execute_fast_mode_toggle(prompt, cx)
-            || self.execute_goal_composer_command(prompt, cx)
+            || self.execute_goal_composer_command(prompt, from_autocomplete, cx)
+            || self.execute_launcher_slash_command(prompt, from_autocomplete, cx)
+    }
+
+    pub(super) fn drain_pending_window_command(
+        &mut self,
+        command: PendingWindowCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_page.is_some() {
+            return;
+        }
+        match command {
+            PendingWindowCommand::OpenCommitDialog(expected_session) => {
+                if self.state.selected_session != expected_session {
+                    return;
+                }
+                if self.commit_operation.is_some() {
+                    self.show_toast(tr!("commands.commit_in_progress"));
+                    cx.notify();
+                    return;
+                }
+                self.open_commit_dialog(window, cx);
+            }
+            PendingWindowCommand::OpenBranchPicker(expected_session) => {
+                if self.state.selected_session != expected_session {
+                    return;
+                }
+                let workspace_path = self.selected_session().and_then(|session| {
+                    (!session.is_busy()
+                        && !self.branch_operation_pending
+                        && self
+                            .selected_project()
+                            .is_some_and(|project| !project.is_projectless()))
+                    .then(|| self.workspace_path_for_session(session).map(std::path::Path::to_path_buf))
+                    .flatten()
+                });
+                let branch_picker_available = workspace_path
+                    .as_deref()
+                    .and_then(|path| self.branch_snapshot_for_workspace(path, cx))
+                    .is_some();
+                let menus = self.menus.borrow();
+                let handle = branch_picker_available
+                    .then(|| menus.get(BRANCH_PICKER_MENU_ID).cloned())
+                    .flatten()
+                    .filter(|handle| handle.has_trigger_bounds());
+                let Some(handle) = handle else {
+                    drop(menus);
+                    self.show_toast(tr!("commands.branch_unavailable"));
+                    cx.notify();
+                    return;
+                };
+                let other_open: Vec<_> = menus
+                    .iter()
+                    .filter(|(id, other)| id.as_ref() != BRANCH_PICKER_MENU_ID && other.is_open())
+                    .map(|(_, other)| other.clone())
+                    .collect();
+                drop(menus);
+                window.defer(cx, move |window, cx| {
+                    for menu in other_open {
+                        menu.close(window, cx);
+                    }
+                    let _ = crate::ui::menu::open_popover(&handle, MenuAlign::AboveLeft, window, cx);
+                });
+            }
+            PendingWindowCommand::BeginRewind(action) => {
+                if self.state.selected_session != Some(action.session_id) {
+                    return;
+                }
+                self.begin_message_edit(action, window, cx);
+            }
+        }
+    }
+
+    fn emit_slash_command_event(&self, operation: &'static str, failed: bool) {
+        let session_id = self.state.selected_session.unwrap_or_else(Uuid::nil);
+        let mut event = launcher_diagnostics::Event::scoped(
+            if failed {
+                "slash_command.failed"
+            } else {
+                "slash_command.executed"
+            },
+            session_id,
+            Uuid::nil(),
+        );
+        event.provider = Some(self.active_composer_provider().id());
+        event.operation = Some(operation);
+        event.emit();
+    }
+
+    pub(super) fn rename_session(&mut self, session_id: Uuid, title: &str) -> bool {
+        let title = title.trim();
+        if title.is_empty() {
+            return false;
+        }
+        let changed = self
+            .state
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .is_some_and(|session| session.title != title);
+        if !changed {
+            return false;
+        }
+        if self
+            .state
+            .session_mut(session_id)
+            .is_some_and(|session| session.set_title(title))
+        {
+            if let Some(runtime) = self.runtimes.get(&session_id) {
+                runtime.driver.rename(title.to_owned());
+            }
+            self.save();
+            return true;
+        }
+        false
     }
 
     fn execute_resume_composer_command(&mut self, prompt: &str, cx: &mut Context<Self>) -> bool {
@@ -2397,6 +2552,7 @@ impl Launcher {
             return false;
         }
         self.composer.update(cx, |input, cx| input.clear(cx));
+        self.emit_slash_command_event("resume", false);
         // Submission notifications already hold this entity mutably. Dispatch
         // after that effect returns so the window action can safely re-enter
         // Launcher and move focus into the Resume picker.
@@ -2407,9 +2563,17 @@ impl Launcher {
     /// Bridge Codex's native `/goal` command without starting a turn. Reads run
     /// against the session's cached goal; mutations go to the app-server and
     /// echo back as `GoalUpdated` events.
-    fn execute_goal_composer_command(&mut self, prompt: &str, cx: &mut Context<Self>) -> bool {
+    fn execute_goal_composer_command(
+        &mut self,
+        prompt: &str,
+        from_autocomplete: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         use crate::composer_complete::GoalCommand;
         use crate::model::{GoalOperation, ThreadGoalStatus};
+        if from_autocomplete {
+            return false;
+        }
         let Some((session_id, command, current_goal)) =
             self.selected_session().and_then(|session| {
                 let command = crate::composer_complete::parse_goal_submission(
@@ -2470,39 +2634,319 @@ impl Launcher {
                 }
             },
         }
+        self.emit_slash_command_event("goal", false);
         self.composer.update(cx, |input, cx| input.clear(cx));
         cx.notify();
         true
     }
 
     fn execute_fast_mode_toggle(&mut self, prompt: &str, cx: &mut Context<Self>) -> bool {
-        let Some(next_tier) = self.selected_session().and_then(|session| {
-            if !crate::composer_complete::is_fast_mode_toggle_submission(
+        let Some(matched) = self.selected_session().map(|session| {
+            crate::composer_complete::is_fast_mode_toggle_submission(
                 session.provider,
                 prompt,
                 &self.slash_command_index,
-            ) {
-                return None;
-            }
+            )
+        }) else {
+            return false;
+        };
+        if !matched {
+            return false;
+        }
+        let next_tier = self.selected_session().and_then(|session| {
             let model = self.model_metadata_for_session(session)?;
             crate::composer_complete::toggled_fast_service_tier(
                 session.service_tier.as_deref(),
                 &model.service_tiers,
             )
-        }) else {
-            return false;
-        };
-        let enabled = next_tier != "default";
+        });
         // Clearing emits an Edited event. Apply the tier afterward so any
         // draft refresh caused by that event cannot repaint the old choice.
         self.composer.update(cx, |input, cx| input.clear(cx));
+        let Some(next_tier) = next_tier else {
+            self.emit_slash_command_event("fast", true);
+            self.show_toast(tr!("commands.fast_unavailable"));
+            cx.notify();
+            return true;
+        };
+        let enabled = next_tier != "default";
         self.set_service_tier(next_tier, cx);
+        self.emit_slash_command_event("fast", false);
         self.show_success_toast(tr!(if enabled {
             "commands.fast_enabled"
         } else {
             "commands.fast_disabled"
         }));
+        cx.notify();
         true
+    }
+
+    fn execute_launcher_slash_command(
+        &mut self,
+        prompt: &str,
+        from_autocomplete: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::composer_complete::LauncherSlashCommand;
+        let Some(command) = crate::composer_complete::parse_launcher_slash_command(
+            prompt,
+            &self.slash_command_index,
+            from_autocomplete,
+        ) else {
+            return false;
+        };
+        self.composer.update(cx, |input, cx| input.clear(cx));
+        match command {
+            LauncherSlashCommand::New | LauncherSlashCommand::Clear => {
+                self.emit_slash_command_event("new", false);
+                cx.defer(|cx| cx.dispatch_action(&NewSession));
+            }
+            LauncherSlashCommand::Model => {
+                self.emit_slash_command_event("model", false);
+                cx.defer(|cx| cx.dispatch_action(&ToggleModelPicker));
+            }
+            LauncherSlashCommand::Mode(arg) => {
+                let Some(current) = self.selected_session().map(|session| session.runtime_mode)
+                else {
+                    self.emit_slash_command_event("mode", true);
+                    self.show_toast(tr!("commands.no_active_session"));
+                    cx.notify();
+                    return true;
+                };
+                let target = match arg.as_deref() {
+                    None => {
+                        let index = RuntimeMode::ACCESS_OPTIONS
+                            .iter()
+                            .position(|mode| *mode == current)
+                            .unwrap_or(0);
+                        RuntimeMode::ACCESS_OPTIONS[(index + 1) % RuntimeMode::ACCESS_OPTIONS.len()]
+                    }
+                    Some(raw) => match parse_runtime_mode_arg(raw) {
+                        Some(mode) => mode,
+                        None => {
+                            self.emit_slash_command_event("mode", true);
+                            self.show_toast(tr!("commands.invalid_mode", value = raw));
+                            cx.notify();
+                            return true;
+                        }
+                    },
+                };
+                self.set_runtime_mode(target, cx);
+                self.emit_slash_command_event("mode", false);
+                self.show_success_toast(tr!("commands.mode_switched", mode = target.label()));
+                cx.notify();
+            }
+            LauncherSlashCommand::Effort(arg) => {
+                let Some((efforts, current)) = self.selected_session().and_then(|session| {
+                    let model = self.model_metadata_for_session(session)?;
+                    let current = session
+                        .reasoning_effort
+                        .clone()
+                        .or_else(|| model.default_reasoning_effort.clone());
+                    Some((model.reasoning_efforts.clone(), current))
+                }) else {
+                    self.emit_slash_command_event("effort", true);
+                    self.show_toast(tr!("commands.effort_unavailable"));
+                    cx.notify();
+                    return true;
+                };
+                if efforts.is_empty() {
+                    self.emit_slash_command_event("effort", true);
+                    self.show_toast(tr!("commands.effort_unavailable"));
+                    cx.notify();
+                    return true;
+                }
+                let chosen = match arg.as_deref() {
+                    None => {
+                        let next_index = current
+                            .as_deref()
+                            .and_then(|id| efforts.iter().position(|opt| opt.id == id))
+                            .map_or(0, |index| (index + 1) % efforts.len());
+                        efforts[next_index].clone()
+                    }
+                    Some(raw) => match match_reasoning_effort_arg(&efforts, raw) {
+                        Some(option) => option.clone(),
+                        None => {
+                            let valid = efforts
+                                .iter()
+                                .map(|opt| opt.id.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            self.emit_slash_command_event("effort", true);
+                            self.show_toast(tr!(
+                                "commands.invalid_effort",
+                                value = raw,
+                                options = valid
+                            ));
+                            cx.notify();
+                            return true;
+                        }
+                    },
+                };
+                self.set_reasoning_effort(chosen.id.clone(), cx);
+                self.emit_slash_command_event("effort", false);
+                self.show_success_toast(tr!("commands.effort_switched", effort = chosen.label));
+                cx.notify();
+            }
+            LauncherSlashCommand::Fork => {
+                let target = self.selected_session().and_then(|session| {
+                    session
+                        .turns
+                        .iter()
+                        .rev()
+                        .find(|turn| turn.provider_turn_started)
+                        .map(|turn| (session.id, turn.turn_count))
+                });
+                if let Some((session_id, turn_count)) = target {
+                    self.emit_slash_command_event("fork", false);
+                    self.fork_session_from_response(session_id, turn_count, cx);
+                } else {
+                    self.emit_slash_command_event("fork", true);
+                    self.show_toast(tr!("commands.nothing_to_fork"));
+                    cx.notify();
+                }
+            }
+            LauncherSlashCommand::Rewind(arg) => {
+                let steps = match arg.as_deref() {
+                    None => 1usize,
+                    Some(raw) => match raw.parse::<usize>().ok().filter(|n| *n > 0) {
+                        Some(count) => count,
+                        None => {
+                            self.emit_slash_command_event("rewind", true);
+                            self.show_toast(tr!("commands.invalid_rewind", value = raw));
+                            cx.notify();
+                            return true;
+                        }
+                    },
+                };
+                let action = self.selected_session().and_then(|session| {
+                    if !session.provider.supports_conversation_rollback()
+                        || session.is_busy()
+                        || session.turns.is_empty()
+                    {
+                        return None;
+                    }
+                    let user_turns: Vec<_> = session
+                        .turns
+                        .iter()
+                        .filter_map(|turn| {
+                            session
+                                .messages
+                                .iter()
+                                .find(|message| {
+                                    message.turn_id == Some(turn.id)
+                                        && message.role == MessageRole::User
+                                })
+                                .map(|message| UserMessageAction {
+                                    session_id: session.id,
+                                    message_id: message.id,
+                                    turn_count: turn.turn_count,
+                                })
+                        })
+                        .collect();
+                    if user_turns.is_empty() {
+                        return None;
+                    }
+                    let target_index = user_turns.len().saturating_sub(steps);
+                    user_turns.get(target_index).copied()
+                });
+                if let Some(action) = action {
+                    self.emit_slash_command_event("rewind", false);
+                    self.pending_window_command = Some(PendingWindowCommand::BeginRewind(action));
+                } else {
+                    self.emit_slash_command_event("rewind", true);
+                    self.show_toast(tr!("commands.nothing_to_rewind"));
+                }
+                cx.notify();
+            }
+            LauncherSlashCommand::Rename(title) => {
+                let title = title.trim();
+                if title.is_empty() {
+                    self.emit_slash_command_event("rename", true);
+                    self.show_toast(tr!("commands.rename_usage"));
+                    cx.notify();
+                    return true;
+                }
+                let Some(session_id) = self.state.selected_session else {
+                    self.emit_slash_command_event("rename", true);
+                    self.show_toast(tr!("commands.no_active_session"));
+                    cx.notify();
+                    return true;
+                };
+                if self.rename_session(session_id, title) {
+                    self.emit_slash_command_event("rename", false);
+                    self.show_success_toast(tr!("commands.renamed", title = title));
+                } else {
+                    self.emit_slash_command_event("rename", true);
+                    self.show_toast(tr!("commands.rename_unchanged"));
+                }
+                cx.notify();
+            }
+            LauncherSlashCommand::Diff => {
+                self.emit_slash_command_event("diff", false);
+                self.open_right_panel_surface(RightPanelSurface::Diff, cx);
+            }
+            LauncherSlashCommand::Files => {
+                self.emit_slash_command_event("files", false);
+                self.open_right_panel_surface(RightPanelSurface::Files, cx);
+            }
+            LauncherSlashCommand::Terminal => {
+                self.emit_slash_command_event("terminal", false);
+                self.open_or_focus_right_panel_terminal(cx);
+            }
+            LauncherSlashCommand::Commit => {
+                self.emit_slash_command_event("commit", false);
+                self.pending_window_command =
+                    Some(PendingWindowCommand::OpenCommitDialog(self.state.selected_session));
+                cx.notify();
+            }
+            LauncherSlashCommand::Branch => {
+                self.emit_slash_command_event("branch", false);
+                self.pending_window_command =
+                    Some(PendingWindowCommand::OpenBranchPicker(self.state.selected_session));
+                cx.notify();
+            }
+            LauncherSlashCommand::Usage => {
+                self.emit_slash_command_event("usage", false);
+                let provider = self.active_composer_provider();
+                if provider.supports_usage_history() {
+                    self.open_provider_section(
+                        provider,
+                        provider_page::ProviderSection::Usage,
+                        cx,
+                    );
+                } else {
+                    self.open_page(AppPage::Usage, cx);
+                }
+            }
+            LauncherSlashCommand::Quota => {
+                self.emit_slash_command_event("quota", false);
+                let provider = self.active_composer_provider();
+                self.open_provider_section(provider, provider_page::ProviderSection::Quota, cx);
+            }
+            LauncherSlashCommand::Skills => {
+                self.emit_slash_command_event("skills", false);
+                let provider = self.active_composer_provider();
+                self.open_provider_section(provider, provider_page::ProviderSection::Skills, cx);
+            }
+            LauncherSlashCommand::Mcp => {
+                self.emit_slash_command_event("mcp", false);
+                let provider = self.active_composer_provider();
+                self.open_provider_section(provider, provider_page::ProviderSection::Mcp, cx);
+            }
+            LauncherSlashCommand::Settings => {
+                self.emit_slash_command_event("settings", false);
+                let provider = self.active_composer_provider();
+                self.open_provider_section(provider, provider_page::ProviderSection::General, cx);
+            }
+        }
+        true
+    }
+
+    pub(super) fn active_composer_provider(&self) -> ProviderKind {
+        self.selected_session()
+            .map(|session| session.provider)
+            .unwrap_or(self.state.last_provider)
     }
 
     pub(super) fn restore_composer_submission(
@@ -4037,8 +4481,9 @@ fn open_provider_settings_from_picker(
 ) {
     popover.close(window, cx);
     let _ = launcher.update(cx, |this, cx| {
-        this.open_settings_action(&OpenSettings, window, cx);
-        this.open_page(AppPage::Providers, cx);
+        let target = this.active_composer_provider();
+        this.open_page(AppPage::Provider(target), cx);
+        window.focus(&this.page_focus, cx);
     });
 }
 
@@ -4184,5 +4629,43 @@ mod tests {
             ]
         );
         assert!(sent_composer_prompts(None).is_empty());
+    }
+
+    #[test]
+    fn runtime_mode_and_effort_parsers_normalize_repeated_separators() {
+        use super::super::RuntimeMode;
+        use super::{match_reasoning_effort_arg, parse_runtime_mode_arg};
+        use crate::model::ProviderModelOption;
+
+        assert_eq!(
+            parse_runtime_mode_arg("  auto   accept__edits "),
+            Some(RuntimeMode::AutoAcceptEdits)
+        );
+        assert_eq!(
+            parse_runtime_mode_arg("FULL   ACCESS"),
+            Some(RuntimeMode::FullAccess)
+        );
+        assert_eq!(parse_runtime_mode_arg("unknown"), None);
+
+        let options = vec![
+            ProviderModelOption {
+                id: "low".to_owned(),
+                label: "Low".to_owned(),
+                description: None,
+            },
+            ProviderModelOption {
+                id: "xhigh".to_owned(),
+                label: "Extra High".to_owned(),
+                description: None,
+            },
+        ];
+        assert_eq!(
+            match_reasoning_effort_arg(&options, "  extra   high ").map(|opt| opt.id.as_str()),
+            Some("xhigh")
+        );
+        assert_eq!(
+            match_reasoning_effort_arg(&options, "EXTRA_HIGH").map(|opt| opt.id.as_str()),
+            Some("xhigh")
+        );
     }
 }

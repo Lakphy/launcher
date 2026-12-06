@@ -169,3 +169,30 @@ describe('parseGoalSubmission', () => {
     expect(parseGoalSubmission('codex', '/goal', [projectOwned])).toBeNull()
   })
 })
+
+describe('mergeComposerCommands client capability filtering', () => {
+  test('filters desktop-only launcher and bridged commands while preserving native and supported ones', () => {
+    const discovered: SlashCommand[] = [
+      { name: 'resume', description: 'Resume', scope: 'Launcher', argument_hint: null, template: null },
+      { name: 'files', description: 'Files', scope: 'Launcher', argument_hint: null, template: null },
+      { name: 'settings', description: 'Settings', scope: 'Launcher', argument_hint: null, template: null },
+      { name: 'mode', description: 'Mode', scope: 'Builtin', argument_hint: null, template: null, bridged: true },
+      { name: 'fast', description: 'Fast', scope: 'Builtin', argument_hint: null, template: null, bridged: true },
+      { name: 'goal', description: 'Goal', scope: 'Builtin', argument_hint: null, template: null, bridged: true },
+      { name: 'compact', description: 'Compact', scope: 'Builtin', argument_hint: null, template: null, bridged: false },
+    ]
+    const codexNames = mergeComposerCommands(discovered, [], 'codex').map((c) => c.name)
+    expect(codexNames).toEqual(['compact', 'fast', 'goal', 'resume'])
+
+    const claudeNames = mergeComposerCommands(discovered, [], 'claude').map((c) => c.name)
+    expect(claudeNames).toEqual(['compact', 'resume'])
+
+    // A live-reported native command (e.g. mode) still joins cleanly.
+    const withReported = mergeComposerCommands(discovered, [{ name: 'mode', description: 'Native mode' }], 'claude')
+    expect(withReported.find((c) => c.name === 'mode')).toMatchObject({
+      name: 'mode',
+      scope: 'Builtin',
+      description: 'Native mode',
+    })
+  })
+})

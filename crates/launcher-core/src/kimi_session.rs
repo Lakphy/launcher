@@ -308,7 +308,7 @@ mod tests {
     fn lists_kimi_owned_state_without_opening_the_recorded_workspace() {
         let root =
             std::env::temp_dir().join(format!("launcher-kimi-catalog-{}", uuid::Uuid::new_v4()));
-        let session = root.join("sessions/wd-protected/session-native");
+        let session = root.join("sessions/protected-workspace/session-native");
         let recorded_cwd = std::env::temp_dir().join(format!(
             "launcher-kimi-protected-workspace-{}",
             uuid::Uuid::new_v4()

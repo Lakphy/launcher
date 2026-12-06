@@ -97,7 +97,7 @@ export default function DaemonsScreen() {
           <View style={styles.empty}>
             <Text style={[styles.emptyTitle, { color: theme.text }]}>No saved daemons</Text>
             <Text style={[styles.emptyBody, { color: theme.textSecondary }]}>
-              Add the address and token shown in Launcher Desktop’s Daemon settings.
+              Add the address and token shown in Launcher Desktop → Settings → launcher-daemon.
             </Text>
           </View>
         )}

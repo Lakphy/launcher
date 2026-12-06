@@ -153,7 +153,7 @@ settings.providers:
 settings.usage:
   en: Usage
 settings.daemon:
-  en: Daemon
+  en: launcher-daemon
 settings.computer_use:
   en: Computer Use
 settings.general_keywords:
@@ -165,7 +165,7 @@ settings.providers_keywords:
 settings.usage_keywords:
   en: usage tokens cost spend cache daily chart model breakdown history antigravity agy claude codex
 settings.daemon_keywords:
-  en: daemon server remote web network expose origin token port websocket
+  en: settings preferences launcher-daemon server remote web network expose origin token port websocket
 settings.computer_use_keywords:
   en: computer use screen recording accessibility apps control codex
 settings.back:
@@ -279,9 +279,9 @@ daemon.url_copied:
 daemon.token_copied:
   en: Daemon token copied
 web.connect_title:
-  en: Connect to Launcher daemon
+  en: Connect to launcher-daemon
 web.connect_description:
-  en: Enter the remote listener URL and token from Desktop Settings → Daemon.
+  en: Enter the remote listener URL and token from Desktop Settings → launcher-daemon.
 web.token_placeholder:
   en: Daemon access token
 web.remember_me:
@@ -1069,10 +1069,76 @@ commands.fast_enabled:
   en: Fast mode enabled
 commands.fast_disabled:
   en: Fast mode disabled
+commands.fast_unavailable:
+  en: Fast mode is not available for the current model
 commands.goal_description:
   en: Set a goal this task keeps pursuing
 commands.resume_description:
   en: Resume a terminal agent session
+commands.compact_description:
+  en: Compact conversation history to free up context
+commands.stats_description:
+  en: Show token and cost statistics for the current Pi session
+commands.review_description:
+  en: Review uncommitted changes, a branch, a commit, or custom scope
+commands.model_description:
+  en: Switch provider or model
+commands.new_description:
+  en: Start a new task session
+commands.clear_description:
+  en: Clear the conversation by starting a fresh session
+commands.mode_description:
+  en: Cycle or set the access mode (ask, edits, auto, full)
+commands.effort_description:
+  en: Cycle or set reasoning effort for the current model
+commands.rename_description:
+  en: Rename the current session
+commands.diff_description:
+  en: Open the Git diff view
+commands.files_description:
+  en: Open the workspace file browser
+commands.terminal_description:
+  en: Open or focus the integrated terminal
+commands.commit_description:
+  en: Open the Git commit dialog
+commands.branch_description:
+  en: Open the Git branch picker
+commands.usage_description:
+  en: Open token usage statistics
+commands.quota_description:
+  en: Open provider quota and rate limits
+commands.skills_description:
+  en: View detected skills for this provider
+commands.mcp_description:
+  en: View configured MCP servers for this provider
+commands.settings_description:
+  en: Open settings for the current provider
+commands.fork_description:
+  en: Fork the conversation from the latest response
+commands.rewind_description:
+  en: Rewind and edit a previous turn
+commands.mode_switched:
+  en: "Access mode set to %{mode}"
+commands.invalid_mode:
+  en: "Unknown access mode \"%{value}\" (use ask, edits, auto, or full)"
+commands.effort_switched:
+  en: "Reasoning effort set to %{effort}"
+commands.effort_unavailable:
+  en: The current model does not expose reasoning effort options
+commands.invalid_effort:
+  en: "Unknown effort \"%{value}\" (available: %{options})"
+commands.nothing_to_fork:
+  en: No completed turn to fork yet
+commands.nothing_to_rewind:
+  en: No turn available to rewind
+commands.invalid_rewind:
+  en: "Invalid turn count \"%{value}\" (pass a positive number)"
+commands.rename_usage:
+  en: "Usage: /rename <new title>"
+commands.renamed:
+  en: "Session renamed to \"%{title}\""
+commands.branch_unavailable:
+  en: Git branch switching is not available in this workspace
 
 goal.title:
   en: Goal
@@ -1303,7 +1369,7 @@ errors.no_live_runtime:
 errors.unexpected_daemon_response:
   en: "Expected %{expected}, received %{actual} from the daemon"
 errors.daemon_disconnected:
-  en: Launcher daemon is disconnected
+  en: launcher-daemon is disconnected
 errors.path_outside_workspace:
   en: This path is outside the active workspace on the daemon host
 errors.rename_task:
@@ -2223,3 +2289,264 @@ quota.agy_failed:
   en: Antigravity could not read the account quota. Check the CLI sign-in.
 quota.refreshing:
   en: Checking…
+
+provider_page.section_general:
+  en: General
+provider_page.section_models:
+  en: Models
+provider_page.section_modes:
+  en: Modes
+provider_page.section_commands:
+  en: Built-in Commands
+provider_page.section_usage:
+  en: Usage
+provider_page.section_quota:
+  en: Quota
+provider_page.section_skills:
+  en: Skills
+provider_page.section_mcp:
+  en: MCP
+provider_page.filter_placeholder:
+  en: Filter…
+provider_page.status_installed:
+  en: Installed
+provider_page.status_not_installed:
+  en: Not installed
+provider_page.status_disabled:
+  en: Disabled
+provider_page.toggle_enabled:
+  en: Enabled
+provider_page.toggle_disabled:
+  en: Disabled
+provider_page.general_subtitle:
+  en: "Configure executable path, version, updates, and capabilities for %{provider}."
+provider_page.installation_title:
+  en: Installation & Version
+provider_page.cli_command_hint:
+  en: "CLI command: %{command}"
+provider_page.redetect:
+  en: Re-detect
+provider_page.update_cli:
+  en: Update CLI
+provider_page.version_label:
+  en: Installed version
+provider_page.resolved_path_label:
+  en: Resolved executable
+provider_page.reveal_in_finder:
+  en: Reveal in Finder
+provider_page.capabilities_title:
+  en: Capabilities & Environment
+provider_page.config_dir_label:
+  en: Config directory
+provider_page.cap_model_discovery:
+  en: Live model discovery
+provider_page.cap_fork:
+  en: Conversation fork
+provider_page.cap_rollback:
+  en: Turn rollback
+provider_page.cap_usage_history:
+  en: Usage history
+provider_page.cap_quota:
+  en: Quota monitoring
+provider_page.cap_mcp:
+  en: MCP servers
+provider_page.cap_computer_use:
+  en: Computer Use
+provider_page.models_subtitle:
+  en: "%{count} models available for %{provider}. Star models to pin them in the picker."
+provider_page.modes_subtitle:
+  en: Agent execution modes and tiers available for Amp.
+provider_page.agent_presets_title:
+  en: Agent Presets
+provider_page.default_badge:
+  en: Default
+provider_page.reasoning_label:
+  en: Reasoning
+provider_page.favorite_model:
+  en: Pin to favorites
+provider_page.unfavorite_model:
+  en: Remove from favorites
+provider_page.no_models:
+  en: No models discovered
+provider_page.no_models_hint:
+  en: Refresh the model catalog or check that the CLI is installed and signed in.
+provider_page.no_filter_matches:
+  en: No matching items
+provider_page.no_filter_matches_hint:
+  en: Try a different search term or clear the filter.
+provider_page.commands_subtitle:
+  en: "Slash commands available in Launcher's composer (type / to invoke)."
+provider_page.commands_session_scoped_note:
+  en: "%{provider} reports its native built-in commands once a session connects. Start or resume a session to populate the full list."
+provider_page.cmd_mode_launcher:
+  en: Launcher
+provider_page.cmd_mode_bridged:
+  en: Bridged
+provider_page.cmd_mode_native:
+  en: Native
+provider_page.cmd_mode_template:
+  en: Template
+provider_page.use_command:
+  en: Use
+provider_page.insert_in_composer:
+  en: Insert into composer
+provider_page.no_commands:
+  en: No commands found
+provider_page.command_dirs_title:
+  en: Command Directories
+provider_page.usage_subtitle:
+  en: "Historical token and estimated cost usage scanned from %{provider} transcripts."
+provider_page.usage_unsupported:
+  en: Usage history unavailable
+provider_page.usage_unsupported_hint:
+  en: Launcher does not yet scan local transcripts for this provider.
+provider_page.open_full_usage:
+  en: Full Usage
+provider_page.active_days_label:
+  en: Active days
+provider_page.quota_subtitle:
+  en: "Live account rate limits, balances, and observed history for %{provider}."
+provider_page.open_full_quota:
+  en: Full Quota
+provider_page.skills_subtitle:
+  en: "Skills recognized by %{provider} and callable via / in Launcher's composer."
+provider_page.no_skills:
+  en: No skills found
+provider_page.no_skills_hint:
+  en: Add SKILL.md folders in the skill directories below and refresh.
+provider_page.skill_dirs_title:
+  en: Skill Directories
+provider_page.source_plugin:
+  en: plugin
+provider_page.source_cross_tool:
+  en: cross-tool
+provider_page.source_cli:
+  en: cli
+provider_page.mcp_subtitle:
+  en: "MCP servers configured for and recognized by %{provider}."
+provider_page.no_mcp_servers:
+  en: No MCP servers configured
+provider_page.no_mcp_servers_hint:
+  en: "Configure MCP servers in %{provider}'s settings or CLI, then refresh."
+provider_page.mcp_config_files_title:
+  en: MCP Config Files
+provider_page.source_label:
+  en: "Source: %{source}"
+provider_page.sidebar_disabled:
+  en: Disabled
+provider_page.sidebar_not_installed:
+  en: Not Installed
+common.edit:
+  en: Edit
+common.delete:
+  en: Delete
+common.save:
+  en: Save
+common.saving:
+  en: Saving…
+common.loading:
+  en: Loading…
+provider_page.new_skill:
+  en: New Skill
+provider_page.edit_skill:
+  en: Edit Skill
+provider_page.add_mcp:
+  en: Add MCP
+provider_page.edit_mcp:
+  en: Edit MCP Server
+provider_page.confirm_delete:
+  en: Confirm Delete
+provider_page.read_only:
+  en: Read-only
+provider_page.scope_user:
+  en: User Global
+provider_page.scope_project:
+  en: Current Project
+provider_page.field_scope:
+  en: Scope
+provider_page.field_skill_name:
+  en: Skill Name (slug)
+provider_page.field_skill_description:
+  en: Description
+provider_page.field_skill_body:
+  en: Instructions (SKILL.md)
+provider_page.skill_name_placeholder:
+  en: e.g. deploy-check
+provider_page.skill_description_placeholder:
+  en: Short summary shown in / autocomplete
+provider_page.skill_body_placeholder:
+  en: Write the Markdown instructions for this skill…
+provider_page.field_mcp_name:
+  en: Server Name
+provider_page.field_mcp_transport:
+  en: Transport
+provider_page.field_mcp_command:
+  en: Command
+provider_page.field_mcp_args:
+  en: Arguments
+provider_page.field_mcp_env:
+  en: Environment Variables (optional)
+provider_page.field_mcp_url:
+  en: Endpoint URL
+provider_page.field_mcp_headers:
+  en: HTTP Headers (optional)
+provider_page.mcp_name_placeholder:
+  en: e.g. context7
+provider_page.mcp_command_placeholder:
+  en: e.g. npx or uvx
+provider_page.mcp_args_placeholder:
+  en: e.g. -y @upstash/context7-mcp
+provider_page.mcp_env_placeholder:
+  en: "One KEY=VALUE per line"
+provider_page.mcp_url_placeholder:
+  en: "https://example.com/mcp"
+provider_page.mcp_headers_placeholder:
+  en: "One Header: Value or KEY=VALUE per line"
+provider_page.validation_skill_name_required:
+  en: Please enter a skill name.
+provider_page.validation_mcp_name_required:
+  en: Please enter an MCP server name.
+provider_page.validation_mcp_command_required:
+  en: Please enter a command for this stdio MCP server.
+provider_page.validation_mcp_url_required:
+  en: Please enter a valid http:// or https:// endpoint URL.
+provider_page.skill_created:
+  en: "Created skill \"%{name}\""
+provider_page.skill_updated:
+  en: "Updated skill \"%{name}\""
+provider_page.skill_deleted:
+  en: "Deleted skill \"%{name}\""
+provider_page.mcp_created:
+  en: "Added MCP server \"%{name}\""
+provider_page.mcp_updated:
+  en: "Updated MCP server \"%{name}\""
+provider_page.mcp_deleted:
+  en: "Deleted MCP server \"%{name}\""
+provider_page.inspection_failed:
+  en: Failed to load provider details
+provider_page.retry:
+  en: Retry
+provider_page.editor_load_failed:
+  en: Could not load this item for editing
+provider_page.usage_load_failed:
+  en: Failed to load usage history
+activity.review:
+  en: Review
+activity.review_with_scope:
+  en: "Review: %{scope}"
+pi_stats.title:
+  en: Pi Session Stats
+pi_stats.messages:
+  en: "Messages: %{user} user, %{assistant} assistant (%{tools} tool calls)"
+pi_stats.tokens:
+  en: "Tokens: %{total} total (%{input} input, %{output} output, %{cache_read} cache read, %{cache_write} cache write)"
+pi_stats.cost:
+  en: "Cost: $%{cost}"
+pi_stats.unavailable:
+  en: Session statistics are unavailable for this Pi session.
+commands.commit_in_progress:
+  en: A Git commit is already in progress
+commands.rename_unchanged:
+  en: "Session title is already \"%{title}\""
+commands.no_active_session:
+  en: No active session to update

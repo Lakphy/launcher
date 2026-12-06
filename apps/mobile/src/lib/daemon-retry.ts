@@ -39,7 +39,7 @@ export function describeConnectionFailure(cause: unknown, fallback: string): Con
       case 'rejected':
         return {
           message:
-            'The daemon rejected this token. Edit the connection and paste the current token from Launcher’s Daemon settings.',
+            'The daemon rejected this token. Edit the connection and paste the current token from Launcher Desktop → Settings → launcher-daemon.',
           retryable: false,
         };
       case 'protocol':
@@ -50,7 +50,7 @@ export function describeConnectionFailure(cause: unknown, fallback: string): Con
         };
       case 'handshake':
         return {
-          message: 'Something other than a Launcher daemon answered at this address. Check the address and port.',
+          message: 'The service at this address did not respond as launcher-daemon. Check the address and port.',
           retryable: false,
         };
       case 'timeout':

@@ -1,6 +1,6 @@
 # Launcher Mobile
 
-Expo client for connecting to one or more remote Launcher daemons from iOS,
+Expo client for connecting to one or more remote `launcher-daemon` instances from iOS,
 Android.
 
 ## Run

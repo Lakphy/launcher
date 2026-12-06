@@ -6,81 +6,20 @@
 //! CLIs, which means it runs on the background executor only; the render path
 //! reads the cached results and nothing else.
 
-use std::collections::BTreeSet;
-use std::ops::Range;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::model::{ProviderKind, ReportedCommand};
-pub use launcher_protocol::composer::{CommandScope, FileEntry, SlashCommand};
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{Matcher, Utf32Str};
-
-/// How many rows a filter pass returns. The popup shows a screenful and the
-/// keyboard walks the rest; past this the tail is noise, not choice.
-pub const FILTER_CAP: usize = 64;
-
-/// Upper bound on indexed workspace files. A generated monorepo can exceed any
-/// budget; past this the index is best-effort rather than exhaustive.
-pub const FILE_INDEX_CAP: usize = 50_000;
+use crate::model::ProviderKind;
+pub use launcher_protocol::composer::{
+    CommandScope, FILTER_CAP, FILE_INDEX_CAP, FileEntry, SlashCommand, Trigger, TriggerKind,
+    dedup_commands_by_precedence, detect_trigger, expand_command_template,
+    is_reserved_launcher_command, merge_reported_commands, resolved_skill_submission,
+    resolved_submission, sort_commands_for_display,
+};
 
 const COMMAND_SCAN_CAP: usize = 500;
 const COMMAND_FILE_MAX_BYTES: u64 = 64 * 1024;
 const WALK_MAX_DEPTH: usize = 8;
-
-// ── Trigger detection ──────────────────────────────────────────────────────
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TriggerKind {
-    Command,
-    File,
-}
-
-/// An autocompletion site under the caret: the token being typed, and the byte
-/// range an accepted choice replaces (including the `/` or `@` sigil).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Trigger {
-    pub kind: TriggerKind,
-    pub query: String,
-    pub range: Range<usize>,
-}
-
-/// The trigger at `cursor`, if the text under it is one.
-///
-/// A slash command must be the first token of its line — `/` mid-sentence is
-/// prose. An `@` mention starts at any whitespace boundary, so `see @src/` in
-/// the middle of a prompt still completes, while `user@host` does not: its `@`
-/// is inside a token, not at the start of one.
-pub fn detect_trigger(text: &str, cursor: usize) -> Option<Trigger> {
-    let cursor = cursor.min(text.len());
-    if !text.is_char_boundary(cursor) {
-        return None;
-    }
-    let line_start = text[..cursor].rfind('\n').map_or(0, |index| index + 1);
-    let line_prefix = &text[line_start..cursor];
-    if let Some(query) = line_prefix.strip_prefix('/') {
-        if !query.chars().any(char::is_whitespace) {
-            return Some(Trigger {
-                kind: TriggerKind::Command,
-                query: query.to_owned(),
-                range: line_start..cursor,
-            });
-        }
-        return None;
-    }
-
-    let token_start = text[..cursor]
-        .rfind(char::is_whitespace)
-        .map_or(0, |index| {
-            index + text[index..].chars().next().unwrap().len_utf8()
-        });
-    let token = &text[token_start..cursor];
-    let query = token.strip_prefix('@')?;
-    Some(Trigger {
-        kind: TriggerKind::File,
-        query: query.to_owned(),
-        range: token_start..cursor,
-    })
-}
 
 // ── Slash commands ─────────────────────────────────────────────────────────
 
@@ -134,36 +73,73 @@ pub fn discover_slash_commands(
     project_root: &Path,
     binary_override: Option<&str>,
 ) -> Vec<SlashCommand> {
+    discover_slash_commands_with_options(provider, Some(project_root), binary_override, true)
+}
+
+/// Discover slash commands for `provider` when `project_root` may be absent
+/// (for example in Settings -> Provider inspection). When `include_fs_skills`
+/// is `false`, filesystem skill scans are skipped so callers that inspect
+/// skill directories separately do not walk disk twice.
+pub(crate) fn discover_slash_commands_with_options(
+    provider: ProviderKind,
+    project_root: Option<&Path>,
+    binary_override: Option<&str>,
+    include_fs_skills: bool,
+) -> Vec<SlashCommand> {
+    let probe_cwd = project_root
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(std::env::temp_dir);
     let cli_commands = match binary_override {
         Some(binary) => crate::command_env::resolve_binary_override(binary),
         None => crate::command_env::find_executable(provider.command()),
     }
     .as_deref()
-    .and_then(|binary| crate::slash_command_catalog::discover(provider, binary, project_root))
+    .and_then(|binary| crate::slash_command_catalog::discover(provider, binary, &probe_cwd))
     .unwrap_or_default();
-    assemble_slash_commands(provider, project_root, cli_commands)
+    assemble_slash_commands_with_options(provider, project_root, cli_commands, include_fs_skills)
 }
 
+#[cfg(test)]
 fn assemble_slash_commands(
     provider: ProviderKind,
     project_root: &Path,
     cli_commands: Vec<SlashCommand>,
 ) -> Vec<SlashCommand> {
+    assemble_slash_commands_with_options(provider, Some(project_root), cli_commands, true)
+}
+
+fn assemble_slash_commands_with_options(
+    provider: ProviderKind,
+    project_root: Option<&Path>,
+    cli_commands: Vec<SlashCommand>,
+    include_fs_skills: bool,
+) -> Vec<SlashCommand> {
     let home = dirs::home_dir();
-    let claude_config_dir = std::env::var("CLAUDE_CONFIG_DIR")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| home.as_deref().map(|home| home.join(".claude")));
+    let claude_config_dir = crate::provider_inspect::claude_config_dir_opt(home.as_deref());
+    let codex_home = crate::provider_inspect::codex_home_opt(home.as_deref());
+    let pi_agent_dir = crate::provider_inspect::pi_agent_dir_opt(home.as_deref());
+    let fx_home = crate::provider_inspect::fx_home_opt(home.as_deref());
     let mut commands = Vec::new();
+    let mut plugin_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let scan_skills = |root: &Path,
+                       commands: &mut Vec<SlashCommand>,
+                       plugin_cache: &mut HashMap<PathBuf, Option<String>>| {
+        if include_fs_skills {
+            scan_skill_files(provider, root, commands, plugin_cache);
+        }
+    };
     match provider {
         ProviderKind::Claude => {
-            scan_command_files(
-                &project_root.join(".claude/commands"),
-                CommandScope::Project,
-                false,
-                &mut commands,
-            );
+            if let Some(project_root) = project_root {
+                scan_command_files(
+                    &project_root.join(".claude/commands"),
+                    CommandScope::Project,
+                    false,
+                    &mut commands,
+                );
+                scan_skills(&project_root.join(".claude/skills"), &mut commands, &mut plugin_cache);
+            }
             if let Some(config_dir) = claude_config_dir.as_deref() {
                 scan_command_files(
                     &config_dir.join("commands"),
@@ -171,49 +147,38 @@ fn assemble_slash_commands(
                     false,
                     &mut commands,
                 );
-            }
-            scan_skill_files(
-                provider,
-                &project_root.join(".claude/skills"),
-                &mut commands,
-            );
-            if let Some(config_dir) = claude_config_dir.as_deref() {
-                scan_skill_files(provider, &config_dir.join("skills"), &mut commands);
+                scan_skills(&config_dir.join("skills"), &mut commands, &mut plugin_cache);
             }
         }
         ProviderKind::Codex => {
-            scan_skill_files(provider, &project_root.join(".codex/skills"), &mut commands);
-            if let Some(home) = home.as_deref() {
+            if let Some(project_root) = project_root {
+                scan_skills(&project_root.join(".codex/skills"), &mut commands, &mut plugin_cache);
+            }
+            if let Some(codex_home) = codex_home.as_deref() {
                 scan_command_files(
-                    &home.join(".codex/prompts"),
+                    &codex_home.join("prompts"),
                     CommandScope::User,
                     true,
                     &mut commands,
                 );
-                scan_skill_files(provider, &home.join(".codex/skills"), &mut commands);
+                scan_skills(&codex_home.join("skills"), &mut commands, &mut plugin_cache);
             }
         }
         ProviderKind::OpenCode => {
-            // OpenCode reads both spellings of its command directory.
-            for directory in [".opencode/command", ".opencode/commands"] {
-                scan_command_files(
-                    &project_root.join(directory),
-                    CommandScope::Project,
-                    false,
-                    &mut commands,
-                );
+            if let Some(project_root) = project_root {
+                // OpenCode reads both spellings of its command directory.
+                for directory in [".opencode/command", ".opencode/commands"] {
+                    scan_command_files(
+                        &project_root.join(directory),
+                        CommandScope::Project,
+                        false,
+                        &mut commands,
+                    );
+                }
+                scan_skills(&project_root.join(".opencode/skills"), &mut commands, &mut plugin_cache);
+                // OpenCode also loads Claude-compatible skill trees.
+                scan_skills(&project_root.join(".claude/skills"), &mut commands, &mut plugin_cache);
             }
-            scan_skill_files(
-                provider,
-                &project_root.join(".opencode/skills"),
-                &mut commands,
-            );
-            // OpenCode also loads Claude-compatible skill trees.
-            scan_skill_files(
-                provider,
-                &project_root.join(".claude/skills"),
-                &mut commands,
-            );
             if let Some(home) = home.as_deref() {
                 for directory in [".config/opencode/command", ".config/opencode/commands"] {
                     scan_command_files(
@@ -223,26 +188,20 @@ fn assemble_slash_commands(
                         &mut commands,
                     );
                 }
-                scan_skill_files(
-                    provider,
-                    &home.join(".config/opencode/skills"),
-                    &mut commands,
-                );
-                scan_skill_files(provider, &home.join(".claude/skills"), &mut commands);
+                scan_skills(&home.join(".config/opencode/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(&home.join(".claude/skills"), &mut commands, &mut plugin_cache);
             }
         }
         ProviderKind::Cursor => {
-            scan_command_files(
-                &project_root.join(".cursor/commands"),
-                CommandScope::Project,
-                true,
-                &mut commands,
-            );
-            scan_skill_files(
-                provider,
-                &project_root.join(".cursor/skills"),
-                &mut commands,
-            );
+            if let Some(project_root) = project_root {
+                scan_command_files(
+                    &project_root.join(".cursor/commands"),
+                    CommandScope::Project,
+                    true,
+                    &mut commands,
+                );
+                scan_skills(&project_root.join(".cursor/skills"), &mut commands, &mut plugin_cache);
+            }
             if let Some(home) = home.as_deref() {
                 scan_command_files(
                     &home.join(".cursor/commands"),
@@ -250,59 +209,64 @@ fn assemble_slash_commands(
                     true,
                     &mut commands,
                 );
-                scan_skill_files(provider, &home.join(".cursor/skills"), &mut commands);
+                scan_skills(&home.join(".cursor/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(&home.join(".cursor/skills-cursor"), &mut commands, &mut plugin_cache);
             }
         }
         ProviderKind::Fx => {
             // Fx discovers plain `skills/` plus compatibility roots from the
             // workspace, and keeps managed installs under ~/.fx/skills.
-            for suffix in [
-                "skills",
-                ".opencode/skills",
-                ".codex/skills",
-                ".claude/skills",
-                ".claw/skills",
-            ] {
-                scan_skill_files(provider, &project_root.join(suffix), &mut commands);
+            if let Some(project_root) = project_root {
+                for suffix in [
+                    "skills",
+                    ".opencode/skills",
+                    ".codex/skills",
+                    ".claude/skills",
+                    ".claw/skills",
+                ] {
+                    scan_skills(&project_root.join(suffix), &mut commands, &mut plugin_cache);
+                }
+            }
+            if let Some(fx_home) = fx_home.as_deref() {
+                scan_skills(&fx_home.join("skills"), &mut commands, &mut plugin_cache);
             }
             if let Some(home) = home.as_deref() {
-                scan_skill_files(provider, &home.join(".fx/skills"), &mut commands);
-                scan_skill_files(
-                    provider,
-                    &home.join(".config/opencode/skills"),
-                    &mut commands,
-                );
-                scan_skill_files(provider, &home.join(".codex/skills"), &mut commands);
-                scan_skill_files(provider, &home.join(".claude/skills"), &mut commands);
-                scan_skill_files(provider, &home.join(".claw/skills"), &mut commands);
+                scan_skills(&home.join(".config/opencode/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(&home.join(".codex/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(&home.join(".claude/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(&home.join(".claw/skills"), &mut commands, &mut plugin_cache);
             }
         }
         ProviderKind::Pi => {
-            scan_command_files(
-                &project_root.join(".pi/prompts"),
-                CommandScope::Project,
-                true,
-                &mut commands,
-            );
-            scan_skill_files(provider, &project_root.join(".pi/skills"), &mut commands);
-            if let Some(home) = home.as_deref() {
+            if let Some(project_root) = project_root {
                 scan_command_files(
-                    &home.join(".pi/agent/prompts"),
+                    &project_root.join(".pi/prompts"),
+                    CommandScope::Project,
+                    true,
+                    &mut commands,
+                );
+                scan_skills(&project_root.join(".pi/skills"), &mut commands, &mut plugin_cache);
+            }
+            if let Some(pi_dir) = pi_agent_dir.as_deref() {
+                scan_command_files(
+                    &pi_dir.join("prompts"),
                     CommandScope::User,
                     true,
                     &mut commands,
                 );
-                scan_skill_files(provider, &home.join(".pi/agent/skills"), &mut commands);
+                scan_skills(&pi_dir.join("skills"), &mut commands, &mut plugin_cache);
             }
         }
         ProviderKind::OhMyPi => {
-            scan_command_files(
-                &project_root.join(".omp/commands"),
-                CommandScope::Project,
-                true,
-                &mut commands,
-            );
-            scan_skill_files(provider, &project_root.join(".omp/skills"), &mut commands);
+            if let Some(project_root) = project_root {
+                scan_command_files(
+                    &project_root.join(".omp/commands"),
+                    CommandScope::Project,
+                    true,
+                    &mut commands,
+                );
+                scan_skills(&project_root.join(".omp/skills"), &mut commands, &mut plugin_cache);
+            }
             if let Some(home) = home.as_deref() {
                 scan_command_files(
                     &home.join(".omp/agent/commands"),
@@ -310,42 +274,53 @@ fn assemble_slash_commands(
                     true,
                     &mut commands,
                 );
-                scan_skill_files(provider, &home.join(".omp/agent/skills"), &mut commands);
+                scan_skills(&home.join(".omp/agent/skills"), &mut commands, &mut plugin_cache);
             }
         }
         ProviderKind::Amp => {
             if let Some(home) = home.as_deref() {
-                scan_skill_files(provider, &home.join(".config/agents/skills"), &mut commands);
+                scan_skills(&home.join(".config/agents/skills"), &mut commands, &mut plugin_cache);
             }
         }
         ProviderKind::Antigravity => {
-            scan_skill_files(provider, &project_root.join(".agent/skills"), &mut commands);
+            if let Some(project_root) = project_root {
+                scan_skills(&project_root.join(".agent/skills"), &mut commands, &mut plugin_cache);
+            }
             if let Some(home) = home.as_deref() {
-                scan_skill_files(provider, &home.join(".gemini/config/skills"), &mut commands);
+                scan_skills(&home.join(".gemini/config/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(
+                    &home.join(".gemini/antigravity/builtin/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
             }
         }
-        // Harness commands are session-scoped and reported live by the Host,
-        // and Kimi Code likewise publishes its whole command set over ACP
-        // rather than from files Launcher could scan.
-        ProviderKind::DeepSeek | ProviderKind::Grok | ProviderKind::Kimi => {}
+        ProviderKind::Kimi => {
+            if let Some(kimi_home) = crate::kimi_session::session_home() {
+                scan_skills(&kimi_home.join("skills"), &mut commands, &mut plugin_cache);
+            }
+        }
+        ProviderKind::Grok => {
+            if let Some(home) = home.as_deref() {
+                scan_skills(&home.join(".grok/skills"), &mut commands, &mut plugin_cache);
+            }
+        }
+        // Harness commands are session-scoped and reported live by the Host.
+        ProviderKind::DeepSeek => {}
     }
     // The cross-tool skill standard, read by Amp and OpenCode among others;
     // Launcher lists it for every provider.
-    scan_skill_files(
-        provider,
-        &project_root.join(".agents/skills"),
-        &mut commands,
-    );
-    if let Some(home) = home.as_deref() {
-        scan_skill_files(provider, &home.join(".agents/skills"), &mut commands);
+    if let Some(project_root) = project_root {
+        scan_skills(&project_root.join(".agents/skills"), &mut commands, &mut plugin_cache);
+        scan_command_files(
+            &project_root.join(".launcher/commands"),
+            CommandScope::Project,
+            true,
+            &mut commands,
+        );
     }
-    scan_command_files(
-        &project_root.join(".launcher/commands"),
-        CommandScope::Project,
-        true,
-        &mut commands,
-    );
     if let Some(home) = home.as_deref() {
+        scan_skills(&home.join(".agents/skills"), &mut commands, &mut plugin_cache);
         scan_command_files(
             &home.join(".config/launcher/commands"),
             CommandScope::User,
@@ -354,72 +329,109 @@ fn assemble_slash_commands(
         );
     }
     commands.extend(cli_commands);
-    let mut commands = dedup_and_sort_commands(commands);
-    // `/resume` belongs to Launcher rather than any one provider. Reserve the
-    // name after provider/project discovery so every composer exposes the
-    // same picker and submitting it can never leak into an agent turn.
-    commands.retain(|command| command.name != "resume");
-    commands.push(SlashCommand {
-        name: "resume".to_owned(),
-        description: crate::i18n::translate("commands.resume_description"),
-        scope: CommandScope::Launcher,
-        argument_hint: None,
-        template: None,
-    });
+    // Provider-native capabilities bridged by Launcher (e.g. mode, effort,
+    // fork, rewind, rename, diff, mcp, skills) join as `Builtin (bridged: true)`
+    // so they appear under the native `built-in` scope while automatically
+    // yielding to any provider-native CLI command (`bridged: false`) or
+    // Project/User/Skill command with the same name.
+    commands.extend(provider_bridged_builtin_commands(provider));
+    // Pure Launcher desktop workspace commands remain in `CommandScope::Launcher`.
+    commands.extend(launcher_workspace_commands());
+    dedup_commands_by_precedence(&mut commands);
+    // `/resume` and `/model` belong to Launcher's GUI pickers rather than any
+    // headless provider transport. Reserve them after dedup so every composer
+    // exposes the same pickers reliably.
+    commands.retain(|command| !is_reserved_launcher_command(&command.name));
+    commands.push(launcher_cmd("resume", "commands.resume_description", None));
+    commands.push(launcher_cmd("model", "commands.model_description", None));
     sort_commands_for_display(&mut commands);
     commands
 }
 
-/// Fold the commands a live process reported into the discovered list.
-///
-/// Discovery cannot see plugin or dynamically registered commands; a report
-/// cannot see templates and may lack descriptions. Discovered entries keep
-/// their metadata — gaining a description when only the report has one — and
-/// reported-only commands join as passthrough built-ins, since the process
-/// that advertised them is the one that resolves them.
-pub fn merge_reported_commands(
-    discovered: &[SlashCommand],
-    reported: &[ReportedCommand],
-) -> Vec<SlashCommand> {
-    let mut merged = discovered.to_vec();
-    for report in reported {
-        if let Some(known) = merged
-            .iter_mut()
-            .find(|command| command.name == report.name)
-        {
-            if known.description.is_empty() {
-                known.description = report.description.clone();
-            }
-        } else {
-            merged.push(SlashCommand {
-                name: report.name.clone(),
-                description: report.description.clone(),
-                scope: CommandScope::Builtin,
-                argument_hint: None,
-                template: None,
-            });
-        }
+fn provider_bridged_builtin_commands(provider: ProviderKind) -> Vec<SlashCommand> {
+    let mut list = vec![
+        bridged_builtin_cmd("new", "commands.new_description", None),
+        bridged_builtin_cmd("clear", "commands.clear_description", None),
+        bridged_builtin_cmd(
+            "mode",
+            "commands.mode_description",
+            Some("[ask|edits|auto|full]"),
+        ),
+        bridged_builtin_cmd(
+            "effort",
+            "commands.effort_description",
+            Some("[low|medium|high|xhigh|max]"),
+        ),
+        bridged_builtin_cmd("rename", "commands.rename_description", Some("<title>")),
+        bridged_builtin_cmd("diff", "commands.diff_description", None),
+        bridged_builtin_cmd("skills", "commands.skills_description", None),
+        bridged_builtin_cmd("quota", "commands.quota_description", None),
+    ];
+    if provider == ProviderKind::Pi {
+        list.push(bridged_builtin_cmd(
+            "name",
+            "commands.rename_description",
+            Some("<title>"),
+        ));
     }
-    sort_commands_for_display(&mut merged);
-    merged
+    if provider.supports_usage_history() {
+        list.push(bridged_builtin_cmd(
+            "usage",
+            "commands.usage_description",
+            None,
+        ));
+    }
+    if matches!(provider, ProviderKind::Amp | ProviderKind::Cursor) {
+        list.push(bridged_builtin_cmd("fast", "commands.fast_description", None));
+    }
+    if provider.supports_conversation_fork() {
+        list.push(bridged_builtin_cmd("fork", "commands.fork_description", None));
+    }
+    if provider.supports_conversation_rollback() {
+        list.push(bridged_builtin_cmd(
+            "rewind",
+            "commands.rewind_description",
+            Some("[turns]"),
+        ));
+    }
+    if provider.supports_mcp() {
+        list.push(bridged_builtin_cmd("mcp", "commands.mcp_description", None));
+    }
+    list
 }
 
-/// Most-specific scope wins on a name collision, matching how the CLIs resolve
-/// their own lookups. Once collisions are resolved, the picker puts built-ins
-/// first and skills last; within each scope the list reads alphabetically.
-fn dedup_and_sort_commands(mut commands: Vec<SlashCommand>) -> Vec<SlashCommand> {
-    // `CommandScope`'s declaration order describes resolution precedence,
-    // which intentionally differs from the picker's presentation order.
-    commands.sort_by(|a, b| (a.scope, &a.name).cmp(&(b.scope, &b.name)));
-    let mut seen = BTreeSet::new();
-    commands.retain(|command| seen.insert(command.name.clone()));
-    sort_commands_for_display(&mut commands);
-    commands
+fn launcher_workspace_commands() -> Vec<SlashCommand> {
+    vec![
+        launcher_cmd("files", "commands.files_description", None),
+        launcher_cmd("terminal", "commands.terminal_description", None),
+        launcher_cmd("commit", "commands.commit_description", None),
+        launcher_cmd("branch", "commands.branch_description", None),
+        launcher_cmd("settings", "commands.settings_description", None),
+    ]
 }
 
-fn sort_commands_for_display(commands: &mut [SlashCommand]) {
-    commands
-        .sort_by(|a, b| (a.scope.display_rank(), &a.name).cmp(&(b.scope.display_rank(), &b.name)));
+fn bridged_builtin_cmd(name: &str, desc_key: &str, argument_hint: Option<&str>) -> SlashCommand {
+    SlashCommand {
+        name: name.to_owned(),
+        description: crate::i18n::translate(desc_key),
+        scope: CommandScope::Builtin,
+        argument_hint: argument_hint.map(str::to_owned),
+        template: None,
+        bridged: true,
+        description_key: Some(desc_key.to_owned()),
+    }
+}
+
+fn launcher_cmd(name: &str, desc_key: &str, argument_hint: Option<&str>) -> SlashCommand {
+    SlashCommand {
+        name: name.to_owned(),
+        description: crate::i18n::translate(desc_key),
+        scope: CommandScope::Launcher,
+        argument_hint: argument_hint.map(str::to_owned),
+        template: None,
+        bridged: false,
+        description_key: Some(desc_key.to_owned()),
+    }
 }
 
 /// Collect `*.md` command files under `root`, one command per file, with
@@ -482,6 +494,8 @@ fn scan_command_files(
                 scope,
                 argument_hint: front.argument_hint,
                 template: expand.then(|| front.body.trim().to_owned()),
+                bridged: false,
+                description_key: None,
             });
         }
     }
@@ -490,7 +504,12 @@ fn scan_command_files(
 /// Collect skills — one directory per skill with a `SKILL.md` — as provider
 /// commands. Always passthrough: the provider-native invocation goes through
 /// verbatim, and its own skill machinery resolves it.
-fn scan_skill_files(provider: ProviderKind, root: &Path, commands: &mut Vec<SlashCommand>) {
+fn scan_skill_files(
+    provider: ProviderKind,
+    root: &Path,
+    commands: &mut Vec<SlashCommand>,
+    plugin_cache: &mut HashMap<PathBuf, Option<String>>,
+) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -508,13 +527,19 @@ fn scan_skill_files(provider: ProviderKind, root: &Path, commands: &mut Vec<Slas
         if dir_name.starts_with('.') {
             continue;
         }
-        let Ok(contents) = std::fs::read_to_string(entry.path().join("SKILL.md")) else {
+        let skill_path = entry.path().join("SKILL.md");
+        if std::fs::metadata(&skill_path)
+            .is_ok_and(|meta| !meta.is_file() || meta.len() > COMMAND_FILE_MAX_BYTES)
+        {
+            continue;
+        }
+        let Ok(contents) = std::fs::read_to_string(&skill_path) else {
             continue;
         };
         let front = parse_frontmatter(&contents);
         let short_name = front.name.unwrap_or(dir_name);
         let plugin_name = (provider == ProviderKind::Codex)
-            .then(|| codex_plugin_name(&entry.path()))
+            .then(|| codex_plugin_name_cached(&entry.path(), plugin_cache))
             .flatten();
         let name = match plugin_name.as_deref() {
             Some(plugin_name) if !short_name.contains(':') => {
@@ -528,16 +553,33 @@ fn scan_skill_files(provider: ProviderKind, root: &Path, commands: &mut Vec<Slas
             scope: CommandScope::Skill,
             argument_hint: None,
             template: None,
+            bridged: false,
+            description_key: None,
         });
     }
 }
 
 /// Resolve Codex's plugin namespace from the nearest plugin manifest above a
-/// skill's canonical directory. Installed skills are commonly symlinked from
-/// a presence directory into the plugin checkout, so inspecting only the link
-/// location loses the catalog key Codex requires for explicit invocation.
-fn codex_plugin_name(skill_dir: &Path) -> Option<String> {
+/// skill's canonical directory, memoized by canonical parent directory so
+/// scanning dozens of skills in the same tree does not re-read manifests.
+pub(crate) fn codex_plugin_name_cached(
+    skill_dir: &Path,
+    cache: &mut HashMap<PathBuf, Option<String>>,
+) -> Option<String> {
     let canonical = std::fs::canonicalize(skill_dir).ok()?;
+    let cache_key = canonical
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| canonical.clone());
+    if let Some(cached) = cache.get(&cache_key) {
+        return cached.clone();
+    }
+    let resolved = codex_plugin_name_uncached(&canonical);
+    cache.insert(cache_key, resolved.clone());
+    resolved
+}
+
+fn codex_plugin_name_uncached(canonical: &Path) -> Option<String> {
     for ancestor in canonical.ancestors().take(WALK_MAX_DEPTH + 1) {
         for relative_manifest in [".codex-plugin/plugin.json", ".claude-plugin/plugin.json"] {
             let Ok(contents) = std::fs::read_to_string(ancestor.join(relative_manifest)) else {
@@ -601,105 +643,6 @@ fn first_line_summary(body: &str) -> String {
         summary.push(character);
     }
     summary
-}
-
-// ── Template expansion ─────────────────────────────────────────────────────
-
-/// Substitute `$ARGUMENTS` and `$1`–`$9` — the dialect Claude Code and Codex
-/// share — plus Pi's `$@`, in a command template. A template that consumes
-/// nothing gets the arguments appended instead, so plain prompt files still
-/// take input.
-pub fn expand_command_template(template: &str, args: &str) -> String {
-    let positional = args.split_whitespace().collect::<Vec<_>>();
-    let mut expanded = String::with_capacity(template.len() + args.len());
-    let mut consumed_args = false;
-    let mut rest = template;
-    while let Some(index) = rest.find('$') {
-        expanded.push_str(&rest[..index]);
-        let after = &rest[index + 1..];
-        if let Some(tail) = after.strip_prefix("ARGUMENTS") {
-            expanded.push_str(args);
-            consumed_args = true;
-            rest = tail;
-        } else if let Some(tail) = after.strip_prefix('@') {
-            expanded.push_str(args);
-            consumed_args = true;
-            rest = tail;
-        } else if let Some(digit) = after
-            .chars()
-            .next()
-            .and_then(|character| character.to_digit(10))
-            .filter(|digit| (1..=9).contains(digit))
-        {
-            if let Some(argument) = positional.get(digit as usize - 1) {
-                expanded.push_str(argument);
-            }
-            consumed_args = true;
-            rest = &after[1..];
-        } else {
-            expanded.push('$');
-            rest = after;
-        }
-    }
-    expanded.push_str(rest);
-    if !consumed_args && !args.is_empty() {
-        expanded.push_str("\n\n");
-        expanded.push_str(args);
-    }
-    expanded
-}
-
-/// The prompt to hand the driver for what the user typed.
-///
-/// `Some` only when transport text differs from the transcript: known
-/// templates expand, and Codex skill slashes become dollar-prefixed catalog
-/// keys. Other passthrough commands and unknown `/words` stay untouched.
-pub fn resolved_submission(
-    provider: ProviderKind,
-    prompt: &str,
-    commands: &[SlashCommand],
-) -> Option<String> {
-    if let Some(skill) = resolved_skill_submission(provider, prompt, commands) {
-        return Some(skill);
-    }
-    let invocation = prompt.strip_prefix('/')?;
-    let (name, args) = match invocation.split_once(char::is_whitespace) {
-        Some((name, args)) => (name, args.trim()),
-        None => (invocation, ""),
-    };
-    let command = commands.iter().find(|command| command.name == name)?;
-    let template = command.template.as_deref()?;
-    Some(expand_command_template(template, args))
-}
-
-/// Resolve only provider-native skill syntax, without expanding templates.
-pub fn resolved_skill_submission(
-    provider: ProviderKind,
-    prompt: &str,
-    commands: &[SlashCommand],
-) -> Option<String> {
-    if !matches!(
-        provider,
-        ProviderKind::Codex | ProviderKind::Fx | ProviderKind::Pi | ProviderKind::OhMyPi
-    ) {
-        return None;
-    }
-    let invocation = prompt.strip_prefix('/')?;
-    let name = match invocation.split_once(char::is_whitespace) {
-        Some((name, _)) => name,
-        None => invocation,
-    };
-    if !commands
-        .iter()
-        .any(|command| command.name == name && command.scope == CommandScope::Skill)
-    {
-        return None;
-    }
-    Some(match provider {
-        ProviderKind::Codex | ProviderKind::Fx => format!("${invocation}"),
-        ProviderKind::Pi | ProviderKind::OhMyPi => format!("/skill:{invocation}"),
-        _ => unreachable!("non-native skill providers returned above"),
-    })
 }
 
 // ── Workspace file index ───────────────────────────────────────────────────
@@ -818,134 +761,16 @@ fn walked_files(root: &Path, cap: usize) -> Vec<String> {
     files
 }
 
-// ── Fuzzy filtering ────────────────────────────────────────────────────────
-
-/// The matcher every filter call shares, so its internal scoring buffers are
-/// allocated once for the window rather than once per keystroke.
-pub fn matcher() -> Matcher {
-    Matcher::new(nucleo_matcher::Config::DEFAULT.match_paths())
-}
-
-/// A filter survivor: the item plus the character positions the query matched,
-/// sorted and deduplicated, so the popup can paint the matched characters.
-/// Positions index characters of the matched text — the command name or the
-/// full file path — not bytes.
-#[derive(Clone, Debug)]
-pub struct Scored<T> {
-    pub item: T,
-    pub positions: Vec<u32>,
-}
-
-/// Indexes of `haystack` entries matching `query` with their match positions,
-/// best first, capped.
-///
-/// Two passes: scoring every candidate is cheap, while recovering match
-/// positions walks the scoring matrix — so positions are computed only for
-/// the rows that survive the cap. An empty query lists the head of the
-/// haystack in its given order, so the popup opens with something to pick
-/// before the first character narrows it.
-fn filter_scored(
-    haystack: &[&str],
-    query: &str,
-    matcher: &mut Matcher,
-    cap: usize,
-) -> Vec<(usize, Vec<u32>)> {
-    if query.trim().is_empty() {
-        return (0..haystack.len().min(cap))
-            .map(|index| (index, Vec::new()))
-            .collect();
-    }
-    let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
-    let mut buf = Vec::new();
-    let mut scored = Vec::new();
-    for (index, text) in haystack.iter().enumerate() {
-        if let Some(score) = pattern.score(Utf32Str::new(text, &mut buf), matcher) {
-            scored.push((score, index));
-        }
-    }
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    scored.truncate(cap);
-    scored
-        .into_iter()
-        .map(|(_, index)| {
-            let mut positions = Vec::new();
-            pattern.indices(
-                Utf32Str::new(haystack[index], &mut buf),
-                matcher,
-                &mut positions,
-            );
-            positions.sort_unstable();
-            positions.dedup();
-            (index, positions)
-        })
-        .collect()
-}
-
-pub fn filter_commands(
-    commands: &[SlashCommand],
-    query: &str,
-    matcher: &mut Matcher,
-) -> Vec<Scored<SlashCommand>> {
-    let names = commands
-        .iter()
-        .map(|command| command.name.as_str())
-        .collect::<Vec<_>>();
-    filter_scored(&names, query, matcher, FILTER_CAP)
-        .into_iter()
-        .map(|(index, positions)| Scored {
-            item: commands[index].clone(),
-            positions,
-        })
-        .collect()
-}
-
-pub fn filter_files(
-    files: &[FileEntry],
-    query: &str,
-    matcher: &mut Matcher,
-) -> Vec<Scored<FileEntry>> {
-    let paths = files
-        .iter()
-        .map(|file| file.path.as_str())
-        .collect::<Vec<_>>();
-    filter_scored(&paths, query, matcher, FILTER_CAP)
-        .into_iter()
-        .map(|(index, positions)| Scored {
-            item: files[index].clone(),
-            positions,
-        })
-        .collect()
-}
-
-/// Byte ranges of `text` covered by the match `positions`, merged into
-/// contiguous runs for painting.
-///
-/// `positions` index characters of the string `text` was sliced from;
-/// `char_offset` is where `text` begins in it. A popup row renders one
-/// matched string as several segments — a file row paints the basename and
-/// its directory separately — and each segment recovers its own ranges this
-/// way.
-pub fn highlight_byte_ranges(
-    text: &str,
-    positions: &[u32],
-    char_offset: usize,
-) -> Vec<Range<usize>> {
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    for (char_index, (byte_index, character)) in (char_offset..).zip(text.char_indices()) {
-        if positions.binary_search(&(char_index as u32)).is_ok() {
-            let byte_end = byte_index + character.len_utf8();
-            match ranges.last_mut() {
-                Some(last) if last.end == byte_index => last.end = byte_end,
-                _ => ranges.push(byte_index..byte_end),
-            }
-        }
-    }
-    ranges
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ReportedCommand;
+
+    fn dedup_and_sort_commands(mut commands: Vec<SlashCommand>) -> Vec<SlashCommand> {
+        dedup_commands_by_precedence(&mut commands);
+        sort_commands_for_display(&mut commands);
+        commands
+    }
 
     #[test]
     fn slash_triggers_only_as_the_first_token_of_a_line() {
@@ -1054,6 +879,8 @@ mod tests {
                 scope: CommandScope::User,
                 argument_hint: None,
                 template: Some("Fix $ARGUMENTS carefully.".into()),
+                bridged: false,
+                description_key: None,
             },
             SlashCommand {
                 name: "compact".into(),
@@ -1061,6 +888,8 @@ mod tests {
                 scope: CommandScope::Builtin,
                 argument_hint: None,
                 template: None,
+                bridged: false,
+                description_key: None,
             },
             SlashCommand {
                 name: "mattpocock-skills:to-spec".into(),
@@ -1068,6 +897,8 @@ mod tests {
                 scope: CommandScope::Skill,
                 argument_hint: None,
                 template: None,
+                bridged: false,
+                description_key: None,
             },
         ];
         assert_eq!(
@@ -1106,6 +937,8 @@ mod tests {
                 scope: CommandScope::Builtin,
                 argument_hint: None,
                 template: None,
+                bridged: false,
+                description_key: None,
             },
             SlashCommand {
                 name: "bare".into(),
@@ -1113,6 +946,8 @@ mod tests {
                 scope: CommandScope::Project,
                 argument_hint: None,
                 template: Some("body".into()),
+                bridged: false,
+                description_key: None,
             },
         ];
         let reported = vec![
@@ -1156,6 +991,8 @@ mod tests {
                 scope: CommandScope::User,
                 argument_hint: None,
                 template: None,
+                bridged: false,
+                description_key: None,
             },
             SlashCommand {
                 name: "deploy".into(),
@@ -1163,6 +1000,8 @@ mod tests {
                 scope: CommandScope::Project,
                 argument_hint: None,
                 template: None,
+                bridged: false,
+                description_key: None,
             },
         ]);
         assert_eq!(commands.len(), 1);
@@ -1178,6 +1017,8 @@ mod tests {
                 scope: CommandScope::Skill,
                 argument_hint: None,
                 template: None,
+                bridged: false,
+                description_key: None,
             },
             SlashCommand {
                 name: "format".into(),
@@ -1185,6 +1026,8 @@ mod tests {
                 scope: CommandScope::User,
                 argument_hint: None,
                 template: None,
+                bridged: false,
+                description_key: None,
             },
             SlashCommand {
                 name: "lint".into(),
@@ -1192,6 +1035,8 @@ mod tests {
                 scope: CommandScope::Project,
                 argument_hint: None,
                 template: None,
+                bridged: false,
+                description_key: None,
             },
             SlashCommand {
                 name: "review".into(),
@@ -1199,6 +1044,8 @@ mod tests {
                 scope: CommandScope::Builtin,
                 argument_hint: None,
                 template: None,
+                bridged: false,
+                description_key: None,
             },
             SlashCommand {
                 name: "commit".into(),
@@ -1206,6 +1053,8 @@ mod tests {
                 scope: CommandScope::Builtin,
                 argument_hint: None,
                 template: None,
+                bridged: false,
+                description_key: None,
             },
         ]);
         assert_eq!(
@@ -1224,81 +1073,6 @@ mod tests {
     }
 
     #[test]
-    fn file_filter_ranks_and_caps_matches() {
-        let files = vec![
-            FileEntry {
-                path: "src/".into(),
-                is_dir: true,
-            },
-            FileEntry {
-                path: "src/app.rs".into(),
-                is_dir: false,
-            },
-            FileEntry {
-                path: "docs/appendix.md".into(),
-                is_dir: false,
-            },
-            FileEntry {
-                path: "README.md".into(),
-                is_dir: false,
-            },
-        ];
-        let mut matcher = matcher();
-        let matched = filter_files(&files, "app", &mut matcher);
-        let app = matched
-            .iter()
-            .find(|scored| scored.item.path == "src/app.rs")
-            .expect("src/app.rs must match");
-        // "app" matches contiguously at the basename: chars 4..7 of the path.
-        assert_eq!(app.positions, vec![4, 5, 6]);
-        assert!(matched.iter().all(|scored| scored.item.path != "README.md"));
-
-        // Empty query keeps the given order, includes directories, and
-        // carries no match positions to paint.
-        let all = filter_files(&files, "", &mut matcher);
-        assert_eq!(all[0].item.path, "src/");
-        assert!(all[0].positions.is_empty());
-        assert_eq!(all.len(), 4);
-    }
-
-    #[test]
-    fn command_filter_matches_names() {
-        let commands = vec![SlashCommand {
-            name: "security-review".into(),
-            description: "Review security".into(),
-            scope: CommandScope::Builtin,
-            argument_hint: None,
-            template: None,
-        }];
-        let mut matcher = matcher();
-        let matched = filter_commands(&commands, "sec", &mut matcher);
-        assert_eq!(matched[0].item.name, "security-review");
-        assert_eq!(matched[0].positions, vec![0, 1, 2]);
-        assert_eq!(
-            filter_commands(&commands, "", &mut matcher).len(),
-            commands.len()
-        );
-    }
-
-    #[test]
-    fn highlight_ranges_merge_and_respect_segment_offsets() {
-        // Positions over "src/app.rs": "a", "p", "p" at 4..7 and "r" at 8.
-        let positions = vec![4, 5, 6, 8];
-        // The basename segment starts at char 4.
-        assert_eq!(
-            highlight_byte_ranges("app.rs", &positions, 4),
-            vec![0..3, 4..5]
-        );
-        // The directory segment sees none of them.
-        assert_eq!(
-            highlight_byte_ranges("src", &positions, 0),
-            Vec::<Range<usize>>::new()
-        );
-        // Multi-byte characters produce byte-wide ranges.
-        assert_eq!(highlight_byte_ranges("é.rs", &[0, 1], 0), vec![0..3]);
-    }
-
-    #[test]
     fn provider_cli_catalog_entries_join_the_composer_index() {
         let root =
             std::env::temp_dir().join(format!("launcher-cli-catalog-{}", std::process::id()));
@@ -1313,6 +1087,8 @@ mod tests {
                 scope: CommandScope::Builtin,
                 argument_hint: Some("[target]".into()),
                 template: None,
+                bridged: false,
+                description_key: None,
             }],
         );
         let command = commands
@@ -1349,6 +1125,8 @@ mod tests {
                 scope: CommandScope::Builtin,
                 argument_hint: None,
                 template: None,
+                bridged: false,
+                description_key: None,
             }],
         );
         assert_eq!(
@@ -1507,7 +1285,13 @@ mod tests {
         std::os::unix::fs::symlink(root.join("real/commands"), root.join("commands")).unwrap();
 
         let mut commands = Vec::new();
-        scan_skill_files(ProviderKind::Claude, &root.join("skills"), &mut commands);
+        let mut plugin_cache = HashMap::new();
+        scan_skill_files(
+            ProviderKind::Claude,
+            &root.join("skills"),
+            &mut commands,
+            &mut plugin_cache,
+        );
         assert!(
             commands.iter().any(|c| c.name == "my-skill"),
             "symlinked skill missing: {commands:?}"
@@ -1588,6 +1372,74 @@ mod tests {
             paths.iter().position(|p| *p == "main.rs").unwrap()
                 < paths.iter().position(|p| *p == "src/deep/lib.rs").unwrap()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn universal_launcher_commands_yield_to_native_and_reserve_gui_pickers() {
+        let root = std::env::temp_dir().join(format!("launcher-univ-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let cli_commands = vec![
+            SlashCommand {
+                name: "clear".into(),
+                description: "Native clear".into(),
+                scope: CommandScope::Builtin,
+                argument_hint: None,
+                template: None,
+                bridged: false,
+                description_key: None,
+            },
+            SlashCommand {
+                name: "model".into(),
+                description: "CLI model".into(),
+                scope: CommandScope::Builtin,
+                argument_hint: None,
+                template: None,
+                bridged: false,
+                description_key: None,
+            },
+        ];
+
+        let commands = assemble_slash_commands(ProviderKind::Claude, &root, cli_commands);
+        let find = |name: &str| {
+            commands
+                .iter()
+                .find(|cmd| cmd.name == name)
+                .unwrap_or_else(|| panic!("missing /{name}"))
+        };
+        // Native /clear beats bridged fallback.
+        assert_eq!(find("clear").scope, CommandScope::Builtin);
+        assert!(!find("clear").bridged);
+        assert_eq!(find("clear").description, "Native clear");
+        // /resume and /model stay reserved for Launcher GUI pickers.
+        assert_eq!(find("resume").scope, CommandScope::Launcher);
+        assert_eq!(find("model").scope, CommandScope::Launcher);
+        // Agent-native bridged capabilities show as Builtin (`bridged: true`).
+        for name in ["new", "mode", "effort", "rename", "diff", "usage", "quota", "skills", "mcp", "fork", "rewind"] {
+            let cmd = find(name);
+            assert_eq!(cmd.scope, CommandScope::Builtin, "/{name} should be Builtin");
+            assert!(cmd.bridged, "/{name} should be marked bridged");
+        }
+        // Only desktop workspace tools remain in CommandScope::Launcher.
+        for name in ["files", "terminal", "commit", "branch", "settings"] {
+            assert_eq!(find(name).scope, CommandScope::Launcher);
+        }
+        // Amp and Cursor advertise bridged /fast.
+        for provider in [ProviderKind::Amp, ProviderKind::Cursor] {
+            let list = assemble_slash_commands(provider, &root, Vec::new());
+            let fast = list.iter().find(|cmd| cmd.name == "fast").expect("missing /fast");
+            assert_eq!(fast.scope, CommandScope::Builtin);
+            assert!(fast.bridged);
+        }
+        // Pi advertises native /name alias, and DeepSeek omits /mcp and /usage.
+        let pi_list = assemble_slash_commands(ProviderKind::Pi, &root, Vec::new());
+        assert!(pi_list.iter().any(|cmd| cmd.name == "name" && cmd.scope == CommandScope::Builtin));
+        let ds_list = assemble_slash_commands(ProviderKind::DeepSeek, &root, Vec::new());
+        assert!(!ds_list.iter().any(|cmd| cmd.name == "mcp"));
+        assert!(!ds_list.iter().any(|cmd| cmd.name == "usage"));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

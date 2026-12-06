@@ -6,13 +6,13 @@
 //! once protocol v2 is negotiated. [`PiFlavor`] carries those differences so
 //! both providers share one transport instead of two near-copies.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow};
 use crossbeam_channel::{Sender, bounded, unbounded};
@@ -23,7 +23,9 @@ use super::{activity, computer_use as computer_use_runtime};
 use crate::driver::{
     DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionOptions,
 };
-use crate::model::{ActivityKind, DriverEvent, ProviderResumeCursor, ReportedCommand, RuntimeMode};
+use crate::model::{
+    ActivityItem, ActivityKind, DriverEvent, ProviderResumeCursor, ReportedCommand, RuntimeMode,
+};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -53,6 +55,13 @@ impl PiFlavor {
         match self {
             Self::Pi => "Pi",
             Self::OhMyPi => "Oh My Pi",
+        }
+    }
+
+    fn diagnostic_provider(self) -> &'static str {
+        match self {
+            Self::Pi => "pi",
+            Self::OhMyPi => "oh-my-pi",
         }
     }
 
@@ -164,12 +173,39 @@ enum CommandMessage {
         turns_to_remove: usize,
         response: Sender<Result<ProviderResumeCursor, String>>,
     },
+    Rename(String),
     Shutdown,
 }
 
 enum PendingResponse {
     Request(Sender<Result<Value, String>>),
     Prompt,
+    Compact(Instant),
+    SessionStats(Instant),
+    Rename(Instant),
+}
+
+impl PendingResponse {
+    fn is_turn_response(&self) -> bool {
+        matches!(self, Self::Prompt | Self::Compact(_) | Self::SessionStats(_))
+    }
+}
+
+fn emit_pi_rpc_diagnostic(
+    flavor: PiFlavor,
+    name: &'static str,
+    operation: &'static str,
+    elapsed: Option<Duration>,
+    error_hint: Option<&str>,
+) {
+    let mut event = launcher_diagnostics::Event::new(name);
+    event.provider = Some(flavor.diagnostic_provider());
+    event.operation = Some(operation);
+    event.elapsed_ms = elapsed.map(|d| d.as_millis() as u64);
+    if let Some(hint) = error_hint {
+        event.describe(hint);
+    }
+    event.emit();
 }
 
 type PendingResponses = Arc<Mutex<HashMap<String, PendingResponse>>>;
@@ -494,6 +530,10 @@ impl PiDriver {
 
                 // Pi reports extension commands, prompts and skills on request;
                 // Oh My Pi pushes its registry at startup and after reloads.
+                // Track live non-skill command names reported by Pi so an
+                // extension or prompt defining `/compact` or `/stats` is never
+                // hijacked by Launcher's built-in RPC fallback.
+                let mut reported_command_names: HashSet<String> = HashSet::new();
                 if flavor == PiFlavor::Pi
                     && let Ok(catalog) = send_request(
                         &mut stdin,
@@ -502,10 +542,13 @@ impl PiDriver {
                         json!({"type": "get_commands"}),
                     )
                 {
-                    publish_commands(
-                        crate::slash_command_catalog::parse_pi_commands(&catalog),
-                        &writer_events,
-                    );
+                    let parsed = crate::slash_command_catalog::parse_pi_commands(&catalog);
+                    for command in &parsed {
+                        if command.scope != launcher_protocol::composer::CommandScope::Skill {
+                            reported_command_names.insert(command.name.clone());
+                        }
+                    }
+                    publish_commands(parsed, &writer_events);
                 }
 
                 // Both flavors expose setters for these, so changing either is
@@ -515,13 +558,66 @@ impl PiDriver {
                 while let Ok(message) = command_rx.recv() {
                     match message {
                         CommandMessage::Prompt(prompt) => {
-                            let result = send_prompt(
-                                &mut stdin,
-                                &writer_pending,
-                                &mut next_request_id,
+                            let (rpc_op, result) = match classify_pi_prompt(
+                                flavor,
                                 &prompt,
-                            );
+                                &reported_command_names,
+                            ) {
+                                PiPromptDispatch::Compact(instructions) => {
+                                    emit_pi_rpc_diagnostic(
+                                        flavor,
+                                        "driver.rpc_dispatched",
+                                        "compact",
+                                        None,
+                                        None,
+                                    );
+                                    (
+                                        Some("compact"),
+                                        send_compact(
+                                            &mut stdin,
+                                            &writer_pending,
+                                            &mut next_request_id,
+                                            instructions,
+                                        ),
+                                    )
+                                }
+                                PiPromptDispatch::SessionStats => {
+                                    emit_pi_rpc_diagnostic(
+                                        flavor,
+                                        "driver.rpc_dispatched",
+                                        "stats",
+                                        None,
+                                        None,
+                                    );
+                                    (
+                                        Some("stats"),
+                                        send_get_session_stats(
+                                            &mut stdin,
+                                            &writer_pending,
+                                            &mut next_request_id,
+                                        ),
+                                    )
+                                }
+                                PiPromptDispatch::Prompt => (
+                                    None,
+                                    send_prompt(
+                                        &mut stdin,
+                                        &writer_pending,
+                                        &mut next_request_id,
+                                        &prompt,
+                                    ),
+                                ),
+                            };
                             if let Err(error) = result {
+                                if let Some(op) = rpc_op {
+                                    emit_pi_rpc_diagnostic(
+                                        flavor,
+                                        "driver.rpc_failed",
+                                        op,
+                                        None,
+                                        Some(&error),
+                                    );
+                                }
                                 let _ = writer_events.send(DriverEvent::Error(tr!(
                                     "errors.provider_rejected_prompt_detail",
                                     provider = flavor.display_name(),
@@ -682,6 +778,46 @@ impl PiDriver {
                             );
                             let _ = response.send(result);
                         }
+                        CommandMessage::Rename(title) => {
+                            // Only Pi RPC implements `set_session_name`; Oh My Pi
+                            // does not expose a session-rename RPC command.
+                            if flavor == PiFlavor::Pi {
+                                next_request_id += 1;
+                                let id = format!("launcher-{}", next_request_id);
+                                writer_pending
+                                    .lock()
+                                    .insert(id.clone(), PendingResponse::Rename(Instant::now()));
+                                emit_pi_rpc_diagnostic(
+                                    flavor,
+                                    "driver.rpc_dispatched",
+                                    "rename",
+                                    None,
+                                    None,
+                                );
+                                if let Err(error) = write_json_line(
+                                    &mut stdin,
+                                    &json!({
+                                        "id": id,
+                                        "type": "set_session_name",
+                                        "name": title,
+                                    }),
+                                ) {
+                                    writer_pending.lock().remove(&id);
+                                    emit_pi_rpc_diagnostic(
+                                        flavor,
+                                        "driver.rpc_failed",
+                                        "rename",
+                                        None,
+                                        Some("transport write failed"),
+                                    );
+                                    let _ = writer_events.send(DriverEvent::Error(tr!(
+                                        "errors.provider_transport_write",
+                                        provider = flavor.display_name(),
+                                        error = error
+                                    )));
+                                }
+                            }
+                        }
                         CommandMessage::Shutdown => break,
                     }
                 }
@@ -763,6 +899,10 @@ impl DriverControl for PiDriver {
     }
 
     fn respond(&self, _request_id: String, _option_id: String) {}
+
+    fn rename(&self, title: String) {
+        let _ = self.commands.send(CommandMessage::Rename(title));
+    }
 
     fn apply_options(&self, options: SessionOptions) -> bool {
         // Both flavors have setters for the model and thinking level, so those
@@ -875,31 +1015,135 @@ fn send_request_with_timeout(
     }
 }
 
+fn parse_pi_compact_command(prompt: &str) -> Option<Option<&str>> {
+    let trimmed = prompt.trim();
+    if trimmed == "/compact" {
+        return Some(None);
+    }
+    let after = trimmed.strip_prefix("/compact")?;
+    let first = after.chars().next()?;
+    if !first.is_whitespace() {
+        return None;
+    }
+    let rest = after.trim();
+    Some((!rest.is_empty()).then_some(rest))
+}
+
+fn send_turn_rpc(
+    stdin: &mut impl Write,
+    pending: &PendingResponses,
+    next_request_id: &mut u64,
+    entry: PendingResponse,
+    mut payload: Value,
+) -> Result<(), String> {
+    *next_request_id += 1;
+    let id = format!("launcher-{}", *next_request_id);
+    payload["id"] = Value::String(id.clone());
+    {
+        let mut pending = pending.lock();
+        // A response from an older turn RPC cannot settle the next turn.
+        pending.retain(|_, response| !response.is_turn_response());
+        pending.insert(id.clone(), entry);
+    }
+    if let Err(error) = write_json_line(stdin, &payload) {
+        pending.lock().remove(&id);
+        return Err(format!("transport write failed: {error}"));
+    }
+    Ok(())
+}
+
+fn send_compact(
+    stdin: &mut impl Write,
+    pending: &PendingResponses,
+    next_request_id: &mut u64,
+    instructions: Option<&str>,
+) -> Result<(), String> {
+    let mut payload = json!({"type": "compact"});
+    if let Some(instructions) = instructions {
+        payload["customInstructions"] = json!(instructions);
+    }
+    send_turn_rpc(
+        stdin,
+        pending,
+        next_request_id,
+        PendingResponse::Compact(Instant::now()),
+        payload,
+    )
+}
+
+fn send_get_session_stats(
+    stdin: &mut impl Write,
+    pending: &PendingResponses,
+    next_request_id: &mut u64,
+) -> Result<(), String> {
+    send_turn_rpc(
+        stdin,
+        pending,
+        next_request_id,
+        PendingResponse::SessionStats(Instant::now()),
+        json!({"type": "get_session_stats"}),
+    )
+}
+
+fn format_pi_session_stats(data: &Value) -> String {
+    if !data.is_object() {
+        return tr!("pi_stats.unavailable");
+    }
+    let user = data.get("userMessages").and_then(Value::as_u64).unwrap_or(0);
+    let assistant = data
+        .get("assistantMessages")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let tools = data.get("toolCalls").and_then(Value::as_u64).unwrap_or(0);
+    let input = data.pointer("/tokens/input").and_then(Value::as_u64).unwrap_or(0);
+    let output = data.pointer("/tokens/output").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = data
+        .pointer("/tokens/cacheRead")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = data
+        .pointer("/tokens/cacheWrite")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = data.pointer("/tokens/total").and_then(Value::as_u64).unwrap_or(0);
+    let cost = format!("{:.4}", data.get("cost").and_then(Value::as_f64).unwrap_or(0.0));
+    format!(
+        "**{}**\n\n- {}\n- {}\n- {}",
+        tr!("pi_stats.title"),
+        tr!(
+            "pi_stats.messages",
+            user = user,
+            assistant = assistant,
+            tools = tools
+        ),
+        tr!(
+            "pi_stats.tokens",
+            total = total,
+            input = input,
+            output = output,
+            cache_read = cache_read,
+            cache_write = cache_write
+        ),
+        tr!("pi_stats.cost", cost = cost),
+    )
+}
+
 fn send_prompt(
     stdin: &mut impl Write,
     pending: &PendingResponses,
     next_request_id: &mut u64,
     prompt: &str,
 ) -> Result<(), String> {
-    *next_request_id += 1;
-    let id = format!("launcher-{}", next_request_id);
-    {
-        let mut pending = pending.lock();
-        // A response from an older prompt cannot settle the next turn.
-        pending.retain(|_, response| matches!(response, PendingResponse::Request(_)));
-        pending.insert(id.clone(), PendingResponse::Prompt);
-    }
     // OMP built-ins can hold the prompt response until compaction or another
     // command finishes. Do not apply the short control-RPC timeout or block
     // the writer from sending abort while waiting for that response.
-    if let Err(error) = write_json_line(
+    send_turn_rpc(
         stdin,
-        &json!({"id": id, "type": "prompt", "message": prompt}),
-    ) {
-        pending.lock().remove(&id);
-        return Err(format!("transport write failed: {error}"));
-    }
-    Ok(())
+        pending,
+        next_request_id,
+        PendingResponse::Prompt,
+        json!({"type": "prompt", "message": prompt}),
+    )
 }
 
 fn write_json_line(writer: &mut impl Write, value: &Value) -> std::io::Result<()> {
@@ -1259,6 +1503,9 @@ struct PiStreamState {
     message_saw_text: bool,
     message_saw_reasoning: bool,
     failed: bool,
+    compaction_seq: u64,
+    active_compaction_id: Option<String>,
+    compaction_started_turn: bool,
     tools: HashMap<String, (ActivityKind, String)>,
 }
 
@@ -1278,52 +1525,120 @@ fn handle_pi_message(
         let Some(id) = value.get("id").and_then(Value::as_str) else {
             return;
         };
-        let prompt_response = matches!(pending.lock().get(id), Some(PendingResponse::Prompt));
-        if prompt_response {
-            let success = value.get("success").and_then(Value::as_bool) == Some(true);
-            let local_only =
-                value.pointer("/data/agentInvoked").and_then(Value::as_bool) == Some(false);
-            if success && !local_only {
-                // OMP may acknowledge a prompt before reporting that an
-                // extension handled it locally. Retain the id for that second
-                // response; normal agent completion retires it below.
-                return;
+        let entry = {
+            let mut map = pending.lock();
+            match map.get(id) {
+                Some(PendingResponse::Prompt) => {
+                    let success = value.get("success").and_then(Value::as_bool) == Some(true);
+                    let local_only =
+                        value.pointer("/data/agentInvoked").and_then(Value::as_bool) == Some(false);
+                    if success && !local_only {
+                        // OMP may acknowledge a prompt before reporting that an
+                        // extension handled it locally. Retain the id for that
+                        // second response; normal agent completion retires it.
+                        return;
+                    }
+                    map.remove(id)
+                }
+                Some(_) => map.remove(id),
+                None => None,
             }
-            pending.lock().remove(id);
-            if !state.run_started {
-                let _ = events.send(DriverEvent::TurnStarted);
-            }
-            let error = (!success).then(|| {
-                value
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{} RPC command failed", flavor.display_name()))
-            });
-            if let Some(error) = error.as_ref() {
-                let _ = events.send(DriverEvent::Error(error.clone()));
-            }
-            let _ = events.send(DriverEvent::TurnFinished {
-                success,
-                summary: error,
-            });
-            *state = PiStreamState::default();
-            return;
-        }
-        let Some(PendingResponse::Request(response)) = pending.lock().remove(id) else {
+        };
+        let Some(entry) = entry else {
             return;
         };
-        if value.get("success").and_then(Value::as_bool) == Some(true) {
-            let _ = response.send(Ok(value));
-        } else {
-            let error = value
-                .get("error")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{} RPC command failed", flavor.display_name()));
-            let _ = response.send(Err(error));
+        match entry {
+            PendingResponse::Rename(started) => {
+                if value.get("success").and_then(Value::as_bool) != Some(true) {
+                    let error = value
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("rename failed");
+                    emit_pi_rpc_diagnostic(
+                        flavor,
+                        "driver.rpc_failed",
+                        "rename",
+                        Some(started.elapsed()),
+                        Some(error),
+                    );
+                }
+                return;
+            }
+            PendingResponse::Request(response) => {
+                if value.get("success").and_then(Value::as_bool) == Some(true) {
+                    let _ = response.send(Ok(value));
+                } else {
+                    let error = value
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{} RPC command failed", flavor.display_name()));
+                    let _ = response.send(Err(error));
+                }
+                return;
+            }
+            PendingResponse::Prompt | PendingResponse::Compact(_) | PendingResponse::SessionStats(_) => {
+                let rpc_success = value.get("success").and_then(Value::as_bool) == Some(true);
+                let success = rpc_success && !state.failed;
+                if !state.run_started {
+                    let _ = events.send(DriverEvent::TurnStarted);
+                }
+                match &entry {
+                    PendingResponse::Compact(started) if !success => {
+                        let hint = value.get("error").and_then(Value::as_str).unwrap_or("compaction failed");
+                        emit_pi_rpc_diagnostic(
+                            flavor,
+                            "driver.rpc_failed",
+                            "compact",
+                            Some(started.elapsed()),
+                            Some(hint),
+                        );
+                    }
+                    PendingResponse::SessionStats(started) => {
+                        if rpc_success {
+                            let body = value
+                                .get("data")
+                                .map(format_pi_session_stats)
+                                .unwrap_or_else(|| tr!("pi_stats.unavailable"));
+                            let _ = events.send(DriverEvent::TextDelta(body));
+                        } else {
+                            let hint = value.get("error").and_then(Value::as_str).unwrap_or("stats failed");
+                            emit_pi_rpc_diagnostic(
+                                flavor,
+                                "driver.rpc_failed",
+                                "stats",
+                                Some(started.elapsed()),
+                                Some(hint),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                let error = (!success).then(|| {
+                    value
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            if matches!(entry, PendingResponse::Compact(_)) && state.failed {
+                                tr!("activity.compaction_failed")
+                            } else {
+                                format!("{} RPC command failed", flavor.display_name())
+                            }
+                        })
+                });
+                if let Some(error) = error.as_ref() {
+                    let _ = events.send(DriverEvent::Error(error.clone()));
+                }
+                let _ = events.send(DriverEvent::TurnFinished {
+                    success,
+                    summary: error,
+                });
+                *state = PiStreamState::default();
+                return;
+            }
         }
-        return;
     }
 
     if event_type == "available_commands_update" {
@@ -1355,7 +1670,7 @@ fn handle_pi_message(
         if state.run_started {
             pending
                 .lock()
-                .retain(|_, response| matches!(response, PendingResponse::Request(_)));
+                .retain(|_, response| !response.is_turn_response());
             let success = !state.failed;
             let _ = events.send(DriverEvent::TurnFinished {
                 success,
@@ -1372,6 +1687,72 @@ fn handle_pi_message(
     }
 
     match event_type {
+        "compaction_start" => {
+            state.compaction_seq = state.compaction_seq.saturating_add(1);
+            let compaction_id = format!("pi-compaction-{}", state.compaction_seq);
+            state.active_compaction_id = Some(compaction_id.clone());
+            if !state.run_started {
+                state.run_started = true;
+                state.compaction_started_turn = true;
+                let _ = events.send(DriverEvent::TurnStarted);
+            }
+            let _ = events.send(DriverEvent::RichActivity(ActivityItem::new(
+                Some(compaction_id),
+                ActivityKind::Plan,
+                tr!("activity.compacting_context"),
+                None,
+                false,
+            )));
+        }
+        "compaction_end" => {
+            let aborted = value.get("aborted").and_then(Value::as_bool) == Some(true);
+            let error = value
+                .get("errorMessage")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let failed = aborted || error.is_some();
+            if failed {
+                state.failed = true;
+                emit_pi_rpc_diagnostic(
+                    flavor,
+                    "driver.rpc_failed",
+                    "compact",
+                    None,
+                    error.as_deref().or(Some("compaction aborted")),
+                );
+            }
+            let title = if failed {
+                tr!("activity.compaction_failed")
+            } else {
+                tr!("activity.compacted_context")
+            };
+            let compaction_id = state
+                .active_compaction_id
+                .take()
+                .unwrap_or_else(|| format!("pi-compaction-{}", state.compaction_seq));
+            let mut item = ActivityItem::new(
+                Some(compaction_id),
+                ActivityKind::Plan,
+                title,
+                error.clone(),
+                true,
+            );
+            item.failed = failed;
+            let _ = events.send(DriverEvent::RichActivity(item));
+            // If background auto-compaction opened a synthetic turn with no
+            // pending RPC waiting to settle it, close the turn here so
+            // `run_started` does not stay wedged.
+            let has_pending_turn = pending.lock().values().any(PendingResponse::is_turn_response);
+            if state.compaction_started_turn && !has_pending_turn {
+                let _ = events.send(DriverEvent::TurnFinished {
+                    success: !failed,
+                    summary: error,
+                });
+                *state = PiStreamState::default();
+            }
+        }
         "command_output" => {
             if let Some(text) = value
                 .get("text")
@@ -1523,6 +1904,32 @@ fn handle_pi_message(
         }
         _ => {}
     }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum PiPromptDispatch<'a> {
+    Compact(Option<&'a str>),
+    SessionStats,
+    Prompt,
+}
+
+fn classify_pi_prompt<'a>(
+    flavor: PiFlavor,
+    prompt: &'a str,
+    reported_commands: &HashSet<String>,
+) -> PiPromptDispatch<'a> {
+    if flavor != PiFlavor::Pi {
+        return PiPromptDispatch::Prompt;
+    }
+    if !reported_commands.contains("compact")
+        && let Some(instructions) = parse_pi_compact_command(prompt)
+    {
+        return PiPromptDispatch::Compact(instructions);
+    }
+    if !reported_commands.contains("stats") && prompt.trim() == "/stats" {
+        return PiPromptDispatch::SessionStats;
+    }
+    PiPromptDispatch::Prompt
 }
 
 fn publish_commands(
@@ -2406,5 +2813,174 @@ mod tests {
             event_rx.recv().unwrap(),
             DriverEvent::TurnFinished { success: true, .. }
         ));
+    }
+
+    #[test]
+    fn parse_pi_compact_command_accepts_optional_instructions() {
+        assert_eq!(parse_pi_compact_command("/compact"), Some(None));
+        assert_eq!(parse_pi_compact_command("  /compact  "), Some(None));
+        assert_eq!(
+            parse_pi_compact_command("/compact keep API notes"),
+            Some(Some("keep API notes"))
+        );
+        assert_eq!(parse_pi_compact_command("/compacting"), None);
+        assert_eq!(parse_pi_compact_command("please /compact"), None);
+    }
+
+    #[test]
+    fn pi_compact_rpc_settles_on_success_and_failure_responses() {
+        let (pending, commands, _command_rx, mut state) = harness();
+        let (events, event_rx) = unbounded();
+        send_compact(&mut Vec::new(), &pending, &mut 0, None).unwrap();
+        // Omit echoed `command` field to ensure settlement keys off PendingResponse::Compact.
+        for frame in [
+            json!({"type": "compaction_start", "reason": "manual"}),
+            json!({"type": "compaction_end", "reason": "manual", "aborted": false}),
+            json!({"id": "launcher-1", "type": "response", "success": true, "data": {}}),
+        ] {
+            handle_pi_message(
+                PiFlavor::Pi,
+                frame,
+                &pending,
+                &commands,
+                &events,
+                &mut state,
+            );
+        }
+        assert!(matches!(event_rx.recv().unwrap(), DriverEvent::TurnStarted));
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            DriverEvent::RichActivity(item) if !item.complete
+        ));
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            DriverEvent::RichActivity(item) if item.complete && !item.failed
+        ));
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            DriverEvent::TurnFinished { success: true, .. }
+        ));
+
+        // Failure / abort path: aborted compaction propagates `success: false`.
+        let mut next_id = 1;
+        send_compact(&mut Vec::new(), &pending, &mut next_id, None).unwrap();
+        for frame in [
+            json!({"type": "compaction_start", "reason": "manual"}),
+            json!({"type": "compaction_end", "reason": "manual", "aborted": true, "errorMessage": "cancelled"}),
+            json!({"id": "launcher-2", "type": "response", "success": true, "data": {}}),
+        ] {
+            handle_pi_message(
+                PiFlavor::Pi,
+                frame,
+                &pending,
+                &commands,
+                &events,
+                &mut state,
+            );
+        }
+        assert!(matches!(event_rx.recv().unwrap(), DriverEvent::TurnStarted));
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            DriverEvent::RichActivity(item) if !item.complete
+        ));
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            DriverEvent::RichActivity(item) if item.complete && item.failed
+        ));
+        assert!(matches!(event_rx.recv().unwrap(), DriverEvent::Error(_)));
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            DriverEvent::TurnFinished { success: false, .. }
+        ));
+
+        // Direct RPC error response settles cleanly.
+        send_compact(&mut Vec::new(), &pending, &mut next_id, None).unwrap();
+        handle_pi_message(
+            PiFlavor::Pi,
+            json!({"id": "launcher-3", "type": "response", "success": false, "error": "nothing to compact"}),
+            &pending,
+            &commands,
+            &events,
+            &mut state,
+        );
+        assert!(matches!(event_rx.recv().unwrap(), DriverEvent::TurnStarted));
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            DriverEvent::Error(msg) if msg == "nothing to compact"
+        ));
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            DriverEvent::TurnFinished { success: false, .. }
+        ));
+    }
+
+    #[test]
+    fn pi_stats_rpc_formats_and_settles_session_stats() {
+        let (pending, commands, _command_rx, mut state) = harness();
+        let (events, event_rx) = unbounded();
+        send_get_session_stats(&mut Vec::new(), &pending, &mut 0).unwrap();
+        handle_pi_message(
+            PiFlavor::Pi,
+            json!({
+                "id": "launcher-1",
+                "type": "response",
+                "success": true,
+                "data": {
+                    "userMessages": 3,
+                    "assistantMessages": 3,
+                    "toolCalls": 5,
+                    "tokens": {"input": 1200, "output": 450, "cacheRead": 800, "cacheWrite": 100, "total": 2550},
+                    "cost": 0.0425
+                }
+            }),
+            &pending,
+            &commands,
+            &events,
+            &mut state,
+        );
+        assert!(matches!(event_rx.recv().unwrap(), DriverEvent::TurnStarted));
+        let DriverEvent::TextDelta(text) = event_rx.recv().unwrap() else {
+            panic!("expected stats markdown delta");
+        };
+        assert!(text.contains("2550"));
+        assert!(text.contains("$0.0425"));
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            DriverEvent::TurnFinished { success: true, .. }
+        ));
+
+        // Null `data` renders localized unavailable message rather than fake zeros.
+        assert_eq!(
+            format_pi_session_stats(&Value::Null),
+            tr!("pi_stats.unavailable")
+        );
+    }
+
+    #[test]
+    fn pi_prompt_dispatch_yields_to_extension_or_project_overrides() {
+        let empty = std::collections::HashSet::new();
+        assert_eq!(
+            classify_pi_prompt(PiFlavor::Pi, "/compact keep todos", &empty),
+            PiPromptDispatch::Compact(Some("keep todos"))
+        );
+        assert_eq!(
+            classify_pi_prompt(PiFlavor::Pi, "/stats", &empty),
+            PiPromptDispatch::SessionStats
+        );
+
+        let overrides =
+            std::collections::HashSet::from(["compact".to_owned(), "stats".to_owned()]);
+        assert_eq!(
+            classify_pi_prompt(PiFlavor::Pi, "/compact keep todos", &overrides),
+            PiPromptDispatch::Prompt
+        );
+        assert_eq!(
+            classify_pi_prompt(PiFlavor::Pi, "/stats", &overrides),
+            PiPromptDispatch::Prompt
+        );
+        assert_eq!(
+            classify_pi_prompt(PiFlavor::OhMyPi, "/compact", &empty),
+            PiPromptDispatch::Prompt
+        );
     }
 }

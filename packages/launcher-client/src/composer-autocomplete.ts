@@ -39,24 +39,54 @@ export function detectComposerTrigger(text: string, cursor: number): ComposerTri
   return { kind: 'file', query: token.slice(1), start: tokenStart, end }
 }
 
+function isSupportedInNonDesktopClient(
+  command: SlashCommand,
+  provider?: ProviderKind,
+): boolean {
+  if (command.scope === 'Launcher') {
+    return command.name === 'resume'
+  }
+  if (command.bridged) {
+    if (command.name === 'fast' || command.name === 'goal') {
+      return provider === undefined || provider === 'codex'
+    }
+    return false
+  }
+  return true
+}
+
 export function mergeComposerCommands(
   discovered: SlashCommand[],
   reported: ReportedCommand[],
+  provider?: ProviderKind,
 ): SlashCommand[] {
-  const merged = discovered.map((command) => ({ ...command }))
+  const merged = discovered
+    .filter((command) => isSupportedInNonDesktopClient(command, provider))
+    .map((command) => ({ ...command }))
+  const byName = new Map(merged.map((command) => [command.name, command]))
   for (const report of reported) {
-    const known = merged.find((command) => command.name === report.name)
+    const known = byName.get(report.name)
     if (known) {
-      if (!known.description) known.description = report.description ?? ''
+      if (known.bridged) {
+        known.bridged = false
+        known.argument_hint = null
+        known.template = null
+        known.description_key = undefined
+        known.description = report.description ?? ''
+      } else if (!known.description) {
+        known.description = report.description ?? ''
+      }
       continue
     }
-    merged.push({
+    const added: SlashCommand = {
       name: report.name,
       description: report.description ?? '',
       scope: 'Builtin',
       argument_hint: null,
       template: null,
-    })
+    }
+    merged.push(added)
+    byName.set(report.name, added)
   }
   return merged.sort((left, right) => {
     const byScope = commandScopeRank(left.scope) - commandScopeRank(right.scope)

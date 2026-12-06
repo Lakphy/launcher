@@ -1,4 +1,4 @@
-//! Desktop ownership of the Launcher daemon process.
+//! Desktop ownership of the launcher-daemon process.
 
 use std::path::PathBuf;
 
@@ -93,12 +93,12 @@ fn daemon_executable_path() -> anyhow::Result<PathBuf> {
     }
     #[cfg(debug_assertions)]
     bail!(
-        "Launcher daemon was not found in Cargo's debug directory or next to the app executable: {}",
+        "launcher-daemon was not found in Cargo's debug directory or next to the app executable: {}",
         sibling.display(),
     );
     #[cfg(not(debug_assertions))]
     bail!(
-        "Launcher daemon is missing next to the app executable: {}",
+        "launcher-daemon is missing next to the app executable: {}",
         sibling.display(),
     )
 }

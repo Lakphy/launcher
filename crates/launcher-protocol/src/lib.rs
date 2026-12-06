@@ -39,6 +39,7 @@ pub mod model;
 pub mod model_catalog;
 pub mod persistence;
 pub mod projectless;
+pub mod provider_inspect;
 pub mod provider_session;
 pub mod settings;
 pub mod theme;

@@ -940,6 +940,36 @@ fn right_panel_tab_icon(
     }
 }
 
+/// Cap how many browser tabs keep a live WKWebView / WebView2 host across all
+/// tabs and sessions. The active tab plus the most recently used background tab
+/// stay instant; older background tabs suspend their native webview and reload
+/// their URL on demand when revisited.
+const MAX_LIVE_BROWSER_HOSTS: usize = 2;
+
+/// Pick the least-recently-used inactive live browsers to suspend so at most
+/// `max_live` native webview hosts stay resident at once.
+fn select_browser_eviction_victims(
+    live_browsers: &[(Uuid, u64)],
+    active_browser: Option<Uuid>,
+    max_live: usize,
+) -> Vec<Uuid> {
+    if live_browsers.len() <= max_live {
+        return Vec::new();
+    }
+    let excess = live_browsers.len() - max_live;
+    let mut candidates = live_browsers
+        .iter()
+        .copied()
+        .filter(|(id, _)| Some(*id) != active_browser)
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|(id, last_used)| (*last_used, *id));
+    candidates
+        .into_iter()
+        .take(excess)
+        .map(|(id, _)| id)
+        .collect()
+}
+
 fn reusable_surface_index(
     surfaces: &[RightPanelSurface],
     requested: &RightPanelSurface,
@@ -1631,6 +1661,33 @@ mod tests {
     }
 
     #[test]
+    fn browser_eviction_suspends_least_recently_used_inactive_tabs() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let c = Uuid::from_u128(3);
+        let d = Uuid::from_u128(4);
+
+        // At or below the cap nothing is evicted.
+        assert!(select_browser_eviction_victims(&[(a, 1), (b, 2)], Some(b), 2).is_empty());
+
+        // Above the cap, only the oldest inactive tabs are evicted.
+        assert_eq!(
+            select_browser_eviction_victims(&[(a, 1), (b, 2), (c, 3)], Some(c), 2),
+            vec![a]
+        );
+        assert_eq!(
+            select_browser_eviction_victims(&[(a, 1), (b, 5), (c, 2), (d, 4)], Some(b), 2),
+            vec![a, c]
+        );
+
+        // The active browser is never evicted even if its recorded timestamp is oldest.
+        assert_eq!(
+            select_browser_eviction_victims(&[(a, 1), (b, 2), (c, 3)], Some(a), 2),
+            vec![b]
+        );
+    }
+
+    #[test]
     fn selected_tab_offset_clears_fade_overlays() {
         assert_eq!(
             fade_safe_tab_offset(
@@ -1758,7 +1815,7 @@ impl Launcher {
                     self.right_panel_terminals.remove(&terminal_id);
                 }
                 if let Some(browser_id) = surface.browser_id() {
-                    self.right_panel_browsers.remove(&browser_id);
+                    self.remove_right_panel_browser(browser_id);
                 }
             }
         }
@@ -1914,6 +1971,40 @@ impl Launcher {
         cx.notify();
     }
 
+    pub(super) fn open_or_focus_right_panel_terminal(&mut self, cx: &mut Context<Self>) {
+        if let Some(active) = self.right_panel_active_surface
+            && let Some(terminal_id) = self
+                .right_panel_surfaces
+                .get(active)
+                .and_then(RightPanelSurface::terminal_id)
+        {
+            self.ensure_right_panel_terminal(terminal_id, cx);
+            self.reveal_right_panel_tab(active);
+            self.request_active_terminal_focus();
+            self.request_active_browser_focus();
+            self.set_right_panel_visible(true, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(index) = self
+            .right_panel_surfaces
+            .iter()
+            .position(|surface| surface.terminal_id().is_some())
+        {
+            if let Some(terminal_id) = self.right_panel_surfaces[index].terminal_id() {
+                self.ensure_right_panel_terminal(terminal_id, cx);
+            }
+            self.right_panel_active_surface = Some(index);
+            self.reveal_right_panel_tab(index);
+            self.request_active_terminal_focus();
+            self.request_active_browser_focus();
+            self.set_right_panel_visible(true, cx);
+            cx.notify();
+        } else {
+            self.open_right_panel_surface(RightPanelSurface::new_terminal(), cx);
+        }
+    }
+
     pub(super) fn open_turn_diff(&mut self, turn_id: Uuid, cx: &mut Context<Self>) {
         let Some((session_id, turn_count)) = self.selected_session().and_then(|session| {
             session
@@ -1999,7 +2090,7 @@ impl Launcher {
             self.right_panel_terminals.remove(&terminal_id);
         }
         if let Some(browser_id) = self.right_panel_surfaces[index].browser_id() {
-            self.right_panel_browsers.remove(&browser_id);
+            self.remove_right_panel_browser(browser_id);
         }
         self.right_panel_surfaces.remove(index);
         self.right_panel_active_surface = if self.right_panel_surfaces.is_empty() {
@@ -2107,10 +2198,12 @@ impl Launcher {
                 .into_any_element(),
             Some(RightPanelSurface::Browser(browser_id)) => {
                 let browser = self.ensure_right_panel_browser(browser_id, window, cx);
-                if self
-                    .right_panel_pending_browser_focus
-                    .take_if(|pending| *pending == browser_id)
-                    .is_some()
+                if self.right_panel_slide.is_none()
+                    && !browser.read(cx).needs_resume()
+                    && self
+                        .right_panel_pending_browser_focus
+                        .take_if(|pending| *pending == browser_id)
+                        .is_some()
                 {
                     browser.update(cx, |view, cx| view.focus_default(window, cx));
                 }
@@ -2179,6 +2272,26 @@ impl Launcher {
         browser
     }
 
+    fn remove_right_panel_browser(&mut self, browser_id: Uuid) {
+        self.right_panel_browsers.remove(&browser_id);
+        self.right_panel_browser_lru.remove(&browser_id);
+        if self.right_panel_browser_last_active == Some(browser_id) {
+            self.right_panel_browser_last_active = None;
+        }
+    }
+
+    fn touch_right_panel_browser_lru(&mut self, browser_id: Uuid) {
+        if self.right_panel_browser_last_active == Some(browser_id)
+            && self.right_panel_browser_lru.contains_key(&browser_id)
+        {
+            return;
+        }
+        self.right_panel_browser_lru_clock = self.right_panel_browser_lru_clock.wrapping_add(1);
+        self.right_panel_browser_lru
+            .insert(browser_id, self.right_panel_browser_lru_clock);
+        self.right_panel_browser_last_active = Some(browser_id);
+    }
+
     /// Drop browser views whose tab no longer exists in any session.
     pub(super) fn retain_right_panel_browsers(&mut self) {
         let retained_browser_ids = self
@@ -2194,6 +2307,14 @@ impl Launcher {
             .collect::<HashSet<_>>();
         self.right_panel_browsers
             .retain(|browser_id, _| retained_browser_ids.contains(browser_id));
+        self.right_panel_browser_lru
+            .retain(|browser_id, _| retained_browser_ids.contains(browser_id));
+        if self
+            .right_panel_browser_last_active
+            .is_some_and(|browser_id| !retained_browser_ids.contains(&browser_id))
+        {
+            self.right_panel_browser_last_active = None;
+        }
     }
 
     /// Whether any GPUI overlay that could float above the right panel is
@@ -2211,6 +2332,7 @@ impl Launcher {
             || self.command_palette.is_open()
             || self.task_switcher.is_open()
             || self.commit_dialog.is_some()
+            || self.goal_dialog.is_some()
             || self.image_preview.is_some()
             || self.composer.read(cx).context_menu_open(cx)
             || self
@@ -2220,18 +2342,16 @@ impl Launcher {
     }
 
     /// Once per frame, from the very top of the app's render: push down to
-    /// every browser whether its native view belongs on screen. This is the
+    /// every browser whether its native view belongs on screen, lazily enable
+    /// GPUI's overlay plane on the first live webview, resume a suspended
+    /// active tab, and evict excess background webviews by LRU. This is the
     /// single authority — tab switches, panel toggles, session switches, the
     /// settings page and overlay menus all funnel through here, so a webview
     /// can never linger over unrelated UI.
-    pub(super) fn sync_browser_webviews(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_browser_webviews(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.right_panel_browsers.is_empty() {
             return;
         }
-        // With the scene overlay compositing GPUI's deferred draws above
-        // native views, open menus never occlude the webview — the snapshot
-        // swap is purely the fallback for a window where enabling it failed.
-        let overlay_open = !self.scene_overlay_enabled && self.any_overlay_open(cx);
         // A webview composites above the GPUI scene, so the panel's clip does
         // not apply to it: shown mid-slide it would hang over the transcript
         // at full width. Keep it down until the panel has finished moving.
@@ -2244,7 +2364,88 @@ impl Launcher {
         } else {
             None
         };
+        if let Some(browser_id) = active_browser {
+            self.touch_right_panel_browser_lru(browser_id);
+            if let Some(browser) = self.right_panel_browsers.get(&browser_id).cloned()
+                && browser.update(cx, |view, _| view.claim_deferred_resume())
+            {
+                // Never construct a native WKWebView / WebView2 synchronously
+                // inside `Launcher::render`; defer creation to the post-frame
+                // turn and re-verify the tab is still active before resuming.
+                let launcher = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    let still_active = launcher
+                        .update(cx, |this, _| {
+                            this.active_page.is_none()
+                                && this.right_panel_visible
+                                && this.right_panel_slide.is_none()
+                                && this
+                                    .active_right_panel_surface()
+                                    .and_then(RightPanelSurface::browser_id)
+                                    == Some(browser_id)
+                        })
+                        .unwrap_or(false);
+                    if still_active {
+                        browser.update(cx, |view, cx| view.resume_webview(window, cx));
+                    } else {
+                        browser.update(cx, |view, _| view.cancel_deferred_resume());
+                    }
+                });
+            }
+        }
+        let live_count = self
+            .right_panel_browsers
+            .values()
+            .filter(|browser| browser.read(cx).has_live_webview())
+            .count();
+        if live_count == 0 {
+            return;
+        }
+        if !self.scene_overlay_attempted {
+            match window.enable_scene_overlay() {
+                Ok(()) => self.scene_overlay_enabled = true,
+                Err(error) => {
+                    self.scene_overlay_enabled = false;
+                    let mut event = launcher_diagnostics::Event::new("browser.scene_overlay_failed");
+                    event.describe(&error.to_string());
+                    event.emit();
+                }
+            }
+            self.scene_overlay_attempted = true;
+        }
+        if live_count > MAX_LIVE_BROWSER_HOSTS {
+            let live_browsers = self
+                .right_panel_browsers
+                .iter()
+                .filter(|(_, browser)| browser.read(cx).has_live_webview())
+                .map(|(browser_id, _)| {
+                    (
+                        *browser_id,
+                        self.right_panel_browser_lru
+                            .get(browser_id)
+                            .copied()
+                            .unwrap_or(0),
+                    )
+                })
+                .collect::<Vec<_>>();
+            for victim_id in select_browser_eviction_victims(
+                &live_browsers,
+                active_browser,
+                MAX_LIVE_BROWSER_HOSTS,
+            ) {
+                if let Some(browser) = self.right_panel_browsers.get(&victim_id) {
+                    browser.update(cx, |view, cx| view.suspend_webview(cx));
+                }
+            }
+        }
+        // With the scene overlay compositing GPUI's deferred draws above
+        // native views, open menus never occlude the webview — the snapshot
+        // swap is purely the fallback for a window where enabling it failed.
+        let overlay_open = !self.scene_overlay_enabled && self.any_overlay_open(cx);
         for (browser_id, browser) in &self.right_panel_browsers {
+            if !browser.read(cx).has_live_webview() {
+                continue;
+            }
             let surface_visible = active_browser == Some(*browser_id);
             browser.update(cx, |view, cx| {
                 view.sync_native_state(surface_visible, overlay_open, cx);

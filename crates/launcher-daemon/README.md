@@ -20,6 +20,6 @@ workspace-scoped credential. Browser handshakes are rejected unless their exact
 Origin was supplied with `--allow-origin`; native clients send no Origin. A
 non-loopback bind is refused unless `--allow-non-loopback` is also present.
 Launcher Desktop adds that flag only after the user enables exposure in Settings →
-Daemon. The daemon does not terminate TLS itself. For access outside a private
+launcher-daemon. The daemon does not terminate TLS itself. For access outside a private
 network, put a trusted TLS proxy or tunnel in front of it and use `wss://`. Do
 not give the daemon token to untrusted page JavaScript.

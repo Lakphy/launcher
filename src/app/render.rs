@@ -211,10 +211,32 @@ impl Launcher {
         let theme = Theme::current(cx);
         let left_inset = (tokens::size::WINDOW_EDGE_INSET - panels.sidebar).max(0.0);
         let header = self.render_main_titlebar(self.active_page, window, cx);
-        let body = if let Some(page) = self.active_page {
-            self.render_page_body(page, window, cx).into_any_element()
-        } else {
-            self.render_chat_body(window, cx).into_any_element()
+        let content_surface: AnyElement = match self.active_page {
+            Some(AppPage::Provider(kind)) => self
+                .render_provider_two_card_body(kind, window, cx)
+                .into_any_element(),
+            other => {
+                let body = if let Some(page) = other {
+                    self.render_page_body(page, window, cx).into_any_element()
+                } else {
+                    self.render_chat_body(window, cx).into_any_element()
+                };
+                div()
+                    .id("main-floating-surface")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .bg(theme.surface)
+                    .rounded(tokens::radius::lg())
+                    .border_1()
+                    .border_color(theme.border)
+                    .overflow_hidden()
+                    .relative()
+                    .child(body)
+                    .into_any_element()
+            }
         };
 
         div()
@@ -235,22 +257,7 @@ impl Launcher {
                     .pb(tokens::size::window_edge_inset())
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .id("main-floating-surface")
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .bg(theme.surface)
-                            .rounded(tokens::radius::lg())
-                            .border_1()
-                            .border_color(theme.border)
-                            .overflow_hidden()
-                            .relative()
-                            .child(body),
-                    ),
+                    .child(content_surface),
             )
             .children(toast)
             .when(self.sidebar_visible, |element| {
@@ -413,9 +420,14 @@ impl Render for Launcher {
             // `with_animation` would do, minus its element-id keying.
             window.request_animation_frame();
         }
+        if let Some(command) = self.pending_window_command.take() {
+            self.drain_pending_window_command(command, window, cx);
+        }
         // Settle whether each native browser webview belongs on screen this
-        // frame — it floats above everything GPUI paints.
-        self.sync_browser_webviews(cx);
+        // frame — it floats above everything GPUI paints. Runs after pending
+        // window commands so a dialog opened by a slash command occludes the
+        // webview on the very first frame.
+        self.sync_browser_webviews(window, cx);
         if self.fps_counter_visible {
             self.tick_fps(window);
         }
@@ -434,6 +446,7 @@ impl Render for Launcher {
         let command_palette = self.render_command_palette(window, cx);
         let commit_dialog = self.render_commit_dialog(cx);
         let goal_dialog = self.render_goal_dialog(window, cx);
+        let provider_editor = self.render_provider_editor_modal(cx);
         let image_preview = self.render_image_preview(cx);
         let task_switcher = self.render_task_switcher(window, cx);
         let toast = self.render_active_toast(cx);
@@ -498,6 +511,7 @@ impl Render for Launcher {
             .children(command_palette)
             .children(commit_dialog)
             .children(goal_dialog)
+            .children(provider_editor)
             .children(image_preview)
             .children(task_switcher)
             .into_any_element();

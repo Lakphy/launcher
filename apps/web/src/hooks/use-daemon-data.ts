@@ -227,7 +227,7 @@ export function useUsageHistory(
 }
 
 function requireClient<T>(client: T | null): T {
-  if (!client) throw new Error('Launcher daemon is disconnected')
+  if (!client) throw new Error('launcher-daemon is disconnected')
   return client
 }
 

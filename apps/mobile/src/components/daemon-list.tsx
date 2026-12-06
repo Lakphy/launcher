@@ -43,7 +43,7 @@ export function DaemonList({
                   styles.rowMain,
                   { backgroundColor: pressed ? theme.overlayStrong : 'transparent' },
                 ]}>
-                <DaemonAvatar name={profile.name} size={36} />
+                <DaemonAvatar size={36} />
                 <View style={styles.copy}>
                   <View style={styles.nameLine}>
                     <Text numberOfLines={1} style={[styles.name, { color: theme.text }]}>

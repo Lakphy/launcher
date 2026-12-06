@@ -87,6 +87,10 @@ impl DriverHandle {
         self.inner.goal(operation);
     }
 
+    pub fn rename(&self, title: String) {
+        self.inner.rename(title);
+    }
+
     pub fn run_computer_tool(&self, request: ComputerToolRequest) {
         self.inner.run_computer_tool(request);
     }
@@ -125,6 +129,7 @@ pub trait DriverControl: Send + Sync {
     fn respond(&self, request_id: String, option_id: String);
     fn respond_user_input(&self, _request_id: String, _answers: Vec<UserInputAnswer>) {}
     fn goal(&self, _operation: GoalOperation) {}
+    fn rename(&self, _title: String) {}
     fn run_computer_tool(&self, _request: ComputerToolRequest) {}
     fn reject_computer_tool(&self, _request: ComputerToolRequest, _reason: String) {}
     fn apply_options(&self, _options: SessionOptions) -> bool {

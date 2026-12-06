@@ -1878,13 +1878,14 @@ fn settings_navigation_lists_visible_pages_in_order() {
     let mut all_pages = vec![
         AppPage::General,
         AppPage::Appearance,
-        AppPage::Providers,
         AppPage::Daemon,
     ];
     if cfg!(debug_assertions) {
         all_pages.push(AppPage::ComputerUse);
     }
     assert_eq!(pages, all_pages);
+    assert!(AppPage::Provider(ProviderKind::Claude).is_settings());
+    assert!(AppPage::Provider(ProviderKind::Codex).is_visible_in_navigation());
     assert_eq!(
         super::DASHBOARD_LINKS.map(|link| link.page),
         [AppPage::Usage, AppPage::Quota]

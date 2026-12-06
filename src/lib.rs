@@ -199,7 +199,7 @@ pub fn run() {
     let started = std::time::Instant::now();
     let daemon = crate::daemon::start_process().unwrap_or_else(|error| {
         launcher_diagnostics::failed("daemon.start_failed", error.root_cause());
-        panic!("failed to start Launcher daemon: {error:#}")
+        panic!("failed to start launcher-daemon: {error:#}")
     });
     gpui_platform::application()
         .with_assets(crate::assets::Assets)
@@ -217,6 +217,7 @@ pub fn run() {
             crate::app::init_commit_dialog_keys(cx);
             crate::app::init_goal_dialog_keys(cx);
             crate::app::init_image_preview_keys(cx);
+            crate::app::init_provider_editor_keys(cx);
             crate::app::init_sidebar_keys(cx);
             crate::theme::init(cx);
             crate::platform::init_reduce_motion(cx);

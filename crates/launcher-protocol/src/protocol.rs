@@ -12,13 +12,16 @@ use crate::model::{
     ProviderSessionHistory, ProviderSessionSummary, UserInputAnswer,
 };
 use crate::persistence::{ComposerDraftChange, ComposerDrafts, SessionMessageMatch};
+use crate::provider_inspect::{
+    ProviderInspectSnapshot, ProviderMcpConfig, ProviderSkillDocument,
+};
 use crate::provider_session::{ProviderSessionFork, ProviderSessionForkRequest};
 use crate::settings::DaemonSettings;
 use crate::usage::PlanUsage;
 use crate::usage_history::{UsageHistory, UsageWindow};
 use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 48 * 1024 * 1024;
 pub const DAEMON_TOKEN_ENV: &str = "LAUNCHER_DAEMON_TOKEN";
 pub const DAEMON_ADDRESS_ENV: &str = "LAUNCHER_DAEMON_ADDRESS";
@@ -121,6 +124,11 @@ pub enum Command {
     Goal {
         operation: GoalOperation,
     },
+    /// Ask the live provider runtime to persist a renamed session/thread title
+    /// natively (e.g. Codex `thread/name/set`, Pi `set_session_name`).
+    RenameSession {
+        title: String,
+    },
     RunComputerTool {
         request: WireComputerToolRequest,
     },
@@ -155,6 +163,95 @@ pub enum Command {
     RefreshProviderModels {
         provider: ProviderKind,
         binary_override: Option<String>,
+    },
+    /// Inspect one provider's platform-recognized commands, skills, MCP servers,
+    /// and configuration locations on the daemon host.
+    InspectProvider {
+        provider: ProviderKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_root: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        binary_override: Option<String>,
+    },
+    /// Read one editable local skill (`SKILL.md`) for a provider.
+    ReadProviderSkill {
+        provider: ProviderKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_root: Option<PathBuf>,
+        path: String,
+    },
+    /// Create or update one local skill (`SKILL.md`) for a provider.
+    UpsertProviderSkill {
+        provider: ProviderKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_root: Option<PathBuf>,
+        scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        original_path: Option<String>,
+        name: String,
+        description: String,
+        body: String,
+    },
+    /// Delete one editable local skill directory for a provider.
+    DeleteProviderSkill {
+        provider: ProviderKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_root: Option<PathBuf>,
+        path: String,
+    },
+    /// Read one editable MCP server configuration from its backing file.
+    ReadProviderMcp {
+        provider: ProviderKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_root: Option<PathBuf>,
+        name: String,
+        scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        config_path: Option<String>,
+    },
+    /// Create or update one MCP server entry in the provider's native config file.
+    UpsertProviderMcp {
+        provider: ProviderKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_root: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        original_name: Option<String>,
+        config: ProviderMcpConfig,
+    },
+    /// Delete one MCP server entry from the provider's native config file.
+    DeleteProviderMcp {
+        provider: ProviderKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_root: Option<PathBuf>,
+        name: String,
+        scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        config_path: Option<String>,
+    },
+    /// Enable or disable one MCP server entry in the provider's native config.
+    SetProviderMcpEnabled {
+        provider: ProviderKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_root: Option<PathBuf>,
+        name: String,
+        scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        config_path: Option<String>,
+        enabled: bool,
     },
     LoadQuotaHistory {
         provider: ProviderKind,
@@ -423,6 +520,15 @@ pub enum ResponsePayload {
         probe: ProviderProbe,
         version: Option<String>,
     },
+    ProviderInspection {
+        snapshot: ProviderInspectSnapshot,
+    },
+    ProviderSkillDocument {
+        document: ProviderSkillDocument,
+    },
+    ProviderMcpConfig {
+        config: ProviderMcpConfig,
+    },
     QuotaHistory {
         samples: Vec<crate::usage::QuotaSample>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -561,7 +667,7 @@ mod tests {
 
         assert_eq!(json["type"], "forkSessionFromResponse");
         assert_eq!(json["turnCount"], 7);
-        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(PROTOCOL_VERSION, 9);
     }
 
     #[test]
@@ -570,7 +676,7 @@ mod tests {
 
         assert_eq!(json["type"], "rewindSessionToMessage");
         assert_eq!(json["turnCount"], 4);
-        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(PROTOCOL_VERSION, 9);
     }
 
     #[test]

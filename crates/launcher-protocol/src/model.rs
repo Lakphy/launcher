@@ -168,6 +168,36 @@ impl ProviderKind {
                 | Self::Pi
         )
     }
+
+    pub fn supports_usage_history(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex | Self::Antigravity)
+    }
+
+    pub fn supports_mcp(self) -> bool {
+        !matches!(self, Self::DeepSeek | Self::Fx)
+    }
+
+    pub fn supports_computer_use(self) -> bool {
+        matches!(
+            self,
+            Self::Codex | Self::OpenCode | Self::Grok | Self::Pi
+        )
+    }
+
+    /// Providers whose native built-in slash command registry is only reported
+    /// after a real session starts (ACP `available_commands_update` or Harness
+    /// Host `commands/list`).
+    pub fn commands_are_session_scoped(self) -> bool {
+        matches!(
+            self,
+            Self::Antigravity
+                | Self::Cursor
+                | Self::DeepSeek
+                | Self::Fx
+                | Self::Grok
+                | Self::Kimi
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]

@@ -6,7 +6,6 @@ import {
   normalizeDaemonAddress,
   normalizeDaemonProfile,
   parseDaemonProfiles,
-  profileInitials,
 } from './daemon-profile';
 
 describe('daemon profiles', () => {
@@ -47,11 +46,6 @@ describe('daemon profiles', () => {
     expect(isPrivateDaemonAddress('ws://[::1]:34123')).toBe(true);
     expect(isPrivateDaemonAddress('ws://[2001:db8::8]:34123')).toBe(false);
     expect(isPrivateDaemonAddress('wss://launcher.example.com')).toBe(false);
-  });
-
-  test('creates compact initials', () => {
-    expect(profileInitials('Home Mac')).toBe('HM');
-    expect(profileInitials('studio')).toBe('ST');
   });
 
   test('recovers valid profiles from a partially corrupt registry', () => {

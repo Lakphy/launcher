@@ -86,7 +86,7 @@ older `~/.launcher/<date>/<slug>` layout on first load.
 Configuration ownership is separate too: the Release desktop writes
 `~/.launcher/app.json`, while Debug stays isolated at `temp/app.json`. Daemon
 provider and Computer Use settings live in `~/.launcher/settings.json`. The
-desktop's Settings → Daemon page can explicitly
+desktop's Settings → launcher-daemon page can explicitly
 expose the child daemon on a fixed port, configure exact browser origins, and
 copy its stable authentication token. It remains loopback-only by default.
 
@@ -96,7 +96,7 @@ are therefore unavailable until the protocol gains daemon-host picker and
 terminal-stream endpoints; files, diffs, Git, usage, task state, and
 attachments already use daemon RPC.
 
-To use the bundled Web UI, enable daemon exposure in Settings → Daemon, set a
+To use the bundled Web UI, enable daemon exposure in Settings → launcher-daemon, set a
 connection password, enable Web UI, and open the link. The daemon serves the
 page and its WebSocket on the configured port. Web UI is off by default.
 

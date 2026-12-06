@@ -92,7 +92,7 @@ impl Launcher {
     /// (the composer's current session or the Quota page's active tab). All
     /// periodic multi-provider sampling is owned by the daemon scheduler.
     pub(super) fn maybe_refresh_plan_usage(&mut self, cx: &mut Context<Self>) {
-        let target = if self.active_page == Some(AppPage::Quota) {
+        let target = if self.is_viewing_quota() {
             self.quota_page.provider
         } else {
             self.selected_session().map(|session| session.provider)
@@ -131,7 +131,7 @@ impl Launcher {
             self.plan_usage_stale.remove(&provider);
             self.plan_usage_checked_at
                 .insert(provider, std::time::SystemTime::now());
-            if self.active_page == Some(AppPage::Quota) {
+            if self.is_viewing_quota() {
                 changed = true;
                 reload_chart |= self.quota_page.provider == Some(provider)
                     || self.plan_usage_pending.is_empty()

@@ -1,10 +1,10 @@
-import { StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, View } from 'react-native';
 
 import { Radius } from '@/constants/theme';
-import { profileInitials } from '@/lib/daemon-profile';
+import { AppSymbol } from '@/components/app-symbol';
 import { useTheme } from '@/hooks/use-theme';
 
-export function DaemonAvatar({ name, size = 42 }: { name: string; size?: number }) {
+export function DaemonAvatar({ size = 42 }: { size?: number }) {
   const theme = useTheme();
   return (
     <View
@@ -18,9 +18,11 @@ export function DaemonAvatar({ name, size = 42 }: { name: string; size?: number 
           backgroundColor: theme.accentSoft,
         },
       ]}>
-      <Text style={[styles.initials, { color: theme.accent, fontSize: Math.round(size * 0.34) }]}>
-        {profileInitials(name)}
-      </Text>
+      <AppSymbol
+        name={{ ios: 'server.rack', android: 'dns', web: 'dns' }}
+        size={Math.round(size * 0.5)}
+        tintColor={theme.accent}
+      />
     </View>
   );
 }
@@ -29,9 +31,5 @@ const styles = StyleSheet.create({
   avatar: {
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  initials: {
-    fontWeight: '700',
-    letterSpacing: 0.2,
   },
 });

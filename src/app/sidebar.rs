@@ -1512,20 +1512,8 @@ impl Launcher {
             .content()
             .trim()
             .to_owned();
-        let should_update = !title.is_empty()
-            && self
-                .state
-                .sessions
-                .iter()
-                .find(|session| session.id == session_id)
-                .is_some_and(|session| session.title != title);
-        if should_update
-            && self
-                .state
-                .session_mut(session_id)
-                .is_some_and(|session| session.set_title(&title))
-        {
-            self.save();
+        if !title.is_empty() {
+            let _ = self.rename_session(session_id, &title);
         }
         cx.notify();
     }

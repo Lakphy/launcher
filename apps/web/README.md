@@ -1,6 +1,6 @@
 # Launcher Web
 
-Launcher Desktop ships this client. In **Settings → Daemon**, enable daemon
+Launcher Desktop ships this client. In **Settings → launcher-daemon**, enable daemon
 exposure, enter a connection password (at least eight characters), then turn on
 **Enable Web UI**. Open it on this computer or copy the network link to another
 device. The page connects to the same host and port. Select **Remember me** to stay signed in on this browser for 30 days, including
@@ -31,7 +31,7 @@ LAUNCHER_DAEMON_TOKEN=replace-me cargo run -p launcher-daemon --bin launcher-dae
   --allow-origin http://localhost:3001
 ```
 
-Launcher Desktop can expose the daemon it manages from Settings → Daemon, where you
+Launcher Desktop can expose the daemon it manages from Settings → launcher-daemon, where you
 choose the port and exact browser origins and copy the URL/token. A standalone
 daemon requires the explicit `--allow-non-loopback` flag for a non-loopback
 bind. For access outside a private network, put a trusted TLS reverse proxy or

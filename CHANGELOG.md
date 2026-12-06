@@ -18,7 +18,7 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [0.1.4]
 
-- Open the bundled Web UI from Settings → Daemon and connect from a browser with a password. Web access is off by default.
+- Open the bundled Web UI from Settings → launcher-daemon and connect from a browser with a password. Web access is off by default.
 - Remove the built-in skills manager from the desktop and web apps.
 
 ## [0.1.3]
@@ -177,7 +177,7 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [0.1.0]
 
-- Add standalone Launcher daemon and browser client
+- Add standalone `launcher-daemon` and browser client
 - Add Linux support (X11 and Wayland, you need to build from source for now)
 - Answer agent questions directly in the composer
 - Redesign queued follow-ups as composer cards with per-message steering

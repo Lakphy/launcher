@@ -49,6 +49,8 @@ pub mod opencode_session;
 pub mod persistence;
 pub mod pi_session;
 pub mod projectless;
+pub mod provider_config_edit;
+pub mod provider_inspect;
 mod provider_maintenance;
 pub mod settings;
 mod slash_command_catalog;

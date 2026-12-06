@@ -591,7 +591,7 @@ pub fn serve(
 ) -> anyhow::Result<()> {
     listener
         .set_nonblocking(true)
-        .context("could not configure Launcher daemon listener")?;
+        .context("could not configure launcher-daemon listener")?;
     let hub = Arc::new(Hub::default());
     let notify_hub = hub.clone();
     let notify_quota: QuotaNotifier = Arc::new(move |provider| {
@@ -637,13 +637,13 @@ pub fn serve(
                             eprintln!("launcher-daemon connection ended: {error:#}");
                         }
                     })
-                    .context("could not start Launcher daemon connection thread")?;
+                    .context("could not start launcher-daemon connection thread")?;
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(ACCEPT_POLL_INTERVAL);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error).context("Launcher daemon listener failed"),
+            Err(error) => return Err(error).context("launcher-daemon listener failed"),
         }
     }
     backend.shutdown();
@@ -800,12 +800,12 @@ fn handle_connection(
                 reset_streak = reset_streak.saturating_add(1);
                 if reset_streak >= 4 {
                     return Err(tungstenite::Error::Io(error))
-                        .context("Launcher daemon WebSocket failed");
+                        .context("launcher-daemon WebSocket failed");
                 }
                 std::thread::sleep(SOCKET_POLL_INTERVAL);
             }
             Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => break,
-            Err(error) => return Err(error).context("Launcher daemon WebSocket failed"),
+            Err(error) => return Err(error).context("launcher-daemon WebSocket failed"),
         }
     }
     hub.unsubscribe(subscriber_id);
@@ -1033,6 +1033,14 @@ fn handle_request(
         let operation = request.command.operation_name();
         let provider = match &request.command {
             Command::ProbeProvider { provider, .. }
+            | Command::InspectProvider { provider, .. }
+            | Command::ReadProviderSkill { provider, .. }
+            | Command::UpsertProviderSkill { provider, .. }
+            | Command::DeleteProviderSkill { provider, .. }
+            | Command::ReadProviderMcp { provider, .. }
+            | Command::UpsertProviderMcp { provider, .. }
+            | Command::DeleteProviderMcp { provider, .. }
+            | Command::SetProviderMcpEnabled { provider, .. }
             | Command::FetchPlanUsage { provider, .. }
             | Command::LoadQuotaHistory { provider }
             | Command::ListProviderSessions { provider, .. } => Some(provider.id()),
@@ -1044,7 +1052,16 @@ fn handle_request(
         };
         let user_action = matches!(
             request.command,
-            Command::Prompt { .. } | Command::Cancel | Command::Respond { .. } | Command::CloseSession
+            Command::Prompt { .. }
+                | Command::Cancel
+                | Command::Respond { .. }
+                | Command::RenameSession { .. }
+                | Command::UpsertProviderSkill { .. }
+                | Command::DeleteProviderSkill { .. }
+                | Command::UpsertProviderMcp { .. }
+                | Command::DeleteProviderMcp { .. }
+                | Command::SetProviderMcpEnabled { .. }
+                | Command::CloseSession
         );
         let started = std::time::Instant::now();
         let result = backend.handle(request, hub.event_sink(session_id, runtime_id));

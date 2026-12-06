@@ -9,6 +9,8 @@ use super::tokens;
 /// Visual prominence level for a standard clickable button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonVariant {
+    /// High-emphasis primary action button (inverse surface, jitter-free focus).
+    Primary,
     /// Standard bordered macOS secondary push button.
     Secondary,
     /// Borderless quiet action button that reveals a surface wash on hover.
@@ -51,6 +53,7 @@ pub fn button(
     };
 
     let (border_color, bg_color, text_color) = match variant {
+        ButtonVariant::Primary => (gpui::transparent_black(), Some(theme.inverse), theme.on_inverse),
         ButtonVariant::Secondary => (theme.border_strong, Some(theme.surface), theme.text),
         ButtonVariant::Ghost => (gpui::transparent_black(), None, theme.text_secondary),
         ButtonVariant::Destructive => (theme.border_strong, Some(theme.surface), theme.text_secondary),
@@ -74,6 +77,7 @@ pub fn button(
         .line_height(line_height)
         .font_weight(match variant {
             ButtonVariant::Ghost => FontWeight::NORMAL,
+            ButtonVariant::Primary => FontWeight::SEMIBOLD,
             ButtonVariant::Secondary | ButtonVariant::Destructive => FontWeight::MEDIUM,
         })
         .text_color(text_color)
@@ -82,6 +86,9 @@ pub fn button(
         .when(!disabled, |element| {
             let element = element.cursor_pointer();
             match variant {
+                ButtonVariant::Primary => element
+                    .hover(|style| style.opacity(0.9))
+                    .active(|style| style.opacity(0.8)),
                 ButtonVariant::Secondary => element
                     .hover(|style| style.bg(theme.overlay))
                     .active(|style| style.bg(theme.overlay_strong)),

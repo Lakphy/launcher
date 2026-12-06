@@ -55,7 +55,7 @@ export const SETTINGS_PAGES: Array<{
   { id: 'providers', label: 'Providers', labelKey: 'settings.providers', icon: 'bot', keywords: 'providers agents models cli version install detect antigravity agy claude codex cursor opencode amp grok pi omp oh my pi kimi', keywordsKey: 'settings.providers_keywords' },
   { id: 'usage', label: 'Usage', labelKey: 'settings.usage', icon: 'chartColumn', keywords: 'usage tokens cost spend cache daily monthly project model history', keywordsKey: 'settings.usage_keywords' },
   { id: 'quota', label: 'Quota', labelKey: 'settings.quota', icon: 'chartQuota', keywords: 'quota limits balance credits remaining history resets', keywordsKey: 'settings.quota_keywords' },
-  { id: 'daemon', label: 'Daemon', labelKey: 'settings.daemon', icon: 'server', keywords: 'daemon server remote web network connection url token websocket', keywordsKey: 'settings.daemon_keywords' },
+  { id: 'daemon', label: 'launcher-daemon', labelKey: 'settings.daemon', icon: 'server', keywords: 'launcher-daemon server remote web network connection url token websocket', keywordsKey: 'settings.daemon_keywords' },
 ]
 
 export function isSettingsPageId(value: string): value is SettingsPageId {

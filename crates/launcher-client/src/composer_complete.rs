@@ -2,84 +2,14 @@
 
 use std::ops::Range;
 
-pub use launcher_protocol::composer::{CommandScope, FileEntry, SlashCommand};
-use launcher_protocol::model::{ProviderKind, ProviderModelOption, ReportedCommand};
+pub use launcher_protocol::composer::{
+    CommandScope, FILTER_CAP, FILE_INDEX_CAP, FileEntry, SlashCommand, Trigger, TriggerKind,
+    detect_trigger, expand_command_template, localized_command_description,
+    merge_reported_commands, resolved_skill_submission, resolved_submission,
+};
+use launcher_protocol::model::{ProviderKind, ProviderModelOption};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Matcher, Utf32Str};
-
-pub const FILTER_CAP: usize = 64;
-pub const FILE_INDEX_CAP: usize = 50_000;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TriggerKind {
-    Command,
-    File,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Trigger {
-    pub kind: TriggerKind,
-    pub query: String,
-    pub range: Range<usize>,
-}
-
-pub fn detect_trigger(text: &str, cursor: usize) -> Option<Trigger> {
-    let cursor = cursor.min(text.len());
-    if !text.is_char_boundary(cursor) {
-        return None;
-    }
-    let line_start = text[..cursor].rfind('\n').map_or(0, |index| index + 1);
-    let line_prefix = &text[line_start..cursor];
-    if let Some(query) = line_prefix.strip_prefix('/') {
-        if !query.chars().any(char::is_whitespace) {
-            return Some(Trigger {
-                kind: TriggerKind::Command,
-                query: query.to_owned(),
-                range: line_start..cursor,
-            });
-        }
-        return None;
-    }
-    let token_start = text[..cursor]
-        .rfind(char::is_whitespace)
-        .map_or(0, |index| {
-            index + text[index..].chars().next().unwrap().len_utf8()
-        });
-    let token = &text[token_start..cursor];
-    Some(Trigger {
-        kind: TriggerKind::File,
-        query: token.strip_prefix('@')?.to_owned(),
-        range: token_start..cursor,
-    })
-}
-
-pub fn merge_reported_commands(
-    discovered: &[SlashCommand],
-    reported: &[ReportedCommand],
-) -> Vec<SlashCommand> {
-    let mut merged = discovered.to_vec();
-    for report in reported {
-        if let Some(known) = merged
-            .iter_mut()
-            .find(|command| command.name == report.name)
-        {
-            if known.description.is_empty() {
-                known.description = report.description.clone();
-            }
-        } else {
-            merged.push(SlashCommand {
-                name: report.name.clone(),
-                description: report.description.clone(),
-                scope: CommandScope::Builtin,
-                argument_hint: None,
-                template: None,
-            });
-        }
-    }
-    merged
-        .sort_by(|a, b| (a.scope.display_rank(), &a.name).cmp(&(b.scope.display_rank(), &b.name)));
-    merged
-}
 
 /// Build the slash-prefixed text shown for an autocomplete command.
 pub fn command_composer_text(command: &SlashCommand) -> String {
@@ -93,20 +23,23 @@ pub fn is_resume_submission(prompt: &str) -> bool {
     prompt.trim() == "/resume"
 }
 
-/// Whether the submitted text resolves to Codex's native fast-mode command,
-/// which Launcher bridges to the provider's service-tier control. Checking the
-/// resolved entry preserves project/user command precedence when one of them
-/// intentionally owns `/fast`.
+/// Whether the submitted text resolves to a provider's native fast-mode command
+/// (Codex, Amp, or Cursor), which Launcher bridges to the provider's service-tier
+/// control. Checking the resolved entry preserves project/user command precedence
+/// when one of them intentionally owns `/fast`.
 pub fn is_fast_mode_toggle_submission(
     provider: ProviderKind,
     prompt: &str,
     commands: &[SlashCommand],
 ) -> bool {
-    provider == ProviderKind::Codex
-        && prompt.trim() == "/fast"
+    matches!(
+        provider,
+        ProviderKind::Codex | ProviderKind::Amp | ProviderKind::Cursor
+    ) && prompt.trim() == "/fast"
         && commands.iter().any(|command| {
             command.name == "fast"
                 && command.scope == CommandScope::Builtin
+                && command.bridged
                 && command.template.is_none()
         })
 }
@@ -165,6 +98,7 @@ pub fn parse_goal_submission(
     let goal_is_codex_builtin = commands.iter().any(|command| {
         command.name == "goal"
             && command.scope == CommandScope::Builtin
+            && command.bridged
             && command.template.is_none()
     });
     if !goal_is_codex_builtin {
@@ -180,95 +114,89 @@ pub fn parse_goal_submission(
     })
 }
 
-pub fn expand_command_template(template: &str, args: &str) -> String {
-    let positional = args.split_whitespace().collect::<Vec<_>>();
-    let mut expanded = String::with_capacity(template.len() + args.len());
-    let mut consumed_args = false;
-    let mut rest = template;
-    while let Some(index) = rest.find('$') {
-        expanded.push_str(&rest[..index]);
-        let after = &rest[index + 1..];
-        if let Some(tail) = after.strip_prefix("ARGUMENTS") {
-            expanded.push_str(args);
-            consumed_args = true;
-            rest = tail;
-        } else if let Some(tail) = after.strip_prefix('@') {
-            expanded.push_str(args);
-            consumed_args = true;
-            rest = tail;
-        } else if let Some(digit) = after
-            .chars()
-            .next()
-            .and_then(|character| character.to_digit(10))
-            .filter(|digit| (1..=9).contains(digit))
-        {
-            if let Some(argument) = positional.get(digit as usize - 1) {
-                expanded.push_str(argument);
-            }
-            consumed_args = true;
-            rest = &after[1..];
-        } else {
-            expanded.push('$');
-            rest = after;
-        }
-    }
-    expanded.push_str(rest);
-    if !consumed_args && !args.is_empty() {
-        expanded.push_str("\n\n");
-        expanded.push_str(args);
-    }
-    expanded
+/// Built-in Launcher workspace/session slash commands executed locally in the app.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LauncherSlashCommand {
+    New,
+    Clear,
+    Model,
+    Mode(Option<String>),
+    Effort(Option<String>),
+    Fork,
+    Rewind(Option<String>),
+    Rename(String),
+    Diff,
+    Files,
+    Terminal,
+    Commit,
+    Branch,
+    Usage,
+    Quota,
+    Skills,
+    Mcp,
+    Settings,
 }
 
-/// Resolve composer text into the exact prompt expected by the provider.
+/// Parse a composer submission into a Launcher-handled slash command (either a
+/// `CommandScope::Launcher` workspace command or a `CommandScope::Builtin`
+/// entry marked `bridged: true`).
 ///
-/// Template commands expand to their body. Skills keep a slash in the
-/// composer and transcript, then resolve to each provider's native syntax at
-/// the transport boundary.
-pub fn resolved_submission(
-    provider: ProviderKind,
+/// Provider-native commands (`Builtin` with `bridged: false`), Project, User,
+/// and Skill entries always take precedence and are never intercepted here.
+///
+/// When `from_autocomplete` is `true`, argument-taking commands (`mode`,
+/// `effort`, `rewind`, `rename`, `name`) return `None` so accepting the popup
+/// row inserts `/cmd ` into the composer instead of firing prematurely.
+pub fn parse_launcher_slash_command(
     prompt: &str,
     commands: &[SlashCommand],
-) -> Option<String> {
-    if let Some(skill) = resolved_skill_submission(provider, prompt, commands) {
-        return Some(skill);
-    }
-    let invocation = prompt.strip_prefix('/')?;
+    from_autocomplete: bool,
+) -> Option<LauncherSlashCommand> {
+    let invocation = prompt.trim().strip_prefix('/')?;
     let (name, args) = invocation
         .split_once(char::is_whitespace)
         .map_or((invocation, ""), |(name, args)| (name, args.trim()));
-    let command = commands.iter().find(|command| command.name == name)?;
-    let template = command.template.as_deref()?;
-    Some(expand_command_template(template, args))
-}
-
-/// Resolve only provider-native skill syntax, without expanding templates.
-pub fn resolved_skill_submission(
-    provider: ProviderKind,
-    prompt: &str,
-    commands: &[SlashCommand],
-) -> Option<String> {
-    if !matches!(
-        provider,
-        ProviderKind::Codex | ProviderKind::Fx | ProviderKind::Pi | ProviderKind::OhMyPi
-    ) {
+    if name.is_empty() {
         return None;
     }
-    let invocation = prompt.strip_prefix('/')?;
-    let name = invocation
-        .split_once(char::is_whitespace)
-        .map_or(invocation, |(name, _)| name);
-    if !commands
-        .iter()
-        .any(|command| command.name == name && command.scope == CommandScope::Skill)
-    {
+    let handled_locally = commands.iter().any(|command| {
+        command.name == name
+            && command.template.is_none()
+            && (command.scope == CommandScope::Launcher
+                || (command.scope == CommandScope::Builtin && command.bridged))
+    });
+    if !handled_locally {
         return None;
     }
-    Some(match provider {
-        ProviderKind::Codex | ProviderKind::Fx => format!("${invocation}"),
-        ProviderKind::Pi | ProviderKind::OhMyPi => format!("/skill:{invocation}"),
-        _ => unreachable!("non-native skill providers returned above"),
-    })
+    match name {
+        "new" if args.is_empty() => Some(LauncherSlashCommand::New),
+        "clear" if args.is_empty() => Some(LauncherSlashCommand::Clear),
+        "model" if args.is_empty() => Some(LauncherSlashCommand::Model),
+        "fork" if args.is_empty() => Some(LauncherSlashCommand::Fork),
+        "diff" if args.is_empty() => Some(LauncherSlashCommand::Diff),
+        "files" if args.is_empty() => Some(LauncherSlashCommand::Files),
+        "terminal" if args.is_empty() => Some(LauncherSlashCommand::Terminal),
+        "commit" if args.is_empty() => Some(LauncherSlashCommand::Commit),
+        "branch" if args.is_empty() => Some(LauncherSlashCommand::Branch),
+        "usage" if args.is_empty() => Some(LauncherSlashCommand::Usage),
+        "quota" if args.is_empty() => Some(LauncherSlashCommand::Quota),
+        "skills" if args.is_empty() => Some(LauncherSlashCommand::Skills),
+        "mcp" if args.is_empty() => Some(LauncherSlashCommand::Mcp),
+        "settings" if args.is_empty() => Some(LauncherSlashCommand::Settings),
+        "mode" if !from_autocomplete => Some(LauncherSlashCommand::Mode(
+            (!args.is_empty()).then(|| args.to_owned()),
+        )),
+        "effort" if !from_autocomplete => Some(LauncherSlashCommand::Effort(
+            (!args.is_empty()).then(|| args.to_owned()),
+        )),
+        "rewind" if !from_autocomplete => Some(LauncherSlashCommand::Rewind(
+            (!args.is_empty()).then(|| args.to_owned()),
+        )),
+        "rename" | "name" if !from_autocomplete => {
+            Some(LauncherSlashCommand::Rename(args.to_owned()))
+        }
+        _ => None,
+    }
 }
 
 pub fn matcher() -> Matcher {
@@ -375,6 +303,7 @@ pub fn highlight_byte_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use launcher_protocol::model::ReportedCommand;
 
     #[test]
     fn merged_command_picker_puts_builtins_first_and_skills_last() {
@@ -409,7 +338,7 @@ mod tests {
 
     #[test]
     fn fast_toggle_is_codex_only_and_respects_command_overrides() {
-        let builtin = command("fast", CommandScope::Builtin);
+        let builtin = bridged_command("fast");
         assert!(is_fast_mode_toggle_submission(
             ProviderKind::Codex,
             "/fast ",
@@ -429,6 +358,12 @@ mod tests {
             ProviderKind::Codex,
             "/fast",
             &[command("fast", CommandScope::Project)],
+        ));
+        // Native non-bridged `/fast` passes through to the provider instead of toggling locally.
+        assert!(!is_fast_mode_toggle_submission(
+            ProviderKind::Cursor,
+            "/fast",
+            &[command("fast", CommandScope::Builtin)],
         ));
     }
 
@@ -522,12 +457,26 @@ mod tests {
             scope,
             argument_hint: None,
             template: None,
+            bridged: false,
+            description_key: None,
+        }
+    }
+
+    fn bridged_command(name: &str) -> SlashCommand {
+        SlashCommand {
+            name: name.into(),
+            description: String::new(),
+            scope: CommandScope::Builtin,
+            argument_hint: None,
+            template: None,
+            bridged: true,
+            description_key: None,
         }
     }
 
     #[test]
     fn goal_submissions_parse_into_their_intent() {
-        let builtin = command("goal", CommandScope::Builtin);
+        let builtin = bridged_command("goal");
         let commands = std::slice::from_ref(&builtin);
         let parse = |prompt: &str| parse_goal_submission(ProviderKind::Codex, prompt, commands);
 
@@ -547,7 +496,7 @@ mod tests {
 
     #[test]
     fn goal_command_is_codex_only_and_respects_overrides() {
-        let builtin = command("goal", CommandScope::Builtin);
+        let builtin = bridged_command("goal");
         assert_eq!(
             parse_goal_submission(
                 ProviderKind::Claude,
@@ -563,5 +512,205 @@ mod tests {
             parse_goal_submission(ProviderKind::Codex, "/goal", std::slice::from_ref(&project)),
             None
         );
+    }
+
+    #[test]
+    fn fast_toggle_also_works_for_amp_and_cursor() {
+        let builtin = bridged_command("fast");
+        for provider in [ProviderKind::Amp, ProviderKind::Cursor] {
+            assert!(is_fast_mode_toggle_submission(
+                provider,
+                "/fast",
+                std::slice::from_ref(&builtin),
+            ));
+        }
+    }
+
+    #[test]
+    fn launcher_slash_commands_parse_and_respect_overrides_and_autocomplete() {
+        let commands = vec![
+            bridged_command("new"),
+            command("clear", CommandScope::Builtin),
+            bridged_command("mode"),
+            bridged_command("effort"),
+            bridged_command("rename"),
+            bridged_command("name"),
+            bridged_command("rewind"),
+            bridged_command("diff"),
+            bridged_command("mcp"),
+            command("files", CommandScope::Launcher),
+        ];
+
+        // Zero-arg commands execute both on autocomplete and explicit submit.
+        assert_eq!(
+            parse_launcher_slash_command("/new ", &commands, true),
+            Some(LauncherSlashCommand::New)
+        );
+        assert_eq!(
+            parse_launcher_slash_command("/diff", &commands, false),
+            Some(LauncherSlashCommand::Diff)
+        );
+        assert_eq!(
+            parse_launcher_slash_command("/files", &commands, true),
+            Some(LauncherSlashCommand::Files)
+        );
+        assert_eq!(
+            parse_launcher_slash_command("/new extra", &commands, false),
+            None
+        );
+
+        // Provider-native Builtin `/clear` (bridged == false) is not intercepted.
+        assert_eq!(
+            parse_launcher_slash_command("/clear", &commands, false),
+            None
+        );
+
+        // Argument-taking commands wait for submit instead of firing on autocomplete.
+        assert_eq!(
+            parse_launcher_slash_command("/mode ", &commands, true),
+            None
+        );
+        assert_eq!(
+            parse_launcher_slash_command("/mode", &commands, false),
+            Some(LauncherSlashCommand::Mode(None))
+        );
+        assert_eq!(
+            parse_launcher_slash_command("/mode auto", &commands, false),
+            Some(LauncherSlashCommand::Mode(Some("auto".into())))
+        );
+        assert_eq!(
+            parse_launcher_slash_command("/effort high", &commands, false),
+            Some(LauncherSlashCommand::Effort(Some("high".into())))
+        );
+        assert_eq!(
+            parse_launcher_slash_command("/rename Fix auth bug", &commands, false),
+            Some(LauncherSlashCommand::Rename("Fix auth bug".into()))
+        );
+        assert_eq!(
+            parse_launcher_slash_command("/name Pi session", &commands, false),
+            Some(LauncherSlashCommand::Rename("Pi session".into()))
+        );
+        assert_eq!(
+            parse_launcher_slash_command("/rewind 2", &commands, false),
+            Some(LauncherSlashCommand::Rewind(Some("2".into())))
+        );
+    }
+
+    #[test]
+    fn reported_live_commands_upgrade_non_reserved_launcher_fallbacks() {
+        let mut clear = bridged_command("clear");
+        clear.argument_hint = Some("[stale]".into());
+        clear.description = "Stale bridged copy".into();
+        clear.description_key = Some("commands.clear_description".into());
+        let discovered = vec![
+            command("resume", CommandScope::Launcher),
+            command("model", CommandScope::Launcher),
+            clear,
+        ];
+        let reported = vec![
+            ReportedCommand {
+                name: "resume".into(),
+                description: "Provider resume".into(),
+            },
+            ReportedCommand {
+                name: "model".into(),
+                description: "Provider model".into(),
+            },
+            ReportedCommand {
+                name: "clear".into(),
+                description: "Provider clear".into(),
+            },
+        ];
+
+        let merged = merge_reported_commands(&discovered, &reported);
+        let find = |name: &str| merged.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(find("resume").scope, CommandScope::Launcher);
+        assert_eq!(find("model").scope, CommandScope::Launcher);
+        assert_eq!(find("clear").scope, CommandScope::Builtin);
+        assert!(!find("clear").bridged);
+        assert_eq!(find("clear").description, "Provider clear");
+        assert_eq!(find("clear").argument_hint, None);
+        assert_eq!(find("clear").description_key, None);
+    }
+
+    #[test]
+    fn localized_description_uses_description_key_regardless_of_daemon_locale() {
+        let mut cmd = command("compact", CommandScope::Builtin);
+        cmd.description = "压缩对话历史以释放上下文".into();
+        cmd.description_key = Some("commands.compact_description".into());
+        assert_eq!(
+            localized_command_description(&cmd),
+            launcher_protocol::i18n::translate("commands.compact_description")
+        );
+    }
+
+    #[test]
+    fn file_filter_ranks_and_caps_matches() {
+        let files = vec![
+            FileEntry {
+                path: "src/".into(),
+                is_dir: true,
+            },
+            FileEntry {
+                path: "src/app.rs".into(),
+                is_dir: false,
+            },
+            FileEntry {
+                path: "docs/appendix.md".into(),
+                is_dir: false,
+            },
+            FileEntry {
+                path: "README.md".into(),
+                is_dir: false,
+            },
+        ];
+        let mut matcher = matcher();
+        let matched = filter_files(&files, "app", &mut matcher);
+        let app = matched
+            .iter()
+            .find(|scored| scored.item.path == "src/app.rs")
+            .expect("src/app.rs must match");
+        assert_eq!(app.positions, vec![4, 5, 6]);
+        assert!(matched.iter().all(|scored| scored.item.path != "README.md"));
+
+        let all = filter_files(&files, "", &mut matcher);
+        assert_eq!(all[0].item.path, "src/");
+        assert!(all[0].positions.is_empty());
+        assert_eq!(all.len(), 4);
+    }
+
+    #[test]
+    fn command_filter_matches_names() {
+        let commands = vec![SlashCommand {
+            name: "security-review".into(),
+            description: "Review security".into(),
+            scope: CommandScope::Builtin,
+            argument_hint: None,
+            template: None,
+            bridged: false,
+            description_key: None,
+        }];
+        let mut matcher = matcher();
+        let matched = filter_commands(&commands, "sec", &mut matcher);
+        assert_eq!(matched[0].item.name, "security-review");
+        assert_eq!(matched[0].positions, vec![0, 1, 2]);
+        assert_eq!(
+            filter_commands(&commands, "", &mut matcher).len(),
+            commands.len()
+        );
+    }
+
+    #[test]
+    fn highlight_ranges_merge_and_respect_segment_offsets() {
+        let positions = vec![4, 5, 6, 8];
+        assert_eq!(
+            highlight_byte_ranges("app.rs", &positions, 4),
+            vec![0..3, 4..5]
+        );
+        assert_eq!(
+            highlight_byte_ranges("src", &positions, 0),
+            Vec::<Range<usize>>::new()
+        );
+        assert_eq!(highlight_byte_ranges("é.rs", &[0, 1], 0), vec![0..3]);
     }
 }

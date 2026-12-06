@@ -312,6 +312,10 @@ impl ContextMenuHandle {
 
     /// Opens a context menu from its trigger instead of a pointer event. The
     /// card begins just under the row, avoiding an overlap with its focus ring.
+    pub fn has_trigger_bounds(&self) -> bool {
+        self.trigger_bounds.get().is_some()
+    }
+
     pub fn open_context_menu(&self, window: &mut Window, cx: &mut App) {
         let position = self
             .trigger_bounds
@@ -768,6 +772,30 @@ where
     )
 }
 
+/// Open a [`popover`] anchored to its trigger's last recorded bounds, without
+/// closing it if it is already open.
+///
+/// Returns `false` if the trigger has not drawn yet (no bounds recorded).
+pub fn open_popover(
+    handle: &ContextMenuHandle,
+    align: MenuAlign,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    if handle.is_open() {
+        return true;
+    }
+    let Some(anchor) = handle
+        .trigger_bounds
+        .get()
+        .map(|bounds| align.anchor_point(bounds, px(TRIGGER_GAP)))
+    else {
+        return false;
+    };
+    open_menu(handle, anchor, SurfaceFocus::Content, true, window, cx);
+    true
+}
+
 /// Toggle a [`popover`] as if its trigger were clicked, for keyboard shortcuts.
 ///
 /// Anchors to the trigger's last recorded bounds, so it no-ops until the
@@ -784,14 +812,7 @@ pub fn toggle_popover(
         window.refresh();
         return;
     }
-    let Some(anchor) = handle
-        .trigger_bounds
-        .get()
-        .map(|bounds| align.anchor_point(bounds, px(TRIGGER_GAP)))
-    else {
-        return;
-    };
-    open_menu(handle, anchor, SurfaceFocus::Content, true, window, cx);
+    let _ = open_popover(handle, align, window, cx);
 }
 
 /// The shared half of both dropdown surfaces: a trigger that records its bounds

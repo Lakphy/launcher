@@ -46,7 +46,10 @@ export function useComposerPicker({ text, onChangeText, provider, root, reported
   };
   const catalog = useQuery({ ...commandOptions, enabled: enabled && visible && Boolean(settings.data) && kind === 'command' });
   const discovered = catalog.data ?? NO_COMMANDS;
-  const commands = useMemo(() => mergeComposerCommands(discovered, reported), [discovered, reported]);
+  const commands = useMemo(
+    () => mergeComposerCommands(discovered, reported, provider ?? undefined),
+    [discovered, reported, provider],
+  );
   const files = useQuery({
     queryKey: daemonKeys.composerFiles(profileId, root),
     queryFn: () => listComposerFiles(daemon.client!, root!),
@@ -102,7 +105,7 @@ export function useComposerPicker({ text, onChangeText, provider, root, reported
         queryKey: daemonKeys.composerCommands(profileId, provider, root, override),
         queryFn: () => discoverComposerCommands(daemon.client!, provider!, root!, override),
       });
-      return mergeComposerCommands(discoveredCommands, reported);
+      return mergeComposerCommands(discoveredCommands, reported, provider ?? undefined);
     },
     inputProps: {
       inputRef: setInputRef,

@@ -1,14 +1,11 @@
-const DAEMON_DISCONNECT_MESSAGES = new Set([
-  'Launcher daemon disconnected',
-  'Launcher daemon is disconnected',
-  'Launcher client disconnected',
-]);
-
 /** Connection loss is owned by the global reconnect banner. It must not
  * survive as a task-level error once that connection has recovered. */
 export function isDaemonDisconnectError(cause: unknown): boolean {
   const message = cause instanceof Error ? cause.message : cause;
-  return typeof message === 'string' && DAEMON_DISCONNECT_MESSAGES.has(message.trim());
+  if (typeof message !== 'string') return false;
+  const reason = message.trim();
+  // Older peers used a space in the service name.
+  return reason === 'Launcher client disconnected' || /^launcher[ -]daemon (?:is )?disconnected$/i.test(reason);
 }
 
 /** Drops only stale transport errors and preserves the input reference when

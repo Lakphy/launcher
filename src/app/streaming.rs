@@ -281,15 +281,24 @@ impl Launcher {
                 }
             }
             DriverEvent::AvailableCommands(names) => {
+                let first_report = self.available_commands_received.insert(session_id);
                 if let Some(session) = self
                     .state
                     .session_mut(session_id)
-                    .filter(|session| session.available_commands != names)
+                    .filter(|session| first_report || session.available_commands != names)
                 {
-                    session.available_commands = names;
+                    let provider = session.provider;
+                    let project_id = session.project_id;
+                    session.available_commands = names.clone();
+                    self.record_provider_reported_commands(provider, Some(project_id), &names);
                     // The drain has no `Context`; the frame loop rebuilds the
-                    // drawn index when it sees this.
-                    self.composer_sources_stale = true;
+                    // drawn index when it sees this. Only mark stale if the
+                    // active session or composer provider could be affected.
+                    if self.state.selected_session == Some(session_id)
+                        || provider == self.active_composer_provider()
+                    {
+                        self.composer_sources_stale = true;
+                    }
                 }
             }
             DriverEvent::PromptSubmitted {

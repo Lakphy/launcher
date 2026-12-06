@@ -74,13 +74,13 @@ settings.general: 通用
 settings.appearance: 外观
 settings.providers: 服务商
 settings.usage: 用量
-settings.daemon: 守护进程
+settings.daemon: launcher-daemon
 settings.computer_use: 电脑操作
 settings.general_keywords: 通用 本地 项目 对话 更新 自动 版本 数学 公式 表达式 math latex
 settings.appearance_keywords: 外观 主题 系统 浅色 深色 语言 英语 中文 简体 字号 字体 大小 编辑器
 settings.providers_keywords: 服务商 智能体 模型 命令行 版本 安装 检测 antigravity agy claude codex cursor opencode amp grok pi
 settings.usage_keywords: 用量 令牌 费用 支出 缓存 每日 图表 模型 明细 历史 antigravity agy claude codex
-settings.daemon_keywords: 守护进程 服务 远程 网页 网络 暴露 来源 令牌 端口 websocket
+settings.daemon_keywords: launcher-daemon 守护进程 服务 远程 网页 网络 暴露 来源 令牌 端口 settings preferences server remote web network origin token port websocket
 settings.computer_use_keywords: 电脑操作 屏幕录制 辅助功能 应用 控制 codex
 settings.back: 返回
 settings.search: 搜索设置
@@ -137,8 +137,8 @@ daemon.settings_applied: 守护进程访问设置已更新
 daemon.restart_failed: 无法重启守护进程：%{error}
 daemon.url_copied: 已复制 WebSocket 地址
 daemon.token_copied: 已复制守护进程令牌
-web.connect_title: 连接 Launcher 守护进程
-web.connect_description: 输入桌面应用“设置 → 守护进程”中显示的远程监听地址和令牌。
+web.connect_title: 连接 launcher-daemon
+web.connect_description: 输入桌面应用“设置 → launcher-daemon”中显示的远程监听地址和令牌。
 web.token_placeholder: 守护进程访问令牌
 web.remember_me: 记住我
 web.remember_login_hint: 在此浏览器保持登录 30 天。
@@ -522,8 +522,41 @@ command_scope.launcher: launcher
 commands.fast_description: 切换快速模式
 commands.fast_enabled: 已启用快速模式
 commands.fast_disabled: 已关闭快速模式
+commands.fast_unavailable: 当前模型不支持快速模式
 commands.goal_description: 为此任务设定一个持续追求的目标
 commands.resume_description: 恢复终端智能体会话
+commands.compact_description: 压缩对话历史以释放上下文窗口
+commands.stats_description: 查看当前 Pi 会话的 Token 与费用统计
+commands.review_description: 审查未提交变更、分支、提交或自定义范围
+commands.model_description: 切换服务商或模型
+commands.new_description: 新建任务会话
+commands.clear_description: 开启新会话以清空当前对话
+commands.mode_description: 循环切换或设置访问权限模式（ask / edits / auto / full）
+commands.effort_description: 循环切换或设置当前模型的推理强度
+commands.rename_description: 重命名当前会话
+commands.diff_description: 打开 Git 变更视图
+commands.files_description: 打开工作区文件浏览器
+commands.terminal_description: 打开或聚焦集成终端
+commands.commit_description: 打开 Git 提交弹窗
+commands.branch_description: 打开 Git 分支选择器
+commands.usage_description: 查看用量统计
+commands.quota_description: 查看当前服务商额度与限速
+commands.skills_description: 查看当前服务商识别到的技能
+commands.mcp_description: 查看当前服务商配置的 MCP 服务器
+commands.settings_description: 打开当前服务商设置页
+commands.fork_description: 从最新一条回复分叉出新会话
+commands.rewind_description: 回退并重新编辑之前的对话轮次
+commands.mode_switched: 访问模式已切换为 %{mode}
+commands.invalid_mode: 未知访问模式「%{value}」（可选 ask、edits、auto 或 full）
+commands.effort_switched: 推理强度已切换为 %{effort}
+commands.effort_unavailable: 当前模型不提供推理强度选项
+commands.invalid_effort: 未知推理强度「%{value}」（可选：%{options}）
+commands.nothing_to_fork: 当前还没有可分叉的对话轮次
+commands.nothing_to_rewind: 当前没有可回退的对话轮次
+commands.invalid_rewind: 无效的回退轮次「%{value}」（请输入正整数）
+commands.rename_usage: 用法：/rename <新标题>
+commands.renamed: 会话已重命名为「%{title}」
+commands.branch_unavailable: 当前工作区不可切换 Git 分支
 goal.title: 目标
 goal.objective_placeholder: 这个任务应该持续朝什么方向努力？
 goal.set: 设定目标
@@ -635,7 +668,7 @@ errors.task_already_forking: 此任务正在派生
 errors.task_already_rewinding: 此任务正在回退
 errors.no_live_runtime: 此任务没有正在运行的智能体
 errors.unexpected_daemon_response: "预期守护进程返回 %{expected}，实际收到 %{actual}"
-errors.daemon_disconnected: Launcher 守护进程未连接
+errors.daemon_disconnected: launcher-daemon未连接
 errors.path_outside_workspace: 此路径位于守护进程主机上的当前工作区之外
 errors.rename_task: "无法重命名任务：%{error}"
 errors.remove_task: "无法移除任务：%{error}"
@@ -1085,3 +1118,134 @@ quota.cli_failed: "无法通过 %{provider} usage 获取额度，请检查 CLI �
 quota.agy_version: 查询额度需要 Antigravity CLI 1.1.11 或更高版本。
 quota.agy_failed: Antigravity 未能读取账号额度，请检查 CLI 登录状态。
 quota.refreshing: 查询中…
+
+provider_page.section_general: 通用
+provider_page.section_models: 模型
+provider_page.section_modes: 模式
+provider_page.section_commands: 内置指令
+provider_page.section_usage: 用量
+provider_page.section_quota: 额度
+provider_page.section_skills: 技能
+provider_page.section_mcp: MCP
+provider_page.filter_placeholder: 搜索筛选…
+provider_page.status_installed: 已安装
+provider_page.status_not_installed: 未安装
+provider_page.status_disabled: 已禁用
+provider_page.toggle_enabled: 已启用
+provider_page.toggle_disabled: 已停用
+provider_page.general_subtitle: "配置 %{provider} 的可执行文件路径、版本更新与平台能力。"
+provider_page.installation_title: 安装与版本
+provider_page.cli_command_hint: "命令行工具：%{command}"
+provider_page.redetect: 重新检测
+provider_page.update_cli: 更新 CLI
+provider_page.version_label: 当前版本
+provider_page.resolved_path_label: 可执行文件路径
+provider_page.reveal_in_finder: 在访达中显示
+provider_page.capabilities_title: 平台能力与环境
+provider_page.config_dir_label: 配置目录
+provider_page.cap_model_discovery: 动态模型发现
+provider_page.cap_fork: 会话派生
+provider_page.cap_rollback: 对话回退
+provider_page.cap_usage_history: 用量历史统计
+provider_page.cap_quota: 额度监控
+provider_page.cap_mcp: MCP 服务器
+provider_page.cap_computer_use: 电脑操作
+provider_page.models_subtitle: "%{provider} 当前可用 %{count} 个模型，点亮星标可置顶到模型选择器。"
+provider_page.modes_subtitle: Amp 可用的执行模式与服务层级。
+provider_page.agent_presets_title: 智能体预设
+provider_page.default_badge: 默认
+provider_page.reasoning_label: 推理强度
+provider_page.favorite_model: 收藏模型
+provider_page.unfavorite_model: 取消收藏
+provider_page.no_models: 尚未发现可用模型
+provider_page.no_models_hint: 请刷新模型列表，或检查命令行工具是否已安装并完成登录。
+provider_page.no_filter_matches: 没有匹配项
+provider_page.no_filter_matches_hint: 请尝试其他关键词或清空筛选条件。
+provider_page.commands_subtitle: 已接入 Launcher 输入框的 Slash 指令（输入 / 即可触发补全与执行）。
+provider_page.commands_session_scoped_note: "%{provider} 会在会话建立后上报其原生内置指令；开启或恢复一次会话后即可查看完整指令列表。"
+provider_page.cmd_mode_launcher: Launcher 内置
+provider_page.cmd_mode_bridged: 已接入 Launcher
+provider_page.cmd_mode_native: 平台原生
+provider_page.cmd_mode_template: 模板展开
+provider_page.use_command: 填入输入框
+provider_page.insert_in_composer: 插入到聊天输入框
+provider_page.no_commands: 未找到指令
+provider_page.command_dirs_title: 指令加载目录
+provider_page.usage_subtitle: "扫描 %{provider} 本地对话记录统计的历史令牌与估算费用。"
+provider_page.usage_unsupported: 暂不支持用量统计
+provider_page.usage_unsupported_hint: Launcher 暂未接入此服务商的本地对话记录扫描。
+provider_page.open_full_usage: 完整用量面板
+provider_page.active_days_label: 活跃天数
+provider_page.quota_subtitle: "%{provider} 的账号实时限额、余额与历史趋势。"
+provider_page.open_full_quota: 完整额度面板
+provider_page.skills_subtitle: "%{provider} 平台自身识别到的技能，也可在 Launcher 输入框中通过 / 直接调用。"
+provider_page.no_skills: 未检测到技能
+provider_page.no_skills_hint: 在下方技能目录中放置包含 SKILL.md 的文件夹后点击刷新即可识别。
+provider_page.skill_dirs_title: 技能扫描目录
+provider_page.source_plugin: 插件
+provider_page.source_cross_tool: 跨工具标准
+provider_page.source_cli: CLI 上报
+provider_page.mcp_subtitle: "%{provider} 平台已配置并识别的 MCP 服务器。"
+provider_page.no_mcp_servers: 尚未配置 MCP 服务器
+provider_page.no_mcp_servers_hint: "可在 %{provider} 配置文件或命令行中添加 MCP 服务器后点击刷新。"
+provider_page.mcp_config_files_title: MCP 配置文件路径
+provider_page.source_label: "来源：%{source}"
+provider_page.sidebar_disabled: 已停用
+provider_page.sidebar_not_installed: 未安装
+common.edit: 编辑
+common.delete: 删除
+common.save: 保存
+common.saving: 保存中…
+common.loading: 加载中…
+provider_page.new_skill: 新建技能
+provider_page.edit_skill: 编辑技能
+provider_page.add_mcp: 添加 MCP
+provider_page.edit_mcp: 编辑 MCP 服务器
+provider_page.confirm_delete: 确认删除
+provider_page.read_only: 只读
+provider_page.scope_user: 用户全局
+provider_page.scope_project: 当前项目
+provider_page.field_scope: 作用域
+provider_page.field_skill_name: 技能名称（标识）
+provider_page.field_skill_description: 简介描述
+provider_page.field_skill_body: 提示词正文（SKILL.md）
+provider_page.skill_name_placeholder: 例如 deploy-check
+provider_page.skill_description_placeholder: 简短描述用途，会显示在 / 补全列表中
+provider_page.skill_body_placeholder: 编写该技能的 Markdown 指令正文…
+provider_page.field_mcp_name: 服务器名称
+provider_page.field_mcp_transport: 传输方式
+provider_page.field_mcp_command: 启动命令
+provider_page.field_mcp_args: 命令参数
+provider_page.field_mcp_env: 环境变量（可选）
+provider_page.field_mcp_url: 服务端点 URL
+provider_page.field_mcp_headers: HTTP 请求头（可选）
+provider_page.mcp_name_placeholder: 例如 context7
+provider_page.mcp_command_placeholder: 例如 npx 或 uvx
+provider_page.mcp_args_placeholder: 例如 -y @upstash/context7-mcp
+provider_page.mcp_env_placeholder: 每行一个 KEY=VALUE
+provider_page.mcp_url_placeholder: "https://example.com/mcp"
+provider_page.mcp_headers_placeholder: "每行一个 Key: Value 或 KEY=VALUE"
+provider_page.validation_skill_name_required: 请输入技能名称。
+provider_page.validation_mcp_name_required: 请输入 MCP 服务器名称。
+provider_page.validation_mcp_command_required: 请输入 stdio 模式的启动命令。
+provider_page.validation_mcp_url_required: 请输入有效的 http:// 或 https:// 端点地址。
+provider_page.skill_created: "已创建技能「%{name}」"
+provider_page.skill_updated: "已更新技能「%{name}」"
+provider_page.skill_deleted: "已删除技能「%{name}」"
+provider_page.mcp_created: "已添加 MCP 服务器「%{name}」"
+provider_page.mcp_updated: "已更新 MCP 服务器「%{name}」"
+provider_page.mcp_deleted: "已删除 MCP 服务器「%{name}」"
+provider_page.inspection_failed: 加载服务商信息失败
+provider_page.retry: 重试
+provider_page.editor_load_failed: 无法加载该配置项进行编辑
+provider_page.usage_load_failed: 加载用量历史失败
+activity.review: 代码审查
+activity.review_with_scope: "代码审查：%{scope}"
+pi_stats.title: Pi 会话统计
+pi_stats.messages: "消息：用户 %{user} 条，助手 %{assistant} 条（%{tools} 次工具调用）"
+pi_stats.tokens: "Token：总计 %{total}（输入 %{input}，输出 %{output}，缓存读取 %{cache_read}，缓存写入 %{cache_write}）"
+pi_stats.cost: "费用：$%{cost}"
+pi_stats.unavailable: 当前 Pi 会话暂不可用统计数据。
+commands.commit_in_progress: 当前已有 Git 提交正在进行中
+commands.rename_unchanged: "会话标题已经是「%{title}」"
+commands.no_active_session: 当前没有可操作的会话

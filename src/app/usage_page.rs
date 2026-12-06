@@ -54,6 +54,11 @@ impl Launcher {
         // Secrets are revealed only for the current visit to the page. This
         // also masks the token again when the Daemon row is reselected.
         self.daemon_token_revealed = false;
+        self.pending_window_command = None;
+        let previous_page = self.active_page;
+        if previous_page != Some(page) {
+            self.provider_page.reset_transient_state();
+        }
         self.active_page = Some(page);
         // Each page starts at its own top; a scroll position carried over
         // from the previous page would land mid-content.
@@ -65,6 +70,11 @@ impl Launcher {
             self.open_quota_history(cx);
             self.maybe_refresh_plan_usage(cx);
         }
+        if let AppPage::Provider(kind) = page
+            && previous_page != Some(page)
+        {
+            self.enter_provider_page(kind, cx);
+        }
         cx.notify();
     }
 
@@ -72,6 +82,9 @@ impl Launcher {
     /// covers a year of calendar months; the daily and project views share
     /// the trailing-days selector.
     fn effective_usage_window(&self) -> UsageWindow {
+        if matches!(self.active_page, Some(AppPage::Provider(_))) {
+            return self.usage_window;
+        }
         match self.usage_view {
             UsageViewMode::Monthly => MONTHLY_WINDOW,
             UsageViewMode::Daily | UsageViewMode::Projects => self.usage_window,
@@ -140,7 +153,10 @@ impl Launcher {
                         this.usage_history_scanned_at = Some(Instant::now());
                         this.usage_history = Some(history);
                     }
-                    Err(error) => this.show_toast(error.to_string()),
+                    Err(error) => {
+                        launcher_diagnostics::failed("usage.load_failed", error.root_cause());
+                        this.show_toast(error.to_string());
+                    }
                 }
                 cx.notify();
             });
@@ -149,7 +165,7 @@ impl Launcher {
         cx.notify();
     }
 
-    fn set_usage_window(&mut self, window: UsageWindow, cx: &mut Context<Self>) {
+    pub(super) fn set_usage_window(&mut self, window: UsageWindow, cx: &mut Context<Self>) {
         if self.usage_window == window {
             return;
         }
@@ -1999,7 +2015,7 @@ fn rank_by_cost(history: &UsageHistory) -> bool {
     history.cost_usd > 0.0
 }
 
-fn usage_provider_color(theme: &Theme, provider: ProviderKind) -> Hsla {
+pub(super) fn usage_provider_color(theme: &Theme, provider: ProviderKind) -> Hsla {
     match provider {
         ProviderKind::Claude => theme.text,
         ProviderKind::Antigravity => theme.text_tertiary,
@@ -2709,17 +2725,17 @@ fn group_thousands(number: &str) -> String {
     }
 }
 
-fn format_usd(value: f64) -> String {
+pub(super) fn format_usd(value: f64) -> String {
     format!("${}", group_thousands(&format!("{:.2}", value.max(0.0))))
 }
 
-fn format_count(value: u64) -> String {
+pub(super) fn format_count(value: u64) -> String {
     group_thousands(&value.to_string())
 }
 
 /// Compacts a token count to three significant figures with a unit suffix, so
 /// columns of numbers line up at a glance (`19.9B`, `76.7M`, `804K`).
-fn format_tokens_compact(value: f64) -> String {
+pub(super) fn format_tokens_compact(value: f64) -> String {
     let abs = value.abs();
     let (scaled, suffix) = if abs >= 1e12 {
         (value / 1e12, "T")
@@ -2749,7 +2765,7 @@ fn format_tokens_compact(value: f64) -> String {
     format!("{text}{suffix}")
 }
 
-fn format_percent(share: f64) -> String {
+pub(super) fn format_percent(share: f64) -> String {
     format!("{:.1}%", share * 100.0)
 }
 
@@ -2763,7 +2779,7 @@ fn usage_project_path(path: &Path, home: Option<&Path>) -> String {
 }
 
 /// `2026-08-07` → `Aug 7`.
-fn format_day_short(day: NaiveDate) -> String {
+pub(super) fn format_day_short(day: NaiveDate) -> String {
     if crate::i18n::uses_east_asian_date_format() {
         format!("{}月{}日", day.month(), day.day())
     } else {
@@ -2790,7 +2806,7 @@ fn format_month_short(day: NaiveDate) -> String {
 }
 
 /// Menu label for a selectable window.
-fn window_choice_label(window: UsageWindow) -> String {
+pub(super) fn window_choice_label(window: UsageWindow) -> String {
     match window {
         UsageWindow::TrailingDays(7) => tr!("usage.last_7_days"),
         UsageWindow::TrailingDays(30) => tr!("usage.last_30_days"),

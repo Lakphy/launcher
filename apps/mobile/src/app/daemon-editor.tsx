@@ -373,7 +373,7 @@ function ConnectionFootnote({
   };
   let text = profile
     ? "Leave the token blank to keep the saved credential."
-    : "Copy the address and token from Launcher Desktop → Settings → Daemon.";
+    : "Copy the address and token from Launcher Desktop → Settings → launcher-daemon.";
 
   if (security === "invalid") {
     color = colors.danger;

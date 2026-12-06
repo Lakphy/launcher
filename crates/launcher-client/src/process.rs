@@ -190,7 +190,7 @@ impl DaemonProcess {
         let stdout = child
             .stdout
             .take()
-            .context("Launcher daemon did not expose its readiness stream")?;
+            .context("launcher-daemon did not expose its readiness stream")?;
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("launcher-daemon-ready".into())
@@ -201,13 +201,13 @@ impl DaemonProcess {
                     .map_err(anyhow::Error::from)
                     .and_then(|bytes| {
                         if bytes == 0 {
-                            bail!("Launcher daemon exited before becoming ready")
+                            bail!("launcher-daemon exited before becoming ready")
                         }
                         serde_json::from_str::<DaemonReady>(&line).map_err(anyhow::Error::from)
                     });
                 let _ = ready_tx.send(result);
             })
-            .context("could not start Launcher daemon readiness reader")?;
+            .context("could not start launcher-daemon readiness reader")?;
         let ready = match ready_rx.recv_timeout(START_TIMEOUT) {
             Ok(Ok(ready)) => ready,
             Ok(Err(error)) => {
@@ -218,7 +218,7 @@ impl DaemonProcess {
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("timed out waiting for Launcher daemon: {error}");
+                bail!("timed out waiting for launcher-daemon: {error}");
             }
         };
         if ready.protocol_version != PROTOCOL_VERSION {
@@ -281,7 +281,7 @@ impl Drop for DaemonProcess {
 fn desktop_client_address(address: &str) -> anyhow::Result<String> {
     let address = address
         .parse::<std::net::SocketAddr>()
-        .with_context(|| format!("Launcher daemon returned an invalid address {address:?}"))?;
+        .with_context(|| format!("launcher-daemon returned an invalid address {address:?}"))?;
     let ip = if address.ip().is_unspecified() {
         if address.is_ipv4() {
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
@@ -378,7 +378,7 @@ impl DaemonSupervisor {
         std::thread::Builder::new()
             .name("launcher-daemon-supervisor".into())
             .spawn(move || monitor_daemon(weak_inner, Some(initial_stamp), watch_for_rebuilds))
-            .context("could not start Launcher daemon supervisor")?;
+            .context("could not start launcher-daemon supervisor")?;
         Ok(supervisor)
     }
 
@@ -401,7 +401,7 @@ impl DaemonSupervisor {
         std::thread::Builder::new()
             .name("launcher-remote-daemon-supervisor".into())
             .spawn(move || monitor_daemon(weak_inner, None, false))
-            .context("could not start remote Launcher daemon supervisor")?;
+            .context("could not start remote launcher-daemon supervisor")?;
         Ok(supervisor)
     }
 
@@ -429,7 +429,7 @@ impl DaemonSupervisor {
         std::thread::Builder::new()
             .name("launcher-daemon-settings".into())
             .spawn(move || persist_settings(weak_inner, settings_update_rx))
-            .context("could not start Launcher daemon settings writer")?;
+            .context("could not start launcher-daemon settings writer")?;
         Ok(Self { inner })
     }
 
@@ -509,7 +509,7 @@ impl DaemonSupervisor {
         self.inner
             .settings_updates
             .send(settings)
-            .map_err(|_| anyhow::anyhow!("Launcher daemon settings writer is closed"))
+            .map_err(|_| anyhow::anyhow!("launcher-daemon settings writer is closed"))
     }
 }
 
@@ -597,7 +597,7 @@ fn monitor_daemon(
         match replace_local_daemon(&inner, executable, &exposure) {
             Ok(()) => {}
             Err(error) => {
-                eprintln!("could not restart rebuilt Launcher daemon: {error:#}");
+                eprintln!("could not restart rebuilt launcher-daemon: {error:#}");
                 continue;
             }
         }
@@ -655,7 +655,7 @@ fn queue_settings_refresh(inner: &SupervisorInner) {
 fn read_settings(client: &DaemonClient) -> anyhow::Result<DaemonSettings> {
     match client.request(Uuid::nil(), Uuid::nil(), Command::GetSettings)? {
         ResponsePayload::Settings { settings } => Ok(settings),
-        _ => bail!("Launcher daemon returned an invalid settings response"),
+        _ => bail!("launcher-daemon returned an invalid settings response"),
     }
 }
 
@@ -692,10 +692,10 @@ fn persist_settings(
                     break;
                 }
                 Ok(_) => {
-                    eprintln!("Launcher daemon returned an invalid settings update response");
+                    eprintln!("launcher-daemon returned an invalid settings update response");
                 }
                 Err(error) => {
-                    eprintln!("could not persist Launcher daemon settings: {error:#}");
+                    eprintln!("could not persist launcher-daemon settings: {error:#}");
                 }
             }
             drop(inner);

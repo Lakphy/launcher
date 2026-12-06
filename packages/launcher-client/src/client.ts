@@ -213,7 +213,7 @@ export class LauncherClient {
         ++this.connectionGeneration;
         if (this.socket === socket) this.socket = undefined;
         failHandshake(
-          new LauncherConnectionError("timeout", "timed out connecting to Launcher daemon"),
+          new LauncherConnectionError("timeout", "timed out connecting to launcher-daemon"),
         );
         socket.close(1000, "connect timeout");
       }, this.connectTimeoutMs);
@@ -237,7 +237,7 @@ export class LauncherClient {
           message = JSON.parse(String(event.data)) as ServerMessage;
         } catch {
           failHandshake(
-            new LauncherConnectionError("handshake", "Launcher daemon sent invalid JSON"),
+            new LauncherConnectionError("handshake", "launcher-daemon sent invalid JSON"),
           );
           return;
         }
@@ -279,7 +279,7 @@ export class LauncherClient {
           failHandshake(
             new LauncherConnectionError(
               "handshake",
-              "Launcher daemon sent an invalid handshake response",
+              "launcher-daemon sent an invalid handshake response",
             ),
           );
           socket.close(4002, "invalid handshake");
@@ -301,12 +301,12 @@ export class LauncherClient {
             "unreachable",
             reason ||
               (socketErrored
-                ? "Launcher daemon connection failed"
-                : "Launcher daemon disconnected during handshake"),
+                ? "launcher-daemon connection failed"
+                : "launcher-daemon disconnected during handshake"),
           ),
         );
         this.markDisconnected(
-          new LauncherConnectionError("closed", "Launcher daemon disconnected"),
+          new LauncherConnectionError("closed", "launcher-daemon disconnected"),
         );
       });
     });
@@ -336,7 +336,7 @@ export class LauncherClient {
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.pending.delete(requestId);
-        reject(new Error("timed out waiting for Launcher daemon"));
+        reject(new Error("timed out waiting for launcher-daemon"));
       }, options.timeoutMs ?? this.requestTimeoutMs);
       this.pending.set(requestId, { resolve, reject, timeout });
       try {
@@ -434,7 +434,7 @@ export class LauncherClient {
 
   private requireSocket(): WebSocketLike {
     if (this.state !== "connected" || !this.socket || this.socket.readyState !== OPEN) {
-      throw new Error("Launcher daemon is disconnected");
+      throw new Error("launcher-daemon is disconnected");
     }
     return this.socket;
   }

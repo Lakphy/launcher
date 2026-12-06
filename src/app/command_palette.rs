@@ -823,6 +823,7 @@ impl Launcher {
             ));
         }
 
+        let daemon_keywords = crate::i18n::translate("settings.daemon_keywords");
         for (page, label_key, icon, keywords) in [
             (
                 AppPage::General,
@@ -837,16 +838,10 @@ impl Launcher {
                 "settings preferences appearance theme language light dark",
             ),
             (
-                AppPage::Providers,
-                "settings.providers",
-                "icons/bot.svg",
-                "settings preferences providers agents models cli",
-            ),
-            (
                 AppPage::Daemon,
                 "settings.daemon",
                 "icons/server.svg",
-                "settings preferences daemon server remote web network origin token port",
+                daemon_keywords.as_str(),
             ),
             (
                 AppPage::ComputerUse,
@@ -866,6 +861,26 @@ impl Launcher {
                     .then_some(crate::platform::primary_shortcut("⌘,", "Ctrl+,")),
                 PaletteAction::OpenPage(page),
                 keywords,
+                next(),
+            ));
+        }
+
+        let providers_keywords = crate::i18n::translate("settings.providers_keywords");
+        for kind in ProviderKind::ALL {
+            let keywords = format!(
+                "{} {} {} {} {providers_keywords}",
+                kind.display_name(),
+                kind.short_name(),
+                kind.id(),
+                kind.command()
+            );
+            commands.push(CommandPaletteItem::command(
+                PaletteSection::Settings,
+                kind.display_name().to_owned(),
+                "icons/bot.svg",
+                None,
+                PaletteAction::OpenPage(AppPage::Provider(kind)),
+                &keywords,
                 next(),
             ));
         }

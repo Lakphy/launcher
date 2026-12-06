@@ -80,7 +80,7 @@ impl DaemonClient {
             .max_frame_size(Some(MAX_WIRE_MESSAGE_BYTES));
         let (mut socket, _) =
             tungstenite::client::connect_with_config(url.as_str(), Some(config), 3)
-                .context("could not connect to Launcher daemon")?;
+                .context("could not connect to launcher-daemon")?;
         set_client_read_timeout(&mut socket, Some(Duration::from_secs(5)))?;
         write_json(
             &mut socket,
@@ -122,7 +122,7 @@ impl DaemonClient {
         std::thread::Builder::new()
             .name("launcher-daemon-client".into())
             .spawn(move || run_client(socket, outgoing_rx, thread_inner))
-            .context("could not start Launcher daemon client thread")?;
+            .context("could not start launcher-daemon client thread")?;
         Ok(Self { inner })
     }
 
@@ -184,7 +184,7 @@ impl DaemonClient {
         command: Command,
     ) -> anyhow::Result<ResponsePayload> {
         if self.inner.disconnected.load(Ordering::Acquire) {
-            bail!("Launcher daemon is disconnected");
+            bail!("launcher-daemon is disconnected");
         }
         let operation = command.operation_name();
         let request_id = Uuid::new_v4();
@@ -203,7 +203,7 @@ impl DaemonClient {
             .is_err()
         {
             self.inner.pending.lock().remove(&request_id);
-            bail!("Launcher daemon connection is closed");
+            bail!("launcher-daemon connection is closed");
         }
         match response_rx.recv_timeout(REQUEST_TIMEOUT) {
             Ok(Ok(payload)) => Ok(payload),
@@ -220,7 +220,7 @@ impl DaemonClient {
                     "disconnected"
                 });
                 event.emit();
-                Err(anyhow!("timed out waiting for Launcher daemon: {error}"))
+                Err(anyhow!("timed out waiting for launcher-daemon: {error}"))
             }
         }
     }
@@ -232,7 +232,7 @@ impl DaemonClient {
         command: Command,
     ) -> anyhow::Result<()> {
         if self.inner.disconnected.load(Ordering::Acquire) {
-            bail!("Launcher daemon is disconnected");
+            bail!("launcher-daemon is disconnected");
         }
         self.inner
             .outgoing
@@ -245,7 +245,7 @@ impl DaemonClient {
                 runtime_id,
                 command,
             })))
-            .map_err(|_| anyhow!("Launcher daemon connection is closed"))
+            .map_err(|_| anyhow!("launcher-daemon connection is closed"))
     }
 
     pub fn last_sequences(&self) -> Vec<ReplayCursor> {
@@ -273,7 +273,7 @@ fn daemon_url(address: &str) -> anyhow::Result<String> {
     } else {
         format!("ws://{address}")
     };
-    let mut url = url::Url::parse(&normalized).context("Launcher daemon address is invalid")?;
+    let mut url = url::Url::parse(&normalized).context("launcher-daemon address is invalid")?;
     url.set_path("/v1");
     url.set_query(None);
     url.set_fragment(None);
@@ -404,7 +404,7 @@ fn run_client(
     let pending = std::mem::take(&mut *inner.pending.lock());
     for (_, response) in pending {
         let _ = response.send(Err(RpcError {
-            message: "Launcher daemon disconnected".into(),
+            message: "launcher-daemon disconnected".into(),
         }));
     }
     // Closing the desktop transport is not evidence that a daemon-owned
@@ -483,7 +483,7 @@ fn read_server_message(
         match socket.read()? {
             Message::Text(text) => return Ok(serde_json::from_str(text.as_ref())?),
             Message::Ping(_) => socket.flush()?,
-            Message::Close(_) => bail!("Launcher daemon closed during handshake"),
+            Message::Close(_) => bail!("launcher-daemon closed during handshake"),
             _ => {}
         }
     }

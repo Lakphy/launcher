@@ -223,7 +223,7 @@ enum BranchPickerAction {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AppPage {
     General,
-    Providers,
+    Provider(ProviderKind),
     Usage,
     Quota,
     Daemon,
@@ -267,12 +267,23 @@ impl AppPage {
     fn sidebar_item_id(self) -> &'static str {
         match self {
             Self::General => "settings-tab-general",
-            Self::Providers => "settings-tab-providers",
             Self::Usage => "sidebar-nav-usage",
             Self::Quota => "sidebar-nav-quota",
             Self::Daemon => "settings-tab-daemon",
             Self::ComputerUse => "settings-tab-computer-use",
             Self::Appearance => "settings-tab-appearance",
+            Self::Provider(ProviderKind::Amp) => "settings-tab-provider-amp",
+            Self::Provider(ProviderKind::Antigravity) => "settings-tab-provider-antigravity",
+            Self::Provider(ProviderKind::Claude) => "settings-tab-provider-claude",
+            Self::Provider(ProviderKind::Codex) => "settings-tab-provider-codex",
+            Self::Provider(ProviderKind::Cursor) => "settings-tab-provider-cursor",
+            Self::Provider(ProviderKind::DeepSeek) => "settings-tab-provider-deepseek",
+            Self::Provider(ProviderKind::Fx) => "settings-tab-provider-fx",
+            Self::Provider(ProviderKind::OpenCode) => "settings-tab-provider-opencode",
+            Self::Provider(ProviderKind::Grok) => "settings-tab-provider-grok",
+            Self::Provider(ProviderKind::Kimi) => "settings-tab-provider-kimi",
+            Self::Provider(ProviderKind::OhMyPi) => "settings-tab-provider-ohmypi",
+            Self::Provider(ProviderKind::Pi) => "settings-tab-provider-pi",
         }
     }
 
@@ -874,6 +885,13 @@ struct UserMessageAction {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum PendingWindowCommand {
+    OpenCommitDialog(Option<Uuid>),
+    OpenBranchPicker(Option<Uuid>),
+    BeginRewind(UserMessageAction),
+}
+
+#[derive(Clone, Copy, Debug)]
 struct AssistantMessageAction {
     session_id: Uuid,
     turn_count: usize,
@@ -1099,7 +1117,7 @@ pub struct Launcher {
     /// app entity. Debug builds can replace it independently after a rebuild;
     /// all live driver handles below are lightweight RPC proxies.
     daemon: launcher_client::DaemonSupervisor,
-    /// Cached once at construction for the Daemon settings connection URL;
+    /// Cached once at construction for the launcher-daemon settings connection URL;
     /// rendering must not query account or network configuration.
     daemon_hostname: String,
     /// Session details currently being fetched from the daemon. Sidebar rows
@@ -1168,10 +1186,22 @@ pub struct Launcher {
     provider_detection_remaining: usize,
     /// When provider detection last completed, for the page's "Checked" label.
     provider_detection_checked_at: Option<Instant>,
-    /// The provider row expanded on the Providers page, if any. The binary
-    /// override input below edits this provider's entry.
-    expanded_provider_settings: Option<ProviderKind>,
+    /// State for the per-provider two-column settings page.
+    provider_page: provider_page::ProviderPageState,
+    /// Binary path override input shown on the active provider's General tab.
     provider_path_input: Entity<TextInput>,
+    /// Most recent live-reported slash commands keyed by `(provider, project_id)`
+    /// so ACP/Harness commands persist across drafts without bleeding across
+    /// unrelated projects, and empty updates clear retracted commands.
+    provider_reported_commands:
+        HashMap<(ProviderKind, Option<Uuid>), Vec<crate::model::ReportedCommand>>,
+    /// Sessions that have explicitly received a `DriverEvent::AvailableCommands`
+    /// update (including an empty list), distinguishing "retracted to empty"
+    /// from "not yet reported".
+    available_commands_received: HashSet<Uuid>,
+    /// Bumped whenever `provider_reported_commands` or session available commands
+    /// change, so provider-page caches invalidate cleanly.
+    provider_reported_commands_generation: u64,
     computer_permissions: ComputerPermissions,
     computer_permission_tx: Sender<Result<ComputerPermissions, String>>,
     computer_permission_events: Receiver<Result<ComputerPermissions, String>>,
@@ -1288,6 +1318,7 @@ pub struct Launcher {
     commit_dialog: Option<commit_dialog::CommitDialogState>,
     goal_dialog: Option<goal_dialog::GoalDialogState>,
     goal_dialog_request: Option<goal_dialog::GoalDialogRequest>,
+    pending_window_command: Option<PendingWindowCommand>,
     /// Goal operations accepted before the session's runtime exists. Goals
     /// attach to the provider thread, not to any turn, so `/goal` on a fresh
     /// task starts the provider and these drain once it installs.
@@ -1311,11 +1342,13 @@ pub struct Launcher {
     /// was built for — a stale key means "no commands", never another
     /// provider's list.
     slash_command_index: Rc<Vec<SlashCommand>>,
+    slash_command_index_generation: u64,
     slash_command_index_key: Option<(ProviderKind, PathBuf, Option<String>)>,
     slash_command_index_loading: bool,
     /// Workspace file index per project root, for `@` mentions.
     mention_files: QueryCache<PathBuf, Vec<FileEntry>>,
-    mention_file_index: Rc<Vec<FileEntry>>,
+    mention_file_index: Arc<Vec<FileEntry>>,
+    mention_file_index_generation: u64,
     mention_file_index_path: Option<PathBuf>,
     mention_file_index_loading: bool,
     /// Set when a driver reports its command registry mid-drain; the drain
@@ -1476,14 +1509,22 @@ pub struct Launcher {
     workspace_queries_stale: bool,
     right_panel_terminals: HashMap<Uuid, Entity<TerminalView>>,
     right_panel_browsers: HashMap<Uuid, Entity<BrowserView>>,
+    /// Recency sequence per browser tab so only the most recently used
+    /// background webviews stay resident across tabs and sessions.
+    right_panel_browser_lru: HashMap<Uuid, u64>,
+    right_panel_browser_lru_clock: u64,
+    right_panel_browser_last_active: Option<Uuid>,
     /// A Browser surface was just opened; the next right panel render moves
     /// focus into its address bar.
     right_panel_pending_browser_focus: Option<Uuid>,
     /// GPUI is compositing deferred draws on a plane above native views, so
     /// menus render over the live webview and no snapshot occlusion is needed.
-    /// When the overlay could not be enabled, the browser falls back to
-    /// swapping in frozen page pixels while an overlay is open.
+    /// Enabled lazily on the first live browser webview so windows that never
+    /// open a browser avoid allocating a second full-window overlay layer.
+    /// When enabling fails, the browser falls back to swapping in frozen page
+    /// pixels while an overlay is open.
     scene_overlay_enabled: bool,
+    scene_overlay_attempted: bool,
     active_page: Option<AppPage>,
     /// Scroll position of the settings content column, tracked so the pane
     /// can draw a scrollbar and mark the titlebar boundary once content
@@ -1657,6 +1698,8 @@ mod file_search;
 mod goal_dialog;
 mod image_preview;
 mod project_picker;
+mod provider_editors;
+mod provider_page;
 mod quota;
 mod render;
 mod right_panel;
@@ -1683,6 +1726,7 @@ pub use commit_dialog::init as init_commit_dialog_keys;
 use components::*;
 pub use goal_dialog::init as init_goal_dialog_keys;
 pub use image_preview::init as init_image_preview_keys;
+pub use provider_editors::init as init_provider_editor_keys;
 use project_picker::ProjectPickerSite;
 pub use sidebar::init as init_sidebar_keys;
 use sidebar::{SidebarGroup, SidebarRow};
@@ -2052,6 +2096,9 @@ impl Launcher {
                 .select_all_on_focus_click()
                 .placeholder(tr!("input.detected_automatically"))
         });
+        let provider_filter_input = cx.new(|cx| {
+            TextInput::new(window, cx).placeholder(tr!("provider_page.filter_placeholder"))
+        });
         let usage_project_filter =
             cx.new(|cx| TextInput::new(window, cx).placeholder(tr!("input.filter_projects")));
         let right_panel_diff_filter =
@@ -2298,17 +2345,9 @@ impl Launcher {
                 window.refresh();
             }
         });
-        // Enable GPUI's experimental overlay plane so deferred draws (menus,
-        // tooltips, popovers) composite above native content — without it the
-        // browser surface would cover them.
-        //
-        // Both backends of the pinned fork implement it, and both browser
-        // hosts render somewhere it can reach: a sibling NSView below GPUI's
-        // overlay layer on macOS, a DirectComposition visual between GPUI's
-        // base and overlay planes on Windows. When it is unavailable the
-        // surface falls back to freezing the page to a bitmap while an
-        // overlay is open.
-        let scene_overlay_enabled = window.enable_scene_overlay().is_ok();
+        // GPUI's scene overlay plane is enabled lazily when the first browser
+        // webview is actually created, avoiding an extra full-window GPU layer
+        // on sessions that never use the built-in browser.
         let (updater_status, updater_events) = cx
             .try_global::<crate::updater::UpdaterState>()
             .and_then(|state| state.0.as_ref())
@@ -2636,9 +2675,18 @@ impl Launcher {
             .detach();
             cx.subscribe(
                 &provider_path_input,
-                |this: &mut Self, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Submit(_)) {
-                        this.apply_provider_path_override(cx);
+                |this: &mut Self, _, event: &InputEvent, cx| match event {
+                    InputEvent::Submit(_) => this.apply_provider_path_override(cx),
+                    InputEvent::Edited => cx.notify(),
+                    _ => {}
+                },
+            )
+            .detach();
+            cx.subscribe(
+                &provider_filter_input,
+                |_this: &mut Self, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Edited) {
+                        cx.notify();
                     }
                 },
             )
@@ -2788,8 +2836,11 @@ impl Launcher {
                 provider_detection_events,
                 provider_detection_remaining: 0,
                 provider_detection_checked_at: None,
-                expanded_provider_settings: None,
+                provider_page: provider_page::ProviderPageState::new(provider_filter_input, cx),
                 provider_path_input,
+                provider_reported_commands: HashMap::new(),
+                available_commands_received: HashSet::new(),
+                provider_reported_commands_generation: 0,
                 computer_permissions: ComputerPermissions::default(),
                 computer_permission_tx,
                 computer_permission_events,
@@ -2845,6 +2896,7 @@ impl Launcher {
                 commit_dialog: None,
                 goal_dialog: None,
                 goal_dialog_request: None,
+                pending_window_command: None,
                 pending_goal_operations: HashMap::new(),
                 goal_runtime_starts: HashSet::new(),
                 goal_observed_at: HashMap::new(),
@@ -2853,10 +2905,12 @@ impl Launcher {
                 // only exists to keep them off the frame path.
                 slash_commands: QueryCache::new(2 * MAX_CACHED_WORKSPACES),
                 slash_command_index: Rc::new(Vec::new()),
+                slash_command_index_generation: 0,
                 slash_command_index_key: None,
                 slash_command_index_loading: false,
                 mention_files: QueryCache::new(MAX_CACHED_WORKSPACES),
-                mention_file_index: Rc::new(Vec::new()),
+                mention_file_index: Arc::new(Vec::new()),
+                mention_file_index_generation: 0,
                 mention_file_index_path: None,
                 mention_file_index_loading: false,
                 composer_sources_stale: false,
@@ -2951,8 +3005,12 @@ impl Launcher {
                 workspace_queries_stale: false,
                 right_panel_terminals: HashMap::new(),
                 right_panel_browsers: HashMap::new(),
+                right_panel_browser_lru: HashMap::new(),
+                right_panel_browser_lru_clock: 0,
+                right_panel_browser_last_active: None,
                 right_panel_pending_browser_focus: None,
-                scene_overlay_enabled,
+                scene_overlay_enabled: false,
+                scene_overlay_attempted: false,
                 active_page: None,
                 settings_scroll: ScrollHandle::new(),
                 settings_scrollbar: ScrollbarState::new(),

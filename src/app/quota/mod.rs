@@ -65,7 +65,36 @@ impl Launcher {
         self.load_quota_history(cx);
     }
 
+    /// Load quota history focused on a single provider (used by the per-provider
+    /// settings page's Quota tab).
+    pub(super) fn open_quota_history_for(
+        &mut self,
+        provider: ProviderKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.quota_page.manual_provider = Some(provider);
+        if self.quota_page.provider != Some(provider) {
+            self.quota_page.provider = Some(provider);
+            self.quota_page.samples = None;
+            self.quota_page.history = None;
+            self.quota_page.error = None;
+        }
+        self.load_quota_history_for(provider, cx);
+    }
+
     fn update_quota_selection(&mut self) -> bool {
+        // When viewing a specific provider's Quota tab, stay locked to that provider.
+        if let Some(AppPage::Provider(provider)) = self.active_page {
+            if self.quota_page.provider == Some(provider) {
+                return false;
+            }
+            self.quota_page.provider = Some(provider);
+            self.quota_page.generation += 1;
+            self.quota_page.samples = None;
+            self.quota_page.history = None;
+            self.quota_page.error = None;
+            return true;
+        }
         self.quota_page.manual_provider = self
             .quota_page
             .manual_provider
@@ -86,7 +115,7 @@ impl Launcher {
     }
 
     pub(super) fn sync_quota_selection(&mut self, cx: &mut Context<Self>) {
-        if self.update_quota_selection() && self.active_page == Some(AppPage::Quota) {
+        if self.update_quota_selection() && self.is_viewing_quota() {
             self.load_quota_history(cx);
         }
     }
@@ -96,6 +125,10 @@ impl Launcher {
         let Some(provider) = self.quota_page.provider else {
             return;
         };
+        self.load_quota_history_for(provider, cx);
+    }
+
+    fn load_quota_history_for(&mut self, provider: ProviderKind, cx: &mut Context<Self>) {
         self.quota_page.generation += 1;
         let generation = self.quota_page.generation;
         let daemon = self.daemon.client();
@@ -157,7 +190,7 @@ impl Launcher {
                     }
                     Err(e) => this.quota_page.error = Some(e.to_string()),
                 }
-                if this.active_page == Some(AppPage::Quota) {
+                if this.is_viewing_quota() {
                     cx.notify();
                 }
             });
@@ -193,7 +226,7 @@ impl Launcher {
                         .is_some_and(|current| Arc::ptr_eq(current, &samples))
                 {
                     this.quota_page.history = Some(view);
-                    if this.active_page == Some(AppPage::Quota) {
+                    if this.is_viewing_quota() {
                         cx.notify();
                     }
                 }
@@ -422,12 +455,39 @@ impl Launcher {
                     })),
             );
         }
+        div()
+            .tab_group()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .mt(px(12.))
+            .text_size(tokens::font::subhead())
+            .text_color(theme.text_secondary)
+            .child(tabs)
+            .child(self.render_quota_provider_body(provider, true, window, cx))
+            .into_any_element()
+    }
+
+    /// Provider-scoped quota body (controls, status, live history chart,
+    /// anchor card, banked resets) shared by the Quota dashboard and each
+    /// provider's Quota settings tab.
+    pub(super) fn render_quota_provider_body(
+        &self,
+        provider: ProviderKind,
+        show_provider_title: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = Theme::current(cx);
         let selected_pending = self.plan_usage_pending.contains_key(&provider);
+        let provider_view = matches!(self.active_page, Some(AppPage::Provider(_)));
+        let refresh_disabled = provider_view && !self.provider_enabled(provider);
         let refresh = button(
             "quota-refresh",
             ButtonVariant::Secondary,
             ButtonSize::Md,
-            false,
+            refresh_disabled,
             &theme,
         )
         .track_focus(&self.quota_page.refresh_focus)
@@ -442,7 +502,18 @@ impl Launcher {
         } else {
             tr!("common.refresh")
         })
-        .on_activation(cx, |s, _, cx| s.refresh_quotas(cx));
+        .when(!refresh_disabled, |el| {
+            el.on_activation(cx, move |s, _, cx| {
+                if matches!(s.active_page, Some(AppPage::Provider(_))) {
+                    if s.provider_enabled(provider) && !s.plan_usage_pending.contains_key(&provider) {
+                        s.refresh_plan_usage_for(provider, true, cx);
+                        cx.notify();
+                    }
+                } else {
+                    s.refresh_quotas(cx);
+                }
+            })
+        });
         let selected = self.quota_page.range;
         let weak = cx.entity().downgrade();
         let handle = self.menu_handle("quota-range", cx);
@@ -492,25 +563,28 @@ impl Launcher {
             .flex_wrap()
             .items_center()
             .gap(px(8.))
-            .child(
-                div()
-                    .text_size(tokens::font::title())
-                    .text_color(theme.text)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(provider.display_name()),
-            )
-            .children(plan_label.map(|label| div().text_size(tokens::font::subhead()).child(label.clone())));
+            .when(show_provider_title, |row| {
+                row.child(
+                    div()
+                        .text_size(tokens::font::title())
+                        .text_color(theme.text)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(provider.display_name()),
+                )
+            })
+            .children(
+                plan_label
+                    .map(|label| div().text_size(tokens::font::subhead()).child(label.clone())),
+            );
         let chart_height = (f32::from(window.viewport_size().height) * 0.44).clamp(265., 480.);
         let mut page = div()
-            .tab_group()
+            .when(!show_provider_title, |el| el.tab_group())
             .w_full()
             .flex()
             .flex_col()
             .gap(px(16.))
-            .mt(px(12.))
             .text_size(tokens::font::subhead())
             .text_color(theme.text_secondary)
-            .child(tabs)
             .child(
                 div()
                     .flex()
@@ -688,7 +762,6 @@ impl Launcher {
                 .text_color(theme.text_tertiary)
                 .child(tr!("quota.cadence")),
         )
-        .into_any_element()
     }
 }
 
