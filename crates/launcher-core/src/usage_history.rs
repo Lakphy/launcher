@@ -2065,12 +2065,15 @@ mod tests {
             [],
         )
         .unwrap();
+        let project_root = root.join("my app");
+        let workspace = project_root.join("sub");
+        let other_uri = url::Url::from_file_path(root.join("other")).unwrap();
+        let workspace_uri = url::Url::from_file_path(&workspace).unwrap();
+        let workspace_uris =
+            serde_json::to_string(&[other_uri.as_str(), workspace_uri.as_str()]).unwrap();
         db.execute(
             "INSERT INTO conversation_summaries (conversation_id, workspace_uris) VALUES (?1, ?2)",
-            [
-                "conv-abc",
-                r#"["file:///Users/me/other","file:///Users/me/dev/my%20app/sub"]"#,
-            ],
+            ["conv-abc", workspace_uris.as_str()],
         )
         .unwrap();
         drop(db);
@@ -2082,11 +2085,10 @@ mod tests {
         assert_eq!(found[0].0, compact);
         assert_eq!(antigravity_session_id_from_path(&found[0].0), "conv-abc");
 
-        let project_roots = [PathBuf::from("/Users/me/dev/my app")];
-        let projects = load_antigravity_projects(&root, &project_roots);
+        let projects = load_antigravity_projects(&root, &[project_root]);
         assert_eq!(
             projects.get("conv-abc").map(String::as_str),
-            Some("/Users/me/dev/my app/sub")
+            Some(workspace.to_str().unwrap())
         );
 
         let records = read_transcript_records(&compact, UsageProvider::Antigravity)
