@@ -16,6 +16,11 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.1.4]
+
+- Open the bundled Web UI from Settings → Daemon and connect from a browser with a password. Web access is off by default.
+- Remove the built-in skills manager from the desktop and web apps.
+
 ## [0.1.3]
 
 - Update a provider’s CLI and refresh its available models from the desktop model picker.
