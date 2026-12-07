@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { reduceRuntimeEvent } from './event-reducer'
+import { activitiesForBlock, reduceRuntimeEvent, reduceRuntimeEventBatch } from './event-reducer'
 import { activityDisclosureSections } from './transcript-presentation'
 import type { AgentSession, SequencedEvent } from './generated'
 
@@ -144,6 +144,28 @@ test('MCP tool identity survives partial updates and stays separate in expanded 
     { kind: 'tool-name', label: 'Tool', content: 'read_file' },
     { kind: 'detail', label: null, content: 'Permission denied' },
   ])
+})
+
+test('a batch finishes streamed reasoning and text without mutating the previous session', () => {
+  const before = apply(runningSession(), 'reasoningDelta', 'First')
+  const { session } = reduceRuntimeEventBatch(before, [
+    event('reasoningDelta', ' thought'),
+    event('textDelta', 'An'),
+    event('textDelta', ' answer'),
+    event('turnFinished', { success: true }),
+  ], clock)
+
+  expect(activitiesForBlock(before.transcript_blocks[0]!)[0]).toMatchObject({
+    complete: false, reasoning: { content: 'First' },
+  })
+  expect(activitiesForBlock(session.transcript_blocks[0]!)[0]).toMatchObject({
+    complete: true, reasoning: { content: 'First thought' },
+  })
+  expect(before.turns[0]?.status).toBe('running')
+  expect(session.turns[0]?.status).toBe('completed')
+  expect(before.messages).toHaveLength(1)
+  expect(session.messages[0]).toBe(before.messages[0])
+  expect(session.messages.at(-1)).toMatchObject({ content: 'An answer', streaming: false })
 })
 
 function apply(session: AgentSession, kind: string, payload: unknown) {

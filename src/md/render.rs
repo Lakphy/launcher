@@ -5216,7 +5216,9 @@ mod tests {
 
     #[test]
     fn bundled_google_sans_and_code_weights_resolve_distinctly() {
-        let platform = gpui_platform::current_platform(true);
+        // Windows headless mode installs NoopTextSystem, which returns the same
+        // FontId for every face. Use DirectWrite there, without opening a window.
+        let platform = gpui_platform::current_platform(!cfg!(target_os = "windows"));
         let text_system = gpui::TextSystem::new(platform.text_system());
         crate::assets::register_fonts_with(&text_system).expect("bundled fonts should register");
 

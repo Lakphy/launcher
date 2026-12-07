@@ -75,34 +75,27 @@ function createDraft(current: AgentSession): SessionDraft {
   }
 }
 
-function mutableTurn(draft: SessionDraft, index: number): AgentTurn {
-  if (!draft.clonedTurns.has(index)) {
-    draft.session.turns[index] = { ...draft.session.turns[index] }
-    draft.clonedTurns.add(index)
-  }
-  return draft.session.turns[index]
-}
-
-function mutableMessage(draft: SessionDraft, index: number): Message {
-  if (!draft.clonedMessages.has(index)) {
-    draft.session.messages[index] = { ...draft.session.messages[index] }
-    draft.clonedMessages.add(index)
-  }
-  return draft.session.messages[index]
+function mutableMessage(draft: SessionDraft, index: number, message: Message): Message {
+  if (draft.clonedMessages.has(index)) return message
+  const copy = { ...message }
+  draft.session.messages[index] = copy
+  draft.clonedMessages.add(index)
+  return copy
 }
 
 function mutableBlockActivities(draft: SessionDraft, blockIndex: number): ActivityItem[] {
   const existing = draft.session.transcript_blocks[blockIndex]
-  if (!draft.clonedBlocks.has(blockIndex)) {
-    const activities = activitiesForBlock(existing).slice()
-    draft.session.transcript_blocks[blockIndex] = {
-      ...existing,
-      content: { kind: 'activities', data: activities },
-    }
-    draft.clonedBlocks.add(blockIndex)
+  if (!existing) throw new RangeError(`Missing transcript block at index ${blockIndex}`)
+  if (draft.clonedBlocks.has(blockIndex) && existing.content.kind === 'activities') {
+    return existing.content.data
   }
-  const block = draft.session.transcript_blocks[blockIndex]
-  return block.content.kind === 'activities' ? block.content.data : []
+  const activities = activitiesForBlock(existing).slice()
+  draft.session.transcript_blocks[blockIndex] = {
+    ...existing,
+    content: { kind: 'activities', data: activities },
+  }
+  draft.clonedBlocks.add(blockIndex)
+  return activities
 }
 
 export function reduceRuntimeEvent(
@@ -471,7 +464,7 @@ function appendText(draft: SessionDraft, delta: string, clock: ReducerClock) {
   const lastIndex = session.messages.length - 1
   const previous = lastIndex >= 0 ? session.messages[lastIndex] : undefined
   if (previous?.role === 'assistant' && previous.streaming) {
-    const msg = mutableMessage(draft, lastIndex)
+    const msg = mutableMessage(draft, lastIndex, previous)
     msg.content += delta
   } else {
     const idx = session.messages.length
@@ -494,13 +487,11 @@ function appendReasoning(draft: SessionDraft, delta: string, clock: ReducerClock
   finishStreamingMessages(draft)
   if (existing && !existing.activity.complete && existing.activity.reasoning) {
     const activities = mutableBlockActivities(draft, existing.blockIndex)
-    const prevActivity = activities[existing.activityIndex]
-    const prevReasoning = prevActivity.reasoning!
     activities[existing.activityIndex] = {
-      ...prevActivity,
+      ...existing.activity,
       reasoning: {
-        ...prevReasoning,
-        content: prevReasoning.content + delta,
+        ...existing.activity.reasoning,
+        content: existing.activity.reasoning.content + delta,
         finished_at_ms: clock.nowMillis(),
       },
     }
@@ -534,10 +525,10 @@ function upsertActivity(
   completeReasoning(draft)
   const { session } = draft
   for (let b = session.transcript_blocks.length - 1; b >= 0; b--) {
-    const rawActivities = activitiesForBlock(session.transcript_blocks[b])
+    const rawActivities = activitiesForBlock(session.transcript_blocks[b]!)
     let matchIndex = -1
     for (let a = rawActivities.length - 1; a >= 0; a--) {
-      const activity = rawActivities[a]
+      const activity = rawActivities[a]!
       if (
         incoming.source_id
           ? activity.source_id === incoming.source_id
@@ -547,9 +538,9 @@ function upsertActivity(
         break
       }
     }
-    if (matchIndex === -1) continue
+    const matching = rawActivities[matchIndex]
+    if (!matching) continue
     const activities = mutableBlockActivities(draft, b)
-    const matching = activities[matchIndex]
     const hasArguments = incoming.arguments != null
     activities[matchIndex] = {
       ...matching,
@@ -637,10 +628,9 @@ function settleTurn(
 
 function finishStreamingMessages(draft: SessionDraft) {
   const { messages } = draft.session
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i]
+  for (const [i, message] of messages.entries()) {
     if (message.role === 'assistant' && message.streaming) {
-      mutableMessage(draft, i).streaming = false
+      mutableMessage(draft, i, message).streaming = false
     }
   }
 }
@@ -649,19 +639,19 @@ function completeReasoning(draft: SessionDraft) {
   const pos = lastReasoningPosition(draft.session)
   if (pos && !pos.activity.complete) {
     const activities = mutableBlockActivities(draft, pos.blockIndex)
-    activities[pos.activityIndex] = { ...activities[pos.activityIndex], complete: true }
+    activities[pos.activityIndex] = { ...pos.activity, complete: true }
   }
 }
 
 function completeActivities(draft: SessionDraft) {
   const { transcript_blocks } = draft.session
-  for (let b = transcript_blocks.length - 1; b >= 0; b--) {
-    const raw = activitiesForBlock(transcript_blocks[b])
+  for (const [b, block] of transcript_blocks.entries()) {
+    const raw = activitiesForBlock(block)
     if (!raw.some((activity) => !activity.complete)) continue
     const activities = mutableBlockActivities(draft, b)
-    for (let a = 0; a < activities.length; a++) {
-      if (!activities[a].complete) {
-        activities[a] = { ...activities[a], complete: true }
+    for (const [a, activity] of activities.entries()) {
+      if (!activity.complete) {
+        activities[a] = { ...activity, complete: true }
       }
     }
   }
@@ -669,10 +659,10 @@ function completeActivities(draft: SessionDraft) {
 
 function lastReasoningPosition(session: AgentSession) {
   const blockIndex = session.transcript_blocks.length - 1
-  if (blockIndex < 0) return null
-  const activities = activitiesForBlock(session.transcript_blocks[blockIndex])
+  const block = session.transcript_blocks[blockIndex]
+  if (!block) return null
+  const activities = activitiesForBlock(block)
   const activityIndex = activities.length - 1
-  if (activityIndex < 0) return null
   const activity = activities[activityIndex]
   return activity?.reasoning ? { blockIndex, activityIndex, activity } : null
 }
@@ -721,10 +711,15 @@ function activeTurn(session: AgentSession) {
   return turn?.status === 'running' ? turn : undefined
 }
 
-function mutableActiveTurn(draft: SessionDraft) {
-  const idx = draft.session.turns.length - 1
-  if (idx < 0 || draft.session.turns[idx].status !== 'running') return undefined
-  return mutableTurn(draft, idx)
+function mutableActiveTurn(draft: SessionDraft): AgentTurn | undefined {
+  const turn = activeTurn(draft.session)
+  if (!turn) return undefined
+  const index = draft.session.turns.length - 1
+  if (draft.clonedTurns.has(index)) return turn
+  const copy = { ...turn }
+  draft.session.turns[index] = copy
+  draft.clonedTurns.add(index)
+  return copy
 }
 
 function acceptTurnOutput(draft: SessionDraft): boolean {
