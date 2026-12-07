@@ -97,6 +97,36 @@ enum SegmentContent {
     Break,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum InlineDecor {
+    #[default]
+    None,
+    Code,
+    Kbd,
+    Mark,
+    Sup,
+    Sub,
+}
+
+impl InlineDecor {
+    fn pill_pad_x(self) -> f32 {
+        match self {
+            Self::Code => CODE_WASH_PAD_X,
+            Self::Kbd => KBD_WASH_PAD_X,
+            Self::Mark => MARK_WASH_PAD_X,
+            Self::None | Self::Sup | Self::Sub => 0.0,
+        }
+    }
+
+    fn has_pill(self) -> bool {
+        matches!(self, Self::Code | Self::Kbd | Self::Mark)
+    }
+
+    fn is_inline_box(self) -> bool {
+        matches!(self, Self::Code | Self::Kbd)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Segment {
     range: Range<usize>,
@@ -106,7 +136,8 @@ struct Segment {
     descent: f32,
     pill_margin_left: f32,
     pill_margin_right: f32,
-    is_code: bool,
+    decor: InlineDecor,
+    y_offset: f32,
 }
 
 #[derive(Debug)]
@@ -125,7 +156,8 @@ struct Fragment {
     text_offset_x: f32,
     pill_margin_left: f32,
     pill_margin_right: f32,
-    is_code: bool,
+    decor: InlineDecor,
+    y_offset: f32,
     origin: Point<Pixels>,
     row_top: f32,
     row_height: f32,
@@ -137,6 +169,10 @@ struct Flow {
     /// Precomputed inline-code pill bounds in flow-local coordinates so paint
     /// never rescans fragments or allocates per frame.
     code_pills: Vec<Bounds<Pixels>>,
+    /// Precomputed `<kbd>` keycap pill bounds in flow-local coordinates.
+    kbd_pills: Vec<Bounds<Pixels>>,
+    /// Precomputed `<mark>` highlight pill bounds in flow-local coordinates.
+    mark_pills: Vec<Bounds<Pixels>>,
     size: Size<Pixels>,
 }
 
@@ -607,6 +643,19 @@ impl Element for MathText {
         };
 
         if let Some((_, flow)) = self.geometry.0.borrow().as_ref() {
+            for local_pill in &flow.mark_pills {
+                let rect = Bounds::new(bounds.origin + local_pill.origin, local_pill.size);
+                if rect.intersects(&clip) {
+                    window.paint_quad(quad(
+                        rect,
+                        px(3.0),
+                        self.palette.mark_wash,
+                        px(0.0),
+                        gpui::transparent_black(),
+                        BorderStyle::default(),
+                    ));
+                }
+            }
             for local_pill in &flow.code_pills {
                 let rect = Bounds::new(bounds.origin + local_pill.origin, local_pill.size);
                 if rect.intersects(&clip) {
@@ -616,6 +665,32 @@ impl Element for MathText {
                         self.palette.code_wash,
                         px(1.0),
                         self.palette.code_border,
+                        BorderStyle::default(),
+                    ));
+                }
+            }
+            for local_pill in &flow.kbd_pills {
+                let rect = Bounds::new(bounds.origin + local_pill.origin, local_pill.size);
+                if rect.intersects(&clip) {
+                    // Subtle keycap bottom edge for tactile GitHub `<kbd>` look.
+                    let shadow = Bounds::new(
+                        point(rect.origin.x, rect.origin.y + px(1.0)),
+                        rect.size,
+                    );
+                    window.paint_quad(quad(
+                        shadow,
+                        px(KBD_WASH_RADIUS),
+                        self.palette.border_strong,
+                        px(0.0),
+                        gpui::transparent_black(),
+                        BorderStyle::default(),
+                    ));
+                    window.paint_quad(quad(
+                        rect,
+                        px(KBD_WASH_RADIUS),
+                        self.palette.inset,
+                        px(1.0),
+                        self.palette.border_strong,
                         BorderStyle::default(),
                     ));
                 }
@@ -669,7 +744,8 @@ impl Element for MathText {
                 let origin = bounds.origin + fragment.origin;
                 match &fragment.content {
                     FragmentContent::Text(line) => {
-                        let text_origin = origin + point(px(fragment.text_offset_x), px(0.0));
+                        let text_origin =
+                            origin + point(px(fragment.text_offset_x), px(fragment.y_offset));
                         let line_height = px(fragment.ascent + fragment.descent);
                         if !has_veil {
                             let _ = line.paint(
@@ -755,6 +831,14 @@ fn local_veil_spans(
 
 fn inline_code_font_size(prose_size: f32) -> f32 {
     ((prose_size * 0.88) * 2.0).round() / 2.0
+}
+
+fn inline_kbd_font_size(prose_size: f32) -> f32 {
+    ((prose_size * 0.82) * 2.0).round() / 2.0
+}
+
+fn inline_script_font_size(prose_size: f32) -> f32 {
+    ((prose_size * 0.74) * 2.0).round() / 2.0
 }
 
 fn is_opening_glue(ch: char) -> bool {
@@ -868,13 +952,13 @@ fn compute_breaks(text: &str, line: &ShapedLine) -> Vec<BreakPoint> {
 #[derive(Clone)]
 enum SpecialSpan {
     Math(usize, Range<usize>),
-    Code(Range<usize>),
+    Decor(InlineDecor, Range<usize>),
 }
 
 impl SpecialSpan {
     fn range(&self) -> &Range<usize> {
         match self {
-            Self::Math(_, range) | Self::Code(range) => range,
+            Self::Math(_, range) | Self::Decor(_, range) => range,
         }
     }
 }
@@ -887,16 +971,37 @@ fn segments(
     line_height: f32,
     window: &mut Window,
 ) -> Vec<Segment> {
-    let mut specials = Vec::with_capacity(spans.len() + flat.code_ranges.len());
+    let mut specials = Vec::with_capacity(
+        spans.len()
+            + flat.code_ranges.len()
+            + flat.kbd_ranges.len()
+            + flat.mark_ranges.len()
+            + flat.sup_ranges.len()
+            + flat.sub_ranges.len(),
+    );
+    let mut occupied: Vec<Range<usize>> = Vec::new();
+    let overlaps = |occupied: &[Range<usize>], candidate: &Range<usize>| {
+        occupied
+            .iter()
+            .any(|existing| existing.start < candidate.end && candidate.start < existing.end)
+    };
     for (index, span) in spans.iter().enumerate() {
+        occupied.push(span.range.clone());
         specials.push(SpecialSpan::Math(index, span.range.clone()));
     }
-    for code_range in &flat.code_ranges {
-        let overlaps_math = spans
-            .iter()
-            .any(|span| span.range.start < code_range.end && code_range.start < span.range.end);
-        if !overlaps_math {
-            specials.push(SpecialSpan::Code(code_range.clone()));
+    let decor_sources: [(InlineDecor, &[Range<usize>]); 5] = [
+        (InlineDecor::Code, &flat.code_ranges),
+        (InlineDecor::Kbd, &flat.kbd_ranges),
+        (InlineDecor::Mark, &flat.mark_ranges),
+        (InlineDecor::Sup, &flat.sup_ranges),
+        (InlineDecor::Sub, &flat.sub_ranges),
+    ];
+    for (decor, ranges) in decor_sources {
+        for range in ranges {
+            if !range.is_empty() && !overlaps(&occupied, range) {
+                occupied.push(range.clone());
+                specials.push(SpecialSpan::Decor(decor, range.clone()));
+            }
         }
     }
     specials.sort_by_key(|span| span.range().start);
@@ -912,7 +1017,8 @@ fn segments(
                 offset..range.start,
                 font_size,
                 line_height,
-                false,
+                InlineDecor::None,
+                0.0,
                 0.0,
                 0.0,
                 window,
@@ -929,7 +1035,8 @@ fn segments(
                         descent: metrics.descent,
                         pill_margin_left: 0.0,
                         pill_margin_right: 0.0,
-                        is_code: false,
+                        decor: InlineDecor::None,
+                        y_offset: 0.0,
                     });
                 } else {
                     push_text_segments(
@@ -938,7 +1045,8 @@ fn segments(
                         math_range.clone(),
                         font_size,
                         line_height,
-                        false,
+                        InlineDecor::None,
+                        0.0,
                         0.0,
                         0.0,
                         window,
@@ -946,31 +1054,54 @@ fn segments(
                 }
                 offset = math_range.end;
             }
-            SpecialSpan::Code(code_range) => {
-                let prev_char = flat.text[..code_range.start].chars().next_back();
-                let next_char = flat.text[code_range.end..].chars().next();
-                let margin_left = match prev_char {
-                    None => 0.0,
-                    Some(c) if c.is_whitespace() => 0.5,
-                    Some(_) => CODE_WASH_MARGIN_X,
-                };
-                let margin_right = match next_char {
-                    None => 0.0,
-                    Some(c) if c.is_whitespace() => 0.5,
-                    Some(_) => CODE_WASH_MARGIN_X,
+            SpecialSpan::Decor(decor, decor_range) => {
+                let prev_char = flat.text[..decor_range.start].chars().next_back();
+                let next_char = flat.text[decor_range.end..].chars().next();
+                let (seg_font_size, margin_left, margin_right, y_offset) = match decor {
+                    InlineDecor::Code => {
+                        let ml = match prev_char {
+                            None => 0.0,
+                            Some(c) if c.is_whitespace() => 0.5,
+                            Some(_) => CODE_WASH_MARGIN_X,
+                        };
+                        let mr = match next_char {
+                            None => 0.0,
+                            Some(c) if c.is_whitespace() => 0.5,
+                            Some(_) => CODE_WASH_MARGIN_X,
+                        };
+                        (inline_code_font_size(font_size), ml, mr, 0.0)
+                    }
+                    InlineDecor::Kbd => {
+                        let ml = match prev_char {
+                            None => 0.0,
+                            Some(c) if c.is_whitespace() => 1.0,
+                            Some(_) => KBD_WASH_MARGIN_X,
+                        };
+                        let mr = match next_char {
+                            None => 0.0,
+                            Some(c) if c.is_whitespace() => 1.0,
+                            Some(_) => KBD_WASH_MARGIN_X,
+                        };
+                        (inline_kbd_font_size(font_size), ml, mr, 0.0)
+                    }
+                    InlineDecor::Mark => (font_size, 0.5, 0.5, 0.0),
+                    InlineDecor::Sup => (inline_script_font_size(font_size), 0.0, 0.0, -font_size * 0.28),
+                    InlineDecor::Sub => (inline_script_font_size(font_size), 0.0, 0.0, font_size * 0.16),
+                    InlineDecor::None => (font_size, 0.0, 0.0, 0.0),
                 };
                 push_text_segments(
                     &mut out,
                     flat,
-                    code_range.clone(),
-                    inline_code_font_size(font_size),
+                    decor_range.clone(),
+                    seg_font_size,
                     line_height,
-                    true,
+                    decor,
                     margin_left,
                     margin_right,
+                    y_offset,
                     window,
                 );
-                offset = code_range.end;
+                offset = decor_range.end;
             }
         }
     }
@@ -981,7 +1112,8 @@ fn segments(
             offset..flat.text.len(),
             font_size,
             line_height,
-            false,
+            InlineDecor::None,
+            0.0,
             0.0,
             0.0,
             window,
@@ -990,9 +1122,9 @@ fn segments(
     out
 }
 
-/// Shape one contiguous text range (prose or inline code), splitting ONLY on
-/// hard newlines so CoreText runs once per hard line rather than once per word
-/// or CJK character.
+/// Shape one contiguous text range (prose or decorated inline span), splitting
+/// ONLY on hard newlines so CoreText runs once per hard line rather than once
+/// per word or CJK character.
 #[allow(clippy::too_many_arguments)]
 fn push_text_segments(
     out: &mut Vec<Segment>,
@@ -1000,15 +1132,17 @@ fn push_text_segments(
     range: Range<usize>,
     font_size: f32,
     line_height: f32,
-    is_code: bool,
+    decor: InlineDecor,
     margin_left: f32,
     margin_right: f32,
+    y_offset: f32,
     window: &mut Window,
 ) {
     if range.is_empty() {
         return;
     }
     let first_seg_index = out.len();
+    let pad_x = decor.pill_pad_x();
     let mut start = range.start;
     for part in flat.text[range.clone()].split_inclusive('\n') {
         let text = part.trim_end_matches('\n');
@@ -1022,10 +1156,11 @@ fn push_text_segments(
                 None,
             );
             let breaks = compute_breaks(text, &line);
-            let (ascent, descent) = if is_code {
-                // Anchor inline code to the prose line baseline so a line
-                // containing `code` never shifts vertically relative to
-                // neighbouring prose lines.
+            let (ascent, descent) = if decor.is_inline_box()
+                || matches!(decor, InlineDecor::Sup | InlineDecor::Sub)
+            {
+                // Anchor inline boxes and super/subscripts to the prose line
+                // baseline so lines containing them never wobble vertically.
                 (line_height * 0.8, line_height * 0.2)
             } else {
                 let leading = (line_height - f32::from(line.ascent + line.descent)) / 2.0;
@@ -1034,14 +1169,11 @@ fn push_text_segments(
                     f32::from(line.descent) + leading,
                 )
             };
-            let glue_next = !is_code && text.chars().next_back().is_some_and(is_opening_glue);
-            let glue_prev = !is_code && text.chars().next().is_some_and(is_closing_glue);
+            let glue_next = !decor.has_pill()
+                && text.chars().next_back().is_some_and(is_opening_glue);
+            let glue_prev = !decor.has_pill() && text.chars().next().is_some_and(is_closing_glue);
             let glyph_width = f32::from(line.width());
-            let width = if is_code {
-                CODE_WASH_PAD_X + glyph_width + CODE_WASH_PAD_X
-            } else {
-                glyph_width
-            };
+            let width = pad_x + glyph_width + pad_x;
             out.push(Segment {
                 range: start..end,
                 content: SegmentContent::Text {
@@ -1055,7 +1187,8 @@ fn push_text_segments(
                 descent,
                 pill_margin_left: 0.0,
                 pill_margin_right: 0.0,
-                is_code,
+                decor,
+                y_offset,
             });
             start = end;
         }
@@ -1068,22 +1201,23 @@ fn push_text_segments(
                 descent: line_height * 0.2,
                 pill_margin_left: 0.0,
                 pill_margin_right: 0.0,
-                is_code: false,
+                decor: InlineDecor::None,
+                y_offset: 0.0,
             });
             start += 1;
         }
     }
 
-    if is_code && out.len() > first_seg_index {
+    if decor.has_pill() && out.len() > first_seg_index {
         let last_seg_index = out.len() - 1;
         if let Some(first) = out.get_mut(first_seg_index)
-            && first.is_code
+            && first.decor == decor
         {
             first.pill_margin_left = margin_left;
             first.width += margin_left;
         }
         if let Some(last) = out.get_mut(last_seg_index)
-            && last.is_code
+            && last.decor == decor
         {
             last.pill_margin_right = margin_right;
             last.width += margin_right;
@@ -1096,20 +1230,17 @@ fn leading_atom_width(seg: &Segment) -> f32 {
         SegmentContent::Break => 0.0,
         SegmentContent::Formula(_) => seg.width,
         SegmentContent::Text { line, breaks, .. } => {
+            let pad = seg.decor.pill_pad_x();
             if let Some(first_bp) = breaks.first() {
-                if seg.is_code {
-                    seg.pill_margin_left + CODE_WASH_PAD_X + first_bp.x + CODE_WASH_PAD_X
+                if seg.decor.has_pill() {
+                    seg.pill_margin_left + pad + first_bp.x + pad
                 } else {
                     first_bp.x
                 }
             } else {
                 let glyph_w = f32::from(line.width());
-                if seg.is_code {
-                    seg.pill_margin_left
-                        + CODE_WASH_PAD_X
-                        + glyph_w
-                        + CODE_WASH_PAD_X
-                        + seg.pill_margin_right
+                if seg.decor.has_pill() {
+                    seg.pill_margin_left + pad + glyph_w + pad + seg.pill_margin_right
                 } else {
                     glyph_w
                 }
@@ -1308,7 +1439,8 @@ fn arrange(segments: &[Segment], width: f32, line_height: f32, align: TextAlign)
                     text_offset_x: 0.0,
                     pill_margin_left: 0.0,
                     pill_margin_right: 0.0,
-                    is_code: false,
+                    decor: InlineDecor::None,
+                    y_offset: 0.0,
                     origin: point(px(x), px(y)),
                     row_top: y,
                     row_height: 0.0,
@@ -1326,17 +1458,19 @@ fn arrange(segments: &[Segment], width: f32, line_height: f32, align: TextAlign)
                 } else {
                     0.0
                 };
+                let has_pill = seg.decor.has_pill();
+                let pad_x = seg.decor.pill_pad_x();
                 let last_bp_x = breaks.last().map_or(0.0, |bp| bp.x);
-                let tail_right_extra = if seg.is_code {
-                    CODE_WASH_PAD_X + seg.pill_margin_right
+                let tail_right_extra = if has_pill {
+                    pad_x + seg.pill_margin_right
                 } else {
                     0.0
                 };
-                let tail_left_extra = if seg.is_code {
+                let tail_left_extra = if has_pill {
                     if breaks.is_empty() {
-                        seg.pill_margin_left + CODE_WASH_PAD_X
+                        seg.pill_margin_left + pad_x
                     } else {
-                        CODE_WASH_PAD_X
+                        pad_x
                     }
                 } else {
                     0.0
@@ -1349,10 +1483,10 @@ fn arrange(segments: &[Segment], width: f32, line_height: f32, align: TextAlign)
                 };
 
                 // Fast path: whole segment (+ glued follower) fits on current row.
-                let full_left_margin = if seg.is_code { seg.pill_margin_left } else { 0.0 };
-                let full_left_pad = if seg.is_code { CODE_WASH_PAD_X } else { 0.0 };
-                let full_right_pad = if seg.is_code { CODE_WASH_PAD_X } else { 0.0 };
-                let full_right_margin = if seg.is_code { seg.pill_margin_right } else { 0.0 };
+                let full_left_margin = if has_pill { seg.pill_margin_left } else { 0.0 };
+                let full_left_pad = pad_x;
+                let full_right_pad = pad_x;
+                let full_right_margin = if has_pill { seg.pill_margin_right } else { 0.0 };
                 let full_offset_x = full_left_margin + full_left_pad;
                 let full_width = full_offset_x + total_text_width + full_right_pad + full_right_margin;
 
@@ -1368,7 +1502,8 @@ fn arrange(segments: &[Segment], width: f32, line_height: f32, align: TextAlign)
                         text_offset_x: full_offset_x,
                         pill_margin_left: full_left_margin,
                         pill_margin_right: full_right_margin,
-                        is_code: seg.is_code,
+                        decor: seg.decor,
+                        y_offset: seg.y_offset,
                         origin: point(px(x), px(y)),
                         row_top: y,
                         row_height: 0.0,
@@ -1390,12 +1525,12 @@ fn arrange(segments: &[Segment], width: f32, line_height: f32, align: TextAlign)
 
                 while cur_byte < total_len {
                     let is_first = cur_byte == 0;
-                    let left_margin = if seg.is_code && is_first {
+                    let left_margin = if has_pill && is_first {
                         seg.pill_margin_left
                     } else {
                         0.0
                     };
-                    let left_pad = if seg.is_code { CODE_WASH_PAD_X } else { 0.0 };
+                    let left_pad = pad_x;
                     let text_offset_x = left_margin + left_pad;
                     let rem_text_w = total_text_width - cur_x;
                     let rem_full_w = text_offset_x + rem_text_w + full_right_pad + full_right_margin;
@@ -1418,7 +1553,7 @@ fn arrange(segments: &[Segment], width: f32, line_height: f32, align: TextAlign)
                     }
 
                     let avail = width - sim_x;
-                    let mid_right_pad = if seg.is_code { CODE_WASH_PAD_X } else { 0.0 };
+                    let mid_right_pad = pad_x;
                     let max_text_w = avail - text_offset_x - mid_right_pad;
 
                     let fit_count = if max_text_w > 0.0 {
@@ -1534,7 +1669,8 @@ fn arrange(segments: &[Segment], width: f32, line_height: f32, align: TextAlign)
                         text_offset_x: piece.text_offset_x,
                         pill_margin_left: piece.pill_margin_left,
                         pill_margin_right: piece.pill_margin_right,
-                        is_code: seg.is_code,
+                        decor: seg.decor,
+                        y_offset: seg.y_offset,
                         origin: point(px(piece.x), px(y)),
                         row_top: y,
                         row_height: 0.0,
@@ -1561,31 +1697,47 @@ fn arrange(segments: &[Segment], width: f32, line_height: f32, align: TextAlign)
         px(y + ascent + descent),
     );
 
-    // Precompute inline-code pill rects once per layout width.
+    // Precompute inline pill rects once per layout width.
+    let push_pill = |pills: &mut Vec<Bounds<Pixels>>, rect: Bounds<Pixels>| {
+        if let Some(last) = pills.last_mut()
+            && (f32::from(last.top() - rect.top())).abs() < 0.5
+            && (f32::from(rect.left() - last.right())).abs() < 1.0
+        {
+            last.size.width = rect.right() - last.left();
+        } else {
+            pills.push(rect);
+        }
+    };
     let mut code_pills: Vec<Bounds<Pixels>> = Vec::new();
+    let mut kbd_pills: Vec<Bounds<Pixels>> = Vec::new();
+    let mut mark_pills: Vec<Bounds<Pixels>> = Vec::new();
     for fragment in &flow.fragments {
-        if !fragment.is_code {
+        if !fragment.decor.has_pill() {
             continue;
         }
         let pill_left = fragment.origin.x + px(fragment.pill_margin_left);
         let pill_right = fragment.origin.x + px(fragment.width - fragment.pill_margin_right);
-        let inset_y = CODE_WASH_INSET_Y.min((fragment.row_height - 12.0).max(0.0) / 2.0);
+        let base_inset = match fragment.decor {
+            InlineDecor::Mark => 1.5,
+            _ => CODE_WASH_INSET_Y,
+        };
+        let inset_y = base_inset.min((fragment.row_height - 12.0).max(0.0) / 2.0);
         let top = px(fragment.row_top + inset_y);
         let height = px((fragment.row_height - 2.0 * inset_y).max(1.0));
         let rect = Bounds::new(
             point(pill_left, top),
             size((pill_right - pill_left).max(px(0.0)), height),
         );
-        if let Some(last) = code_pills.last_mut()
-            && (f32::from(last.top() - rect.top())).abs() < 0.5
-            && (f32::from(rect.left() - last.right())).abs() < 1.0
-        {
-            last.size.width = rect.right() - last.left();
-        } else {
-            code_pills.push(rect);
+        match fragment.decor {
+            InlineDecor::Code => push_pill(&mut code_pills, rect),
+            InlineDecor::Kbd => push_pill(&mut kbd_pills, rect),
+            InlineDecor::Mark => push_pill(&mut mark_pills, rect),
+            _ => {}
         }
     }
     flow.code_pills = code_pills;
+    flow.kbd_pills = kbd_pills;
+    flow.mark_pills = mark_pills;
 
     flow
 }
@@ -1791,7 +1943,8 @@ mod tests {
             content: SegmentContent::Formula(0),
             pill_margin_left: 0.0,
             pill_margin_right: 0.0,
-            is_code: false,
+            decor: InlineDecor::None,
+            y_offset: 0.0,
         }
     }
 
@@ -2005,7 +2158,10 @@ mod tests {
             let segs = segments(&flat, &[], &[], 14.0, 24.0, window);
             // 3 prose segments + 2 inline code segments = 5 total (NOT one per CJK char!).
             assert_eq!(segs.len(), 5);
-            let code_segs: Vec<_> = segs.iter().filter(|seg| seg.is_code).collect();
+            let code_segs: Vec<_> = segs
+                .iter()
+                .filter(|seg| seg.decor == InlineDecor::Code)
+                .collect();
             assert_eq!(code_segs.len(), 2);
             for seg in &code_segs {
                 let SegmentContent::Text { line, .. } = &seg.content else {

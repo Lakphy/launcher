@@ -494,6 +494,10 @@ fn review_diff_flat_text(line: &crate::review_diff::Line, theme: &Theme) -> md::
         runs,
         links: Vec::new(),
         code_ranges: Vec::new(),
+        kbd_ranges: Vec::new(),
+        mark_ranges: Vec::new(),
+        sup_ranges: Vec::new(),
+        sub_ranges: Vec::new(),
         math: None,
         prose_flow: None,
         wrapped_cache: Default::default(),
@@ -1491,8 +1495,8 @@ mod tests {
             ("make", Some(Lang::Shell)),
             ("cpp", Some(Lang::C)),
             ("markdown", Some(Lang::Markdown)),
-            // Not yet lexed; these fall back to unhighlighted monospace.
-            ("elixir", None),
+            ("elixir", Some(Lang::Elixir)),
+            // Plain text falls back to unhighlighted monospace.
             ("text", None),
         ] {
             assert_eq!(lang_for_tag(language), expected, "{language}");
@@ -3447,7 +3451,7 @@ impl Launcher {
         }
         let (_, view) = cache.as_mut().expect("entry ensured above");
         view.set_text(editor_state.read(cx).content(), false);
-        let ctx = MarkdownCtx::new(
+        let mut ctx = MarkdownCtx::new(
             format!("file-preview-{relative_path}"),
             &palette,
             MarkdownMetrics::document(self.state.ui_font_size, self.state.code_font_size),
@@ -3456,6 +3460,13 @@ impl Launcher {
         .with_math_enabled(self.state.render_math)
         .with_math_context_menu(self.menu_handle("file-preview-math", cx))
         .with_link_handler(self.markdown_link_handler.clone());
+        if let Some(workspace) = self.selected_workspace_path() {
+            let file_dir = Path::new(relative_path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(|| workspace.to_path_buf(), |p| workspace.join(p));
+            ctx = ctx.with_base_dir(file_dir);
+        }
         let document = md::render::markdown(view, &ctx);
 
         let selection_input = {

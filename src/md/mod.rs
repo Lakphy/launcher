@@ -1,6 +1,9 @@
+pub mod emoji;
 pub mod highlight;
+pub mod html;
 mod math;
 pub mod mend;
+mod mermaid;
 pub mod parser;
 pub mod render;
 pub mod selection;

@@ -1243,10 +1243,14 @@ impl Launcher {
         metrics: MarkdownMetrics,
         animate_streaming: bool,
     ) -> MarkdownCtx<'a> {
-        MarkdownCtx::new(row, palette, metrics, self.transcript_selection.clone())
+        let mut ctx = MarkdownCtx::new(row, palette, metrics, self.transcript_selection.clone())
             .with_math_enabled(self.state.render_math)
             .with_link_handler(self.markdown_link_handler.clone())
-            .with_streaming_animation(animate_streaming)
+            .with_streaming_animation(animate_streaming);
+        if let Some(workspace) = self.selected_workspace_path() {
+            ctx = ctx.with_base_dir(workspace.to_path_buf());
+        }
+        ctx
     }
 
     /// The menu handle for `id`, created on first use.

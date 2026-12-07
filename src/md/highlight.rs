@@ -119,6 +119,16 @@ pub enum Lang {
     Css,
     Html,
     Sql,
+    Php,
+    Lua,
+    Zig,
+    Dart,
+    Elixir,
+    Haskell,
+    GraphQl,
+    Proto,
+    Hcl,
+    Nix,
     /// Markdown structure, with fenced code lexed by its embedded language.
     Markdown,
     Diff,
@@ -131,21 +141,38 @@ pub fn lang_for_tag(tag: &str) -> Option<Lang> {
         "rust" | "rs" => Lang::Rust,
         "js" | "jsx" | "mjs" | "cjs" | "javascript" | "node" | "ts" | "tsx" | "mts" | "cts"
         | "typescript" => Lang::Script,
-        "py" | "python" | "python3" => Lang::Python,
+        "py" | "python" | "python3" | "pyi" | "cython" | "starlark" | "bzl" => Lang::Python,
         "go" | "golang" => Lang::Go,
-        "c" | "h" | "cc" | "cpp" | "c++" | "cxx" | "hpp" | "objc" | "m" => Lang::C,
-        "java" | "kt" | "kotlin" | "scala" | "cs" | "csharp" | "c#" => Lang::Java,
-        "rb" | "ruby" | "gemfile" | "rake" => Lang::Ruby,
+        "c" | "h" | "cc" | "cpp" | "c++" | "cxx" | "hpp" | "hh" | "hxx" | "objc" | "obj-c"
+        | "objective-c" | "objectivec" | "objcpp" | "m" | "mm" | "cuda" | "cu" | "glsl"
+        | "wgsl" | "hlsl" | "metal" => Lang::C,
+        "java" | "kt" | "kotlin" | "kts" | "scala" | "cs" | "csharp" | "c#" | "groovy"
+        | "gradle" | "sol" | "solidity" => Lang::Java,
+        "rb" | "ruby" | "gemfile" | "rake" | "crystal" | "cr" => Lang::Ruby,
         "swift" => Lang::Swift,
-        "json" | "jsonc" | "json5" => Lang::Json,
+        "json" | "jsonc" | "json5" | "jsonl" | "ndjson" | "geojson" => Lang::Json,
         "yaml" | "yml" => Lang::Yaml,
-        "toml" | "ini" | "cfg" => Lang::Toml,
+        "toml" | "ini" | "cfg" | "conf" | "properties" | "dotenv" | "env" => Lang::Toml,
         "sh" | "bash" | "zsh" | "shell" | "shellscript" | "console" | "fish" | "dockerfile"
-        | "docker" | "makefile" | "make" => Lang::Shell,
+        | "docker" | "makefile" | "make" | "cmake" | "ps1" | "powershell" | "pwsh" | "perl"
+        | "pl" | "r" | "nginx" => Lang::Shell,
         "css" | "scss" | "sass" | "less" => Lang::Css,
-        "html" | "htm" | "xml" | "svg" | "vue" | "svelte" => Lang::Html,
-        "sql" | "postgres" | "postgresql" | "mysql" | "sqlite" => Lang::Sql,
-        "md" | "markdown" | "mdx" | "mdown" => Lang::Markdown,
+        "html" | "htm" | "xhtml" | "xml" | "svg" | "vue" | "svelte" | "astro" | "plist"
+        | "xaml" => Lang::Html,
+        "sql" | "postgres" | "postgresql" | "pgsql" | "mysql" | "sqlite" | "tsql" | "plsql" => {
+            Lang::Sql
+        }
+        "php" | "phtml" => Lang::Php,
+        "lua" | "luau" => Lang::Lua,
+        "zig" => Lang::Zig,
+        "dart" => Lang::Dart,
+        "elixir" | "ex" | "exs" | "julia" | "jl" => Lang::Elixir,
+        "haskell" | "hs" | "elm" | "purescript" | "purs" => Lang::Haskell,
+        "graphql" | "gql" => Lang::GraphQl,
+        "proto" | "protobuf" | "prisma" => Lang::Proto,
+        "hcl" | "tf" | "terraform" | "tfvars" => Lang::Hcl,
+        "nix" => Lang::Nix,
+        "md" | "markdown" | "mdx" | "mdown" | "gfm" => Lang::Markdown,
         "diff" | "patch" => Lang::Diff,
         _ => return None,
     })
@@ -786,6 +813,144 @@ fn spec(lang: Lang) -> LangSpec {
                 "with",
             ],
             literals: &["null", "true", "false"],
+            capitalized_types: false,
+            ..DEFAULT_SPEC
+        },
+        Lang::Php => LangSpec {
+            line_comments: &["//", "#"],
+            keywords: &[
+                "abstract", "and", "array", "as", "break", "callable", "case", "catch", "class",
+                "clone", "const", "continue", "declare", "default", "do", "echo", "else", "elseif",
+                "empty", "enum", "extends", "final", "finally", "fn", "for", "foreach", "function",
+                "global", "goto", "if", "implements", "include", "include_once", "instanceof",
+                "interface", "isset", "list", "match", "namespace", "new", "or", "print", "private",
+                "protected", "public", "readonly", "require", "require_once", "return", "static",
+                "switch", "throw", "trait", "try", "unset", "use", "var", "while", "xor", "yield",
+            ],
+            literals: &["true", "false", "null", "self", "parent"],
+            meta_sigils: &['$'],
+            ..DEFAULT_SPEC
+        },
+        Lang::Lua => LangSpec {
+            line_comments: &["--"],
+            block_comment: Some(("--[[", "]]")),
+            keywords: &[
+                "and", "break", "do", "else", "elseif", "end", "for", "function", "goto", "if",
+                "in", "local", "not", "or", "repeat", "return", "then", "until", "while",
+            ],
+            literals: &["true", "false", "nil", "self"],
+            capitalized_types: false,
+            ..DEFAULT_SPEC
+        },
+        Lang::Zig => LangSpec {
+            line_comments: &["//"],
+            block_comment: None,
+            keywords: &[
+                "addrspace", "align", "allowzero", "and", "anyframe", "anytype", "asm", "async",
+                "await", "break", "callconv", "catch", "comptime", "const", "continue", "defer",
+                "else", "enum", "errdefer", "error", "export", "extern", "fn", "for", "if",
+                "inline", "linksection", "noalias", "noinline", "nosuspend", "opaque", "or",
+                "orelse", "packed", "pub", "resume", "return", "struct", "suspend", "switch",
+                "test", "threadlocal", "try", "union", "unreachable", "var", "volatile", "while",
+            ],
+            literals: &["true", "false", "null", "undefined"],
+            types: &[
+                "bool", "f16", "f32", "f64", "f128", "i8", "i16", "i32", "i64", "i128", "isize",
+                "u8", "u16", "u32", "u64", "u128", "usize", "void", "noreturn", "type", "anyerror",
+            ],
+            meta_sigils: &['@'],
+            ..DEFAULT_SPEC
+        },
+        Lang::Dart => LangSpec {
+            strings: &[TRIPLE_DOUBLE, TRIPLE_SINGLE, DOUBLE, SINGLE],
+            keywords: &[
+                "abstract", "as", "assert", "async", "await", "base", "break", "case", "catch",
+                "class", "const", "continue", "covariant", "default", "deferred", "do", "dynamic",
+                "else", "enum", "export", "extends", "extension", "external", "factory", "final",
+                "finally", "for", "Function", "get", "hide", "if", "implements", "import", "in",
+                "interface", "is", "late", "library", "mixin", "new", "on", "operator", "part",
+                "required", "rethrow", "return", "sealed", "set", "show", "static", "super",
+                "switch", "sync", "this", "throw", "try", "typedef", "var", "void", "when",
+                "while", "with", "yield",
+            ],
+            literals: &["true", "false", "null"],
+            types: &["bool", "double", "int", "num", "String", "Object", "Never"],
+            meta_sigils: &['@'],
+            ..DEFAULT_SPEC
+        },
+        Lang::Elixir => LangSpec {
+            line_comments: &["#"],
+            block_comment: None,
+            strings: &[TRIPLE_DOUBLE, DOUBLE, SINGLE],
+            keywords: &[
+                "after", "and", "case", "catch", "cond", "def", "defimpl", "defmacro", "defmodule",
+                "defp", "defprotocol", "defstruct", "do", "else", "end", "fn", "for", "if",
+                "import", "in", "not", "or", "quote", "raise", "receive", "require", "rescue",
+                "try", "unless", "unquote", "use", "when", "with", "function", "struct", "mutable",
+                "return", "while", "begin", "module", "using", "export", "let", "local", "global",
+            ],
+            literals: &["true", "false", "nil", "nothing"],
+            meta_sigils: &['@', ':'],
+            ..DEFAULT_SPEC
+        },
+        Lang::Haskell => LangSpec {
+            line_comments: &["--"],
+            block_comment: Some(("{-", "-}")),
+            keywords: &[
+                "as", "case", "class", "data", "default", "deriving", "do", "else", "forall",
+                "foreign", "hiding", "if", "import", "in", "infix", "infixl", "infixr", "instance",
+                "let", "mdo", "module", "newtype", "of", "proc", "qualified", "rec", "then",
+                "type", "where",
+            ],
+            literals: &["True", "False", "Nothing", "Just", "Left", "Right"],
+            ..DEFAULT_SPEC
+        },
+        Lang::GraphQl => LangSpec {
+            line_comments: &["#"],
+            block_comment: None,
+            strings: &[TRIPLE_DOUBLE, DOUBLE],
+            keywords: &[
+                "directive", "enum", "extend", "fragment", "implements", "input", "interface",
+                "mutation", "on", "query", "repeatable", "scalar", "schema", "subscription",
+                "type", "union",
+            ],
+            literals: &["true", "false", "null"],
+            meta_sigils: &['@', '$'],
+            ..DEFAULT_SPEC
+        },
+        Lang::Proto => LangSpec {
+            keywords: &[
+                "datasource", "enum", "extend", "extensions", "generator", "import", "map",
+                "message", "model", "oneof", "option", "optional", "package", "public", "repeated",
+                "required", "reserved", "returns", "rpc", "service", "stream", "syntax", "to",
+                "type", "view",
+            ],
+            literals: &["true", "false"],
+            types: &[
+                "bool", "bytes", "double", "fixed32", "fixed64", "float", "int32", "int64",
+                "sfixed32", "sfixed64", "sint32", "sint64", "string", "uint32", "uint64",
+            ],
+            meta_sigils: &['@'],
+            ..DEFAULT_SPEC
+        },
+        Lang::Hcl => LangSpec {
+            line_comments: &["#", "//"],
+            keywords: &[
+                "data", "dynamic", "for", "for_each", "in", "locals", "module", "output",
+                "provider", "resource", "terraform", "variable",
+            ],
+            literals: &["true", "false", "null"],
+            extra_identifier: &['_', '-'],
+            ..DEFAULT_SPEC
+        },
+        Lang::Nix => LangSpec {
+            line_comments: &["#"],
+            strings: &[DOUBLE],
+            keywords: &[
+                "assert", "else", "if", "in", "inherit", "let", "or", "rec", "then", "with",
+            ],
+            literals: &["true", "false", "null"],
+            extra_identifier: &['_', '-'],
             capitalized_types: false,
             ..DEFAULT_SPEC
         },
