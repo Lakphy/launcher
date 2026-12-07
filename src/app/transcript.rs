@@ -1,6 +1,74 @@
 use super::*;
 
+/// O(1) lookup index over the active session's turns and messages, rebuilt
+/// alongside `transcript_row_kinds` whenever the transcript fingerprint moves.
+#[derive(Default)]
+pub(super) struct TranscriptIndex {
+    pub(super) turn_by_id: HashMap<Uuid, usize>,
+    pub(super) running_turns: HashSet<Uuid>,
+    pub(super) footer_message_by_turn: HashMap<Uuid, usize>,
+    pub(super) first_user_message: Option<usize>,
+    pub(super) last_provider_started_turn_index: Option<usize>,
+}
+
+impl TranscriptIndex {
+    fn build(session: &AgentSession) -> Self {
+        let mut turn_by_id = HashMap::with_capacity(session.turns.len());
+        let mut running_turns = HashSet::new();
+        let mut last_provider_started_turn_index = None;
+        for (index, turn) in session.turns.iter().enumerate() {
+            turn_by_id.insert(turn.id, index);
+            if turn.status == TurnStatus::Running {
+                running_turns.insert(turn.id);
+            }
+            if turn.provider_turn_started {
+                last_provider_started_turn_index = Some(index);
+            }
+        }
+
+        let mut footer_message_by_turn = HashMap::with_capacity(session.turns.len());
+        let mut first_user_message = None;
+        for (index, message) in session.messages.iter().enumerate() {
+            match message.role {
+                MessageRole::User if first_user_message.is_none() => {
+                    first_user_message = Some(index);
+                }
+                MessageRole::Assistant => {
+                    if let Some(turn_id) = message.turn_id {
+                        footer_message_by_turn.insert(turn_id, index);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Self {
+            turn_by_id,
+            running_turns,
+            footer_message_by_turn,
+            first_user_message,
+            last_provider_started_turn_index,
+        }
+    }
+}
+
 impl Launcher {
+    /// Ensure `transcript_index` matches the current row-kinds fingerprint.
+    pub(super) fn ensure_transcript_index(&self) {
+        if self.transcript_row_kinds_fingerprint.get().is_none() {
+            self.refresh_transcript_row_kinds();
+        }
+        let fingerprint = self.transcript_row_kinds_fingerprint.get();
+        if self.transcript_index_fingerprint.get() != fingerprint {
+            let index = self
+                .selected_session()
+                .map(TranscriptIndex::build)
+                .unwrap_or_default();
+            *self.transcript_index.borrow_mut() = index;
+            self.transcript_index_fingerprint.set(fingerprint);
+        }
+    }
+
     /// One list row per message plus each ordered non-message turn block.
     pub(super) fn transcript_row_count(&self) -> usize {
         self.refresh_transcript_row_kinds()
@@ -48,7 +116,12 @@ impl Launcher {
         &self,
         message_index: usize,
     ) -> (Option<SharedString>, Option<u64>) {
-        self.refresh_transcript_row_kinds();
+        // `sync_transcript_rows` already refreshed the row-kinds fingerprint
+        // at the top of this frame; avoid re-hashing the whole session once per
+        // visible row.
+        if self.transcript_row_kinds_fingerprint.get().is_none() {
+            self.refresh_transcript_row_kinds();
+        }
         let fingerprint = self.transcript_row_kinds_fingerprint.get();
         if self.assistant_footer_fingerprint.get() != fingerprint {
             self.assistant_footer_cache.borrow_mut().clear();
@@ -464,6 +537,12 @@ pub(super) fn transcript_navigation_turns(
     // Message rows keep ascending message order through folding, so one cursor
     // walk resolves every prompt's row. A `position` scan from the top per
     // turn made this quadratic over a long session.
+    let running_turns: HashSet<Uuid> = session
+        .turns
+        .iter()
+        .filter(|turn| turn.status == TurnStatus::Running)
+        .map(|turn| turn.id)
+        .collect();
     let mut row_cursor = 0;
     let mut turns = Vec::with_capacity(user_message_indexes.len());
     for (turn_index, message_index) in user_message_indexes.iter().copied().enumerate() {
@@ -486,12 +565,9 @@ pub(super) fn transcript_navigation_turns(
             .get(turn_index + 1)
             .copied()
             .unwrap_or(session.messages.len());
-        let turn_running = message.turn_id.is_some_and(|turn_id| {
-            session
-                .turns
-                .iter()
-                .any(|turn| turn.id == turn_id && turn.status == TurnStatus::Running)
-        });
+        let turn_running = message
+            .turn_id
+            .is_some_and(|turn_id| running_turns.contains(&turn_id));
         let response = (!turn_running)
             .then(|| {
                 session.messages[message_index + 1..next_user_index]
@@ -526,16 +602,47 @@ pub(super) fn transcript_navigation_turns(
 }
 
 pub(super) fn navigation_preview_snippet(content: &str, max_graphemes: usize) -> String {
-    let normalized = content.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut graphemes = normalized.graphemes(true);
-    let snippet = graphemes.by_ref().take(max_graphemes).collect::<String>();
-    if graphemes.next().is_some() {
-        format!("{snippet}…")
-    } else {
-        snippet
+    if max_graphemes == 0 {
+        return if content.split_whitespace().next().is_some() {
+            "…".to_owned()
+        } else {
+            String::new()
+        };
     }
+    // Stream whitespace-normalized words and stop immediately once
+    // `max_graphemes + 1` graphemes are seen so a 100 KB response never gets
+    // split and joined in full just to extract a 240-grapheme preview.
+    let mut snippet = String::with_capacity(max_graphemes.min(256) * 2);
+    let mut count = 0usize;
+    let mut truncated = false;
+    for word in content.split_whitespace() {
+        if count > 0 {
+            if count == max_graphemes {
+                truncated = true;
+                break;
+            }
+            snippet.push(' ');
+            count += 1;
+        }
+        for grapheme in word.graphemes(true) {
+            if count == max_graphemes {
+                truncated = true;
+                break;
+            }
+            snippet.push_str(grapheme);
+            count += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        snippet.push('…');
+    }
+    snippet
 }
 
+#[cfg(test)]
 pub(super) fn active_navigation_turn_index(
     turn_rows: &[usize],
     scroll_top_row: usize,
@@ -933,15 +1040,40 @@ pub(super) fn folded_transcript_row_kinds(
     let mut fold_anchors = HashMap::new();
     let mut response_footers = HashMap::new();
 
+    // Group raw rows by turn in ONE O(messages + blocks) pass instead of
+    // calling `turn_rows` per turn (which was O(turns × (messages + blocks))).
+    // Only assistant messages and turn blocks belong to a turn's foldable work;
+    // user prompts open a turn and never fold away.
+    let mut rows_by_turn: HashMap<Uuid, Vec<TranscriptRowKind>> =
+        HashMap::with_capacity(session.turns.len());
+    for &row in &raw_rows {
+        let turn_id = match row {
+            TranscriptRowKind::Message(index) => session
+                .messages
+                .get(index)
+                .filter(|message| message.role == MessageRole::Assistant)
+                .and_then(|message| message.turn_id),
+            TranscriptRowKind::TurnBlock(index) => {
+                session.transcript_blocks.get(index).and_then(|b| b.turn_id)
+            }
+            _ => None,
+        };
+        if let Some(turn_id) = turn_id {
+            rows_by_turn.entry(turn_id).or_default().push(row);
+        }
+    }
+
     for turn in &session.turns {
         if turn.status == TurnStatus::Running {
             continue;
         }
-        let turn_rows = turn_rows(session, turn.id);
-        if let Some(message_index) = response_footer_message_index_from_rows(session, &turn_rows) {
+        let Some(turn_rows) = rows_by_turn.get(&turn.id) else {
+            continue;
+        };
+        if let Some(message_index) = response_footer_message_index_from_rows(session, turn_rows) {
             response_footers.insert(turn.id, message_index);
         }
-        let hidden = &turn_rows[..turn_answer_start(session, &turn_rows)];
+        let hidden = &turn_rows[..turn_answer_start(session, turn_rows)];
         let Some(anchor) = hidden.first().copied() else {
             continue;
         };
@@ -1277,6 +1409,7 @@ pub(super) fn message_opens_turn(messages: &[Message], message_index: usize) -> 
         .any(|earlier| earlier.role == MessageRole::User)
 }
 
+#[cfg(test)]
 pub(super) fn message_starts_followup_turn(messages: &[Message], message_index: usize) -> bool {
     messages
         .get(message_index)

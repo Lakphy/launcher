@@ -464,7 +464,7 @@ pub(super) fn render_diff_code_row(
 fn review_diff_flat_text(line: &crate::review_diff::Line, theme: &Theme) -> md::render::FlatText {
     let text = line.content.clone();
     let palette = MarkdownPalette::from_theme(theme);
-    let code_font = font(md::render::MONO_FAMILY);
+    let code_font = crate::assets::mono_font();
     let mut runs = Vec::with_capacity(line.tokens.len() * 2 + 1);
     let mut offset = 0;
     let mut push = |len: usize, color: Hsla| {
@@ -495,6 +495,8 @@ fn review_diff_flat_text(line: &crate::review_diff::Line, theme: &Theme) -> md::
         links: Vec::new(),
         code_ranges: Vec::new(),
         math: None,
+        prose_flow: None,
+        wrapped_cache: Default::default(),
     }
 }
 
@@ -3340,7 +3342,7 @@ impl Launcher {
                         let text = SharedString::from(number.to_string());
                         let run = gpui::TextRun {
                             len: text.len(),
-                            font: gpui::font(md::render::MONO_FAMILY),
+                            font: crate::assets::mono_font(),
                             color: number_color,
                             ..Default::default()
                         };
@@ -3441,7 +3443,7 @@ impl Launcher {
         let palette = MarkdownPalette::from_theme(&theme);
         let mut cache = self.file_preview_markdown.borrow_mut();
         if !matches!(cache.as_ref(), Some((cached, _)) if cached == relative_path) {
-            *cache = Some((relative_path.to_owned(), MarkdownView::new()));
+            *cache = Some((relative_path.to_owned(), MarkdownView::document()));
         }
         let (_, view) = cache.as_mut().expect("entry ensured above");
         view.set_text(editor_state.read(cx).content(), false);
@@ -3484,9 +3486,12 @@ impl Launcher {
                     .child(md::render::frame_reset(self.file_preview_selection.clone()))
                     .child(
                         div()
-                            .px(px(16.0))
-                            .pt(px(14.0))
-                            .pb(px(24.0))
+                            .w_full()
+                            .max_w(px(760.0))
+                            .mx_auto()
+                            .px(px(28.0))
+                            .pt(px(22.0))
+                            .pb(px(36.0))
                             .text_color(theme.text)
                             .children(document),
                     ),

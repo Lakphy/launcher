@@ -497,7 +497,7 @@ impl Render for Launcher {
             .flex()
             .bg(theme.sidebar)
             .text_color(theme.text)
-            .font_family(".SystemUIFont")
+            .font(crate::assets::sans_font())
             // Both panels slide through a container that narrows while their
             // content keeps its full width and is clipped: the sidebar and the
             // right panel never reflow on the way in or out, and their bounds

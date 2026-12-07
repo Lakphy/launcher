@@ -855,6 +855,7 @@ impl Launcher {
             .sum();
         if cached_bytes > MAX_CACHED_MESSAGE_SOURCE_BYTES {
             message_markdown.clear();
+            self.message_markdown_lru.borrow_mut().clear();
         }
         for id in streaming_messages {
             message_markdown

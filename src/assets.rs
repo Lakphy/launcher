@@ -1,7 +1,8 @@
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use anyhow::Result;
-use gpui::{App, AssetSource, SharedString};
+use gpui::{App, AssetSource, Font, FontFallbacks, SharedString, font};
 
 /// Icons embedded in the binary so the app stays a single artifact.
 pub struct Assets;
@@ -210,27 +211,88 @@ const ICONS: &[(&str, &[u8])] = icons![
 ];
 
 const TEXT_FONTS: &[&[u8]] = &[
-    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
-    include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf"),
-    include_bytes!("../assets/fonts/JetBrainsMono-Italic.ttf"),
-    include_bytes!("../assets/fonts/JetBrainsMono-BoldItalic.ttf"),
+    include_bytes!("../assets/fonts/GoogleSans-Regular.ttf"),
+    include_bytes!("../assets/fonts/GoogleSans-Medium.ttf"),
+    include_bytes!("../assets/fonts/GoogleSans-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/GoogleSans-Bold.ttf"),
+    include_bytes!("../assets/fonts/GoogleSans-Italic.ttf"),
+    include_bytes!("../assets/fonts/GoogleSans-SemiBoldItalic.ttf"),
+    include_bytes!("../assets/fonts/GoogleSans-BoldItalic.ttf"),
+    include_bytes!("../assets/fonts/GoogleSansCode-Regular.ttf"),
+    include_bytes!("../assets/fonts/GoogleSansCode-Medium.ttf"),
+    include_bytes!("../assets/fonts/GoogleSansCode-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/GoogleSansCode-Bold.ttf"),
+    include_bytes!("../assets/fonts/GoogleSansCode-Italic.ttf"),
+    include_bytes!("../assets/fonts/GoogleSansCode-BoldItalic.ttf"),
+];
+
+/// Embedded CJK sans faces for uniform cross-platform Chinese rendering behind
+/// Google Sans and Google Sans Code. Registered with CoreText on macOS so
+/// cascade matching (`FontFallbacks`) resolves them without duplicating them in
+/// GPUI's memory source, and registered via `add_fonts` on other platforms.
+const CJK_FALLBACK_FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/NotoSansSC-Regular.ttf"),
+    include_bytes!("../assets/fonts/NotoSansSC-SemiBold.ttf"),
 ];
 
 /// Symbols-only icon face resolved via CoreText cascade (`FontFallbacks`),
 /// never as a primary GPUI family; see `register_fonts_with_coretext`.
 const SYMBOLS_FONT: &[u8] = include_bytes!("../assets/fonts/SymbolsNerdFontMono-Regular.ttf");
 
+/// Primary UI & prose family (bundled static weights).
+pub const SANS_FONT_FAMILY: &str = "Google Sans";
+/// Primary monospace family for code, diffs, and terminal (bundled static weights).
+pub const MONO_FONT_FAMILY: &str = "Google Sans Code";
+/// Bundled CJK fallback family paired with [`SANS_FONT_FAMILY`] and [`MONO_FONT_FAMILY`].
+pub const CJK_FONT_FAMILY: &str = "Noto Sans SC";
 /// Family name of [`SYMBOLS_FONT`] for `FontFallbacks` lists.
 pub const SYMBOLS_FONT_FAMILY: &str = "Symbols Nerd Font Mono";
 
+static TEXT_FONT_FALLBACKS: LazyLock<FontFallbacks> =
+    LazyLock::new(|| FontFallbacks::from_fonts(vec![CJK_FONT_FAMILY.to_owned()]));
+
+/// Shared fallback chain (`Noto Sans SC` → platform locale cascade) for all
+/// bundled sans and monospace faces.
+pub fn text_font_fallbacks() -> FontFallbacks {
+    TEXT_FONT_FALLBACKS.clone()
+}
+
+/// Primary UI & prose font with CJK fallback cascade attached.
+pub fn sans_font() -> Font {
+    let mut face = font(SANS_FONT_FAMILY);
+    face.fallbacks = Some(text_font_fallbacks());
+    face
+}
+
+/// Primary monospace font with CJK fallback cascade attached.
+pub fn mono_font() -> Font {
+    let mut face = font(MONO_FONT_FAMILY);
+    face.fallbacks = Some(text_font_fallbacks());
+    face
+}
+
 pub fn register_fonts(cx: &App) -> Result<()> {
-    cx.text_system().add_fonts(
+    register_fonts_with(cx.text_system())
+}
+
+pub(crate) fn register_fonts_with(text_system: &gpui::TextSystem) -> Result<()> {
+    text_system.add_fonts(
         TEXT_FONTS
             .iter()
             .map(|font| Cow::Borrowed(*font))
             .collect::<Vec<_>>(),
     )?;
-    crate::platform::register_fonts_with_coretext(&[SYMBOLS_FONT])
+    #[cfg(not(target_os = "macos"))]
+    text_system.add_fonts(
+        CJK_FALLBACK_FONTS
+            .iter()
+            .map(|font| Cow::Borrowed(*font))
+            .collect::<Vec<_>>(),
+    )?;
+    let mut coretext_fonts = Vec::with_capacity(CJK_FALLBACK_FONTS.len() + 1);
+    coretext_fonts.extend_from_slice(CJK_FALLBACK_FONTS);
+    coretext_fonts.push(SYMBOLS_FONT);
+    crate::platform::register_fonts_with_coretext(&coretext_fonts)
 }
 
 impl AssetSource for Assets {

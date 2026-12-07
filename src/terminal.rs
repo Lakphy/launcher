@@ -70,16 +70,20 @@ const TERMINAL_LINK_REGEX: &str = "((ipfs:|ipns:|magnet:|mailto:|gemini://|gophe
                                    [^\u{0000}-\u{001F}\u{007F}-\u{009F}<>\"\\s{-}\\^⟨⟩`\\\\]+";
 const MAX_TERMINAL_LINK_SEARCH_LINES: i32 = 100;
 
-/// Icon glyphs (nerd-font private-use codepoints) resolve through CoreText's
-/// cascade rather than run splitting: JetBrains Mono itself keeps the
-/// Powerline range it covers, everything else falls through to the bundled
-/// symbols face registered in [`crate::assets::register_fonts`].
+/// Icon glyphs (nerd-font private-use codepoints) and CJK characters resolve
+/// through CoreText's cascade rather than run splitting: Google Sans Code keeps
+/// the Latin/box-drawing/Powerline range it covers, while CJK falls through to
+/// Noto Sans SC and icons fall through to the bundled symbols face registered
+/// in [`crate::assets::register_fonts`].
 static TERMINAL_FONT_FALLBACKS: LazyLock<FontFallbacks> = LazyLock::new(|| {
-    FontFallbacks::from_fonts(vec![crate::assets::SYMBOLS_FONT_FAMILY.to_owned()])
+    FontFallbacks::from_fonts(vec![
+        crate::assets::CJK_FONT_FAMILY.to_owned(),
+        crate::assets::SYMBOLS_FONT_FAMILY.to_owned(),
+    ])
 });
 
 fn terminal_font() -> gpui::Font {
-    let mut terminal_font = font("JetBrains Mono");
+    let mut terminal_font = font(crate::assets::MONO_FONT_FAMILY);
     terminal_font.fallbacks = Some(TERMINAL_FONT_FALLBACKS.clone());
     terminal_font
 }

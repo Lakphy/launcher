@@ -1,6 +1,7 @@
 use super::right_panel::{DiffRowStyle, render_diff_code_row};
 use super::*;
 use base64::Engine as _;
+use gpui::{List, ScrollDelta};
 
 const CHANGED_FILES_PREVIEW_LIMIT: usize = 3;
 /// Keep one virtualized transcript row bounded even when a generator touches
@@ -13,6 +14,72 @@ const ACTIVITY_DIFF_MAX_HEIGHT: f32 = 400.0;
 /// Aligns a hunk separator with the line numbers in the rows below it; see
 /// `DiffRowStyle::ACTIVITY`.
 const ACTIVITY_DIFF_GUTTER_WIDTH: f32 = 52.0;
+/// GPUI's `List` converts `ScrollDelta::Lines` using a fixed 20 px line height
+/// and applies `ScrollDelta::Pixels` at 1.0x. Adding a gentle, velocity-shaped
+/// boost on the transcript lowers perceived scroll damping on both trackpads
+/// (keeping slow reading precise while letting flicks glide farther) and
+/// discrete mouse wheels (~44 px per line notch).
+const GPUI_LIST_LINE_SCROLL_PX: f32 = 20.0;
+const TRANSCRIPT_LINE_SCROLL_PX: f32 = 44.0;
+const TRANSCRIPT_PIXEL_GAIN_MIN: f32 = 1.20;
+const TRANSCRIPT_PIXEL_GAIN_MAX: f32 = 1.75;
+const TRANSCRIPT_PIXEL_RAMP_START: f32 = 4.0;
+const TRANSCRIPT_PIXEL_RAMP_END: f32 = 36.0;
+
+fn transcript_scroll_extra_y(delta: ScrollDelta) -> Pixels {
+    match delta {
+        ScrollDelta::Pixels(delta) => {
+            let y = f32::from(delta.y);
+            let mag = y.abs();
+            if mag <= f32::EPSILON {
+                return Pixels::ZERO;
+            }
+            let t = ((mag - TRANSCRIPT_PIXEL_RAMP_START)
+                / (TRANSCRIPT_PIXEL_RAMP_END - TRANSCRIPT_PIXEL_RAMP_START))
+                .clamp(0.0, 1.0);
+            let smooth = t * t * (3.0 - 2.0 * t);
+            let gain = TRANSCRIPT_PIXEL_GAIN_MIN
+                + (TRANSCRIPT_PIXEL_GAIN_MAX - TRANSCRIPT_PIXEL_GAIN_MIN) * smooth;
+            px(y * (gain - 1.0))
+        }
+        ScrollDelta::Lines(delta) => {
+            if delta.y.abs() <= f32::EPSILON {
+                return Pixels::ZERO;
+            }
+            px(delta.y * (TRANSCRIPT_LINE_SCROLL_PX - GPUI_LIST_LINE_SCROLL_PX))
+        }
+    }
+}
+
+/// Wraps the transcript `List` so its bubble-phase wheel listener runs right
+/// after `List`'s built-in scroll handler and never fires when a nested
+/// scrollable or the navigation rail called `stop_propagation`. Coalesces
+/// multiple events within one frame the same way `List` does.
+fn wrap_transcript_list_with_scroll_boost(
+    list_element: List,
+    list_state: ListState,
+    anchor_end_space: Pixels,
+) -> Div {
+    let accumulated_extra_y = Cell::new(Pixels::ZERO);
+    div()
+        .size_full()
+        .on_scroll_wheel(move |event, _, _| {
+            let extra_y = transcript_scroll_extra_y(event.delta);
+            let total_extra_y = accumulated_extra_y.get() + extra_y;
+            accumulated_extra_y.set(total_extra_y);
+            if total_extra_y == Pixels::ZERO {
+                return;
+            }
+            if list_state.max_offset_for_scrollbar().y <= px(0.5)
+                && anchor_end_space <= Pixels::ZERO
+            {
+                return;
+            }
+            let current = list_state.scroll_px_offset_for_scrollbar();
+            list_state.set_offset_from_scrollbar(point(Pixels::ZERO, current.y + total_extra_y));
+        })
+        .child(list_element)
+}
 
 #[derive(Clone, Debug)]
 struct ConversationNavigationRailSnapshot {
@@ -68,7 +135,6 @@ impl ConversationNavigationRail {
     pub(super) fn new() -> Self {
         let turn_list_state = ListState::new(0, ListAlignment::Top, px(48.0))
             .with_uniform_item_height(px(NAVIGATION_RAIL_TURN_HEIGHT));
-        turn_list_state.set_scroll_handler(|_, window, _| window.refresh());
         Self {
             launcher: None,
             snapshot: ConversationNavigationRailSnapshot::default(),
@@ -300,15 +366,17 @@ impl Launcher {
                 chat_viewport_width,
             );
             let scroll_top_row = transcript_rows.logical_scroll_top().item_ix;
-            let turn_rows = navigation_turns
-                .iter()
-                .map(|turn| turn.row_index)
-                .collect::<Vec<_>>();
-            let active_turn = active_navigation_turn_index(
-                &turn_rows,
-                scroll_top_row,
-                !self.transcript_is_scrolled.get(),
-            )
+            let active_turn = if navigation_turns.is_empty() {
+                None
+            } else if !self.transcript_is_scrolled.get() {
+                Some(navigation_turns.len() - 1)
+            } else {
+                Some(
+                    navigation_turns
+                        .partition_point(|turn| turn.row_index <= scroll_top_row)
+                        .saturating_sub(1),
+                )
+            }
             .map(|index| navigation_turns[index].message_id);
             let navigation_rail_snapshot = ConversationNavigationRailSnapshot {
                 visible: navigation_rail_visible,
@@ -348,8 +416,8 @@ impl Launcher {
             // Painted before any row, so the frame's selection registry holds
             // exactly the text elements this frame put on screen, in order.
             .child(md::render::frame_reset(self.transcript_selection.clone()))
-            .child(
-                list(transcript_rows, move |index, window, cx| {
+            .child(wrap_transcript_list_with_scroll_boost(
+                list(transcript_rows.clone(), move |index, window, cx| {
                     entity
                         .upgrade()
                         .map(|entity| {
@@ -359,7 +427,9 @@ impl Launcher {
                 })
                 .size_full()
                 .pb(anchor_end_space),
-            )
+                transcript_rows,
+                anchor_end_space,
+            ))
             .children(navigation_rail)
             .children(scroll_to_bottom)
             .child(scrollbar::vertical(
@@ -1008,7 +1078,10 @@ impl Launcher {
             return None;
         }
         let turn_id = message.turn_id?;
-        let turn = session.turns.iter().find(|turn| turn.id == turn_id)?;
+        self.ensure_transcript_index();
+        let index = self.transcript_index.borrow();
+        let turn_ix = *index.turn_by_id.get(&turn_id)?;
+        let turn = session.turns.get(turn_ix)?;
         if !session.provider.supports_conversation_rollback() {
             return None;
         }
@@ -1031,8 +1104,10 @@ impl Launcher {
         {
             return None;
         }
-        let rollback_turns = session.provider_turns_after(retained_turn_count);
-        if rollback_turns > 0 && session.provider_cursor.is_none() {
+        let has_provider_turns_after = index
+            .last_provider_started_turn_index
+            .is_some_and(|last| last >= retained_turn_count);
+        if has_provider_turns_after && session.provider_cursor.is_none() {
             return None;
         }
         Some(UserMessageAction {
@@ -1114,7 +1189,7 @@ impl Launcher {
         let session = self.selected_session()?;
         let message = session.messages.get(message_index)?;
         if message.role != MessageRole::Assistant
-            || assistant_response_footer_index(session, message_index) != Some(message_index)
+            || message.streaming
             || !matches!(session.status, SessionStatus::Idle | SessionStatus::Failed)
             || !session.provider.supports_conversation_fork()
             || session
@@ -1125,10 +1200,18 @@ impl Launcher {
             return None;
         }
         let turn_id = message.turn_id?;
-        let turn = session
-            .turns
-            .iter()
-            .find(|turn| turn.id == turn_id && turn.provider_turn_started)?;
+        self.ensure_transcript_index();
+        let index = self.transcript_index.borrow();
+        if index.running_turns.contains(&turn_id)
+            || index.footer_message_by_turn.get(&turn_id) != Some(&message_index)
+        {
+            return None;
+        }
+        let turn_ix = *index.turn_by_id.get(&turn_id)?;
+        let turn = session.turns.get(turn_ix)?;
+        if !turn.provider_turn_started {
+            return None;
+        }
         let pending_turn = self.response_fork_preparations.get(&session.id).copied();
         Some(AssistantMessageAction {
             session_id: session.id,
@@ -1232,10 +1315,19 @@ impl Launcher {
         let response_turn_id = self
             .selected_session()
             .and_then(|session| response_row_turn_id(session, kind));
+        self.ensure_transcript_index();
         let starts_followup_turn = match kind {
             TranscriptRowKind::Message(message_index) => {
                 self.selected_session().is_some_and(|session| {
-                    message_starts_followup_turn(&session.messages, message_index)
+                    session
+                        .messages
+                        .get(message_index)
+                        .is_some_and(|message| message.role == MessageRole::User)
+                        && self
+                            .transcript_index
+                            .borrow()
+                            .first_user_message
+                            .is_some_and(|first| first < message_index)
                 })
             }
             TranscriptRowKind::TurnBlock(_)
@@ -1248,7 +1340,6 @@ impl Launcher {
             TranscriptRowKind::Message(message_index) => self
                 .selected_session()
                 .and_then(|session| session.messages.get(message_index))
-                .cloned()
                 .map(|message| {
                     let copied = self.copied_message_feedback.contains_key(&message.id);
                     let (assistant_footer_copy_content, assistant_footer_time) =
@@ -1323,10 +1414,56 @@ impl Launcher {
                     }
                     // Human and assistant messages share the Markdown path.
                     // Parse only visible rows rather than doing work for every
-                    // driver delta or every off-screen prompt.
+                    // driver delta or every off-screen prompt. Evict cold LRU
+                    // views when a single ultra-long session exceeds budget so
+                    // RAM stays bounded even across hundreds of turns.
                     let mut markdown = self.message_markdown.borrow_mut();
                     let view = matches!(message.role, MessageRole::User | MessageRole::Assistant)
                         .then(|| {
+                            let clock = self.message_markdown_clock.get().wrapping_add(1);
+                            self.message_markdown_clock.set(clock);
+                            self.message_markdown_lru
+                                .borrow_mut()
+                                .insert(message.id, clock);
+                            let inserted = !markdown.contains_key(&message.id);
+                            if inserted && markdown.len() >= 96 {
+                                let total_bytes: usize = markdown
+                                    .values()
+                                    .map(md::render::MarkdownView::source_len)
+                                    .sum();
+                                if total_bytes > MAX_CACHED_MESSAGE_SOURCE_BYTES
+                                    || markdown.len() > 128
+                                {
+                                    let mut lru = self.message_markdown_lru.borrow_mut();
+                                    let mut entries: Vec<(Uuid, u64, usize)> = markdown
+                                        .iter()
+                                        .map(|(&id, view)| {
+                                            (
+                                                id,
+                                                lru.get(&id).copied().unwrap_or(0),
+                                                view.source_len(),
+                                            )
+                                        })
+                                        .collect();
+                                    entries.sort_unstable_by_key(|&(_, stamp, _)| stamp);
+                                    let keep_recent = 32usize;
+                                    let target_bytes = MAX_CACHED_MESSAGE_SOURCE_BYTES * 3 / 4;
+                                    let target_count = 80usize;
+                                    let mut remaining_bytes = total_bytes;
+                                    let evictable = entries.len().saturating_sub(keep_recent);
+                                    for (id, _, bytes) in entries.into_iter().take(evictable) {
+                                        if markdown.len() <= target_count
+                                            && remaining_bytes <= target_bytes
+                                        {
+                                            break;
+                                        }
+                                        if markdown.remove(&id).is_some() {
+                                            lru.remove(&id);
+                                            remaining_bytes = remaining_bytes.saturating_sub(bytes);
+                                        }
+                                    }
+                                }
+                            }
                             let view = markdown.entry(message.id).or_default();
                             view.set_text(message.visible_content(), message.streaming);
                             &*view
@@ -1334,7 +1471,7 @@ impl Launcher {
                     let rendered = render_message(
                         MessageRender {
                             theme: &theme,
-                            message: &message,
+                            message,
                             assistant_footer_copy_content,
                             assistant_footer_time,
                             copied,
@@ -2914,12 +3051,14 @@ mod navigation_rail_scroll_tests {
             div()
                 .size_full()
                 .relative()
-                .child(
+                .child(wrap_transcript_list_with_scroll_boost(
                     list(self.transcript.clone(), |_, _, _| {
                         div().h(px(24.0)).w_full().into_any_element()
                     })
                     .size_full(),
-                )
+                    self.transcript.clone(),
+                    Pixels::ZERO,
+                ))
                 .child(self.rail.clone())
         }
     }
@@ -2998,6 +3137,129 @@ mod navigation_rail_scroll_tests {
                 && transcript_offset_after_rail_scroll.offset_in_item
                     == transcript_offset.offset_in_item,
             "the navigation rail must contain the gesture instead of scrolling the transcript",
+        );
+    }
+
+    #[test]
+    fn transcript_scroll_boost_scales_pixels_smoothly_and_boosts_wheel_lines() {
+        assert_eq!(
+            transcript_scroll_extra_y(ScrollDelta::Pixels(point(px(20.0), px(0.0)))),
+            Pixels::ZERO,
+        );
+        assert_eq!(
+            transcript_scroll_extra_y(ScrollDelta::Lines(point(2.0, 0.0))),
+            Pixels::ZERO,
+        );
+
+        // Slow precision drag stays at minimum gain (1.20x -> +0.20x extra).
+        let slow = f32::from(transcript_scroll_extra_y(ScrollDelta::Pixels(point(
+            px(0.0),
+            px(-4.0),
+        ))));
+        assert!((slow - (-0.8)).abs() < 1e-3, "slow extra was {slow}");
+
+        // Fast flick reaches maximum gain (1.75x -> +0.75x extra).
+        let fast = f32::from(transcript_scroll_extra_y(ScrollDelta::Pixels(point(
+            px(0.0),
+            px(-40.0),
+        ))));
+        assert!((fast - (-30.0)).abs() < 1e-3, "fast extra was {fast}");
+
+        // Mid-speed flick sits strictly between min and max gain, symmetric by sign.
+        let mid_down = f32::from(transcript_scroll_extra_y(ScrollDelta::Pixels(point(
+            px(0.0),
+            px(-20.0),
+        ))));
+        let mid_up = f32::from(transcript_scroll_extra_y(ScrollDelta::Pixels(point(
+            px(0.0),
+            px(20.0),
+        ))));
+        assert!((mid_down + mid_up).abs() < 1e-4);
+        assert!(mid_down < -4.0 && mid_down > -15.0, "mid extra was {mid_down}");
+
+        // Discrete wheel notch boosts GPUI's 20px/line to 44px/line (+24px/line).
+        let wheel = f32::from(transcript_scroll_extra_y(ScrollDelta::Lines(point(0.0, -2.0))));
+        assert!((wheel - (-48.0)).abs() < 1e-3, "wheel extra was {wheel}");
+    }
+
+    struct BoostedTranscriptHarness {
+        transcript: ListState,
+    }
+
+    impl Render for BoostedTranscriptHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(wrap_transcript_list_with_scroll_boost(
+                    list(self.transcript.clone(), |_, _, _| {
+                        div().h(px(24.0)).w_full().into_any_element()
+                    })
+                    .size_full(),
+                    self.transcript.clone(),
+                    Pixels::ZERO,
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn boosted_transcript_scrolls_farther_and_clamps_at_bounds(cx: &mut TestAppContext) {
+        let transcript = ListState::new(100, ListAlignment::Top, px(640.0)).measure_all();
+        let transcript_for_view = transcript.clone();
+        let (_harness, cx) = cx.add_window_view(move |_, _| BoostedTranscriptHarness {
+            transcript: transcript_for_view,
+        });
+
+        let start = f32::from(transcript.scroll_px_offset_for_scrollbar().y);
+        assert_eq!(start, 0.0);
+
+        // A fast downward flick (-40 px) moves ~70 px total (1.75x) instead of 40 px.
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(120.0), px(120.0)),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-40.0))),
+            ..Default::default()
+        });
+        let after_pixel = -f32::from(transcript.scroll_px_offset_for_scrollbar().y);
+        assert!(
+            (after_pixel - 70.0).abs() < 1.0,
+            "expected ~70 px after boosted flick, got {after_pixel}",
+        );
+
+        // A discrete mouse wheel notch (-2 lines) moves ~88 px (44 px/line) instead of 40 px.
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(120.0), px(120.0)),
+            delta: ScrollDelta::Lines(point(0.0, -2.0)),
+            ..Default::default()
+        });
+        let after_wheel = -f32::from(transcript.scroll_px_offset_for_scrollbar().y);
+        assert!(
+            (after_wheel - 158.0).abs() < 1.0,
+            "expected ~158 px after boosted wheel notch, got {after_wheel}",
+        );
+
+        // Scrolling upward past the top clamps cleanly to 0.
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(120.0), px(120.0)),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(500.0))),
+            ..Default::default()
+        });
+        let after_top_clamp = -f32::from(transcript.scroll_px_offset_for_scrollbar().y);
+        assert!(
+            after_top_clamp.abs() < 1e-3,
+            "expected clamp at 0, got {after_top_clamp}",
+        );
+
+        // Scrolling downward past the end clamps cleanly to max_offset.
+        let max_offset = f32::from(transcript.max_offset_for_scrollbar().y);
+        assert!(max_offset > 200.0);
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(120.0), px(120.0)),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-5000.0))),
+            ..Default::default()
+        });
+        let after_bottom_clamp = -f32::from(transcript.scroll_px_offset_for_scrollbar().y);
+        assert!(
+            (after_bottom_clamp - max_offset).abs() < 1.0,
+            "expected clamp at {max_offset}, got {after_bottom_clamp}",
         );
     }
 }

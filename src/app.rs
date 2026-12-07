@@ -14,7 +14,7 @@ use gpui::{
     ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, NavigationDirection, ObjectFit, PathPromptOptions, Pixels, Render, ScrollHandle,
     SharedString, Stateful, StyleRefinement, TextRun, WeakEntity, Window, WindowBounds, canvas,
-    div, ease_out_quint, fill, font, img, linear_color_stop, linear_gradient, list, point,
+    div, ease_out_quint, fill, img, linear_color_stop, linear_gradient, list, point,
     prelude::*, pulsating_between, px, rgb,
 };
 use uuid::Uuid;
@@ -1582,6 +1582,16 @@ pub struct Launcher {
     assistant_footer_cache: RefCell<HashMap<usize, (Option<SharedString>, Option<u64>)>>,
     /// The row-kinds fingerprint `assistant_footer_cache` was built under.
     assistant_footer_fingerprint: Cell<Option<u64>>,
+    /// O(1) per-session lookup index (turns, settled response footers, first
+    /// user prompt, last provider-started turn) rebuilt only when the row-kinds
+    /// fingerprint moves so per-row builders never scan `session.turns` or
+    /// `session.messages` on scroll frames.
+    transcript_index: RefCell<transcript::TranscriptIndex>,
+    /// The row-kinds fingerprint `transcript_index` was built under.
+    transcript_index_fingerprint: Cell<Option<u64>>,
+    /// Fingerprint of the session's sent/queued user prompts so `render_composer`
+    /// skips cloning every prompt string in the session on scroll/pulse frames.
+    sent_prompts_fingerprint: Cell<Option<u64>>,
     /// The response row currently under the pointer. Response footers are
     /// separate virtual-list rows, so GPUI's ancestor-scoped `group_hover`
     /// cannot reveal them when a sibling response row is hovered.
@@ -1632,6 +1642,10 @@ pub struct Launcher {
     /// Parsed markdown per assistant message, keeping each response's
     /// incremental parse and flattened blocks alive across frames.
     message_markdown: RefCell<HashMap<Uuid, MarkdownView>>,
+    /// Monotonic access stamps for LRU eviction of off-screen `message_markdown`
+    /// views so ultra-long single sessions stay memory-bounded.
+    message_markdown_lru: RefCell<HashMap<Uuid, u64>>,
+    message_markdown_clock: Cell<u64>,
     /// Stable offsets for capped user bubbles, including across virtualized row rebuilds.
     user_message_viewports: RefCell<HashMap<Uuid, UserMessageScrollViewport>>,
     /// Parsed markdown for reasoning activities, keyed by stable activity id.
@@ -2308,12 +2322,13 @@ impl Launcher {
         }) {
             session_navigation.remember_new_task(session_id);
         }
-        // Measure visible rows only, with a generous overdraw — the same shape
-        // Zed's own agent chat uses. `measure_all` lays out every row in the
+        // Measure visible rows plus ~1 viewport of overdraw — enough to keep
+        // scrolling smooth without stalling on several screens of unmeasured
+        // history in one frame. `measure_all` lays out every row in the
         // session on the first frame and again after any structural splice,
         // which a long transcript cannot afford.
-        let transcript_rows = ListState::new(0, ListAlignment::Bottom, px(2048.0));
-        let anchored_transcript_rows = ListState::new(0, ListAlignment::Top, px(2048.0));
+        let transcript_rows = ListState::new(0, ListAlignment::Bottom, px(640.0));
+        let anchored_transcript_rows = ListState::new(0, ListAlignment::Top, px(640.0));
         let sidebar_list_state = ListState::new(0, ListAlignment::Top, px(256.0));
         let usage_projects_list = ListState::new(0, ListAlignment::Top, px(256.0));
         let branch_picker_list_state = ListState::new(0, ListAlignment::Top, px(152.0));
@@ -2322,30 +2337,29 @@ impl Launcher {
         let transcript_anchor_following = Rc::new(Cell::new(false));
         let transcript_tail_recheck = Rc::new(Cell::new(false));
         // A wheel scroll drops tail following and asks the next measured frame
-        // whether it landed back on the tail. GPUI re-engages its own tail pin
-        // when a bottom-aligned list reaches the end — it represents that end as
-        // no logical offset — but a turn renders through the top-aligned
-        // anchored list, whose end is an ordinary offset, so only this can.
+        // whether it landed back on the tail. GPUI's `ListState::scroll`
+        // notifies `current_view` (`transcript_pane`) right after this handler,
+        // so do not call `window.refresh()` here — doing so would bypass every
+        // cached sibling pane (`sidebar_pane`, `right_panel_pane`, `navigation_rail`)
+        // on every scroll tick.
         transcript_rows.set_scroll_handler({
             let transcript_is_scrolled = transcript_is_scrolled.clone();
             let transcript_anchor_following = transcript_anchor_following.clone();
             let transcript_tail_recheck = transcript_tail_recheck.clone();
-            move |event, window, _| {
+            move |event, _, _| {
                 transcript_is_scrolled.set(event.is_scrolled);
                 transcript_anchor_following.set(false);
                 transcript_tail_recheck.set(true);
-                window.refresh();
             }
         });
         anchored_transcript_rows.set_scroll_handler({
             let transcript_is_scrolled = transcript_is_scrolled.clone();
             let transcript_anchor_following = transcript_anchor_following.clone();
             let transcript_tail_recheck = transcript_tail_recheck.clone();
-            move |event, window, _| {
+            move |event, _, _| {
                 transcript_is_scrolled.set(event.is_scrolled);
                 transcript_anchor_following.set(false);
                 transcript_tail_recheck.set(true);
-                window.refresh();
             }
         });
         // GPUI's scene overlay plane is enabled lazily when the first browser
@@ -3055,6 +3069,9 @@ impl Launcher {
                 transcript_navigation_turns_fingerprint: Cell::new(None),
                 assistant_footer_cache: RefCell::new(HashMap::new()),
                 assistant_footer_fingerprint: Cell::new(None),
+                transcript_index: RefCell::new(transcript::TranscriptIndex::default()),
+                transcript_index_fingerprint: Cell::new(None),
+                sent_prompts_fingerprint: Cell::new(None),
                 hovered_response_row: None,
                 checkpoint_ref_cache: RefCell::new(HashMap::new()),
                 checkpoint_ref_generation: Cell::new(0),
@@ -3071,6 +3088,8 @@ impl Launcher {
                 transcript_scrollbar_dragging: Cell::new(false),
                 transcript_layout_width: Cell::new(Pixels::ZERO),
                 message_markdown: RefCell::new(HashMap::new()),
+                message_markdown_lru: RefCell::new(HashMap::new()),
+                message_markdown_clock: Cell::new(0),
                 user_message_viewports: RefCell::new(HashMap::new()),
                 activity_markdown: RefCell::new(HashMap::new()),
                 reasoning_window_starts: RefCell::new(HashMap::new()),

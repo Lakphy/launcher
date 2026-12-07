@@ -882,7 +882,7 @@ impl Launcher {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .font_family(".SystemUIFontMonospaced")
+                                        .font_family(crate::assets::MONO_FONT_FAMILY)
                                         .text_size(tokens::font::subhead())
                                         .text_color(theme.text)
                                         .child(SharedString::from(format!(
@@ -913,7 +913,7 @@ impl Launcher {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .font_family(".SystemUIFontMonospaced")
+                                        .font_family(crate::assets::MONO_FONT_FAMILY)
                                         .text_size(tokens::font::subhead())
                                         .text_color(theme.text)
                                         .child(SharedString::from(if token_revealed {

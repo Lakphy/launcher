@@ -148,14 +148,23 @@ fn options() -> Options {
         | Options::ENABLE_MATH
 }
 
-/// Parse a whole source into a [`BlockTree`].
+/// Parse a whole source into a [`BlockTree`], preserving soft line breaks as
+/// newlines (conversational / GFM-breaks style).
 pub fn parse(source: &str) -> BlockTree {
+    parse_with_soft_break_folding(source, false)
+}
+
+/// Parse a whole source into a [`BlockTree`]. When `fold_soft_breaks` is true,
+/// single newlines inside paragraphs collapse like standard CommonMark
+/// documents so 80-column hard-wrapped files (README, docs) reflow smoothly.
+pub fn parse_with_soft_break_folding(source: &str, fold_soft_breaks: bool) -> BlockTree {
     let events = Parser::new_ext(source, options())
         .into_offset_iter()
         .collect::<Vec<_>>();
     let mut cursor = Cursor {
         events: &events,
         index: 0,
+        fold_soft_breaks,
     };
     let mut blocks = Vec::new();
     while let Some((event, range)) = cursor.peek() {
@@ -187,6 +196,7 @@ pub fn parse(source: &str) -> BlockTree {
 struct Cursor<'a, 'e> {
     events: &'a [(Event<'e>, Range<usize>)],
     index: usize,
+    fold_soft_breaks: bool,
 }
 
 impl<'e> Cursor<'_, 'e> {
@@ -523,9 +533,30 @@ fn parse_inline_event(cursor: &mut Cursor, pieces: &mut Vec<InlinePiece>, style:
             });
         }
         Event::DisplayMath(text) => pieces.push(InlinePiece::DisplayMath(text.into_string())),
-        // A hard or soft break inside a paragraph is a line break in the
-        // rendered run: shaped text splits on '\n' on its own.
-        Event::SoftBreak | Event::HardBreak => push_run(InlineRun {
+        Event::SoftBreak => {
+            if cursor.fold_soft_breaks {
+                let prev_is_cjk = pieces.last().is_some_and(|piece| match piece {
+                    InlinePiece::Run(run) => run.text.chars().next_back().is_some_and(is_cjk_char),
+                    _ => false,
+                });
+                let next_is_cjk = match cursor.peek_event() {
+                    Some(Event::Text(next)) => next.chars().next().is_some_and(is_cjk_char),
+                    _ => false,
+                };
+                if !(prev_is_cjk && next_is_cjk) {
+                    pieces.push(InlinePiece::Run(InlineRun {
+                        text: " ".to_owned(),
+                        style: style.clone(),
+                    }));
+                }
+            } else {
+                pieces.push(InlinePiece::Run(InlineRun {
+                    text: "\n".to_owned(),
+                    style: style.clone(),
+                }));
+            }
+        }
+        Event::HardBreak => push_run(InlineRun {
             text: "\n".to_owned(),
             style: style.clone(),
         }),
@@ -717,6 +748,20 @@ fn merge_runs(runs: Vec<InlineRun>) -> Vec<InlineRun> {
     merged
 }
 
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FA1F
+    )
+}
+
 // ── Incremental parse ──────────────────────────────────────────────────────
 
 /// Streaming parser over an append-only source.
@@ -732,6 +777,8 @@ pub struct IncrementalParser {
     stable_prefix: usize,
     /// A link reference definition anywhere forces full reparses.
     full_reparse_only: bool,
+    /// Collapse single newlines inside paragraphs for document reading surfaces.
+    fold_soft_breaks: bool,
 }
 
 impl Default for IncrementalParser {
@@ -747,6 +794,14 @@ impl IncrementalParser {
             tree: BlockTree::default(),
             stable_prefix: 0,
             full_reparse_only: false,
+            fold_soft_breaks: false,
+        }
+    }
+
+    pub fn document() -> Self {
+        Self {
+            fold_soft_breaks: true,
+            ..Self::new()
         }
     }
 
@@ -776,7 +831,7 @@ impl IncrementalParser {
     /// Discard all state and parse `text` from scratch.
     pub fn reset(&mut self, text: &str) {
         self.text = text.to_owned();
-        self.tree = parse(&self.text);
+        self.tree = parse_with_soft_break_folding(&self.text, self.fold_soft_breaks);
         self.full_reparse_only = has_link_definition(&self.text);
         self.stable_prefix = self.settled_prefix();
     }
@@ -805,7 +860,7 @@ impl IncrementalParser {
             return;
         }
 
-        let tail = parse(&self.text[boundary..]);
+        let tail = parse_with_soft_break_folding(&self.text[boundary..], self.fold_soft_breaks);
         self.tree.blocks.truncate(self.stable_prefix);
         self.tree
             .blocks
@@ -837,7 +892,7 @@ impl IncrementalParser {
         let mended = super::mend::close_hanging(&self.text[last.range.start..])?;
         let offset = last.range.start;
         Some(
-            parse(&mended)
+            parse_with_soft_break_folding(&mended, self.fold_soft_breaks)
                 .blocks
                 .into_iter()
                 .map(|mut block| {
@@ -1333,5 +1388,22 @@ mod tests {
         let mut parser = IncrementalParser::new();
         parser.set_text("```rust\nlet a = **b;\n");
         assert_eq!(parser.display_tree(), *parser.tree());
+    }
+
+    #[test]
+    fn document_mode_folds_soft_breaks_cleanly() {
+        let latin = parse_with_soft_break_folding("hello\nworld", true);
+        let Block::Paragraph { runs } = &latin.blocks[0].block else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "hello world");
+
+        let cjk = parse_with_soft_break_folding("中文第一行\n中文第二行", true);
+        let Block::Paragraph { runs } = &cjk.blocks[0].block else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "中文第一行中文第二行");
     }
 }

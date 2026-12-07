@@ -1,6 +1,8 @@
-//! One measured element for a paragraph containing math. Word shaping and line
-//! placement are retained across frames; formulas are atomic baseline-aligned
-//! runs. Plain paragraphs continue to use GPUI's ordinary StyledText fast path.
+//! One measured element for a paragraph containing math, inline code pills, or
+//! CJK/Kinsoku prose. Contiguous text segments are shaped once and wrapped with
+//! UAX #14 line breaking at O(log N) per visual line so settled frames paint at
+//! most one `ShapedLine` per visible visual row (instead of per character/word),
+//! with precomputed inline-code pill rects and viewport culling.
 
 use super::*;
 use crate::md::math;
@@ -41,7 +43,7 @@ struct LayoutCache {
     style: Option<(f32, f32, f32)>,
     keys: Vec<math::Key>,
     metrics: Vec<Option<math::Metrics>>,
-    tokens: Vec<Token>,
+    segments: Vec<Segment>,
     flow: Option<(f32, TextAlign, Rc<Flow>)>,
     intrinsic_flow: Option<Rc<Flow>>,
 }
@@ -54,7 +56,7 @@ impl LayoutCache {
             return self
                 .intrinsic_flow
                 .get_or_insert_with(|| {
-                    Rc::new(arrange(&self.tokens, width, line_height, alignment))
+                    Rc::new(arrange(&self.segments, width, line_height, alignment))
                 })
                 .clone();
         }
@@ -68,32 +70,62 @@ impl LayoutCache {
             self.flow = Some((
                 width,
                 alignment,
-                Rc::new(arrange(&self.tokens, width, line_height, alignment)),
+                Rc::new(arrange(&self.segments, width, line_height, alignment)),
             ));
         }
         self.flow.as_ref().unwrap().2.clone()
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BreakPoint {
+    /// Byte offset inside the segment's `ShapedLine` (`0 < byte < line.len()`).
+    byte: usize,
+    /// Cumulative x-advance of bytes `0..byte` in the segment's `ShapedLine`.
+    x: f32,
+}
+
 #[derive(Clone, Debug)]
-enum Content {
-    Text(ShapedLine),
+enum SegmentContent {
+    Text {
+        line: ShapedLine,
+        breaks: Vec<BreakPoint>,
+        glue_prev: bool,
+        glue_next: bool,
+    },
     Formula(usize),
     Break,
 }
 
 #[derive(Clone, Debug)]
-struct Token {
+struct Segment {
     range: Range<usize>,
-    content: Content,
+    content: SegmentContent,
     width: f32,
     ascent: f32,
     descent: f32,
+    pill_margin_left: f32,
+    pill_margin_right: f32,
+    is_code: bool,
+}
+
+#[derive(Debug)]
+enum FragmentContent {
+    Text(ShapedLine),
+    Formula(usize),
 }
 
 #[derive(Debug)]
 struct Fragment {
-    token: Token,
+    range: Range<usize>,
+    content: FragmentContent,
+    width: f32,
+    ascent: f32,
+    descent: f32,
+    text_offset_x: f32,
+    pill_margin_left: f32,
+    pill_margin_right: f32,
+    is_code: bool,
     origin: Point<Pixels>,
     row_top: f32,
     row_height: f32,
@@ -102,6 +134,9 @@ struct Fragment {
 #[derive(Debug, Default)]
 struct Flow {
     fragments: Vec<Fragment>,
+    /// Precomputed inline-code pill bounds in flow-local coordinates so paint
+    /// never rescans fragments or allocates per frame.
+    code_pills: Vec<Bounds<Pixels>>,
     size: Size<Pixels>,
 }
 
@@ -127,15 +162,12 @@ impl Geometry {
             return None;
         }
         flow.fragments.iter().find_map(|fragment| {
-            let Content::Formula(index) = fragment.token.content else {
+            let FragmentContent::Formula(index) = fragment.content else {
                 return None;
             };
             Bounds::new(
                 bounds.origin + fragment.origin,
-                size(
-                    px(fragment.token.width),
-                    px(fragment.token.ascent + fragment.token.descent),
-                ),
+                size(px(fragment.width), px(fragment.ascent + fragment.descent)),
             )
             .contains(&position)
             .then_some(index)
@@ -146,8 +178,8 @@ impl Geometry {
         self.0.borrow().as_ref().map_or_else(Vec::new, |(_, flow)| {
             flow.fragments
                 .iter()
-                .filter_map(|fragment| match fragment.token.content {
-                    Content::Formula(index) => Some(index),
+                .filter_map(|fragment| match fragment.content {
+                    FragmentContent::Formula(index) => Some(index),
                     _ => None,
                 })
                 .collect()
@@ -166,17 +198,19 @@ impl Geometry {
             let y = f32::from(local.y);
             let dy = (fragment.row_top - y).max(0.0)
                 + (y - fragment.row_top - fragment.row_height).max(0.0);
-            let dx = (-x).max(0.0) + (x - fragment.token.width).max(0.0);
+            let dx = (-x).max(0.0) + (x - fragment.width).max(0.0);
             let distance = (dy, dx);
             if best
                 .as_ref()
                 .is_none_or(|(previous, _)| distance < *previous)
             {
-                let range = &fragment.token.range;
-                let offset = match &fragment.token.content {
-                    Content::Text(line) => range.start + line.closest_index_for_x(px(x)),
-                    Content::Formula(_) | Content::Break => {
-                        if x < fragment.token.width / 2.0 {
+                let range = &fragment.range;
+                let offset = match &fragment.content {
+                    FragmentContent::Text(line) => {
+                        range.start + line.closest_index_for_x(px(x - fragment.text_offset_x))
+                    }
+                    FragmentContent::Formula(_) => {
+                        if x < fragment.width / 2.0 {
                             range.start
                         } else {
                             range.end
@@ -196,17 +230,20 @@ impl Geometry {
         };
         let mut rects: Vec<Bounds<Pixels>> = Vec::new();
         for fragment in &flow.fragments {
-            let start = range.start.max(fragment.token.range.start);
-            let end = range.end.min(fragment.token.range.end);
+            let start = range.start.max(fragment.range.start);
+            let end = range.end.min(fragment.range.end);
             if start >= end {
                 continue;
             }
-            let (left, right) = match &fragment.token.content {
-                Content::Text(line) => (
-                    line.x_for_index(start - fragment.token.range.start),
-                    line.x_for_index(end - fragment.token.range.start),
-                ),
-                _ => (px(0.0), px(fragment.token.width)),
+            let (left, right) = match &fragment.content {
+                FragmentContent::Text(line) => {
+                    let offset = px(fragment.text_offset_x);
+                    (
+                        offset + line.x_for_index(start - fragment.range.start),
+                        offset + line.x_for_index(end - fragment.range.start),
+                    )
+                }
+                FragmentContent::Formula(_) => (px(0.0), px(fragment.width)),
             };
             let rect = Bounds::new(
                 bounds.origin + point(fragment.origin.x + left, px(fragment.row_top)),
@@ -225,17 +262,51 @@ impl Geometry {
     }
 }
 
-pub(super) fn element(flat: Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement {
+pub(super) fn element(
+    flat: Rc<FlatText>,
+    data: Rc<MathData>,
+    key: TextKey,
+    ctx: &Ctx,
+    has_math: bool,
+    veil_spans: Vec<super::super::veil::VeilSpan>,
+) -> AnyElement {
     let geometry = Geometry::default();
+    let has_links = !flat.links.is_empty();
+    let has_menu = has_math && ctx.math_menu.is_some();
+
+    let body = MathText {
+        flat: flat.clone(),
+        data: data.clone(),
+        key: key.clone(),
+        geometry: geometry.clone(),
+        selection: ctx.selection.clone(),
+        search: ctx.search.clone(),
+        palette: *ctx.palette,
+        block_break: ctx.take_block_break(),
+        veil_spans,
+    };
+
+    // Fast stateless path for ordinary prose paragraphs without links or math
+    // context menus: avoids per-frame `format!()` allocation and GPUI stateful
+    // element ID registration.
+    if !has_links && !has_menu {
+        return div()
+            .w_full()
+            .min_w_0()
+            .cursor(CursorStyle::IBeam)
+            .child(body)
+            .into_any_element();
+    }
+
     let mut wrapper = div()
         .relative()
         .w_full()
         .min_w_0()
         .cursor(CursorStyle::IBeam);
-    if !flat.links.is_empty() {
+    if has_links {
         // Keep link activation in source coordinates, exactly like selection.
         // A focused paragraph cycles its links with arrows and opens with Enter.
-        let focused_link = flat.math.as_ref().unwrap().active_link.clone();
+        let focused_link = data.active_link.clone();
         let links = flat.links.clone();
         let handler = ctx.link_handler.clone();
         let hit = geometry.clone();
@@ -285,23 +356,21 @@ pub(super) fn element(flat: Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement
             cx.notify(window.current_view());
         });
     }
-    let has_links = !flat.links.is_empty();
-    let has_menu = ctx.math_menu.is_some();
-    if let Some(menu) = &ctx.math_menu {
-        let data = flat.math.as_ref().unwrap().clone();
+    if has_menu && let Some(menu) = &ctx.math_menu {
+        let menu_data = data.clone();
         let hit = geometry.clone();
         let menu = menu.clone();
         wrapper = wrapper.on_mouse_down(MouseButton::Right, move |event, _, _| {
             if let Some(index) = hit.formula_at(event.position) {
                 menu.set_context_items(vec![copy_expression_item(
-                    data.spans[index].latex.clone(),
+                    menu_data.spans[index].latex.clone(),
                     tr!("common.copy_expression"),
                 )]);
             }
             // Bubble to the Markdown/message wrapper so its usual actions
             // remain in the same menu.
         });
-        let data = flat.math.as_ref().unwrap().clone();
+        let menu_data = data.clone();
         let hit = geometry.clone();
         let menu = ctx.math_menu.as_ref().unwrap().clone();
         wrapper = wrapper.on_key_down(move |event, window, cx| {
@@ -316,7 +385,7 @@ pub(super) fn element(flat: Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement
             }
             let items = if indexes.len() == 1 {
                 vec![copy_expression_item(
-                    data.spans[indexes[0]].latex.clone(),
+                    menu_data.spans[indexes[0]].latex.clone(),
                     tr!("common.copy_expression"),
                 )]
             } else {
@@ -324,7 +393,7 @@ pub(super) fn element(flat: Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement
                 // paragraph, without relying on the pointer's position.
                 std::iter::once(MenuItem::Header(tr!("common.copy_expression").into()))
                     .chain(indexes.into_iter().map(|index| {
-                        let latex = data.spans[index].latex.clone();
+                        let latex = menu_data.spans[index].latex.clone();
                         copy_expression_item(latex.clone(), latex.to_string())
                     }))
                     .collect()
@@ -335,34 +404,22 @@ pub(super) fn element(flat: Rc<FlatText>, key: TextKey, ctx: &Ctx) -> AnyElement
             window.prevent_default();
         });
     }
-    let body = MathText {
-        flat,
-        key: key.clone(),
-        geometry,
-        selection: ctx.selection.clone(),
-        search: ctx.search.clone(),
-        palette: *ctx.palette,
-        block_break: ctx.take_block_break(),
-    };
     wrapper
         .id(SharedString::from(format!(
             "math-{}-{}",
             key.row, key.index
         )))
-        .when(has_links || has_menu, |element| {
-            element
-                .tab_group()
-                .tab_index(0)
-                .when(has_links, |element| {
-                    element.border_1().border_color(gpui::transparent_black())
-                })
-                .focus_visible(|style| {
-                    if has_links {
-                        style.border_color(ctx.palette.accent)
-                    } else {
-                        style.bg(ctx.palette.overlay)
-                    }
-                })
+        .tab_group()
+        .tab_index(0)
+        .when(has_links, |element| {
+            element.border_1().border_color(gpui::transparent_black())
+        })
+        .focus_visible(|style| {
+            if has_links {
+                style.border_color(ctx.palette.accent)
+            } else {
+                style.bg(ctx.palette.overlay)
+            }
         })
         .child(body)
         .into_any_element()
@@ -376,12 +433,14 @@ fn copy_expression_item(latex: Arc<str>, label: String) -> MenuItem {
 
 struct MathText {
     flat: Rc<FlatText>,
+    data: Rc<MathData>,
     key: TextKey,
     geometry: Geometry,
     selection: TranscriptSelection,
     search: Option<SearchHighlights>,
     palette: Palette,
     block_break: bool,
+    veil_spans: Vec<super::super::veil::VeilSpan>,
 }
 
 impl IntoElement for MathText {
@@ -417,7 +476,7 @@ impl Element for MathText {
                 .to_pixels(px(font_size).into(), window.rem_size()),
         );
         let scale = window.scale_factor();
-        let data = self.flat.math.as_ref().unwrap();
+        let data = &self.data;
         let mut cache = data.cache.borrow_mut();
         if cache.style != Some((font_size, line_height, scale)) {
             cache.style = Some((font_size, line_height, scale));
@@ -434,30 +493,43 @@ impl Element for MathText {
                     )
                 })
                 .collect();
-            cache.tokens.clear();
+            cache.segments.clear();
             cache.flow = None;
             cache.intrinsic_flow = None;
         }
-        let images = math::request(&cache.keys, window.current_view(), cx);
-        let metrics = images
-            .iter()
-            .map(|image| image.as_ref().map(|image| image.metrics))
-            .collect::<Vec<_>>();
-        if cache.tokens.is_empty() || cache.metrics != metrics {
-            cache.tokens = tokens(
+        let images = if cache.keys.is_empty() {
+            Vec::new()
+        } else {
+            math::request(&cache.keys, window.current_view(), cx)
+        };
+        let metrics_changed = if cache.keys.is_empty() {
+            false
+        } else {
+            let metrics = images
+                .iter()
+                .map(|image| image.as_ref().map(|image| image.metrics))
+                .collect::<Vec<_>>();
+            if cache.metrics != metrics {
+                cache.metrics = metrics;
+                true
+            } else {
+                false
+            }
+        };
+        if cache.segments.is_empty() || metrics_changed {
+            cache.segments = segments(
                 &self.flat,
                 &data.spans,
-                &metrics,
+                &cache.metrics,
                 font_size,
                 line_height,
                 window,
             );
-            cache.metrics = metrics;
             cache.flow = None;
             cache.intrinsic_flow = None;
         }
         drop(cache);
-        let flat = self.flat.clone();
+        let data_for_layout = self.data.clone();
         let geometry = self.geometry.clone();
         let alignment = if data.spans.len() == 1 && data.spans[0].display {
             TextAlign::Center
@@ -473,7 +545,7 @@ impl Element for MathText {
                         _ => None,
                     })
                     .map_or(f32::INFINITY, |width| f32::from(width).max(1.0));
-                let mut cache = flat.math.as_ref().unwrap().cache.borrow_mut();
+                let mut cache = data_for_layout.cache.borrow_mut();
                 let flow = cache.flow(width, line_height, alignment);
                 let size = flow.size;
                 *geometry.0.borrow_mut() = Some((Bounds::new(point(px(0.0), px(0.0)), size), flow));
@@ -506,19 +578,47 @@ impl Element for MathText {
         window: &mut Window,
         cx: &mut App,
     ) {
+        // Always register geometry in document order so drag-selection across a
+        // tall message remains continuous even when parts are scrolled away.
+        self.selection.registry.borrow_mut().push(RegisteredText {
+            key: self.key.clone(),
+            text: Rc::from(self.flat.text.as_ref()),
+            block_break: self.block_break,
+            geometry: TextGeometry::Math(self.geometry.clone()),
+        });
+
+        // Skip all paint work for paragraphs completely outside the viewport.
+        let clip = window.content_mask().bounds;
+        if !bounds.intersects(&clip) {
+            return;
+        }
+
         let wash = |rect: Bounds<Pixels>, color: Hsla, radius: f32, window: &mut Window| {
-            window.paint_quad(quad(
-                rect,
-                px(radius),
-                color,
-                px(0.0),
-                gpui::transparent_black(),
-                BorderStyle::default(),
-            ));
+            if rect.intersects(&clip) {
+                window.paint_quad(quad(
+                    rect,
+                    px(radius),
+                    color,
+                    px(0.0),
+                    gpui::transparent_black(),
+                    BorderStyle::default(),
+                ));
+            }
         };
-        for range in &self.flat.code_ranges {
-            for rect in self.geometry.range_rects(range) {
-                wash(rect, self.palette.code_wash, CODE_WASH_RADIUS, window);
+
+        if let Some((_, flow)) = self.geometry.0.borrow().as_ref() {
+            for local_pill in &flow.code_pills {
+                let rect = Bounds::new(bounds.origin + local_pill.origin, local_pill.size);
+                if rect.intersects(&clip) {
+                    window.paint_quad(quad(
+                        rect,
+                        px(CODE_WASH_RADIUS),
+                        self.palette.code_wash,
+                        px(1.0),
+                        self.palette.code_border,
+                        BorderStyle::default(),
+                    ));
+                }
             }
         }
         if let Some(search) = &self.search {
@@ -542,42 +642,82 @@ impl Element for MathText {
                 wash(rect, self.palette.selection, 0.0, window);
             }
         }
-        if let Some(index) = self.flat.math.as_ref().unwrap().active_link.get()
+        if let Some(index) = self.data.active_link.get()
             && let Some((range, _)) = self.flat.links.get(index)
         {
             for rect in self.geometry.range_rects(range) {
-                window.paint_quad(quad(
-                    rect,
-                    px(2.0),
-                    gpui::transparent_black(),
-                    px(1.0),
-                    self.palette.accent,
-                    BorderStyle::default(),
-                ));
+                if rect.intersects(&clip) {
+                    window.paint_quad(quad(
+                        rect,
+                        px(2.0),
+                        gpui::transparent_black(),
+                        px(1.0),
+                        self.palette.accent,
+                        BorderStyle::default(),
+                    ));
+                }
             }
         }
+        let has_veil = !self.veil_spans.is_empty();
         if let Some((_, flow)) = self.geometry.0.borrow().as_ref() {
             for fragment in &flow.fragments {
+                let row_top = bounds.origin.y + px(fragment.row_top);
+                let row_bottom = row_top + px(fragment.row_height);
+                if row_bottom < clip.top() || row_top > clip.bottom() {
+                    continue;
+                }
                 let origin = bounds.origin + fragment.origin;
-                match &fragment.token.content {
-                    Content::Text(line) => {
-                        let _ = line.paint(
-                            origin,
-                            px(fragment.token.ascent + fragment.token.descent),
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
+                match &fragment.content {
+                    FragmentContent::Text(line) => {
+                        let text_origin = origin + point(px(fragment.text_offset_x), px(0.0));
+                        let line_height = px(fragment.ascent + fragment.descent);
+                        if !has_veil {
+                            let _ = line.paint(
+                                text_origin,
+                                line_height,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            let local_veil = local_veil_spans(&self.veil_spans, &fragment.range);
+                            if local_veil.is_empty() {
+                                let _ = line.paint(
+                                    text_origin,
+                                    line_height,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                let runs = apply_veil(
+                                    slice_runs(&self.flat.runs, fragment.range.clone()),
+                                    &local_veil,
+                                );
+                                let veiled = window.text_system().shape_line(
+                                    line.text.clone(),
+                                    line.font_size,
+                                    &runs,
+                                    None,
+                                );
+                                let _ = veiled.paint(
+                                    text_origin,
+                                    line_height,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
                     }
-                    Content::Formula(index) => {
+                    FragmentContent::Formula(index) => {
                         if let Some(image) = &images[*index] {
                             let image_bounds = Bounds::new(
                                 origin,
-                                size(
-                                    px(fragment.token.width),
-                                    px(fragment.token.ascent + fragment.token.descent),
-                                ),
+                                size(px(fragment.width), px(fragment.ascent + fragment.descent)),
                             );
                             let _ = window.paint_image(
                                 bounds,
@@ -589,17 +729,69 @@ impl Element for MathText {
                             );
                         }
                     }
-                    Content::Break => {}
                 }
             }
         }
-        self.selection.registry.borrow_mut().push(RegisteredText {
-            key: self.key.clone(),
-            text: Rc::from(self.flat.text.as_ref()),
-            block_break: self.block_break,
-            geometry: TextGeometry::Math(self.geometry.clone()),
-        });
     }
+}
+
+fn local_veil_spans(
+    veil_spans: &[super::super::veil::VeilSpan],
+    range: &Range<usize>,
+) -> Vec<super::super::veil::VeilSpan> {
+    let mut out = Vec::new();
+    for (span, opacity) in veil_spans {
+        if *opacity >= 1.0 {
+            continue;
+        }
+        let start = span.start.max(range.start);
+        let end = span.end.min(range.end);
+        if start < end {
+            out.push(((start - range.start)..(end - range.start), *opacity));
+        }
+    }
+    out
+}
+
+fn inline_code_font_size(prose_size: f32) -> f32 {
+    ((prose_size * 0.88) * 2.0).round() / 2.0
+}
+
+fn is_opening_glue(ch: char) -> bool {
+    matches!(
+        ch,
+        '(' | '[' | '{' | '（' | '【' | '《' | '「' | '『' | '“' | '‘' | '〈' | '〔'
+    )
+}
+
+fn is_closing_glue(ch: char) -> bool {
+    matches!(
+        ch,
+        ')' | ']'
+            | '}'
+            | ','
+            | '.'
+            | ':'
+            | ';'
+            | '!'
+            | '?'
+            | '，'
+            | '。'
+            | '、'
+            | '：'
+            | '；'
+            | '！'
+            | '？'
+            | '）'
+            | '】'
+            | '》'
+            | '」'
+            | '』'
+            | '”'
+            | '’'
+            | '〉'
+            | '〕'
+    )
 }
 
 fn slice_runs(runs: &[TextRun], range: Range<usize>) -> Vec<TextRun> {
@@ -614,113 +806,439 @@ fn slice_runs(runs: &[TextRun], range: Range<usize>) -> Vec<TextRun> {
         .collect()
 }
 
-fn tokens(
+/// Precompute UAX #14 break offsets paired with their exact x-advance inside
+/// `line` in a single O(N) sweep (falling back to `x_for_index` only on BiDi
+/// runs with non-monotonic glyph indices).
+fn compute_breaks(text: &str, line: &ShapedLine) -> Vec<BreakPoint> {
+    let mut break_bytes: Vec<usize> = unicode_linebreak::linebreaks(text)
+        .filter_map(|(end, _)| (end > 0 && end < text.len()).then_some(end))
+        .collect();
+    break_bytes.dedup();
+    if break_bytes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(break_bytes.len());
+    let mut bi = 0;
+    let mut prev_glyph_index = 0usize;
+    let mut monotonic = true;
+
+    'outer: for run in &line.runs {
+        for glyph in &run.glyphs {
+            if glyph.index < prev_glyph_index {
+                monotonic = false;
+                break 'outer;
+            }
+            prev_glyph_index = glyph.index;
+            while bi < break_bytes.len() && glyph.index >= break_bytes[bi] {
+                out.push(BreakPoint {
+                    byte: break_bytes[bi],
+                    x: f32::from(glyph.position.x),
+                });
+                bi += 1;
+            }
+            if bi == break_bytes.len() {
+                break 'outer;
+            }
+        }
+    }
+
+    if !monotonic {
+        out.clear();
+        for byte in break_bytes {
+            out.push(BreakPoint {
+                byte,
+                x: f32::from(line.x_for_index(byte)),
+            });
+        }
+        return out;
+    }
+
+    let total_width = f32::from(line.width());
+    while bi < break_bytes.len() {
+        out.push(BreakPoint {
+            byte: break_bytes[bi],
+            x: total_width,
+        });
+        bi += 1;
+    }
+    out
+}
+
+#[derive(Clone)]
+enum SpecialSpan {
+    Math(usize, Range<usize>),
+    Code(Range<usize>),
+}
+
+impl SpecialSpan {
+    fn range(&self) -> &Range<usize> {
+        match self {
+            Self::Math(_, range) | Self::Code(range) => range,
+        }
+    }
+}
+
+fn segments(
     flat: &FlatText,
     spans: &[MathSpan],
     metrics: &[Option<math::Metrics>],
     font_size: f32,
     line_height: f32,
     window: &mut Window,
-) -> Vec<Token> {
-    let mut tokens = Vec::new();
-    let mut offset = 0;
+) -> Vec<Segment> {
+    let mut specials = Vec::with_capacity(spans.len() + flat.code_ranges.len());
     for (index, span) in spans.iter().enumerate() {
-        text_tokens(
-            &mut tokens,
-            flat,
-            offset..span.range.start,
-            font_size,
-            line_height,
-            window,
-        );
-        if let Some(metrics) = metrics[index] {
-            tokens.push(Token {
-                range: span.range.clone(),
-                content: Content::Formula(index),
-                width: metrics.width,
-                ascent: metrics.ascent,
-                descent: metrics.descent,
-            });
-        } else {
-            text_tokens(
-                &mut tokens,
+        specials.push(SpecialSpan::Math(index, span.range.clone()));
+    }
+    for code_range in &flat.code_ranges {
+        let overlaps_math = spans
+            .iter()
+            .any(|span| span.range.start < code_range.end && code_range.start < span.range.end);
+        if !overlaps_math {
+            specials.push(SpecialSpan::Code(code_range.clone()));
+        }
+    }
+    specials.sort_by_key(|span| span.range().start);
+
+    let mut out = Vec::with_capacity(specials.len() * 2 + 1);
+    let mut offset = 0;
+    for special in specials {
+        let range = special.range().clone();
+        if range.start > offset {
+            push_text_segments(
+                &mut out,
                 flat,
-                span.range.clone(),
+                offset..range.start,
                 font_size,
                 line_height,
+                false,
+                0.0,
+                0.0,
                 window,
             );
         }
-        offset = span.range.end;
+        match special {
+            SpecialSpan::Math(index, math_range) => {
+                if let Some(metrics) = metrics.get(index).copied().flatten() {
+                    out.push(Segment {
+                        range: math_range.clone(),
+                        content: SegmentContent::Formula(index),
+                        width: metrics.width,
+                        ascent: metrics.ascent,
+                        descent: metrics.descent,
+                        pill_margin_left: 0.0,
+                        pill_margin_right: 0.0,
+                        is_code: false,
+                    });
+                } else {
+                    push_text_segments(
+                        &mut out,
+                        flat,
+                        math_range.clone(),
+                        font_size,
+                        line_height,
+                        false,
+                        0.0,
+                        0.0,
+                        window,
+                    );
+                }
+                offset = math_range.end;
+            }
+            SpecialSpan::Code(code_range) => {
+                let prev_char = flat.text[..code_range.start].chars().next_back();
+                let next_char = flat.text[code_range.end..].chars().next();
+                let margin_left = match prev_char {
+                    None => 0.0,
+                    Some(c) if c.is_whitespace() => 0.5,
+                    Some(_) => CODE_WASH_MARGIN_X,
+                };
+                let margin_right = match next_char {
+                    None => 0.0,
+                    Some(c) if c.is_whitespace() => 0.5,
+                    Some(_) => CODE_WASH_MARGIN_X,
+                };
+                push_text_segments(
+                    &mut out,
+                    flat,
+                    code_range.clone(),
+                    inline_code_font_size(font_size),
+                    line_height,
+                    true,
+                    margin_left,
+                    margin_right,
+                    window,
+                );
+                offset = code_range.end;
+            }
+        }
     }
-    text_tokens(
-        &mut tokens,
-        flat,
-        offset..flat.text.len(),
-        font_size,
-        line_height,
-        window,
-    );
-    tokens
+    if offset < flat.text.len() {
+        push_text_segments(
+            &mut out,
+            flat,
+            offset..flat.text.len(),
+            font_size,
+            line_height,
+            false,
+            0.0,
+            0.0,
+            window,
+        );
+    }
+    out
 }
 
-fn text_tokens(
-    tokens: &mut Vec<Token>,
+/// Shape one contiguous text range (prose or inline code), splitting ONLY on
+/// hard newlines so CoreText runs once per hard line rather than once per word
+/// or CJK character.
+#[allow(clippy::too_many_arguments)]
+fn push_text_segments(
+    out: &mut Vec<Segment>,
     flat: &FlatText,
     range: Range<usize>,
     font_size: f32,
     line_height: f32,
+    is_code: bool,
+    margin_left: f32,
+    margin_right: f32,
     window: &mut Window,
 ) {
-    let mut offset = 0;
-    for (end, _) in unicode_linebreak::linebreaks(&flat.text[range.clone()]) {
-        let word = &flat.text[range.start + offset..range.start + end];
-        // Unicode word boundaries may group a run of spaces with a newline.
-        let mut start = range.start + offset;
-        for part in word.split_inclusive('\n') {
-            let text = part.trim_end_matches('\n');
-            if !text.is_empty() {
-                let end = start + text.len();
-                let runs = slice_runs(&flat.runs, start..end);
-                let line = window.text_system().shape_line(
-                    SharedString::from(text.to_owned()),
-                    px(font_size),
-                    &runs,
-                    None,
-                );
+    if range.is_empty() {
+        return;
+    }
+    let first_seg_index = out.len();
+    let mut start = range.start;
+    for part in flat.text[range.clone()].split_inclusive('\n') {
+        let text = part.trim_end_matches('\n');
+        if !text.is_empty() {
+            let end = start + text.len();
+            let runs = slice_runs(&flat.runs, start..end);
+            let line = window.text_system().shape_line(
+                SharedString::from(text.to_owned()),
+                px(font_size),
+                &runs,
+                None,
+            );
+            let breaks = compute_breaks(text, &line);
+            let (ascent, descent) = if is_code {
+                // Anchor inline code to the prose line baseline so a line
+                // containing `code` never shifts vertically relative to
+                // neighbouring prose lines.
+                (line_height * 0.8, line_height * 0.2)
+            } else {
                 let leading = (line_height - f32::from(line.ascent + line.descent)) / 2.0;
-                tokens.push(Token {
-                    range: start..end,
-                    width: f32::from(line.width()),
-                    ascent: f32::from(line.ascent) + leading,
-                    descent: f32::from(line.descent) + leading,
-                    content: Content::Text(line),
-                });
-                start = end;
-            }
-            if part.ends_with('\n') {
-                tokens.push(Token {
-                    range: start..start + 1,
-                    content: Content::Break,
-                    width: 0.0,
-                    ascent: line_height * 0.8,
-                    descent: line_height * 0.2,
-                });
-                start += 1;
-            }
+                (
+                    f32::from(line.ascent) + leading,
+                    f32::from(line.descent) + leading,
+                )
+            };
+            let glue_next = !is_code && text.chars().next_back().is_some_and(is_opening_glue);
+            let glue_prev = !is_code && text.chars().next().is_some_and(is_closing_glue);
+            let glyph_width = f32::from(line.width());
+            let width = if is_code {
+                CODE_WASH_PAD_X + glyph_width + CODE_WASH_PAD_X
+            } else {
+                glyph_width
+            };
+            out.push(Segment {
+                range: start..end,
+                content: SegmentContent::Text {
+                    line,
+                    breaks,
+                    glue_prev,
+                    glue_next,
+                },
+                width,
+                ascent,
+                descent,
+                pill_margin_left: 0.0,
+                pill_margin_right: 0.0,
+                is_code,
+            });
+            start = end;
         }
-        offset = end;
+        if part.ends_with('\n') {
+            out.push(Segment {
+                range: start..start + 1,
+                content: SegmentContent::Break,
+                width: 0.0,
+                ascent: line_height * 0.8,
+                descent: line_height * 0.2,
+                pill_margin_left: 0.0,
+                pill_margin_right: 0.0,
+                is_code: false,
+            });
+            start += 1;
+        }
+    }
+
+    if is_code && out.len() > first_seg_index {
+        let last_seg_index = out.len() - 1;
+        if let Some(first) = out.get_mut(first_seg_index)
+            && first.is_code
+        {
+            first.pill_margin_left = margin_left;
+            first.width += margin_left;
+        }
+        if let Some(last) = out.get_mut(last_seg_index)
+            && last.is_code
+        {
+            last.pill_margin_right = margin_right;
+            last.width += margin_right;
+        }
     }
 }
 
-fn arrange(tokens: &[Token], width: f32, line_height: f32, align: TextAlign) -> Flow {
+fn leading_atom_width(seg: &Segment) -> f32 {
+    match &seg.content {
+        SegmentContent::Break => 0.0,
+        SegmentContent::Formula(_) => seg.width,
+        SegmentContent::Text { line, breaks, .. } => {
+            if let Some(first_bp) = breaks.first() {
+                if seg.is_code {
+                    seg.pill_margin_left + CODE_WASH_PAD_X + first_bp.x + CODE_WASH_PAD_X
+                } else {
+                    first_bp.x
+                }
+            } else {
+                let glyph_w = f32::from(line.width());
+                if seg.is_code {
+                    seg.pill_margin_left
+                        + CODE_WASH_PAD_X
+                        + glyph_w
+                        + CODE_WASH_PAD_X
+                        + seg.pill_margin_right
+                } else {
+                    glyph_w
+                }
+            }
+        }
+    }
+}
+
+fn segment_is_atomic(seg: &Segment) -> bool {
+    match &seg.content {
+        SegmentContent::Formula(_) => true,
+        SegmentContent::Break => false,
+        SegmentContent::Text { breaks, .. } => breaks.is_empty(),
+    }
+}
+
+/// Width of immediately following segments that must stay glued to the end of
+/// `segments[seg_idx]` across code/formula boundaries (e.g. `（` + `code` + `），`).
+fn glued_following_width(segments: &[Segment], seg_idx: usize) -> f32 {
+    let mut total = 0.0f32;
+    let mut k = seg_idx;
+    while k + 1 < segments.len() {
+        let cur = &segments[k];
+        let next = &segments[k + 1];
+        if matches!(next.content, SegmentContent::Break) {
+            break;
+        }
+        let cur_glues_next = matches!(
+            cur.content,
+            SegmentContent::Text {
+                glue_next: true,
+                ..
+            }
+        );
+        let next_glues_prev = matches!(
+            next.content,
+            SegmentContent::Text {
+                glue_prev: true,
+                ..
+            }
+        );
+        if !cur_glues_next && !next_glues_prev {
+            break;
+        }
+        total += leading_atom_width(next);
+        if !segment_is_atomic(next) {
+            break;
+        }
+        k += 1;
+    }
+    total
+}
+
+/// Divide-and-conquer split of a `ShapedLine` at ascending original byte
+/// offsets `splits`, keeping worst-case work O(N log K) even on huge paragraphs.
+fn split_shaped_line_many(
+    line: ShapedLine,
+    splits: &[usize],
+    base_offset: usize,
+    out: &mut Vec<ShapedLine>,
+) {
+    if splits.is_empty() {
+        out.push(line);
+        return;
+    }
+    let mid = splits.len() / 2;
+    let cut = splits[mid] - base_offset;
+    let (left, right) = line.split_at(cut);
+    split_shaped_line_many(left, &splits[..mid], base_offset, out);
+    split_shaped_line_many(right, &splits[mid + 1..], splits[mid], out);
+}
+
+/// Find the largest grapheme boundary strictly greater than `cur_byte` whose
+/// advance from `cur_x` fits within `max_text_w` (always consuming at least one
+/// grapheme so wrapping terminates on arbitrarily narrow widths).
+fn grapheme_split_byte(line: &ShapedLine, cur_byte: usize, cur_x: f32, max_text_w: f32) -> usize {
+    let tail = &line.text[cur_byte..];
+    let target_x = px(cur_x + max_text_w.max(1.0));
+    let mut best = 0usize;
+    if let Some(approx) = line.index_for_x(target_x)
+        && approx > cur_byte
+    {
+        let rel_limit = (approx - cur_byte).min(tail.len());
+        for (i, grapheme) in tail.grapheme_indices(true) {
+            let end = i + grapheme.len();
+            if end <= rel_limit {
+                best = end;
+            } else {
+                break;
+            }
+        }
+        if best > 0 && f32::from(line.x_for_index(cur_byte + best)) - cur_x <= max_text_w.max(1.0) {
+            // Check if one more grapheme also fits (index_for_x stops at glyph start).
+            let mut next_end = best;
+            for (i, grapheme) in tail[best..].grapheme_indices(true) {
+                let cand = best + i + grapheme.len();
+                if f32::from(line.x_for_index(cur_byte + cand)) - cur_x <= max_text_w.max(1.0) {
+                    next_end = cand;
+                } else {
+                    break;
+                }
+            }
+            return cur_byte + next_end;
+        }
+    }
+    // Fallback: consume at least the first grapheme.
+    let first_len = tail.graphemes(true).next().map_or(tail.len(), str::len);
+    cur_byte + first_len
+}
+
+struct PlannedPiece {
+    start_byte: usize,
+    end_byte: usize,
+    x: f32,
+    width: f32,
+    text_offset_x: f32,
+    pill_margin_left: f32,
+    pill_margin_right: f32,
+}
+
+fn arrange(segments: &[Segment], width: f32, line_height: f32, align: TextAlign) -> Flow {
     let mut flow = Flow::default();
     let mut row_start = 0;
-    let mut x = 0.0;
-    let mut y = 0.0;
+    let mut x = 0.0f32;
+    let mut y = 0.0f32;
     let mut ascent = line_height * 0.8;
     let mut descent = line_height * 0.2;
     let mut max_width = 0.0f32;
+
     let finish_row = |flow: &mut Flow, start: usize, x: f32, y: f32, ascent: f32, descent: f32| {
         let inset = if width.is_finite() {
             match align {
@@ -733,23 +1251,19 @@ fn arrange(tokens: &[Token], width: f32, line_height: f32, align: TextAlign) -> 
         };
         for fragment in &mut flow.fragments[start..] {
             fragment.origin.x += px(inset);
-            fragment.origin.y = px(y + ascent - fragment.token.ascent);
+            fragment.origin.y = px(y + ascent - fragment.ascent);
             fragment.row_top = y;
             fragment.row_height = ascent + descent;
         }
     };
-    for original in tokens {
-        let mut token = original.clone();
-        if matches!(token.content, Content::Formula(_)) && token.width > width {
-            let scale = width / token.width;
-            token.width = width;
-            token.ascent *= scale;
-            token.descent *= scale;
-        }
-        let mut remainder = Some(token);
-        while let Some(mut token) = remainder.take() {
-            let hard_break = matches!(token.content, Content::Break);
-            if hard_break || (x > 0.0 && x + token.width > width) {
+
+    let mut pieces_buf: Vec<PlannedPiece> = Vec::new();
+    let mut splits_buf: Vec<usize> = Vec::new();
+    let mut lines_buf: Vec<ShapedLine> = Vec::new();
+
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        match &seg.content {
+            SegmentContent::Break => {
                 finish_row(&mut flow, row_start, x, y, ascent, descent);
                 max_width = max_width.max(x);
                 y += ascent + descent;
@@ -758,53 +1272,321 @@ fn arrange(tokens: &[Token], width: f32, line_height: f32, align: TextAlign) -> 
                 ascent = line_height * 0.8;
                 descent = line_height * 0.2;
             }
-            if hard_break {
-                continue;
+            SegmentContent::Formula(index) => {
+                let mut f_width = seg.width;
+                let mut f_ascent = seg.ascent;
+                let mut f_descent = seg.descent;
+                let following_glue = glued_following_width(segments, seg_idx);
+                if f_width > width {
+                    let scale = width / f_width;
+                    f_width = width;
+                    f_ascent *= scale;
+                    f_descent *= scale;
+                }
+                let needed = if following_glue > 0.0 && f_width + following_glue <= width {
+                    f_width + following_glue
+                } else {
+                    f_width
+                };
+                if x > 0.0 && x + needed > width {
+                    finish_row(&mut flow, row_start, x, y, ascent, descent);
+                    max_width = max_width.max(x);
+                    y += ascent + descent;
+                    row_start = flow.fragments.len();
+                    x = 0.0;
+                    ascent = line_height * 0.8;
+                    descent = line_height * 0.2;
+                }
+                ascent = ascent.max(f_ascent);
+                descent = descent.max(f_descent);
+                flow.fragments.push(Fragment {
+                    range: seg.range.clone(),
+                    content: FragmentContent::Formula(*index),
+                    width: f_width,
+                    ascent: f_ascent,
+                    descent: f_descent,
+                    text_offset_x: 0.0,
+                    pill_margin_left: 0.0,
+                    pill_margin_right: 0.0,
+                    is_code: false,
+                    origin: point(px(x), px(y)),
+                    row_top: y,
+                    row_height: 0.0,
+                });
+                x += f_width;
             }
-            // Very long words/URLs still wrap at grapheme boundaries. This
-            // only splits cached glyph data; it never calls the shaper again.
-            if token.width > width
-                && let Content::Text(line) = &token.content
-            {
-                let boundary = line
-                    .text
-                    .grapheme_indices(true)
-                    .map(|(i, text)| i + text.len())
-                    .take_while(|end| line.x_for_index(*end) <= px(width))
-                    .last()
-                    .unwrap_or_else(|| line.text.graphemes(true).next().map_or(0, str::len));
-                if boundary > 0 && boundary < line.len() {
-                    let (left, right) = line.split_at(boundary);
-                    let middle = token.range.start + boundary;
-                    remainder = Some(Token {
-                        range: middle..token.range.end,
-                        width: f32::from(right.width()),
-                        content: Content::Text(right),
-                        ..token.clone()
+            SegmentContent::Text { line, breaks, .. } => {
+                let total_len = line.len();
+                if total_len == 0 {
+                    continue;
+                }
+                let total_text_width = f32::from(line.width());
+                let following_glue = if width.is_finite() {
+                    glued_following_width(segments, seg_idx)
+                } else {
+                    0.0
+                };
+                let last_bp_x = breaks.last().map_or(0.0, |bp| bp.x);
+                let tail_right_extra = if seg.is_code {
+                    CODE_WASH_PAD_X + seg.pill_margin_right
+                } else {
+                    0.0
+                };
+                let tail_left_extra = if seg.is_code {
+                    if breaks.is_empty() {
+                        seg.pill_margin_left + CODE_WASH_PAD_X
+                    } else {
+                        CODE_WASH_PAD_X
+                    }
+                } else {
+                    0.0
+                };
+                let tail_atom_width = tail_left_extra + (total_text_width - last_bp_x) + tail_right_extra;
+                let reserve_glue = if following_glue > 0.0 && tail_atom_width + following_glue <= width {
+                    following_glue
+                } else {
+                    0.0
+                };
+
+                // Fast path: whole segment (+ glued follower) fits on current row.
+                let full_left_margin = if seg.is_code { seg.pill_margin_left } else { 0.0 };
+                let full_left_pad = if seg.is_code { CODE_WASH_PAD_X } else { 0.0 };
+                let full_right_pad = if seg.is_code { CODE_WASH_PAD_X } else { 0.0 };
+                let full_right_margin = if seg.is_code { seg.pill_margin_right } else { 0.0 };
+                let full_offset_x = full_left_margin + full_left_pad;
+                let full_width = full_offset_x + total_text_width + full_right_pad + full_right_margin;
+
+                if !width.is_finite() || x + full_width + reserve_glue <= width {
+                    ascent = ascent.max(seg.ascent);
+                    descent = descent.max(seg.descent);
+                    flow.fragments.push(Fragment {
+                        range: seg.range.clone(),
+                        content: FragmentContent::Text(line.clone()),
+                        width: full_width,
+                        ascent: seg.ascent,
+                        descent: seg.descent,
+                        text_offset_x: full_offset_x,
+                        pill_margin_left: full_left_margin,
+                        pill_margin_right: full_right_margin,
+                        is_code: seg.is_code,
+                        origin: point(px(x), px(y)),
+                        row_top: y,
+                        row_height: 0.0,
                     });
-                    token.range.end = middle;
-                    token.width = f32::from(left.width());
-                    token.content = Content::Text(left);
+                    x += full_width;
+                    continue;
+                }
+
+                // Multi-line or wrapped path: plan visual-row pieces using O(log N)
+                // binary searches over `breaks`, then perform balanced O(N log K)
+                // `ShapedLine::split_at`.
+                pieces_buf.clear();
+                splits_buf.clear();
+
+                let mut cur_byte = 0usize;
+                let mut cur_x = 0.0f32;
+                let mut bp_cursor = 0usize;
+                let mut sim_x = x;
+
+                while cur_byte < total_len {
+                    let is_first = cur_byte == 0;
+                    let left_margin = if seg.is_code && is_first {
+                        seg.pill_margin_left
+                    } else {
+                        0.0
+                    };
+                    let left_pad = if seg.is_code { CODE_WASH_PAD_X } else { 0.0 };
+                    let text_offset_x = left_margin + left_pad;
+                    let rem_text_w = total_text_width - cur_x;
+                    let rem_full_w = text_offset_x + rem_text_w + full_right_pad + full_right_margin;
+
+                    if sim_x + rem_full_w + reserve_glue <= width {
+                        pieces_buf.push(PlannedPiece {
+                            start_byte: cur_byte,
+                            end_byte: total_len,
+                            x: sim_x,
+                            width: rem_full_w,
+                            text_offset_x,
+                            pill_margin_left: left_margin,
+                            pill_margin_right: full_right_margin,
+                        });
+                        break;
+                    }
+
+                    while bp_cursor < breaks.len() && breaks[bp_cursor].byte <= cur_byte {
+                        bp_cursor += 1;
+                    }
+
+                    let avail = width - sim_x;
+                    let mid_right_pad = if seg.is_code { CODE_WASH_PAD_X } else { 0.0 };
+                    let max_text_w = avail - text_offset_x - mid_right_pad;
+
+                    let fit_count = if max_text_w > 0.0 {
+                        breaks[bp_cursor..].partition_point(|bp| bp.x - cur_x <= max_text_w)
+                    } else {
+                        0
+                    };
+
+                    if fit_count > 0 {
+                        let chosen = breaks[bp_cursor + fit_count - 1];
+                        let piece_w = text_offset_x + (chosen.x - cur_x) + mid_right_pad;
+                        pieces_buf.push(PlannedPiece {
+                            start_byte: cur_byte,
+                            end_byte: chosen.byte,
+                            x: sim_x,
+                            width: piece_w,
+                            text_offset_x,
+                            pill_margin_left: left_margin,
+                            pill_margin_right: 0.0,
+                        });
+                        splits_buf.push(chosen.byte);
+                        cur_byte = chosen.byte;
+                        cur_x = chosen.x;
+                        bp_cursor += fit_count;
+                        sim_x = 0.0;
+                        continue;
+                    }
+
+                    if sim_x > 0.0 {
+                        // Nothing fits on the remainder of the current row; wrap
+                        // to a fresh row and retry the same `cur_byte`. This only
+                        // happens before the first piece of a segment because
+                        // mid-segment splits reset `sim_x` to 0.0.
+                        sim_x = 0.0;
+                        finish_row(&mut flow, row_start, x, y, ascent, descent);
+                        max_width = max_width.max(x);
+                        y += ascent + descent;
+                        row_start = flow.fragments.len();
+                        x = 0.0;
+                        ascent = line_height * 0.8;
+                        descent = line_height * 0.2;
+                        continue;
+                    }
+
+                    // Already at the start of an empty row (`sim_x == 0.0`) and
+                    // even the first break chunk exceeds `width`. Fall back to
+                    // grapheme-boundary split so long unbroken tokens never
+                    // overflow or stall.
+                    if rem_full_w <= width {
+                        pieces_buf.push(PlannedPiece {
+                            start_byte: cur_byte,
+                            end_byte: total_len,
+                            x: 0.0,
+                            width: rem_full_w,
+                            text_offset_x,
+                            pill_margin_left: left_margin,
+                            pill_margin_right: full_right_margin,
+                        });
+                        break;
+                    }
+
+                    let split_byte = grapheme_split_byte(line, cur_byte, cur_x, max_text_w);
+                    if split_byte >= total_len {
+                        pieces_buf.push(PlannedPiece {
+                            start_byte: cur_byte,
+                            end_byte: total_len,
+                            x: 0.0,
+                            width: rem_full_w,
+                            text_offset_x,
+                            pill_margin_left: left_margin,
+                            pill_margin_right: full_right_margin,
+                        });
+                        break;
+                    }
+
+                    let split_x = f32::from(line.x_for_index(split_byte));
+                    let piece_w = text_offset_x + (split_x - cur_x) + mid_right_pad;
+                    pieces_buf.push(PlannedPiece {
+                        start_byte: cur_byte,
+                        end_byte: split_byte,
+                        x: 0.0,
+                        width: piece_w,
+                        text_offset_x,
+                        pill_margin_left: left_margin,
+                        pill_margin_right: 0.0,
+                    });
+                    splits_buf.push(split_byte);
+                    cur_byte = split_byte;
+                    cur_x = split_x;
+                    sim_x = 0.0;
+                }
+
+                lines_buf.clear();
+                if splits_buf.is_empty() {
+                    lines_buf.push(line.clone());
+                } else {
+                    split_shaped_line_many(line.clone(), &splits_buf, 0, &mut lines_buf);
+                }
+
+                let piece_count = pieces_buf.len();
+                for (i, (piece, piece_line)) in
+                    pieces_buf.iter().zip(lines_buf.drain(..)).enumerate()
+                {
+                    ascent = ascent.max(seg.ascent);
+                    descent = descent.max(seg.descent);
+                    flow.fragments.push(Fragment {
+                        range: (seg.range.start + piece.start_byte)
+                            ..(seg.range.start + piece.end_byte),
+                        content: FragmentContent::Text(piece_line),
+                        width: piece.width,
+                        ascent: seg.ascent,
+                        descent: seg.descent,
+                        text_offset_x: piece.text_offset_x,
+                        pill_margin_left: piece.pill_margin_left,
+                        pill_margin_right: piece.pill_margin_right,
+                        is_code: seg.is_code,
+                        origin: point(px(piece.x), px(y)),
+                        row_top: y,
+                        row_height: 0.0,
+                    });
+                    x = piece.x + piece.width;
+                    if i + 1 < piece_count {
+                        finish_row(&mut flow, row_start, x, y, ascent, descent);
+                        max_width = max_width.max(x);
+                        y += ascent + descent;
+                        row_start = flow.fragments.len();
+                        x = 0.0;
+                        ascent = line_height * 0.8;
+                        descent = line_height * 0.2;
+                    }
                 }
             }
-            ascent = ascent.max(token.ascent);
-            descent = descent.max(token.descent);
-            let token_width = token.width;
-            flow.fragments.push(Fragment {
-                token,
-                origin: point(px(x), px(y)),
-                row_top: y,
-                row_height: 0.0,
-            });
-            x += token_width;
         }
     }
+
     finish_row(&mut flow, row_start, x, y, ascent, descent);
     max_width = max_width.max(x);
     flow.size = size(
         px(if width.is_finite() { width } else { max_width }),
         px(y + ascent + descent),
     );
+
+    // Precompute inline-code pill rects once per layout width.
+    let mut code_pills: Vec<Bounds<Pixels>> = Vec::new();
+    for fragment in &flow.fragments {
+        if !fragment.is_code {
+            continue;
+        }
+        let pill_left = fragment.origin.x + px(fragment.pill_margin_left);
+        let pill_right = fragment.origin.x + px(fragment.width - fragment.pill_margin_right);
+        let inset_y = CODE_WASH_INSET_Y.min((fragment.row_height - 12.0).max(0.0) / 2.0);
+        let top = px(fragment.row_top + inset_y);
+        let height = px((fragment.row_height - 2.0 * inset_y).max(1.0));
+        let rect = Bounds::new(
+            point(pill_left, top),
+            size((pill_right - pill_left).max(px(0.0)), height),
+        );
+        if let Some(last) = code_pills.last_mut()
+            && (f32::from(last.top() - rect.top())).abs() < 0.5
+            && (f32::from(rect.left() - last.right())).abs() < 1.0
+        {
+            last.size.width = rect.right() - last.left();
+        } else {
+            code_pills.push(rect);
+        }
+    }
+    flow.code_pills = code_pills;
+
     flow
 }
 
@@ -869,7 +1651,7 @@ mod tests {
                     .borrow()
                     .entries()
                     .iter()
-                    .all(|entry| matches!(entry.geometry, TextGeometry::Text(_)))
+                    .all(|entry| !matches!(entry.geometry, TextGeometry::Math(_)))
             );
             for data in view
                 .markdown
@@ -913,7 +1695,7 @@ mod tests {
                     .borrow()
                     .entries()
                     .iter()
-                    .all(|entry| matches!(entry.geometry, TextGeometry::Text(_)))
+                    .all(|entry| !matches!(entry.geometry, TextGeometry::Math(_)))
             );
         });
     }
@@ -942,9 +1724,9 @@ mod tests {
             let fragment = flow
                 .fragments
                 .iter()
-                .find(|fragment| matches!(fragment.token.content, Content::Formula(1)))
+                .find(|fragment| matches!(fragment.content, FragmentContent::Formula(1)))
                 .unwrap();
-            bounds.origin + fragment.origin + point(px(fragment.token.width / 2.0), px(2.0))
+            bounds.origin + fragment.origin + point(px(fragment.width / 2.0), px(2.0))
         });
         cx.simulate_mouse_down(formula_point, MouseButton::Right, gpui::Modifiers::none());
         assert!(menu.is_open());
@@ -1000,33 +1782,36 @@ mod tests {
         });
     }
 
-    fn formula(range: Range<usize>, width: f32, ascent: f32, descent: f32) -> Token {
-        Token {
+    fn formula(range: Range<usize>, width: f32, ascent: f32, descent: f32) -> Segment {
+        Segment {
             range,
             width,
             ascent,
             descent,
-            content: Content::Formula(0),
+            content: SegmentContent::Formula(0),
+            pill_margin_left: 0.0,
+            pill_margin_right: 0.0,
+            is_code: false,
         }
     }
 
     #[test]
     fn formulas_wrap_atomically_align_baselines_and_scale_to_narrow_widths() {
-        let tokens = vec![
+        let segs = vec![
             formula(0..3, 40.0, 10.0, 3.0),
             formula(3..9, 50.0, 25.0, 8.0),
         ];
-        let flow = arrange(&tokens, 100.0, 21.0, TextAlign::Left);
+        let flow = arrange(&segs, 100.0, 21.0, TextAlign::Left);
         assert_eq!(
             flow.fragments[0].origin.y + px(10.0),
             flow.fragments[1].origin.y + px(25.0)
         );
-        let wrapped = arrange(&tokens, 70.0, 21.0, TextAlign::Left);
+        let wrapped = arrange(&segs, 70.0, 21.0, TextAlign::Left);
         assert!(wrapped.fragments[1].row_top >= wrapped.fragments[0].row_height);
-        let narrow = arrange(&tokens[1..], 20.0, 21.0, TextAlign::Center);
+        let narrow = arrange(&segs[1..], 20.0, 21.0, TextAlign::Center);
         assert_eq!(narrow.size.width, px(20.0));
-        assert_eq!(narrow.fragments[0].token.width, 20.0);
-        assert_eq!(narrow.fragments[0].token.ascent, 10.0);
+        assert_eq!(narrow.fragments[0].width, 20.0);
+        assert_eq!(narrow.fragments[0].ascent, 10.0);
     }
 
     #[test]
@@ -1045,7 +1830,7 @@ mod tests {
     #[test]
     fn settled_math_reuses_placed_glyphs_and_geometry_without_retaining_images() {
         let mut cache = LayoutCache {
-            tokens: vec![formula(0..5, 80.0, 20.0, 5.0)],
+            segments: vec![formula(0..5, 80.0, 20.0, 5.0)],
             ..Default::default()
         };
         let first = cache.flow(400.0, 21.0, TextAlign::Left);
@@ -1109,20 +1894,26 @@ mod tests {
                 ascent: 15.0,
                 descent: 3.0,
             })];
-            let tokens = tokens(&flat, &data.spans, &metrics, 14.0, 21.0, window);
-            assert_eq!(tokens.first().unwrap().range.start, 0);
-            assert_eq!(tokens.last().unwrap().range.end, flat.text.len());
+            let segs = segments(&flat, &data.spans, &metrics, 14.0, 21.0, window);
+            assert_eq!(segs.first().unwrap().range.start, 0);
+            assert_eq!(segs.last().unwrap().range.end, flat.text.len());
             assert!(
-                tokens
+                segs.windows(2)
+                    .all(|pair| pair[0].range.end == pair[1].range.start)
+            );
+            let flow = arrange(&segs, 90.0, 21.0, TextAlign::Left);
+            assert!(flow.size.height > px(21.0));
+            assert!(flow.fragments.iter().all(|fragment| {
+                flat.text.is_char_boundary(fragment.range.start)
+                    && flat.text.is_char_boundary(fragment.range.end)
+            }));
+            assert_eq!(flow.fragments.first().unwrap().range.start, 0);
+            assert_eq!(flow.fragments.last().unwrap().range.end, flat.text.len());
+            assert!(
+                flow.fragments
                     .windows(2)
                     .all(|pair| pair[0].range.end == pair[1].range.start)
             );
-            let flow = arrange(&tokens, 90.0, 21.0, TextAlign::Left);
-            assert!(flow.size.height > px(21.0));
-            assert!(flow.fragments.iter().all(|fragment| {
-                flat.text.is_char_boundary(fragment.token.range.start)
-                    && flat.text.is_char_boundary(fragment.token.range.end)
-            }));
         });
     }
 
@@ -1184,6 +1975,166 @@ mod tests {
                     .zip(current)
                     .all(|(previous, current)| Rc::ptr_eq(previous, &current))
             );
+        });
+    }
+
+    #[gpui::test]
+    fn inline_code_pills_use_scaled_font_real_padding_and_kinsoku_wrapping(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct TestWindow;
+        impl gpui::Render for TestWindow {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        cx.update(|window, cx| {
+            crate::assets::register_fonts(cx).expect("bundled fonts should register");
+            let source = "请修改 `src/md/render.rs` 文件中的 `Metrics` 结构体，确保中文标点（如逗号、句号）不会掉到行首。";
+            let tree = crate::md::parser::parse(source);
+            let Block::Paragraph { runs } = &tree.blocks[0].block else {
+                panic!("expected paragraph");
+            };
+            let palette = Palette::from_theme(&Theme::dark());
+            let flat = flatten(runs, &palette, FontWeight::NORMAL, palette.text);
+            assert!(flat.math.is_none());
+            assert!(flat.prose_flow.is_some());
+            assert_eq!(flat.code_ranges.len(), 2);
+
+            let segs = segments(&flat, &[], &[], 14.0, 24.0, window);
+            // 3 prose segments + 2 inline code segments = 5 total (NOT one per CJK char!).
+            assert_eq!(segs.len(), 5);
+            let code_segs: Vec<_> = segs.iter().filter(|seg| seg.is_code).collect();
+            assert_eq!(code_segs.len(), 2);
+            for seg in &code_segs {
+                let SegmentContent::Text { line, .. } = &seg.content else {
+                    panic!("expected shaped code line");
+                };
+                assert_eq!(line.font_size, px(12.5));
+                assert!(
+                    seg.width >= f32::from(line.width()) + 2.0 * CODE_WASH_PAD_X,
+                    "inline code span must reserve real horizontal padding: total={}, glyph={}",
+                    seg.width,
+                    f32::from(line.width())
+                );
+            }
+
+            // Wrap tightly and verify no wrapped row starts with CJK closing punctuation.
+            let flow = arrange(&segs, 180.0, 24.0, TextAlign::Left);
+            assert!(flow.size.height > px(24.0));
+            assert!(
+                flow.code_pills.len() >= 2,
+                "precomputed code pills must cover both inline code spans"
+            );
+            let mut prev_top = -1.0f32;
+            for fragment in &flow.fragments {
+                if (fragment.row_top - prev_top).abs() > 0.5 {
+                    prev_top = fragment.row_top;
+                    let first = flat.text[fragment.range.clone()].chars().next().unwrap();
+                    assert!(
+                        !is_closing_glue(first),
+                        "wrapped row must not start with closing punctuation: {first:?}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn cjk_paragraph_shapes_into_one_segment_and_one_fragment_per_visual_line(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct TestWindow;
+        impl gpui::Render for TestWindow {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        cx.update(|window, _| {
+            let source = "这是一段用于验证中文排版与滚动性能的长段落，包含全角括号（示例内容）、顿号、逗号和句号。我们希望整段文本只调用一次底层字体塑形接口，并按每一视觉行生成一个绘制片段，从而避免逐字创建绘制图层导致的滚动掉帧问题。";
+            let tree = crate::md::parser::parse(source);
+            let Block::Paragraph { runs } = &tree.blocks[0].block else {
+                panic!("expected paragraph");
+            };
+            let palette = Palette::from_theme(&Theme::dark());
+            let flat = flatten(runs, &palette, FontWeight::NORMAL, palette.text);
+            let segs = segments(&flat, &[], &[], 14.0, 24.0, window);
+            assert_eq!(
+                segs.len(),
+                1,
+                "pure CJK paragraph must shape in a single CoreText segment"
+            );
+
+            let flow = arrange(&segs, 260.0, 24.0, TextAlign::Left);
+            let visual_rows = (f32::from(flow.size.height) / 24.0).round() as usize;
+            assert!(visual_rows >= 3, "paragraph should wrap to multiple rows");
+            assert_eq!(
+                flow.fragments.len(),
+                visual_rows,
+                "pure CJK paragraph must emit exactly one fragment per visual row, not one per character"
+            );
+            assert_eq!(flow.fragments.first().unwrap().range.start, 0);
+            assert_eq!(flow.fragments.last().unwrap().range.end, flat.text.len());
+            assert!(
+                flow.fragments
+                    .windows(2)
+                    .all(|pair| pair[0].range.end == pair[1].range.start)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn boundary_gluing_keeps_brackets_and_punctuation_attached_to_inline_code(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct TestWindow;
+        impl gpui::Render for TestWindow {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        cx.update(|window, _| {
+            let source = "请检查配置项（`Metrics`），确保在任意容器宽度下都不会出现孤立标点。";
+            let tree = crate::md::parser::parse(source);
+            let Block::Paragraph { runs } = &tree.blocks[0].block else {
+                panic!("expected paragraph");
+            };
+            let palette = Palette::from_theme(&Theme::dark());
+            let flat = flatten(runs, &palette, FontWeight::NORMAL, palette.text);
+            let segs = segments(&flat, &[], &[], 14.0, 24.0, window);
+            for width in (120..=340).step_by(7) {
+                let flow = arrange(&segs, width as f32, 24.0, TextAlign::Left);
+                let mut rows: Vec<String> = Vec::new();
+                let mut prev_top = -1.0f32;
+                for fragment in &flow.fragments {
+                    if (fragment.row_top - prev_top).abs() > 0.5 {
+                        prev_top = fragment.row_top;
+                        rows.push(String::new());
+                    }
+                    rows.last_mut()
+                        .unwrap()
+                        .push_str(&flat.text[fragment.range.clone()]);
+                }
+                for (row_ix, row) in rows.iter().enumerate() {
+                    if row_ix > 0 {
+                        let first = row.chars().next().unwrap();
+                        assert!(
+                            !is_closing_glue(first),
+                            "width={width} row {row_ix} started with closing punctuation: {rows:?}"
+                        );
+                    }
+                    if row_ix + 1 < rows.len() {
+                        let last = row.chars().next_back().unwrap();
+                        assert!(
+                            !is_opening_glue(last),
+                            "width={width} row {row_ix} ended with opening bracket: {rows:?}"
+                        );
+                    }
+                }
+            }
         });
     }
 }

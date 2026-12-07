@@ -39,6 +39,38 @@ pub(super) enum ComposerSubmitAction {
     Stop,
 }
 
+/// Allocation-free fingerprint of the session inputs `sent_composer_prompts`
+/// reads, so `render_composer` skips cloning every user prompt in a long
+/// session on every scroll/pulse frame.
+fn sent_composer_prompts_fingerprint(session: Option<&AgentSession>) -> u64 {
+    let Some(session) = session else {
+        return 0;
+    };
+    let mut hash = transcript::mix_uuid(transcript::EMPTY_TRANSCRIPT_FINGERPRINT, session.id);
+    hash = transcript::mix(hash, session.messages.len() as u64);
+    for message in &session.messages {
+        if message.role != MessageRole::User {
+            continue;
+        }
+        let content = message.visible_content();
+        hash = transcript::mix_uuid(hash, message.id);
+        hash = transcript::mix(hash, content.len() as u64);
+        if let Some(&first) = content.as_bytes().first() {
+            hash = transcript::mix(hash, first as u64);
+        }
+        if let Some(&last) = content.as_bytes().last() {
+            hash = transcript::mix(hash, last as u64);
+        }
+    }
+    hash = transcript::mix(hash, session.queued_messages.len() as u64);
+    for queued in &session.queued_messages {
+        let content = queued.visible_content();
+        hash = transcript::mix_uuid(hash, queued.id);
+        hash = transcript::mix(hash, content.len() as u64);
+    }
+    hash
+}
+
 /// User-visible text the composer can recall, oldest first: transcript
 /// user messages, then follow-ups still waiting in the queue. Blank
 /// submissions are not stored, so they are not recalled.
@@ -3332,12 +3364,16 @@ impl Launcher {
     pub(super) fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
         let session = self.selected_session();
-        let sent_prompts = sent_composer_prompts(session);
-        if self.composer.read(cx).sent_prompts(cx) != sent_prompts {
-            let composer = self.composer.clone();
-            cx.defer(move |cx| {
-                composer.update(cx, |input, cx| input.set_sent_prompts(sent_prompts, cx));
-            });
+        let prompts_fp = sent_composer_prompts_fingerprint(session);
+        if self.sent_prompts_fingerprint.get() != Some(prompts_fp) {
+            self.sent_prompts_fingerprint.set(Some(prompts_fp));
+            let sent_prompts = sent_composer_prompts(session);
+            if self.composer.read(cx).sent_prompts(cx) != sent_prompts {
+                let composer = self.composer.clone();
+                cx.defer(move |cx| {
+                    composer.update(cx, |input, cx| input.set_sent_prompts(sent_prompts, cx));
+                });
+            }
         }
         let preparing = session.is_some_and(|session| {
             self.submission_preparations.contains(&session.id)

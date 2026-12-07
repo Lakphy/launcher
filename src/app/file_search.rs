@@ -969,7 +969,7 @@ impl Launcher {
                 .border_b_1()
                 .border_color(theme.border)
                 .bg(theme.surface)
-                .font_family(".SystemUIFont")
+                .font(crate::assets::sans_font())
                 .cursor_default()
                 .flex()
                 .items_start()

@@ -85,6 +85,8 @@ pub struct Theme {
     /// Inline `code` foreground and its rounded wash.
     pub code_text: Hsla,
     pub code_wash: Hsla,
+    /// Hyperlink foreground ink in rich markdown prose.
+    pub link: Hsla,
 
     /// High-contrast fill for primary submit controls (send, allow).
     pub inverse: Hsla,
@@ -131,18 +133,19 @@ impl Theme {
             border_strong: hsla(0.0, 0.0, 1.0, 0.15),
             input_border_focus: hsla(0.0, 0.0, 1.0, 0.32),
 
-            text: rgb(0xECECEE).into(),
-            text_secondary: rgb(0xABABB2).into(),
-            text_tertiary: rgb(0x8F8F98).into(),
-            text_ghost: rgb(0x6C6C75).into(),
+            text: rgb(0xE6E7EA).into(),
+            text_secondary: rgb(0xB4B7BE).into(),
+            text_tertiary: rgb(0x9AA0A6).into(),
+            text_ghost: rgb(0x70747D).into(),
 
             accent: rgb(0xF2F2F4).into(),
             resize_handle: rgb(0xA1A1AA).into(),
             gauge: rgb(0xD4D4D8).into(),
 
             selection: hsla(0.0, 0.0, 1.0, 0.20),
-            code_text: rgb(0xECECEE).into(),
-            code_wash: hsla(0.0, 0.0, 1.0, 0.09),
+            code_text: rgb(0xE6E7EA).into(),
+            code_wash: hsla(0.0, 0.0, 1.0, 0.08),
+            link: rgb(0x8AB4F8).into(),
 
             inverse: rgb(0xF2F2F4).into(),
             on_inverse: rgb(0x141416).into(),
@@ -180,18 +183,19 @@ impl Theme {
             border_strong: hsla(0.0, 0.0, 0.04, 0.15),
             input_border_focus: hsla(0.0, 0.0, 0.04, 0.30),
 
-            text: rgb(0x0A0A0B).into(),
-            text_secondary: rgb(0x0A0A0B).into(),
-            text_tertiary: rgb(0x52525B).into(),
-            text_ghost: rgb(0x8A8A93).into(),
+            text: rgb(0x1F1F1F).into(),
+            text_secondary: rgb(0x444746).into(),
+            text_tertiary: rgb(0x5E5E5E).into(),
+            text_ghost: rgb(0x75757A).into(),
 
-            accent: rgb(0x0A0A0B).into(),
+            accent: rgb(0x1F1F1F).into(),
             resize_handle: rgb(0x52525B).into(),
             gauge: rgb(0x18181B).into(),
 
             selection: hsla(0.0, 0.0, 0.04, 0.14),
-            code_text: rgb(0x0A0A0B).into(),
-            code_wash: hsla(0.0, 0.0, 0.04, 0.06),
+            code_text: rgb(0x1F1F1F).into(),
+            code_wash: hsla(0.0, 0.0, 0.04, 0.055),
+            link: rgb(0x0B57D0).into(),
 
             inverse: rgb(0x0A0A0B).into(),
             on_inverse: rgb(0xFFFFFF).into(),
@@ -272,6 +276,7 @@ mod tests {
                 assert!(contrast_ratio(theme.text, surface) >= 12.0);
                 assert!(contrast_ratio(theme.text_secondary, surface) >= 6.0);
                 assert!(contrast_ratio(theme.text_tertiary, surface) >= 4.5);
+                assert!(contrast_ratio(theme.link, surface) >= 4.5);
             }
         }
     }
@@ -291,8 +296,9 @@ mod tests {
         assert_eq!(light.sidebar, transparent_black());
         #[cfg(not(target_os = "macos"))]
         assert_eq!(light.sidebar, rgb(0xFAFAFA).into());
-        assert_eq!(light.text, rgb(0x0A0A0B).into());
-        assert_eq!(light.text_secondary, rgb(0x0A0A0B).into());
+        assert_eq!(light.text, rgb(0x1F1F1F).into());
+        assert_eq!(light.text_secondary, rgb(0x444746).into());
+        assert!(relative_luminance(light.text_secondary) > relative_luminance(light.text));
         assert!(relative_luminance(light.bubble) < relative_luminance(light.surface));
     }
 
