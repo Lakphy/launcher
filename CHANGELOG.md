@@ -16,6 +16,11 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.3.2]
+
+- Complete native GitHub Flavored Markdown (GFM) support: all five GitHub Alerts (`NOTE`, `TIP`, `IMPORTANT`, `WARNING`, `CAUTION`), reference-ordered footnotes, loose task lists, extended autolinks (`www.`, email), GitHub `:shortcode:` emoji expansion, YAML frontmatter tables, heading slugs, fenced `math` and backtick inline math, safe GitHub HTML (`<details>`/`<summary>`, `<kbd>`, `<mark>`, `<sup>`/`<sub>`, `<u>`, `<br>`, `<picture>`, `<div align=...>`, `<dl>`, linked images, badge rows, and theme-targeted image fragments), and expanded code syntax highlighting.
+- Add pure-native offline Mermaid diagram rendering for ```` ```mermaid ```` blocks (supporting 23 diagram types) via off-thread Rust SVG layout and GPUI rasterization, with Launcher dark/light themes, keyboard-accessible Diagram/Source switching, copy feedback, and graceful syntax fallback.
+
 ## [0.3.1]
 
 - Overhaul native Markdown typography with bundled Google Sans, Google Sans Code, and Noto Sans SC fonts, refined spacing and line heights, native task-list checkboxes, and syntax-highlighted code blocks.
