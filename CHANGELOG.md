@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.3.1]
+
+- Overhaul native Markdown typography with bundled Google Sans, Google Sans Code, and Noto Sans SC fonts, refined spacing and line heights, native task-list checkboxes, and syntax-highlighted code blocks.
+- Significantly improve transcript scrolling and extreme-length conversation performance through segment-level text shaping, cached wrapped text, live-streaming block and large-table virtualization, O(1) per-row scroll indexing, LRU Markdown view eviction, and preserved sibling pane caching.
+- Reduce scroll damping on the chat transcript page with a smooth velocity-weighted trackpad glide curve and larger discrete mouse-wheel steps while keeping nested scrollables isolated.
+
 ## [0.3.0]
 
 - Rebuild the Web UI with a new StyleX design system, adding dedicated provider settings, a task switcher, an embedded terminal, favorite models, and syntax-highlighted Markdown with KaTeX math rendering.
