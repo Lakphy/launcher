@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.3.0]
+
+- Rebuild the Web UI with a new StyleX design system, adding dedicated provider settings, a task switcher, an embedded terminal, favorite models, and syntax-highlighted Markdown with KaTeX math rendering.
+- Synchronize locale and provider configuration changes live across desktop, web, and `launcher-daemon`, with improved usage and quota history tracking.
+- Fix macOS pointer cursor resets over tooltips and layered WebView overlays, and fix IME candidate window positioning during composition.
+
 ## [0.2.0]
 
 - Redesign provider settings into a dedicated two-column management view per coding agent, covering General, Models, Built-in Commands, Usage, Quota, Skills, and MCP servers.
