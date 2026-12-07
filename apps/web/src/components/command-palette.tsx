@@ -1,793 +1,548 @@
-import type { AgentSession, ProviderKind, ProviderSessionSummary, SessionMessageMatch } from '@launcher/client'
-import { useEffect, useRef, useState } from 'react'
-import { toast } from 'sonner'
-import { ProviderIcon, PROVIDERS, providerMeta, LauncherIcon, type LauncherIconName } from '@/components/launcher-icon'
-import type { SettingsPageId } from '@/components/settings-view'
-import { SETTINGS_PAGES } from '@/components/settings-view'
+import * as stylex from '@stylexjs/stylex'
+import type {
+  AgentSession,
+  Project,
+  ProviderKind,
+  ProviderSessionSummary,
+  SessionMessageMatch,
+} from '@launcher/client'
+import { fuzzyScore } from '@launcher/client/fuzzy-search'
+import { toast } from '@ui-sdk/react/toast'
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
   displayTitle,
   listProviderSessions,
-  providerSessionNativeId,
-  sameProviderSession,
+  providerCursorId,
   searchSessionMessages,
-  type TaskState,
 } from '@/lib/daemon-api'
 import { useDaemon } from '@/lib/daemon-context'
-import { useDaemonSettings } from '@/hooks/use-daemon-data'
 import { useI18n } from '@/lib/i18n'
-import { fuzzyScore, shouldKeepPreviousPaletteItems } from '@/lib/palette-search'
-import { useMacLikePlatform } from '@/lib/platform'
-import { projectDisplayName } from '@/lib/project-presentation'
-import { formatTimeAgo, sessionHasStarted } from '@/lib/sidebar-presentation'
-import { cn } from '@/lib/utils'
+import type { SettingsPageId } from '@/lib/router'
+import { formatTimeAgo } from '@/lib/sidebar-presentation'
+import { colors, fonts, radii } from '@/styles/tokens.stylex'
+import { LauncherIcon, ProviderIcon, PROVIDERS, type LauncherIconName } from './launcher-icon'
+import { ModalDialog } from './primitives'
 
-type PaletteSection = 'suggested' | 'tasks' | 'sessions' | 'providers' | 'commands' | 'settings'
-export type CommandPaletteView = 'commands' | 'resume' | 'resumeProviders'
-type Translator = (key: string, params?: Record<string, string | number>) => string
+const styles = stylex.create({
+  dialog: {
+    height: 'min(440px, calc(100dvh - 48px))',
+  },
+  searchWrap: {
+    height: 46,
+    paddingInline: 14,
+    borderBottomWidth: 1,
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.border,
+    display: 'flex',
+    alignItems: 'center',
+    gap: 10,
+    flexShrink: 0,
+  },
+  input: {
+    flex: 1,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    color: colors.text,
+    fontSize: fonts.headline,
+    outline: 'none',
+    '::placeholder': {
+      color: colors.textGhost,
+    },
+  },
+  list: {
+    flex: 1,
+    minHeight: 0,
+    overflowY: 'auto',
+    padding: 6,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 2,
+  },
+  section: {
+    paddingTop: 8,
+    paddingBottom: 4,
+    paddingInline: 8,
+    fontSize: fonts.caption,
+    fontWeight: 600,
+    color: colors.textTertiary,
+    textTransform: 'uppercase',
+    letterSpacing: '0.04em',
+  },
+  row: {
+    minHeight: 34,
+    paddingBlock: 6,
+    paddingInline: 10,
+    borderRadius: radii.sm,
+    display: 'flex',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.overlay,
+    },
+    color: colors.text,
+    cursor: 'pointer',
+    width: '100%',
+    textAlign: 'left',
+    transitionProperty: 'background-color',
+    transitionDuration: '100ms',
+  },
+  rowActive: {
+    backgroundColor: colors.overlayStrong,
+  },
+  rowMain: {
+    flex: 1,
+    minWidth: 0,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 1,
+  },
+  rowTitle: {
+    fontSize: fonts.body,
+    lineHeight: fonts.bodyLine,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  rowSub: {
+    fontSize: fonts.caption,
+    lineHeight: fonts.captionLine,
+    color: colors.textTertiary,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  shortcut: {
+    fontSize: fonts.caption,
+    color: colors.textTertiary,
+    fontFamily: fonts.mono,
+    flexShrink: 0,
+  },
+  empty: {
+    padding: 28,
+    textAlign: 'center',
+    fontSize: fonts.subhead,
+    color: colors.textGhost,
+  },
+})
 
-interface PaletteItem {
+interface PaletteEntry {
   id: string
-  section: PaletteSection
-  label: string
-  detail?: string
-  content?: { source: string; snippet: string }
+  group: string
+  title: string
+  subtitle?: string
   icon?: LauncherIconName
-  provider?: AgentSession['provider']
+  provider?: ProviderKind
   shortcut?: string
-  pending?: boolean
-  closeOnRun?: boolean
-  keywords: string
-  run: () => void | Promise<void>
+  onSelect: () => void
 }
 
-export interface CommandPaletteActions {
-  newTask: () => void
-  openProject: () => void
-  chooseModel: () => void
-  focusComposer: () => void
-  toggleUsage: () => void
-  toggleSidebar: () => void
-  toggleRightPanel: () => void
-  openSettings: (page: SettingsPageId) => void
-  selectTask: (sessionId: string) => void
-  resumeProviderSession: (summary: ProviderSessionSummary) => Promise<void>
-}
-
-export function CommandPalette({
-  open,
-  taskState,
-  selectedSessionId,
-  sidebarVisible,
-  rightPanelVisible,
-  canChooseModel,
-  canToggleUsage,
-  currentProvider,
-  initialView = 'commands',
-  actions,
-  onOpenChange,
-}: {
-  open: boolean
-  taskState: TaskState
-  selectedSessionId?: string
-  sidebarVisible: boolean
-  rightPanelVisible: boolean
-  canChooseModel: boolean
-  canToggleUsage: boolean
-  currentProvider: ProviderKind
-  initialView?: CommandPaletteView
-  actions: CommandPaletteActions
-  onOpenChange: (open: boolean) => void
-}) {
-  const { t } = useI18n()
-  const { client } = useDaemon()
-  const settings = useDaemonSettings()
-  const [view, setView] = useState<CommandPaletteView>(initialView)
-  const [resumeProvider, setResumeProvider] = useState<ProviderKind>(currentProvider)
-  const [query, setQuery] = useState('')
-  const [matches, setMatches] = useState<SessionMessageMatch[]>([])
-  const [matchesQuery, setMatchesQuery] = useState<string | null>(null)
-  const [searchPending, setSearchPending] = useState(false)
-  const [providerSessions, setProviderSessions] = useState<ProviderSessionSummary[]>([])
-  const [providerSessionsPending, setProviderSessionsPending] = useState(false)
-  const [providerSessionError, setProviderSessionError] = useState<string | null>(null)
-  const [providerSessionImport, setProviderSessionImport] = useState<string | null>(null)
-  const [previousItems, setPreviousItems] = useState<PaletteItem[]>([])
-  const [selected, setSelected] = useState(0)
-  const input = useRef<HTMLInputElement>(null)
-  const resumeProviderButton = useRef<HTMLButtonElement>(null)
-  const previousFocus = useRef<HTMLElement | null>(null)
-  const messageSearchCache = useRef(new Map<string, SessionMessageMatch[]>())
-  const macShortcuts = useMacLikePlatform()
-
-  function restorePreviousFocus() {
-    const previous = previousFocus.current
-    previousFocus.current = null
-    if (previous?.isConnected) previous.focus()
-  }
-
-  useEffect(() => {
-    if (!open) {
-      restorePreviousFocus()
-      return
-    }
-    previousFocus.current = document.activeElement instanceof HTMLElement
-      ? document.activeElement
-      : null
-    setView(initialView)
-    setResumeProvider(currentProvider)
-    setQuery('')
-    setMatches([])
-    setMatchesQuery(null)
-    setSearchPending(false)
-    setProviderSessions([])
-    setProviderSessionsPending(initialView === 'resume')
-    setProviderSessionError(null)
-    setProviderSessionImport(null)
-    setPreviousItems([])
-    setSelected(0)
-    messageSearchCache.current.clear()
-    requestAnimationFrame(() => input.current?.focus())
-  }, [currentProvider, initialView, open])
-
-  useEffect(() => {
-    if (!open || view !== 'commands' || !client || !query.trim()) {
-      setMatchesQuery(null)
-      setSearchPending(false)
-      return
-    }
-    const normalized = query.trim()
-    const cached = messageSearchCache.current.get(normalized)
-    if (cached) {
-      messageSearchCache.current.delete(normalized)
-      messageSearchCache.current.set(normalized, cached)
-      setMatches(cached)
-      setMatchesQuery(normalized)
-      setSearchPending(false)
-      return
-    }
-    let current = true
-    const timer = window.setTimeout(() => {
-      void searchSessionMessages(client, normalized, 50)
-        .then((next) => {
-          if (!current) return
-          messageSearchCache.current.set(normalized, next)
-          while (messageSearchCache.current.size > 24) {
-            const oldest = messageSearchCache.current.keys().next().value
-            if (oldest === undefined) break
-            messageSearchCache.current.delete(oldest)
-          }
-          setMatches(next)
-          setMatchesQuery(normalized)
-          setSearchPending(false)
-        })
-        .catch(() => {
-          if (!current) return
-          setMatches([])
-          setMatchesQuery(normalized)
-          setSearchPending(false)
-        })
-    }, 90)
-    return () => {
-      current = false
-      window.clearTimeout(timer)
-    }
-  }, [client, open, query, view])
-
-  useEffect(() => {
-    if (!open || view !== 'resume') return
-    if (!client) {
-      setProviderSessions([])
-      setProviderSessionsPending(false)
-      setProviderSessionError('The daemon is disconnected')
-      return
-    }
-    let current = true
-    setProviderSessions([])
-    setProviderSessionsPending(true)
-    setProviderSessionError(null)
-    void listProviderSessions(client, resumeProvider)
-      .then((sessions) => {
-        if (!current) return
-        setProviderSessions(sessions)
-        setProviderSessionsPending(false)
-      })
-      .catch((error) => {
-        if (!current) return
-        setProviderSessions([])
-        setProviderSessionsPending(false)
-        setProviderSessionError(errorMessage(error))
-      })
-    return () => {
-      current = false
-    }
-  }, [client, open, resumeProvider, view])
-
-  function openResumeView() {
-    setResumeProvider(currentProvider)
-    setView('resume')
-    setQuery('')
-    setPreviousItems([])
-    setSelected(0)
-    setProviderSessionsPending(true)
-    setProviderSessionError(null)
-    setProviderSessionImport(null)
-  }
-
-  function openResumeProviderView() {
-    setView('resumeProviders')
-    setQuery('')
-    setPreviousItems([])
-    setSelected(0)
-    requestAnimationFrame(() => input.current?.focus())
-  }
-
-  function selectResumeProvider(provider: ProviderKind) {
-    setResumeProvider(provider)
-    setView('resume')
-    setQuery('')
-    setProviderSessions([])
-    setProviderSessionsPending(true)
-    setProviderSessionError(null)
-    setProviderSessionImport(null)
-    setPreviousItems([])
-    setSelected(0)
-    requestAnimationFrame(() => input.current?.focus())
-  }
-
-  async function resumeProviderSession(summary: ProviderSessionSummary) {
-    if (providerSessionImport) return
-    const identity = providerSessionNativeId(summary.cursor)
-    setProviderSessionImport(`${summary.cursor.provider}:${identity}`)
-    setProviderSessionError(null)
-    try {
-      await actions.resumeProviderSession(summary)
-      restorePreviousFocus()
-      onOpenChange(false)
-    } catch (error) {
-      const message = errorMessage(error)
-      setProviderSessionError(message)
-      toast.error(t('command_palette.resume_failed', { error: message }))
-    } finally {
-      setProviderSessionImport(null)
-    }
-  }
-
-  const selectableResumeProviders = PROVIDERS.filter(({ id }) =>
-    id === resumeProvider || !settings.data?.disabled_providers.includes(id))
-  const nextItems = view === 'resume'
-    ? buildResumeItems({
-        taskState,
-        query,
-        sessions: providerSessions,
-        importing: providerSessionImport,
-        resume: (summary) => resumeProviderSession(summary),
-      })
-    : view === 'resumeProviders'
-      ? buildResumeProviderItems({
-          query,
-          providers: selectableResumeProviders.map(({ id }) => id),
-          current: resumeProvider,
-          select: selectResumeProvider,
-          t,
-        })
-    : buildItems({
-        taskState,
-        query,
-        matches: matchesQuery === query.trim() ? matches : [],
-        selectedSessionId,
-        sidebarVisible,
-        rightPanelVisible,
-        canChooseModel,
-        canToggleUsage,
-        macShortcuts,
-        actions,
-        openResume: openResumeView,
-        t,
-      })
-  const items = view === 'commands' && shouldKeepPreviousPaletteItems(
-    nextItems.length,
-    searchPending,
-    previousItems.length,
-  ) ? previousItems : nextItems
-  const resultsPending = view === 'resume'
-    ? providerSessionsPending
-    : view === 'commands' && searchPending
-
-  useEffect(() => setSelected((current) => Math.min(current, Math.max(0, items.length - 1))), [items.length])
-  if (!open) return null
-
-  function execute(index = selected) {
-    const item = items[index]
-    if (!item) return
-    if (item.closeOnRun === false) {
-      void item.run()
-      return
-    }
-    restorePreviousFocus()
-    onOpenChange(false)
-    void item.run()
-  }
-
-  function dismiss() {
-    restorePreviousFocus()
-    onOpenChange(false)
-  }
-
-  function escape() {
-    if (view === 'resumeProviders') {
-      setView('resume')
-      setQuery('')
-      setProviderSessions([])
-      setProviderSessionsPending(true)
-      setProviderSessionError(null)
-      setSelected(0)
-      requestAnimationFrame(() => input.current?.focus())
-      return
-    }
-    if (view === 'resume') {
-      setView('commands')
-      setQuery('')
-      setProviderSessions([])
-      setProviderSessionsPending(false)
-      setProviderSessionError(null)
-      setProviderSessionImport(null)
-      setSelected(0)
-      return
-    }
-    dismiss()
-  }
-
+export function CommandPalette(props: CommandPaletteProps) {
   return (
-    <div
-      aria-label={t('menu.command_palette')}
-      aria-modal="true"
-      className="fixed inset-0 z-[100] flex items-start justify-center bg-black/14 px-6 pt-[clamp(48px,9vh,72px)] dark:bg-black/26"
-      role="dialog"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) dismiss()
-      }}
+    <ModalDialog
+      open={props.open}
+      onOpenChange={props.onOpenChange}
+      size="wide"
+      xstyle={styles.dialog}
     >
-      <div className="flex max-h-[min(480px,calc(100dvh-108px))] w-full max-w-[680px] flex-col overflow-hidden rounded-[15px] bg-[var(--raised)] shadow-[0_24px_80px_rgba(0,0,0,0.26)]">
-        <div className="flex h-[60px] shrink-0 items-center border-b px-[19px]">
-          <input
-            aria-activedescendant={items[selected] ? `palette-${items[selected]!.id}` : undefined}
-            aria-controls="command-palette-results"
-            aria-label={t(view === 'resume'
-              ? 'command_palette.resume_placeholder'
-              : view === 'resumeProviders'
-                ? 'command_palette.resume_provider_placeholder'
-                : 'command_palette.placeholder')}
-            autoComplete="off"
-            className="h-full min-w-0 flex-1 bg-transparent text-[15.5px] outline-none placeholder:text-[var(--text-ghost)]"
-            placeholder={t(view === 'resume'
-              ? 'command_palette.resume_placeholder'
-              : view === 'resumeProviders'
-                ? 'command_palette.resume_provider_placeholder'
-                : 'command_palette.placeholder')}
-            ref={input}
-            role="combobox"
-            value={query}
-            onChange={(event) => {
-              const nextQuery = event.target.value
-              setPreviousItems(items)
-              setQuery(nextQuery)
-              setSearchPending(view === 'commands' && Boolean(client && nextQuery.trim()))
-              setSelected(0)
-            }}
-            onKeyDown={(event) => {
-              if (event.key === 'Tab' && view === 'resume' && !resultsPending) {
-                event.preventDefault()
-                resumeProviderButton.current?.focus()
-                return
-              }
-              const page = event.key === 'PageDown' ? 7 : event.key === 'PageUp' ? -7 : 0
-              if (event.key === 'ArrowDown' || (event.ctrlKey && event.key === 'n') || event.key === 'Tab' && !event.shiftKey) {
-                event.preventDefault()
-                setSelected((current) => items.length ? (current + 1) % items.length : 0)
-              } else if (event.key === 'ArrowUp' || (event.ctrlKey && event.key === 'p') || event.key === 'Tab' && event.shiftKey) {
-                event.preventDefault()
-                setSelected((current) => items.length ? (current - 1 + items.length) % items.length : 0)
-              } else if (event.key === 'Home') {
-                event.preventDefault()
-                setSelected(0)
-              } else if (event.key === 'End') {
-                event.preventDefault()
-                setSelected(Math.max(0, items.length - 1))
-              } else if (page) {
-                event.preventDefault()
-                setSelected((current) => Math.max(0, Math.min(items.length - 1, current + page)))
-              } else if (event.key === 'Enter') {
-                event.preventDefault()
-                execute()
-              } else if (event.key === 'Escape') {
-                event.preventDefault()
-                escape()
-              }
-            }}
-          />
-          {view === 'resume' && (resultsPending ? (
-            <div className="ml-3 flex h-8 shrink-0 items-center gap-2 px-2.5 text-[12px] text-[var(--text-secondary)]">
-              <ProviderIcon className="size-3.5" provider={resumeProvider} />
-              <span>{providerMeta(resumeProvider).name}</span>
-            </div>
-          ) : (
-            <button
-              aria-label={`${t('command_palette.change_provider')}: ${providerMeta(resumeProvider).name}`}
-              className="ml-3 flex h-8 shrink-0 items-center gap-2 rounded-lg border px-2.5 text-[12px] text-[var(--text-secondary)] outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
-              ref={resumeProviderButton}
-              type="button"
-              onClick={openResumeProviderView}
-              onKeyDown={(event) => {
-                if (event.key === 'Escape') {
-                  event.preventDefault()
-                  input.current?.focus()
-                } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-                  event.preventDefault()
-                  input.current?.focus()
-                }
-              }}
-            >
-              <ProviderIcon className="size-3.5" provider={resumeProvider} />
-              <span>{providerMeta(resumeProvider).shortName}</span>
-              <LauncherIcon className="size-3 text-[var(--text-tertiary)]" name="chevronDown" />
-            </button>
-          ))}
-        </div>
-        <div className="min-h-0 overflow-y-auto px-2 pb-2" id="command-palette-results" role="listbox">
-          {!items.length ? (
-            <div className="grid h-[180px] place-items-center text-center">
-              <div>
-                <LauncherIcon
-                  className={cn(
-                    'mx-auto size-[18px] text-[var(--text-ghost)]',
-                    view === 'resume' && resultsPending && 'animate-spin motion-reduce:animate-none',
-                  )}
-                  name={view === 'resume' && resultsPending
-                    ? 'loaderCircle'
-                    : view === 'resume' && providerSessionError ? 'alert' : 'search'}
-                />
-                <div className="mt-3 text-[13px] font-medium text-[var(--text-secondary)]">
-                  {view === 'resume' && resultsPending
-                    ? t('command_palette.loading_sessions')
-                    : view === 'resume' && providerSessionError
-                      ? t('command_palette.could_not_load_sessions')
-                      : t(view === 'resume'
-                          ? 'command_palette.no_resume_sessions'
-                          : view === 'resumeProviders'
-                            ? 'command_palette.no_matching_providers'
-                            : 'command_palette.no_results')}
-                </div>
-                {!(view === 'resume' && resultsPending) && (
-                  <div className="mt-[5px] text-[11.5px] text-[var(--text-tertiary)]">
-                    {view === 'resume' && providerSessionError
-                      ? providerSessionError
-                      : view === 'resumeProviders'
-                        ? null
-                        : t(view === 'resume'
-                            ? 'command_palette.no_resume_sessions_hint'
-                            : 'command_palette.no_results_hint')}
-                  </div>
-                )}
-              </div>
-            </div>
-          ) : (
-            <PaletteRows items={items} query={query} selected={selected} t={t} onExecute={execute} onSelected={setSelected} />
-          )}
-        </div>
-      </div>
-    </div>
+      {props.open ? <CommandPaletteBody {...props} /> : null}
+    </ModalDialog>
   )
 }
 
-function PaletteRows({
-  items,
-  query,
-  selected,
-  t,
-  onSelected,
-  onExecute,
-}: {
-  items: PaletteItem[]
-  query: string
-  selected: number
-  t: Translator
-  onSelected: (index: number) => void
-  onExecute: (index: number) => void
-}) {
-  let section: PaletteSection | null = null
-  return items.map((item, index) => {
-    const header = section !== item.section
-    section = item.section
-    return (
-      <div className={cn(header && item.section === 'providers' && 'pt-2')} key={item.id}>
-        {header && item.section !== 'providers' && (
-          <div className="flex h-[30px] items-center px-[9px] pt-2.5 text-[11px] font-medium text-[var(--text-tertiary)]">
-            {t(`command_palette.${item.section}`)}
-          </div>
-        )}
-        <button
-          aria-selected={index === selected}
-          className={cn(
-            'flex w-full items-center gap-2.5 rounded-[9px] border border-transparent px-[11px] text-left outline-none hover:bg-accent',
-            item.content ? 'h-[60px]' : 'h-11',
-            index === selected && 'border-input bg-accent',
-          )}
-          id={`palette-${item.id}`}
-          role="option"
-          type="button"
-          onClick={() => onExecute(index)}
-          onMouseEnter={() => onSelected(index)}
-        >
-          <span className="grid size-5 shrink-0 place-items-center text-[var(--text-secondary)]">
-            {item.pending
-              ? <LauncherIcon className="size-4 animate-spin motion-reduce:animate-none" name="loaderCircle" />
-              : item.provider
-              ? <ProviderIcon className="size-4" provider={item.provider} />
-              : item.icon && <LauncherIcon className="size-4" name={item.icon} />}
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="flex min-w-0 items-baseline gap-[7px]">
-              <span className={cn('truncate text-[14px] text-[var(--text-secondary)]', index === selected && 'font-medium text-foreground')}>{item.label}</span>
-              {item.detail && <span className="truncate text-[11.5px] text-[var(--text-tertiary)]">{item.detail}</span>}
-            </span>
-            {item.content && (
-              <span className="mt-0.5 block truncate text-[11.5px] text-[var(--text-tertiary)]">
-                <span className="font-medium text-[var(--text-secondary)]">{item.content.source}: </span>
-                <Highlighted text={item.content.snippet} query={query} />
-              </span>
-            )}
-          </span>
-          {item.shortcut && (
-            <kbd className="flex h-[22px] min-w-7 shrink-0 items-center justify-center rounded-[7px] bg-[color:var(--foreground)]/[0.07] px-[7px] font-sans text-[11.5px] text-[var(--text-tertiary)]">
-              {item.shortcut}
-            </kbd>
-          )}
-        </button>
-      </div>
-    )
-  })
+interface CommandPaletteProps {
+  open: boolean
+  initialMode?: 'commands' | 'resume'
+  onOpenChange: (open: boolean) => void
+  sessions: AgentSession[]
+  projects: Project[]
+  activeProvider: ProviderKind
+  onNewTask: () => void
+  onSelectSession: (sessionId: string) => void
+  onOpenProjectPicker: () => void
+  onOpenSettings: (page: SettingsPageId) => void
+  onToggleSidebar: () => void
+  onToggleRightPanel: () => void
+  onFocusComposer: () => void
+  onResumeProviderSession: (summary: ProviderSessionSummary) => Promise<void>
 }
 
-function Highlighted({ text, query }: { text: string; query: string }) {
-  const normalized = query.trim()
-  if (!normalized) return text
-  const at = text.toLowerCase().indexOf(normalized.toLowerCase())
-  if (at < 0) return text
-  return <>{text.slice(0, at)}<mark className="bg-transparent font-medium text-foreground">{text.slice(at, at + normalized.length)}</mark>{text.slice(at + normalized.length)}</>
-}
-
-function buildItems({
-  taskState,
-  query,
-  matches,
-  selectedSessionId,
-  sidebarVisible,
-  rightPanelVisible,
-  canChooseModel,
-  canToggleUsage,
-  macShortcuts,
-  actions,
-  openResume,
-  t,
-}: {
-  taskState: TaskState
-  query: string
-  matches: SessionMessageMatch[]
-  selectedSessionId?: string
-  sidebarVisible: boolean
-  rightPanelVisible: boolean
-  canChooseModel: boolean
-  canToggleUsage: boolean
-  macShortcuts: boolean
-  actions: CommandPaletteActions
-  openResume: () => void
-  t: Translator
-}): PaletteItem[] {
-  const searching = Boolean(query.trim())
-  const commandSection: PaletteSection = searching ? 'commands' : 'suggested'
-  const shortcut = (mac: string, other: string) => macShortcuts ? mac : other
-  const commands: PaletteItem[] = [
-    command('new-task', commandSection, t('command_palette.new_task'), 'pencil', shortcut('⌘N', 'Ctrl+N'), `new task session chat conversation start ${t('command_palette.new_task')}`, actions.newTask),
-    {
-      ...command('resume', commandSection, t('command_palette.resume'), 'rotateCw', undefined, `resume continue restore import external terminal cli session conversation ${t('command_palette.resume')}`, openResume),
-      closeOnRun: false,
-    },
-    command('open-project', commandSection, t('command_palette.open_project'), 'folder', shortcut('⌘O', 'Ctrl+O'), `open add folder project workspace repository repo ${t('command_palette.open_project')}`, actions.openProject),
-  ]
-  if (canChooseModel) commands.push(command('choose-model', commandSection, t('command_palette.choose_model'), 'bot', shortcut('⌘/', 'Ctrl+/'), `choose change select model provider agent ${t('command_palette.choose_model')}`, actions.chooseModel))
-  if (searching) {
-    commands.push(command('focus-composer', 'commands', t('menu.focus_composer'), 'pencil', shortcut('⌘L', 'Ctrl+L'), `focus composer prompt input message ${t('menu.focus_composer')}`, actions.focusComposer))
-    if (canToggleUsage) {
-      commands.push(command('toggle-usage', 'commands', t('menu.toggle_usage_panel'), 'gauge', shortcut('⌘U', 'Ctrl+U'), `toggle usage limits rate quota panel ${t('menu.toggle_usage_panel')}`, actions.toggleUsage))
-    }
-    commands.push(
-      command('toggle-sidebar', 'commands', t(sidebarVisible ? 'command_palette.hide_sidebar' : 'command_palette.show_sidebar'), 'panelLeft', shortcut('⌘B', 'Ctrl+B'), 'toggle show hide left sidebar history tasks', actions.toggleSidebar),
-      command('toggle-right-panel', 'commands', t(rightPanelVisible ? 'command_palette.hide_right_panel' : 'command_palette.show_right_panel'), 'panelRight', shortcut('⇧⌘B', 'Ctrl+Shift+B'), 'toggle show hide right panel files review diff terminal', actions.toggleRightPanel),
-    )
-  }
-  for (const page of SETTINGS_PAGES) {
-    commands.push(command(
-      `settings-${page.id}`,
-      'settings',
-      t(page.labelKey),
-      page.icon,
-      page.id === 'general' ? shortcut('⌘,', 'Ctrl+,') : undefined,
-      `${page.keywords} ${t(page.keywordsKey)}`,
-      () => actions.openSettings(page.id),
-    ))
-  }
-
-  if (!searching) return commands
-  const matchBySession = new Map(matches.map((match) => [match.session_id, match]))
-  const projectById = new Map(taskState.projects.map((project) => [project.id, project]))
-  const tasks = taskState.sessions
-    .filter(sessionHasStarted)
-    .map((session, order) => {
-      const project = projectById.get(session.project_id)
-      const projectName = project
-        ? projectDisplayName(project, t('project.no_project_name'))
-        : t('sidebar.unknown_project')
-      const match = matchBySession.get(session.id)
-      const branch = session.workspace?.kind === 'worktree' ? session.workspace.branch : null
-      const detail = [projectName, branch ? `#${branch}` : null, session.id === selectedSessionId ? t('command_palette.current') : null].filter(Boolean).join(' · ')
-      const keywords = `${displayTitle(session)} ${project?.name ?? ''} ${project?.path ?? ''} ${branch ?? ''} ${session.provider} ${session.model ?? ''} task session chat conversation`
-      const metadataScore = fuzzyScore(query, keywords)
-      const contentScore = match ? fuzzyScore(query, match.snippet) ?? 0 : null
-      const score = Math.max(metadataScore ?? -1, contentScore ?? -1)
-      return score < 0 ? null : {
-        id: `task-${session.id}`,
-        section: 'tasks' as const,
-        label: displayTitle(session),
-        detail,
-        content: match ? { source: t(match.source === 'user' ? 'command_palette.you' : 'command_palette.agent'), snippet: match.snippet } : undefined,
-        provider: session.provider,
-        keywords,
-        run: () => actions.selectTask(session.id),
-        recency: session.updated_at,
-        order,
-        score,
-      }
-    })
-    .filter((item): item is NonNullable<typeof item> => item !== null)
-    .sort((left, right) => right.score - left.score
-      || right.recency - left.recency
-      || left.order - right.order)
-    .slice(0, 12)
-    .map(({ recency: _, order: __, score: ___, ...item }) => item)
-
-  const sectionRank: Record<PaletteSection, number> = {
-    tasks: 0,
-    sessions: 0,
-    providers: 0,
-    commands: 1,
-    suggested: 1,
-    settings: 2,
-  }
-  const matchingCommands = commands
-    .map((item, order) => ({
-      item,
-      order,
-      score: fuzzyScore(query, `${item.label} ${item.keywords}`),
-    }))
-    .filter((scored): scored is typeof scored & { score: number } => scored.score !== null)
-    .sort((left, right) => sectionRank[left.item.section] - sectionRank[right.item.section]
-      || right.score - left.score
-      || left.order - right.order)
-    .map(({ item }) => item)
-
-  return [
-    ...tasks,
-    ...matchingCommands,
-  ]
-}
-
-function buildResumeProviderItems({
-  query,
-  providers,
-  current,
-  select,
-  t,
-}: {
-  query: string
-  providers: ProviderKind[]
-  current: ProviderKind
-  select: (provider: ProviderKind) => void
-  t: Translator
-}): PaletteItem[] {
-  const normalized = query.trim()
-  return providers
-    .map((provider, order) => {
-      const meta = providerMeta(provider)
-      const keywords = `${meta.name} ${meta.shortName} ${meta.command} provider agent cli`
-      return {
-        score: normalized ? fuzzyScore(normalized, keywords) : 0,
-        order,
-        item: {
-          id: `resume-provider-${provider}`,
-          section: 'providers' as const,
-          label: meta.name,
-          detail: provider === current ? t('command_palette.current_provider') : undefined,
-          provider,
-          closeOnRun: false,
-          keywords,
-          run: () => select(provider),
-        },
-      }
-    })
-    .filter((candidate): candidate is typeof candidate & { score: number } =>
-      candidate.score !== null)
-    .sort((left, right) => normalized
-      ? right.score - left.score || left.order - right.order
-      : left.order - right.order)
-    .map(({ item }) => item)
-}
-
-function buildResumeItems({
-  taskState,
-  query,
+function CommandPaletteBody({
+  initialMode = 'commands',
+  onOpenChange,
   sessions,
-  importing,
-  resume,
-}: {
-  taskState: TaskState
-  query: string
-  sessions: ProviderSessionSummary[]
-  importing: string | null
-  resume: (summary: ProviderSessionSummary) => Promise<void>
-}): PaletteItem[] {
-  const normalized = query.trim()
-  const now = Math.floor(Date.now() / 1_000)
-  return sessions
-    .filter((summary) => !taskState.sessions.some((session) =>
-      session.provider_cursor
-        ? sameProviderSession(session.provider_cursor, summary.cursor)
-        : false))
-    .map((summary, order) => {
-      const provider = providerMeta(summary.cursor.provider)
-      const nativeId = providerSessionNativeId(summary.cursor)
-      const identity = `${summary.cursor.provider}:${nativeId}`
-      const keywords = `${summary.title} ${summary.cwd} ${provider.shortName} ${provider.name} ${nativeId} resume continue terminal cli session conversation`
-      return {
-        summary,
-        order,
-        score: normalized ? fuzzyScore(normalized, keywords) : 0,
-        item: {
-          id: `provider-session-${identity}`,
-          section: 'sessions' as const,
-          label: summary.title,
-          detail: `${provider.shortName} · ${summary.cwd} · ${formatTimeAgo(Math.max(0, now - summary.updated_at))}`,
+  projects,
+  activeProvider,
+  onNewTask,
+  onSelectSession,
+  onOpenProjectPicker,
+  onOpenSettings,
+  onToggleSidebar,
+  onToggleRightPanel,
+  onFocusComposer,
+  onResumeProviderSession,
+}: CommandPaletteProps) {
+  const { t } = useI18n()
+  const { client } = useDaemon()
+  const [openedAtSeconds] = useState(() => Math.floor(Date.now() / 1_000))
+  const [mode, setMode] = useState<'commands' | 'resume'>(initialMode)
+  const [resumeProvider, setResumeProvider] = useState<ProviderKind>(activeProvider)
+  const [query, setQuery] = useState('')
+  const [activeIndex, setActiveIndex] = useState(0)
+  const [messageSearch, setMessageSearch] = useState<{
+    query: string
+    matches: SessionMessageMatch[]
+  }>({ query: '', matches: [] })
+  const [resumeState, setResumeState] = useState<{
+    provider: ProviderKind
+    items: ProviderSessionSummary[]
+  } | null>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  const trimmedQuery = query.trim()
+  const messageMatches = useMemo(
+    () =>
+      mode === 'commands' && trimmedQuery.length >= 2 && messageSearch.query === trimmedQuery
+        ? messageSearch.matches
+        : [],
+    [mode, trimmedQuery, messageSearch],
+  )
+  const resumeSessions = useMemo(
+    () => (resumeState && resumeState.provider === resumeProvider ? resumeState.items : []),
+    [resumeState, resumeProvider],
+  )
+  const loadingResume =
+    mode === 'resume' && Boolean(client) && resumeState?.provider !== resumeProvider
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 0)
+    return () => window.clearTimeout(timer)
+  }, [])
+
+  useEffect(() => {
+    if (mode !== 'commands' || !client || trimmedQuery.length < 2) return
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      void searchSessionMessages(client, trimmedQuery, 20)
+        .then((matches) => {
+          if (!cancelled) setMessageSearch({ query: trimmedQuery, matches })
+        })
+        .catch(() => {
+          if (!cancelled) setMessageSearch({ query: trimmedQuery, matches: [] })
+        })
+    }, 90)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [mode, trimmedQuery, client])
+
+  useEffect(() => {
+    if (mode !== 'resume' || !client) return
+    let cancelled = false
+    void listProviderSessions(client, resumeProvider, 150)
+      .then((items) => {
+        if (!cancelled) setResumeState({ provider: resumeProvider, items })
+      })
+      .catch((cause) => {
+        if (!cancelled) {
+          setResumeState({ provider: resumeProvider, items: [] })
+          toast.error(cause instanceof Error ? cause.message : String(cause))
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [mode, resumeProvider, client])
+
+  const projectNames = useMemo(
+    () => new Map(projects.map((p) => [p.id, p.name])),
+    [projects],
+  )
+
+  const entries = useMemo<PaletteEntry[]>(() => {
+    const q = query.trim()
+    const close = () => onOpenChange(false)
+
+    if (mode === 'resume') {
+      const importedKeys = new Set(
+        sessions
+          .filter((s) => s.provider_cursor)
+          .map((s) => `${s.provider_cursor!.provider}:${providerCursorId(s.provider_cursor!)}`),
+      )
+      const providerRow: PaletteEntry[] = PROVIDERS.map((p) => ({
+        id: `provider:${p.id}`,
+        group: t('palette.provider'),
+        title: p.name,
+        provider: p.id,
+        shortcut: p.id === resumeProvider ? '✓' : undefined,
+        onSelect: () => setResumeProvider(p.id),
+      }))
+      const sessionRows: PaletteEntry[] = resumeSessions
+        .filter((s) => !importedKeys.has(`${s.cursor.provider}:${providerCursorId(s.cursor)}`))
+        .filter((s) => !q || fuzzyScore(q, `${s.title} ${s.cwd}`) !== null)
+        .slice(0, 60)
+        .map((summary) => ({
+          id: `resume:${summary.cwd}:${summary.updated_at}:${summary.title}`,
+          group: t('palette.resume_sessions'),
+          title: summary.title || summary.cwd,
+          subtitle: `${summary.cwd} · ${formatTimeAgo(Math.max(0, openedAtSeconds - summary.updated_at))}`,
           provider: summary.cursor.provider,
-          pending: importing === identity,
-          closeOnRun: false,
-          keywords,
-          run: () => resume(summary),
+          onSelect: () => {
+            close()
+            void onResumeProviderSession(summary)
+          },
+        }))
+      return q ? sessionRows : [...sessionRows, ...providerRow]
+    }
+
+    const commandList: PaletteEntry[] = [
+      {
+        id: 'cmd:new-task',
+        group: t('palette.commands'),
+        title: t('sidebar.new_task'),
+        icon: 'compose',
+        shortcut: '⌘N',
+        onSelect: () => {
+          close()
+          onNewTask()
         },
-      }
-    })
-    .filter((candidate): candidate is typeof candidate & { score: number } =>
-      candidate.score !== null)
-    .sort((left, right) => normalized
-      ? right.score - left.score
-        || right.summary.updated_at - left.summary.updated_at
-        || left.order - right.order
-      : right.summary.updated_at - left.summary.updated_at
-        || left.order - right.order)
-    .slice(0, 30)
-    .map(({ item }) => item)
-}
+      },
+      {
+        id: 'cmd:resume',
+        group: t('palette.commands'),
+        title: t('palette.resume_cli'),
+        icon: 'rewind',
+        onSelect: () => {
+          setMode('resume')
+          setQuery('')
+          setActiveIndex(0)
+        },
+      },
+      {
+        id: 'cmd:open-project',
+        group: t('palette.commands'),
+        title: t('sidebar.add_project'),
+        icon: 'folderNew',
+        shortcut: '⌘O',
+        onSelect: () => {
+          close()
+          onOpenProjectPicker()
+        },
+      },
+      {
+        id: 'cmd:toggle-sidebar',
+        group: t('palette.commands'),
+        title: t('shortcuts.toggle_sidebar'),
+        icon: 'panelLeft',
+        shortcut: '⌘B',
+        onSelect: () => {
+          close()
+          onToggleSidebar()
+        },
+      },
+      {
+        id: 'cmd:toggle-right',
+        group: t('palette.commands'),
+        title: t('shortcuts.toggle_right_panel'),
+        icon: 'panelRight',
+        shortcut: '⌘⇧B',
+        onSelect: () => {
+          close()
+          onToggleRightPanel()
+        },
+      },
+      {
+        id: 'cmd:focus-composer',
+        group: t('palette.commands'),
+        title: t('shortcuts.focus_composer'),
+        icon: 'pencil',
+        shortcut: '⌘L',
+        onSelect: () => {
+          close()
+          onFocusComposer()
+        },
+      },
+      {
+        id: 'cmd:usage',
+        group: t('palette.pages'),
+        title: t('settings.usage'),
+        icon: 'chartColumn',
+        onSelect: () => {
+          close()
+          onOpenSettings('usage')
+        },
+      },
+      {
+        id: 'cmd:quota',
+        group: t('palette.pages'),
+        title: t('settings.quota'),
+        icon: 'chartQuota',
+        onSelect: () => {
+          close()
+          onOpenSettings('quota')
+        },
+      },
+      {
+        id: 'cmd:settings',
+        group: t('palette.pages'),
+        title: t('settings.title'),
+        icon: 'settings',
+        shortcut: '⌘,',
+        onSelect: () => {
+          close()
+          onOpenSettings('general')
+        },
+      },
+    ]
 
-function command(
-  id: string,
-  section: PaletteSection,
-  label: string,
-  icon: LauncherIconName,
-  shortcut: string | undefined,
-  keywords: string,
-  run: () => void,
-): PaletteItem {
-  return { id, section, label, icon, shortcut, keywords, run }
-}
+    const taskEntries: PaletteEntry[] = sessions
+      .filter((s) => {
+        if (!q) return true
+        return fuzzyScore(q, `${displayTitle(s)} ${projectNames.get(s.project_id) ?? ''}`) !== null
+      })
+      .slice(0, q ? 20 : 8)
+      .map((s) => ({
+        id: `task:${s.id}`,
+        group: t('sidebar.tasks'),
+        title: displayTitle(s),
+        subtitle: projectNames.get(s.project_id),
+        provider: s.provider,
+        onSelect: () => {
+          close()
+          onSelectSession(s.id)
+        },
+      }))
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+    const matchedIds = new Set(taskEntries.map((e) => e.id))
+    const matchEntries: PaletteEntry[] = messageMatches
+      .filter((m) => !matchedIds.has(`task:${m.session_id}`))
+      .map((m, idx) => {
+        const s = sessions.find((item) => item.id === m.session_id)
+        return {
+          id: `match:${m.session_id}:${idx}`,
+          group: t('palette.transcript_matches'),
+          title: s ? displayTitle(s) : m.session_id,
+          subtitle: m.snippet,
+          icon: 'search',
+          onSelect: () => {
+            close()
+            onSelectSession(m.session_id)
+          },
+        }
+      })
+
+    const filteredCommands = q
+      ? commandList.filter((item) => fuzzyScore(q, item.title) !== null)
+      : commandList
+
+    return [...taskEntries, ...matchEntries, ...filteredCommands]
+  }, [
+    mode,
+    query,
+    sessions,
+    projectNames,
+    messageMatches,
+    resumeSessions,
+    resumeProvider,
+    openedAtSeconds,
+    t,
+    onOpenChange,
+    onNewTask,
+    onOpenProjectPicker,
+    onToggleSidebar,
+    onToggleRightPanel,
+    onFocusComposer,
+    onOpenSettings,
+    onSelectSession,
+    onResumeProviderSession,
+  ])
+
+  const clampedActiveIndex = Math.min(activeIndex, Math.max(0, entries.length - 1))
+
+  function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === 'ArrowDown' || (event.ctrlKey && event.key.toLowerCase() === 'n')) {
+      event.preventDefault()
+      setActiveIndex((i) => (entries.length ? (i + 1) % entries.length : 0))
+    } else if (event.key === 'ArrowUp' || (event.ctrlKey && event.key.toLowerCase() === 'p')) {
+      event.preventDefault()
+      setActiveIndex((i) => (entries.length ? (i - 1 + entries.length) % entries.length : 0))
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      setActiveIndex(0)
+    } else if (event.key === 'End' && entries.length > 0) {
+      event.preventDefault()
+      setActiveIndex(entries.length - 1)
+    } else if (event.key === 'Enter') {
+      event.preventDefault()
+      entries[clampedActiveIndex]?.onSelect()
+    } else if (event.key === 'Escape' && mode === 'resume') {
+      event.preventDefault()
+      event.stopPropagation()
+      setMode('commands')
+      setQuery('')
+      setActiveIndex(0)
+    }
+  }
+
+  return (
+    <>
+      <div {...stylex.props(styles.searchWrap)}>
+        <LauncherIcon name={mode === 'resume' ? 'rewind' : 'search'} size="md" />
+        <input
+          ref={inputRef}
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value)
+            setActiveIndex(0)
+          }}
+          onKeyDown={handleKeyDown}
+          placeholder={
+            mode === 'resume' ? t('palette.resume_placeholder') : t('palette.placeholder')
+          }
+          {...stylex.props(styles.input)}
+        />
+      </div>
+
+      <div {...stylex.props(styles.list)}>
+        {loadingResume && mode === 'resume' ? (
+          <div {...stylex.props(styles.empty)}>
+            <LauncherIcon name="loaderCircle" size="md" spin />
+          </div>
+        ) : entries.length === 0 ? (
+          <div {...stylex.props(styles.empty)}>{t('palette.no_results')}</div>
+        ) : (
+          entries.map((entry, idx) => {
+            const showGroup = idx === 0 || entries[idx - 1].group !== entry.group
+            return (
+              <div key={entry.id}>
+                {showGroup ? <div {...stylex.props(styles.section)}>{entry.group}</div> : null}
+                <button
+                  type="button"
+                  onMouseEnter={() => setActiveIndex(idx)}
+                  onClick={entry.onSelect}
+                  {...stylex.props(styles.row, idx === clampedActiveIndex && styles.rowActive)}
+                >
+                  {entry.provider ? (
+                    <ProviderIcon provider={entry.provider} size="sm" />
+                  ) : entry.icon ? (
+                    <LauncherIcon name={entry.icon} size="sm" />
+                  ) : null}
+                  <div {...stylex.props(styles.rowMain)}>
+                    <span {...stylex.props(styles.rowTitle)}>{entry.title}</span>
+                    {entry.subtitle ? (
+                      <span {...stylex.props(styles.rowSub)}>{entry.subtitle}</span>
+                    ) : null}
+                  </div>
+                  {entry.shortcut ? (
+                    <span {...stylex.props(styles.shortcut)}>{entry.shortcut}</span>
+                  ) : null}
+                </button>
+              </div>
+            )
+          })
+        )}
+      </div>
+    </>
+  )
 }

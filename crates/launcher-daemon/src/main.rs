@@ -75,12 +75,19 @@ fn run() -> anyhow::Result<()> {
     }
 
     let task_path = launcher_core::persistence::StateStore::default_path();
+    let app_settings_path = task_path.with_file_name("app.json");
     let client_settings_path = task_path.with_file_name("settings.json");
-    let daemon_language = std::fs::read_to_string(&client_settings_path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|value| value.get("language").cloned())
-        .and_then(|value| serde_json::from_value::<launcher_core::i18n::AppLanguage>(value).ok())
+    let daemon_language = [&app_settings_path, &client_settings_path]
+        .into_iter()
+        .find_map(|path| {
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|value| value.get("language").cloned())
+                .and_then(|value| {
+                    serde_json::from_value::<launcher_core::i18n::AppLanguage>(value).ok()
+                })
+        })
         .unwrap_or_default();
     launcher_core::i18n::set_language(daemon_language);
     let settings = launcher_core::DaemonSettingsStore::open_with_legacy(

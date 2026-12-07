@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'vitest'
 import type { ProviderAgentPreset } from '@launcher/client'
 import {
   agentPresetDescription,
@@ -20,7 +20,7 @@ describe('DeepSeek agent preset presentation', () => {
     }
 
     expect(agentPresetLabel(preset, english)).toBe('Standard mode')
-    expect(agentPresetDescription(preset, english)).toStartWith('Full coding agent')
+    expect(agentPresetDescription(preset, english)?.startsWith('Full coding agent')).toBe(true)
     expect(agentPresetIdLabel('standard', english)).toBe('Standard mode')
   })
 

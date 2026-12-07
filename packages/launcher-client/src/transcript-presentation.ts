@@ -1,4 +1,5 @@
 import type { ActivityItem, AgentSession } from './generated'
+import { supportsConversationRollback } from './usage'
 
 export type AssistantResponseFooter = {
   content: string
@@ -12,11 +13,21 @@ export function userMessageRewindTurnCount(
   message: AgentSession['messages'][number],
   availableRetainedTurnCounts: ReadonlySet<number>,
 ): number | null {
-  if (message.role !== 'user' || !['idle', 'failed'].includes(session.status)) return null
+  if (
+    message.role !== 'user' ||
+    !['idle', 'failed'].includes(session.status) ||
+    !supportsConversationRollback(session.provider)
+  ) {
+    return null
+  }
   const turn = message.turn_id
     ? session.turns.find((candidate) => candidate.id === message.turn_id)
     : undefined
   if (!turn) return null
+  const firstUserInTurn = session.messages.find(
+    (candidate) => candidate.role === 'user' && candidate.turn_id === turn.id,
+  )
+  if (!firstUserInTurn || firstUserInTurn.id !== message.id) return null
   const retainedTurnCount = Math.max(0, turn.turn_count - 1)
   if (!availableRetainedTurnCounts.has(retainedTurnCount)) return null
   const rollbackTurns = session.turns

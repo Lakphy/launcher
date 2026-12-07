@@ -1,11 +1,12 @@
 //! Daemon-owned quota coordination: per-provider singleflight, short-lived
 //! cache, live driver snapshot merging, and background staggered polling.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
+use crossbeam_channel::unbounded;
 use launcher_protocol::model::ProviderKind;
 use launcher_protocol::usage::PlanUsage;
 use parking_lot::{Condvar, Mutex};
@@ -117,18 +118,22 @@ impl QuotaCoordinator {
 
     /// Fetch quota for `provider`, coalescing concurrent callers via
     /// singleflight and reusing very recent readings unless `force` is set.
+    ///
+    /// Always resolves the provider binary from daemon-owned settings rather
+    /// than trusting a client-supplied path on the wire.
     pub fn fetch(
         &self,
         provider: ProviderKind,
-        binary_override: Option<&str>,
+        _binary_override: Option<&str>,
         cli_version: Option<&str>,
         force: bool,
     ) -> anyhow::Result<Option<PlanUsage>> {
         self.remember_cli_version(provider, cli_version);
         let settings_doc = self.settings.get();
-        let resolved_override = binary_override
-            .map(str::to_owned)
-            .or_else(|| settings_doc.provider_binary_overrides.get(&provider).cloned());
+        let resolved_override = settings_doc
+            .provider_binary_overrides
+            .get(&provider)
+            .cloned();
         let resolved_version = cli_version
             .map(str::to_owned)
             .or_else(|| self.cached_cli_version(provider));
@@ -302,6 +307,7 @@ impl QuotaCoordinator {
     }
 
     fn run_scheduler(self: Arc<Self>, shutdown: Arc<AtomicBool>) {
+        const MAX_CONCURRENT_PROBES: usize = 4;
         let start = Instant::now();
         let mut next_due: HashMap<ProviderKind, Instant> = ProviderKind::ALL
             .into_iter()
@@ -312,44 +318,84 @@ impl QuotaCoordinator {
                 (provider, start + offset)
             })
             .collect();
+        let mut in_flight: HashSet<ProviderKind> = HashSet::new();
+        let (done_tx, done_rx) = unbounded::<(ProviderKind, Duration)>();
 
         while !shutdown.load(Ordering::Acquire) {
+            while let Ok((provider, interval)) = done_rx.try_recv() {
+                in_flight.remove(&provider);
+                next_due.insert(provider, Instant::now() + interval);
+            }
+
             let now = Instant::now();
-            let due_provider = ProviderKind::ALL
-                .into_iter()
-                .find(|provider| next_due.get(provider).is_some_and(|due| now >= *due));
+            let mut launched = false;
+            if in_flight.len() < MAX_CONCURRENT_PROBES {
+                for provider in ProviderKind::ALL {
+                    if in_flight.len() >= MAX_CONCURRENT_PROBES {
+                        break;
+                    }
+                    if in_flight.contains(&provider) {
+                        continue;
+                    }
+                    if !next_due.get(&provider).is_some_and(|due| now >= *due) {
+                        continue;
+                    }
+                    if self.settings.quota_revision(provider).is_none() {
+                        next_due.insert(provider, now + SCHEDULER_DISABLED_RECHECK);
+                        continue;
+                    }
 
-            let Some(provider) = due_provider else {
-                std::thread::sleep(SCHEDULER_TICK);
-                continue;
-            };
-
-            if self.settings.quota_revision(provider).is_none() {
-                next_due.insert(provider, Instant::now() + SCHEDULER_DISABLED_RECHECK);
-                continue;
+                    in_flight.insert(provider);
+                    launched = true;
+                    let coordinator = Arc::clone(&self);
+                    let worker_shutdown = Arc::clone(&shutdown);
+                    let worker_tx = done_tx.clone();
+                    let spawn_result = std::thread::Builder::new()
+                        .name(format!("launcher-quota-{}", provider.id()))
+                        .spawn(move || {
+                            let binary_override = coordinator
+                                .settings
+                                .get()
+                                .provider_binary_overrides
+                                .get(&provider)
+                                .cloned();
+                            crate::command_env::ensure_shell_environment();
+                            let probe = crate::model::cached_provider_probe(
+                                provider,
+                                binary_override.as_deref(),
+                            );
+                            if !probe.installed {
+                                let _ = worker_tx.send((provider, SCHEDULER_UNINSTALLED_RECHECK));
+                                return;
+                            }
+                            if worker_shutdown.load(Ordering::Acquire) {
+                                let _ = worker_tx.send((provider, SCHEDULER_RETRY_INTERVAL));
+                                return;
+                            }
+                            let outcome = coordinator.fetch(provider, None, None, false);
+                            let interval = match outcome {
+                                Ok(_) => crate::usage::quota_poll_interval(provider),
+                                Err(_) => SCHEDULER_RETRY_INTERVAL,
+                            };
+                            let _ = worker_tx.send((provider, interval));
+                        });
+                    if spawn_result.is_err() {
+                        in_flight.remove(&provider);
+                        next_due.insert(provider, now + SCHEDULER_RETRY_INTERVAL);
+                    }
+                }
             }
 
-            let binary_override = self
-                .settings
-                .get()
-                .provider_binary_overrides
-                .get(&provider)
-                .cloned();
-            crate::command_env::ensure_shell_environment();
-            let probe = crate::model::cached_provider_probe(provider, binary_override.as_deref());
-            if !probe.installed {
-                next_due.insert(provider, Instant::now() + SCHEDULER_UNINSTALLED_RECHECK);
-                continue;
+            if !launched {
+                match done_rx.recv_timeout(SCHEDULER_TICK) {
+                    Ok((provider, interval)) => {
+                        in_flight.remove(&provider);
+                        next_due.insert(provider, Instant::now() + interval);
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
             }
-            if shutdown.load(Ordering::Acquire) {
-                break;
-            }
-            let outcome = self.fetch(provider, binary_override.as_deref(), None, false);
-            let interval = match outcome {
-                Ok(_) => crate::usage::quota_poll_interval(provider),
-                Err(_) => SCHEDULER_RETRY_INTERVAL,
-            };
-            next_due.insert(provider, Instant::now() + interval);
         }
     }
 }

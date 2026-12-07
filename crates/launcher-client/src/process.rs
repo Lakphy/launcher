@@ -511,6 +511,14 @@ impl DaemonSupervisor {
             .send(settings)
             .map_err(|_| anyhow::anyhow!("launcher-daemon settings writer is closed"))
     }
+
+    /// Record a settings snapshot observed from the daemon (e.g. saved by another
+    /// client) so a subsequent local daemon restart does not overwrite it with an
+    /// older cached copy.
+    pub fn sync_observed_settings(&self, settings: DaemonSettings) {
+        *self.inner.settings.lock() = settings.clone();
+        *self.inner.persisted_settings.lock() = Some(settings);
+    }
 }
 
 impl Drop for DaemonSupervisor {

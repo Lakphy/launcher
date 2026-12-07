@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'vitest'
 import {
   ESCAPE_STOP_CONFIRMATION_MS,
   isEscapeStopArmed,

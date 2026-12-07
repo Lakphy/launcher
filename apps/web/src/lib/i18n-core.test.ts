@@ -1,4 +1,6 @@
-import { describe, expect, test } from 'bun:test'
+import { resolve } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { describe, expect, test } from 'vitest'
 import {
   interpolateTranslation,
   normalizeLanguage,
@@ -8,9 +10,9 @@ import {
 
 describe('web i18n', () => {
   test('keeps every translated catalog in sync with English', async () => {
-    const localeRoot = new URL('../../../../locales/', import.meta.url)
+    const localeRoot = resolve(process.cwd(), '../../locales')
     const english = parseRustI18nCatalog(
-      await Bun.file(new URL('app.yml', localeRoot)).text(),
+      await readFile(resolve(localeRoot, 'app.yml'), 'utf8'),
       'en',
     )
 
@@ -19,7 +21,7 @@ describe('web i18n', () => {
       ['ja', 'ja.yml'],
     ] as const) {
       const translated = parseRustI18nCatalog(
-        await Bun.file(new URL(file, localeRoot)).text(),
+        await readFile(resolve(localeRoot, file), 'utf8'),
         locale,
       )
       expect(Object.keys(translated).sort()).toEqual(Object.keys(english).sort())

@@ -2402,8 +2402,12 @@ impl Launcher {
             return;
         }
         if !self.scene_overlay_attempted {
+            crate::platform::install_scene_overlay_cursor_fix();
             match window.enable_scene_overlay() {
-                Ok(()) => self.scene_overlay_enabled = true,
+                Ok(()) => {
+                    self.scene_overlay_enabled = true;
+                    crate::platform::sync_scene_overlay_cursor_rects(window);
+                }
                 Err(error) => {
                     self.scene_overlay_enabled = false;
                     let mut event = launcher_diagnostics::Event::new("browser.scene_overlay_failed");

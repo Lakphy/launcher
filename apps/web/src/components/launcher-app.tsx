@@ -1,1693 +1,1778 @@
-import { useQueryClient } from '@tanstack/react-query'
-import { useNavigate, useSearch } from '@tanstack/react-router'
-import { Popover } from '@base-ui/react/popover'
+import * as stylex from '@stylexjs/stylex'
 import type {
+  AgentInvocation,
   AgentSession,
-  ComposerDraft,
-  ComposerDraftChange,
-  ComposerDrafts,
-  ComposerDraftTarget,
   MessageAttachment,
   Project,
+  ProviderKind,
   ProviderSessionSummary,
   ReviewDiffSource,
 } from '@launcher/client'
-import { useEffect, useRef, useState } from 'react'
-import { toast } from 'sonner'
-import { Button } from '@/components/ui/button'
+import { useQueryClient } from '@tanstack/react-query'
+import { toast } from '@ui-sdk/react/toast'
 import {
-  CommandPalette,
-  type CommandPaletteActions,
-  type CommandPaletteView,
-} from '@/components/command-palette'
-import { CommitDialog } from '@/components/commit-dialog'
-import { Composer } from '@/components/composer'
-import { ControlMenu } from '@/components/control-menu'
-import { DaemonFilePicker } from '@/components/daemon-file-picker'
-import { RightPanel, type PanelSurface } from '@/components/right-panel'
-import { Sidebar } from '@/components/sidebar'
-import { StartupScreen } from '@/components/startup-screen'
-import type { SettingsPageId } from '@/components/settings-view'
-import { Transcript } from '@/components/transcript'
-import { LauncherIcon } from '@/components/launcher-icon'
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import {
   useComposerDrafts,
+  useDaemonSettings,
+  useProviderDetections,
+  useProviderProbes,
   useSession,
   useSessionTurnRefs,
   useTaskState,
-  useWorkspaceBranches,
 } from '@/hooks/use-daemon-data'
+import { useCopyFeedback } from '@/hooks/use-copy-feedback'
 import { useDocumentTitle } from '@/hooks/use-document-title'
 import {
   applyComposerDraftChanges,
-  createResumedSession,
-  createSession,
   createProject,
   createProjectlessWorkspace,
+  createResumedSession,
+  createSession,
   daemonKeys,
   displayTitle,
-  hydrateSession,
   loadProviderSessionHistory,
   persistProject,
+  providerCursorId,
   removeSession,
-  selectableProjects,
-  sameProviderSession,
+  renameSessionRuntime,
   sessionCwd,
   type TaskState,
 } from '@/lib/daemon-api'
+import { useDaemon } from '@/lib/daemon-context'
+import { backgroundStatusKey, useI18n } from '@/lib/i18n'
 import {
   composerDraftFor,
   composerDraftId,
-  moveComposerDraftToEmpty,
   setComposerDraft,
 } from '@/lib/composer-drafts'
-import { useDaemon } from '@/lib/daemon-context'
-import { useI18n } from '@/lib/i18n'
+import {
+  browserNavigationStorage,
+  taskRemovalDestination,
+  writeRememberedNavigation,
+} from '@/lib/navigation-memory'
+import { isProjectlessProject, projectDisplayName } from '@/lib/project-presentation'
+import { openFileInPanel } from '@/lib/right-panel-state'
+import {
+  isProviderSettingsPage,
+  providerKindFromSettingsPage,
+  stripSessionFromHistory,
+  useAppRouter,
+  type SettingsPageId,
+} from '@/lib/router'
+import { useRuntime, type BackgroundWorkItem } from '@/lib/runtime-context'
+import { pressEscapeStop, type EscapeStopArm } from '@/lib/escape-stop'
 import {
   browserComposerPreferenceStorage,
   readComposerPreferences,
-} from '@/lib/composer-preferences'
+  rememberComposerSession,
+  writeComposerPreferences,
+} from '@launcher/client/composer-preferences'
+import type { TranscriptLinkRoute } from '@/lib/transcript-links'
+import { colors, fonts, radii } from '@/styles/tokens.stylex'
+import { CommandPalette } from './command-palette'
+import { CommitDialog } from './commit-dialog'
+import { Composer } from './composer'
+import { DaemonFilePicker } from './daemon-file-picker'
+import { LauncherIcon, providerMeta } from './launcher-icon'
+import { PanelResizeHandle } from './panel-resize-handle'
 import {
-  browserNavigationStorage,
-  readRememberedNavigation,
-  routeDestinationTransition,
-  taskRemovalDestination,
-  writeRememberedNavigation,
-  type RememberedNavigation,
-} from '@/lib/navigation-memory'
-import { transcriptLinkRoute } from '@/lib/transcript-links'
-import { shouldShowInitialDestination } from '@/lib/workspace-presentation'
-import { agentPresetIdLabel } from '@/lib/agent-preset-presentation'
-import { isProjectlessProject, projectDisplayName } from '@/lib/project-presentation'
-import {
-  useRuntime,
-  type BackgroundWorkItem,
-  type BackgroundWorkKey,
-  type BackgroundWorkStatus,
-} from '@/lib/runtime-context'
+  Button,
+  FloatingPopover,
+  HintTooltip,
+  IconButton,
+  PulseDot,
+} from './primitives'
+import { RightPanel, type RightPanelTab } from './right-panel'
+import { SettingsView } from './settings-view'
+import { Sidebar } from './sidebar'
+import { TaskSwitcher } from './task-switcher'
+import { Transcript } from './transcript'
 
-interface RetainedPanelSession {
-  session: AgentSession
-  project?: Project
+const EMPTY_PROJECTS: Project[] = []
+const EMPTY_SESSIONS: AgentSession[] = []
+const MAIN_PANEL_MIN_WIDTH = 360
+
+function readStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (raw === 'true') return true
+    if (raw === 'false') return false
+    return fallback
+  } catch {
+    return fallback
+  }
 }
 
-type Translator = (key: string, params?: Record<string, string | number>) => string
+function readStoredWidth(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const n = Number(window.localStorage.getItem(key))
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fallback
+  } catch {
+    return fallback
+  }
+}
+
+const styles = stylex.create({
+  shell: {
+    width: '100%',
+    height: '100%',
+    display: 'flex',
+    backgroundColor: colors.sidebar,
+    color: colors.text,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  mainSlot: {
+    flex: 1,
+    minWidth: 320,
+    height: '100%',
+    display: 'flex',
+    flexDirection: 'column',
+    position: 'relative',
+  },
+  titlebar: {
+    height: 36,
+    paddingInline: 8,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    flexShrink: 0,
+  },
+  titlebarLeft: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+    minWidth: 0,
+  },
+  titleText: {
+    fontSize: fonts.body,
+    lineHeight: fonts.bodyLine,
+    fontWeight: 600,
+    color: colors.text,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    paddingInline: 4,
+  },
+  titlebarRight: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+    flexShrink: 0,
+  },
+  mainBodyInset: {
+    flex: 1,
+    minHeight: 0,
+    width: '100%',
+    paddingRight: 4,
+    paddingBottom: 4,
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  mainBodyLeftInset: {
+    paddingLeft: 4,
+  },
+  floatingCard: {
+    flex: 1,
+    minHeight: 0,
+    width: '100%',
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+    display: 'flex',
+    flexDirection: 'column',
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  emptyCanvas: {
+    flex: 1,
+    minHeight: 0,
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 14,
+    padding: 24,
+    textAlign: 'center',
+  },
+  emptyHeading: {
+    margin: 0,
+    fontSize: fonts.pageTitle,
+    lineHeight: fonts.pageTitleLine,
+    fontWeight: 600,
+    color: colors.text,
+  },
+  emptyDesc: {
+    margin: 0,
+    maxWidth: 380,
+    fontSize: fonts.body,
+    lineHeight: fonts.bodyLine,
+    color: colors.textTertiary,
+  },
+  envPopover: {
+    width: 300,
+    padding: 12,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 10,
+  },
+  envRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    fontSize: fonts.subhead,
+    color: colors.textSecondary,
+  },
+  envMono: {
+    fontFamily: fonts.mono,
+    fontSize: fonts.caption,
+    color: colors.textTertiary,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    maxWidth: 170,
+  },
+  bgItemRow: {
+    width: '100%',
+    paddingBlock: 6,
+    paddingInline: 8,
+    borderRadius: radii.sm,
+    backgroundColor: {
+      default: colors.surface,
+      ':hover': colors.overlay,
+    },
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.border,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    fontSize: fonts.subhead,
+    cursor: 'pointer',
+    textAlign: 'left',
+    transitionProperty: 'background-color, border-color, transform',
+    transitionDuration: '120ms',
+    transform: {
+      default: 'scale(1)',
+      ':active': 'scale(0.99)',
+    },
+  },
+})
+
+interface SessionRightPanelState {
+  tabs: RightPanelTab[]
+  activeTabId: string | null
+}
 
 export function LauncherApp() {
   const { t } = useI18n()
-  const navigate = useNavigate({ from: '/' })
-  const search = useSearch({ from: '/' })
-  const queryClient = useQueryClient()
   const { client, config } = useDaemon()
-  const {
-    attachSession,
-    backgroundWork,
-    closeSession,
-    forkSessionFromResponse,
-    messageRewinds,
-    responseForks,
-    rewindSessionToMessage,
-    runtimes,
-    saveSession,
-  } = useRuntime()
-  const taskState = useTaskState()
-  const loadedComposerDrafts = useComposerDrafts()
-  const selected = useSession(search.session)
-  const [displayed, setDisplayed] = useState<AgentSession | null>(null)
-  const [mobileSidebar, setMobileSidebar] = useState(false)
-  const [sidebarVisible, setSidebarVisible] = useState(readSidebarVisible)
-  const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth)
-  const [rightPanelWidth, setRightPanelWidth] = useState(readRightPanelWidth)
-  const [rightPanelOpenBySession, setRightPanelOpenBySession] = useState<Record<string, boolean>>({})
-  const retainedPanelSessions = useRef(new Map<string, RetainedPanelSession>())
-  const [retainedPanelSessionIds, setRetainedPanelSessionIds] = useState<string[]>([])
-  const [paletteOpen, setPaletteOpen] = useState(false)
-  const [paletteInitialView, setPaletteInitialView] = useState<CommandPaletteView>('commands')
-  const [focusComposerSignal, setFocusComposerSignal] = useState(0)
-  const [modelPickerSignal, setModelPickerSignal] = useState(0)
-  const [usagePanelSignal, setUsagePanelSignal] = useState(0)
-  const [composerPrefill, setComposerPrefill] = useState<{
-    sessionId: string
-    text: string
-    signal: number
-  } | null>(null)
-  const [requestedPanel, setRequestedPanel] = useState<PanelSurface>('files')
-  const [requestedFile, setRequestedFile] = useState<string | null>(null)
-  const [requestedDiffSource, setRequestedDiffSource] = useState<ReviewDiffSource>('uncommitted')
-  const [requestedBackgroundWorkKey, setRequestedBackgroundWorkKey] = useState<BackgroundWorkKey | null>(null)
-  const [panelRequestSessionId, setPanelRequestSessionId] = useState<string | null>(null)
-  const [panelRequestSignal, setPanelRequestSignal] = useState(0)
-  const [commitDialogOpen, setCommitDialogOpen] = useState(false)
-  const commitDialogReturnFocus = useRef<HTMLElement | null>(null)
-  const [projectPickerOpen, setProjectPickerOpen] = useState(false)
-  const projectPickerReturnFocus = useRef<HTMLElement | null>(null)
-  const [projectlessPending, setProjectlessPending] = useState(false)
-  const projectlessRequest = useRef(false)
-  const composerDraftState = useRef<ComposerDrafts>({})
-  const composerDraftTimers = useRef(new Map<string, number>())
-  const composerDraftWriteQueue = useRef<Promise<void>>(Promise.resolve())
-  const [composerDraftAddress, setComposerDraftAddress] = useState<string | null>(null)
-  const rememberedNavigation = useRef(config
-    ? readRememberedNavigation(browserNavigationStorage(), config.address)
-    : null)
-  const previousRouteSession = useRef(search.session)
-  const pendingPaletteFocusSession = useRef<string | null>(null)
-  const presentedWorkspaceFor = useRef<string | null>(null)
-  const enteringNewTask = useRef(false)
-  const [newTaskMode, setNewTaskMode] = useState(
-    () => !search.session && rememberedNavigation.current?.kind === 'newTask',
-  )
-  const [draft, setDraft] = useState<AgentSession | null>(null)
-  const [draftProject, setDraftProject] = useState<Project | null>(null)
-  const hydratedSelected = selected.data?.id === search.session ? selected.data : null
-  const current = newTaskMode ? null : hydratedSelected ?? displayed
-  useDocumentTitle(newTaskMode ? t('menu.new_task') : current ? displayTitle(current) : null)
-  const currentProject = current
-    ? taskState.data?.projects.find((project) => project.id === current.project_id)
-    : undefined
-  const currentCwd = current && currentProject
-    ? sessionCwd(current, currentProject)
-    : undefined
-  const sessionTurnRefs = useSessionTurnRefs(currentCwd, current?.id)
-  const selectedReady = current?.id === search.session
-  const activeSession = current ?? draft
-  const activeProject = currentProject ?? draftProject ?? undefined
-  const activePanelSessionId = activeSession?.id ?? null
-  const rightPanelVisible = activePanelSessionId
-    ? rightPanelOpenBySession[activePanelSessionId] ?? false
-    : false
-  const choosingInitialDestination = Boolean(
-    taskState.data && !search.session && !newTaskMode,
-  )
-  const restoringNewTask = Boolean(
-    taskState.data
-      && newTaskMode
-      && taskState.data.projects.length
-      && (!draft || !draftProject),
-  )
-  const hydratingInitialSession = Boolean(
-    search.session
-      && !newTaskMode
-      && !displayed
-      && !hydratedSelected
-      && selected.isPending,
-  )
-  const hasPresentedWorkspace = Boolean(
-    config && presentedWorkspaceFor.current === config.address,
-  )
-  const showingInitialDestination = shouldShowInitialDestination(
-    hasPresentedWorkspace,
-    {
-      choosing: choosingInitialDestination,
-      restoringNewTask,
-      hydratingSession: hydratingInitialSession,
-    },
-  )
+  const queryClient = useQueryClient()
+  const router = useAppRouter()
+  const runtime = useRuntime()
 
+  const taskStateQuery = useTaskState()
+  const settingsQuery = useDaemonSettings()
+  const composerDraftsQuery = useComposerDrafts()
+  const probes = useProviderProbes()
+  const detections = useProviderDetections()
+  const { copyText } = useCopyFeedback()
+
+  const projects = taskStateQuery.data?.projects ?? EMPTY_PROJECTS
+  const sessions = taskStateQuery.data?.sessions ?? EMPTY_SESSIONS
+  const projectlessRoot = taskStateQuery.data?.projectlessRoot ?? null
+  const settings = settingsQuery.data
+
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window === 'undefined' ? 1440 : window.innerWidth,
+  )
   useEffect(() => {
-    if (!client || !config || !taskState.data) return
-    let cancelled = false
-    const candidates = new Set(
-      taskState.data.sessions
-        .filter((session) => ['connecting', 'working', 'waiting', 'background'].includes(session.status))
-        .map((session) => session.id),
-    )
-    if (current?.id) candidates.add(current.id)
-
-    for (const sessionId of candidates) {
-      if (runtimes[sessionId]) continue
-      const loaded = current?.id === sessionId
-        ? Promise.resolve(current)
-        : queryClient.fetchQuery({
-            queryKey: daemonKeys.session(config.address, sessionId),
-            queryFn: () => hydrateSession(client, sessionId),
-            staleTime: 1_000,
-          })
-      void loaded
-        .then((session) => {
-          if (!cancelled && session) return attachSession(session)
-        })
-        .catch(() => {
-          // Connection state owns visible errors. A catalog revision or the
-          // next selected-session hydration will retry an attachment race.
-        })
-    }
-    return () => {
-      cancelled = true
-    }
-  }, [attachSession, client, config, current, queryClient, runtimes, taskState.data])
-
-  useEffect(() => {
-    if (!config || !current || !taskState.data) return
-    const summary = taskState.data.sessions.find((session) => session.id === current.id)
-    if (!summary) return
-    queryClient.setQueryData<AgentSession>(
-      daemonKeys.session(config.address, current.id),
-      (session) => {
-        if (!session) return session
-        const status = runtimes[current.id] ? session.status : summary.status
-        if (
-          session.title === summary.title
-          && session.auto_title === summary.auto_title
-          && session.model === summary.model
-          && session.status === status
-          && session.last_reply_at === summary.last_reply_at
-        ) return session
-        return {
-          ...session,
-          title: summary.title,
-          auto_title: summary.auto_title,
-          model: summary.model,
-          status,
-          last_reply_at: summary.last_reply_at,
-          updated_at: Math.max(session.updated_at, summary.updated_at),
-        }
-      },
-    )
-  }, [config, current, queryClient, runtimes, taskState.data])
-
-  useEffect(() => {
-    const preload = () => {
-      void import('@/components/code-surfaces')
-        .then((module) => module.preloadCodeSurfaces())
-        .catch(() => {
-          // Code surfaces retain their own visible error handling if an
-          // optional syntax-highlighting chunk cannot be warmed in advance.
-        })
-    }
-    if (typeof window.requestIdleCallback === 'function') {
-      const idle = window.requestIdleCallback(preload, { timeout: 2_000 })
-      return () => window.cancelIdleCallback(idle)
-    }
-    const timer = globalThis.setTimeout(preload, 750)
-    return () => globalThis.clearTimeout(timer)
+    const onResize = () => setViewportWidth(window.innerWidth)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
   }, [])
 
-  useEffect(() => {
-    if (!config || !taskState.data || composerDraftAddress !== config.address) return
-    if (showingInitialDestination) return
-    presentedWorkspaceFor.current = config.address
-  }, [composerDraftAddress, config, showingInitialDestination, taskState.data])
+  const [sidebarOpen, setSidebarOpenState] = useState(() =>
+    readStoredBool('launcher.layout.sidebar-open', true),
+  )
+  const [sidebarWidth, setSidebarWidthState] = useState(() =>
+    readStoredWidth('launcher.layout.sidebar-width', 252, 216, 420),
+  )
+  const [rightPanelOpen, setRightPanelOpenState] = useState(() =>
+    readStoredBool('launcher.layout.right-panel-open', false),
+  )
+  const [rightPanelWidth, setRightPanelWidthState] = useState(() =>
+    readStoredWidth('launcher.layout.right-panel-width', 460, 280, 1000),
+  )
 
-  useEffect(() => {
-    const transition = routeDestinationTransition(
-      previousRouteSession.current,
-      search.session,
-      newTaskMode,
-    )
-    previousRouteSession.current = search.session
-    if (transition === 'session') {
-      enteringNewTask.current = false
-      return
-    }
-    if (transition !== 'newTask') return
+  const setSidebarOpen = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    setSidebarOpenState((prev) => {
+      const value = typeof next === 'function' ? next(prev) : next
+      try {
+        window.localStorage.setItem('launcher.layout.sidebar-open', String(value))
+      } catch {
+        // ignore
+      }
+      return value
+    })
+  }, [])
 
-    enteringNewTask.current = true
-    const project = currentProject ?? draftProject ?? taskState.data?.projects[0]
-    setDisplayed(null)
-    setNewTaskMode(true)
-    setDraftProject(project ?? null)
-    setDraft(project ? createRememberedSession(project.id) : null)
-    rememberNavigation({ kind: 'newTask', projectId: project?.id })
-  }, [search.session])
+  const setSidebarWidth = useCallback((next: number | ((prev: number) => number)) => {
+    setSidebarWidthState((prev) => {
+      const value = typeof next === 'function' ? next(prev) : next
+      try {
+        window.localStorage.setItem('launcher.layout.sidebar-width', String(Math.round(value)))
+      } catch {
+        // ignore
+      }
+      return value
+    })
+  }, [])
 
-  useEffect(() => {
-    if (!search.session && newTaskMode) enteringNewTask.current = false
-  }, [newTaskMode, search.session])
+  const setRightPanelOpen = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    setRightPanelOpenState((prev) => {
+      const value = typeof next === 'function' ? next(prev) : next
+      try {
+        window.localStorage.setItem('launcher.layout.right-panel-open', String(value))
+      } catch {
+        // ignore
+      }
+      return value
+    })
+  }, [])
 
-  useEffect(() => {
-    const hydrated = selected.data
-    if (search.session && hydrated?.id === search.session) {
-      setDisplayed(hydrated)
-      // A click from New Task keeps that complete surface mounted while the
-      // transcript is fetched. Commit the activation only when hydration has
-      // succeeded, just like the desktop pending-session transition.
-      if (newTaskMode && !enteringNewTask.current) {
-        setNewTaskMode(false)
-        setDraft(null)
-        setDraftProject(null)
+  const setRightPanelWidth = useCallback((next: number | ((prev: number) => number)) => {
+    setRightPanelWidthState((prev) => {
+      const value = typeof next === 'function' ? next(prev) : next
+      try {
+        window.localStorage.setItem('launcher.layout.right-panel-width', String(Math.round(value)))
+      } catch {
+        // ignore
+      }
+      return value
+    })
+  }, [])
+
+  const clampedWidths = useMemo(() => {
+    const available = Math.max(0, viewportWidth - MAIN_PANEL_MIN_WIDTH)
+    let sw = sidebarOpen ? sidebarWidth : 0
+    let rw = rightPanelOpen ? rightPanelWidth : 0
+    if (sw + rw > available) {
+      if (rw > 0) {
+        rw = Math.max(240, Math.min(rw, Math.max(0, available - (sw > 0 ? Math.min(sw, 240) : 0))))
+      }
+      if (sw > 0 && sw + rw > available) {
+        sw = Math.max(180, Math.min(sw, Math.max(0, available - rw)))
       }
     }
-    else if (selected.isSuccess) setDisplayed(null)
-  }, [newTaskMode, search.session, selected.data, selected.isSuccess])
+    return { sidebar: sw, rightPanel: rw }
+  }, [viewportWidth, sidebarOpen, sidebarWidth, rightPanelOpen, rightPanelWidth])
 
-  useEffect(() => {
-    if (!current || pendingPaletteFocusSession.current !== current.id) return
-    pendingPaletteFocusSession.current = null
-    setFocusComposerSignal((value) => value + 1)
-  }, [current?.id])
+  const [rightPanelBySession, setRightPanelBySession] = useState<
+    Record<string, SessionRightPanelState>
+  >({})
 
-  const daemonAddress = config?.address
-  useEffect(() => {
-    if (!daemonAddress || !loadedComposerDrafts.data) return
-    for (const timer of new Set(composerDraftTimers.current.values())) {
-      window.clearTimeout(timer)
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const [paletteMode, setPaletteMode] = useState<'commands' | 'resume'>('commands')
+  const [addProjectOpen, setAddProjectOpen] = useState(false)
+  const [commitDialogOpen, setCommitDialogOpen] = useState(false)
+  const [modelPickerOpen, setModelPickerOpen] = useState(false)
+  const [usageOpen, setUsageOpen] = useState(false)
+  const [findOpen, setFindOpen] = useState(false)
+  const [switcherOpen, setSwitcherOpen] = useState(false)
+  const [switcherIndex, setSwitcherIndex] = useState(0)
+  const globalEscapeArmRef = useRef<EscapeStopArm | null>(null)
+
+  const [draftOverrides, setDraftOverrides] = useState<
+    Record<string, { text: string; attachments: MessageAttachment[] }>
+  >({})
+  const draftPersistTimers = useRef<Map<string, number>>(new Map())
+  const [draftSession, setDraftSession] = useState<AgentSession | null>(null)
+  const composerRef = useRef<HTMLTextAreaElement>(null)
+
+  const providerInstalled = useMemo(() => {
+    const map: Partial<Record<ProviderKind, boolean>> = {}
+    for (const [k, v] of Object.entries(detections.data)) {
+      if (v) map[k as ProviderKind] = v.installed
     }
-    composerDraftTimers.current.clear()
-    composerDraftWriteQueue.current = Promise.resolve()
-    composerDraftState.current = {
-      new_sessions: { ...loadedComposerDrafts.data.new_sessions },
-      sessions: { ...loadedComposerDrafts.data.sessions },
+    return map
+  }, [detections.data])
+
+  const daemonAddress = config?.address ?? 'local'
+  const disabledProviders = useMemo(
+    () => settings?.disabled_providers ?? [],
+    [settings?.disabled_providers],
+  )
+  const defaultProvider: ProviderKind = useMemo(() => {
+    const prefs = readComposerPreferences(browserComposerPreferenceStorage(), daemonAddress)
+    const candidates: ProviderKind[] = [
+      ...(prefs.lastProvider ? [prefs.lastProvider] : []),
+      'codex',
+      'claude',
+      'cursor',
+      'antigravity',
+      'amp',
+      'openCode',
+      'deepSeek',
+      'grok',
+      'kimi',
+      'pi',
+      'ohMyPi',
+      'fx',
+    ]
+    const installedMatch = candidates.find(
+      (id) => !disabledProviders.includes(id) && providerInstalled[id] === true,
+    )
+    if (installedMatch) return installedMatch
+    return candidates.find((id) => !disabledProviders.includes(id)) ?? 'codex'
+  }, [daemonAddress, disabledProviders, providerInstalled])
+
+  const effectiveDraftSession =
+    draftSession && !sessions.some((s) => s.id === draftSession.id) ? draftSession : null
+  const routeSessionId = router.route.sessionId
+  const activeSessionSummary = useMemo(
+    () => sessions.find((s) => s.id === routeSessionId) ?? sessions[0] ?? null,
+    [sessions, routeSessionId],
+  )
+  const implicitBlankSession = useMemo(() => {
+    if (effectiveDraftSession || activeSessionSummary || projects.length === 0) return null
+    const fresh = createSession(projects[0]!.id, defaultProvider, false)
+    const prefs = readComposerPreferences(browserComposerPreferenceStorage(), daemonAddress)
+    if (prefs.lastProvider === defaultProvider && prefs.lastModel) {
+      fresh.model = prefs.lastModel
+      fresh.reasoning_effort = prefs.lastReasoningEffort
+      fresh.service_tier = prefs.lastServiceTier
+      fresh.context_window = prefs.lastContextWindow
     }
-    setComposerDraftAddress(daemonAddress)
-  }, [daemonAddress, loadedComposerDrafts.data])
+    return fresh
+  }, [effectiveDraftSession, activeSessionSummary, projects, defaultProvider, daemonAddress])
 
-  useEffect(() => () => {
-    for (const timer of new Set(composerDraftTimers.current.values())) {
-      window.clearTimeout(timer)
+  const isBlankDraft = Boolean(effectiveDraftSession || implicitBlankSession)
+  const effectiveSessionId =
+    effectiveDraftSession?.id ?? activeSessionSummary?.id ?? implicitBlankSession?.id ?? null
+  const hydratedSessionQuery = useSession(
+    isBlankDraft ? undefined : (activeSessionSummary?.id ?? undefined),
+  )
+  const activeSession =
+    effectiveDraftSession ??
+    hydratedSessionQuery.data ??
+    activeSessionSummary ??
+    implicitBlankSession
+
+  const activeProject = useMemo(() => {
+    if (activeSession) {
+      return projects.find((p) => p.id === activeSession.project_id) ?? projects[0] ?? null
     }
-    composerDraftTimers.current.clear()
-  }, [])
+    return projects[0] ?? null
+  }, [activeSession, projects])
+
+  const activeCwd = useMemo(() => {
+    if (!activeProject) return null
+    if (!activeSession) return activeProject.path
+    return sessionCwd(activeSession, activeProject)
+  }, [activeProject, activeSession])
+
+  const turnRefsQuery = useSessionTurnRefs(
+    activeCwd ?? undefined,
+    activeSession?.id ?? undefined,
+  )
+
+  const { attachSession } = runtime
+  useEffect(() => {
+    if (!effectiveDraftSession && activeSession && !implicitBlankSession) {
+      void attachSession(activeSession)
+    }
+    for (const candidate of sessions) {
+      if (
+        candidate.status === 'connecting' ||
+        candidate.status === 'working' ||
+        candidate.status === 'waiting' ||
+        candidate.status === 'background'
+      ) {
+        void attachSession(candidate)
+      }
+    }
+  }, [effectiveDraftSession, implicitBlankSession, activeSession, sessions, attachSession])
 
   useEffect(() => {
-    window.localStorage.setItem('launcher.sidebarVisible', String(sidebarVisible))
-  }, [sidebarVisible])
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      window.localStorage.setItem('launcher.sidebarWidth', String(Math.round(sidebarWidth)))
-    }, 150)
-    return () => window.clearTimeout(timer)
-  }, [sidebarWidth])
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      window.localStorage.setItem('launcher.rightPanelWidth', String(Math.round(rightPanelWidth)))
-    }, 150)
-    return () => window.clearTimeout(timer)
-  }, [rightPanelWidth])
-
-  useEffect(() => {
-    if (!activeSession) return
-    if (!retainedPanelSessionIds.includes(activeSession.id)) return
-    retainedPanelSessions.current.set(activeSession.id, {
-      session: activeSession,
-      project: activeProject,
+    if (!config || !activeSession || isBlankDraft) return
+    writeRememberedNavigation(browserNavigationStorage(), config.address, {
+      kind: 'session',
+      sessionId: activeSession.id,
     })
-  }, [activeProject, activeSession, retainedPanelSessionIds])
+  }, [config, activeSession, isBlankDraft])
 
-  useEffect(() => {
-    if (!taskState.data) return
-    if (search.session) return
-    if (enteringNewTask.current && !newTaskMode) return
-    if (newTaskMode) {
-      const rememberedProjectId = rememberedNavigation.current?.kind === 'newTask'
-        ? rememberedNavigation.current.projectId
-        : undefined
-      const project = taskState.data.projects.find((item) => item.id === rememberedProjectId)
-        ?? taskState.data.projects[0]
-      if (!project) {
-        setDraft(null)
-        setDraftProject(null)
+  const isSettingsRoute = router.route.kind === 'settings'
+  const settingsPage: SettingsPageId | null =
+    router.route.kind === 'settings' ? router.route.page : null
+  const isProviderTwoCard = Boolean(settingsPage && isProviderSettingsPage(settingsPage))
+  const isChatRoute = router.route.kind === 'chat'
+
+  const settingsPageTitle = useMemo(() => {
+    if (!settingsPage) return null
+    const pk = providerKindFromSettingsPage(settingsPage)
+    if (pk) return providerMeta(pk).name
+    if (settingsPage === 'usage') return t('settings.usage')
+    if (settingsPage === 'quota') return t('settings.quota')
+    if (settingsPage === 'appearance') return t('settings.appearance')
+    if (settingsPage === 'daemon') return 'launcher-daemon'
+    return t('settings.general')
+  }, [settingsPage, t])
+
+  const pageTitle = isSettingsRoute
+    ? (settingsPageTitle ?? t('settings.general'))
+    : activeSession
+      ? displayTitle(activeSession)
+      : t('session.new_task')
+  useDocumentTitle(pageTitle)
+
+  const buildFreshDraftSession = useCallback(
+    (projectId: string) => {
+      const fresh = createSession(projectId, defaultProvider, false)
+      const prefs = readComposerPreferences(browserComposerPreferenceStorage(), daemonAddress)
+      if (prefs.lastProvider === defaultProvider && prefs.lastModel) {
+        fresh.model = prefs.lastModel
+        fresh.reasoning_effort = prefs.lastReasoningEffort
+        fresh.service_tier = prefs.lastServiceTier
+        fresh.context_window = prefs.lastContextWindow
+      }
+      return fresh
+    },
+    [defaultProvider, daemonAddress],
+  )
+
+  const handleNewTask = useCallback(
+    (projectId?: string) => {
+      const targetProject =
+        (projectId ? projects.find((p) => p.id === projectId) : activeProject) ??
+        projects[0] ??
+        null
+      if (!targetProject) {
+        setAddProjectOpen(true)
         return
       }
-      setDraft((currentDraft) => currentDraft?.project_id === project.id
-        ? currentDraft
-        : createRememberedSession(project.id))
-      setDraftProject(project)
-      return
+      const fresh = buildFreshDraftSession(targetProject.id)
+      setDraftSession(fresh)
+      router.navigate({ kind: 'chat', sessionId: fresh.id })
+      window.setTimeout(() => composerRef.current?.focus(), 0)
+    },
+    [projects, activeProject, buildFreshDraftSession, router],
+  )
+
+  const handleSelectSession = useCallback(
+    (sessionId: string) => {
+      setDraftSession(null)
+      setFindOpen(false)
+      router.navigate({ kind: 'chat', sessionId })
+    },
+    [router],
+  )
+
+  const handleAddProjectPath = useCallback(
+    async (path: string, options: { projectless?: boolean } = {}) => {
+      if (!client || !config) return
+      try {
+        const candidate = createProject(path, options)
+        const { project, taskState } = await persistProject(client, candidate)
+        queryClient.setQueryData<TaskState>(daemonKeys.taskState(config.address), taskState)
+        const fresh = buildFreshDraftSession(project.id)
+        setDraftSession(fresh)
+        router.navigate({ kind: 'chat', sessionId: fresh.id })
+        if (!options.projectless) {
+          toast.success(`Opened ${project.name}`)
+        }
+      } catch (cause) {
+        toast.error(cause instanceof Error ? cause.message : String(cause))
+      }
+    },
+    [client, config, queryClient, buildFreshDraftSession, router],
+  )
+
+  const handleCreateProjectless = useCallback(async () => {
+    if (!client) return
+    try {
+      const cwd = await createProjectlessWorkspace(client)
+      await handleAddProjectPath(cwd, { projectless: true })
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : String(cause))
     }
-    const remembered = rememberedNavigation.current
-    const rememberedSession = remembered?.kind === 'session'
-      ? taskState.data.sessions.find((session) => session.id === remembered.sessionId)
-      : undefined
-    const newest = rememberedSession ?? [...taskState.data.sessions]
-      .filter((session) => session.last_reply_at || session.turns.length || session.messages.length)
-      .sort((a, b) => (b.last_reply_at ?? b.created_at) - (a.last_reply_at ?? a.created_at))[0]
-    if (newest) void navigate({ search: { session: newest.id }, replace: true })
-    else startNewTask(taskState.data.projects[0])
-  }, [taskState.data, search.session, newTaskMode, navigate])
+  }, [client, handleAddProjectPath])
+
+  const openRightPanelTab = useCallback(
+    (tab: RightPanelTab) => {
+      if (!effectiveSessionId) return
+      setRightPanelOpen(true)
+      if (tab.kind === 'diff') setRightPanelWidth((w) => Math.max(w, 820))
+      if (tab.kind === 'files') setRightPanelWidth((w) => Math.max(w, 500))
+      setRightPanelBySession((prev) => {
+        const existing = prev[effectiveSessionId] ?? { tabs: [], activeTabId: null }
+        const reusable =
+          tab.kind === 'files'
+            ? existing.tabs.find((t) => t.kind === 'files')
+            : tab.kind === 'diff'
+              ? existing.tabs.find((t) => t.kind === 'diff')
+              : tab.kind === 'background'
+                ? existing.tabs.find(
+                    (t) => t.kind === 'background' && t.itemKey === tab.itemKey,
+                  )
+                : undefined
+        if (reusable) {
+          return {
+            ...prev,
+            [effectiveSessionId]: {
+              tabs: existing.tabs.map((t) => (t.id === reusable.id ? { ...tab, id: reusable.id } : t)),
+              activeTabId: reusable.id,
+            },
+          }
+        }
+        return {
+          ...prev,
+          [effectiveSessionId]: {
+            tabs: [...existing.tabs, tab],
+            activeTabId: tab.id,
+          },
+        }
+      })
+    },
+    [effectiveSessionId, setRightPanelOpen, setRightPanelWidth],
+  )
+
+  const handleOpenFile = useCallback(
+    (path: string) => {
+      openRightPanelTab({
+        id: `files-${crypto.randomUUID()}`,
+        kind: 'files',
+        selectedPath: path,
+      })
+    },
+    [openRightPanelTab],
+  )
+
+  const handleOpenDiff = useCallback(
+    (source: ReviewDiffSource) => {
+      openRightPanelTab({
+        id: `diff-${crypto.randomUUID()}`,
+        kind: 'diff',
+        source,
+      })
+    },
+    [openRightPanelTab],
+  )
+
+  const handleOpenBackgroundWork = useCallback(
+    (item: BackgroundWorkItem) => {
+      openRightPanelTab({
+        id: `bg-${crypto.randomUUID()}`,
+        kind: 'background',
+        itemKey: `${item.key.kind}:${item.key.providerId}`,
+      })
+    },
+    [openRightPanelTab],
+  )
+
+  const handleOpenTranscriptLink = useCallback(
+    (target: TranscriptLinkRoute) => {
+      if (target.kind === 'projectFile' || target.kind === 'remoteFile') {
+        handleOpenFile(target.path)
+      }
+    },
+    [handleOpenFile],
+  )
+
+  const mruSessions = useMemo(
+    () =>
+      [...sessions].sort(
+        (a, b) => (b.last_reply_at ?? b.updated_at) - (a.last_reply_at ?? a.updated_at),
+      ),
+    [sessions],
+  )
+
+  const anyModalOpen = paletteOpen || addProjectOpen || commitDialogOpen
 
   useEffect(() => {
-    if (!config || !search.session) return
-    rememberNavigation({
-      kind: 'session',
-      sessionId: search.session,
-    })
-  }, [config, search.session])
-
-  useEffect(() => {
-    const keyDown = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey)) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      const mod = event.metaKey || event.ctrlKey
       const key = event.key.toLowerCase()
+
+      if (switcherOpen) {
+        const count = Math.min(10, mruSessions.length)
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          setSwitcherOpen(false)
+          setSwitcherIndex(0)
+          return
+        }
+        if (event.key === 'Enter') {
+          event.preventDefault()
+          const picked = mruSessions[switcherIndex]
+          setSwitcherOpen(false)
+          setSwitcherIndex(0)
+          if (picked) handleSelectSession(picked.id)
+          return
+        }
+        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+          event.preventDefault()
+          if (count > 0) setSwitcherIndex((prev) => (prev + 1) % count)
+          return
+        }
+        if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+          event.preventDefault()
+          if (count > 0) setSwitcherIndex((prev) => (prev - 1 + count) % count)
+          return
+        }
+        if (event.key === 'Home') {
+          event.preventDefault()
+          setSwitcherIndex(0)
+          return
+        }
+        if (event.key === 'End' && count > 0) {
+          event.preventDefault()
+          setSwitcherIndex(count - 1)
+          return
+        }
+      }
+
+      if (event.ctrlKey && event.key === 'Tab' && !anyModalOpen) {
+        event.preventDefault()
+        if (mruSessions.length === 0) return
+        const count = Math.min(10, mruSessions.length)
+        if (!switcherOpen) {
+          setSwitcherOpen(true)
+          setSwitcherIndex(count > 1 ? 1 : 0)
+        } else {
+          setSwitcherIndex((prev) =>
+            event.shiftKey ? (prev - 1 + count) % count : (prev + 1) % count,
+          )
+        }
+        return
+      }
+
+      if (event.key === 'Escape' && !anyModalOpen && !mod) {
+        if (router.route.kind === 'settings') {
+          event.preventDefault()
+          router.navigate({ kind: 'chat', sessionId: effectiveSessionId })
+          window.setTimeout(() => composerRef.current?.focus(), 0)
+          return
+        }
+        const activeTag = (document.activeElement as HTMLElement | null)?.tagName
+        if (
+          activeTag !== 'TEXTAREA' &&
+          activeTag !== 'INPUT' &&
+          activeSession &&
+          (activeSession.status === 'connecting' ||
+            activeSession.status === 'working' ||
+            activeSession.status === 'waiting' ||
+            activeSession.status === 'background')
+        ) {
+          const decision = pressEscapeStop(globalEscapeArmRef.current, activeSession.id, Date.now())
+          if (decision.type === 'stop') {
+            globalEscapeArmRef.current = null
+            void runtime.cancel(activeSession.id).catch(() => {})
+          } else {
+            globalEscapeArmRef.current = decision.arm
+          }
+          return
+        }
+      }
+
+      if (!mod) return
+
       if (key === 'k') {
         event.preventDefault()
-        if (paletteOpen) setPaletteOpen(false)
-        else openCommandPalette('commands')
+        setPaletteMode('commands')
+        setPaletteOpen((v) => !v)
         return
       }
+
+      if (anyModalOpen) return
+
       if (key === ',') {
         event.preventDefault()
-        openSettings('general')
-        return
-      }
-      if (key === 'b' && event.shiftKey) {
+        router.navigate({
+          kind: 'settings',
+          page: 'general',
+          sessionId: effectiveSessionId,
+        })
+      } else if (key === 'b' && event.shiftKey) {
         event.preventDefault()
-        toggleRightPanel()
-        return
-      }
-      if (key === 'b') {
+        setRightPanelOpen((v) => !v)
+      } else if (key === 'b') {
         event.preventDefault()
-        setSidebarVisible((value) => !value)
-        return
-      }
-      if (!taskState.data) return
-      if (key === 'n') {
+        setSidebarOpen((v) => !v)
+      } else if (key === 'n') {
         event.preventDefault()
-        startNewTask()
+        handleNewTask()
       } else if (key === 'o') {
         event.preventDefault()
-        openProjectPicker()
+        setAddProjectOpen(true)
       } else if (key === 'l') {
         event.preventDefault()
-        setFocusComposerSignal((value) => value + 1)
-      } else if (key === '/') {
-        event.preventDefault()
-        setModelPickerSignal((value) => value + 1)
-      } else if (key === 'u') {
-        event.preventDefault()
-        setUsagePanelSignal((value) => value + 1)
-      }
-    }
-    window.addEventListener('keydown', keyDown)
-    return () => window.removeEventListener('keydown', keyDown)
-  })
-
-  const composerDraftsReady = Boolean(config && composerDraftAddress === config.address)
-  if (!taskState.data || !composerDraftsReady) {
-    const startupError = taskState.error ?? loadedComposerDrafts.error
-    return <StartupScreen error={startupError ? errorMessage(startupError) : undefined} onRetry={() => {
-      void taskState.refetch()
-      void loadedComposerDrafts.refetch()
-    }} />
-  }
-
-  if (showingInitialDestination) {
-    return <StartupScreen />
-  }
-
-  if (search.session && !newTaskMode && !displayed && !hydratedSelected && selected.error) {
-    return <StartupScreen error={errorMessage(selected.error)} onRetry={() => void selected.refetch()} />
-  }
-
-  function openProjectPicker() {
-    projectPickerReturnFocus.current = document.activeElement instanceof HTMLElement
-      ? document.activeElement
-      : null
-    setProjectPickerOpen(true)
-  }
-
-  function openCommandPalette(view: CommandPaletteView = 'commands') {
-    setPaletteInitialView(view)
-    setPaletteOpen(true)
-  }
-
-  function rememberNavigation(navigation: RememberedNavigation) {
-    if (!config) return
-    rememberedNavigation.current = navigation
-    writeRememberedNavigation(browserNavigationStorage(), config.address, navigation)
-  }
-
-  function openSettings(page: SettingsPageId) {
-    void navigate({
-      to: '/settings/$page',
-      params: { page },
-      search: { session: search.session },
-    })
-  }
-
-  function showSidebar() {
-    setSidebarVisible(true)
-    if (window.matchMedia('(max-width: 1023px)').matches) setMobileSidebar(true)
-  }
-
-  function hideSidebar() {
-    if (window.matchMedia('(max-width: 1023px)').matches) setMobileSidebar(false)
-    else setSidebarVisible(false)
-  }
-
-  function openPanel(
-    surface: PanelSurface,
-    source: ReviewDiffSource = 'uncommitted',
-    file: string | null = null,
-  ) {
-    if (!activeSession) return
-    retainPanelSession(activeSession, activeProject)
-    setRequestedPanel(surface)
-    setRequestedFile(surface === 'files' ? file : null)
-    if (surface === 'changes') setRequestedDiffSource(source)
-    setPanelRequestSessionId(activeSession.id)
-    setPanelRequestSignal((value) => value + 1)
-    setRightPanelForSession(activeSession.id, true)
-  }
-
-  function openTranscriptLink(target: string) {
-    const workspace = activeSession && activeProject
-      ? sessionCwd(activeSession, activeProject)
-      : undefined
-    const route = transcriptLinkRoute(target, workspace)
-    if (route.kind === 'external') return false
-    if (route.kind === 'remoteFile') {
-      toast.error(t('errors.path_outside_workspace'))
-      return true
-    }
-    openPanel('files', 'uncommitted', route.path)
-    return true
-  }
-
-  function openBackgroundWork(key: BackgroundWorkKey) {
-    if (!activeSession) return
-    retainPanelSession(activeSession, activeProject)
-    setRequestedBackgroundWorkKey(key)
-    setRequestedPanel('backgroundWork')
-    setPanelRequestSessionId(activeSession.id)
-    setPanelRequestSignal((value) => value + 1)
-    setRightPanelForSession(activeSession.id, true)
-  }
-
-  function retainPanelSession(session: AgentSession, project?: Project) {
-    retainedPanelSessions.current.set(session.id, { session, project })
-    setRetainedPanelSessionIds((currentIds) => currentIds.includes(session.id)
-      ? currentIds
-      : [...currentIds, session.id])
-  }
-
-  function setRightPanelForSession(
-    sessionId: string,
-    next: boolean | ((current: boolean) => boolean),
-  ) {
-    setRightPanelOpenBySession((current) => {
-      const previous = current[sessionId] ?? false
-      const value = typeof next === 'function' ? next(previous) : next
-      return value === previous ? current : { ...current, [sessionId]: value }
-    })
-  }
-
-  function setActiveRightPanel(next: boolean | ((current: boolean) => boolean)) {
-    if (!activeSession) return
-    retainPanelSession(activeSession, activeProject)
-    setRightPanelForSession(activeSession.id, next)
-  }
-
-  function toggleRightPanel() {
-    setActiveRightPanel((current) => !current)
-  }
-
-  function forgetRightPanelSession(sessionId: string) {
-    retainedPanelSessions.current.delete(sessionId)
-    setRetainedPanelSessionIds((current) => current.filter((id) => id !== sessionId))
-    setRightPanelOpenBySession((current) => {
-      if (!(sessionId in current)) return current
-      const next = { ...current }
-      delete next[sessionId]
-      return next
-    })
-    setPanelRequestSessionId((current) => current === sessionId ? null : current)
-  }
-
-  function startNewTask(preferred?: Project | null) {
-    const project = preferred === null
-      ? undefined
-      : preferred ?? currentProject ?? draftProject ?? taskState.data?.projects[0]
-    if (newTaskMode && draft) forgetRightPanelSession(draft.id)
-    const nextDraft = project
-      ? createRememberedSession(project.id)
-      : null
-    enteringNewTask.current = true
-    pendingPaletteFocusSession.current = null
-    setFocusComposerSignal((value) => value + 1)
-    setNewTaskMode(true)
-    setDisplayed(null)
-    if (project) {
-      setDraftProject(project)
-      setDraft(nextDraft)
-    } else {
-      setDraft(null)
-      setDraftProject(null)
-    }
-    rememberNavigation({ kind: 'newTask', projectId: project?.id })
-    void navigate({ search: { session: undefined }, replace: false })
-  }
-
-  function selectSession(sessionId: string) {
-    if (sessionId === search.session && !newTaskMode) return
-    if (newTaskMode && draft && draft.id !== sessionId) forgetRightPanelSession(draft.id)
-    enteringNewTask.current = false
-    if (!newTaskMode) {
-      setDraft(null)
-      setDraftProject(null)
-    }
-    rememberNavigation({ kind: 'session', sessionId })
-    void navigate({ search: { session: sessionId } })
-  }
-
-  async function resumeProviderSession(summary: ProviderSessionSummary) {
-    if (!client || !config || !taskState.data) {
-      throw new Error(t('errors.daemon_disconnected'))
-    }
-    const existing = taskState.data.sessions.find((session) =>
-      session.provider_cursor
-        ? sameProviderSession(session.provider_cursor, summary.cursor)
-        : false)
-    if (existing) {
-      pendingPaletteFocusSession.current = existing.id
-      selectSession(existing.id)
-      return
-    }
-
-    const history = await loadProviderSessionHistory(client, summary)
-    const existingProject = taskState.data.projects.find((project) => project.path === summary.cwd)
-    const project = existingProject ?? createProject(summary.cwd)
-    const session = createResumedSession(
-      project.id,
-      summary,
-      history,
-      activeSession?.runtime_mode ?? 'fullAccess',
-    )
-    const saved = await saveSession(session, existingProject ? undefined : project)
-    pendingPaletteFocusSession.current = saved.id
-    selectSession(saved.id)
-  }
-
-  async function forkResponse(session: AgentSession, turnCount: number) {
-    try {
-      const result = await forkSessionFromResponse(session, turnCount)
-      selectSession(result.session.id)
-      if (result.checkpointWarning) {
-        toast.warning(t('session.forked_with_checkpoint_warning', {
-          error: result.checkpointWarning,
-        }))
-      } else {
-        toast.success(t('session.forked_from_response'))
-      }
-    } catch (error) {
-      toast.error(t('errors.fork_task', { error: errorMessage(error) }))
-    }
-  }
-
-  async function rewindMessage(
-    session: AgentSession,
-    turnCount: number,
-    prompt: string,
-    attachments: MessageAttachment[],
-  ) {
-    try {
-      const result = await rewindSessionToMessage(
-        session,
-        turnCount,
-        prompt,
-        attachments,
-      )
-      if (result.cleanupWarning) {
-        toast.warning(t('session.rewound_with_stale_refs', {
-          turn: turnCount,
-          error: result.cleanupWarning,
-        }))
-      } else {
-        toast(t('session.rewound', { turn: turnCount }))
-      }
-    } catch (error) {
-      toast.error(t('errors.rewind_task', { error: errorMessage(error) }))
-      throw error
-    }
-  }
-
-  async function renameSession(sessionId: string, title: string) {
-    if (!client || !config) throw new Error(t('errors.daemon_disconnected'))
-    const stateKey = daemonKeys.taskState(config.address)
-    const sessionKey = daemonKeys.session(config.address, sessionId)
-    const previousState = queryClient.getQueryData<TaskState>(stateKey)
-    const previousSummary = previousState?.sessions.find((session) => session.id === sessionId)
-    const previousHydrated = queryClient.getQueryData<AgentSession>(sessionKey)
-    const updatedAt = Math.floor(Date.now() / 1_000)
-    queryClient.setQueryData<TaskState>(stateKey, (currentState) => currentState && ({
-      ...currentState,
-      sessions: currentState.sessions.map((session) => session.id === sessionId
-        ? { ...session, title, updated_at: updatedAt }
-        : session),
-    }))
-    queryClient.setQueryData<AgentSession>(sessionKey, (session) => session
-      ? { ...session, title, updated_at: updatedAt }
-      : session)
-    try {
-      const hydrated = await hydrateSession(client, sessionId)
-      if (!hydrated) throw new Error(t('errors.task_not_found'))
-      await saveSession({ ...hydrated, title, updated_at: updatedAt })
-    } catch (error) {
-      if (previousSummary) {
-        queryClient.setQueryData<TaskState>(stateKey, (currentState) => currentState && ({
-          ...currentState,
-          sessions: currentState.sessions.map((session) => session.id === sessionId
-            ? {
-                ...session,
-                title: previousSummary.title,
-                updated_at: previousSummary.updated_at,
-              }
-            : session),
-        }))
-      }
-      if (previousHydrated) {
-        queryClient.setQueryData<AgentSession>(sessionKey, (session) => session && ({
-          ...session,
-          title: previousHydrated.title,
-          updated_at: previousHydrated.updated_at,
-        }))
-      }
-      toast.error(t('errors.rename_task', { error: errorMessage(error) }))
-      throw error
-    }
-  }
-
-  async function removeSessionById(sessionId: string) {
-    if (!client || !config) throw new Error(t('errors.daemon_disconnected'))
-    const stateKey = daemonKeys.taskState(config.address)
-    const previousState = queryClient.getQueryData<TaskState>(stateKey)
-    const removedIndex = previousState?.sessions.findIndex((session) => session.id === sessionId) ?? -1
-    const removed = removedIndex >= 0 ? previousState?.sessions[removedIndex] : undefined
-    queryClient.setQueryData<TaskState>(stateKey, (currentState) => currentState && ({
-      ...currentState,
-      sessions: currentState.sessions.filter((session) => session.id !== sessionId),
-    }))
-    try {
-      await closeSession(sessionId)
-      const next = await removeSession(client, sessionId)
-      queryClient.setQueryData(stateKey, next)
-      queryClient.removeQueries({ queryKey: daemonKeys.session(config.address, sessionId) })
-      removeStoredComposerDraft({ type: 'session', sessionId })
-      forgetRightPanelSession(sessionId)
-      if (search.session === sessionId && removed && previousState) {
-        const destination = taskRemovalDestination(
-          previousState.projects,
-          next.projects,
-          next.sessions,
-          removed,
-        )
-        if (destination.kind === 'session') {
-          selectSession(destination.sessionId)
-        } else if (destination.kind === 'newTask') {
-          startNewTask(destination.project)
-        } else if (destination.kind === 'projectless') {
-          startNewTask(null)
-          await createProjectlessTask()
-        } else {
-          startNewTask(null)
+        if (router.route.kind === 'settings') {
+          router.navigate({ kind: 'chat', sessionId: effectiveSessionId })
         }
-      } else if (search.session === sessionId) {
-        startNewTask(null)
+        window.setTimeout(() => composerRef.current?.focus(), 0)
+      } else if (key === '/' && router.route.kind === 'chat') {
+        const busy =
+          activeSession &&
+          (activeSession.status === 'connecting' ||
+            activeSession.status === 'working' ||
+            activeSession.status === 'waiting' ||
+            activeSession.status === 'background')
+        if (!busy) {
+          event.preventDefault()
+          setModelPickerOpen((v) => !v)
+        }
+      } else if (key === 'u' && router.route.kind === 'chat') {
+        event.preventDefault()
+        setUsageOpen((v) => !v)
+      } else if (key === 'f' && router.route.kind === 'chat') {
+        event.preventDefault()
+        setFindOpen(true)
+      } else if (key === '[') {
+        event.preventDefault()
+        router.goBack()
+      } else if (key === ']') {
+        event.preventDefault()
+        router.goForward()
       }
-    } catch (error) {
-      if (removed) {
-        queryClient.setQueryData<TaskState>(stateKey, (currentState) => {
-          if (!currentState || currentState.sessions.some((session) => session.id === sessionId)) {
-            return currentState
-          }
-          const sessions = [...currentState.sessions]
-          sessions.splice(Math.min(removedIndex, sessions.length), 0, removed)
-          return { ...currentState, sessions }
-        })
+    }
+
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === 'Control' && switcherOpen) {
+        const picked = mruSessions[switcherIndex]
+        setSwitcherOpen(false)
+        setSwitcherIndex(0)
+        if (picked) handleSelectSession(picked.id)
       }
-      toast.error(t('errors.remove_task', { error: errorMessage(error) }))
-      throw error
     }
-  }
 
-  function chooseProject(project: Project) {
-    if (draftProject && draftProject.id !== project.id) {
-      moveStoredComposerDraft(
-        { type: 'newSession', projectId: draftProject.id },
-        { type: 'newSession', projectId: project.id },
-      )
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
     }
-    enteringNewTask.current = true
-    setDisplayed(null)
-    setDraftProject(project)
-    setDraft((currentDraft) => currentDraft
-      ? { ...currentDraft, project_id: project.id, workspace: { kind: 'local' } }
-      : createRememberedSession(project.id))
-    setNewTaskMode(true)
-    rememberNavigation({ kind: 'newTask', projectId: project.id })
-    void navigate({ search: { session: undefined }, replace: false })
-  }
+  }, [
+    router,
+    effectiveSessionId,
+    activeSession,
+    runtime,
+    anyModalOpen,
+    handleNewTask,
+    switcherOpen,
+    switcherIndex,
+    mruSessions,
+    handleSelectSession,
+    setRightPanelOpen,
+    setSidebarOpen,
+  ])
 
-  async function persistAndChooseProject(project: Project): Promise<boolean> {
-    if (!client || !config) return false
-    try {
-      const saved = await persistProject(client, project)
-      queryClient.setQueryData(daemonKeys.taskState(config.address), saved.taskState)
-      chooseProject(saved.project)
-      return true
-    } catch (error) {
-      toast.error(errorMessage(error))
-      return false
-    }
-  }
+  const sessionBgWork = activeSession ? (runtime.backgroundWork[activeSession.id] ?? []) : []
+  const liveBgCount = sessionBgWork.filter(
+    (item) =>
+      item.status === 'starting' || item.status === 'running' || item.status === 'monitoring',
+  ).length
 
-  async function addRemoteProject(path: string): Promise<boolean> {
-    try {
-      return await persistAndChooseProject(createProject(path))
-    } catch (error) {
-      toast.error(errorMessage(error))
-      return false
-    }
-  }
+  const activeDraftTarget = useMemo(() => {
+    if (!activeSession) return null
+    return isBlankDraft
+      ? ({ type: 'newSession', projectId: activeSession.project_id } as const)
+      : ({ type: 'session', sessionId: activeSession.id } as const)
+  }, [activeSession, isBlankDraft])
 
-  async function createProjectlessTask() {
-    if (!client || projectlessRequest.current) return
-    projectlessRequest.current = true
-    setProjectlessPending(true)
-    try {
-      const path = await createProjectlessWorkspace(client)
-      await persistAndChooseProject({ ...createProject(path), name: 'No project' })
-    } catch (error) {
-      toast.error(errorMessage(error))
-    } finally {
-      projectlessRequest.current = false
-      setProjectlessPending(false)
-    }
-  }
+  const activeDraftKey = activeDraftTarget ? composerDraftId(activeDraftTarget) : null
+  const activeDraft = useMemo(() => {
+    if (!activeDraftTarget || !activeDraftKey) return { text: '', attachments: [] }
+    if (draftOverrides[activeDraftKey]) return draftOverrides[activeDraftKey]!
+    const daemonDrafts = composerDraftsQuery.data ?? { sessions: {}, new_sessions: {} }
+    const fromDaemon = composerDraftFor(daemonDrafts, activeDraftTarget)
+    return { text: fromDaemon.text ?? '', attachments: fromDaemon.attachments ?? [] }
+  }, [activeDraftTarget, activeDraftKey, draftOverrides, composerDraftsQuery.data])
 
-  function createRememberedSession(projectId: string): AgentSession {
-    const preferences = readComposerPreferences(
-      browserComposerPreferenceStorage(),
-      config?.address ?? 'disconnected',
-    )
-    return {
-      ...createSession(projectId, preferences.lastProvider, false),
-      model: preferences.lastModel,
-      reasoning_effort: preferences.lastReasoningEffort,
-      service_tier: preferences.lastServiceTier,
-      context_window: preferences.lastContextWindow,
-    }
-  }
-
-  function updateStoredComposerDraft(
-    target: ComposerDraftTarget,
-    draft: ComposerDraft,
-  ) {
-    const change = setComposerDraft(composerDraftState.current, target, draft)
-    if (!change) return
-    const id = composerDraftId(target)
-    const pending = composerDraftTimers.current.get(id)
-    if (pending !== undefined) window.clearTimeout(pending)
-    const timer = window.setTimeout(() => {
-      if (composerDraftTimers.current.get(id) === timer) {
-        composerDraftTimers.current.delete(id)
-      }
-      enqueueComposerDraftChanges([change])
-    }, 250)
-    composerDraftTimers.current.set(id, timer)
-  }
-
-  function removeStoredComposerDraft(target: ComposerDraftTarget) {
-    const change = setComposerDraft(
-      composerDraftState.current,
-      target,
-      { text: '', attachments: [] },
-    )
-    if (!change) return
-    cancelComposerDraftTimer(target)
-    enqueueComposerDraftChanges([change])
-  }
-
-  function moveStoredComposerDraft(
-    source: ComposerDraftTarget,
-    destination: ComposerDraftTarget,
-  ) {
-    const changes = moveComposerDraftToEmpty(composerDraftState.current, source, destination)
-    if (!changes.length) return
-    cancelComposerDraftTimer(source)
-    cancelComposerDraftTimer(destination)
-    enqueueComposerDraftChanges(changes)
-  }
-
-  function cancelComposerDraftTimer(target: ComposerDraftTarget) {
-    const id = composerDraftId(target)
-    const timer = composerDraftTimers.current.get(id)
-    if (timer !== undefined) window.clearTimeout(timer)
-    composerDraftTimers.current.delete(id)
-  }
-
-  function enqueueComposerDraftChanges(changes: ComposerDraftChange[]) {
-    if (!client || !changes.length) return
-    composerDraftWriteQueue.current = composerDraftWriteQueue.current
-      .catch(() => {})
-      .then(() => applyComposerDraftChanges(client, changes))
-      .catch((error) => {
-        toast.error(t('errors.save_draft', { error: errorMessage(error) }))
-      })
-  }
-
-  const paletteActions: CommandPaletteActions = {
-    newTask: () => startNewTask(),
-    openProject: openProjectPicker,
-    chooseModel: () => {
-      setModelPickerSignal((value) => value + 1)
+  const updateActiveDraft = useCallback(
+    (text: string, attachments: MessageAttachment[]) => {
+      if (!activeDraftTarget || !activeDraftKey) return
+      setDraftOverrides((prev) => ({
+        ...prev,
+        [activeDraftKey]: { text, attachments },
+      }))
+      if (!client || !config) return
+      const existingTimer = draftPersistTimers.current.get(activeDraftKey)
+      if (existingTimer !== undefined) window.clearTimeout(existingTimer)
+      const target = activeDraftTarget
+      const timer = window.setTimeout(() => {
+        draftPersistTimers.current.delete(activeDraftKey)
+        const base = structuredClone(
+          queryClient.getQueryData<{
+            sessions?: Record<string, { text?: string; attachments?: MessageAttachment[] }>
+            new_sessions?: Record<string, { text?: string; attachments?: MessageAttachment[] }>
+          }>(daemonKeys.composerDrafts(config.address)) ?? { sessions: {}, new_sessions: {} },
+        )
+        const change = setComposerDraft(base, target, { text, attachments })
+        if (!change) return
+        void applyComposerDraftChanges(client, [change])
+          .then(() => {
+            queryClient.setQueryData(daemonKeys.composerDrafts(config.address), base)
+          })
+          .catch(() => {})
+      }, 250)
+      draftPersistTimers.current.set(activeDraftKey, timer)
     },
-    focusComposer: () => {
-      setFocusComposerSignal((value) => value + 1)
-    },
-    toggleUsage: () => {
-      setUsagePanelSignal((value) => value + 1)
-    },
-    toggleSidebar: () => setSidebarVisible((value) => !value),
-    toggleRightPanel,
-    openSettings,
-    selectTask: (sessionId) => {
-      if (!newTaskMode && current?.id === sessionId) {
-        setFocusComposerSignal((value) => value + 1)
-        return
-      }
-      pendingPaletteFocusSession.current = sessionId
-      selectSession(sessionId)
-    },
-    resumeProviderSession,
-  }
-
-  const palette = (
-    <CommandPalette
-      actions={paletteActions}
-      canChooseModel={Boolean(activeSession && !['connecting', 'working', 'waiting', 'background'].includes(activeSession.status))}
-      canToggleUsage={Boolean(activeSession)}
-      currentProvider={activeSession?.provider ?? 'codex'}
-      initialView={paletteInitialView}
-      open={paletteOpen}
-      rightPanelVisible={rightPanelVisible}
-      selectedSessionId={search.session}
-      sidebarVisible={sidebarVisible}
-      taskState={taskState.data}
-      onOpenChange={setPaletteOpen}
-    />
+    [activeDraftTarget, activeDraftKey, client, config, queryClient],
   )
 
+  const activeInvocation = useMemo<AgentInvocation | null>(() => {
+    if (!activeSession) return null
+    const binary =
+      settings?.provider_binary_overrides?.[activeSession.provider] ??
+      probes.data[activeSession.provider]?.path ??
+      activeSession.provider
+    return {
+      provider: activeSession.provider,
+      binary,
+      model: activeSession.model ?? null,
+      reasoning_effort: activeSession.reasoning_effort ?? null,
+    }
+  }, [activeSession, settings, probes.data])
+
+  const isRunning = Boolean(
+    activeSession &&
+      (activeSession.status === 'connecting' ||
+        activeSession.status === 'working' ||
+        activeSession.status === 'waiting' ||
+        activeSession.status === 'background'),
+  )
+
+  const showEmptyTranscript =
+    !activeSession ||
+    (activeSession.detail_loaded !== false &&
+      activeSession.messages.length === 0 &&
+      activeSession.turns.length === 0)
+
+  async function handleResumeProviderSession(summary: ProviderSessionSummary) {
+    if (!client || !config) return
+    try {
+      const existing = sessions.find(
+        (s) =>
+          s.provider_cursor &&
+          s.provider_cursor.provider === summary.cursor.provider &&
+          providerCursorId(s.provider_cursor) === providerCursorId(summary.cursor),
+      )
+      if (existing) {
+        handleSelectSession(existing.id)
+        return
+      }
+      const history = await loadProviderSessionHistory(client, summary)
+      const projectCandidate = createProject(summary.cwd)
+      const { project, taskState } = await persistProject(client, projectCandidate)
+      queryClient.setQueryData<TaskState>(daemonKeys.taskState(config.address), taskState)
+      const resumed = createResumedSession(project.id, summary, history)
+      const saved = await runtime.saveSession(resumed, project)
+      handleSelectSession(saved.id)
+      toast.success(`Resumed ${displayTitle(saved)}`)
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : String(cause))
+    }
+  }
+
   return (
-    <div className="flex h-dvh w-full overflow-hidden bg-background">
-      {sidebarVisible && (
-        <Sidebar
-          mobileOpen={mobileSidebar}
-          onAddProject={openProjectPicker}
-          onMobileOpenChange={setMobileSidebar}
-          onNewTask={() => startNewTask()}
-          onOpenQuota={() => openSettings('quota')}
-          onOpenUsage={() => openSettings('usage')}
-          onRemoveSession={removeSessionById}
-          onRenameSession={renameSession}
-          onSearch={() => openCommandPalette('commands')}
-          onSelectSession={selectSession}
-          onSettings={() => openSettings('general')}
-          onToggleSidebar={hideSidebar}
-          onWidthChange={setSidebarWidth}
-          selectedSessionId={search.session}
-          taskState={taskState.data}
-          width={sidebarWidth}
-        />
-      )}
-
-      <main className="relative flex min-w-0 flex-1 flex-col">
-        <TaskHeader
-          onCommit={(returnFocus) => {
-            commitDialogReturnFocus.current = returnFocus
-            setCommitDialogOpen(true)
-          }}
-          onCompareBranch={() => openPanel('changes', 'branch')}
-          onOpenBackgroundWork={openBackgroundWork}
-          onMenu={showSidebar}
-          onOpenChanges={() => openPanel('changes', 'uncommitted')}
-          onTogglePanel={toggleRightPanel}
-          project={activeProject}
-          session={activeSession}
-          sidebarVisible={sidebarVisible}
-          title={newTaskMode ? t('menu.new_task') : current ? displayTitle(current) : 'Launcher'}
-        />
-
-        {newTaskMode ? (
-          activeSession && activeProject ? (
-            <>
-              <NewTaskCanvas
-                project={activeProject}
-                projects={taskState.data.projects}
-                onAddProject={openProjectPicker}
-                onProject={(project) => chooseProject(project)}
-                onProjectless={() => void createProjectlessTask()}
-              />
-              <Composer
-                draft
-                focusSignal={focusComposerSignal}
-                initialComposerDraft={composerDraftFor(composerDraftState.current, {
-                  type: 'newSession',
-                  projectId: activeProject.id,
-                })}
-                key={composerDraftId({
-                  type: 'newSession',
-                  projectId: activeProject.id,
-                })}
-                modelPickerSignal={modelPickerSignal}
-                onAddProject={openProjectPicker}
-                onFocusSignalHandled={() => setFocusComposerSignal(0)}
-                onModelPickerSignalHandled={() => setModelPickerSignal(0)}
-                onProjectless={() => void createProjectlessTask()}
-                onResume={() => openCommandPalette('resume')}
-                onUsagePanelSignalHandled={() => setUsagePanelSignal(0)}
-                project={activeProject}
-                projects={selectableProjects(taskState.data.projects, activeProject)}
-                session={activeSession}
-                usagePanelSignal={usagePanelSignal}
-                onComposerDraftChange={(nextDraft) => updateStoredComposerDraft(
-                  { type: 'newSession', projectId: activeProject.id },
-                  nextDraft,
-                )}
-                onComposerDraftSubmitted={() => removeStoredComposerDraft({
-                  type: 'newSession',
-                  projectId: activeProject.id,
-                })}
-                onActivated={(session) => {
-                  setDisplayed(session)
-                  setNewTaskMode(false)
-                  setDraft(null)
-                  setDraftProject(null)
-                  rememberNavigation({ kind: 'session', sessionId: session.id })
-                  void navigate({ search: { session: session.id } })
-                }}
-                onDraftChange={(next) => {
-                  if (next.project_id !== activeProject.id) {
-                    moveStoredComposerDraft(
-                      { type: 'newSession', projectId: activeProject.id },
-                      { type: 'newSession', projectId: next.project_id },
+    <div {...stylex.props(styles.shell)}>
+      {sidebarOpen ? (
+        <>
+          <Sidebar
+            width={clampedWidths.sidebar}
+            mode={isSettingsRoute && settingsPage !== 'usage' && settingsPage !== 'quota' ? 'settings' : 'workspace'}
+            activeSettingsPage={settingsPage}
+            projects={projects}
+            sessions={sessions}
+            projectlessRoot={projectlessRoot}
+            providersRefreshing={detections.isFetching}
+            selectedSessionId={isChatRoute ? (activeSession?.id ?? null) : null}
+            settings={settings}
+            providerInstalled={providerInstalled}
+            canGoBack={router.canGoBack}
+            canGoForward={router.canGoForward}
+            onToggleSidebar={() => setSidebarOpen(false)}
+            onGoBack={router.goBack}
+            onGoForward={router.goForward}
+            onOpenCommandPalette={() => {
+              setPaletteMode('commands')
+              setPaletteOpen(true)
+            }}
+            onNewTask={handleNewTask}
+            onCreateProjectless={() => void handleCreateProjectless()}
+            onSelectSession={handleSelectSession}
+            onRenameSession={(id, title) => {
+              const target = sessions.find((s) => s.id === id)
+              if (!target) return
+              void runtime.saveSession({ ...target, title })
+              const liveRuntime = runtime.runtimes[id]
+              if (client && liveRuntime) {
+                void renameSessionRuntime(client, id, liveRuntime.runtimeId, title).catch(() => {})
+              }
+            }}
+            onDeleteSession={(id) => {
+              if (!client || !config) return
+              if (runtime.responseForks[id] !== undefined) {
+                toast.error(t('errors.task_already_forking'))
+                return
+              }
+              const target = sessions.find((s) => s.id === id)
+              const prevProjects = projects
+              void removeSession(client, id)
+                .then((nextState) => {
+                  queryClient.setQueryData(daemonKeys.taskState(config.address), nextState)
+                  stripSessionFromHistory(id)
+                  setRightPanelBySession((prev) => {
+                    if (!(id in prev)) return prev
+                    const next = { ...prev }
+                    delete next[id]
+                    return next
+                  })
+                  if (activeSession?.id === id && target) {
+                    const dest = taskRemovalDestination(
+                      prevProjects,
+                      nextState.projects,
+                      nextState.sessions,
+                      target,
                     )
+                    if (dest.kind === 'session') {
+                      setDraftSession(null)
+                      router.navigate({ kind: 'chat', sessionId: dest.sessionId }, { replace: true })
+                    } else if (dest.kind === 'newTask') {
+                      const fresh = buildFreshDraftSession(dest.project.id)
+                      setDraftSession(fresh)
+                      router.navigate({ kind: 'chat', sessionId: fresh.id }, { replace: true })
+                    } else if (dest.kind === 'projectless') {
+                      void handleCreateProjectless()
+                    } else {
+                      setDraftSession(null)
+                      router.navigate({ kind: 'chat', sessionId: null }, { replace: true })
+                    }
                   }
-                  setDraft(next)
-                  const project = taskState.data?.projects.find((item) => item.id === next.project_id)
-                  if (project) setDraftProject(project)
-                }}
+                })
+                .catch((cause) =>
+                  toast.error(cause instanceof Error ? cause.message : String(cause)),
+                )
+            }}
+            onAddProject={() => setAddProjectOpen(true)}
+            onOpenSettings={(page) =>
+              router.navigate({ kind: 'settings', page, sessionId: effectiveSessionId })
+            }
+            onBackFromSettings={() => {
+              router.navigate({ kind: 'chat', sessionId: effectiveSessionId })
+              window.setTimeout(() => composerRef.current?.focus(), 0)
+            }}
+            onRefreshProviders={() =>
+              void queryClient.invalidateQueries({
+                queryKey: daemonKeys.providers(config?.address ?? 'disconnected'),
+              })
+            }
+          />
+          <PanelResizeHandle
+            side="left"
+            value={sidebarWidth}
+            min={216}
+            max={420}
+            label={t('sidebar.resize')}
+            onChange={setSidebarWidth}
+          />
+        </>
+      ) : null}
+
+      <main {...stylex.props(styles.mainSlot)}>
+        <header {...stylex.props(styles.titlebar)}>
+          <div {...stylex.props(styles.titlebarLeft)}>
+            {!sidebarOpen ? (
+              <>
+                <IconButton
+                  icon="panelLeft"
+                  size="md"
+                  aria-label={t('shortcuts.toggle_sidebar')}
+                  onClick={() => setSidebarOpen(true)}
+                />
+                <IconButton
+                  icon="arrowLeft"
+                  size="md"
+                  disabled={!router.canGoBack}
+                  aria-label={t('actions.back')}
+                  onClick={router.goBack}
+                />
+                <IconButton
+                  icon="arrowRight"
+                  size="md"
+                  disabled={!router.canGoForward}
+                  aria-label={t('actions.forward')}
+                  onClick={router.goForward}
+                />
+                <IconButton
+                  icon="search"
+                  size="md"
+                  aria-label={t('palette.open')}
+                  onClick={() => {
+                    setPaletteMode('commands')
+                    setPaletteOpen(true)
+                  }}
+                />
+              </>
+            ) : null}
+            <span {...stylex.props(styles.titleText)}>
+              {isSettingsRoute && settingsPage
+                ? settingsPageTitle
+                : activeSession
+                  ? displayTitle(activeSession)
+                  : t('session.new_task')}
+            </span>
+          </div>
+
+          {isChatRoute ? (
+            <div {...stylex.props(styles.titlebarRight)}>
+              {activeCwd ? (
+                <HintTooltip label={t('right_panel.diff')}>
+                  <IconButton
+                    icon="fileDiff"
+                    size="md"
+                    aria-label={t('right_panel.diff')}
+                    onClick={() => handleOpenDiff('uncommitted')}
+                  />
+                </HintTooltip>
+              ) : null}
+
+              {activeSession ? (
+                <FloatingPopover
+                  align="end"
+                  xstyle={styles.envPopover}
+                  trigger={
+                    <span style={{ position: 'relative', display: 'inline-flex' }}>
+                      <IconButton
+                        icon="info"
+                        size="md"
+                        aria-label={t('header.environment')}
+                      />
+                      {liveBgCount > 0 ? (
+                        <span
+                          style={{
+                            position: 'absolute',
+                            top: 4,
+                            right: 4,
+                            pointerEvents: 'none',
+                          }}
+                        >
+                          <PulseDot />
+                        </span>
+                      ) : null}
+                    </span>
+                  }
+                >
+                  <div {...stylex.props(styles.envRow)}>
+                    <span>{t('environment.task_id')}</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                      <span {...stylex.props(styles.envMono)}>{activeSession.id}</span>
+                      <IconButton
+                        icon="copy"
+                        size="xs"
+                        aria-label={t('actions.copy')}
+                        onClick={() => {
+                          void copyText(activeSession.id)
+                          toast.success(t('common.copied'))
+                        }}
+                      />
+                    </span>
+                  </div>
+                  {activeSession.provider_cursor ? (
+                    <div {...stylex.props(styles.envRow)}>
+                      <span>{t('environment.agent_cli_thread_id')}</span>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                        <span {...stylex.props(styles.envMono)}>
+                          {providerCursorId(activeSession.provider_cursor)}
+                        </span>
+                        <IconButton
+                          icon="copy"
+                          size="xs"
+                          aria-label={t('actions.copy')}
+                          onClick={() => {
+                            void copyText(providerCursorId(activeSession.provider_cursor!))
+                            toast.success(t('common.copied'))
+                          }}
+                        />
+                      </span>
+                    </div>
+                  ) : null}
+                  {activeCwd ? (
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setCommitDialogOpen(true)}
+                      >
+                        <LauncherIcon name="gitCommitHorizontal" size="xs" />
+                        <span>{t('commit.action')}</span>
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => handleOpenDiff('branch')}
+                      >
+                        <LauncherIcon name="gitBranch" size="xs" />
+                        <span>{t('diff.source_branch')}</span>
+                      </Button>
+                    </div>
+                  ) : null}
+                  {sessionBgWork.length > 0 ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <span style={{ fontSize: 11, fontWeight: 600, opacity: 0.7 }}>
+                        {t('background.title')}
+                        {liveBgCount > 0 ? ` (${liveBgCount})` : ''}
+                      </span>
+                      {sessionBgWork.map((item) => {
+                        const itemLive =
+                          item.status === 'starting' ||
+                          item.status === 'running' ||
+                          item.status === 'monitoring'
+                        return (
+                          <div
+                            key={`${item.key.kind}:${item.key.providerId}`}
+                            style={{ display: 'flex', alignItems: 'center', gap: 4 }}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleOpenBackgroundWork(item)}
+                              {...stylex.props(styles.bgItemRow)}
+                              style={{ flex: 1, minWidth: 0 }}
+                            >
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                                {itemLive ? (
+                                  <PulseDot />
+                                ) : (
+                                  <LauncherIcon
+                                    name={item.key.kind === 'subagent' ? 'sparkle' : 'terminalSquare'}
+                                    size="xs"
+                                  />
+                                )}
+                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  {item.title}
+                                </span>
+                              </span>
+                              <span style={{ fontSize: 11, opacity: 0.65, flexShrink: 0 }}>
+                                {t(backgroundStatusKey(item.status))}
+                              </span>
+                            </button>
+                            {itemLive && item.canStop ? (
+                              <IconButton
+                                icon="stop"
+                                size="xs"
+                                aria-label={t('background.stop')}
+                                onClick={() => void runtime.stopBackgroundWork(activeSession.id, item)}
+                              />
+                            ) : null}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  ) : null}
+                </FloatingPopover>
+              ) : null}
+
+              {!rightPanelOpen && activeCwd ? (
+                <HintTooltip label={t('shortcuts.toggle_right_panel')} shortcut="mod+shift+b">
+                  <IconButton
+                    icon="panelRight"
+                    size="md"
+                    aria-label={t('shortcuts.toggle_right_panel')}
+                    onClick={() => setRightPanelOpen(true)}
+                  />
+                </HintTooltip>
+              ) : null}
+            </div>
+          ) : null}
+        </header>
+
+        <div
+          {...stylex.props(styles.mainBodyInset, !sidebarOpen && styles.mainBodyLeftInset)}
+        >
+          {isSettingsRoute && settingsPage ? (
+            isProviderTwoCard ? (
+              <SettingsView
+                page={settingsPage}
+                settings={settings}
+                projects={projects}
+                activeProjectRoot={activeProject?.path ?? null}
+                onSelectPage={(page) =>
+                  router.navigate({ kind: 'settings', page, sessionId: effectiveSessionId })
+                }
               />
-            </>
-          ) : (
-            <NoProjectState
-              projectlessPending={projectlessPending}
-              onAddProject={openProjectPicker}
-              onProjectless={() => void createProjectlessTask()}
-            />
-          )
-        ) : current ? (
-          <>
-            <Transcript
-              backgroundWork={backgroundWork[current.id] ?? []}
-              forkingTurnCount={responseForks[current.id]}
-              rewindingTurnCount={messageRewinds[current.id]}
-              rewindTurnCounts={sessionTurnRefs.data ?? []}
-              session={current}
-              onCopyToComposer={(text) => setComposerPrefill((previous) => ({
-                sessionId: current.id,
-                text,
-                signal: (previous?.signal ?? 0) + 1,
-              }))}
-              onOpenBackgroundWork={openBackgroundWork}
-              onOpenLink={openTranscriptLink}
-              onForkResponse={(turnCount) => void forkResponse(current, turnCount)}
-              onRewindMessage={(turnCount, prompt, attachments) =>
-                rewindMessage(current, turnCount, prompt, attachments)}
-              onReviewChanges={(source) => openPanel('changes', source)}
-            />
-            {currentProject && (
-              <div aria-busy={!selectedReady} className="shrink-0" inert={!selectedReady}>
-                <Composer
-                  focusSignal={focusComposerSignal}
-                  initialComposerDraft={composerDraftFor(composerDraftState.current, {
-                    type: 'session',
-                    sessionId: current.id,
-                  })}
-                  key={composerDraftId({ type: 'session', sessionId: current.id })}
-                  modelPickerSignal={modelPickerSignal}
-                  prefillSignal={composerPrefill?.sessionId === current.id ? composerPrefill.signal : 0}
-                  prefillText={composerPrefill?.sessionId === current.id ? composerPrefill.text : undefined}
-                  onAddProject={openProjectPicker}
-                  onFocusSignalHandled={() => setFocusComposerSignal(0)}
-                  onModelPickerSignalHandled={() => setModelPickerSignal(0)}
-                  onPrefillSignalHandled={() => setComposerPrefill((value) =>
-                    value?.sessionId === current.id ? null : value)}
-                  onProjectless={() => void createProjectlessTask()}
-                  onResume={() => openCommandPalette('resume')}
-                  onUsagePanelSignalHandled={() => setUsagePanelSignal(0)}
-                  project={currentProject}
-                  projects={taskState.data.projects}
-                  session={current}
-                  usagePanelSignal={usagePanelSignal}
-                  onComposerDraftChange={(nextDraft) => updateStoredComposerDraft(
-                    { type: 'session', sessionId: current.id },
-                    nextDraft,
-                  )}
-                  onComposerDraftSubmitted={() => removeStoredComposerDraft({
-                    type: 'session',
-                    sessionId: current.id,
-                  })}
+            ) : (
+              <div {...stylex.props(styles.floatingCard)}>
+                <SettingsView
+                  page={settingsPage}
+                  settings={settings}
+                  projects={projects}
+                  activeProjectRoot={activeProject?.path ?? null}
+                  onSelectPage={(page) =>
+                    router.navigate({ kind: 'settings', page, sessionId: effectiveSessionId })
+                  }
                 />
               </div>
-            )}
-            {selected.error && selectedReady && (
-              <div role="alert" className="absolute left-1/2 top-14 z-20 -translate-x-1/2 rounded-lg bg-destructive px-3 py-2 text-xs text-white shadow-lg">
-                {errorMessage(selected.error)}
-              </div>
-            )}
-          </>
-        ) : (
-          <NoProjectState
-            projectlessPending={projectlessPending}
-            onAddProject={openProjectPicker}
-            onProjectless={() => void createProjectlessTask()}
-          />
-        )}
+            )
+          ) : (
+            <div {...stylex.props(styles.floatingCard)}>
+              {!activeProject ? (
+                <div {...stylex.props(styles.emptyCanvas)}>
+                  <LauncherIcon name="sparkle" size="xl" />
+                  <h1 {...stylex.props(styles.emptyHeading)}>{t('empty.welcome_title')}</h1>
+                  <p {...stylex.props(styles.emptyDesc)}>{t('empty.welcome_desc')}</p>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <Button
+                      variant="primary"
+                      size="lg"
+                      pill
+                      onClick={() => setAddProjectOpen(true)}
+                    >
+                      {t('empty.open_project')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="md"
+                      pill
+                      onClick={() => void handleCreateProjectless()}
+                    >
+                      {t('project.none')}
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {showEmptyTranscript || !activeSession ? (
+                    <div {...stylex.props(styles.emptyCanvas)}>
+                      <LauncherIcon name="sparkle" size="xl" />
+                      <h1 {...stylex.props(styles.emptyHeading)}>
+                        {isProjectlessProject(activeProject, projectlessRoot) ? (
+                          t('onboarding.what_should_we_build')
+                        ) : (
+                          <>
+                            {t('onboarding.what_should_we_build_in')}
+                            {projectDisplayName(activeProject, t('project.none'), projectlessRoot)}
+                            {t('onboarding.question_mark')}
+                          </>
+                        )}
+                      </h1>
+                    </div>
+                  ) : (
+                    <Transcript
+                      key={activeSession.id}
+                      session={activeSession}
+                      cwd={activeCwd}
+                      turnRefs={turnRefsQuery.data ?? []}
+                      backgroundWork={sessionBgWork}
+                      findOpen={findOpen}
+                      onCloseFind={() => setFindOpen(false)}
+                      onOpenLink={handleOpenTranscriptLink}
+                      onOpenDiff={handleOpenDiff}
+                      onOpenFile={handleOpenFile}
+                      onOpenBackgroundWork={handleOpenBackgroundWork}
+                      onCopyToComposer={(text) => {
+                        updateActiveDraft(text, activeDraft.attachments)
+                        composerRef.current?.focus()
+                      }}
+                      onRewindMessage={async (turnCount, prompt, attachments) => {
+                        await runtime.rewindSessionToMessage(
+                          activeSession,
+                          turnCount,
+                          prompt,
+                          attachments,
+                        )
+                      }}
+                      onForkFromResponse={async (turnCount) => {
+                        const forked = await runtime.forkSessionFromResponse(
+                          activeSession,
+                          turnCount,
+                        )
+                        handleSelectSession(forked.session.id)
+                      }}
+                    />
+                  )}
 
-        {newTaskMode && search.session && selected.error && (
-          <div
-            className="absolute left-1/2 top-14 z-20 flex -translate-x-1/2 items-center gap-2 rounded-lg bg-destructive px-3 py-2 text-xs text-white shadow-lg"
-            role="alert"
-          >
-            <span>{errorMessage(selected.error)}</span>
-            <button
-              className="rounded px-1.5 py-0.5 font-medium hover:bg-white/15 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white"
-              type="button"
-              onClick={() => void selected.refetch()}
-            >
-              {t('common.retry')}
-            </button>
-          </div>
-        )}
+                  {activeSession && activeCwd ? (
+                    <Composer
+                      session={activeSession}
+                      project={activeProject}
+                      projects={projects}
+                      projectlessRoot={projectlessRoot}
+                      cwd={activeCwd}
+                      settings={settings}
+                      probes={probes.data}
+                      draftText={activeDraft.text}
+                      draftAttachments={activeDraft.attachments}
+                      isRunning={isRunning}
+                      supportsSteer={Boolean(runtime.runtimes[activeSession.id]?.supportsSteer)}
+                      permission={runtime.permissions[activeSession.id]}
+                      userInput={runtime.userInputs[activeSession.id]}
+                      modelPickerOpen={modelPickerOpen}
+                      usageOpen={usageOpen}
+                      textareaRef={composerRef}
+                      onDraftChange={updateActiveDraft}
+                      onModelPickerOpenChange={setModelPickerOpen}
+                      onUsageOpenChange={setUsageOpen}
+                      onSubmit={async (prompt, attachments, providerPromptOverride) => {
+                        const storage = browserComposerPreferenceStorage()
+                        const nextPrefs = rememberComposerSession(
+                          readComposerPreferences(storage, daemonAddress),
+                          activeSession,
+                        )
+                        writeComposerPreferences(storage, daemonAddress, nextPrefs)
+                        await runtime.sendPrompt(
+                          activeSession,
+                          prompt,
+                          attachments,
+                          providerPromptOverride,
+                        )
+                      }}
+                      onSteer={async (prompt, attachments, providerPromptOverride) => {
+                        await runtime.steerPrompt(
+                          activeSession,
+                          prompt,
+                          attachments,
+                          providerPromptOverride,
+                        )
+                      }}
+                      onCancel={() => runtime.cancel(activeSession.id)}
+                      onRemoveQueued={(msgId) =>
+                        runtime.removeQueuedMessage(activeSession.id, msgId)
+                      }
+                      onUpdateSession={(patch) => {
+                        const updated = { ...activeSession, ...patch }
+                        const storage = browserComposerPreferenceStorage()
+                        const nextPrefs = rememberComposerSession(
+                          readComposerPreferences(storage, daemonAddress),
+                          updated,
+                        )
+                        writeComposerPreferences(storage, daemonAddress, nextPrefs)
+                        if (isBlankDraft) {
+                          setDraftSession(updated)
+                        } else {
+                          void runtime.saveSession(updated)
+                        }
+                      }}
+                      onSelectProject={(projectId) => {
+                        if (activeSession.messages.length === 0) {
+                          const updated = { ...activeSession, project_id: projectId }
+                          if (isBlankDraft) setDraftSession(updated)
+                          else void runtime.saveSession(updated)
+                        } else {
+                          handleNewTask(projectId)
+                        }
+                      }}
+                      onAddProject={() => setAddProjectOpen(true)}
+                      onCreateProjectless={() => void handleCreateProjectless()}
+                      onGoalOperation={(op) => runtime.sendGoalOperation(activeSession, op)}
+                      onRespondPermission={(reqId, optId) =>
+                        runtime.respond(activeSession.id, reqId, optId)
+                      }
+                      onRespondUserInput={(reqId, answers) =>
+                        runtime.respondUserInput(activeSession.id, reqId, answers)
+                      }
+                      onOpenResumePicker={() => {
+                        setPaletteMode('resume')
+                        setPaletteOpen(true)
+                      }}
+                      onLocalSlashCommand={(name, arg) => {
+                        if (name === 'new' || name === 'clear') {
+                          handleNewTask()
+                          return true
+                        }
+                        if (name === 'model') {
+                          if (!isRunning) setModelPickerOpen(true)
+                          return true
+                        }
+                        if (name === 'diff') {
+                          handleOpenDiff('uncommitted')
+                          return true
+                        }
+                        if (name === 'branch') {
+                          handleOpenDiff('branch')
+                          return true
+                        }
+                        if (name === 'files') {
+                          openRightPanelTab({
+                            id: `files-${crypto.randomUUID()}`,
+                            kind: 'files',
+                            selectedPath: null,
+                          })
+                          return true
+                        }
+                        if (name === 'terminal') {
+                          openRightPanelTab({
+                            id: crypto.randomUUID(),
+                            kind: 'terminal',
+                            title: t('right_panel.terminal'),
+                          })
+                          return true
+                        }
+                        if (name === 'commit') {
+                          setCommitDialogOpen(true)
+                          return true
+                        }
+                        if (name === 'usage') {
+                          router.navigate({
+                            kind: 'settings',
+                            page: 'usage',
+                            sessionId: effectiveSessionId,
+                          })
+                          return true
+                        }
+                        if (name === 'quota') {
+                          router.navigate({
+                            kind: 'settings',
+                            page: 'quota',
+                            sessionId: effectiveSessionId,
+                          })
+                          return true
+                        }
+                        if (name === 'settings') {
+                          router.navigate({
+                            kind: 'settings',
+                            page: 'general',
+                            sessionId: effectiveSessionId,
+                          })
+                          return true
+                        }
+                        if (name === 'rename' && arg && !isBlankDraft) {
+                          void runtime.saveSession({ ...activeSession, title: arg })
+                          return true
+                        }
+                        return false
+                      }}
+                    />
+                  ) : null}
+                </>
+              )}
+            </div>
+          )}
+        </div>
       </main>
 
-      {panelSessionIds(activeSession, retainedPanelSessionIds).map((sessionId) => {
-        const isActive = activeSession?.id === sessionId
-        const retained = retainedPanelSessions.current.get(sessionId)
-        const panelSession = isActive ? activeSession : retained?.session
-        const panelProject = isActive ? activeProject : retained?.project
-        if (!panelSession) return null
-        return (
-          <RightPanel
-            active={isActive}
-            key={sessionId}
-            open={isActive && (rightPanelOpenBySession[sessionId] ?? false)}
-            panelWidth={rightPanelWidth}
-            project={panelProject}
-            requestedDiffSource={requestedDiffSource}
-            requestedBackgroundWorkKey={requestedBackgroundWorkKey}
-            requestedFile={requestedFile}
-            requestedSurface={requestedPanel}
-            requestSignal={panelRequestSessionId === sessionId ? panelRequestSignal : 0}
-            session={panelSession}
-            sidebarWidth={sidebarVisible ? sidebarWidth : 0}
-            onOpenChange={(open) => setRightPanelForSession(sessionId, open)}
-            onPanelWidthChange={setRightPanelWidth}
-          />
-        )
-      })}
+      {isChatRoute && rightPanelOpen && effectiveSessionId && activeCwd ? (
+        <PanelResizeHandle
+          side="right"
+          value={clampedWidths.rightPanel}
+          min={280}
+          max={1000}
+          label={t('right_panel.resize')}
+          onChange={setRightPanelWidth}
+        />
+      ) : null}
+
+      {(() => {
+        const panelSessionIds = new Set(Object.keys(rightPanelBySession))
+        if (isChatRoute && rightPanelOpen && effectiveSessionId && activeCwd) {
+          panelSessionIds.add(effectiveSessionId)
+        }
+        return Array.from(panelSessionIds).map((sid) => {
+          const panelState = rightPanelBySession[sid] ?? { tabs: [], activeTabId: null }
+          const visible = isChatRoute && rightPanelOpen && sid === effectiveSessionId
+          const targetSession =
+            sid === activeSession?.id
+              ? activeSession
+              : (sessions.find((s) => s.id === sid) ?? null)
+          const targetProject = targetSession
+            ? projects.find((p) => p.id === targetSession.project_id)
+            : activeProject
+          const panelCwd =
+            targetSession && targetProject
+              ? sessionCwd(targetSession, targetProject)
+              : activeCwd
+          if (!panelCwd) return null
+          return (
+            <div
+              key={sid}
+              style={{
+                display: visible ? 'flex' : 'none',
+                height: '100%',
+                flexShrink: 0,
+              }}
+            >
+              <RightPanel
+                width={clampedWidths.rightPanel || rightPanelWidth}
+                cwd={panelCwd}
+                session={targetSession}
+                active={visible}
+                tabs={panelState.tabs}
+                activeTabId={panelState.activeTabId}
+                backgroundWork={runtime.backgroundWork[sid] ?? []}
+                onSelectTab={(tabId) =>
+                  setRightPanelBySession((prev) => ({
+                    ...prev,
+                    [sid]: {
+                      tabs: prev[sid]?.tabs ?? [],
+                      activeTabId: tabId,
+                    },
+                  }))
+                }
+                onCloseTab={(tabId) => {
+                  let remainingCount = 0
+                  setRightPanelBySession((prev) => {
+                    const prevState = prev[sid] ?? { tabs: [], activeTabId: null }
+                    const closedIdx = prevState.tabs.findIndex((tab) => tab.id === tabId)
+                    const list = prevState.tabs.filter((tab) => tab.id !== tabId)
+                    remainingCount = list.length
+                    const nextActiveId =
+                      prevState.activeTabId === tabId
+                        ? (list[Math.min(closedIdx, list.length - 1)]?.id ?? null)
+                        : prevState.activeTabId
+                    return {
+                      ...prev,
+                      [sid]: {
+                        tabs: list,
+                        activeTabId: nextActiveId,
+                      },
+                    }
+                  })
+                  if (remainingCount === 0 && sid === effectiveSessionId) {
+                    setRightPanelOpen(false)
+                    window.setTimeout(() => composerRef.current?.focus(), 0)
+                  }
+                }}
+                onAddTab={(kind) => {
+                  const bgItems = runtime.backgroundWork[sid] ?? []
+                  const firstBg = bgItems[0]
+                  const newTab: RightPanelTab =
+                    kind === 'files'
+                      ? { id: `files-${crypto.randomUUID()}`, kind: 'files', selectedPath: null }
+                      : kind === 'diff'
+                        ? { id: `diff-${crypto.randomUUID()}`, kind: 'diff', source: 'uncommitted' }
+                        : kind === 'background'
+                          ? {
+                              id: `bg-${crypto.randomUUID()}`,
+                              kind: 'background',
+                              itemKey: firstBg
+                                ? `${firstBg.key.kind}:${firstBg.key.providerId}`
+                                : '',
+                            }
+                          : { id: crypto.randomUUID(), kind: 'terminal', title: t('right_panel.terminal') }
+                  setRightPanelBySession((prev) => {
+                    const existing = prev[sid]?.tabs ?? []
+                    return {
+                      ...prev,
+                      [sid]: { tabs: [...existing, newTab], activeTabId: newTab.id },
+                    }
+                  })
+                }}
+                onOpenFile={(filePath, currentDirty) => {
+                  setRightPanelBySession((prev) => {
+                    const currentState = prev[sid] ?? { tabs: [], activeTabId: null }
+                    const shaped = currentState.tabs.map((tab) => ({
+                      ...tab,
+                      surface: tab.kind,
+                      selectedFile: tab.kind === 'files' ? tab.selectedPath : null,
+                      dirty: tab.id === currentState.activeTabId ? currentDirty : false,
+                    }))
+                    const next = openFileInPanel(
+                      { tabs: shaped, activeId: currentState.activeTabId },
+                      filePath,
+                      currentState.activeTabId ?? undefined,
+                      () => ({
+                        id: `files-${crypto.randomUUID()}`,
+                        kind: 'files' as const,
+                        selectedPath: filePath,
+                        surface: 'files' as const,
+                        selectedFile: filePath,
+                        dirty: false,
+                      }),
+                    )
+                    return {
+                      ...prev,
+                      [sid]: {
+                        tabs: next.tabs.map((tab): RightPanelTab =>
+                          tab.kind === 'files'
+                            ? { id: tab.id, kind: 'files', selectedPath: tab.selectedFile ?? null }
+                            : tab,
+                        ),
+                        activeTabId: next.activeId,
+                      },
+                    }
+                  })
+                }}
+                onUpdateTab={(tabId, patch) =>
+                  setRightPanelBySession((prev) => ({
+                    ...prev,
+                    [sid]: {
+                      tabs: (prev[sid]?.tabs ?? []).map((tab) =>
+                        tab.id === tabId ? ({ ...tab, ...patch } as RightPanelTab) : tab,
+                      ),
+                      activeTabId: prev[sid]?.activeTabId ?? tabId,
+                    },
+                  }))
+                }
+                onStopBackgroundWork={(item) => runtime.stopBackgroundWork(sid, item)}
+                onClosePanel={() => setRightPanelOpen(false)}
+              />
+            </div>
+          )
+        })
+      })()}
+
+      <CommandPalette
+        open={paletteOpen}
+        initialMode={paletteMode}
+        onOpenChange={setPaletteOpen}
+        sessions={sessions}
+        projects={projects}
+        activeProvider={activeSession?.provider ?? defaultProvider}
+        onNewTask={() => handleNewTask()}
+        onSelectSession={handleSelectSession}
+        onOpenProjectPicker={() => setAddProjectOpen(true)}
+        onOpenSettings={(page) =>
+          router.navigate({ kind: 'settings', page, sessionId: effectiveSessionId })
+        }
+        onToggleSidebar={() => setSidebarOpen((v) => !v)}
+        onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
+        onFocusComposer={() => composerRef.current?.focus()}
+        onResumeProviderSession={handleResumeProviderSession}
+      />
+
+      <TaskSwitcher
+        open={switcherOpen}
+        sessions={mruSessions}
+        projects={projects}
+        selectedIndex={switcherIndex}
+        onPick={(id) => {
+          setSwitcherOpen(false)
+          handleSelectSession(id)
+        }}
+        onClose={() => setSwitcherOpen(false)}
+      />
+
+      <DaemonFilePicker
+        open={addProjectOpen}
+        onOpenChange={setAddProjectOpen}
+        mode="directory"
+        workspacePath={activeProject?.path ?? null}
+        onSelect={(path) => void handleAddProjectPath(path)}
+      />
 
       <CommitDialog
         open={commitDialogOpen}
-        project={activeProject}
-        returnFocus={commitDialogReturnFocus}
-        session={activeSession}
         onOpenChange={setCommitDialogOpen}
-      />
-
-      {projectPickerOpen && (
-        <DaemonFilePicker
-          root={null}
-          returnFocus={projectPickerReturnFocus}
-          selectionMode="directory"
-          onClose={() => setProjectPickerOpen(false)}
-          onSelect={addRemoteProject}
-        />
-      )}
-      {palette}
-    </div>
-  )
-}
-
-function readSidebarWidth(): number {
-  if (typeof window === 'undefined') return 252
-  const raw = window.localStorage.getItem('launcher.sidebarWidth')
-  if (raw === null) return 252
-  const stored = Number(raw)
-  return Number.isFinite(stored) ? Math.min(420, Math.max(180, stored)) : 252
-}
-
-function readSidebarVisible(): boolean {
-  if (typeof window === 'undefined') return true
-  return window.localStorage.getItem('launcher.sidebarVisible') !== 'false'
-}
-
-function readRightPanelWidth(): number {
-  if (typeof window === 'undefined') return 460
-  const raw = window.localStorage.getItem('launcher.rightPanelWidth')
-  if (raw === null) return 460
-  const stored = Number(raw)
-  return Number.isFinite(stored) ? Math.min(1_000, Math.max(280, stored)) : 460
-}
-
-function panelSessionIds(
-  activeSession: AgentSession | null,
-  retainedSessionIds: string[],
-): string[] {
-  if (!activeSession || retainedSessionIds.includes(activeSession.id)) return retainedSessionIds
-  return [...retainedSessionIds, activeSession.id]
-}
-
-function TaskHeader({
-  title,
-  session,
-  project,
-  onMenu,
-  onOpenChanges,
-  onCommit,
-  onCompareBranch,
-  onOpenBackgroundWork,
-  onTogglePanel,
-  sidebarVisible,
-}: {
-  title: string
-  session: AgentSession | null
-  project?: Project
-  onMenu: () => void
-  onOpenChanges: () => void
-  onCommit: (returnFocus: HTMLElement | null) => void
-  onCompareBranch: () => void
-  onOpenBackgroundWork: (key: BackgroundWorkKey) => void
-  onTogglePanel: () => void
-  sidebarVisible: boolean
-}) {
-  const { t } = useI18n()
-  const cwd = session && project ? sessionCwd(session, project) : undefined
-  const branches = useWorkspaceBranches(cwd)
-  const preset = session?.provider === 'deepSeek' && session.messages.length
-    ? agentPresetIdLabel(session.agent_preset || 'standard', t)
-    : null
-  return (
-    <header className="flex h-12 shrink-0 items-center gap-2 px-3 lg:px-3.5">
-      <Button
-        aria-label={t('sidebar.open')}
-        className={sidebarVisible ? 'lg:hidden' : undefined}
-        size="icon-sm"
-        variant="ghost"
-        onClick={onMenu}
-      >
-        <LauncherIcon name="panelLeft" />
-      </Button>
-      <h1 className="min-w-0 truncate text-[13px] font-medium">{title}</h1>
-      {preset && (
-        <span className="max-w-44 truncate rounded-md bg-accent px-1.5 py-1 text-[11px] font-medium text-[var(--text-secondary)]">
-          {preset}
-        </span>
-      )}
-      <div className="flex-1" />
-      {branches.data && (branches.data.additions > 0 || branches.data.deletions > 0) && (
-        <button
-          className="flex items-center gap-1 rounded px-1.5 py-1 text-[11px] hover:bg-accent"
-          type="button"
-          onClick={onOpenChanges}
-        >
-          <span className="text-[var(--success)]">+{branches.data.additions}</span>
-          <span className="text-destructive">-{branches.data.deletions}</span>
-        </button>
-      )}
-      {session && (
-        <EnvironmentPopover
-          sessionId={session.id}
-          onCommit={onCommit}
-          onCompareBranch={onCompareBranch}
-          onOpenBackgroundWork={onOpenBackgroundWork}
-        />
-      )}
-      <Button aria-label={t('right_panel.toggle')} size="icon-sm" variant="ghost" onClick={onTogglePanel}>
-        <LauncherIcon name="panelRight" />
-      </Button>
-    </header>
-  )
-}
-
-function EnvironmentPopover({
-  sessionId,
-  onCommit,
-  onCompareBranch,
-  onOpenBackgroundWork,
-}: {
-  sessionId: string
-  onCommit: (returnFocus: HTMLElement | null) => void
-  onCompareBranch: () => void
-  onOpenBackgroundWork: (key: BackgroundWorkKey) => void
-}) {
-  const { t } = useI18n()
-  const { backgroundWork, refreshBackgroundWork, stopBackgroundWork } = useRuntime()
-  const [open, setOpen] = useState(false)
-  const popup = useRef<HTMLDivElement>(null)
-  const trigger = useRef<HTMLButtonElement>(null)
-  function focusTrigger() {
-    requestAnimationFrame(() => trigger.current?.focus())
-  }
-  useEffect(() => {
-    if (!open) return
-    void refreshBackgroundWork(sessionId).catch(() => {})
-    const interval = window.setInterval(() => {
-      void refreshBackgroundWork(sessionId).catch(() => {})
-    }, 2_000)
-    return () => window.clearInterval(interval)
-  }, [open, refreshBackgroundWork, sessionId])
-
-  const items = [...(backgroundWork[sessionId] ?? [])].reverse()
-  const processes = items.filter((item) => item.key.kind !== 'subagent')
-  const agents = items.filter((item) => item.key.kind === 'subagent')
-  const hasBackgroundWork = processes.length > 0 || agents.length > 0
-
-  function focusMenuItem(position: 'first' | 'last') {
-    requestAnimationFrame(() => {
-      const items = popup.current?.querySelectorAll<HTMLElement>('[role="menuitem"]')
-      const target = position === 'first' ? items?.[0] : items?.[Math.max(0, (items?.length ?? 1) - 1)]
-      target?.focus()
-    })
-  }
-
-  return (
-    <Popover.Root modal={false} open={open} onOpenChange={setOpen}>
-      <Popover.Trigger
-        aria-label={t('environment.summary')}
-        ref={trigger}
-        render={<Button className={open ? 'bg-accent' : undefined} size="icon-sm" variant="ghost" />}
-        onKeyDown={(event) => {
-          if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
-          event.preventDefault()
-          setOpen(true)
-          focusMenuItem(event.key === 'ArrowDown' ? 'first' : 'last')
+        cwd={activeCwd}
+        invocation={activeInvocation}
+        onCompleted={() => {
+          if (!config || !activeCwd) return
+          void queryClient.invalidateQueries({
+            queryKey: ['daemon', config.address, 'workspace-diff', activeCwd],
+          })
         }}
-        title={backgroundWorkCountSummary(items, t)}
-      >
-        <LauncherIcon name="info" />
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Positioner
-          align="end"
-          className="z-[100] outline-none"
-          collisionPadding={8}
-          side="bottom"
-          sideOffset={4}
-        >
-          <Popover.Popup
-            aria-label={t('environment.title')}
-            className="launcher-popover-surface max-h-[420px] w-[min(300px,calc(100vw-24px))] overflow-y-auto rounded-[12px] p-2 text-popover-foreground outline-none"
-            initialFocus={false}
-            ref={popup}
-            role="menu"
-            onKeyDown={(event) => {
-              if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
-              const menuItems = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]')]
-              if (!menuItems.length) return
-              const current = menuItems.indexOf(document.activeElement as HTMLElement)
-              const target = event.key === 'Home'
-                ? 0
-                : event.key === 'End'
-                  ? menuItems.length - 1
-                  : event.key === 'ArrowDown'
-                    ? (current + 1 + menuItems.length) % menuItems.length
-                    : (current - 1 + menuItems.length) % menuItems.length
-              event.preventDefault()
-              menuItems[target]?.focus()
-            }}
-          >
-            <div className="flex h-[30px] items-center px-2 text-[13.5px] text-[var(--text-tertiary)]">
-              {t('environment.title')}
-            </div>
-            <EnvironmentAction
-              icon="gitCommitHorizontal"
-              label={t('environment.commit_or_push')}
-              onClick={() => {
-                setOpen(false)
-                onCommit(trigger.current)
-              }}
-            />
-            <EnvironmentAction
-              icon="github"
-              label={t('environment.compare_branch')}
-              trailing="arrowUpRight"
-              onClick={() => {
-                setOpen(false)
-                onCompareBranch()
-                focusTrigger()
-              }}
-            />
-            {hasBackgroundWork && <div className="mx-2 my-2 h-px bg-border" />}
-            {processes.length > 0 && (
-              <EnvironmentWorkSection
-                items={processes}
-                label={t('background.processes')}
-                onOpen={(key) => {
-                  setOpen(false)
-                  onOpenBackgroundWork(key)
-                  focusTrigger()
-                }}
-                onStop={(item) => void stopBackgroundWork(sessionId, item).catch(() => {})}
-                t={t}
-              />
-            )}
-            {agents.length > 0 && (
-              <EnvironmentWorkSection
-                items={agents}
-                label={t('background.agents')}
-                onOpen={(key) => {
-                  setOpen(false)
-                  onOpenBackgroundWork(key)
-                  focusTrigger()
-                }}
-                onStop={(item) => void stopBackgroundWork(sessionId, item).catch(() => {})}
-                t={t}
-              />
-            )}
-          </Popover.Popup>
-        </Popover.Positioner>
-      </Popover.Portal>
-    </Popover.Root>
-  )
-}
-
-function EnvironmentWorkSection({
-  label,
-  items,
-  onOpen,
-  onStop,
-  t,
-}: {
-  label: string
-  items: BackgroundWorkItem[]
-  onOpen: (key: BackgroundWorkKey) => void
-  onStop: (item: BackgroundWorkItem) => void
-  t: Translator
-}) {
-  return (
-    <section className="flex flex-col gap-[5px]" aria-label={label}>
-      <div className="px-2 text-[13px] text-[var(--text-tertiary)]">{label}</div>
-      <div className="flex flex-col gap-0.5">
-        {items.map((item) => {
-          const stoppable = isStoppableBackgroundStatus(item.status) && item.canStop && item.controlId
-          return (
-            <div
-              className="group flex h-8 w-full cursor-default items-center gap-[9px] rounded-[8px] px-2 outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring"
-              key={`${item.key.kind}:${item.key.providerId}`}
-              role="menuitem"
-              tabIndex={0}
-              onClick={() => onOpen(item.key)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' || event.key === ' ') {
-                  event.preventDefault()
-                  onOpen(item.key)
-                }
-              }}
-            >
-              <LauncherIcon
-                className="size-3.5 text-[var(--text-secondary)]"
-                name={item.key.kind === 'subagent' ? 'bot' : 'terminalSquare'}
-              />
-              <span className={item.key.kind === 'subagent'
-                ? 'min-w-0 flex-1 truncate text-left text-[13.5px]'
-                : 'min-w-0 flex-1 truncate text-left text-[12px] text-[var(--text-secondary)]'}>
-                {item.title}
-              </span>
-              {(item.key.kind !== 'subagent' || stoppable) && (
-                <span className="relative grid size-6 shrink-0 place-items-center">
-                  {item.key.kind !== 'subagent' && (
-                    <EnvironmentWorkStatus
-                      className={stoppable ? 'group-hover:invisible group-focus-within:invisible' : undefined}
-                      status={item.status}
-                    />
-                  )}
-                  {stoppable && (
-                    <button
-                      aria-label={t('background.stop_named', { name: item.title })}
-                      className="absolute inset-0 grid place-items-center rounded-md opacity-0 outline-none hover:bg-accent group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:ring-1 focus-visible:ring-ring"
-                      type="button"
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        onStop(item)
-                      }}
-                      onPointerDown={(event) => event.stopPropagation()}
-                    >
-                      <LauncherIcon className="size-3 text-[var(--text-tertiary)]" name="stopFilled" />
-                    </button>
-                  )}
-                </span>
-              )}
-            </div>
-          )
-        })}
-      </div>
-    </section>
-  )
-}
-
-function EnvironmentWorkStatus({ status, className }: { status: BackgroundWorkStatus; className?: string }) {
-  const live = status === 'starting' || status === 'running' || status === 'monitoring'
-  const icon = live
-    ? 'loaderCircle'
-    : status === 'completed'
-      ? 'check'
-      : status === 'failed'
-        ? 'x'
-        : status === 'lost'
-          ? 'alert'
-          : 'stop'
-  return (
-    <LauncherIcon
-      className={`${className ?? ''} size-3 ${live ? 'text-ring motion-safe:animate-spin' : status === 'completed' ? 'text-[var(--success)]' : status === 'failed' || status === 'lost' ? 'text-destructive' : 'text-[var(--text-tertiary)]'}`}
-      name={icon}
-    />
-  )
-}
-
-function backgroundWorkCountSummary(items: BackgroundWorkItem[], t: Translator) {
-  const processes = items.filter((item) => item.key.kind !== 'subagent' && isLiveBackgroundStatus(item.status)).length
-  const agents = items.filter((item) => item.key.kind === 'subagent' && isLiveBackgroundStatus(item.status)).length
-  const parts = []
-  if (processes) parts.push(t(processes === 1 ? 'background.process_count_one' : 'background.process_count', { count: processes }))
-  if (agents) parts.push(t(agents === 1 ? 'background.agent_count_one' : 'background.agent_count', { count: agents }))
-  return parts.length ? parts.join(' · ') : t('environment.summary')
-}
-
-function isLiveBackgroundStatus(status: BackgroundWorkStatus) {
-  return isStoppableBackgroundStatus(status) || status === 'stopping'
-}
-
-function isStoppableBackgroundStatus(status: BackgroundWorkStatus) {
-  return status === 'starting' || status === 'running' || status === 'monitoring'
-}
-
-function EnvironmentAction({
-  icon,
-  label,
-  trailing,
-  onClick,
-}: {
-  icon: 'gitCommitHorizontal' | 'github'
-  label: string
-  trailing?: 'arrowUpRight'
-  onClick: () => void
-}) {
-  return (
-    <button
-      className="flex min-h-8 w-full items-center gap-2.5 rounded-[8px] px-2 text-[13.5px] outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring"
-      role="menuitem"
-      type="button"
-      onClick={onClick}
-    >
-      <LauncherIcon className="size-3.5 text-[var(--text-secondary)]" name={icon} />
-      <span className="min-w-0 flex-1 truncate text-left">{label}</span>
-      {trailing && <LauncherIcon className="size-[13px] text-[var(--text-tertiary)]" name={trailing} />}
-    </button>
-  )
-}
-
-function NewTaskCanvas({
-  project,
-  projects,
-  onProject,
-  onAddProject,
-  onProjectless,
-}: {
-  project: Project
-  projects: Project[]
-  onProject: (project: Project) => void
-  onAddProject: () => void
-  onProjectless: () => void
-}) {
-  const { t } = useI18n()
-  const projectless = isProjectlessProject(project)
-  return (
-    <div className="flex min-h-0 flex-1 items-center justify-center px-8 pb-12">
-      <div className="text-center">
-        <LauncherIcon className="mx-auto size-5 text-ring" name="sparkle" />
-        <div className="mt-3 flex flex-wrap items-baseline justify-center gap-1 text-xl font-medium">
-          {projectless ? (
-            <span>{t('onboarding.what_should_we_build')}</span>
-          ) : (
-            <>
-              <span>{t('onboarding.what_should_we_build_in')}</span>
-              <ControlMenu
-                caret={false}
-                items={[
-                  ...selectableProjects(projects, project)
-                    .filter((item) => item.name !== 'No project')
-                    .map((item) => ({
-                      id: item.id,
-                      label: item.name,
-                      selected: item.id === project.id,
-                      onSelect: () => onProject(item),
-                    })),
-                  { id: 'add', label: t('project.new_project'), icon: 'folderNew' as const, onSelect: onAddProject },
-                  { id: 'projectless', label: t('project.no_project'), icon: 'x' as const, onSelect: onProjectless },
-                ]}
-                label={projectDisplayName(project, t('project.no_project_name'))}
-                menuClassName="w-60 text-sm"
-                placement="below"
-                triggerClassName="h-auto max-w-64 rounded-none border-b border-dashed border-[var(--text-tertiary)] px-0 text-[20px] font-medium leading-6 text-foreground hover:bg-transparent focus-visible:ring-0 focus-visible:border-ring"
-              />
-              <span>{t('onboarding.question_mark')}</span>
-            </>
-          )}
-        </div>
-      </div>
+      />
     </div>
   )
-}
-
-function NoProjectState({
-  projectlessPending,
-  onAddProject,
-  onProjectless,
-}: {
-  projectlessPending: boolean
-  onAddProject: () => void
-  onProjectless: () => void
-}) {
-  const { t } = useI18n()
-  return (
-    <div className="flex min-h-0 flex-1 items-center justify-center px-8 pb-12">
-      <div className="max-w-sm text-center">
-        <LauncherIcon className="mx-auto size-6 text-ring" name="sparkle" />
-        <h2 className="mt-4 text-xl font-medium">{t('onboarding.open_project_to_begin')}</h2>
-        <p className="mt-2 text-[12.5px] leading-[19px] text-[var(--text-tertiary)]">
-          {t('onboarding.web_description')}
-        </p>
-        <div className="mt-5 flex flex-col items-center gap-2">
-          <Button className="rounded-full" onClick={onAddProject}>
-            <LauncherIcon name="plus" /> {t('sidebar.add_project')}
-          </Button>
-          <Button
-            className="rounded-full"
-            disabled={projectlessPending}
-            variant="ghost"
-            onClick={onProjectless}
-          >
-            {projectlessPending ? t('common.creating') : t('project.no_project_name')}
-          </Button>
-        </div>
-      </div>
-    </div>
-  )
-}
-
-function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error)
 }

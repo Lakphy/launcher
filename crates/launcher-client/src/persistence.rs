@@ -1213,9 +1213,12 @@ mod tests {
         };
 
         assert!(
-            !sessions[0].has_started(),
-            "serde cannot carry the process-local skeleton marker"
+            !sessions[0].detail_loaded && sessions[0].has_started(),
+            "serde preserves the skeleton marker across the daemon wire"
         );
+        // Older daemons omitted `detail_loaded`; restore_task_state_skeletons
+        // still defends against that legacy payload shape.
+        sessions[0].detail_loaded = true;
         restore_task_state_skeletons(&mut sessions);
         assert!(!sessions[0].detail_loaded);
         assert!(sessions[0].has_started());

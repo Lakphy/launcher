@@ -2027,6 +2027,17 @@ impl Launcher {
 
         self.state.language = language;
         crate::i18n::set_language(language);
+        let daemon = self.daemon.clone();
+        let locale_wire = language.locale().to_owned();
+        std::thread::spawn(move || {
+            let _ = daemon.client().notify(
+                Uuid::nil(),
+                Uuid::nil(),
+                launcher_client::Command::SetLocale {
+                    language: locale_wire,
+                },
+            );
+        });
 
         self.composer.update(cx, |input, cx| {
             input.set_placeholder(tr!("input.do_anything"), cx)

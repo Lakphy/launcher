@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'vitest'
 import { shouldShowInitialDestination } from './workspace-presentation'
 
 describe('shouldShowInitialDestination', () => {

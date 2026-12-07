@@ -139,6 +139,7 @@ struct HubState {
     next_subscriber_id: u64,
     task_state_revision: u64,
     settings_revision: u64,
+    drafts_revision: u64,
     subscribers: HashMap<u64, Subscriber>,
     active_runtimes: HashMap<Uuid, Uuid>,
     next_sequences: HashMap<(Uuid, Uuid), u64>,
@@ -166,13 +167,22 @@ impl From<&Project> for ProjectCatalogEntry {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct SessionCatalogEntry {
     title: String,
     auto_title: Option<String>,
     project_id: Uuid,
+    workspace: crate::model::SessionWorkspace,
     provider: ProviderKind,
     model: Option<String>,
+    runtime_mode: crate::model::RuntimeMode,
+    reasoning_effort: Option<String>,
+    service_tier: Option<String>,
+    context_window: Option<String>,
+    agent_preset: Option<String>,
+    provider_cursor: Option<crate::model::ProviderResumeCursor>,
+    thread_goal: Option<crate::model::ThreadGoal>,
+    queued_message_ids: Vec<Uuid>,
     status: SessionStatus,
     created_at: u64,
     last_reply_at: Option<u64>,
@@ -184,8 +194,17 @@ impl From<&AgentSession> for SessionCatalogEntry {
             title: session.title.clone(),
             auto_title: session.auto_title.clone(),
             project_id: session.project_id,
+            workspace: session.workspace.clone(),
             provider: session.provider,
             model: session.model.clone(),
+            runtime_mode: session.runtime_mode,
+            reasoning_effort: session.reasoning_effort.clone(),
+            service_tier: session.service_tier.clone(),
+            context_window: session.context_window.clone(),
+            agent_preset: session.agent_preset.clone(),
+            provider_cursor: session.provider_cursor.clone(),
+            thread_goal: session.thread_goal.clone(),
+            queued_message_ids: session.queued_messages.iter().map(|m| m.id).collect(),
             status: session.status,
             created_at: session.created_at,
             last_reply_at: session.last_reply_at,
@@ -354,9 +373,29 @@ impl Hub {
         }
     }
 
-    fn task_state_changed(&self, source_subscriber_id: u64) {
+    #[cfg(test)]
+    fn task_state_changed(&self, source_subscriber_id: u64, session_ids: Vec<Uuid>) {
         let mut state = self.state.lock();
-        Self::broadcast_task_state_changed(&mut state, source_subscriber_id);
+        Self::broadcast_task_state_changed(&mut state, source_subscriber_id, session_ids);
+    }
+
+    fn task_session_upserted(&self, source_subscriber_id: u64, session: &AgentSession) {
+        let mut state = self.state.lock();
+        state
+            .catalog_sessions
+            .insert(session.id, SessionCatalogEntry::from(session));
+        Self::broadcast_task_state_changed(&mut state, source_subscriber_id, vec![session.id]);
+    }
+
+    fn task_session_removed(&self, source_subscriber_id: u64, session_id: Uuid) {
+        let mut state = self.state.lock();
+        state.catalog_sessions.remove(&session_id);
+        let ids = if session_id.is_nil() {
+            Vec::new()
+        } else {
+            vec![session_id]
+        };
+        Self::broadcast_task_state_changed(&mut state, source_subscriber_id, ids);
     }
 
     fn settings_changed(&self, source_subscriber_id: u64) {
@@ -364,6 +403,24 @@ impl Hub {
         state.settings_revision = state.settings_revision.saturating_add(1);
         let message = ServerMessage::SettingsChanged {
             revision: state.settings_revision,
+        };
+        Self::broadcast(&mut state, &message, Some(source_subscriber_id));
+    }
+
+    fn provider_config_changed(&self, source_subscriber_id: u64, provider: ProviderKind) {
+        let mut state = self.state.lock();
+        Self::broadcast(
+            &mut state,
+            &ServerMessage::ProviderConfigChanged { provider },
+            Some(source_subscriber_id),
+        );
+    }
+
+    fn composer_drafts_changed(&self, source_subscriber_id: u64) {
+        let mut state = self.state.lock();
+        state.drafts_revision = state.drafts_revision.saturating_add(1);
+        let message = ServerMessage::ComposerDraftsChanged {
+            revision: state.drafts_revision,
         };
         Self::broadcast(&mut state, &message, Some(source_subscriber_id));
     }
@@ -393,6 +450,7 @@ impl Hub {
     ) {
         let mut state = self.state.lock();
         let mut changed = false;
+        let mut changed_session_ids = Vec::new();
         for project in projects {
             let next = ProjectCatalogEntry::from(project);
             changed |= state
@@ -402,20 +460,33 @@ impl Hub {
         }
         for session in sessions {
             let next = SessionCatalogEntry::from(session);
-            changed |= state
+            let session_changed = state
                 .catalog_sessions
                 .insert(session.id, next.clone())
                 .is_none_or(|previous| previous != next);
+            if session_changed {
+                changed = true;
+                changed_session_ids.push(session.id);
+            }
         }
         if changed {
-            Self::broadcast_task_state_changed(&mut state, source_subscriber_id);
+            Self::broadcast_task_state_changed(
+                &mut state,
+                source_subscriber_id,
+                changed_session_ids,
+            );
         }
     }
 
-    fn broadcast_task_state_changed(state: &mut HubState, source_subscriber_id: u64) {
+    fn broadcast_task_state_changed(
+        state: &mut HubState,
+        source_subscriber_id: u64,
+        session_ids: Vec<Uuid>,
+    ) {
         state.task_state_revision = state.task_state_revision.saturating_add(1);
         let message = ServerMessage::TaskStateChanged {
             revision: state.task_state_revision,
+            session_ids,
         };
         Self::broadcast(state, &message, Some(source_subscriber_id));
     }
@@ -430,13 +501,15 @@ impl Hub {
     }
 
     fn cache_response(&self, request_id: Uuid, outcome: ResponseOutcome) {
-        // File bytes are bulk data that clients read once; caching a copy per
-        // request would duplicate every open file in daemon memory, and the
-        // request is cheap to re-run if it is ever retried.
+        // Bulk read-only snapshots (file bytes, usage history, quota history)
+        // are cheap/idempotent to re-fetch; caching copies would double-serialize
+        // large payloads and evict mutation replay entries.
         if matches!(
             &outcome,
             ResponseOutcome::Ok {
                 payload: ResponsePayload::BlobData { .. }
+                    | ResponsePayload::UsageHistory { .. }
+                    | ResponsePayload::QuotaHistory { .. }
             }
         ) {
             return;
@@ -861,6 +934,8 @@ fn command_targets_runtime(command: &Command) -> bool {
             | Command::Start { .. }
             | Command::Prompt { .. }
             | Command::Steer { .. }
+            | Command::Goal { .. }
+            | Command::RenameSession { .. }
             | Command::Cancel
             | Command::CancelComputerUse
             | Command::RefreshBackgroundWork
@@ -908,9 +983,19 @@ fn run_runtime_mailbox(
         );
         let closes_runtime = matches!(
             &dispatched.request.command,
-            Command::CloseSession | Command::CloseTerminal | Command::RemoveSession
+            Command::CloseSession
+                | Command::CloseTerminal
+                | Command::RemoveSession
+                | Command::RewindSessionToMessage { .. }
         );
-        let removes_session = matches!(&dispatched.request.command, Command::RemoveSession);
+        let force_closes_any_runtime = matches!(
+            &dispatched.request.command,
+            Command::RemoveSession | Command::RewindSessionToMessage { .. }
+        );
+        let skips_runtime_recovery = matches!(
+            &dispatched.request.command,
+            Command::ForkSessionFromResponse { .. } | Command::RenameSession { .. }
+        );
         let handled = handle_request(
             dispatched.request,
             dispatched.outgoing,
@@ -935,13 +1020,14 @@ fn run_runtime_mailbox(
                 // that survived its previous actor worker.
                 active_runtime_id = Some(*attached_runtime_id);
             } else if closes_runtime {
-                if (removes_session || active_runtime_id == Some(runtime_id))
+                if (force_closes_any_runtime || active_runtime_id == Some(runtime_id))
                     && matches!(&handled.outcome, ResponseOutcome::Ok { .. })
                 {
-                    hub.end_runtime(session_id, (!removes_session).then_some(runtime_id));
+                    hub.end_runtime(session_id, (!force_closes_any_runtime).then_some(runtime_id));
                     active_runtime_id = None;
                 }
             } else if active_runtime_id.is_none()
+                && !skips_runtime_recovery
                 && !matches!(
                     &handled.outcome,
                     ResponseOutcome::Ok {
@@ -1019,6 +1105,22 @@ fn handle_request(
     let runtime_id = request.runtime_id;
     let task_catalog_action = task_catalog_action(&request.command);
     let updates_settings = matches!(&request.command, Command::UpdateSettings { .. });
+    let provider_config_mutation = match &request.command {
+        Command::UpsertProviderSkill { provider, .. }
+        | Command::DeleteProviderSkill { provider, .. }
+        | Command::UpsertProviderMcp { provider, .. }
+        | Command::DeleteProviderMcp { provider, .. }
+        | Command::SetProviderMcpEnabled { provider, .. }
+        | Command::UpdateProviderClient { provider, .. }
+        | Command::RefreshProviderModels { provider, .. } => Some(*provider),
+        _ => None,
+    };
+    let updates_composer_drafts = matches!(
+        &request.command,
+        Command::SaveComposerDrafts { .. }
+            | Command::ApplyComposerDraftChanges { .. }
+            | Command::RemoveSession
+    );
     let starts_runtime = matches!(
         &request.command,
         Command::Start { .. } | Command::OpenTerminal { .. }
@@ -1126,13 +1228,33 @@ fn handle_request(
                     payload: ResponsePayload::TaskStateSaved { sessions },
                 },
             ) => hub.task_state_saved(source_subscriber_id, projects, sessions),
+            (
+                TaskCatalogAction::Changed,
+                ResponseOutcome::Ok {
+                    payload: ResponsePayload::SessionForked { session, .. },
+                },
+            )
+            | (
+                TaskCatalogAction::Changed,
+                ResponseOutcome::Ok {
+                    payload: ResponsePayload::SessionRewound { session, .. },
+                },
+            ) => hub.task_session_upserted(source_subscriber_id, session),
             (TaskCatalogAction::Changed, ResponseOutcome::Ok { .. }) => {
-                hub.task_state_changed(source_subscriber_id);
+                hub.task_session_removed(source_subscriber_id, session_id);
             }
             _ => {}
         }
         if updates_settings && matches!(&outcome, ResponseOutcome::Ok { .. }) {
             hub.settings_changed(source_subscriber_id);
+        }
+        if let Some(provider) = provider_config_mutation
+            && matches!(&outcome, ResponseOutcome::Ok { .. })
+        {
+            hub.provider_config_changed(source_subscriber_id, provider);
+        }
+        if updates_composer_drafts && matches!(&outcome, ResponseOutcome::Ok { .. }) {
+            hub.composer_drafts_changed(source_subscriber_id);
         }
     }
     if !notification {
@@ -1447,12 +1569,12 @@ mod tests {
         let (observer_tx, observer_rx) = unbounded();
         hub.subscribe(&[], Subscriber::new(observer_tx).0);
 
-        hub.task_state_changed(source_id);
+        hub.task_state_changed(source_id, Vec::new());
 
         assert!(source_rx.try_recv().is_err());
         assert!(matches!(
             observer_rx.recv_timeout(Duration::from_secs(1)),
-            Ok(ServerMessage::TaskStateChanged { revision: 1 })
+            Ok(ServerMessage::TaskStateChanged { revision: 1, .. })
         ));
     }
 
@@ -1480,6 +1602,34 @@ mod tests {
                 })
             ));
         }
+
+        hub.provider_config_changed(source_id, ProviderKind::Claude);
+        assert!(source_rx.try_recv().is_err());
+        assert!(matches!(
+            observer_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(ServerMessage::ProviderConfigChanged {
+                provider: ProviderKind::Claude
+            })
+        ));
+
+        hub.composer_drafts_changed(source_id);
+        assert!(source_rx.try_recv().is_err());
+        assert!(matches!(
+            observer_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(ServerMessage::ComposerDraftsChanged { revision: 1 })
+        ));
+
+        let req_id = Uuid::new_v4();
+        hub.cache_response(
+            req_id,
+            ResponseOutcome::Ok {
+                payload: ResponsePayload::QuotaHistory {
+                    samples: Vec::new(),
+                    providers_with_data: None,
+                },
+            },
+        );
+        assert!(hub.cached_response(req_id).is_none());
     }
 
     #[test]

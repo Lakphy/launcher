@@ -1,103 +1,137 @@
-import { useRef, type PointerEvent as ReactPointerEvent } from 'react'
-import { cn } from '@/lib/utils'
+import * as stylex from '@stylexjs/stylex'
+import { useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
+import { colors, radii } from '@/styles/tokens.stylex'
+
+const styles = stylex.create({
+  strip: {
+    position: 'relative',
+    width: 6,
+    flexShrink: 0,
+    cursor: 'col-resize',
+    userSelect: 'none',
+    touchAction: 'none',
+    display: 'flex',
+    alignItems: 'stretch',
+    justifyContent: 'center',
+    outline: {
+      default: 'none',
+      ':focus-visible': `2px solid ${colors.inputBorderFocus}`,
+    },
+    outlineOffset: -2,
+    zIndex: 10,
+  },
+  floatingStrip: {
+    marginTop: 36,
+    marginBottom: 4,
+    marginInline: -1,
+  },
+  indicator: {
+    width: 2,
+    borderRadius: radii.full,
+    backgroundColor: 'transparent',
+    transitionProperty: 'background-color',
+    transitionDuration: '100ms',
+  },
+  floatingIndicator: {
+    marginBlock: 14,
+  },
+  active: {
+    backgroundColor: colors.resizeHandle,
+  },
+})
 
 export function PanelResizeHandle({
-  edge,
+  side,
   value,
   min,
   max,
+  floating = true,
   label,
-  className,
   onChange,
-  onCommit,
 }: {
-  edge: 'left' | 'right'
+  side: 'left' | 'right'
   value: number
   min: number
   max: number
+  floating?: boolean
   label: string
-  className?: string
-  onChange: (value: number) => void
-  onCommit?: (value: number) => void
+  onChange: (next: number) => void
 }) {
-  const drag = useRef<{ pointerId: number; startX: number; startValue: number } | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const [hovered, setHovered] = useState(false)
+  const originRef = useRef<{ x: number; startWidth: number } | null>(null)
 
-  function updateFromPointer(event: ReactPointerEvent<HTMLDivElement>) {
-    const current = drag.current
-    if (!current || current.pointerId !== event.pointerId) return
-    const delta = event.clientX - current.startX
-    onChange(clamp(current.startValue + (edge === 'right' ? delta : -delta), min, max))
+  function clamp(next: number) {
+    return Math.round(Math.max(min, Math.min(max, next)))
+  }
+
+  function onPointerDown(event: PointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    originRef.current = { x: event.clientX, startWidth: value }
+    setDragging(true)
+  }
+
+  function onPointerMove(event: PointerEvent<HTMLDivElement>) {
+    if (!originRef.current) return
+    const delta = event.clientX - originRef.current.x
+    const signed = side === 'left' ? delta : -delta
+    onChange(clamp(originRef.current.startWidth + signed))
+  }
+
+  function endDrag(event: PointerEvent<HTMLDivElement>) {
+    if (!originRef.current) return
+    originRef.current = null
+    setDragging(false)
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const step = event.shiftKey ? 32 : 12
+    const sign = side === 'left' ? 1 : -1
+    if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      onChange(clamp(value + step * sign))
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      onChange(clamp(value - step * sign))
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      onChange(min)
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      onChange(max)
+    }
   }
 
   return (
     <div
-      aria-label={label}
-      aria-orientation="vertical"
-      aria-valuemax={Math.round(max)}
-      aria-valuemin={Math.round(min)}
-      aria-valuenow={Math.round(value)}
-      className={cn(
-        'group absolute inset-y-0 z-20 w-2 cursor-col-resize touch-none outline-none',
-        edge === 'right' ? '-right-1' : '-left-1',
-        className,
-      )}
       role="separator"
+      aria-orientation="vertical"
+      aria-label={label}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={Math.round(value)}
       tabIndex={0}
-      onKeyDown={(event) => {
-        const step = event.shiftKey ? 20 : 8
-        const direction = edge === 'right' ? 1 : -1
-        let next: number | undefined
-        if (event.key === 'ArrowLeft') {
-          event.preventDefault()
-          next = clamp(value - step * direction, min, max)
-        } else if (event.key === 'ArrowRight') {
-          event.preventDefault()
-          next = clamp(value + step * direction, min, max)
-        } else if (event.key === 'Home') {
-          event.preventDefault()
-          next = min
-        } else if (event.key === 'End') {
-          event.preventDefault()
-          next = max
-        }
-        if (next !== undefined) {
-          onChange(next)
-          onCommit?.(next)
-        }
-      }}
-      onPointerDown={(event) => {
-        if (event.button !== 0) return
-        drag.current = {
-          pointerId: event.pointerId,
-          startX: event.clientX,
-          startValue: value,
-        }
-        event.currentTarget.setPointerCapture(event.pointerId)
-        event.preventDefault()
-      }}
-      onPointerMove={updateFromPointer}
-      onPointerUp={(event) => {
-        const current = drag.current
-        const delta = current ? event.clientX - current.startX : 0
-        const next = current
-          ? clamp(current.startValue + (edge === 'right' ? delta : -delta), min, max)
-          : value
-        onChange(next)
-        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-          event.currentTarget.releasePointerCapture(event.pointerId)
-        }
-        drag.current = null
-        onCommit?.(next)
-      }}
-      onPointerCancel={() => {
-        drag.current = null
-      }}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      onKeyDown={onKeyDown}
+      {...stylex.props(styles.strip, floating && styles.floatingStrip)}
     >
-      <span className="absolute inset-y-0 left-[3px] w-0.5 bg-transparent transition-colors motion-reduce:transition-none group-hover:bg-ring/70 group-focus-visible:bg-ring group-active:bg-ring" />
+      <div
+        {...stylex.props(
+          styles.indicator,
+          floating && styles.floatingIndicator,
+          (dragging || hovered) && styles.active,
+        )}
+      />
     </div>
   )
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value))
 }

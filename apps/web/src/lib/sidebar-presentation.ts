@@ -1,5 +1,5 @@
 import type { AgentSession, Project } from '@launcher/client'
-import { projectDisplayName } from './project-presentation'
+import { isProjectlessProject, projectDisplayName } from './project-presentation'
 
 export type DateGroup = 'today' | 'yesterday' | 'week' | 'month' | 'year' | 'more'
 
@@ -15,11 +15,136 @@ export interface SessionGroup {
   sessions: SessionItem[]
 }
 
+export interface ProjectSessionGroup {
+  project: Project
+  displayName: string
+  sessions: SessionItem[]
+  isProjectless?: boolean
+}
+
 export type SidebarListRow =
   | { kind: 'search'; key: 'search' }
   | { kind: 'group'; key: string; group: SessionGroup; collapsed: boolean; first: boolean }
-  | { kind: 'session'; key: string; item: SessionItem }
+  | { kind: 'project'; key: string; group: ProjectSessionGroup; collapsed: boolean; first: boolean }
+  | { kind: 'session'; key: string; item: SessionItem; indented?: boolean }
+  | { kind: 'showMore'; key: string; projectId: string; remaining: number }
   | { kind: 'spacer'; key: string }
+
+const RECENT_CUTOFF_SECONDS = 3 * 86_400
+const SHOW_MORE_BATCH = 30
+
+export function groupSessionsByProject(
+  projects: Project[],
+  sessions: AgentSession[],
+  ordering: 'newest' | 'oldest' = 'newest',
+  projectlessName = 'No project',
+  projectlessRoot?: string | null,
+): ProjectSessionGroup[] {
+  const byProject = new Map<string, SessionItem[]>()
+  const projectlessItems: SessionItem[] = []
+  let representativeProjectless: Project | null = null
+  const projectById = new Map<string, Project>()
+  for (const project of projects) {
+    projectById.set(project.id, project)
+    if (isProjectlessProject(project, projectlessRoot)) {
+      if (!representativeProjectless) representativeProjectless = project
+    } else {
+      byProject.set(project.id, [])
+    }
+  }
+  const projectNames = new Map(
+    projects.map((p) => [p.id, projectDisplayName(p, projectlessName, projectlessRoot)]),
+  )
+  for (const session of sessions) {
+    if (!sessionHasStarted(session)) continue
+    const project = projectById.get(session.project_id)
+    if (!project) continue
+    const item: SessionItem = {
+      session,
+      projectName: projectNames.get(session.project_id) ?? projectlessName,
+      timestamp: sessionTimestamp(session),
+    }
+    if (isProjectlessProject(project, projectlessRoot)) {
+      projectlessItems.push(item)
+    } else {
+      byProject.get(session.project_id)?.push(item)
+    }
+  }
+  const dir = ordering === 'oldest' ? 1 : -1
+  const regularGroups: ProjectSessionGroup[] = projects
+    .filter((project) => !isProjectlessProject(project, projectlessRoot))
+    .map((project) => {
+      const items = (byProject.get(project.id) ?? []).sort(
+        (a, b) => (a.timestamp - b.timestamp) * dir,
+      )
+      return {
+        project,
+        displayName: projectDisplayName(project, projectlessName, projectlessRoot),
+        sessions: items,
+      }
+    })
+    .filter((group) => group.sessions.length > 0)
+    .sort((a, b) => {
+      const aTs = a.sessions[0]?.timestamp ?? a.project.created_at
+      const bTs = b.sessions[0]?.timestamp ?? b.project.created_at
+      return (aTs - bTs) * dir
+    })
+  if (projectlessItems.length > 0 && representativeProjectless) {
+    projectlessItems.sort((a, b) => (a.timestamp - b.timestamp) * dir)
+    regularGroups.push({
+      project: { ...representativeProjectless, id: '__projectless__', name: projectlessName },
+      displayName: projectlessName,
+      sessions: projectlessItems,
+      isProjectless: true,
+    })
+  }
+  return regularGroups
+}
+
+export function projectSidebarRows(
+  groups: ProjectSessionGroup[],
+  collapsed: ReadonlySet<string>,
+  expandedExtraCounts: ReadonlyMap<string, number>,
+  nowSeconds = Math.floor(Date.now() / 1_000),
+): SidebarListRow[] {
+  const rows: SidebarListRow[] = []
+  groups.forEach((group, index) => {
+    const isCollapsed = collapsed.has(group.project.id)
+    rows.push({
+      kind: 'project',
+      key: `project:${group.project.id}`,
+      group,
+      collapsed: isCollapsed,
+      first: index === 0,
+    })
+    if (!isCollapsed && group.sessions.length > 0) {
+      const recentCount = group.sessions.filter(
+        (item) => nowSeconds - item.timestamp <= RECENT_CUTOFF_SECONDS,
+      ).length
+      const extra = expandedExtraCounts.get(group.project.id) ?? 0
+      const visibleCount = Math.min(group.sessions.length, recentCount + extra)
+      for (let i = 0; i < visibleCount; i++) {
+        const item = group.sessions[i]
+        rows.push({
+          kind: 'session',
+          key: `session:${item.session.id}`,
+          item,
+          indented: true,
+        })
+      }
+      if (visibleCount < group.sessions.length) {
+        rows.push({
+          kind: 'showMore',
+          key: `showMore:${group.project.id}`,
+          projectId: group.project.id,
+          remaining: Math.min(SHOW_MORE_BATCH, group.sessions.length - visibleCount),
+        })
+      }
+    }
+    rows.push({ kind: 'spacer', key: `spacer:${group.project.id}` })
+  })
+  return rows
+}
 
 const GROUP_LABELS: Record<DateGroup, string> = {
   today: 'Today',
@@ -69,15 +194,18 @@ export function groupSessions(
   now = new Date(),
   unknownProject = 'Unknown project',
   projectlessName = 'No project',
+  ordering: 'newest' | 'oldest' = 'newest',
+  projectlessRoot?: string | null,
 ): SessionGroup[] {
   const projectNames = new Map(projects.map((project) => [
     project.id,
-    projectDisplayName(project, projectlessName),
+    projectDisplayName(project, projectlessName, projectlessRoot),
   ]))
   const grouped = new Map<DateGroup, SessionItem[]>()
+  const dir = ordering === 'oldest' ? 1 : -1
   const started = sessions
     .filter(sessionHasStarted)
-    .sort((left, right) => sessionTimestamp(right) - sessionTimestamp(left))
+    .sort((left, right) => (sessionTimestamp(left) - sessionTimestamp(right)) * dir)
   for (const session of started) {
     const id = dateGroup(sessionTimestamp(session), now)
     const items = grouped.get(id) ?? []
@@ -88,14 +216,16 @@ export function groupSessions(
     })
     grouped.set(id, items)
   }
-  return GROUP_ORDER
+  const order = ordering === 'oldest' ? [...GROUP_ORDER].reverse() : GROUP_ORDER
+  return order
     .filter((id) => grouped.has(id))
     .map((id) => ({ id, label: GROUP_LABELS[id], sessions: grouped.get(id)! }))
 }
 
 export function sessionHasStarted(session: AgentSession): boolean {
   return Boolean(
-    session.turns.length
+    session.detail_loaded === false
+      || session.turns.length
       || session.messages.length
       || session.provider_cursor
       || session.last_reply_at,
@@ -107,9 +237,12 @@ export function sessionTimeLabel(
   nowSeconds = Math.floor(Date.now() / 1_000),
   t?: Translator,
 ): string | null {
+  if (session.status === 'background') {
+    return t ? t('sidebar.status_background') : 'Background'
+  }
   const turn = session.turns.at(-1)
   if (
-    (session.status === 'connecting' || session.status === 'working' || session.status === 'waiting' || session.status === 'background')
+    (session.status === 'connecting' || session.status === 'working' || session.status === 'waiting')
       && turn?.status === 'running'
   ) {
     const elapsed = Math.max(0, nowSeconds - turn.started_at)

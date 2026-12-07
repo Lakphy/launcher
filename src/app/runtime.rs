@@ -967,6 +967,7 @@ impl Launcher {
         let clients = self.daemon.subscribe_clients();
         let results = self.task_state_sync_tx.clone();
         let settings_tx = self.daemon_settings_sync_tx.clone();
+        let provider_config_tx = self.daemon_provider_config_tx.clone();
         let quota_tx = self.daemon_quota_tx.clone();
         let event_wake = self.event_wake_tx.clone();
         std::thread::Builder::new()
@@ -981,6 +982,7 @@ impl Launcher {
                     }
                     let revisions = client.subscribe_task_state();
                     let settings_revisions = client.subscribe_settings_changes();
+                    let provider_config_changes = client.subscribe_provider_config_changes();
                     let quota_updates = client.subscribe_quota_updates();
                     let result = load_remote_task_state(&client).map_err(|error| error.to_string());
                     if results.send(result).is_err() {
@@ -1038,6 +1040,18 @@ impl Launcher {
                                     signal_event_pump(&event_wake);
                                 }
                             }
+                            recv(provider_config_changes) -> provider => {
+                                let Ok(provider) = provider else {
+                                    let Ok(replacement) = clients.recv() else {
+                                        return;
+                                    };
+                                    break replacement;
+                                };
+                                if provider_config_tx.send(provider).is_err() {
+                                    return;
+                                }
+                                signal_event_pump(&event_wake);
+                            }
                             recv(quota_updates) -> provider => {
                                 let Ok(provider) = provider else {
                                     let Ok(replacement) = clients.recv() else {
@@ -1067,9 +1081,34 @@ impl Launcher {
         };
         let providers_changed = self.state.disabled_providers != settings.disabled_providers
             || self.state.provider_binary_overrides != settings.provider_binary_overrides;
+        self.daemon.sync_observed_settings(settings.clone());
         self.state.apply_daemon_settings(settings);
         if providers_changed {
             self.sync_quota_availability(cx);
+            self.refresh_provider_detection(None);
+            self.provider_page.invalidate_inspections();
+            self.invalidate_composer_sources(cx);
+            if let Some(AppPage::Provider(provider)) = self.active_page {
+                self.ensure_provider_inspection(provider, true, cx);
+            }
+        }
+        true
+    }
+
+    fn drain_daemon_provider_config_events(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut updated = HashSet::new();
+        while let Ok(provider) = self.daemon_provider_config_events.try_recv() {
+            updated.insert(provider);
+        }
+        if updated.is_empty() {
+            return false;
+        }
+        self.provider_page.invalidate_inspections();
+        self.invalidate_composer_sources(cx);
+        if let Some(AppPage::Provider(active)) = self.active_page
+            && updated.contains(&active)
+        {
+            self.ensure_provider_inspection(active, true, cx);
         }
         true
     }
@@ -3740,6 +3779,7 @@ impl Launcher {
             | self.drain_computer_permission_events()
             | self.drain_plan_usage_events(cx)
             | self.drain_daemon_quota_events(cx)
+            | self.drain_daemon_provider_config_events(cx)
             | self.drain_daemon_settings_sync_events(cx)
             | self.drain_task_state_sync_events(cx)
         {

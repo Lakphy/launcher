@@ -24,7 +24,9 @@ use crate::model::{
     ActivityKind, AgentSession, Checkpoint, CheckpointStatus, DriverEvent, PermissionOption,
     Project, ProviderKind, ProviderResumeCursor, SessionStatus,
 };
-use crate::persistence::{ComposerDraftStore, PersistedState, StateStore};
+use crate::persistence::{
+    ComposerDraftChange, ComposerDraftStore, ComposerDraftTarget, PersistedState, StateStore,
+};
 use crate::settings::DaemonSettingsStore;
 use launcher_protocol::provider_session::{ProviderSessionFork, ProviderSessionForkRequest};
 
@@ -59,6 +61,12 @@ pub struct LauncherBackend {
     quota_history: Arc<crate::quota_history::QuotaHistoryStore>,
     quota: Arc<crate::quota_coordinator::QuotaCoordinator>,
     usage_scan_cache: Mutex<crate::usage_history::ScanCache>,
+    usage_snapshot_cache: Mutex<
+        HashMap<
+            (crate::usage_history::UsageWindow, Vec<PathBuf>),
+            (std::time::Instant, crate::usage_history::UsageHistory),
+        >,
+    >,
     checkpoint_capture_locks: Mutex<HashMap<(PathBuf, Uuid, usize), Arc<Mutex<()>>>>,
     usage_rates_dir: std::path::PathBuf,
     default_cwd: std::path::PathBuf,
@@ -106,6 +114,7 @@ impl LauncherBackend {
             quota_history,
             quota,
             usage_scan_cache: Mutex::new(HashMap::new()),
+            usage_snapshot_cache: Mutex::new(HashMap::new()),
             checkpoint_capture_locks: Mutex::new(HashMap::new()),
             usage_rates_dir,
             default_cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
@@ -261,6 +270,10 @@ impl Backend for LauncherBackend {
             }),
             Command::UpdateSettings { settings } => {
                 self.settings.replace(settings)?;
+                Ok(ResponsePayload::Ack)
+            }
+            Command::SetLocale { language } => {
+                crate::i18n::set_language(crate::i18n::AppLanguage::parse_wire(&language));
                 Ok(ResponsePayload::Ack)
             }
             Command::ProbeProvider {
@@ -504,13 +517,42 @@ impl Backend for LauncherBackend {
                 window,
                 project_roots,
             } => {
+                const USAGE_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+                let mut merged_roots: Vec<PathBuf> = {
+                    let state = self.task_state.lock();
+                    state
+                        .projects
+                        .iter()
+                        .filter(|p| !p.is_projectless())
+                        .map(|p| p.path.clone())
+                        .collect()
+                };
+                merged_roots.extend(project_roots);
+                merged_roots.sort();
+                merged_roots.dedup();
+                let cache_key = (window, merged_roots.clone());
+                if let Some((cached_at, cached_history)) =
+                    self.usage_snapshot_cache.lock().get(&cache_key)
+                    && cached_at.elapsed() < USAGE_SNAPSHOT_TTL
+                {
+                    return Ok(ResponsePayload::UsageHistory {
+                        history: cached_history.clone(),
+                    });
+                }
                 let rates = crate::usage_history::load_rate_table(&self.usage_rates_dir);
                 let history = crate::usage_history::scan(
                     &mut self.usage_scan_cache.lock(),
                     &rates,
                     window,
-                    &project_roots,
+                    &merged_roots,
                 );
+                {
+                    let mut snapshots = self.usage_snapshot_cache.lock();
+                    if snapshots.len() >= 16 {
+                        snapshots.retain(|_, (at, _)| at.elapsed() < USAGE_SNAPSHOT_TTL);
+                    }
+                    snapshots.insert(cache_key, (std::time::Instant::now(), history.clone()));
+                }
                 Ok(ResponsePayload::UsageHistory { history })
             }
             Command::LoadTaskState => {
@@ -565,7 +607,9 @@ impl Backend for LauncherBackend {
                         .iter_mut()
                         .find(|existing| existing.id == session.id)
                     {
-                        if session_projection_precedes(
+                        if !session.detail_loaded {
+                            merge_skeleton_metadata(existing, session);
+                        } else if session_projection_precedes(
                             existing,
                             &session,
                             active_runtimes.get(&session.id).copied(),
@@ -575,7 +619,7 @@ impl Backend for LauncherBackend {
                             preserve_daemon_checkpoints(existing, &mut session);
                             *existing = session;
                         }
-                    } else {
+                    } else if session.detail_loaded {
                         state.sessions.push(session);
                     }
                 }
@@ -608,33 +652,60 @@ impl Backend for LauncherBackend {
                 Ok(ResponsePayload::TaskStateSaved { sessions })
             }
             Command::RemoveSession => {
-                {
+                let session_cwd = {
                     let mut state = self.task_state.lock();
                     self.removed_session_ids.lock().insert(session_id);
-                    let project_id = state
+                    let removed_meta = state
                         .sessions
                         .iter()
                         .find(|session| session.id == session_id)
-                        .map(|session| session.project_id);
+                        .map(|session| {
+                            let cwd = match &session.workspace {
+                                crate::model::SessionWorkspace::Worktree { path, .. } => {
+                                    Some(path.clone())
+                                }
+                                _ => state
+                                    .projects
+                                    .iter()
+                                    .find(|p| p.id == session.project_id)
+                                    .map(|p| p.path.clone()),
+                            };
+                            (session.project_id, cwd)
+                        });
                     state.sessions.retain(|session| session.id != session_id);
-                    if let Some(project_id) = project_id {
+                    if let Some((project_id, _)) = &removed_meta {
                         let remove_project = state
                             .projects
                             .iter()
-                            .find(|project| project.id == project_id)
+                            .find(|project| project.id == *project_id)
                             .is_some_and(Project::is_projectless)
                             && !state
                                 .sessions
                                 .iter()
-                                .any(|session| session.project_id == project_id);
+                                .any(|session| session.project_id == *project_id);
                         if remove_project {
-                            state.projects.retain(|project| project.id != project_id);
+                            state.projects.retain(|project| project.id != *project_id);
                         }
                     }
                     self.task_store.save(&mut state)?;
-                }
+                    removed_meta.and_then(|(_, cwd)| cwd)
+                };
                 let removed = self.sessions.lock().remove(&session_id);
                 drop(removed);
+                let _ = self.composer_drafts.apply_changes(vec![ComposerDraftChange {
+                    target: ComposerDraftTarget::Session { session_id },
+                    draft: None,
+                }]);
+                if let Some(cwd) = session_cwd {
+                    let _ = crate::workspace::execute(WorkspaceOperation::DeleteSessionRefs {
+                        cwd,
+                        session_id,
+                    });
+                }
+                let sweep = self.task_store.blob_sweep();
+                let _ = std::thread::Builder::new()
+                    .name("launcher-remove-session-sweep".into())
+                    .spawn(sweep);
                 Ok(ResponsePayload::Ack)
             }
             Command::HydrateSession { session_id } => {
@@ -1108,9 +1179,21 @@ fn session_projection_precedes(
     }
 }
 
+fn merge_skeleton_metadata(existing: &mut AgentSession, incoming: AgentSession) {
+    if incoming.updated_at >= existing.updated_at {
+        existing.title = incoming.title;
+        if incoming.auto_title.is_some() {
+            existing.auto_title = incoming.auto_title;
+        }
+        existing.project_id = incoming.project_id;
+        existing.updated_at = incoming.updated_at;
+    }
+}
+
 fn merge_stale_session_metadata(existing: &mut AgentSession, incoming: AgentSession) {
     if incoming.updated_at >= existing.updated_at {
         existing.title = incoming.title;
+        existing.auto_title = incoming.auto_title;
         existing.project_id = incoming.project_id;
         existing.workspace = incoming.workspace;
         existing.provider = incoming.provider;
@@ -1120,16 +1203,17 @@ fn merge_stale_session_metadata(existing: &mut AgentSession, incoming: AgentSess
         existing.service_tier = incoming.service_tier;
         existing.context_window = incoming.context_window;
         existing.agent_preset = incoming.agent_preset;
+        existing.thread_goal = incoming.thread_goal;
         existing.updated_at = incoming.updated_at;
         existing.last_reply_at = incoming.last_reply_at.or(existing.last_reply_at);
-    }
-    for queued in incoming.queued_messages {
-        if !existing
-            .queued_messages
-            .iter()
-            .any(|candidate| candidate.id == queued.id)
-        {
-            existing.queued_messages.push(queued);
+        for queued in incoming.queued_messages {
+            if !existing
+                .queued_messages
+                .iter()
+                .any(|candidate| candidate.id == queued.id)
+            {
+                existing.queued_messages.push(queued);
+            }
         }
     }
 }
@@ -2009,6 +2093,7 @@ fn handle_driver_command(
         | Command::Start { .. }
         | Command::GetSettings
         | Command::UpdateSettings { .. }
+        | Command::SetLocale { .. }
         | Command::UpdateProviderClient { .. }
         | Command::RefreshProviderModels { .. }
         | Command::InspectProvider { .. }

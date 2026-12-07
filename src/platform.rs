@@ -598,6 +598,348 @@ pub fn set_window_appearance(window: &Window, dark: Option<bool>) {
 #[cfg(not(target_os = "macos"))]
 pub fn set_window_appearance(_: &Window, _: Option<bool>) {}
 
+/// Patch GPUI's macOS layered-scene `GPUIOverlayView` so tooltips and deferred
+/// overlays never drop the window's cursor style back to the default arrow.
+///
+/// The pinned `waku-webview` GPUI fork adds a full-window `GPUIOverlayView`
+/// subview above `GPUIView` whenever a native `WKWebView` enables layered scene
+/// rendering. `GPUIOverlayView` intercepts `hitTest:` whenever any tooltip or
+/// deferred surface is painted (`overlayInputActive == true`), but it omits
+/// `resetCursorRects` and `set_active_window_cursor_style` only invalidates
+/// `GPUIView`. As a result, hovering any button with a tooltip shows
+/// `pointingHand` for ~500 ms and snaps back to `arrow` the instant the tooltip
+/// appears — and menus/dialogs over the window lose pointer cursors too.
+#[cfg(target_os = "macos")]
+pub fn install_scene_overlay_cursor_fix() {
+    macos_overlay_cursor::install();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_scene_overlay_cursor_fix() {}
+
+/// Refresh cursor rects on `window`'s `GPUIOverlayView` (if attached) after
+/// enabling the scene overlay.
+#[cfg(target_os = "macos")]
+pub fn sync_scene_overlay_cursor_rects(window: &Window) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSView;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    install_scene_overlay_cursor_fix();
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return;
+    };
+    let Some(_main_thread) = MainThreadMarker::new() else {
+        return;
+    };
+
+    unsafe {
+        let view = handle.ns_view.cast::<NSView>().as_ref();
+        if let Some(native_window) = view.window() {
+            native_window.invalidateCursorRectsForView(view);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sync_scene_overlay_cursor_rects(_: &Window) {}
+
+/// Invalidate any sibling `GPUIOverlayView`'s cursor rects when a native child
+/// view (such as `WKWebView`) changes bounds or visibility, so the pass-through
+/// cutout around the webview stays in sync.
+#[cfg(target_os = "macos")]
+pub fn invalidate_scene_overlay_cursor_rects_for_sibling(sibling: &objc2_app_kit::NSView) {
+    let Some(superview) = (unsafe { sibling.superview() }) else {
+        return;
+    };
+    let Some(native_window) = superview.window() else {
+        return;
+    };
+    for view in superview.subviews().iter() {
+        if view.class().name() == c"GPUIOverlayView" {
+            native_window.invalidateCursorRectsForView(&view);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_overlay_cursor {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::{Once, OnceLock};
+
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+    use objc2::{ClassType, ffi, sel};
+    use objc2_app_kit::{NSView, NSWindow};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    type AddCursorRectFn = unsafe extern "C-unwind" fn(&NSView, Sel, NSRect, *mut AnyObject);
+    type HitTestFn = unsafe extern "C-unwind" fn(&NSView, Sel, NSPoint) -> *mut NSView;
+    type InvalidateCursorRectsFn = unsafe extern "C-unwind" fn(&NSWindow, Sel, *mut NSView);
+
+    static INSTALL: Once = Once::new();
+    static ORIG_ADD_CURSOR_RECT: OnceLock<AddCursorRectFn> = OnceLock::new();
+    static ORIG_OVERLAY_HIT_TEST: OnceLock<HitTestFn> = OnceLock::new();
+    static ORIG_INVALIDATE_CURSOR_RECTS: OnceLock<InvalidateCursorRectsFn> = OnceLock::new();
+
+    thread_local! {
+        static OVERLAY_ACTIVE_STATE: RefCell<HashMap<usize, bool>> = RefCell::new(HashMap::new());
+    }
+
+    pub(super) fn install() {
+        INSTALL.call_once(|| unsafe {
+            let Some(gpui_view_cls) = AnyClass::get(c"GPUIView") else {
+                return;
+            };
+            let Some(overlay_cls) = AnyClass::get(c"GPUIOverlayView") else {
+                return;
+            };
+
+            let reset_sel = sel!(resetCursorRects);
+            let gpui_reset_method =
+                ffi::class_getInstanceMethod(gpui_view_cls as *const AnyClass, reset_sel);
+            if gpui_reset_method.is_null() {
+                return;
+            }
+            let Some(gpui_reset_imp) = ffi::method_getImplementation(gpui_reset_method) else {
+                return;
+            };
+            let gpui_reset_types = ffi::method_getTypeEncoding(gpui_reset_method);
+
+            // `class_addMethod` returns false if `GPUIOverlayView` already
+            // defines its own `resetCursorRects` (e.g. in a future GPUI
+            // upgrade), in which case we leave upstream behavior untouched.
+            let added_reset = ffi::class_addMethod(
+                overlay_cls as *const AnyClass as *mut AnyClass,
+                reset_sel,
+                gpui_reset_imp,
+                gpui_reset_types,
+            );
+            if !added_reset.as_bool() {
+                return;
+            }
+
+            let add_cursor_sel = sel!(addCursorRect:cursor:);
+            let nsview_add_method =
+                ffi::class_getInstanceMethod(NSView::class() as *const AnyClass, add_cursor_sel);
+            let hit_test_sel = sel!(hitTest:);
+            let overlay_hit_method =
+                ffi::class_getInstanceMethod(overlay_cls as *const AnyClass, hit_test_sel);
+
+            if !nsview_add_method.is_null()
+                && !overlay_hit_method.is_null()
+                && let Some(orig_add_imp) = ffi::method_getImplementation(nsview_add_method)
+                && let Some(orig_hit_imp) = ffi::method_getImplementation(overlay_hit_method)
+            {
+                let orig_add: AddCursorRectFn = std::mem::transmute(orig_add_imp);
+                let _ = ORIG_ADD_CURSOR_RECT.set(orig_add);
+
+                let orig_hit: HitTestFn = std::mem::transmute(orig_hit_imp);
+                let _ = ORIG_OVERLAY_HIT_TEST.set(orig_hit);
+
+                let add_types = ffi::method_getTypeEncoding(nsview_add_method);
+                let add_imp: Imp =
+                    std::mem::transmute(overlay_add_cursor_rect as AddCursorRectFn);
+                let _ = ffi::class_addMethod(
+                    overlay_cls as *const AnyClass as *mut AnyClass,
+                    add_cursor_sel,
+                    add_imp,
+                    add_types,
+                );
+
+                let hit_imp: Imp = std::mem::transmute(overlay_hit_test as HitTestFn);
+                let _ = ffi::method_setImplementation(overlay_hit_method, hit_imp);
+            }
+
+            let invalidate_sel = sel!(invalidateCursorRectsForView:);
+            let nswindow_invalidate_method = ffi::class_getInstanceMethod(
+                NSWindow::class() as *const AnyClass,
+                invalidate_sel,
+            );
+            if !nswindow_invalidate_method.is_null()
+                && let Some(orig_invalidate_imp) =
+                    ffi::method_getImplementation(nswindow_invalidate_method)
+            {
+                let orig_invalidate: InvalidateCursorRectsFn =
+                    std::mem::transmute(orig_invalidate_imp);
+                let _ = ORIG_INVALIDATE_CURSOR_RECTS.set(orig_invalidate);
+                let invalidate_types = ffi::method_getTypeEncoding(nswindow_invalidate_method);
+                let invalidate_imp: Imp = std::mem::transmute(
+                    window_invalidate_cursor_rects_for_view as InvalidateCursorRectsFn,
+                );
+
+                for class_name in [c"GPUIWindow", c"GPUIPanel"] {
+                    if let Some(window_cls) = AnyClass::get(class_name) {
+                        let _ = ffi::class_addMethod(
+                            window_cls as *const AnyClass as *mut AnyClass,
+                            invalidate_sel,
+                            invalidate_imp,
+                            invalidate_types,
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    unsafe extern "C-unwind" fn overlay_add_cursor_rect(
+        this: &NSView,
+        cmd: Sel,
+        rect: NSRect,
+        cursor: *mut AnyObject,
+    ) {
+        let Some(orig_add) = ORIG_ADD_CURSOR_RECT.get() else {
+            return;
+        };
+        let overlay_active = ORIG_OVERLAY_HIT_TEST.get().is_some_and(|hit_test| {
+            unsafe { !hit_test(this, sel!(hitTest:), NSPoint::new(0.0, 0.0)).is_null() }
+        });
+        if overlay_active {
+            unsafe { orig_add(this, cmd, rect, cursor) };
+            return;
+        }
+
+        // When the overlay is pass-through, keep GPUI's cursor rect active on
+        // every region outside visible native child views (WKWebView). That way
+        // a tooltip popping up after 500 ms never flashes back to an arrow,
+        // while visible webviews retain their own native web cursors.
+        let cutouts = visible_native_sibling_cutouts(this);
+        for strip in subtract_rects(rect, &cutouts) {
+            unsafe { orig_add(this, cmd, strip, cursor) };
+        }
+    }
+
+    unsafe extern "C-unwind" fn overlay_hit_test(
+        this: &NSView,
+        cmd: Sel,
+        point: NSPoint,
+    ) -> *mut NSView {
+        let Some(orig_hit) = ORIG_OVERLAY_HIT_TEST.get() else {
+            return std::ptr::null_mut();
+        };
+        let result = unsafe { orig_hit(this, cmd, point) };
+        let active = !result.is_null();
+        let changed = OVERLAY_ACTIVE_STATE.with_borrow_mut(|states| {
+            let key = this as *const NSView as usize;
+            let previous = states.insert(key, active);
+            previous != Some(active)
+        });
+        if changed && let Some(window) = this.window() {
+            window.invalidateCursorRectsForView(this);
+        }
+        result
+    }
+
+    unsafe extern "C-unwind" fn window_invalidate_cursor_rects_for_view(
+        this: &NSWindow,
+        cmd: Sel,
+        view: *mut NSView,
+    ) {
+        let Some(orig) = ORIG_INVALIDATE_CURSOR_RECTS.get() else {
+            return;
+        };
+        unsafe { orig(this, cmd, view) };
+
+        let Some(view) = (unsafe { view.as_ref() }) else {
+            return;
+        };
+        if view.class().name() != c"GPUIView" {
+            return;
+        }
+        for subview in view.subviews().iter() {
+            if subview.class().name() == c"GPUIOverlayView" {
+                unsafe { orig(this, cmd, Retained::as_ptr(&subview).cast_mut()) };
+            }
+        }
+    }
+
+    fn visible_native_sibling_cutouts(overlay_view: &NSView) -> Vec<NSRect> {
+        let Some(superview) = (unsafe { overlay_view.superview() }) else {
+            return Vec::new();
+        };
+        let overlay_ptr = overlay_view as *const NSView;
+        let mut cutouts = Vec::new();
+        for sibling in superview.subviews().iter() {
+            if std::ptr::eq(Retained::as_ptr(&sibling), overlay_ptr) {
+                continue;
+            }
+            if sibling.class().name() == c"GPUIOverlayView" || sibling.isHidden() {
+                continue;
+            }
+            let frame = overlay_view.convertRect_fromView(sibling.frame(), Some(&superview));
+            if frame.size.width > 0.0 && frame.size.height > 0.0 {
+                cutouts.push(frame);
+            }
+        }
+        cutouts
+    }
+
+    pub(super) fn subtract_rects(rect: NSRect, cutouts: &[NSRect]) -> Vec<NSRect> {
+        if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+            return Vec::new();
+        }
+        let mut strips = vec![rect];
+        for cutout in cutouts {
+            let mut next = Vec::with_capacity(strips.len() + 3);
+            for strip in strips {
+                subtract_rect(strip, *cutout, &mut next);
+            }
+            strips = next;
+            if strips.is_empty() {
+                break;
+            }
+        }
+        strips
+    }
+
+    fn subtract_rect(rect: NSRect, cutout: NSRect, out: &mut Vec<NSRect>) {
+        let r_min_x = rect.origin.x;
+        let r_max_x = rect.origin.x + rect.size.width;
+        let r_min_y = rect.origin.y;
+        let r_max_y = rect.origin.y + rect.size.height;
+
+        let i_min_x = r_min_x.max(cutout.origin.x);
+        let i_max_x = r_max_x.min(cutout.origin.x + cutout.size.width);
+        let i_min_y = r_min_y.max(cutout.origin.y);
+        let i_max_y = r_max_y.min(cutout.origin.y + cutout.size.height);
+
+        if i_min_x >= i_max_x || i_min_y >= i_max_y {
+            out.push(rect);
+            return;
+        }
+
+        if i_min_y > r_min_y {
+            out.push(NSRect::new(
+                NSPoint::new(r_min_x, r_min_y),
+                NSSize::new(r_max_x - r_min_x, i_min_y - r_min_y),
+            ));
+        }
+        if r_max_y > i_max_y {
+            out.push(NSRect::new(
+                NSPoint::new(r_min_x, i_max_y),
+                NSSize::new(r_max_x - r_min_x, r_max_y - i_max_y),
+            ));
+        }
+        if i_min_x > r_min_x {
+            out.push(NSRect::new(
+                NSPoint::new(r_min_x, i_min_y),
+                NSSize::new(i_min_x - r_min_x, i_max_y - i_min_y),
+            ));
+        }
+        if r_max_x > i_max_x {
+            out.push(NSRect::new(
+                NSPoint::new(i_max_x, i_min_y),
+                NSSize::new(r_max_x - i_max_x, i_max_y - i_min_y),
+            ));
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::parse_boolean_setting;
@@ -621,7 +963,18 @@ mod tests {
 mod macos_tests {
     use std::{borrow::Cow, path::Path};
 
-    use super::termy_open_url;
+    use objc2::runtime::AnyClass;
+    use objc2::{ClassType, ffi, sel};
+    use objc2_app_kit::{NSView, NSWindow};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    use super::{
+        install_scene_overlay_cursor_fix, macos_overlay_cursor::subtract_rects, termy_open_url,
+    };
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+        NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+    }
 
     #[test]
     fn termy_projects_use_the_new_tab_deeplink() {
@@ -634,5 +987,90 @@ mod macos_tests {
             url.query_pairs().collect::<Vec<_>>(),
             vec![(Cow::Borrowed("dir"), Cow::Borrowed("/tmp/project +%"))]
         );
+    }
+
+    #[test]
+    fn subtract_rects_carves_right_panel_webview_leaving_chrome_intact() {
+        let window = rect(0.0, 0.0, 1200.0, 800.0);
+        let webview = rect(800.0, 4.0, 396.0, 756.0);
+
+        let strips = subtract_rects(window, &[webview]);
+        // Bottom margin (0..4), top header/titlebar (760..800), left
+        // main+sidebar (0..800), and right gutter (1196..1200).
+        assert_eq!(
+            strips,
+            vec![
+                rect(0.0, 0.0, 1200.0, 4.0),
+                rect(0.0, 760.0, 1200.0, 40.0),
+                rect(0.0, 4.0, 800.0, 756.0),
+                rect(1196.0, 4.0, 4.0, 756.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn subtract_rects_handles_disjoint_and_full_cover_cutouts() {
+        let window = rect(0.0, 0.0, 1000.0, 600.0);
+        assert_eq!(
+            subtract_rects(window, &[rect(1200.0, 0.0, 100.0, 100.0)]),
+            vec![window]
+        );
+        assert!(subtract_rects(window, &[window]).is_empty());
+    }
+
+    #[test]
+    fn scene_overlay_cursor_fix_wires_gpui_macos_classes() {
+        install_scene_overlay_cursor_fix();
+        // Idempotent on repeated calls.
+        install_scene_overlay_cursor_fix();
+
+        let gpui_view = AnyClass::get(c"GPUIView").expect("GPUIView should be registered");
+        let overlay_view =
+            AnyClass::get(c"GPUIOverlayView").expect("GPUIOverlayView should be registered");
+        let gpui_window = AnyClass::get(c"GPUIWindow").expect("GPUIWindow should be registered");
+        let imp_addr = |method| unsafe { ffi::method_getImplementation(method).map(|f| f as usize) };
+
+        unsafe {
+            let gpui_reset =
+                ffi::class_getInstanceMethod(gpui_view as *const AnyClass, sel!(resetCursorRects));
+            let overlay_reset = ffi::class_getInstanceMethod(
+                overlay_view as *const AnyClass,
+                sel!(resetCursorRects),
+            );
+            assert!(!gpui_reset.is_null());
+            assert_eq!(
+                imp_addr(overlay_reset),
+                imp_addr(gpui_reset),
+                "GPUIOverlayView must inherit GPUIView's resetCursorRects implementation"
+            );
+
+            let nsview_add = ffi::class_getInstanceMethod(
+                NSView::class() as *const AnyClass,
+                sel!(addCursorRect:cursor:),
+            );
+            let overlay_add = ffi::class_getInstanceMethod(
+                overlay_view as *const AnyClass,
+                sel!(addCursorRect:cursor:),
+            );
+            assert_ne!(
+                imp_addr(overlay_add),
+                imp_addr(nsview_add),
+                "GPUIOverlayView must override addCursorRect:cursor: to preserve webview cutouts"
+            );
+
+            let nswindow_invalidate = ffi::class_getInstanceMethod(
+                NSWindow::class() as *const AnyClass,
+                sel!(invalidateCursorRectsForView:),
+            );
+            let gpui_window_invalidate = ffi::class_getInstanceMethod(
+                gpui_window as *const AnyClass,
+                sel!(invalidateCursorRectsForView:),
+            );
+            assert_ne!(
+                imp_addr(gpui_window_invalidate),
+                imp_addr(nswindow_invalidate),
+                "GPUIWindow must propagate invalidateCursorRectsForView: to GPUIOverlayView"
+            );
+        }
     }
 }

@@ -100,11 +100,15 @@ impl DaemonSettingsStore {
         settings.discard_legacy_app_keys();
         let mut current = self.settings.lock();
         write_atomic(&self.path, &settings)?;
-        if current.document.disabled_providers != settings.disabled_providers {
+        if current.document.disabled_providers != settings.disabled_providers
+            || current.document.provider_binary_overrides != settings.provider_binary_overrides
+        {
             for provider in ProviderKind::ALL {
-                if current.document.disabled_providers.contains(&provider)
-                    != settings.disabled_providers.contains(&provider)
-                {
+                let disabled_changed = current.document.disabled_providers.contains(&provider)
+                    != settings.disabled_providers.contains(&provider);
+                let binary_changed = current.document.provider_binary_overrides.get(&provider)
+                    != settings.provider_binary_overrides.get(&provider);
+                if disabled_changed || binary_changed {
                     *current.provider_revisions.entry(provider).or_default() += 1;
                 }
             }
@@ -156,6 +160,25 @@ mod tests {
         settings.disabled_providers.clear();
         store.replace(settings).unwrap();
         assert_ne!(store.quota_revision(ProviderKind::Codex).unwrap(), original);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn binary_override_invalidates_only_that_provider_quota_revision() {
+        let path = std::env::temp_dir().join(format!("launcher-settings-{}.json", Uuid::new_v4()));
+        let store = DaemonSettingsStore::open(path.clone()).unwrap();
+        let codex_rev = store.quota_revision(ProviderKind::Codex).unwrap();
+        let claude_rev = store.quota_revision(ProviderKind::Claude).unwrap();
+        let mut settings = store.get();
+        settings
+            .provider_binary_overrides
+            .insert(ProviderKind::Codex, "/opt/bin/codex".into());
+        store.replace(settings).unwrap();
+        assert_ne!(store.quota_revision(ProviderKind::Codex).unwrap(), codex_rev);
+        assert_eq!(
+            store.quota_revision(ProviderKind::Claude).unwrap(),
+            claude_rev
+        );
         fs::remove_file(path).unwrap();
     }
 

@@ -116,8 +116,10 @@ export class LauncherClient {
   private pending = new Map<string, PendingRequest>();
   private subscriptions = new Map<string, Set<EventListener>>();
   private pendingEvents = new Map<string, SequencedEvent[]>();
-  private taskStateListeners = new Set<(revision: number) => void>();
+  private taskStateListeners = new Set<(revision: number, sessionIds?: string[]) => void>();
   private settingsListeners = new Set<(revision: number) => void>();
+  private providerConfigListeners = new Set<(provider: ProviderKind) => void>();
+  private composerDraftsListeners = new Set<(revision: number) => void>();
   private quotaListeners = new Set<(provider: ProviderKind) => void>();
   private connectionStateListeners = new Set<ConnectionStateListener>();
   private sequences = new Map<string, LastSequence>();
@@ -125,6 +127,7 @@ export class LauncherClient {
   private rejectConnect?: (error: Error) => void;
   private receivedAt = 0;
   private disconnectReason: string | null = null;
+  private epoch: string | null = null;
 
   constructor(options: LauncherClientOptions) {
     this.address = options.address;
@@ -172,6 +175,19 @@ export class LauncherClient {
   /** The close reason of the last established connection that ended remotely, when the peer gave one. */
   get lastDisconnectReason(): string | null {
     return this.disconnectReason;
+  }
+
+  /** The daemon epoch observed during the latest handshake, or null before connecting. */
+  get serverEpoch(): string | null {
+    return this.epoch;
+  }
+
+  /** Closes any active/pending socket and establishes a fresh WebSocket connection. */
+  forceReconnect(): Promise<void> {
+    if (this.state !== "disconnected") {
+      this.disconnect();
+    }
+    return this.connect();
   }
 
   /** Connects, or reconnects while replaying events after the last seen sequence. */
@@ -386,7 +402,7 @@ export class LauncherClient {
     };
   }
 
-  subscribeTaskState(listener: (revision: number) => void): () => void {
+  subscribeTaskState(listener: (revision: number, sessionIds?: string[]) => void): () => void {
     this.taskStateListeners.add(listener);
     return () => this.taskStateListeners.delete(listener);
   }
@@ -394,6 +410,16 @@ export class LauncherClient {
   subscribeSettingsChanges(listener: (revision: number) => void): () => void {
     this.settingsListeners.add(listener);
     return () => this.settingsListeners.delete(listener);
+  }
+
+  subscribeProviderConfigChanges(listener: (provider: ProviderKind) => void): () => void {
+    this.providerConfigListeners.add(listener);
+    return () => this.providerConfigListeners.delete(listener);
+  }
+
+  subscribeComposerDraftChanges(listener: (revision: number) => void): () => void {
+    this.composerDraftsListeners.add(listener);
+    return () => this.composerDraftsListeners.delete(listener);
   }
 
   subscribeQuotaUpdates(listener: (provider: ProviderKind) => void): () => void {
@@ -450,6 +476,9 @@ export class LauncherClient {
       return;
     }
     if (message.type === "event") {
+      if (message.epoch) {
+        this.epoch = message.epoch;
+      }
       const key = subscriptionKey(message.sessionId, message.runtimeId);
       const previous = this.sequences.get(key);
       if (
@@ -473,14 +502,28 @@ export class LauncherClient {
         }
         this.pendingEvents.set(key, buffered);
       }
+      if (message.event.kind === "processExited") {
+        this.pendingEvents.delete(key);
+        this.sequences.delete(key);
+      }
       return;
     }
     if (message.type === "taskStateChanged") {
-      for (const listener of this.taskStateListeners) listener(message.revision);
+      for (const listener of this.taskStateListeners) {
+        listener(message.revision, message.sessionIds);
+      }
       return;
     }
     if (message.type === "settingsChanged") {
       for (const listener of this.settingsListeners) listener(message.revision);
+      return;
+    }
+    if (message.type === "providerConfigChanged") {
+      for (const listener of this.providerConfigListeners) listener(message.provider);
+      return;
+    }
+    if (message.type === "composerDraftsChanged") {
+      for (const listener of this.composerDraftsListeners) listener(message.revision);
       return;
     }
     if (message.type === "quotaUpdated") {

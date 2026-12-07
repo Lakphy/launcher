@@ -1373,6 +1373,8 @@ pub struct Launcher {
     task_state_sync_events: Receiver<Result<RemoteTaskStateSnapshot, String>>,
     daemon_settings_sync_tx: Sender<launcher_client::DaemonSettings>,
     daemon_settings_sync_events: Receiver<launcher_client::DaemonSettings>,
+    daemon_provider_config_tx: Sender<ProviderKind>,
+    daemon_provider_config_events: Receiver<ProviderKind>,
     daemon_quota_tx: Sender<ProviderKind>,
     daemon_quota_events: Receiver<ProviderKind>,
     runtimes: HashMap<Uuid, SessionRuntime>,
@@ -2263,6 +2265,7 @@ impl Launcher {
         let (event_wake_tx, event_wake_events) = smol::channel::bounded(1);
         let (task_state_sync_tx, task_state_sync_events) = unbounded();
         let (daemon_settings_sync_tx, daemon_settings_sync_events) = unbounded();
+        let (daemon_provider_config_tx, daemon_provider_config_events) = unbounded();
         let (daemon_quota_tx, daemon_quota_events) = unbounded();
         #[cfg(target_os = "macos")]
         if crate::computer_use::is_available() {
@@ -2924,6 +2927,8 @@ impl Launcher {
                 task_state_sync_events,
                 daemon_settings_sync_tx,
                 daemon_settings_sync_events,
+                daemon_provider_config_tx,
+                daemon_provider_config_events,
                 daemon_quota_tx,
                 daemon_quota_events,
                 runtimes: HashMap::new(),

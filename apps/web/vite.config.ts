@@ -1,31 +1,66 @@
-import { cloudflare } from '@cloudflare/vite-plugin'
+import { resolve } from 'node:path'
 import babel from '@rolldown/plugin-babel'
-import tailwindcss from '@tailwindcss/vite'
-import { tanstackStart } from '@tanstack/react-start/plugin/vite'
+import stylex from '@stylexjs/unplugin'
 import viteReact, { reactCompilerPreset } from '@vitejs/plugin-react'
-import { defineConfig } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
+import { launcherIconsPlugin } from './vite-plugins/launcher-icons.ts'
 
-export default defineConfig({
+function stylexDevHtmlPlugin(): Plugin {
+  return {
+    name: 'launcher-stylex-dev-html',
+    apply: 'serve',
+    transformIndexHtml() {
+      return [
+        {
+          tag: 'link',
+          attrs: { rel: 'stylesheet', href: '/virtual:stylex.css' },
+          injectTo: 'head',
+        },
+        {
+          tag: 'script',
+          attrs: { type: 'module', src: '/@id/virtual:stylex:runtime' },
+          injectTo: 'body',
+        },
+      ]
+    },
+  }
+}
+
+export default defineConfig(({ command }) => ({
   server: {
     port: 3001,
   },
   resolve: {
     tsconfigPaths: true,
+    dedupe: ['react', 'react-dom'],
   },
   optimizeDeps: {
-    // Keep the core, React wrapper, and editor on one resolved package version.
-    // Otherwise a running dev server can retain the pre-editor React bundle
-    // while discovering the new editor entry after a dependency update.
     include: ['@pierre/diffs', '@pierre/diffs/edit', '@pierre/diffs/react'],
   },
   worker: {
     format: 'es',
   },
+  build: {
+    assetsDir: 'assets',
+    target: 'es2022',
+    sourcemap: false,
+  },
   plugins: [
-    tailwindcss(),
-    cloudflare({ viteEnvironment: { name: 'ssr' } }),
-    tanstackStart(),
+    launcherIconsPlugin(resolve(import.meta.dirname, '../../assets/icons')),
+    stylex.vite({
+      useCSSLayers: true,
+      dev: command === 'serve',
+      devMode: command === 'serve' ? 'full' : 'off',
+      aliases: {
+        '@/*': [resolve(import.meta.dirname, 'src/*')],
+      },
+      unstable_moduleResolution: {
+        type: 'commonJS',
+        rootDir: import.meta.dirname,
+      },
+    }),
+    stylexDevHtmlPlugin(),
     viteReact(),
     babel({ presets: [reactCompilerPreset()] }),
   ],
-})
+}))

@@ -14,7 +14,7 @@ pub struct DaemonSettings {
     pub computer_use_enabled: bool,
     pub computer_use_allowed_apps: Vec<ComputerAppGrant>,
     pub disabled_providers: Vec<ProviderKind>,
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default)]
     pub provider_binary_overrides: HashMap<ProviderKind, String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,

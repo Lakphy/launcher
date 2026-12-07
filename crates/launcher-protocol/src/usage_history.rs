@@ -14,7 +14,7 @@ pub const WINDOW_CHOICES: [UsageWindow; 5] = [
 
 pub const MONTHLY_WINDOW: UsageWindow = UsageWindow::Months(12);
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub enum UsageWindow {
     TrailingDays(u32),
@@ -148,7 +148,7 @@ impl TokenTotals {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub enum PricingStatus {
     Fresh,
@@ -267,6 +267,11 @@ pub struct UsageHistory {
     pub errors: Vec<String>,
     #[ts(type = "{ secs: number; nanos: number }")]
     pub scan_duration: Duration,
+    /// Daemon host's home directory so remote clients can abbreviate project
+    /// paths against the host that owns them rather than the client's `$HOME`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub home_dir: Option<String>,
 }
 
 impl UsageHistory {

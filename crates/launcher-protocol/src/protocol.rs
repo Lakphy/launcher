@@ -149,6 +149,11 @@ pub enum Command {
     UpdateSettings {
         settings: DaemonSettings,
     },
+    /// Synchronize the daemon's active locale for localized provider metadata
+    /// and diagnostic messages without restarting the daemon.
+    SetLocale {
+        language: String,
+    },
     ProbeProvider {
         provider: ProviderKind,
         binary_override: Option<String>,
@@ -467,10 +472,22 @@ pub enum ServerMessage {
     /// runtime events continue through [`Self::Event`].
     TaskStateChanged {
         revision: u64,
+        #[serde(default)]
+        session_ids: Vec<Uuid>,
     },
     /// Daemon-owned settings changed (for example, enabled/disabled providers).
     /// Clients should refresh their settings snapshot.
     SettingsChanged {
+        revision: u64,
+    },
+    /// Provider-scoped configuration (skills or MCP servers) changed through
+    /// another client. Clients should refresh provider inspections and
+    /// composer command sources.
+    ProviderConfigChanged {
+        provider: ProviderKind,
+    },
+    /// Persisted composer drafts changed through another client.
+    ComposerDraftsChanged {
         revision: u64,
     },
     /// The daemon recorded a fresh quota observation for `provider` (either

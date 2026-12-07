@@ -1,2159 +1,2012 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Popover } from '@base-ui/react/popover'
-import {
-  displayPlanBalanceLabel,
-  displayPlanWindowLabel,
-  formatPlanBalanceValue,
-  hasPlanQuota,
-  type AgentSession,
-  type BranchSnapshot,
-  type ComposerDraft,
-  type GoalOperation,
-  type MessageAttachment,
-  type PlanUsage,
-  type Project,
-  type ProviderModel,
-  type ProviderProbe,
-  type ThreadGoalStatus,
+import * as stylex from '@stylexjs/stylex'
+import type {
+  AgentSession,
+  DaemonSettings,
+  FileEntry,
+  GoalOperation,
+  MessageAttachment,
+  PlanUsage,
+  Project,
+  ProviderKind,
+  ProviderProbe,
+  RuntimeMode,
+  UserInputAnswer,
 } from '@launcher/client'
-import {
-  useEffect,
-  useRef,
-  useState,
-  type KeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
-  type RefObject,
-} from 'react'
-import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso'
-import { toast } from 'sonner'
-import { ControlMenu, type ControlMenuItem } from '@/components/control-menu'
-import { GoalDialog, goalStatusClass, goalUsageReadout } from '@/components/goal-dialog'
-import { DaemonFilePicker } from '@/components/daemon-file-picker'
-import { PreviewableImage } from '@/components/image-preview'
-import { ModelPicker } from '@/components/model-picker'
-import { Button } from '@/components/ui/button'
-import { Textarea } from '@/components/ui/textarea'
-import { FileTypeIcon, LauncherIcon } from '@/components/launcher-icon'
-import {
-  useComposerCommands,
-  useComposerFiles,
-  useDaemonSettings,
-  useProviderProbe,
-  useWorkspaceBranches,
-} from '@/hooks/use-daemon-data'
-import { importDaemonPathAttachment, importFiles, readAttachmentImage } from '@/lib/attachments'
-import {
-  checkoutWorkspaceBranch,
-  daemonKeys,
-  fetchPlanUsage,
-  selectableProjects,
-  sessionCwd,
-} from '@/lib/daemon-api'
-import { useDaemon } from '@/lib/daemon-context'
-import { useI18n } from '@/lib/i18n'
 import {
   composerAutocompleteRows,
   detectComposerTrigger,
   expandedComposerSubmission,
   isFastModeToggleSubmission,
-  isResumeSubmission,
   mergeComposerCommands,
   parseGoalSubmission,
   replaceComposerTrigger,
   toggledFastServiceTier,
   type ComposerAutocompleteRow,
-} from '@/lib/composer-autocomplete'
+} from '@launcher/client/composer-autocomplete'
 import {
-  browserComposerPreferenceStorage,
-  readComposerPreferences,
-  rememberedModelTraits,
-  rememberComposerSession,
-  writeComposerPreferences,
-} from '@/lib/composer-preferences'
+  displayPlanBalanceLabel,
+  displayPlanWindowLabel,
+  formatPlanBalanceValue,
+  formatResetLabel,
+} from '@launcher/client/quota'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { toast } from '@ui-sdk/react/toast'
 import {
-  isEscapeStopArmed,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+  type RefObject,
+} from 'react'
+import {
+  useComposerCommands,
+  useComposerFiles,
+  useWorkspaceBranches,
+} from '@/hooks/use-daemon-data'
+import { importDaemonPathAttachment, importFiles } from '@/lib/attachments'
+import {
+  checkoutWorkspaceBranch,
+  daemonKeys,
+  fetchPlanUsage,
+  selectableProjects,
+} from '@/lib/daemon-api'
+import { useDaemon } from '@/lib/daemon-context'
+import {
   pressEscapeStop,
-  sameEscapeStopArm,
   type EscapeStopArm,
 } from '@/lib/escape-stop'
-import { usePrimaryShortcut } from '@/lib/platform'
-import { agentPresetDescription, agentPresetLabel } from '@/lib/agent-preset-presentation'
-import { isProjectlessProject, projectDisplayName } from '@/lib/project-presentation'
-import type { PendingUserInput } from '@/lib/event-reducer'
-import { useRuntime } from '@/lib/runtime-context'
-import { sessionHasStarted } from '@/lib/sidebar-presentation'
-import { cn } from '@/lib/utils'
+import type { PendingPermission, PendingUserInput } from '@/lib/event-reducer'
+import { goalChipKey, useI18n } from '@/lib/i18n'
+import {
+  attachmentCacheKey,
+  fetchCachedAttachmentImage,
+  getCachedImageUrl,
+} from '@/lib/image-cache'
+import { projectDisplayName } from '@/lib/project-presentation'
+import { colors, fonts, radii } from '@/styles/tokens.stylex'
+import { DaemonFilePicker } from './daemon-file-picker'
+import { GoalDialog } from './goal-dialog'
+import { ImagePreview } from './image-preview'
+import { FileTypeIcon, LauncherIcon, type LauncherIconName } from './launcher-icon'
+import { ModelPicker } from './model-picker'
+import {
+  ActionMenu,
+  Button,
+  FloatingPopover,
+  HintTooltip,
+  IconButton,
+  MenuChip,
+  Skeleton,
+  TextField,
+  type ActionMenuSection,
+} from './primitives'
 
-type Translator = (key: string, params?: Record<string, string | number>) => string
+type ProviderProbeWithVersion = ProviderProbe & { version: string | null }
 
-function preserveComposerFocusOnMouseDown(event: ReactMouseEvent<HTMLElement>) {
-  // Portal events still bubble through the React tree. Only cancel the native
-  // focus transfer for controls physically inside this footer, not menu rows.
-  if (event.button === 0 && event.currentTarget.contains(event.target as Node)) {
-    event.preventDefault()
-  }
-}
+const popupEnter = stylex.keyframes({
+  '0%': { opacity: 0, transform: 'translateY(4px) scale(0.98)' },
+  '100%': { opacity: 1, transform: 'translateY(0) scale(1)' },
+})
 
-const MODEL_OPTION_KEYS: Record<string, string> = {
-  none: 'model_option.none',
-  minimal: 'model_option.minimal',
-  low: 'model_option.low',
-  medium: 'model_option.medium',
-  high: 'model_option.high',
-  xhigh: 'model_option.extra_high',
-  extraHigh: 'model_option.extra_high',
-  extra_high: 'model_option.extra_high',
-  max: 'model_option.max',
-  '200k': 'model_option.context_200k',
-  '1m': 'model_option.context_1m',
-  ultra: 'model_option.ultra',
-  ultracode: 'model_option.ultracode',
-  auto: 'model_option.auto',
-  fast: 'model_option.fast',
-}
+const styles = stylex.create({
+  outer: {
+    width: '100%',
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    paddingInline: 20,
+    flexShrink: 0,
+  },
+  column: {
+    width: '100%',
+    maxWidth: 720,
+    display: 'flex',
+    flexDirection: 'column',
+    position: 'relative',
+  },
+  approvalCard: {
+    marginBottom: 8,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.raised,
+    padding: 14,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 10,
+  },
+  approvalHead: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  approvalTitle: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 8,
+    fontSize: fonts.headline,
+    fontWeight: 600,
+    color: colors.text,
+  },
+  approvalDetail: {
+    margin: 0,
+    maxHeight: 92,
+    overflowY: 'auto',
+    padding: 8,
+    borderRadius: radii.sm,
+    backgroundColor: colors.inset,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.border,
+    fontFamily: fonts.mono,
+    fontSize: fonts.subhead,
+    color: colors.textSecondary,
+    whiteSpace: 'pre-wrap',
+    wordBreak: 'break-word',
+  },
+  approvalActions: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: 6,
+    flexWrap: 'wrap',
+  },
+  questionCard: {
+    minHeight: 36,
+    paddingBlock: 8,
+    paddingInline: 12,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.border,
+    backgroundColor: {
+      default: colors.surface,
+      ':hover': colors.overlay,
+    },
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    width: '100%',
+    textAlign: 'left',
+    cursor: 'pointer',
+    transitionProperty: 'background-color, border-color, transform',
+    transitionDuration: '120ms',
+    transform: {
+      default: 'scale(1)',
+      ':active': 'scale(0.99)',
+    },
+  },
+  questionCardSelected: {
+    borderColor: colors.accent,
+    backgroundColor: colors.overlayStrong,
+  },
+  queueTray: {
+    marginInline: 14,
+    borderTopLeftRadius: radii.lg,
+    borderTopRightRadius: radii.lg,
+    borderTopWidth: 1,
+    borderLeftWidth: 1,
+    borderRightWidth: 1,
+    borderBottomWidth: 0,
+    borderStyle: 'solid',
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.composer,
+    paddingBlock: 4,
+    paddingInline: 8,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 2,
+  },
+  queueRow: {
+    height: 30,
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    paddingInline: 6,
+    borderRadius: radii.sm,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.overlay,
+    },
+  },
+  queueText: {
+    flex: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: fonts.subhead,
+    color: colors.textSecondary,
+    textAlign: 'left',
+    cursor: 'pointer',
+  },
+  autocompletePopup: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: '100%',
+    marginBottom: 6,
+    maxHeight: 240,
+    overflowY: 'auto',
+    padding: 4,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.raised,
+    zIndex: 30,
+    animationName: popupEnter,
+    animationDuration: '140ms',
+    animationTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
+    animationFillMode: 'both',
+  },
+  acRow: {
+    minHeight: 30,
+    paddingBlock: 5,
+    paddingInline: 8,
+    borderRadius: radii.sm,
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    width: '100%',
+    textAlign: 'left',
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.overlay,
+    },
+    cursor: 'pointer',
+    transitionProperty: 'background-color',
+    transitionDuration: '100ms',
+  },
+  acRowActive: {
+    backgroundColor: colors.overlayStrong,
+  },
+  acLabel: {
+    fontSize: fonts.body,
+    color: colors.text,
+    fontFamily: fonts.mono,
+  },
+  acDesc: {
+    flex: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: fonts.caption,
+    color: colors.textTertiary,
+  },
+  card: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: {
+      default: colors.border,
+      ':hover': colors.borderStrong,
+      ':focus-within': colors.inputBorderFocus,
+    },
+    backgroundColor: colors.composer,
+    paddingTop: 10,
+    paddingBottom: 8,
+    display: 'flex',
+    flexDirection: 'column',
+    transitionProperty: 'border-color',
+    transitionDuration: '100ms',
+  },
+  cardDragOver: {
+    borderColor: colors.accent,
+  },
+  attachmentsStrip: {
+    paddingInline: 12,
+    paddingBottom: 8,
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  attTile: {
+    position: 'relative',
+    width: 64,
+    height: 64,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.border,
+    backgroundColor: colors.inset,
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+    padding: 4,
+    overflow: 'hidden',
+  },
+  attRemove: {
+    position: 'absolute',
+    top: 2,
+    right: 2,
+    width: 18,
+    height: 18,
+    borderRadius: radii.full,
+    backgroundColor: colors.canvas,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.borderStrong,
+    color: colors.text,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
+    transitionProperty: 'background-color, transform',
+    transitionDuration: '120ms',
+    transform: {
+      default: 'scale(1)',
+      ':active': 'scale(0.9)',
+    },
+  },
+  textarea: {
+    width: '100%',
+    minHeight: 38,
+    maxHeight: 200,
+    paddingInline: 14,
+    paddingBlock: 2,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    color: colors.text,
+    fontSize: '14px',
+    lineHeight: '21px',
+    resize: 'none',
+    outline: 'none',
+    '::placeholder': {
+      color: colors.textGhost,
+    },
+  },
+  toolbar: {
+    marginTop: 6,
+    paddingInline: 8,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
+  },
+  toolbarGroup: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 3,
+    flexWrap: 'wrap',
+    minWidth: 0,
+  },
+  submitBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: radii.full,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.inverse,
+    color: colors.onInverse,
+    cursor: 'pointer',
+    flexShrink: 0,
+    transitionProperty: 'background-color, color, opacity, transform',
+    transitionDuration: '130ms',
+    transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
+    transform: {
+      default: 'scale(1)',
+      ':active': 'scale(0.92)',
+    },
+    opacity: {
+      default: 1,
+      ':hover': 0.9,
+    },
+    ':disabled': {
+      backgroundColor: colors.overlayStrong,
+      color: colors.textGhost,
+      opacity: 1,
+      cursor: 'not-allowed',
+      transform: 'none',
+    },
+  },
+  stopBtn: {
+    minWidth: 28,
+    height: 28,
+    paddingInline: 6,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.borderStrong,
+    backgroundColor: {
+      default: colors.surface,
+      ':hover': colors.dangerSoft,
+    },
+    color: colors.text,
+    fontSize: fonts.caption,
+    fontWeight: 600,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
+    flexShrink: 0,
+    transitionProperty: 'background-color, border-color, transform',
+    transitionDuration: '130ms',
+    transform: {
+      default: 'scale(1)',
+      ':active': 'scale(0.94)',
+    },
+  },
+  workspaceFooter: {
+    height: 32,
+    paddingInline: 6,
+    paddingTop: 4,
+    paddingBottom: 6,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  footerLeft: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+    minWidth: 0,
+    overflow: 'hidden',
+  },
+  popoverList: {
+    width: 300,
+    maxHeight: 320,
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  popoverSearch: {
+    padding: 8,
+    borderBottomWidth: 1,
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.border,
+  },
+  popoverScroll: {
+    overflowY: 'auto',
+    padding: 4,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 2,
+  },
+  popoverRow: {
+    minHeight: 28,
+    paddingBlock: 4,
+    paddingInline: 8,
+    borderRadius: radii.sm,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    fontSize: fonts.body,
+    color: colors.text,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.overlay,
+    },
+    cursor: 'pointer',
+    width: '100%',
+    textAlign: 'left',
+    transitionProperty: 'background-color',
+    transitionDuration: '100ms',
+  },
+  popoverRowSelected: {
+    backgroundColor: colors.overlayStrong,
+  },
+  usagePopover: {
+    width: 320,
+    padding: 14,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 12,
+  },
+  usageTitle: {
+    fontSize: fonts.subhead,
+    fontWeight: 600,
+    color: colors.text,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  meterTrack: {
+    height: 4,
+    width: '100%',
+    borderRadius: radii.full,
+    backgroundColor: colors.overlayStrong,
+    overflow: 'hidden',
+  },
+  meterFill: {
+    height: '100%',
+    borderRadius: radii.full,
+    backgroundColor: colors.gauge,
+  },
+  usageRow: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 4,
+  },
+  usageRowHead: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    gap: 8,
+    fontSize: fonts.caption,
+    color: colors.textSecondary,
+  },
+  goalChip: {
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.overlay,
+    color: colors.text,
+  },
+})
 
-function modelOptionLabel(id: string, fallback: string, t: Translator) {
-  const key = MODEL_OPTION_KEYS[id]
-  return key ? t(key) : fallback
+const RUNTIME_MODES: Array<{
+  value: RuntimeMode
+  labelKey: string
+  descKey: string
+  icon: LauncherIconName
+}> = [
+  {
+    value: 'ask',
+    labelKey: 'mode.supervised',
+    descKey: 'mode.supervised_description',
+    icon: 'lock',
+  },
+  {
+    value: 'autoAcceptEdits',
+    labelKey: 'mode.auto_accept_edits',
+    descKey: 'mode.auto_accept_edits_description',
+    icon: 'pencil',
+  },
+  {
+    value: 'auto',
+    labelKey: 'mode.auto',
+    descKey: 'mode.auto_description',
+    icon: 'zap',
+  },
+  {
+    value: 'fullAccess',
+    labelKey: 'mode.full_access',
+    descKey: 'mode.full_access_description',
+    icon: 'lockOpen',
+  },
+]
+
+export interface ComposerProps {
+  session: AgentSession
+  project: Project
+  projects: Project[]
+  projectlessRoot?: string | null
+  cwd: string
+  settings: DaemonSettings | undefined
+  probes: Partial<Record<ProviderKind, ProviderProbeWithVersion>>
+  draftText: string
+  draftAttachments: MessageAttachment[]
+  isRunning: boolean
+  supportsSteer: boolean
+  permission?: PendingPermission
+  userInput?: PendingUserInput
+  modelPickerOpen: boolean
+  usageOpen: boolean
+  textareaRef: RefObject<HTMLTextAreaElement | null>
+  onDraftChange: (text: string, attachments: MessageAttachment[]) => void
+  onModelPickerOpenChange: (open: boolean) => void
+  onUsageOpenChange: (open: boolean) => void
+  onSubmit: (
+    prompt: string,
+    attachments: MessageAttachment[],
+    providerPromptOverride?: string,
+  ) => Promise<void>
+  onSteer: (
+    prompt: string,
+    attachments: MessageAttachment[],
+    providerPromptOverride?: string,
+  ) => Promise<void>
+  onCancel: () => Promise<void>
+  onRemoveQueued: (messageId: string) => Promise<void>
+  onUpdateSession: (patch: Partial<AgentSession>) => void
+  onSelectProject: (projectId: string) => void
+  onAddProject: () => void
+  onCreateProjectless?: () => void
+  onGoalOperation: (operation: GoalOperation) => Promise<void>
+  onRespondPermission: (requestId: string, optionId: string) => Promise<void>
+  onRespondUserInput: (requestId: string, answers: UserInputAnswer[]) => Promise<void>
+  onOpenResumePicker: () => void
+  onLocalSlashCommand?: (name: string, arg: string) => boolean
 }
 
 export function Composer({
   session,
   project,
   projects,
-  draft = false,
+  projectlessRoot = null,
+  cwd,
+  settings,
+  probes,
+  draftText,
+  draftAttachments,
+  isRunning,
+  supportsSteer,
+  permission,
+  userInput,
+  modelPickerOpen,
+  usageOpen,
+  textareaRef,
   onDraftChange,
-  onActivated,
-  focusSignal,
-  modelPickerSignal,
-  usagePanelSignal,
-  prefillSignal,
-  prefillText,
-  initialComposerDraft,
-  onComposerDraftChange,
-  onComposerDraftSubmitted,
-  onAddProject,
-  onProjectless,
-  onResume,
-  onFocusSignalHandled,
-  onModelPickerSignalHandled,
-  onUsagePanelSignalHandled,
-  onPrefillSignalHandled,
-}: {
-  session: AgentSession
-  project: Project
-  projects: Project[]
-  draft?: boolean
-  onDraftChange?: (session: AgentSession) => void
-  onActivated?: (session: AgentSession) => void
-  focusSignal?: number
-  modelPickerSignal?: number
-  usagePanelSignal?: number
-  prefillSignal?: number
-  prefillText?: string
-  initialComposerDraft?: ComposerDraft
-  onComposerDraftChange?: (draft: ComposerDraft) => void
-  onComposerDraftSubmitted?: () => void
-  onAddProject?: () => void
-  onProjectless?: () => void
-  onResume?: () => void
-  onFocusSignalHandled?: () => void
-  onModelPickerSignalHandled?: () => void
-  onUsagePanelSignalHandled?: () => void
-  onPrefillSignalHandled?: () => void
-}) {
-  const { t } = useI18n()
-  const { client, config } = useDaemon()
-  const queryClient = useQueryClient()
-  const {
-    sendPrompt,
-    sendGoalOperation,
-    steerPrompt,
-    cancel,
-    respond,
-    respondUserInput,
-    saveSession,
-    removeQueuedMessage,
-    permissions,
-    userInputs,
-    runtimes,
-  } = useRuntime()
-  const probe = useProviderProbe(session.provider)
-  const cwd = sessionCwd(session, project)
-  const branches = useWorkspaceBranches(cwd)
-  const composerFiles = useComposerFiles(cwd)
-  const composerCommands = useComposerCommands(session.provider, cwd)
-  const [prompt, setPrompt] = useState(initialComposerDraft?.text ?? '')
-  const [goalDialog, setGoalDialog] = useState<{ prefill: string | null; replace: boolean } | null>(
-    null,
-  )
-  const [attachments, setAttachments] = useState<MessageAttachment[]>(
-    () => initialComposerDraft?.attachments ?? [],
-  )
-  const [submitting, setSubmitting] = useState(false)
-  const [uploading, setUploading] = useState(false)
-  const [filePickerOpen, setFilePickerOpen] = useState(false)
-  const [branchPending, setBranchPending] = useState(false)
-  const [inputFocused, setInputFocused] = useState(false)
-  const [cursor, setCursor] = useState(() => (initialComposerDraft?.text ?? '').length)
-  const [autocompleteSelection, setAutocompleteSelection] = useState({ key: '', index: 0 })
-  const [dismissedAutocomplete, setDismissedAutocomplete] = useState<string | null>(null)
-  const [escapeStopArm, setEscapeStopArm] = useState<EscapeStopArm | null>(null)
-  const composerInput = useRef<HTMLTextAreaElement>(null)
-  const autocompleteList = useRef<VirtuosoHandle>(null)
-  const pendingCursor = useRef<number | null>(null)
-  const escapeStopTimer = useRef<number | null>(null)
-  const mounted = useRef(true)
-  const draftChange = useRef(onComposerDraftChange)
-  draftChange.current = onComposerDraftChange
-  const busy = ['connecting', 'working', 'waiting', 'background'].includes(session.status)
-  const runningTurnId = [...session.turns].reverse().find((turn) => turn.status === 'running')?.id
-  const escapeStopTarget = `${session.id}:${runningTurnId ?? ''}`
-  const escapeStopArmed = busy && isEscapeStopArmed(escapeStopArm, escapeStopTarget, Date.now())
-  const permission = permissions[session.id]
-  const userInput = userInputs[session.id]
-  const runtime = runtimes[session.id]
-  const selectedModel = probe.data?.models.find((model) => model.id === session.model)
-    ?? probe.data?.models.find((model) => model.is_default)
-    ?? probe.data?.models[0]
-  const hasDraft = Boolean(prompt.trim() || attachments.length)
-  const canSteer = busy && session.status !== 'connecting' && runtime?.supportsSteer
-  const workspace = session.workspace ?? { kind: 'local' as const }
-  const projectChoices = selectableProjects(projects, project)
-  const projectless = isProjectlessProject(project)
-  const projectName = projectDisplayName(project, t('project.no_project_name'))
-  const workspaceLocal = workspace.kind === 'local'
-  const workspaceLabel = workspace.kind === 'newWorktree'
-    ? t('workspace.new_worktree')
-    : workspace.kind === 'worktree'
-      ? workspace.branch
-      : t('workspace.local')
-  const availableCommands = mergeComposerCommands(
-    composerCommands.data ?? [],
-    session.available_commands ?? [],
-    session.provider,
-  )
-  const autocompleteTrigger = inputFocused ? detectComposerTrigger(prompt, cursor) : null
-  const autocompleteKey = autocompleteTrigger
-    ? `${autocompleteTrigger.kind}:${autocompleteTrigger.start}:${autocompleteTrigger.end}:${autocompleteTrigger.query}`
-    : null
-  const autocompleteRows = autocompleteTrigger
-    ? composerAutocompleteRows(
-        autocompleteTrigger,
-        availableCommands,
-        composerFiles.data ?? [],
-      )
-    : []
-  const autocompleteLoading = autocompleteTrigger?.kind === 'command'
-    ? composerCommands.isPending || composerCommands.isFetching
-    : autocompleteTrigger?.kind === 'file'
-      ? composerFiles.isPending || composerFiles.isFetching
-      : false
-  const autocompleteVisible = Boolean(
-    autocompleteKey
-      && autocompleteKey !== dismissedAutocomplete
-      && (autocompleteRows.length || autocompleteLoading),
-  )
-  const autocompleteOpen = autocompleteVisible && autocompleteRows.length > 0
-
-  function clearEscapeStop() {
-    if (escapeStopTimer.current !== null) window.clearTimeout(escapeStopTimer.current)
-    escapeStopTimer.current = null
-    setEscapeStopArm(null)
-  }
-
-  function stopTurn() {
-    clearEscapeStop()
-    void cancel(session.id).catch((error) => toast.error(errorMessage(error)))
-  }
-
-  useEffect(() => {
-    if (!busy) {
-      clearEscapeStop()
-      return
-    }
-    setEscapeStopArm((current) => current?.target === escapeStopTarget ? current : null)
-  }, [busy, escapeStopTarget])
-
-  useEffect(() => {
-    if (!busy) return
-    const onEscape = (event: globalThis.KeyboardEvent) => {
-      if (
-        event.key !== 'Escape'
-        || event.repeat
-        || event.defaultPrevented
-        || event.metaKey
-        || event.ctrlKey
-        || event.altKey
-        || event.shiftKey
-      ) return
-      if (document.querySelector('[role="dialog"], [role="menu"], [role="listbox"]')) return
-
-      event.preventDefault()
-      const press = pressEscapeStop(escapeStopArm, escapeStopTarget, Date.now())
-      if (press.type === 'stop') {
-        stopTurn()
-        return
-      }
-
-      if (escapeStopTimer.current !== null) window.clearTimeout(escapeStopTimer.current)
-      setEscapeStopArm(press.arm)
-      escapeStopTimer.current = window.setTimeout(() => {
-        setEscapeStopArm((current) => sameEscapeStopArm(current, press.arm) ? null : current)
-        escapeStopTimer.current = null
-      }, Math.max(0, press.arm.expiresAt - Date.now()))
-    }
-    window.addEventListener('keydown', onEscape)
-    return () => window.removeEventListener('keydown', onEscape)
-  }, [busy, escapeStopArm, escapeStopTarget])
-
-  useEffect(() => () => {
-    if (escapeStopTimer.current !== null) window.clearTimeout(escapeStopTimer.current)
-  }, [])
-  const autocompleteHighlight = autocompleteSelection.key === autocompleteKey
-    ? Math.min(autocompleteSelection.index, Math.max(0, autocompleteRows.length - 1))
-    : 0
-
-  useEffect(() => {
-    if (focusSignal) composerInput.current?.focus()
-    if (focusSignal) onFocusSignalHandled?.()
-  }, [focusSignal, onFocusSignalHandled])
-
-  useEffect(() => {
-    if (!prefillSignal) return
-    const nextPrompt = prefillText ?? ''
-    pendingCursor.current = nextPrompt.length
-    setPrompt(nextPrompt)
-    composerInput.current?.focus()
-    onPrefillSignalHandled?.()
-  }, [onPrefillSignalHandled, prefillSignal, prefillText])
-
-  useEffect(() => {
-    setFilePickerOpen(false)
-    setDismissedAutocomplete(null)
-    setAutocompleteSelection({ key: '', index: 0 })
-  }, [cwd, session.id])
-
-  useEffect(() => {
-    const nextCursor = pendingCursor.current
-    if (nextCursor === null) return
-    pendingCursor.current = null
-    composerInput.current?.focus()
-    composerInput.current?.setSelectionRange(nextCursor, nextCursor)
-    setCursor(nextCursor)
-  }, [prompt])
-
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
-
-  useEffect(() => {
-    draftChange.current?.({ text: prompt, attachments })
-  }, [attachments, prompt])
-
-  async function activateDraft() {
-    if (!draft) return session
-    return saveSession(session, project)
-  }
-
-  function providerPromptOverride(
-    submittedPrompt: string,
-    submittedAttachments: MessageAttachment[],
-  ): string | undefined {
-    const expanded = expandedComposerSubmission(
-      session.provider,
-      submittedPrompt.trim(),
-      availableCommands,
-    )
-    if (expanded === null) return undefined
-    return [
-      expanded,
-      submittedAttachments.map((attachment) => `@${attachment.mention}`).join(' '),
-    ].filter(Boolean).join(' ')
-  }
-
-  function executeLocalComposerCommand(submittedPrompt = prompt): boolean {
-    return executeResumeCommand(submittedPrompt)
-      || executeFastModeToggle(submittedPrompt)
-      || executeGoalCommand(submittedPrompt)
-  }
-
-  function clearComposerDraft() {
-    setPrompt('')
-    setCursor(0)
-    setDismissedAutocomplete(null)
-    setAutocompleteSelection({ key: '', index: 0 })
-  }
-
-  function executeResumeCommand(submittedPrompt: string): boolean {
-    if (!onResume || !isResumeSubmission(submittedPrompt)) return false
-    clearComposerDraft()
-    onResume()
-    return true
-  }
-
-  function executeFastModeToggle(submittedPrompt: string): boolean {
-    if (!isFastModeToggleSubmission(session.provider, submittedPrompt, availableCommands)) return false
-    const nextTier = toggledFastServiceTier(
-      session.service_tier,
-      selectedModel?.service_tiers ?? [],
-    )
-    if (!nextTier) return false
-    const enabled = nextTier !== 'default'
-    clearComposerDraft()
-    savePatch({ service_tier: nextTier })
-    toast.success(t(enabled ? 'commands.fast_enabled' : 'commands.fast_disabled'))
-    return true
-  }
-
-  function dispatchGoal(operation: GoalOperation) {
-    void sendGoalOperation(session, operation).catch((error) => toast.error(errorMessage(error)))
-  }
-
-  /** Codex's native `/goal` command, bridged to app-server without starting a
-   * turn. The runtime context starts the provider itself when none is live yet,
-   * so a goal can be set before the first message. */
-  function executeGoalCommand(submittedPrompt: string): boolean {
-    const command = parseGoalSubmission(session.provider, submittedPrompt, availableCommands)
-    if (!command) return false
-    const goal = session.thread_goal ?? null
-    switch (command.kind) {
-      case 'show':
-      case 'edit':
-        setGoalDialog({ prefill: null, replace: false })
-        break
-      case 'pause':
-        dispatchGoal({ kind: 'set', objective: null, status: 'paused', replace: false })
-        break
-      case 'resume':
-        dispatchGoal({ kind: 'set', objective: null, status: 'active', replace: false })
-        break
-      case 'clear':
-        dispatchGoal({ kind: 'clear' })
-        break
-      case 'set':
-        if (goal && goal.status !== 'complete' && goal.status !== 'budgetLimited') {
-          // Replacing unfinished work needs a look at what it replaces; the
-          // dialog carries the confirmation.
-          setGoalDialog({ prefill: command.objective, replace: true })
-        } else {
-          dispatchGoal({
-            kind: 'set',
-            objective: command.objective,
-            status: 'active',
-            replace: Boolean(goal),
-          })
-        }
-        break
-    }
-    clearComposerDraft()
-    return true
-  }
-
-  async function submit() {
-    if (submitting || (!prompt.trim() && attachments.length === 0)) return
-    if (executeLocalComposerCommand()) return
-    const submittedPrompt = prompt
-    const submittedAttachments = attachments
-    let cleared = false
-    setSubmitting(true)
-    try {
-      const target = await activateDraft()
-      const pending = sendPrompt(
-        target,
-        submittedPrompt,
-        submittedAttachments,
-        providerPromptOverride(submittedPrompt, submittedAttachments),
-      )
-      onComposerDraftSubmitted?.()
-      setPrompt('')
-      setCursor(0)
-      setDismissedAutocomplete(null)
-      setAttachments([])
-      cleared = true
-      if (draft) {
-        const optimistic = config
-          ? queryClient.getQueryData<AgentSession>(daemonKeys.session(config.address, target.id))
-          : undefined
-        onActivated?.(optimistic ?? target)
-      }
-      await pending
-    } catch (error) {
-      if (cleared && mounted.current) {
-        setPrompt((current) => current || submittedPrompt)
-        setAttachments((current) => current.length ? current : submittedAttachments)
-      }
-      toast.error(errorMessage(error))
-    } finally {
-      setSubmitting(false)
-    }
-  }
-
-  async function steer() {
-    if (!hasDraft || !canSteer) return
-    if (executeLocalComposerCommand()) return
-    const submittedPrompt = prompt
-    const submittedAttachments = attachments
-    let cleared = false
-    setSubmitting(true)
-    try {
-      const pending = steerPrompt(
-        session,
-        submittedPrompt,
-        submittedAttachments,
-        providerPromptOverride(submittedPrompt, submittedAttachments),
-      )
-      onComposerDraftSubmitted?.()
-      setPrompt('')
-      setCursor(0)
-      setDismissedAutocomplete(null)
-      setAttachments([])
-      cleared = true
-      await pending
-    } catch (error) {
-      if (cleared && mounted.current) {
-        setPrompt((current) => current || submittedPrompt)
-        setAttachments((current) => current.length ? current : submittedAttachments)
-      }
-      toast.error(errorMessage(error))
-    } finally {
-      setSubmitting(false)
-    }
-  }
-
-  async function addFiles(files: File[]) {
-    if (!client || !files.length) return
-    setUploading(true)
-    try {
-      const imported = await importFiles(client, files)
-      if (!mounted.current) return
-      setAttachments((current) => [...current, ...imported])
-    } catch (error) {
-      toast.error(errorMessage(error))
-    } finally {
-      setUploading(false)
-    }
-  }
-
-  async function addDaemonFile(path: string): Promise<boolean> {
-    if (!client) return false
-    if (attachments.some((attachment) => attachment.mention === path)) return true
-    setUploading(true)
-    try {
-      const imported = await importDaemonPathAttachment(client, path)
-      if (!mounted.current) return false
-      setAttachments((current) => current.some((attachment) => attachment.mention === imported.mention)
-        ? current
-        : [...current, imported])
-      return true
-    } catch (error) {
-      toast.error(errorMessage(error))
-      return false
-    } finally {
-      setUploading(false)
-    }
-  }
-
-  function savePatch(patch: Partial<AgentSession>) {
-    const next = { ...session, ...patch, updated_at: Math.floor(Date.now() / 1_000) }
-    if (config && next.model) {
-      const storage = browserComposerPreferenceStorage()
-      const preferences = rememberComposerSession(
-        readComposerPreferences(storage, config.address),
-        next,
-      )
-      writeComposerPreferences(storage, config.address, preferences)
-    }
-    if (draft) onDraftChange?.(next)
-    else void saveSession(next).catch((error) => toast.error(errorMessage(error)))
-  }
-
-  function acceptAutocomplete(index = autocompleteHighlight) {
-    if (!autocompleteTrigger) return
-    const row = autocompleteRows[index]
-    if (!row) return
-    const replacement = replaceComposerTrigger(prompt, autocompleteTrigger, row)
-    if (row.kind === 'command' && executeLocalComposerCommand(replacement.text)) return
-    pendingCursor.current = replacement.cursor
-    setPrompt(replacement.text)
-    setDismissedAutocomplete(null)
-    setAutocompleteSelection({ key: '', index: 0 })
-  }
-
-  function moveAutocomplete(direction: -1 | 1) {
-    if (!autocompleteKey || !autocompleteRows.length) return
-    const next = (autocompleteHighlight + direction + autocompleteRows.length)
-      % autocompleteRows.length
-    setAutocompleteSelection({ key: autocompleteKey, index: next })
-    autocompleteList.current?.scrollToIndex({ index: next, align: 'center' })
-  }
-
-  function keyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (autocompleteVisible && event.key === 'Escape') {
-      event.preventDefault()
-      setDismissedAutocomplete(autocompleteKey)
-      return
-    }
-    if (autocompleteOpen) {
-      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-        event.preventDefault()
-        moveAutocomplete(event.key === 'ArrowDown' ? 1 : -1)
-        return
-      }
-      if (
-        (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey)
-        || (event.key === 'Tab' && !event.shiftKey)
-      ) {
-        event.preventDefault()
-        acceptAutocomplete()
-        return
-      }
-    }
-    if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
-    event.preventDefault()
-    if ((event.metaKey || event.ctrlKey) && canSteer) void steer()
-    else void submit()
-  }
-
-  async function switchBranch(branch: string, create = false) {
-    if (!client || !config || !branch || branchPending) return
-    if (!create && workspace.kind === 'newWorktree') {
-      savePatch({ workspace: { kind: 'newWorktree', baseBranch: branch } })
-      return
-    }
-    setBranchPending(true)
-    try {
-      await checkoutWorkspaceBranch(client, cwd, branch, create)
-      await queryClient.invalidateQueries({
-        queryKey: daemonKeys.workspace(config.address, cwd),
-      })
-    } catch (error) {
-      toast.error(errorMessage(error))
-    } finally {
-      setBranchPending(false)
-    }
-  }
-
-  return (
-    <div className="shrink-0 px-3 pb-2 sm:px-5">
-      <div className="mx-auto w-full max-w-[720px]">
-        {permission && !userInput && (
-          <section className="mb-2 rounded-xl border border-[color:var(--warning)]/30 bg-card p-3 shadow-lg">
-            <div className="text-[13px] font-medium">{permission.title}</div>
-            {permission.detail && (
-              <p className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap text-xs leading-5 text-[var(--text-tertiary)]">
-                {permission.detail}
-              </p>
-            )}
-            <div className="mt-3 flex flex-wrap justify-end gap-2">
-              {permission.options.map((option) => (
-                <Button
-                  key={option.id}
-                  size="sm"
-                  variant={option.allow ? 'default' : 'outline'}
-                  onClick={() => {
-                    void respond(session.id, permission.requestId, option.id).catch((error) =>
-                      toast.error(errorMessage(error)),
-                    )
-                  }}
-                >
-                  {option.allow && <LauncherIcon name="check" />}
-                  {option.label}
-                </Button>
-              ))}
-            </div>
-          </section>
-        )}
-
-        {userInput && (
-          <UserInputPanel
-            input={userInput}
-            onSubmit={(answers) => respondUserInput(
-              session.id,
-              userInput.requestId,
-              answers,
-            )}
-          />
-        )}
-
-        <QueuedMessages
-          canSteer={Boolean(canSteer)}
-          session={session}
-          onEdit={(message) => {
-            setPrompt(message.display_content ?? message.content)
-            setAttachments(message.attachments ?? [])
-            void removeQueuedMessage(session.id, message.id).catch((error) =>
-              toast.error(errorMessage(error)),
-            )
-          }}
-          onRemove={(messageId) =>
-            void removeQueuedMessage(session.id, messageId).catch((error) =>
-              toast.error(errorMessage(error)),
-            )
-          }
-          onSteer={(message) => {
-            void removeQueuedMessage(session.id, message.id).catch((error) =>
-              toast.error(errorMessage(error)),
-            )
-            void steerPrompt(
-              session,
-              message.display_content ?? message.content,
-              message.attachments ?? [],
-              message.content,
-            ).catch((error) => toast.error(errorMessage(error)))
-          }}
-        />
-
-        <div className="relative">
-          {autocompleteVisible && (
-            <ComposerAutocomplete
-              highlight={autocompleteHighlight}
-              listRef={autocompleteList}
-              loading={autocompleteLoading && autocompleteRows.length === 0}
-              rows={autocompleteRows}
-              t={t}
-              onAccept={acceptAutocomplete}
-              onHighlight={(index) => {
-                if (autocompleteKey) {
-                  setAutocompleteSelection({ key: autocompleteKey, index })
-                }
-              }}
-            />
-          )}
-          <section
-            className="rounded-[13px] border bg-card p-2.5 focus-within:border-input"
-            onDragOver={(event) => {
-              event.preventDefault()
-              event.dataTransfer.dropEffect = 'copy'
-            }}
-            onDrop={(event) => {
-              event.preventDefault()
-              void addFiles([...event.dataTransfer.files])
-            }}
-          >
-          {attachments.length > 0 && (
-            <div className="flex flex-wrap gap-2 px-1 pb-2 pt-0.5">
-              {attachments.map((attachment, index) => (
-                <ComposerAttachmentTile
-                  attachment={attachment}
-                  key={attachment.blob_reference ?? `${attachment.mention}-${index}`}
-                  t={t}
-                  onRemove={() => setAttachments((current) => current.filter((_, item) => item !== index))}
-                />
-              ))}
-            </div>
-          )}
-            <Textarea
-              aria-controls={autocompleteVisible ? 'composer-autocomplete' : undefined}
-              aria-expanded={autocompleteVisible}
-              aria-label={t('composer.message')}
-              aria-activedescendant={autocompleteOpen
-                ? `composer-autocomplete-${autocompleteHighlight}`
-                : undefined}
-              aria-autocomplete="list"
-              className="max-h-48 min-h-[46px] resize-none border-0 bg-transparent px-1 pb-1 pt-0 text-[14px] leading-5 shadow-none focus-visible:ring-0"
-              placeholder={t(busy ? 'composer.queue_placeholder' : 'composer.prompt_placeholder')}
-              ref={composerInput}
-              role="combobox"
-              value={prompt}
-              onBlur={() => setInputFocused(false)}
-              onChange={(event) => {
-                setPrompt(event.target.value)
-                setCursor(event.target.selectionStart)
-              }}
-              onClick={(event) => setCursor(event.currentTarget.selectionStart)}
-              onFocus={() => setInputFocused(true)}
-              onKeyDown={keyDown}
-              onSelect={(event) => setCursor(event.currentTarget.selectionStart)}
-            />
-          <div
-            className="mt-2 flex min-w-0 items-center gap-1 pb-px text-[11.5px] leading-[14px]"
-            onMouseDown={preserveComposerFocusOnMouseDown}
-          >
-            <ModelPicker
-              currentProbe={probe.data}
-              openSignal={modelPickerSignal}
-              onOpenSignalHandled={onModelPickerSignalHandled}
-              returnFocus={composerInput}
-              session={session}
-              onChange={(provider, model) => {
-                const preferences = config
-                  ? readComposerPreferences(browserComposerPreferenceStorage(), config.address)
-                  : null
-                const remembered = preferences
-                  ? rememberedModelTraits(preferences, provider, model.id)
-                  : undefined
-                savePatch({
-                  provider,
-                  model: model.id,
-                  reasoning_effort: remembered?.reasoningEffort
-                    ?? model.default_reasoning_effort
-                    ?? null,
-                  service_tier: remembered?.serviceTier
-                    ?? model.default_service_tier
-                    ?? null,
-                  agent_preset: provider === session.provider ? session.agent_preset : null,
-                })
-              }}
-            />
-            {selectedModel && (
-              <ModelTraitsControl
-                model={selectedModel}
-                returnFocus={composerInput}
-                session={session}
-                onPatch={savePatch}
-              />
-            )}
-            <AgentPresetControl
-              probe={probe.data}
-              returnFocus={composerInput}
-              session={session}
-              onPatch={savePatch}
-            />
-            <AccessControl returnFocus={composerInput} session={session} onPatch={savePatch} />
-            <GoalControl
-              busy={busy}
-              session={session}
-              onOpen={() => setGoalDialog({ prefill: null, replace: false })}
-            />
-            <div className="flex-1" />
-            <div className="flex items-center gap-2">
-              {busy && (
-                <Button
-                  aria-label={t(escapeStopArmed ? 'composer.stop_confirm' : 'composer.stop')}
-                  className="rounded-full"
-                  size="icon-sm"
-                  variant="secondary"
-                  onClick={stopTurn}
-                >
-                  {escapeStopArmed
-                    ? <span className="text-[10px] font-semibold">Esc</span>
-                    : <LauncherIcon className="size-[18px]" name="stopFilled" />}
-                </Button>
-              )}
-              <Button
-                aria-expanded={filePickerOpen}
-                aria-haspopup="dialog"
-                aria-label={t('composer.attach_daemon')}
-                className="size-6 rounded-md text-[var(--text-secondary)]"
-                disabled={!client || uploading}
-                size="icon-sm"
-                title={t('composer.attach_daemon_title')}
-                type="button"
-                variant="ghost"
-                onClick={() => setFilePickerOpen(true)}
-              >
-                <LauncherIcon className="size-[14px]" name="paperclip" />
-              </Button>
-              {busy ? (
-                hasDraft && (
-                  <Button
-                    aria-label={t('composer.queue_followup')}
-                    className="rounded-full"
-                    disabled={submitting || uploading}
-                    size="icon-sm"
-                    onClick={() => void submit()}
-                  >
-                    <LauncherIcon name="arrowUp" />
-                  </Button>
-                )
-              ) : (
-                <Button
-                  aria-label={t('common.send')}
-                  className="rounded-full"
-                  disabled={submitting || uploading || !hasDraft}
-                  size="icon-sm"
-                  onClick={() => void submit()}
-                >
-                  <LauncherIcon name="arrowUp" />
-                </Button>
-              )}
-            </div>
-            </div>
-          </section>
-        </div>
-
-        {filePickerOpen && (
-          <DaemonFilePicker
-            root={cwd}
-            returnFocus={composerInput}
-            workspaceLabel={projectName}
-            onClose={() => setFilePickerOpen(false)}
-            onSelect={addDaemonFile}
-          />
-        )}
-        <GoalDialog
-          open={goalDialog !== null}
-          prefill={goalDialog?.prefill ?? null}
-          replace={goalDialog?.replace ?? false}
-          returnFocus={composerInput}
-          session={session}
-          onClear={() => dispatchGoal({ kind: 'clear' })}
-          onOpenChange={(open) => {
-            if (!open) setGoalDialog(null)
-          }}
-          onSetStatus={(status: ThreadGoalStatus) => dispatchGoal({
-            kind: 'set',
-            objective: null,
-            status,
-            replace: false,
-          })}
-          onSubmit={(objective, status, replace) => dispatchGoal({
-            kind: 'set',
-            objective,
-            status,
-            replace,
-          })}
-        />
-
-        <div
-          className="flex h-8 min-w-0 items-center gap-1 px-2 text-[11px] text-[var(--text-tertiary)]"
-          onMouseDown={preserveComposerFocusOnMouseDown}
-        >
-          <ControlMenu
-            caret={false}
-            disabled={busy || sessionHasStarted(session)}
-            icon="folder"
-            items={[
-              ...projectChoices
-                .filter((item) => item.name !== 'No project')
-                .map((item) => ({
-                  id: item.id,
-                  label: item.name,
-                  selected: item.id === session.project_id,
-                  onSelect: () => savePatch({ project_id: item.id, workspace: { kind: 'local' } }),
-                })),
-              ...(onAddProject ? [{
-                id: 'new-project',
-                label: t('project.new_project'),
-                icon: 'folderNew' as const,
-                onSelect: onAddProject,
-              }] : []),
-              ...(onProjectless ? [{
-                id: 'projectless',
-                label: t('project.no_project'),
-                icon: 'x' as const,
-                selected: projectless,
-                onSelect: projectless ? () => {} : onProjectless,
-              }] : []),
-            ]}
-            label={projectless ? t('project.choose_project') : projectName}
-            menuClassName="w-56"
-            returnFocus={composerInput}
-            triggerClassName="h-6 max-w-36 px-1.5 text-[11px]"
-          />
-          <ControlMenu
-            caret={false}
-            disabled={busy || sessionHasStarted(session)}
-            icon={workspaceLocal ? 'laptop' : 'fork'}
-            items={[
-              { id: 'local', section: t('workspace.work_in'), label: t('workspace.local'), icon: 'laptop', selected: workspaceLocal, onSelect: () => savePatch({ workspace: { kind: 'local' } }) },
-              { id: 'newWorktree', section: t('workspace.work_in'), label: t('workspace.new_worktree'), icon: 'fork', disabled: projectless, selected: !workspaceLocal, onSelect: () => savePatch({ workspace: { kind: 'newWorktree' } }) },
-            ]}
-            label={workspaceLabel}
-            returnFocus={composerInput}
-            triggerClassName="h-6 max-w-32 px-1.5 text-[11px]"
-          />
-          {!projectless && branches.data && (
-            <BranchPicker
-              disabled={busy || branchPending}
-              pending={branchPending}
-              returnFocus={composerInput}
-              snapshot={branches.data}
-              workspace={workspace}
-              onCreate={(branch) => void switchBranch(branch, true)}
-              onRefresh={() => void branches.refetch()}
-              onSelect={(branch) => void switchBranch(branch)}
-            />
-          )}
-          <div className="flex-1" />
-          {runtime?.starting && <span>{t('composer.starting_agent')}</span>}
-          <UsageMeter
-            openSignal={usagePanelSignal}
-            providerVersion={probe.data?.version ?? null}
-            returnFocus={composerInput}
-            session={session}
-            onOpenSignalHandled={onUsagePanelSignalHandled}
-          />
-        </div>
-      </div>
-    </div>
-  )
-}
-
-function UserInputPanel({
-  input,
+  onModelPickerOpenChange,
+  onUsageOpenChange,
   onSubmit,
-}: {
-  input: PendingUserInput
-  onSubmit: (answers: Array<{ questionId: string; answers: string[] }>) => Promise<void>
-}) {
+  onSteer,
+  onCancel,
+  onRemoveQueued,
+  onUpdateSession,
+  onSelectProject,
+  onAddProject,
+  onCreateProjectless,
+  onGoalOperation,
+  onRespondPermission,
+  onRespondUserInput,
+  onOpenResumePicker,
+  onLocalSlashCommand,
+}: ComposerProps) {
   const { t } = useI18n()
-  const [questionIndex, setQuestionIndex] = useState(0)
-  const [selections, setSelections] = useState<Record<string, string[]>>({})
-  const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({})
+  const { client } = useDaemon()
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const [dragOver, setDragOver] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [escapeArm, setEscapeArm] = useState<EscapeStopArm | null>(null)
+  const [goalDialogOpen, setGoalDialogOpen] = useState(false)
+  const [daemonPickerOpen, setDaemonPickerOpen] = useState(false)
+  const [previewImage, setPreviewImage] = useState<{ src: string; alt: string } | null>(null)
+  const [acState, setAcState] = useState<{ key: string; index: number }>({ key: '', index: 0 })
+  const [cursorPos, setCursorPos] = useState(0)
+  const [historyIndex, setHistoryIndex] = useState<number | null>(null)
+  const [projectSearch, setProjectSearch] = useState('')
+  const [projectPopoverOpen, setProjectPopoverOpen] = useState(false)
+  const [branchSearch, setBranchSearch] = useState('')
+  const [branchPopoverOpen, setBranchPopoverOpen] = useState(false)
+  const [switchingBranch, setSwitchingBranch] = useState(false)
 
+  const branchesQuery = useWorkspaceBranches(cwd)
+  const filesQuery = useComposerFiles(draftText.includes('@') ? cwd : undefined)
+  const commandsQuery = useComposerCommands(
+    session.provider,
+    draftText.startsWith('/') ? cwd : undefined,
+  )
+
+  const userHistory = useMemo(
+    () => [
+      ...(session.queued_messages ?? [])
+        .map((m) => (m.display_content ?? m.content).trim())
+        .filter(Boolean)
+        .reverse(),
+      ...session.messages
+        .filter((m) => m.role === 'user')
+        .map((m) => (m.display_content ?? m.content).trim())
+        .filter(Boolean)
+        .reverse(),
+    ],
+    [session.messages, session.queued_messages],
+  )
+  const historySavedDraftRef = useRef('')
+  const [acDismissedKey, setAcDismissedKey] = useState<string | null>(null)
+
+  // Auto-resize textarea height
   useEffect(() => {
-    setQuestionIndex(0)
-    setSelections({})
-    setCustomAnswers({})
-    setSubmitting(false)
-  }, [input.requestId])
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(200, Math.max(38, el.scrollHeight))}px`
+  }, [draftText, textareaRef])
 
-  const question = input.questions[questionIndex]
-  if (!question) return null
-  const selected = selections[question.id] ?? []
-  const custom = customAnswers[question.id] ?? ''
-  const canContinue = Boolean(custom.trim() || selected.length)
-  const last = questionIndex + 1 === input.questions.length
+  // Clear armed double-Escape after 3s
+  useEffect(() => {
+    if (!escapeArm) return
+    const timer = window.setTimeout(() => setEscapeArm(null), 3_100)
+    return () => window.clearTimeout(timer)
+  }, [escapeArm])
 
-  function select(label: string) {
-    setCustomAnswers((current) => ({ ...current, [question.id]: '' }))
-    setSelections((current) => {
-      const previous = current[question.id] ?? []
-      return {
-        ...current,
-        [question.id]: question.multiSelect
-          ? previous.includes(label)
-            ? previous.filter((answer) => answer !== label)
-            : [...previous, label]
-          : [label],
-      }
+  const acTrigger = useMemo(
+    () => detectComposerTrigger(draftText, cursorPos),
+    [draftText, cursorPos],
+  )
+
+  const mergedCommands = useMemo(
+    () => mergeComposerCommands(commandsQuery.data ?? [], session.available_commands ?? []),
+    [commandsQuery.data, session.available_commands],
+  )
+
+  const acKey = acTrigger ? `${acTrigger.kind}:${acTrigger.start}:${acTrigger.query}` : ''
+  const acItems = useMemo<ComposerAutocompleteRow[]>(() => {
+    if (!acTrigger || acDismissedKey === acKey) return []
+    const files: FileEntry[] = filesQuery.data ?? []
+    return composerAutocompleteRows(acTrigger, mergedCommands, files).slice(0, 30)
+  }, [acTrigger, acDismissedKey, acKey, filesQuery.data, mergedCommands])
+
+  const acIndex = acState.key === acKey ? acState.index : 0
+  const setAcIndex = (updater: number | ((prev: number) => number)) =>
+    setAcState((prev) => {
+      const current = prev.key === acKey ? prev.index : 0
+      const next = typeof updater === 'function' ? updater(current) : updater
+      return { key: acKey, index: next }
+    })
+
+  const activeProbe = probes[session.provider]
+  const activeModel = useMemo(() => {
+    const defaultModel = activeProbe?.models.find((m) => m.is_default)
+    return session.model
+      ? (activeProbe?.models.find((m) => m.id === session.model) ?? defaultModel ?? null)
+      : (defaultModel ?? null)
+  }, [activeProbe, session.model])
+
+  const providerLocked = session.messages.length > 0 || session.turns.length > 0
+  const hasDraft = Boolean(draftText.trim() || draftAttachments.length > 0)
+
+  function applyAutocomplete(item: ComposerAutocompleteRow) {
+    if (!acTrigger) return
+    const next = replaceComposerTrigger(draftText, acTrigger, item)
+    onDraftChange(next.text, draftAttachments)
+    setCursorPos(next.cursor)
+    window.requestAnimationFrame(() => {
+      textareaRef.current?.focus()
+      textareaRef.current?.setSelectionRange(next.cursor, next.cursor)
     })
   }
 
-  function setCustom(value: string) {
-    setCustomAnswers((current) => ({ ...current, [question.id]: value }))
-    if (value.trim()) {
-      setSelections((current) => ({ ...current, [question.id]: [] }))
+  async function handleFilesUpload(fileList: FileList | File[]) {
+    if (!client) return
+    const files = Array.from(fileList)
+    if (!files.length) return
+    try {
+      const uploaded = await importFiles(client, files)
+      onDraftChange(draftText, [...draftAttachments, ...uploaded])
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : String(cause))
     }
   }
 
-  async function advance() {
-    if (!canContinue || submitting) return
-    if (!last) {
-      setQuestionIndex((current) => current + 1)
+  function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    const files = Array.from(event.clipboardData.files ?? [])
+    if (files.length > 0) {
+      event.preventDefault()
+      void handleFilesUpload(files)
+    }
+  }
+
+  function handleDrop(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault()
+    setDragOver(false)
+    if (event.dataTransfer.files?.length) {
+      void handleFilesUpload(event.dataTransfer.files)
+    }
+  }
+
+  async function triggerSend(mode: 'send' | 'steer' = 'send') {
+    const trimmed = draftText.trim()
+    if (mode === 'steer' && !trimmed && draftAttachments.length === 0 && isRunning && supportsSteer) {
+      const oldest = (session.queued_messages ?? [])[0]
+      if (oldest) {
+        void onRemoveQueued(oldest.id)
+        await onSteer(
+          oldest.display_content ?? oldest.content,
+          oldest.attachments ?? [],
+          oldest.content,
+        )
+      }
       return
     }
-    setSubmitting(true)
-    try {
-      await onSubmit(input.questions.map((item) => {
-        const custom = customAnswers[item.id]?.trim()
-        return {
-          questionId: item.id,
-          answers: custom ? [custom] : selections[item.id] ?? [],
+    if ((!trimmed && draftAttachments.length === 0) || submitting) return
+
+    // Local slash commands matching desktop behavior
+    if (trimmed === '/resume') {
+      onDraftChange('', draftAttachments)
+      onOpenResumePicker()
+      return
+    }
+
+    const goalCmd = parseGoalSubmission(session.provider, trimmed, mergedCommands)
+    if (goalCmd) {
+      onDraftChange('', draftAttachments)
+      if (goalCmd.kind === 'show' || goalCmd.kind === 'edit') {
+        setGoalDialogOpen(true)
+      } else if (goalCmd.kind === 'clear') {
+        await onGoalOperation({ kind: 'clear' })
+      } else if (goalCmd.kind === 'pause') {
+        if (session.thread_goal) {
+          await onGoalOperation({ kind: 'set', objective: null, status: 'paused', replace: false })
         }
-      }))
-    } catch (error) {
-      toast.error(errorMessage(error))
+      } else if (goalCmd.kind === 'resume') {
+        if (session.thread_goal) {
+          await onGoalOperation({ kind: 'set', objective: null, status: 'active', replace: false })
+        }
+      } else if (goalCmd.kind === 'set') {
+        if (
+          session.thread_goal &&
+          session.thread_goal.status !== 'complete' &&
+          session.thread_goal.status !== 'budgetLimited'
+        ) {
+          setGoalDialogOpen(true)
+        } else {
+          await onGoalOperation({
+            kind: 'set',
+            objective: goalCmd.objective,
+            status: 'active',
+            replace: Boolean(session.thread_goal),
+          })
+        }
+      }
+      return
+    }
+
+    if (isFastModeToggleSubmission(session.provider, trimmed, mergedCommands)) {
+      onDraftChange('', draftAttachments)
+      const nextTier = toggledFastServiceTier(
+        session.service_tier,
+        activeModel?.service_tiers ?? [],
+      )
+      if (!nextTier) {
+        toast(t('commands.fast_unavailable'))
+        return
+      }
+      onUpdateSession({ service_tier: nextTier })
+      toast(nextTier !== 'default' ? t('commands.fast_enabled') : t('commands.fast_disabled'))
+      return
+    }
+
+    if (trimmed.startsWith('/') && onLocalSlashCommand) {
+      const split = trimmed.slice(1).match(/^(\S+)(?:\s+([\s\S]*))?$/u)
+      if (split && onLocalSlashCommand(split[1]!.toLowerCase(), (split[2] ?? '').trim())) {
+        onDraftChange('', draftAttachments)
+        return
+      }
+    }
+
+    const expanded = expandedComposerSubmission(session.provider, trimmed, mergedCommands)
+    const providerPromptOverride =
+      expanded !== null
+        ? [
+            expanded,
+            draftAttachments.map((attachment) => `@${attachment.mention}`).join(' '),
+          ]
+            .filter(Boolean)
+            .join(' ')
+        : undefined
+
+    setSubmitting(true)
+    const attachmentsToSend = draftAttachments
+    onDraftChange('', [])
+    setHistoryIndex(null)
+    try {
+      if (mode === 'steer' && isRunning && supportsSteer) {
+        await onSteer(draftText, attachmentsToSend, providerPromptOverride)
+      } else {
+        await onSubmit(draftText, attachmentsToSend, providerPromptOverride)
+      }
+    } catch (cause) {
+      onDraftChange(draftText, attachmentsToSend)
+      toast.error(cause instanceof Error ? cause.message : String(cause))
+    } finally {
       setSubmitting(false)
     }
   }
 
-  return (
-    <section className="mb-2 w-full rounded-[13px] border bg-card px-3.5 pb-2.5 pt-3">
-      <div className="flex items-center gap-2">
-        <div className="text-[11px] font-semibold text-[var(--text-tertiary)]">
-          {question.header}
-        </div>
-        {input.questions.length > 1 && (
-          <div className="flex h-[18px] items-center rounded-[5px] bg-muted/50 px-1.5 text-[10px] font-medium tabular-nums text-[var(--text-tertiary)]">
-            {t('user_input.progress', {
-              current: questionIndex + 1,
-              total: input.questions.length,
-            })}
-          </div>
-        )}
-      </div>
-      <p className="mt-1.5 whitespace-pre-wrap text-[13px] font-medium leading-[18px]">
-        {question.question}
-      </p>
-      {!!question.options.length && (
-        <div className="mt-2.5 grid gap-1" role={question.multiSelect ? 'group' : 'radiogroup'}>
-          {question.options.map((option) => {
-            const checked = selected.includes(option.label)
-            return (
-              <button
-                aria-checked={checked}
-                className={cn(
-                  'flex min-h-9 w-full items-center gap-2 rounded-lg border border-transparent bg-muted/40 px-2.5 py-1.5 text-left outline-none transition-colors hover:border-border hover:bg-muted/60 focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring/30',
-                  checked && 'border-primary/35 bg-primary/[0.08]',
-                )}
-                key={option.label}
-                role={question.multiSelect ? 'checkbox' : 'radio'}
-                type="button"
-                onClick={() => select(option.label)}
-              >
-                <span className="min-w-0 flex-1">
-                  <span className="block text-[12px] font-medium">{option.label}</span>
-                  {option.description && option.description !== option.label && (
-                    <span className="mt-0.5 block text-[10.5px] leading-[15px] text-[var(--text-tertiary)]">
-                      {option.description}
-                    </span>
-                  )}
-                </span>
-                {checked && <LauncherIcon className="size-3 shrink-0 text-primary" name="check" />}
-              </button>
-            )
-          })}
-        </div>
-      )}
-      <div
-        className={cn(
-          'mt-1 flex h-[34px] items-center gap-2 rounded-lg border border-transparent bg-muted/40 px-2.5 focus-within:border-ring',
-          custom.trim() && 'border-primary/35 bg-primary/[0.06]',
-        )}
-      >
-        <LauncherIcon
-          className={cn('size-3 shrink-0 text-[var(--text-ghost)]', custom.trim() && 'text-primary')}
-          name="pencil"
-        />
-        <input
-          className="min-w-0 flex-1 bg-transparent text-[12px] outline-none placeholder:text-[var(--text-ghost)]"
-          placeholder={t('user_input.other_placeholder')}
-          value={custom}
-          onChange={(event) => setCustom(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
-              event.preventDefault()
-              void advance()
-            }
-          }}
-        />
-      </div>
-      <div className="mt-2 flex items-center gap-2">
-        {questionIndex > 0 && (
-          <Button
-            className="h-7 px-2 text-[11px]"
-            size="sm"
-            variant="ghost"
-            onClick={() => setQuestionIndex((value) => value - 1)}
-          >
-            {t('user_input.back')}
-          </Button>
-        )}
-        <div className="flex-1" />
-        <Button
-          className="h-7 px-2.5 text-[11px]"
-          disabled={!canContinue || submitting}
-          size="sm"
-          onClick={() => void advance()}
-        >
-          {last ? t('user_input.submit') : t('user_input.next')}
-        </Button>
-      </div>
-    </section>
-  )
-}
+  function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (acItems.length > 0) {
+      if (event.key === 'ArrowDown' || (event.ctrlKey && event.key.toLowerCase() === 'n')) {
+        event.preventDefault()
+        setAcIndex((i) => (i + 1) % acItems.length)
+        return
+      }
+      if (event.key === 'ArrowUp' || (event.ctrlKey && event.key.toLowerCase() === 'p')) {
+        event.preventDefault()
+        setAcIndex((i) => (i - 1 + acItems.length) % acItems.length)
+        return
+      }
+      if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey)) {
+        event.preventDefault()
+        applyAutocomplete(acItems[acIndex]!)
+        return
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setAcDismissedKey(acKey)
+        return
+      }
+    }
 
-function ComposerAutocomplete({
-  rows,
-  highlight,
-  listRef,
-  loading,
-  t,
-  onAccept,
-  onHighlight,
-}: {
-  rows: ComposerAutocompleteRow[]
-  highlight: number
-  listRef: RefObject<VirtuosoHandle | null>
-  loading: boolean
-  t: Translator
-  onAccept: (index: number) => void
-  onHighlight: (index: number) => void
-}) {
-  return (
-    <div
-      aria-label={t('composer.suggestions')}
-      aria-live={loading ? 'polite' : undefined}
-      className="launcher-popover-surface absolute bottom-[calc(100%+6px)] left-0 z-[70] w-full overflow-hidden rounded-[11px] p-1"
-      id="composer-autocomplete"
-      role={loading ? 'status' : 'listbox'}
-      style={{ height: loading ? 38 : Math.min(302, rows.length * 30 + 8) }}
-    >
-      {loading
-        ? (
-            <div className="flex h-[30px] items-center gap-2 px-2 text-[12px] text-[var(--text-tertiary)]">
-              <LauncherIcon className="size-3 motion-safe:animate-spin" name="loaderCircle" />
-              {t('composer.loading_suggestions')}
-            </div>
-          )
-        : (
-            <Virtuoso
-              className="size-full outline-none"
-              computeItemKey={(_, row) => row.kind === 'command'
-                ? `command:${row.command.scope}:${row.command.name}`
-                : `file:${row.file.path}`}
-              data={rows}
-              fixedItemHeight={30}
-              increaseViewportBy={90}
-              ref={listRef}
-              itemContent={(index, row) => (
-                <button
-                  aria-selected={highlight === index}
-                  className={cn(
-                    'flex h-[30px] w-full items-center gap-2 rounded-md px-2 text-left outline-none',
-                    highlight === index ? 'bg-accent' : 'hover:bg-accent/70',
-                  )}
-                  id={`composer-autocomplete-${index}`}
-                  role="option"
-                  tabIndex={-1}
-                  type="button"
-                  onMouseDown={(event) => {
-                    event.preventDefault()
-                    onAccept(index)
-                  }}
-                  onMouseEnter={() => onHighlight(index)}
-                >
-                  <AutocompleteRowContents row={row} />
-                </button>
-              )}
-            />
-          )}
-    </div>
-  )
-}
-
-function AutocompleteRowContents({ row }: { row: ComposerAutocompleteRow }) {
-  if (row.kind === 'command') {
-    const { command } = row
-    return (
-      <>
-        {command.scope === 'Skill'
-          ? <LauncherIcon className="size-3 text-[var(--text-tertiary)]" name="sparkle" />
-          : <LauncherIcon className="size-3 text-[var(--text-tertiary)]" name="command" />}
-        <span className="max-w-[260px] shrink-0 truncate text-[12px] font-medium">
-          /{command.name}
-        </span>
-        {command.argument_hint && (
-          <span className="shrink-0 text-[11px] text-[var(--text-ghost)]">
-            {command.argument_hint}
-          </span>
-        )}
-        <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--text-tertiary)]">
-          {command.description}
-        </span>
-        <span className="flex h-4 shrink-0 items-center rounded border px-1.5 text-[9px] font-semibold text-[var(--text-tertiary)]">
-          {command.scope === 'Launcher' ? 'launcher' : command.scope}
-        </span>
-      </>
-    )
-  }
-
-  const trimmedLength = row.file.path.replace(/\/+$/u, '').length
-  const nameStart = row.file.path.lastIndexOf('/', Math.max(0, trimmedLength - 1)) + 1
-  const name = row.file.path.slice(nameStart)
-  const parent = row.file.path.slice(0, Math.max(0, nameStart - 1))
-  return (
-    <>
-      {row.file.is_dir
-        ? <LauncherIcon className="size-[13px] text-[var(--text-tertiary)]" name="folder" />
-        : <FileTypeIcon className="size-[13px]" path={row.file.path} />}
-      <span className="max-w-[300px] shrink-0 truncate text-[12px]">{name}</span>
-      {parent && (
-        <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--text-ghost)]">
-          {parent}
-        </span>
-      )}
-    </>
-  )
-}
-
-function ComposerAttachmentTile({
-  attachment,
-  onRemove,
-  t,
-}: {
-  attachment: MessageAttachment
-  onRemove: () => void
-  t: Translator
-}) {
-  const { client, config, phase } = useDaemon()
-  const [source, setSource] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (!attachment.is_image || phase !== 'connected' || !client || !config) {
-      setSource(null)
+    if (event.key === 'Escape' && isRunning) {
+      event.preventDefault()
+      const decision = pressEscapeStop(escapeArm, session.id, Date.now())
+      if (decision.type === 'stop') {
+        setEscapeArm(null)
+        void onCancel()
+      } else {
+        setEscapeArm(decision.arm)
+      }
       return
     }
-    let active = true
-    void readAttachmentImage(client, attachment)
-      .then((value) => active && setSource(value))
-      .catch(() => active && setSource(null))
-    return () => { active = false }
-  }, [attachment.blob_reference, attachment.is_image, attachment.name, attachment.path, client, config?.address, phase])
 
-  const contents = attachment.is_image && source ? (
-    <PreviewableImage
-      buttonClassName="size-full"
-      imageClassName="size-full object-cover"
-      name={attachment.name}
-      source={source}
-    />
-  ) : (
-    <div className="flex size-full flex-col items-center justify-center gap-[5px] px-[5px]">
-      {attachment.is_dir
-        ? <LauncherIcon className="size-4 text-[var(--text-tertiary)]" name="folder" />
-        : <FileTypeIcon className="size-4" path={attachment.mention || attachment.name} />}
-      {!attachment.is_image && (
-        <span className="w-full truncate text-center text-[8.5px] text-[var(--text-tertiary)]">
-          {attachment.name}
-        </span>
-      )}
-    </div>
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault()
+      const wantSteer = (event.metaKey || event.ctrlKey) && isRunning && supportsSteer
+      void triggerSend(wantSteer ? 'steer' : 'send')
+      return
+    }
+
+    // Prompt history recall on Up/Down when empty or already navigating history
+    const atStart = (event.currentTarget.selectionStart ?? 0) === 0 && (event.currentTarget.selectionEnd ?? 0) === 0
+    const atEnd =
+      (event.currentTarget.selectionStart ?? 0) === draftText.length &&
+      (event.currentTarget.selectionEnd ?? 0) === draftText.length
+    if (
+      event.key === 'ArrowUp' &&
+      userHistory.length > 0 &&
+      (historyIndex !== null ? atStart || atEnd : !draftText)
+    ) {
+      event.preventDefault()
+      if (historyIndex === null) {
+        historySavedDraftRef.current = draftText
+      }
+      const nextIdx = historyIndex === null ? 0 : Math.min(userHistory.length - 1, historyIndex + 1)
+      setHistoryIndex(nextIdx)
+      onDraftChange(userHistory[nextIdx]!, draftAttachments)
+    } else if (event.key === 'ArrowDown' && historyIndex !== null && (atStart || atEnd)) {
+      event.preventDefault()
+      if (historyIndex === 0) {
+        setHistoryIndex(null)
+        onDraftChange(historySavedDraftRef.current, draftAttachments)
+      } else {
+        const nextIdx = historyIndex - 1
+        setHistoryIndex(nextIdx)
+        onDraftChange(userHistory[nextIdx]!, draftAttachments)
+      }
+    }
+  }
+
+  const traitsSections = useMemo<ActionMenuSection[]>(() => {
+    const sections: ActionMenuSection[] = []
+    const efforts = activeModel?.reasoning_efforts ?? []
+    if (efforts.length > 0) {
+      sections.push({
+        id: 'reasoning',
+        label: t('composer.reasoning'),
+        items: efforts.map((effort) => ({
+          id: `effort:${effort.id}`,
+          label: effort.label,
+          selected:
+            (session.reasoning_effort ?? activeModel?.default_reasoning_effort) === effort.id,
+          onSelect: () => onUpdateSession({ reasoning_effort: effort.id }),
+        })),
+      })
+    }
+    const tiers = activeModel?.service_tiers ?? []
+    if (tiers.length > 0) {
+      const hasDefault = tiers.some((tier) => tier.id === 'default')
+      const allTiers = hasDefault
+        ? tiers
+        : [{ id: 'default', label: t('common.default'), description: null }, ...tiers]
+      sections.push({
+        id: 'tier',
+        label: t('composer.service_tier'),
+        items: allTiers.map((tier) => ({
+          id: `tier:${tier.id}`,
+          label: tier.label,
+          icon: tier.id === 'fast' ? 'zap' : undefined,
+          selected: (session.service_tier ?? 'default') === tier.id,
+          onSelect: () => onUpdateSession({ service_tier: tier.id }),
+        })),
+      })
+    }
+    const windows = activeModel?.context_windows ?? []
+    if (windows.length > 0) {
+      sections.push({
+        id: 'window',
+        label: t('composer.context_window'),
+        items: windows.map((w) => ({
+          id: `window:${w.id}`,
+          label: w.label,
+          selected:
+            (session.context_window ?? activeModel?.default_context_window) === w.id,
+          onSelect: () => onUpdateSession({ context_window: w.id }),
+        })),
+      })
+    }
+    return sections
+  }, [activeModel, session.reasoning_effort, session.service_tier, session.context_window, onUpdateSession, t])
+
+  const accessSections = useMemo<ActionMenuSection[]>(
+    () => [
+      {
+        id: 'access',
+        items: RUNTIME_MODES.map((m) => ({
+          id: m.value,
+          label: t(m.labelKey),
+          description: t(m.descKey),
+          icon: m.icon,
+          selected: session.runtime_mode === m.value,
+          onSelect: () => onUpdateSession({ runtime_mode: m.value }),
+        })),
+      },
+    ],
+    [session.runtime_mode, onUpdateSession, t],
   )
 
+  const currentAccessMeta =
+    RUNTIME_MODES.find((m) => m.value === session.runtime_mode) ?? RUNTIME_MODES[3]
+
+  const projectOptions = useMemo(() => {
+    const list = selectableProjects(projects, project)
+    const q = projectSearch.trim().toLowerCase()
+    if (!q) return list
+    return list.filter((p) => p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q))
+  }, [projects, project, projectSearch])
+
+  const rawBranches = branchesQuery.data?.branches
+  const isPlannedNewWorktree = session.workspace?.kind === 'newWorktree'
+  const currentBranch =
+    session.workspace?.kind === 'worktree'
+      ? session.workspace.branch
+      : session.workspace?.kind === 'newWorktree'
+        ? (session.workspace.baseBranch ?? branchesQuery.data?.current ?? null)
+        : (branchesQuery.data?.current ?? null)
+
+  const filteredBranches = useMemo(() => {
+    const list = rawBranches ?? []
+    const q = branchSearch.trim().toLowerCase()
+    if (!q) return list
+    return list.filter((b) => b.name.toLowerCase().includes(q))
+  }, [rawBranches, branchSearch])
+
+  const queuedMessages = session.queued_messages ?? []
+  const isStopArmed = Boolean(escapeArm && escapeArm.target === session.id)
+
+  async function handleCheckoutBranch(name: string, create = false) {
+    if (isPlannedNewWorktree) {
+      onUpdateSession({ workspace: { kind: 'newWorktree', baseBranch: name } })
+      setBranchPopoverOpen(false)
+      setBranchSearch('')
+      return
+    }
+    if (!client || switchingBranch || isRunning) return
+    setSwitchingBranch(true)
+    try {
+      await checkoutWorkspaceBranch(client, cwd, name, create)
+      await branchesQuery.refetch()
+      setBranchPopoverOpen(false)
+      setBranchSearch('')
+      toast.success(create ? `Created branch ${name}` : `Switched to ${name}`)
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setSwitchingBranch(false)
+    }
+  }
+
   return (
-    <div
-      className="relative size-16 overflow-hidden rounded-lg border bg-[var(--inset)] outline-none focus-within:border-ring"
-      title={`@${attachment.mention}`}
-    >
-      {contents}
+    <div {...stylex.props(styles.outer)}>
+      <div {...stylex.props(styles.column)}>
+        {permission ? (
+          <div {...stylex.props(styles.approvalCard)} role="alertdialog" aria-label={permission.title}>
+            <div {...stylex.props(styles.approvalHead)}>
+              <span {...stylex.props(styles.approvalTitle)}>
+                <LauncherIcon name="alert" size="sm" />
+                <span>{permission.title}</span>
+              </span>
+            </div>
+            {permission.detail ? (
+              <pre {...stylex.props(styles.approvalDetail)}>{permission.detail}</pre>
+            ) : null}
+            <div {...stylex.props(styles.approvalActions)}>
+              {permission.options.map((opt) => (
+                <Button
+                  key={opt.id}
+                  variant={opt.allow ? 'primary' : 'secondary'}
+                  size="sm"
+                  onClick={() => void onRespondPermission(permission.requestId, opt.id)}
+                >
+                  {opt.label}
+                </Button>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        {userInput ? (
+          <UserInputCard
+            key={userInput.requestId}
+            userInput={userInput}
+            onSubmit={(answers) => void onRespondUserInput(userInput.requestId, answers)}
+          />
+        ) : null}
+
+        {queuedMessages.length > 0 ? (
+          <div {...stylex.props(styles.queueTray)}>
+            {queuedMessages.map((msg) => {
+              const queueLabel =
+                (msg.display_content ?? msg.content).trim() ||
+                (msg.attachments ?? []).map((a) => a.name).join(', ')
+              return (
+                <div key={msg.id} {...stylex.props(styles.queueRow)}>
+                  <LauncherIcon name="queue" size="xs" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDraftChange(
+                        msg.display_content ?? msg.content,
+                        msg.attachments ?? [],
+                      )
+                      void onRemoveQueued(msg.id)
+                      textareaRef.current?.focus()
+                    }}
+                    {...stylex.props(styles.queueText)}
+                  >
+                    {queueLabel}
+                  </button>
+                  {supportsSteer ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        void onRemoveQueued(msg.id)
+                        void onSteer(
+                          msg.display_content ?? msg.content,
+                          msg.attachments ?? [],
+                          msg.content,
+                        )
+                      }}
+                    >
+                      {t('composer.steer')}
+                    </Button>
+                  ) : null}
+                  <IconButton
+                    icon="trash"
+                    size="xs"
+                    aria-label={t('actions.remove')}
+                    onClick={() => void onRemoveQueued(msg.id)}
+                  />
+                </div>
+              )
+            })}
+          </div>
+        ) : null}
+
+        {acItems.length > 0 ? (
+          <div {...stylex.props(styles.autocompletePopup)} role="listbox">
+            {acItems.map((item, idx) => {
+              const key =
+                item.kind === 'command' ? `cmd:${item.command.name}` : `file:${item.file.path}`
+              const label =
+                item.kind === 'command' ? `/${item.command.name}` : item.file.path
+              const description =
+                item.kind === 'command' ? item.command.description : undefined
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === acIndex}
+                  onMouseEnter={() => setAcIndex(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault()
+                    applyAutocomplete(item)
+                  }}
+                  {...stylex.props(styles.acRow, idx === acIndex && styles.acRowActive)}
+                >
+                  {item.kind === 'file' ? (
+                    <FileTypeIcon path={item.file.path} size="xs" />
+                  ) : (
+                    <LauncherIcon name="slash" size="xs" />
+                  )}
+                  <span {...stylex.props(styles.acLabel)}>{label}</span>
+                  {description ? <span {...stylex.props(styles.acDesc)}>{description}</span> : null}
+                </button>
+              )
+            })}
+          </div>
+        ) : null}
+
+        <div
+          {...stylex.props(styles.card, dragOver && styles.cardDragOver)}
+          onDragOver={(e) => {
+            e.preventDefault()
+            setDragOver(true)
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={handleDrop}
+        >
+          {draftAttachments.length > 0 ? (
+            <div {...stylex.props(styles.attachmentsStrip)}>
+              {draftAttachments.map((att, idx) => (
+                <DraftAttachmentTile
+                  key={`${att.path}-${idx}`}
+                  attachment={att}
+                  scopeKey={session.id}
+                  onPreview={(src, alt) => setPreviewImage({ src, alt })}
+                  onRemove={() =>
+                    onDraftChange(
+                      draftText,
+                      draftAttachments.filter((_, i) => i !== idx),
+                    )
+                  }
+                />
+              ))}
+            </div>
+          ) : null}
+
+          <textarea
+            ref={textareaRef}
+            rows={1}
+            value={draftText}
+            onChange={(e) => {
+              onDraftChange(e.target.value, draftAttachments)
+              setCursorPos(e.target.selectionStart ?? e.target.value.length)
+            }}
+            onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? 0)}
+            onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? 0)}
+            onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
+            placeholder={
+              isRunning ? t('composer.queue_placeholder') : t('composer.placeholder')
+            }
+            {...stylex.props(styles.textarea)}
+          />
+
+          <div {...stylex.props(styles.toolbar)}>
+            <div {...stylex.props(styles.toolbarGroup)}>
+              <ModelPicker
+                open={modelPickerOpen}
+                onOpenChange={onModelPickerOpenChange}
+                provider={session.provider}
+                modelId={session.model ?? null}
+                providerLocked={providerLocked}
+                disabled={isRunning}
+                settings={settings}
+                probes={probes}
+                onSelect={(nextProvider, nextModel) => {
+                  const providerChanged = nextProvider !== session.provider
+                  const modelChanged = nextModel !== session.model
+                  onUpdateSession({
+                    provider: nextProvider,
+                    model: nextModel,
+                    ...(providerChanged || modelChanged
+                      ? {
+                          reasoning_effort: null,
+                          service_tier: null,
+                          context_window: null,
+                        }
+                      : {}),
+                    ...(providerChanged
+                      ? { agent_preset: null, available_commands: [] }
+                      : {}),
+                  })
+                }}
+              />
+
+              {traitsSections.length > 0 ? (
+                <ActionMenu
+                  side="top"
+                  sections={traitsSections}
+                  trigger={
+                    <MenuChip>
+                      {(activeModel?.service_tiers ?? []).some(
+                        (tier) =>
+                          tier.id === session.service_tier &&
+                          (tier.id === 'fast' ||
+                            tier.id === 'priority' ||
+                            tier.label.toLowerCase() === 'fast'),
+                      ) ? (
+                        <LauncherIcon name="zap" size="xs" />
+                      ) : null}
+                      <span>
+                        {(() => {
+                          const effId =
+                            session.reasoning_effort ?? activeModel?.default_reasoning_effort
+                          const effLabel =
+                            activeModel?.reasoning_efforts.find((o) => o.id === effId)?.label ??
+                            effId
+                          const cwId = session.context_window
+                          const cwOpt =
+                            cwId && cwId !== activeModel?.default_context_window
+                              ? activeModel?.context_windows.find((w) => w.id === cwId)
+                              : undefined
+                          const parts = [effLabel, cwOpt?.label].filter(Boolean)
+                          return parts.length > 0 ? parts.join(' · ') : t('composer.options')
+                        })()}
+                      </span>
+                      <LauncherIcon name="chevronDown" size="xs" />
+                    </MenuChip>
+                  }
+                />
+              ) : null}
+
+              <ActionMenu
+                side="top"
+                sections={accessSections}
+                trigger={
+                  <MenuChip>
+                    <LauncherIcon name={currentAccessMeta.icon} size="xs" />
+                    <span>{t(currentAccessMeta.labelKey)}</span>
+                    <LauncherIcon name="chevronDown" size="xs" />
+                  </MenuChip>
+                }
+              />
+
+              {session.thread_goal ? (
+                <MenuChip
+                  xstyle={styles.goalChip}
+                  onClick={() => setGoalDialogOpen(true)}
+                >
+                  <LauncherIcon name="target" size="xs" />
+                  <span>{t(goalChipKey(session.thread_goal.status))}</span>
+                </MenuChip>
+              ) : null}
+
+              <ActionMenu
+                side="top"
+                sections={[
+                  {
+                    items: [
+                      {
+                        id: 'upload',
+                        label: t('composer.upload_files'),
+                        icon: 'paperclip',
+                        onSelect: () => fileInputRef.current?.click(),
+                      },
+                      {
+                        id: 'daemon-path',
+                        label: t('composer.attach_daemon_path'),
+                        icon: 'folder',
+                        onSelect: () => setDaemonPickerOpen(true),
+                      },
+                    ],
+                  },
+                ]}
+                trigger={
+                  <IconButton
+                    icon="paperclip"
+                    size="md"
+                    aria-label={t('composer.attach')}
+                  />
+                }
+              />
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                hidden
+                onChange={(e) => {
+                  if (e.target.files) void handleFilesUpload(e.target.files)
+                  e.target.value = ''
+                }}
+              />
+            </div>
+
+            <div {...stylex.props(styles.toolbarGroup)}>
+              {isRunning ? (
+                <>
+                  {hasDraft ? (
+                    <HintTooltip label={t('composer.queue_message')} side="top">
+                      <button
+                        type="button"
+                        onClick={() => void triggerSend()}
+                        {...stylex.props(styles.submitBtn)}
+                      >
+                        <LauncherIcon name="arrowUp" size="sm" />
+                      </button>
+                    </HintTooltip>
+                  ) : null}
+                  <button
+                    type="button"
+                    aria-label={t('actions.stop')}
+                    onClick={() => void onCancel()}
+                    {...stylex.props(styles.stopBtn)}
+                  >
+                    {isStopArmed ? 'Esc' : <LauncherIcon name="stopFilled" size="xs" />}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  aria-label={t('actions.send')}
+                  disabled={!hasDraft || submitting}
+                  onClick={() => void triggerSend()}
+                  {...stylex.props(styles.submitBtn)}
+                >
+                  <LauncherIcon
+                    name={submitting ? 'loaderCircle' : 'arrowUp'}
+                    size="sm"
+                    spin={submitting}
+                  />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div {...stylex.props(styles.workspaceFooter)}>
+          <div {...stylex.props(styles.footerLeft)}>
+            <FloatingPopover
+              open={projectPopoverOpen}
+              onOpenChange={setProjectPopoverOpen}
+              side="top"
+              align="start"
+              radius="lg"
+              trigger={
+                <MenuChip active={projectPopoverOpen}>
+                  <LauncherIcon name="folder" size="xs" />
+                  <span style={{ maxWidth: 140, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {projectDisplayName(project, t('project.none'), projectlessRoot)}
+                  </span>
+                  <LauncherIcon name="chevronDown" size="xs" />
+                </MenuChip>
+              }
+            >
+              <div {...stylex.props(styles.popoverList)}>
+                <div {...stylex.props(styles.popoverSearch)}>
+                  <TextField
+                    size="compact"
+                    leadingIcon="search"
+                    value={projectSearch}
+                    onChange={(e) => setProjectSearch(e.target.value)}
+                    placeholder={t('project.search')}
+                  />
+                </div>
+                <div {...stylex.props(styles.popoverScroll)}>
+                  {projectOptions.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setProjectPopoverOpen(false)
+                        onSelectProject(item.id)
+                      }}
+                      {...stylex.props(
+                        styles.popoverRow,
+                        item.id === project.id && styles.popoverRowSelected,
+                      )}
+                    >
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {projectDisplayName(item, t('project.none'), projectlessRoot)}
+                      </span>
+                      {item.id === project.id ? <LauncherIcon name="check" size="xs" /> : null}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProjectPopoverOpen(false)
+                      onAddProject()
+                    }}
+                    {...stylex.props(styles.popoverRow)}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <LauncherIcon name="folderNew" size="sm" />
+                      <span>{t('sidebar.add_project')}</span>
+                    </span>
+                  </button>
+                  {onCreateProjectless ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProjectPopoverOpen(false)
+                        onCreateProjectless()
+                      }}
+                      {...stylex.props(styles.popoverRow)}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <LauncherIcon name="x" size="sm" />
+                        <span>{t('project.none')}</span>
+                      </span>
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            </FloatingPopover>
+
+            {!providerLocked ? (
+              <ActionMenu
+                side="top"
+                sections={[
+                  {
+                    items: [
+                      {
+                        id: 'local',
+                        label: t('workspace.local'),
+                        icon: 'laptop',
+                        selected: session.workspace?.kind !== 'newWorktree',
+                        onSelect: () => onUpdateSession({ workspace: { kind: 'local' } }),
+                      },
+                      {
+                        id: 'worktree',
+                        label: t('workspace.new_worktree'),
+                        icon: 'gitBranch',
+                        selected: session.workspace?.kind === 'newWorktree',
+                        onSelect: () => onUpdateSession({ workspace: { kind: 'newWorktree' } }),
+                      },
+                    ],
+                  },
+                ]}
+                trigger={
+                  <MenuChip>
+                    <LauncherIcon
+                      name={session.workspace?.kind === 'newWorktree' ? 'gitBranch' : 'laptop'}
+                      size="xs"
+                    />
+                    <span>
+                      {session.workspace?.kind === 'newWorktree'
+                        ? t('workspace.new_worktree')
+                        : t('workspace.local')}
+                    </span>
+                  </MenuChip>
+                }
+              />
+            ) : null}
+
+            {currentBranch ? (
+              <FloatingPopover
+                open={branchPopoverOpen}
+                onOpenChange={setBranchPopoverOpen}
+                side="top"
+                align="start"
+                radius="lg"
+                trigger={
+                  <MenuChip active={branchPopoverOpen} disabled={isRunning && !isPlannedNewWorktree}>
+                    <LauncherIcon name="gitBranch" size="xs" />
+                    <span style={{ maxWidth: 140, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {currentBranch}
+                    </span>
+                  </MenuChip>
+                }
+              >
+                <div {...stylex.props(styles.popoverList)}>
+                  <div {...stylex.props(styles.popoverSearch)}>
+                    <TextField
+                      size="compact"
+                      leadingIcon="search"
+                      value={branchSearch}
+                      onChange={(e) => setBranchSearch(e.target.value)}
+                      placeholder={t('branches.search_or_create')}
+                    />
+                  </div>
+                  <div {...stylex.props(styles.popoverScroll)}>
+                    {!isPlannedNewWorktree &&
+                    branchSearch.trim() &&
+                    !(rawBranches ?? []).some((b) => b.name === branchSearch.trim()) ? (
+                      <button
+                        type="button"
+                        disabled={switchingBranch}
+                        onClick={() => void handleCheckoutBranch(branchSearch.trim(), true)}
+                        {...stylex.props(styles.popoverRow)}
+                      >
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <LauncherIcon name="plus" size="xs" />
+                          <span>Create &amp; checkout &ldquo;{branchSearch.trim()}&rdquo;</span>
+                        </span>
+                      </button>
+                    ) : null}
+                    {filteredBranches.map((b) => {
+                      const blocked = !isPlannedNewWorktree && b.checked_out_elsewhere
+                      return (
+                        <button
+                          key={b.name}
+                          type="button"
+                          disabled={switchingBranch || blocked}
+                          onClick={() => void handleCheckoutBranch(b.name, false)}
+                          {...stylex.props(
+                            styles.popoverRow,
+                            b.name === currentBranch && styles.popoverRowSelected,
+                          )}
+                        >
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {b.name}
+                          </span>
+                          {b.name === currentBranch ? <LauncherIcon name="check" size="xs" /> : null}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              </FloatingPopover>
+            ) : null}
+          </div>
+
+          <UsageMeter
+            open={usageOpen}
+            onOpenChange={onUsageOpenChange}
+            session={session}
+            settings={settings}
+            providerVersion={activeProbe?.version ?? null}
+          />
+        </div>
+      </div>
+
+      <GoalDialog
+        open={goalDialogOpen}
+        onOpenChange={setGoalDialogOpen}
+        goal={session.thread_goal ?? null}
+        onSubmitOperation={onGoalOperation}
+      />
+
+      <DaemonFilePicker
+        open={daemonPickerOpen}
+        onOpenChange={setDaemonPickerOpen}
+        mode="attachment"
+        workspacePath={cwd}
+        onSelect={(path) => {
+          if (!client) return
+          void importDaemonPathAttachment(client, path)
+            .then((att) => onDraftChange(draftText, [...draftAttachments, att]))
+            .catch((cause) =>
+              toast.error(cause instanceof Error ? cause.message : String(cause)),
+            )
+        }}
+      />
+
+      <ImagePreview image={previewImage} onClose={() => setPreviewImage(null)} />
+    </div>
+  )
+}
+
+function DraftAttachmentTile({
+  attachment,
+  scopeKey,
+  onPreview,
+  onRemove,
+}: {
+  attachment: MessageAttachment
+  scopeKey: string
+  onPreview: (src: string, alt: string) => void
+  onRemove: () => void
+}) {
+  const { client } = useDaemon()
+  const isImage = attachment.is_image
+  const cacheKey = attachmentCacheKey(scopeKey, attachment)
+  const [src, setSrc] = useState<string | null>(() => getCachedImageUrl(cacheKey) ?? null)
+
+  useEffect(() => {
+    if (!isImage || !client || src) return
+    let mounted = true
+    void fetchCachedAttachmentImage(client, attachment, scopeKey).then((url) => {
+      if (mounted && url) setSrc(url)
+    })
+    return () => {
+      mounted = false
+    }
+  }, [isImage, client, attachment, scopeKey, src])
+
+  return (
+    <div {...stylex.props(styles.attTile)} title={attachment.name}>
+      {isImage && src ? (
+        <img
+          src={src}
+          alt={attachment.name}
+          style={{ width: '100%', height: '100%', objectFit: 'cover', cursor: 'zoom-in' }}
+          onClick={() => onPreview(src, attachment.name)}
+        />
+      ) : (
+        <>
+          <FileTypeIcon path={attachment.name} size="md" />
+          <span
+            style={{
+              fontSize: 10,
+              maxWidth: '100%',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {attachment.name}
+          </span>
+        </>
+      )}
       <button
-        aria-label={t('composer.remove_attachment', { name: attachment.name })}
-        className="absolute right-[3px] top-[3px] z-10 grid size-4 place-items-center rounded-[5px] bg-background/80 text-[var(--text-secondary)] outline-none hover:bg-background focus-visible:ring-1 focus-visible:ring-ring"
         type="button"
+        aria-label={`Remove ${attachment.name}`}
         onClick={onRemove}
-        onMouseDown={(event) => event.preventDefault()}
+        {...stylex.props(styles.attRemove)}
       >
-        <LauncherIcon className="size-[9px]" name="x" />
+        <LauncherIcon name="x" size="xs" />
       </button>
     </div>
   )
 }
 
-const GOAL_CHIP_KEYS: Record<ThreadGoalStatus, string> = {
-  active: 'goal.chip_active',
-  paused: 'goal.chip_paused',
-  blocked: 'goal.chip_stalled',
-  usageLimited: 'goal.chip_usage_limited',
-  budgetLimited: 'goal.chip_budget_limited',
-  complete: 'goal.chip_complete',
-}
-
-/** The thread-goal chip: present only while the provider reports a goal, it
- * pairs a target icon with the status phrase and consumption — token budget
- * when one bounds the goal, elapsed pursuit time otherwise (ticking live
- * while the task works, like the Codex CLI) — and opens the goal dialog. */
-function GoalControl({
-  session,
-  busy,
-  onOpen,
+function UserInputCard({
+  userInput,
+  onSubmit,
 }: {
-  session: AgentSession
-  busy: boolean
-  onOpen: () => void
+  userInput: PendingUserInput
+  onSubmit: (answers: UserInputAnswer[]) => void
 }) {
   const { t } = useI18n()
-  const goal = session.thread_goal ?? null
-  const observedAt = useRef(Date.now())
-  const accountingKey = goal
-    ? [goal.objective, goal.status, goal.timeUsedSeconds, goal.tokensUsed].join('\u0000')
-    : ''
-  useEffect(() => {
-    observedAt.current = Date.now()
-  }, [accountingKey])
-  const ticking = Boolean(goal && goal.status === 'active' && busy && goal.tokenBudget == null)
-  const [, setTick] = useState(0)
-  useEffect(() => {
-    if (!ticking) return
-    const timer = window.setInterval(() => setTick((value) => value + 1), 1_000)
-    return () => window.clearInterval(timer)
-  }, [ticking])
-  if (!goal) return null
-  const liveElapsed = goal.status === 'active' && busy
-    ? Math.floor((Date.now() - observedAt.current) / 1_000)
-    : 0
-  const phrase = t(GOAL_CHIP_KEYS[goal.status])
-  const usage = ['active', 'complete', 'budgetLimited'].includes(goal.status)
-    ? goalUsageReadout(goal, liveElapsed)
-    : null
-  return (
-    <button
-      className={cn(
-        'flex h-6 items-center gap-1.5 rounded-md px-1.5 outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring',
-        goalStatusClass(goal.status),
-      )}
-      title={goal.objective}
-      type="button"
-      onClick={onOpen}
-    >
-      <LauncherIcon className="size-[11px]" name="target" />
-      <span className="max-w-[220px] truncate">
-        {usage ? `${phrase} (${usage})` : phrase}
-      </span>
-    </button>
-  )
-}
+  const [step, setStep] = useState(0)
+  const [selections, setSelections] = useState<Record<string, string[]>>({})
+  const [otherText, setOtherText] = useState<Record<string, string>>({})
+  const question = userInput.questions[step]
 
-function ModelTraitsControl({
-  session,
-  model,
-  onPatch,
-  returnFocus,
-}: {
-  session: AgentSession
-  model: ProviderModel
-  onPatch: (patch: Partial<AgentSession>) => void
-  returnFocus: RefObject<HTMLElement | null>
-}) {
-  const { t } = useI18n()
-  if (!model.reasoning_efforts.length && !model.service_tiers.length && !model.context_windows.length) {
-    return null
+  if (!question) return null
+  const picked = selections[question.id] ?? []
+  const custom = otherText[question.id] ?? ''
+
+  function toggleOption(label: string) {
+    setSelections((prev) => {
+      const current = prev[question.id] ?? []
+      if (question.multiSelect) {
+        return {
+          ...prev,
+          [question.id]: current.includes(label)
+            ? current.filter((item) => item !== label)
+            : [...current, label],
+        }
+      }
+      return { ...prev, [question.id]: [label] }
+    })
   }
-  const effort = session.reasoning_effort
-    && model.reasoning_efforts.some((option) => option.id === session.reasoning_effort)
-    ? session.reasoning_effort
-    : model.default_reasoning_effort ?? model.reasoning_efforts[0]?.id ?? null
-  const effortOption = model.reasoning_efforts.find((option) => option.id === effort)
-  const effortLabel = effortOption && modelOptionLabel(effortOption.id, effortOption.label, t)
-  const tier = session.service_tier
-    && (session.service_tier === 'default' || model.service_tiers.some((option) => option.id === session.service_tier))
-    ? session.service_tier
-    : model.default_service_tier ?? 'default'
-  const tierLabel = tier === 'default'
-    ? t('models.standard')
-    : modelOptionLabel(tier, model.service_tiers.find((option) => option.id === tier)?.label ?? tier, t)
-  const fast = tier === 'fast' || tierLabel.toLowerCase() === 'fast'
-  const contextWindow = session.context_window
-    && model.context_windows.some((option) => option.id === session.context_window)
-    ? session.context_window
-    : model.default_context_window ?? model.context_windows[0]?.id ?? null
-  // A non-default window changes cost and capacity, so it reads on the trigger.
-  const windowOption = contextWindow && contextWindow !== model.default_context_window
-    ? model.context_windows.find((option) => option.id === contextWindow)
-    : undefined
-  const windowLabel = windowOption && modelOptionLabel(windowOption.id, windowOption.label, t)
-  const items: ControlMenuItem[] = [
-    ...model.reasoning_efforts.map((option) => ({
-      id: `effort-${option.id}`,
-      section: t('models.reasoning'),
-      label: modelOptionLabel(option.id, option.label, t),
-      description: option.description ?? undefined,
-      suffix: model.default_reasoning_effort === option.id ? t('common.default') : undefined,
-      selected: effort === option.id,
-      onSelect: () => onPatch({ reasoning_effort: option.id }),
-    })),
-    ...(model.service_tiers.length ? [
-      {
-        id: 'tier-default',
-        section: t('models.service_tier'),
-        label: t('models.standard'),
-        suffix: (model.default_service_tier ?? 'default') === 'default' ? t('common.default') : undefined,
-        selected: tier === 'default',
-        onSelect: () => onPatch({ service_tier: 'default' }),
-      },
-      ...model.service_tiers.map((option) => ({
-        id: `tier-${option.id}`,
-        section: t('models.service_tier'),
-        label: modelOptionLabel(option.id, option.label, t),
-        description: option.description ?? undefined,
-        suffix: model.default_service_tier === option.id ? t('common.default') : undefined,
-        selected: tier === option.id,
-        onSelect: () => onPatch({ service_tier: option.id }),
-      })),
-    ] : []),
-    ...model.context_windows.map((option) => ({
-      id: `context-${option.id}`,
-      section: t('models.context_window'),
-      label: modelOptionLabel(option.id, option.label, t),
-      description: option.description ?? undefined,
-      suffix: model.default_context_window === option.id ? t('common.default') : undefined,
-      selected: contextWindow === option.id,
-      onSelect: () => onPatch({ context_window: option.id }),
-    })),
-  ]
-  return (
-    <ControlMenu
-      caret={false}
-      icon={fast ? 'zap' : undefined}
-      items={items}
-      label={windowLabel ? `${effortLabel ?? tierLabel} · ${windowLabel}` : effortLabel ?? tierLabel}
-      menuClassName="w-56"
-      returnFocus={returnFocus}
-    />
-  )
-}
 
-function AgentPresetControl({
-  session,
-  probe,
-  onPatch,
-  returnFocus,
-}: {
-  session: AgentSession
-  probe?: ProviderProbe
-  onPatch: (patch: Partial<AgentSession>) => void
-  returnFocus: RefObject<HTMLElement | null>
-}) {
-  const { t } = useI18n()
-  if (
-    session.provider !== 'deepSeek'
-      || sessionHasStarted(session)
-      || session.status !== 'idle'
-      || !probe?.agent_presets.length
-  ) return null
-  const selected = probe.agent_presets.find((preset) => preset.id === session.agent_preset)
-    ?? probe.agent_presets.find((preset) => preset.is_default)
-    ?? probe.agent_presets[0]
-  return (
-    <ControlMenu
-      caret={false}
-      icon="bot"
-      items={probe.agent_presets.map((preset) => ({
-        id: preset.id,
-        label: `${agentPresetLabel(preset, t)}${preset.is_custom ? ` · ${t('agent_preset.custom')}` : ''}`,
-        description: agentPresetDescription(preset, t) ?? t('agent_preset.no_description'),
-        selected: preset.id === selected?.id,
-        onSelect: () => onPatch({ agent_preset: preset.id }),
-      }))}
-      label={selected ? agentPresetLabel(selected, t) : t('agent_preset.standard')}
-      menuClassName="w-80"
-      returnFocus={returnFocus}
-    />
-  )
-}
+  function finish() {
+    const answers: UserInputAnswer[] = userInput.questions.map((q) => {
+      const chosen = selections[q.id] ?? []
+      const extra = otherText[q.id]?.trim()
+      return {
+        questionId: q.id,
+        answers: extra ? [...chosen, extra] : chosen,
+      }
+    })
+    onSubmit(answers)
+  }
 
-const ACCESS_MODES: Array<{
-  id: AgentSession['runtime_mode']
-  labelKey: string
-  descriptionKey: string
-  icon: 'lock' | 'pencil' | 'sparkle' | 'lockOpen'
-}> = [
-  { id: 'ask', labelKey: 'mode.supervised', descriptionKey: 'mode.supervised_description', icon: 'lock' },
-  { id: 'autoAcceptEdits', labelKey: 'mode.auto_accept_edits', descriptionKey: 'mode.auto_accept_edits_description', icon: 'pencil' },
-  { id: 'auto', labelKey: 'mode.auto', descriptionKey: 'mode.auto_description', icon: 'sparkle' },
-  { id: 'fullAccess', labelKey: 'mode.full_access', descriptionKey: 'mode.full_access_description', icon: 'lockOpen' },
-]
-
-function AccessControl({
-  session,
-  onPatch,
-  returnFocus,
-}: {
-  session: AgentSession
-  onPatch: (patch: Partial<AgentSession>) => void
-  returnFocus: RefObject<HTMLElement | null>
-}) {
-  const { t } = useI18n()
-  const selected = ACCESS_MODES.find((mode) => mode.id === session.runtime_mode) ?? ACCESS_MODES[3]!
   return (
-    <ControlMenu
-      caret={false}
-      icon={selected.icon}
-      items={ACCESS_MODES.map((mode) => ({
-        id: mode.id,
-        icon: mode.icon,
-        label: t(mode.labelKey),
-        description: t(mode.descriptionKey),
-        selected: mode.id === selected.id,
-        onSelect: () => onPatch({ runtime_mode: mode.id }),
-      }))}
-      label={t(selected.labelKey)}
-      menuClassName="w-[304px]"
-      returnFocus={returnFocus}
-    />
-  )
-}
-
-function QueuedMessages({
-  session,
-  canSteer,
-  onEdit,
-  onSteer,
-  onRemove,
-}: {
-  session: AgentSession
-  canSteer: boolean
-  onEdit: (message: NonNullable<AgentSession['queued_messages']>[number]) => void
-  onSteer: (message: NonNullable<AgentSession['queued_messages']>[number]) => void
-  onRemove: (messageId: string) => void
-}) {
-  const { t } = useI18n()
-  const messages = session.queued_messages ?? []
-  if (!messages.length) return null
-  return (
-    <div className="px-3.5">
-      {/* The card tucks against the composer's top edge: rounded top corners
-          only, open bottom, and overflow-hidden so row hover fills clip to
-          the rounding. */}
-      <div className="overflow-hidden rounded-t-xl border border-b-0 bg-card py-1">
-        {messages.map((message) => (
-          <div
-            className="flex h-[30px] w-full items-center gap-2 pr-1.5 text-[12.5px] hover:bg-accent"
-            key={message.id}
-          >
+    <div {...stylex.props(styles.approvalCard)}>
+      <div {...stylex.props(styles.approvalHead)}>
+        <span {...stylex.props(styles.approvalTitle)}>{question.header}</span>
+        <span style={{ fontSize: 11, opacity: 0.65 }}>
+          {step + 1} / {userInput.questions.length}
+        </span>
+      </div>
+      <div style={{ fontSize: 13 }}>{question.question}</div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        {question.options.map((opt) => {
+          const active = picked.includes(opt.label)
+          return (
             <button
-              className="flex min-w-0 flex-1 items-center gap-2 self-stretch pl-3 text-left outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
-              title={t('composer.edit_in_composer')}
+              key={opt.label}
               type="button"
-              onClick={() => onEdit(message)}
+              onClick={() => toggleOption(opt.label)}
+              {...stylex.props(styles.questionCard, active && styles.questionCardSelected)}
             >
-              <LauncherIcon className="size-3 shrink-0 text-[var(--text-tertiary)]" name="queue" />
-              <span className="min-w-0 flex-1 truncate">
-                {message.display_content || message.content || message.attachments?.map((item) => item.name).join(', ')}
-              </span>
+              <div>
+                <div style={{ fontSize: 13, fontWeight: 500 }}>{opt.label}</div>
+                {opt.description ? (
+                  <div style={{ fontSize: 11, opacity: 0.7 }}>{opt.description}</div>
+                ) : null}
+              </div>
+              {active ? <LauncherIcon name="check" size="xs" /> : null}
             </button>
-            <div className="flex shrink-0 items-center gap-0.5">
-              {canSteer && (
-                <button
-                  className="flex h-6 items-center gap-1.5 rounded-md px-1.5 text-[11.5px] text-[var(--text-secondary)] outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring"
-                  title={t('composer.steer_current')}
-                  type="button"
-                  onClick={() => onSteer(message)}
-                >
-                  <LauncherIcon className="size-[11px]" name="cornerDownRight" />
-                  {t('composer.steer')}
-                </button>
-              )}
-              <button
-                aria-label={t('composer.remove_followup')}
-                className="grid size-6 shrink-0 place-items-center rounded-md text-[var(--text-secondary)] outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring"
-                type="button"
-                onClick={() => onRemove(message.id)}
-              >
-                <LauncherIcon className="size-3" name="trash" />
-              </button>
-              <ControlMenu
-                caret={false}
-                items={[
-                  {
-                    id: 'edit',
-                    label: t('composer.edit_in_composer'),
-                    icon: 'pencil',
-                    onSelect: () => onEdit(message),
-                  },
-                  {
-                    id: 'remove',
-                    label: t('composer.remove_followup'),
-                    icon: 'trash',
-                    onSelect: () => onRemove(message.id),
-                  },
-                ]}
-                align="right"
-                label={t('composer.queued_message_actions')}
-                placement="below"
-                selectionMode="status"
-                triggerClassName="grid size-6 place-items-center px-0 rounded-md"
-              >
-                <LauncherIcon className="size-3" name="ellipsis" />
-              </ControlMenu>
-            </div>
-          </div>
-        ))}
+          )
+        })}
+        <TextField
+          size="lg"
+          value={custom}
+          onChange={(e) => setOtherText((prev) => ({ ...prev, [question.id]: e.target.value }))}
+          placeholder={t('user_input.other_placeholder')}
+        />
+      </div>
+      <div {...stylex.props(styles.approvalActions)}>
+        {step > 0 ? (
+          <Button variant="ghost" size="sm" onClick={() => setStep((s) => s - 1)}>
+            {t('actions.back')}
+          </Button>
+        ) : null}
+        {step < userInput.questions.length - 1 ? (
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={picked.length === 0 && !custom.trim()}
+            onClick={() => setStep((s) => s + 1)}
+          >
+            {t('actions.next')}
+          </Button>
+        ) : (
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={picked.length === 0 && !custom.trim()}
+            onClick={finish}
+          >
+            {t('actions.submit')}
+          </Button>
+        )}
       </div>
     </div>
-  )
-}
-
-function BranchPicker({
-  snapshot,
-  workspace,
-  disabled,
-  pending,
-  returnFocus,
-  onSelect,
-  onCreate,
-  onRefresh,
-}: {
-  snapshot: BranchSnapshot
-  workspace: NonNullable<AgentSession['workspace']>
-  disabled: boolean
-  pending: boolean
-  returnFocus: RefObject<HTMLElement | null>
-  onSelect: (branch: string) => void
-  onCreate: (branch: string) => void
-  onRefresh: () => void
-}) {
-  const { t } = useI18n()
-  const [open, setOpen] = useState(false)
-  const [mode, setMode] = useState<'browse' | 'create'>('browse')
-  const [query, setQuery] = useState('')
-  const [branchName, setBranchName] = useState('')
-  const [active, setActive] = useState(0)
-  const input = useRef<HTMLInputElement>(null)
-  const plannedWorktree = workspace.kind === 'newWorktree'
-  const selected = workspace.kind === 'newWorktree'
-    ? workspace.baseBranch ?? snapshot.default_branch ?? snapshot.current ?? snapshot.detached_head
-    : workspace.kind === 'worktree'
-      ? snapshot.current ?? workspace.branch ?? snapshot.detached_head
-      : snapshot.current ?? snapshot.detached_head
-  const normalized = query.trim().toLowerCase()
-  const visible = [...snapshot.branches]
-    .filter((branch) => normalized.split(/\s+/).filter(Boolean).every((part) => branch.name.toLowerCase().includes(part)))
-    .sort((left, right) => {
-      if (left.name === selected) return -1
-      if (right.name === selected) return 1
-      return left.name.localeCompare(right.name)
-    })
-  const actions = [
-    ...visible
-      .filter((branch) => plannedWorktree || !branch.checked_out_elsewhere || branch.name === selected)
-      .map((branch) => ({ kind: 'branch' as const, branch })),
-    ...(!plannedWorktree ? [{ kind: 'create' as const }] : []),
-  ]
-
-  function updateOpen(next: boolean) {
-    setOpen(next)
-    if (!next) return
-    setMode('browse')
-    setQuery('')
-    setBranchName('')
-    setActive(0)
-    onRefresh()
-    requestAnimationFrame(() => input.current?.focus())
-  }
-
-  function choose(branch: string) {
-    onSelect(branch)
-    setOpen(false)
-  }
-
-  function submitCreate() {
-    const next = branchName.trim()
-    if (!next) return
-    onCreate(next)
-    setOpen(false)
-  }
-
-  return (
-    <Popover.Root modal={false} open={open} onOpenChange={updateOpen}>
-      <Popover.Trigger
-        className={cn(
-          'flex h-6 max-w-52 shrink-0 items-center gap-1.5 rounded-[6px] px-[7px] text-[11px] text-[var(--text-secondary)] outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-45',
-          open && 'bg-accent text-foreground',
-        )}
-        disabled={disabled}
-        onKeyDown={(event) => {
-          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-            event.preventDefault()
-            updateOpen(true)
-          }
-        }}
-      >
-        <LauncherIcon className="size-[11px] text-[var(--text-tertiary)]" name="gitBranch" />
-        <span className="truncate">{pending ? t('branches.switching') : selected ?? t('branches.detached_head')}</span>
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Positioner
-          align="start"
-          className="z-[100] outline-none"
-          collisionPadding={8}
-          side="top"
-          sideOffset={4}
-        >
-          <Popover.Popup
-            aria-label={t('branches.choose')}
-            className="launcher-popover-surface flex max-h-[390px] w-[360px] flex-col overflow-hidden rounded-[13px] outline-none"
-            finalFocus={(closeType) => closeType === 'keyboard' ? true : returnFocus.current}
-            initialFocus={input}
-            role="dialog"
-            onKeyDown={(event) => {
-              if (mode === 'create') {
-                if (event.key === 'Enter') {
-                  event.preventDefault()
-                  submitCreate()
-                }
-                return
-              }
-              if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-                event.preventDefault()
-                if (!actions.length) return
-                setActive((current) => (
-                  event.key === 'ArrowDown'
-                    ? (current + 1) % actions.length
-                    : (current - 1 + actions.length) % actions.length
-                ))
-              } else if (event.key === 'Home') {
-                event.preventDefault()
-                setActive(0)
-              } else if (event.key === 'End') {
-                event.preventDefault()
-                setActive(Math.max(0, actions.length - 1))
-              } else if (event.key === 'Enter') {
-                event.preventDefault()
-                const action = actions[active] ?? actions[0]
-                if (action?.kind === 'branch') choose(action.branch.name)
-                else if (action?.kind === 'create') {
-                  setMode('create')
-                  requestAnimationFrame(() => input.current?.focus())
-                }
-              }
-            }}
-          >
-            {mode === 'create' ? (
-              <div className="p-3.5">
-                <div className="flex items-center gap-2 text-[13px] font-medium">
-                  <LauncherIcon className="size-3.5 text-[var(--text-secondary)]" name="plus" />
-                  {t('branches.create_and_checkout')}
-                </div>
-                <input
-                  autoFocus
-                  className="mt-3 h-9 w-full rounded-[9px] border bg-background px-2.5 text-[12px] outline-none focus:border-ring"
-                  placeholder={t('input.new_branch_name')}
-                  ref={input}
-                  value={branchName}
-                  onChange={(event) => setBranchName(event.target.value)}
-                />
-                <div className="mt-2 text-[10.5px] text-[var(--text-tertiary)]">{t('branches.create_hint')}</div>
-              </div>
-            ) : (
-              <>
-                <div className="h-[52px] shrink-0 px-3 pb-2 pt-2.5">
-                  <label className="flex h-[34px] items-center gap-2 rounded-[9px] bg-background px-2.5 focus-within:ring-1 focus-within:ring-ring">
-                    <LauncherIcon className="size-[15px] text-[var(--text-secondary)]" name="search" />
-                    <input
-                      className="min-w-0 flex-1 bg-transparent text-[12px] outline-none"
-                      placeholder={t('input.search_branches')}
-                      ref={input}
-                      value={query}
-                      onChange={(event) => {
-                        setQuery(event.target.value)
-                        setActive(0)
-                      }}
-                    />
-                  </label>
-                </div>
-                <div className="px-3.5 pb-1 pt-0.5 text-[12px] font-medium text-[var(--text-tertiary)]">{t('branches.title')}</div>
-                <div className="min-h-0 max-h-[260px] overflow-y-auto px-1">
-                  {!visible.length && (
-                    <div className="grid h-16 place-items-center text-[11.5px] text-[var(--text-ghost)]">{t('branches.none_found')}</div>
-                  )}
-                  {visible.map((branch) => {
-                    const disabledBranch = branch.checked_out_elsewhere && !plannedWorktree && branch.name !== selected
-                    const actionIndex = actions.findIndex((action) => action.kind === 'branch' && action.branch.name === branch.name)
-                    return (
-                      <button
-                        className={cn(
-                          'flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[11.5px] outline-none hover:bg-accent focus-visible:bg-accent',
-                          disabledBranch && 'text-[var(--text-ghost)] hover:bg-transparent',
-                          actionIndex >= 0 && actionIndex === active && 'bg-accent',
-                        )}
-                        disabled={disabledBranch}
-                        key={branch.name}
-                        title={disabledBranch ? t('branches.checked_out_elsewhere') : undefined}
-                        type="button"
-                        onMouseEnter={() => actionIndex >= 0 && setActive(actionIndex)}
-                        onClick={() => choose(branch.name)}
-                      >
-                        <LauncherIcon className="size-3 text-[var(--text-tertiary)]" name="gitBranch" />
-                        <span className="min-w-0 flex-1 truncate">{branch.name}</span>
-                        {branch.name === selected && <LauncherIcon className="size-[11px] text-[var(--text-tertiary)]" name="check" />}
-                      </button>
-                    )
-                  })}
-                </div>
-                {!plannedWorktree && (
-                  <>
-                    <div className="mx-1.5 my-1 h-px bg-border" />
-                    <button
-                      className={cn(
-                        'mx-1 mb-1 flex h-8 items-center gap-2 rounded-[6px] px-2 text-left text-[11.5px] outline-none hover:bg-accent focus-visible:bg-accent',
-                        actions[active]?.kind === 'create' && 'bg-accent',
-                      )}
-                      type="button"
-                      onMouseEnter={() => setActive(Math.max(0, actions.length - 1))}
-                      onClick={() => {
-                        setMode('create')
-                        requestAnimationFrame(() => input.current?.focus())
-                      }}
-                    >
-                      <LauncherIcon className="size-3 text-[var(--text-secondary)]" name="plus" />
-                      {t('branches.create_and_checkout_ellipsis')}
-                    </button>
-                  </>
-                )}
-              </>
-            )}
-          </Popover.Popup>
-        </Popover.Positioner>
-      </Popover.Portal>
-    </Popover.Root>
   )
 }
 
 function UsageMeter({
+  open,
+  onOpenChange,
   session,
+  settings,
   providerVersion,
-  openSignal,
-  onOpenSignalHandled,
-  returnFocus,
 }: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
   session: AgentSession
+  settings: DaemonSettings | undefined
   providerVersion: string | null
-  openSignal?: number
-  onOpenSignalHandled?: () => void
-  returnFocus: RefObject<HTMLElement | null>
 }) {
-  const { locale, t } = useI18n()
+  const { t, locale } = useI18n()
+  const eastAsian = locale === 'zh-CN' || locale === 'ja'
   const { client, config } = useDaemon()
-  const settings = useDaemonSettings()
-  const [open, setOpen] = useState(false)
-  const usageShortcut = usePrimaryShortcut('⌘U', 'Ctrl+U')
-  const context = session.context_usage
-  const contextPercent = context?.window
-    ? context.tokens * 100 / context.window
-    : null
-  const providerEnabled = !(settings.data?.disabled_providers.includes(session.provider) ?? false)
-  const plan = useQuery({
+  const queryClient = useQueryClient()
+  const [forcing, setForcing] = useState(false)
+
+  const planQuery = useQuery<PlanUsage | null>({
     queryKey: daemonKeys.planUsage(config?.address ?? 'disconnected', session.provider),
-    queryFn: () => fetchPlanUsage(client!, session.provider, settings.data!, providerVersion),
-    enabled: open && Boolean(client && config && settings.data && providerEnabled),
-    staleTime: 30_000,
+    queryFn: () =>
+      fetchPlanUsage(client!, session.provider, settings!, providerVersion, false),
+    enabled: open && Boolean(client && config && settings),
+    staleTime: 60_000,
   })
 
-  useEffect(() => {
-    if (!openSignal) return
-    setOpen((current) => !current)
-    onOpenSignalHandled?.()
-  }, [openSignal, onOpenSignalHandled])
-
-  const error = plan.error ? errorMessage(plan.error) : null
-  const tooltip = error
-    ? t('usage.refresh_failed', { error })
-    : contextPercent == null
-      ? t('usage.shortcut', { shortcut: usageShortcut })
-      : t('usage.context_used', { percent: contextPercent.toFixed(0), shortcut: usageShortcut })
-
-  return (
-    <Popover.Root modal={false} open={open} onOpenChange={setOpen}>
-      <Popover.Trigger
-        aria-label={tooltip}
-        className={cn(
-          'grid h-5 w-[23px] place-items-center rounded-[5px] outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring',
-          open && 'bg-accent',
-        )}
-        title={tooltip}
-      >
-        <ContextGauge percent={contextPercent} />
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Positioner
-          align="end"
-          className="z-[100] outline-none"
-          collisionPadding={8}
-          side="top"
-          sideOffset={4}
-        >
-          <Popover.Popup
-            aria-label={t('settings.usage')}
-            className="launcher-popover-surface flex w-80 flex-col gap-3 rounded-[10px] p-3.5 text-xs text-popover-foreground outline-none"
-            finalFocus={(closeType) => closeType === 'keyboard' ? true : returnFocus.current}
-            initialFocus={false}
-            role="dialog"
-          >
-            <UsageLane
-              label={t('usage.context_window')}
-              percent={contextPercent ?? 0}
-              value={context?.window && contextPercent != null
-                ? `${formatTokens(context.tokens)} / ${formatTokens(context.window)} (${contextPercent.toFixed(0)}%)`
-                : formatTokens(context?.tokens ?? 0)}
-            />
-            {(hasPlanQuota(plan.data) || (plan.isFetching && providerEnabled) || error) && <div className="h-px bg-border" />}
-            {plan.data && hasPlanQuota(plan.data) && <PlanUsageLanes locale={locale} plan={plan.data} provider={session.provider} t={t} />}
-            {plan.isFetching && !plan.data && providerEnabled && <UsageSkeleton t={t} />}
-            {error && (
-              <div className="space-y-1 text-[11px]">
-                <div className="text-[var(--text-tertiary)]">{t('usage.plan_limits')}</div>
-                <div className="break-words text-[var(--text-secondary)]">{t('usage.unavailable', { error })}</div>
-              </div>
-            )}
-          </Popover.Popup>
-        </Popover.Positioner>
-      </Popover.Portal>
-    </Popover.Root>
-  )
-}
-
-function ContextGauge({ percent }: { percent: number | null }) {
-  const radius = 5.25
-  const circumference = 2 * Math.PI * radius
-  const bounded = percent == null ? 0 : Math.min(100, Math.max(5, percent))
-  const color = percent != null && percent >= 95
-    ? 'var(--destructive)'
-    : percent != null && percent >= 80
-      ? 'var(--warning)'
-      : 'var(--text-secondary)'
-  return (
-    <svg aria-hidden="true" className="size-[13px] -rotate-90" viewBox="0 0 13 13">
-      <circle
-        className="text-input"
-        cx="6.5"
-        cy="6.5"
-        fill="none"
-        r={radius}
-        stroke="currentColor"
-        strokeWidth="2.5"
-      />
-      {percent != null && (
-        <circle
-          cx="6.5"
-          cy="6.5"
-          fill="none"
-          r={radius}
-          stroke={color}
-          strokeDasharray={circumference}
-          strokeDashoffset={circumference * (1 - bounded / 100)}
-          strokeLinecap="round"
-          strokeWidth="2.5"
-        />
-      )}
-    </svg>
-  )
-}
-
-function PlanUsageLanes({
-  plan,
-  provider,
-  locale,
-  t,
-}: {
-  plan: PlanUsage
-  provider: AgentSession['provider']
-  locale: string
-  t: Translator
-}) {
-  const usageUrl = provider === 'claude'
-    ? 'https://claude.ai/settings/usage'
-    : provider === 'codex'
-      ? 'https://chatgpt.com/codex/settings/usage'
-      : null
-  const header = plan.planLabel
-    ? t('usage.plan_limits_named', { plan: plan.planLabel })
-    : t('usage.plan_limits')
-  return (
-    <>
-      {usageUrl ? (
-        <a
-          className="flex min-w-0 items-center gap-1 text-[11px] text-[var(--text-tertiary)] outline-none hover:text-[var(--text-secondary)] focus-visible:ring-1 focus-visible:ring-ring"
-          href={usageUrl}
-          rel="noreferrer"
-          target="_blank"
-        >
-          <span className="min-w-0 flex-1 truncate">{header}</span>
-          <LauncherIcon className="size-2.5" name="arrowRight" />
-        </a>
-      ) : (
-        <div className="truncate text-[11px] text-[var(--text-tertiary)]">{header}</div>
-      )}
-      {(plan.balances ?? []).map((balance) => (
-        <div
-          className="flex min-w-0 items-center justify-between gap-2 text-[12px]"
-          key={`balance:${balance.currency}:${balance.label}`}
-        >
-          <span className="min-w-0 truncate text-foreground">
-            {displayPlanBalanceLabel(balance, t)}
-          </span>
-          <span className="shrink-0 tabular-nums text-[var(--text-secondary)]">
-            {formatPlanBalanceValue(balance, t)}
-          </span>
-        </div>
-      ))}
-      {plan.windows.map((window) => {
-        const label = displayPlanWindowLabel(window, t)
-        return (
-          <UsageLane
-            key={window.id && window.id.length > 0 ? window.id : `${window.label}-${window.resetsAt ?? 'none'}`}
-            label={label}
-            percent={window.percent}
-            reset={window.resetsAt == null ? undefined : resetLabel(window.resetsAt, locale, t)}
-            value={`${window.percent.toFixed(0)}%`}
-          />
-        )
-      })}
-      {(plan.bankedResets ?? []).map((reset) => (
-        <div
-          className="text-[11px] text-[var(--text-secondary)]"
-          key={`reset:${reset.source}`}
-        >
-          <span>{t('quota.banked', { provider: reset.source, count: reset.count })}</span>
-          {reset.usableNow != null && (
-            <span> · {t('quota.usable_now', { count: reset.usableNow })}</span>
-          )}
-        </div>
-      ))}
-    </>
-  )
-}
-
-function UsageLane({
-  label,
-  percent,
-  reset,
-  value,
-}: {
-  label: string
-  percent: number
-  reset?: string
-  value: string
-}) {
-  return (
-    <div className="space-y-[7px]">
-      <div className="flex min-w-0 items-center gap-2">
-        <span className="min-w-0 flex-1 truncate">{label}</span>
-        {reset && <span className="shrink-0 text-[11px] text-[var(--text-tertiary)]">{reset}</span>}
-        <span className="shrink-0 text-[11px] text-[var(--text-secondary)]">{value}</span>
-      </div>
-      <div className="h-[3px] overflow-hidden rounded-full bg-accent">
-        <div
-          className={cn(
-            'h-full rounded-full bg-[var(--text-secondary)]',
-            percent >= 80 && 'bg-[var(--warning)]',
-            percent >= 95 && 'bg-destructive',
-          )}
-          style={{ width: `${Math.min(100, Math.max(0, percent))}%` }}
-        />
-      </div>
-    </div>
-  )
-}
-
-function UsageSkeleton({ t }: { t: Translator }) {
-  return (
-    <div aria-label={t('usage.plan_limits')} className="space-y-3" role="status">
-      <div className="h-2.5 w-24 rounded bg-accent motion-safe:animate-pulse" />
-      {[0, 1].map((row) => (
-        <div className="space-y-2" key={row}>
-          <div className="flex justify-between">
-            <div className="h-2.5 w-20 rounded bg-accent motion-safe:animate-pulse" />
-            <div className="h-2.5 w-10 rounded bg-accent motion-safe:animate-pulse" />
-          </div>
-          <div className="h-[3px] rounded-full bg-accent motion-safe:animate-pulse" />
-        </div>
-      ))}
-    </div>
-  )
-}
-
-function resetLabel(resetsAt: number, locale: string, t: Translator) {
-  const seconds = resetsAt - Math.floor(Date.now() / 1_000)
-  if (seconds <= 0) return t('usage.resets_soon')
-  const minutes = Math.ceil(seconds / 60)
-  if (minutes < 60) return t('usage.resets_in_minutes', { count: minutes })
-  if (minutes < 24 * 60) {
-    const hours = Math.floor(minutes / 60)
-    const remainder = minutes % 60
-    return remainder
-      ? t('usage.resets_in_hours_minutes', { hours, minutes: remainder })
-      : t('usage.resets_in_hours', { count: hours })
+  async function forceRefreshPlan() {
+    if (!client || !config || !settings || forcing) return
+    setForcing(true)
+    try {
+      const fresh = await fetchPlanUsage(client, session.provider, settings, providerVersion, true)
+      queryClient.setQueryData(daemonKeys.planUsage(config.address, session.provider), fresh)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setForcing(false)
+    }
   }
-  return t('usage.resets_date', { date: new Intl.DateTimeFormat(locale, {
-    weekday: 'short',
-    hour: 'numeric',
-    minute: '2-digit',
-  }).format(new Date(resetsAt * 1_000)) })
-}
 
-function formatTokens(tokens: number) {
-  if (tokens >= 999_500) return `${(tokens / 1_000_000).toFixed(1)}M`
-  return tokens >= 1_000 ? `${(tokens / 1_000).toFixed(1)}k` : `${tokens}`
-}
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1_000))
+  useEffect(() => {
+    if (!open) return
+    const timer = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1_000)), 30_000)
+    return () => window.clearInterval(timer)
+  }, [open])
+  const tokens = session.context_usage?.tokens ?? 0
+  const windowSize = session.context_usage?.window ?? 0
+  const pct = windowSize > 0 ? Math.min(100, Math.round((tokens / windowSize) * 100)) : 0
+  const radius = 5
+  const circumference = 2 * Math.PI * radius
+  const dashOffset = circumference * (1 - pct / 100)
+  const ringStroke = pct >= 95 ? '#dc2626' : pct >= 80 ? '#d97706' : 'currentColor'
 
-function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error)
+  return (
+    <FloatingPopover
+      open={open}
+      onOpenChange={onOpenChange}
+      side="top"
+      align="end"
+      xstyle={styles.usagePopover}
+      trigger={
+        <MenuChip active={open} aria-label={t('usage.context_window')}>
+          <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
+            <circle
+              cx="7"
+              cy="7"
+              r={radius}
+              fill="none"
+              stroke="currentColor"
+              strokeOpacity="0.22"
+              strokeWidth="2.2"
+            />
+            <circle
+              cx="7"
+              cy="7"
+              r={radius}
+              fill="none"
+              stroke={ringStroke}
+              strokeWidth="2.2"
+              strokeDasharray={circumference}
+              strokeDashoffset={dashOffset}
+              strokeLinecap="round"
+              transform="rotate(-90 7 7)"
+            />
+          </svg>
+          {windowSize > 0 ? <span style={{ fontVariantNumeric: 'tabular-nums' }}>{pct}%</span> : null}
+        </MenuChip>
+      }
+    >
+      <div {...stylex.props(styles.usageRow)}>
+        <div {...stylex.props(styles.usageTitle)}>
+          <span>{t('usage.context_window')}</span>
+          <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+            {windowSize > 0
+              ? `${Math.round(tokens / 1_000)}k / ${Math.round(windowSize / 1_000)}k`
+              : `${tokens.toLocaleString()} tokens`}
+          </span>
+        </div>
+        <div {...stylex.props(styles.meterTrack)}>
+          <div {...stylex.props(styles.meterFill)} style={{ width: `${pct}%` }} />
+        </div>
+      </div>
+
+      {planQuery.isPending ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <Skeleton height={12} width="60%" />
+          <Skeleton height={4} width="100%" />
+        </div>
+      ) : planQuery.isError ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div {...stylex.props(styles.usageTitle)}>
+            <span>{t('usage.plan_limits')}</span>
+            <IconButton
+              icon="rotateCw"
+              size="xs"
+              spin={forcing}
+              aria-label={t('actions.refresh')}
+              onClick={() => void forceRefreshPlan()}
+            />
+          </div>
+          <span style={{ fontSize: 11, opacity: 0.75 }}>
+            {t('usage.unavailable', {
+              error:
+                planQuery.error instanceof Error
+                  ? planQuery.error.message
+                  : String(planQuery.error),
+            })}
+          </span>
+        </div>
+      ) : planQuery.data ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div {...stylex.props(styles.usageTitle)}>
+            <span>
+              {planQuery.data.planLabel
+                ? t('usage.plan_limits_named', { plan: planQuery.data.planLabel })
+                : t('usage.plan_limits')}
+            </span>
+            <IconButton
+              icon="rotateCw"
+              size="xs"
+              spin={forcing || planQuery.isFetching}
+              aria-label={t('actions.refresh')}
+              onClick={() => void forceRefreshPlan()}
+            />
+          </div>
+          {planQuery.data.windows.map((w, idx) => {
+            const used = Math.min(100, Math.max(0, Math.round(w.percent)))
+            const label = displayPlanWindowLabel(w, t)
+            const reset =
+              w.resetsAt && w.resetsAt > nowSec
+                ? formatResetLabel(w.resetsAt, nowSec, t, eastAsian)
+                : null
+            return (
+              <div key={idx} {...stylex.props(styles.usageRow)}>
+                <div {...stylex.props(styles.usageRowHead)}>
+                  <span>{label}</span>
+                  <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+                    {used}%{reset ? ` · ${reset}` : ''}
+                  </span>
+                </div>
+                <div {...stylex.props(styles.meterTrack)}>
+                  <div {...stylex.props(styles.meterFill)} style={{ width: `${used}%` }} />
+                </div>
+              </div>
+            )
+          })}
+          {(planQuery.data.balances ?? []).map((balance, idx) => (
+            <div key={idx} {...stylex.props(styles.usageRowHead)}>
+              <span>{displayPlanBalanceLabel(balance, t)}</span>
+              <span>{formatPlanBalanceValue(balance, t)}</span>
+            </div>
+          ))}
+          {(planQuery.data.bankedResets ?? []).map((reset, idx) => (
+            <div key={`banked-${idx}`} {...stylex.props(styles.usageRowHead)}>
+              <span>{t('quota.banked', { provider: reset.source, count: reset.count })}</span>
+              {reset.usableNow !== null && reset.usableNow !== undefined ? (
+                <span>{t('quota.usable_now', { count: reset.usableNow })}</span>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </FloatingPopover>
+  )
 }

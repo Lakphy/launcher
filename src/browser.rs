@@ -334,6 +334,7 @@ mod host {
                 position: LogicalPosition::new(f64::from(left), f64::from(top)).into(),
                 size: LogicalSize::new(f64::from(right - left), f64::from(bottom - top)).into(),
             });
+            crate::platform::invalidate_scene_overlay_cursor_rects_for_sibling(&self.wk);
         }
 
         pub fn set_visible(&self, visible: bool) {
@@ -342,6 +343,7 @@ mod host {
             }
             self.visible.set(visible);
             let _ = self.webview.set_visible(visible);
+            crate::platform::invalidate_scene_overlay_cursor_rects_for_sibling(&self.wk);
         }
 
         /// Whether the native first responder is the webview (or one of its
@@ -366,6 +368,7 @@ mod host {
             // view from its superview so WebKit can reclaim the page promptly.
             if objc2::MainThreadMarker::new().is_some() {
                 unsafe { self.wk.stopLoading() };
+                crate::platform::invalidate_scene_overlay_cursor_rects_for_sibling(&self.wk);
             }
         }
     }
@@ -1484,10 +1487,14 @@ impl BrowserView {
         // Ensure GPUI's overlay plane exists before attaching the native
         // WKWebView so `lower_below_scene_overlay` places it beneath menus and
         // tooltips. Idempotent once already enabled.
-        if let Err(error) = window.enable_scene_overlay() {
-            let mut event = launcher_diagnostics::Event::new("browser.scene_overlay_failed");
-            event.describe(&error.to_string());
-            event.emit();
+        crate::platform::install_scene_overlay_cursor_fix();
+        match window.enable_scene_overlay() {
+            Ok(()) => crate::platform::sync_scene_overlay_cursor_rects(window),
+            Err(error) => {
+                let mut event = launcher_diagnostics::Event::new("browser.scene_overlay_failed");
+                event.describe(&error.to_string());
+                event.emit();
+            }
         }
 
         let generation = self.host_generation;

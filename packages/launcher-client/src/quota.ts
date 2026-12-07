@@ -167,6 +167,8 @@ export interface QuotaReadingPoint {
   at: number;
   value: number;
   gap: boolean;
+  /** Axis fractions per second within this uninterrupted run (monotone Fritsch–Carlson). */
+  slope: number;
 }
 
 export interface QuotaSeries {
@@ -205,6 +207,235 @@ export interface PreparedQuotaView {
   resets: { at: number; items: BankedResets[] } | null;
   /** Last retained reading strictly before `start` when the visible range is empty. */
   anchor: QuotaAnchor | null;
+}
+
+export const ALL_QUOTA_PROVIDERS: readonly ProviderKind[] = [
+  "amp",
+  "antigravity",
+  "claude",
+  "codex",
+  "cursor",
+  "deepSeek",
+  "fx",
+  "openCode",
+  "grok",
+  "kimi",
+  "ohMyPi",
+  "pi",
+];
+
+/**
+ * Shape-preserving monotone cubic tangents (Fritsch–Carlson), matching
+ * desktop `src/app/usage_page.rs::monotone_tangents`.
+ */
+export function monotoneTangents(points: ReadonlyArray<readonly [number, number]>): number[] {
+  const count = points.length;
+  if (count < 2) return [0];
+  const slopes = new Array<number>(count - 1);
+  for (let i = 0; i < count - 1; i += 1) {
+    const dx = points[i + 1]![0] - points[i]![0];
+    const dy = points[i + 1]![1] - points[i]![1];
+    slopes[i] = dx === 0 ? 0 : dy / dx;
+  }
+  const tangents = new Array<number>(count).fill(0);
+  tangents[0] = slopes[0]!;
+  tangents[count - 1] = slopes[count - 2]!;
+  for (let i = 1; i < count - 1; i += 1) {
+    const prev = slopes[i - 1]!;
+    const next = slopes[i]!;
+    tangents[i] = prev * next <= 0 ? 0 : (prev + next) / 2;
+  }
+  for (let i = 0; i < count - 1; i += 1) {
+    const slope = slopes[i]!;
+    if (slope === 0) {
+      tangents[i] = 0;
+      tangents[i + 1] = 0;
+      continue;
+    }
+    const a = tangents[i]! / slope;
+    const b = tangents[i + 1]! / slope;
+    const magnitude = a * a + b * b;
+    if (magnitude > 9) {
+      const scale = 3 / Math.sqrt(magnitude);
+      tangents[i] = scale * a * slope;
+      tangents[i + 1] = scale * b * slope;
+    }
+  }
+  return tangents;
+}
+
+export function quotaAxisHeightFraction(axis: QuotaAxis, value: number): number {
+  const span = axis.max - axis.min;
+  if (span <= 0) return 0;
+  return (value - axis.min) / span;
+}
+
+export function formatQuotaAxisTick(axis: QuotaAxis, step: number): string {
+  const value = axis.min + ((axis.max - axis.min) * step) / 4;
+  if (axis.currency === null) {
+    return `${value.toFixed(0)}%`;
+  }
+  const stepSize = (axis.max - axis.min) / 4;
+  const precision =
+    stepSize > 0
+      ? Math.max(0, Math.min(8, Math.trunc(1 - Math.floor(Math.log10(stepSize)))))
+      : 2;
+  return value.toFixed(precision);
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+export type LocalDateTimeFormat =
+  | "%Y-%m-%d %H:%M"
+  | "%Y-%m-%d %H:%M:%S"
+  | "%m-%d %H:%M"
+  | "%H:%M:%S"
+  | "%H:%M"
+  | "%m-%d";
+
+export function formatLocalDateTime(atSeconds: number, format: LocalDateTimeFormat): string {
+  if (!Number.isFinite(atSeconds)) return "";
+  const d = new Date(atSeconds * 1_000);
+  if (Number.isNaN(d.getTime())) return "";
+  const Y = d.getFullYear();
+  const M = pad2(d.getMonth() + 1);
+  const D = pad2(d.getDate());
+  const h = pad2(d.getHours());
+  const m = pad2(d.getMinutes());
+  const s = pad2(d.getSeconds());
+  switch (format) {
+    case "%Y-%m-%d %H:%M":
+      return `${Y}-${M}-${D} ${h}:${m}`;
+    case "%Y-%m-%d %H:%M:%S":
+      return `${Y}-${M}-${D} ${h}:${m}:${s}`;
+    case "%m-%d %H:%M":
+      return `${M}-${D} ${h}:${m}`;
+    case "%H:%M:%S":
+      return `${h}:${m}:${s}`;
+    case "%H:%M":
+      return `${h}:${m}`;
+    case "%m-%d":
+      return `${M}-${D}`;
+  }
+}
+
+export function buildQuotaTimeLabels(start: number, end: number): string[] {
+  const span = Math.max(1, end - start);
+  let format: LocalDateTimeFormat;
+  let divisions: number;
+  if (span <= 599) {
+    format = "%H:%M:%S";
+    divisions = 8;
+  } else if (span <= 86_399) {
+    format = "%H:%M";
+    divisions = 8;
+  } else if (span <= 259_199) {
+    format = "%m-%d %H:%M";
+    divisions = 8;
+  } else {
+    format = "%m-%d";
+    divisions = Math.max(1, Math.min(8, Math.trunc(span / 86_400)));
+  }
+  const labels: string[] = [];
+  for (let i = 0; i <= divisions; i += 1) {
+    const at = start + Math.trunc((span * i) / divisions);
+    labels.push(formatLocalDateTime(at, format));
+  }
+  return labels;
+}
+
+export function parseCustomQuotaRange(
+  from: string,
+  until: string,
+): { start: number; end: number } | null {
+  const parseBound = (raw: string, isEnd: boolean): number | null => {
+    const text = raw.trim();
+    const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+    if (dateOnly) {
+      const y = Number(dateOnly[1]);
+      const mo = Number(dateOnly[2]);
+      const day = Number(dateOnly[3]);
+      const d = isEnd
+        ? new Date(y, mo - 1, day, 23, 59, 59, 0)
+        : new Date(y, mo - 1, day, 0, 0, 0, 0);
+      if (d.getFullYear() !== y || d.getMonth() !== mo - 1 || d.getDate() !== day) return null;
+      return Math.floor(d.getTime() / 1_000);
+    }
+    const dateTime = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/.exec(text);
+    if (dateTime) {
+      const y = Number(dateTime[1]);
+      const mo = Number(dateTime[2]);
+      const day = Number(dateTime[3]);
+      const hh = Number(dateTime[4]);
+      const mm = Number(dateTime[5]);
+      if (hh > 23 || mm > 59) return null;
+      const d = new Date(y, mo - 1, day, hh, mm, isEnd ? 59 : 0, 0);
+      if (d.getFullYear() !== y || d.getMonth() !== mo - 1 || d.getDate() !== day) return null;
+      return Math.floor(d.getTime() / 1_000);
+    }
+    return null;
+  };
+  const start = parseBound(from, false);
+  const end = parseBound(until, true);
+  if (start === null || end === null || start >= end) return null;
+  return { start, end };
+}
+
+const WEEKDAYS_EN = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+
+export function formatResetLabel(
+  resetsAt: number,
+  nowSeconds: number,
+  t: QuotaTranslator,
+  eastAsian = false,
+): string {
+  const delta = resetsAt - nowSeconds;
+  if (delta <= 0) {
+    return t("usage.resets_soon");
+  }
+  const minutes = Math.floor((delta + 59) / 60);
+  if (minutes < 60) {
+    return t("usage.resets_in_minutes", { count: minutes });
+  }
+  if (minutes < 24 * 60) {
+    const hours = Math.floor(minutes / 60);
+    const remainder = minutes % 60;
+    return remainder === 0
+      ? t("usage.resets_in_hours", { count: hours })
+      : t("usage.resets_in_hours_minutes", { hours, minutes: remainder });
+  }
+  const d = new Date(resetsAt * 1_000);
+  if (Number.isNaN(d.getTime())) return t("usage.resets_soon");
+  if (eastAsian) {
+    return t("usage.resets_date", {
+      date: `${d.getMonth() + 1}月${d.getDate()}日 ${pad2(d.getHours())}:${pad2(d.getMinutes())}`,
+    });
+  }
+  const weekday = WEEKDAYS_EN[d.getDay()];
+  const rawHour = d.getHours();
+  const hour12 = rawHour % 12 === 0 ? 12 : rawHour % 12;
+  const ampm = rawHour >= 12 ? "PM" : "AM";
+  return t("usage.resets_date", {
+    date: `${weekday} ${hour12}:${pad2(d.getMinutes())} ${ampm}`,
+  });
+}
+
+export function orderedQuotaTabs(
+  enabledProviders: readonly ProviderKind[],
+  hasObservations: ReadonlyMap<ProviderKind, boolean>,
+): ProviderKind[] {
+  const withData: ProviderKind[] = [];
+  const withoutData: ProviderKind[] = [];
+  for (const p of enabledProviders) {
+    if (hasObservations.get(p) === true) {
+      withData.push(p);
+    } else {
+      withoutData.push(p);
+    }
+  }
+  return [...withData, ...withoutData];
 }
 
 export function formatSeriesValue(series: Pick<QuotaSeries, "currency">, value: number): string {
@@ -298,7 +529,7 @@ export function prepareQuotaView(
       ) {
         points.pop();
       }
-      points.push({ at: sample.at, value, gap });
+      points.push({ at: sample.at, value, gap, slope: 0 });
       entry.sampleIndex = sampleIndex;
     };
 
@@ -350,6 +581,33 @@ export function prepareQuotaView(
   for (const axis of axes) {
     if (axis.min === axis.max) {
       axis.max = axis.min + 1;
+    }
+  }
+
+  // Cache shape-preserving monotone tangents per uninterrupted run, matching
+  // desktop `src/app/quota/model.rs::prepare_history`.
+  for (const lane of series) {
+    const axis = axes[lane.axis]!;
+    let runStart = 0;
+    while (runStart < lane.points.length) {
+      let runEnd = runStart + 1;
+      while (runEnd < lane.points.length && !lane.points[runEnd]!.gap) {
+        runEnd += 1;
+      }
+      const runLen = runEnd - runStart;
+      if (runLen >= 3) {
+        const originAt = lane.points[runStart]!.at;
+        const pts: Array<readonly [number, number]> = [];
+        for (let i = runStart; i < runEnd; i += 1) {
+          const pt = lane.points[i]!;
+          pts.push([pt.at - originAt, quotaAxisHeightFraction(axis, pt.value)]);
+        }
+        const tangents = monotoneTangents(pts);
+        for (let i = 0; i < runLen; i += 1) {
+          lane.points[runStart + i]!.slope = tangents[i]!;
+        }
+      }
+      runStart = runEnd;
     }
   }
 

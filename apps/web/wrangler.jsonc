@@ -1,18 +1,8 @@
 {
-  "$schema": "node_modules/wrangler/config-schema.json",
   "name": "launcher-web",
   "compatibility_date": "2026-08-08",
-  "compatibility_flags": ["nodejs_compat"],
-  "main": "@tanstack/react-start/server-entry",
-  "observability": {
-    "enabled": true,
-    "logs": {
-      "enabled": true,
-      "head_sampling_rate": 1
-    },
-    "traces": {
-      "enabled": true,
-      "head_sampling_rate": 0.05
-    }
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application"
   }
 }

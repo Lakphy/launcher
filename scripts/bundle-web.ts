@@ -9,7 +9,7 @@ const destination = resolve(process.argv[2]);
 const cache = join(root, ".launcher-cache/web-ui");
 // Hash build inputs so Rust-only edits don't rebuild Vite or reinstall packages.
 const inputs = [
-  "apps/web/src/**/*", "apps/web/*.{html,json,ts}", "packages/launcher-client/src/**/*",
+  "apps/web/src/**/*", "apps/web/vite-plugins/**/*", "apps/web/*.{html,json,ts}", "packages/launcher-client/src/**/*",
   "packages/launcher-client/package.json", "assets/icons/**/*.svg", "resources/app-icon.png",
   "locales/*.yml", "bun.lock", "bunfig.toml", "package.json", "patches/*", "scripts/bundle-web.ts",
 ];

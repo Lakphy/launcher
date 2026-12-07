@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'vitest'
 import { isMacLikePlatform } from './platform'
 
 describe('web shortcut platform', () => {

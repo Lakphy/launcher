@@ -12,6 +12,7 @@
     "./fuzzy-search": "./src/fuzzy-search.ts",
     "./provider-probe-cache": "./src/provider-probe-cache.ts",
     "./quota": "./src/quota.ts",
+    "./usage": "./src/usage.ts",
     "./protocol": "./src/generated/index.ts"
   },
   "scripts": {

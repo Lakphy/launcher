@@ -48,6 +48,19 @@ impl AppLanguage {
         }
     }
 
+    /// Parse either a serialized `AppLanguage` variant (`"system"`, `"english"`,
+    /// `"simplified-chinese"`, `"japanese"`) or a BCP-47 locale tag (`"en"`,
+    /// `"zh-CN"`, `"ja"`).
+    pub fn parse_wire(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "system" | "" => Self::System,
+            "english" => Self::English,
+            "simplified-chinese" => Self::SimplifiedChinese,
+            "japanese" => Self::Japanese,
+            other => Self::from_locale_id(other),
+        }
+    }
+
     fn from_system() -> Self {
         Self::from_locale_id(&system_locale())
     }

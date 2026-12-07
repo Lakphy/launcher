@@ -8,10 +8,11 @@ use crate::ui::scrollbar::{self, ScrollbarState};
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, DispatchPhase, Element,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, GlobalElementId, Hsla, InspectorElementId, IntoElement, KeyBinding, LayoutId,
+    Focusable, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     ScrollHandle, SharedString, StyledText, Subscription, Task, TextLayout, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, size,
+    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
+    size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -698,6 +699,7 @@ pub struct TextInput {
     /// caret itself next moves.
     caret_reconciled: Option<(usize, usize, Pixels)>,
     last_layout: Option<TextLayout>,
+    last_layout_metrics: Option<LayoutMetrics>,
     /// Horizontal goal and soft-wrap affinity for consecutive Up/Down
     /// presses. A byte offset at a wrap boundary can mean either the end of
     /// one visual row or the start of the next, so the offset alone is not
@@ -717,6 +719,21 @@ pub struct TextInput {
     context_menu: ContextMenuHandle,
     blink_cursor: Entity<BlinkCursor>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Snapshot of the content and typography `last_layout` was shaped from.
+/// macOS's IME calls `firstRectForCharacterRange:` synchronously right after
+/// `setMarkedText:` / `insertText:` before the next frame paints, so
+/// `bounds_for_range` uses this to detect a stale or placeholder layout and
+/// reshape the live content on demand.
+struct LayoutMetrics {
+    content: SharedString,
+    is_placeholder: bool,
+    font: Font,
+    font_size: Pixels,
+    line_height: Pixels,
+    text_origin: Point<Pixels>,
+    wrap_width: Option<Pixels>,
 }
 
 #[derive(Clone)]
@@ -790,6 +807,7 @@ impl TextInput {
             padding_x: px(0.),
             caret_reconciled: None,
             last_layout: None,
+            last_layout_metrics: None,
             vertical_navigation: None,
             sent_prompts: Vec::new(),
             prompt_recall: None,
@@ -2401,14 +2419,104 @@ impl EntityInputHandler for TextInput {
         &mut self,
         range_utf16: Range<usize>,
         bounds: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
-        let start = layout.position_for_index(self.display_offset(range.start))?;
-        let end = layout.position_for_index(self.display_offset(range.end))?;
-        let line_height = layout.line_height();
+        let start_index = self.display_offset(range.start);
+        let end_index = self.display_offset(range.end);
+
+        let fallback_line_height = self
+            .last_layout_metrics
+            .as_ref()
+            .map(|metrics| metrics.line_height)
+            .or_else(|| self.last_layout.as_ref().map(TextLayout::line_height))
+            .unwrap_or_else(|| window.line_height());
+
+        let (start, end, line_height) = match (&self.last_layout, &self.last_layout_metrics) {
+            (Some(layout), Some(metrics))
+                if !metrics.is_placeholder && metrics.content == self.content =>
+            {
+                let max_index = layout.len();
+                let start = layout
+                    .position_for_index(start_index.min(max_index))
+                    .unwrap_or(metrics.text_origin);
+                let end = layout
+                    .position_for_index(end_index.min(max_index))
+                    .unwrap_or(start);
+                (start, end, metrics.line_height)
+            }
+            (_, Some(metrics)) => {
+                if self.content.is_empty() {
+                    (bounds.origin, bounds.origin, metrics.line_height)
+                } else {
+                    let origin = if metrics.is_placeholder {
+                        bounds.origin
+                    } else {
+                        metrics.text_origin
+                    };
+                    let display_text: SharedString = if self.password {
+                        "•".repeat(self.content.chars().count()).into()
+                    } else {
+                        self.content.clone()
+                    };
+                    let run = TextRun {
+                        len: display_text.len(),
+                        font: metrics.font.clone(),
+                        color: gpui::transparent_black(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    if let Ok(lines) = window.text_system().shape_text(
+                        display_text,
+                        metrics.font_size,
+                        &[run],
+                        metrics.wrap_width,
+                        None,
+                    ) {
+                        let start = position_in_wrapped_lines(
+                            &lines,
+                            origin,
+                            metrics.line_height,
+                            start_index,
+                        );
+                        let end = position_in_wrapped_lines(
+                            &lines,
+                            origin,
+                            metrics.line_height,
+                            end_index,
+                        );
+                        (start, end, metrics.line_height)
+                    } else if let Some(layout) = self.last_layout.as_ref()
+                        && !metrics.is_placeholder
+                    {
+                        let max_index = layout.len();
+                        let start = layout
+                            .position_for_index(start_index.min(max_index))
+                            .unwrap_or(origin);
+                        let end = layout
+                            .position_for_index(end_index.min(max_index))
+                            .unwrap_or(start);
+                        (start, end, metrics.line_height)
+                    } else {
+                        (origin, origin, metrics.line_height)
+                    }
+                }
+            }
+            _ => (bounds.origin, bounds.origin, fallback_line_height),
+        };
+
+        let clamp_single_line = |p: Point<Pixels>| {
+            if self.mode == FieldMode::SingleLine {
+                point(p.x.clamp(bounds.left(), bounds.right()), p.y)
+            } else {
+                p
+            }
+        };
+        let start = clamp_single_line(start);
+        let end = clamp_single_line(end);
+
         if start.y == end.y {
             Some(Bounds::from_corners(
                 start,
@@ -2436,6 +2544,38 @@ impl EntityInputHandler for TextInput {
         );
         Some(self.offset_to_utf16(utf8_index))
     }
+}
+
+fn position_in_wrapped_lines(
+    lines: &[WrappedLine],
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    index: usize,
+) -> Point<Pixels> {
+    let mut line_origin = origin;
+    let mut line_start_ix = 0;
+
+    for line in lines {
+        let line_end_ix = line_start_ix + line.len();
+        if index <= line_end_ix {
+            let ix_within_line = index.saturating_sub(line_start_ix);
+            return line
+                .position_for_index(ix_within_line, line_height)
+                .map_or(line_origin, |offset| line_origin + offset);
+        }
+        line_origin.y += line.size(line_height).height;
+        line_start_ix = line_end_ix + 1;
+    }
+
+    if let Some(last) = lines.last() {
+        let last_height = last.size(line_height).height;
+        let last_origin = point(line_origin.x, line_origin.y - last_height);
+        if let Some(offset) = last.position_for_index(last.len(), line_height) {
+            return last_origin + offset;
+        }
+    }
+
+    origin
 }
 
 /// One viewport of scroll, or `None` when the field cannot move that way.
@@ -2673,6 +2813,10 @@ impl InputElement {
 struct InputLayoutState {
     text: StyledText,
     text_layout_state: (),
+    content: SharedString,
+    is_placeholder: bool,
+    font: Font,
+    font_size: Pixels,
 }
 
 struct PrepaintState {
@@ -2808,7 +2952,10 @@ impl Element for InputElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let input = self.input.read(cx);
         let content = input.content.clone();
+        let content_snapshot = content.clone();
         let style = window.text_style();
+        let font = style.font();
+        let font_size = style.font_size.to_pixels(window.rem_size());
         let theme = Theme::current(cx);
         let content_is_empty = content.is_empty();
         let display_range =
@@ -2831,7 +2978,7 @@ impl Element for InputElement {
         };
         let base_run = TextRun {
             len: display_text.len(),
-            font: style.font(),
+            font: font.clone(),
             color: text_color,
             background_color: None,
             underline: None,
@@ -2871,6 +3018,10 @@ impl Element for InputElement {
             InputLayoutState {
                 text,
                 text_layout_state,
+                content: content_snapshot,
+                is_placeholder: content_is_empty,
+                font,
+                font_size,
             },
         )
     }
@@ -2997,8 +3148,22 @@ impl Element for InputElement {
             window.paint_quad(cursor);
         }
         let text_layout = layout_state.text.layout().clone();
+        let text_bounds = text_layout.bounds();
+        let line_height = text_layout.line_height();
+        let wrap_width =
+            (self.input.read(cx).mode == FieldMode::MultiLine).then_some(bounds.size.width);
+        let metrics = LayoutMetrics {
+            content: layout_state.content.clone(),
+            is_placeholder: layout_state.is_placeholder,
+            font: layout_state.font.clone(),
+            font_size: layout_state.font_size,
+            line_height,
+            text_origin: text_bounds.origin,
+            wrap_width,
+        };
         self.input.update(cx, |input, _| {
             input.last_layout = Some(text_layout);
+            input.last_layout_metrics = Some(metrics);
         });
     }
 }
@@ -4375,6 +4540,182 @@ mod tests {
             assert_eq!(input.marked_range, Some(3..4));
             assert_eq!(input.selected_range, 4..4);
         });
+    }
+
+    /// macOS's Chinese IME calls `firstRectForCharacterRange:` synchronously
+    /// inside the same `handleEvent:` turn as `setMarkedText:`, before GPUI
+    /// paints the next frame. `bounds_for_range` must reshape against the live
+    /// content rather than returning `None` (which AppKit maps to `(0, 0)`,
+    /// the bottom-left corner of the screen).
+    #[gpui::test]
+    fn ime_bounds_for_range_succeeds_before_repaint_when_marked_text_grows(
+        cx: &mut TestAppContext,
+    ) {
+        let (input, cx) = setup_input(cx, "你好", px(300.));
+        let element_bounds = cx.read_entity(&input, |input, _| {
+            input.last_layout.as_ref().unwrap().bounds()
+        });
+        let before_end = cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.bounds_for_range(2..2, element_bounds, window, cx)
+            })
+        });
+        let before_end = before_end.expect("bounds before edit");
+
+        // Mutate marked text and query bounds in the same turn without letting
+        // GPUI repaint `last_layout`.
+        let (stale_marked, stale_caret) = cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.select_range(6..6, cx);
+                input.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                assert_eq!(input.last_layout.as_ref().unwrap().len(), 6);
+                let marked = input.bounds_for_range(2..4, element_bounds, window, cx);
+                let caret = input.bounds_for_range(4..4, element_bounds, window, cx);
+                (marked, caret)
+            })
+        });
+
+        let stale_marked = stale_marked.expect("marked bounds must not fall back to None");
+        let stale_caret = stale_caret.expect("caret bounds must not fall back to None");
+        assert!(stale_marked.origin.x >= before_end.origin.x);
+        assert!(stale_marked.size.width > px(0.));
+        assert!(stale_caret.origin.x > before_end.origin.x);
+
+        // Once the next frame paints, the freshly painted bounds must agree
+        // with the on-demand bounds returned during the IME event.
+        cx.run_until_parked();
+        let (painted_marked, painted_caret) = cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                let bounds = input.last_layout.as_ref().unwrap().bounds();
+                (
+                    input.bounds_for_range(2..4, bounds, window, cx).unwrap(),
+                    input.bounds_for_range(4..4, bounds, window, cx).unwrap(),
+                )
+            })
+        });
+        assert_eq!(stale_marked, painted_marked);
+        assert_eq!(stale_caret, painted_caret);
+    }
+
+    /// Starting from an empty input with a placeholder: the first keystroke
+    /// replaces the placeholder (so `last_layout` still holds placeholder
+    /// glyphs), and after the first frame paints `"n"` (`len == 1`), the second
+    /// keystroke `"ni"` (`len == 2`) outgrows `last_layout`. Both must resolve
+    /// against the live text.
+    #[gpui::test]
+    fn ime_bounds_for_range_handles_placeholder_and_second_keystroke(cx: &mut TestAppContext) {
+        let (input, cx) = setup_input(cx, "", px(300.));
+        cx.update(|_, cx| {
+            input.update(cx, |input, cx| {
+                input.set_placeholder("做什么都可以…", cx);
+            });
+        });
+        cx.run_until_parked();
+        let element_bounds = cx.read_entity(&input, |input, _| {
+            input.last_layout.as_ref().unwrap().bounds()
+        });
+
+        // Keystroke 1: `last_layout` still holds the placeholder.
+        let first_stale = cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "n", Some(1..1), window, cx);
+                input.bounds_for_range(0..1, element_bounds, window, cx)
+            })
+        });
+        let first_stale = first_stale.expect("first keystroke bounds");
+        cx.run_until_parked();
+        let first_painted = cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                let bounds = input.last_layout.as_ref().unwrap().bounds();
+                input.bounds_for_range(0..1, bounds, window, cx).unwrap()
+            })
+        });
+        assert_eq!(first_stale, first_painted);
+
+        // Keystroke 2: `last_layout` now has `"n"` (1 byte), while content
+        // grows to `"ni"` (2 bytes) before repaint.
+        let (second_marked, second_caret) = cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                assert_eq!(input.last_layout.as_ref().unwrap().len(), 1);
+                (
+                    input.bounds_for_range(0..2, element_bounds, window, cx),
+                    input.bounds_for_range(2..2, element_bounds, window, cx),
+                )
+            })
+        });
+        let second_marked = second_marked.expect("second keystroke marked bounds");
+        let second_caret = second_caret.expect("second keystroke caret bounds");
+        cx.run_until_parked();
+        let (painted_marked, painted_caret) = cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                let bounds = input.last_layout.as_ref().unwrap().bounds();
+                (
+                    input.bounds_for_range(0..2, bounds, window, cx).unwrap(),
+                    input.bounds_for_range(2..2, bounds, window, cx).unwrap(),
+                )
+            })
+        });
+        assert_eq!(second_marked, painted_marked);
+        assert_eq!(second_caret, painted_caret);
+    }
+
+    /// Partial candidate selection commits Chinese text (`insertText:`) and
+    /// marks the remaining pinyin (`setMarkedText:`) in one event turn, growing
+    /// UTF-8 byte length past `last_layout` before repaint.
+    #[gpui::test]
+    fn ime_bounds_for_range_handles_partial_commit_in_same_event(cx: &mut TestAppContext) {
+        let (input, cx) = setup_input(cx, "", px(300.));
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "nihaoma", Some(7..7), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let element_bounds = cx.read_entity(&input, |input, _| {
+            input.last_layout.as_ref().unwrap().bounds()
+        });
+
+        let stale_bounds = cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "你好", window, cx);
+                input.replace_and_mark_text_in_range(None, "ma", Some(2..2), window, cx);
+                assert_eq!(input.content(), "你好ma");
+                assert_eq!(input.last_layout.as_ref().unwrap().len(), 7);
+                input.bounds_for_range(2..4, element_bounds, window, cx)
+            })
+        });
+        let stale_bounds = stale_bounds.expect("partial commit bounds");
+
+        cx.run_until_parked();
+        let painted_bounds = cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                let bounds = input.last_layout.as_ref().unwrap().bounds();
+                input.bounds_for_range(2..4, bounds, window, cx).unwrap()
+            })
+        });
+        assert_eq!(stale_bounds, painted_bounds);
+    }
+
+    /// Even before the first paint populates `last_layout`, `bounds_for_range`
+    /// must fall back to the element bounds rather than returning `None`.
+    #[gpui::test]
+    fn ime_bounds_for_range_falls_back_before_first_paint(cx: &mut TestAppContext) {
+        let (input, cx) = setup_input(cx, "", px(300.));
+        let fallback_bounds = gpui::Bounds::new(
+            gpui::point(px(40.), px(200.)),
+            gpui::size(px(300.), px(24.)),
+        );
+        let resolved = cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.last_layout = None;
+                input.last_layout_metrics = None;
+                input.bounds_for_range(0..0, fallback_bounds, window, cx)
+            })
+        });
+        let resolved = resolved.expect("must fall back to element bounds");
+        assert_eq!(resolved.origin, fallback_bounds.origin);
+        assert!(resolved.size.height > px(0.));
     }
 
     #[test]

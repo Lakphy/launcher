@@ -1,300 +1,554 @@
-import type { AgentSession, ProviderKind, ProviderModel, ProviderProbe } from '@launcher/client'
-import { Popover } from '@base-ui/react/popover'
-import { useEffect, useRef, useState, type RefObject } from 'react'
-import { ProviderIcon, PROVIDERS, providerMeta, LauncherIcon } from '@/components/launcher-icon'
-import { useDaemonSettings, useProviderProbes } from '@/hooks/use-daemon-data'
+import * as stylex from '@stylexjs/stylex'
+import type { DaemonSettings, ProviderKind, ProviderProbe } from '@launcher/client'
+import { useQueryClient } from '@tanstack/react-query'
+import { toast } from '@ui-sdk/react/toast'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Virtuoso } from 'react-virtuoso'
+import {
+  daemonKeys,
+  refreshProviderModels,
+  updateProviderClient,
+} from '@/lib/daemon-api'
+import { useDaemon } from '@/lib/daemon-context'
+import {
+  isFavoriteModel,
+  toggleFavoriteModel,
+  useFavoriteModels,
+} from '@/lib/favorite-models'
 import { useI18n } from '@/lib/i18n'
 import {
   nextModelPickerHighlight,
-  selectedModelPickerIndex,
 } from '@/lib/model-picker-presentation'
-import { cn } from '@/lib/utils'
+import {
+  browserProviderProbeStorage,
+  writeProviderProbeCache,
+} from '@/lib/provider-probe-cache'
+import { colors, fonts, radii } from '@/styles/tokens.stylex'
+import { LauncherIcon, ProviderIcon, providerMeta, PROVIDERS } from './launcher-icon'
+import { Button, FloatingPopover, IconButton, MenuChip, TextField } from './primitives'
 
-type PickerTab = 'favorites' | ProviderKind
+type ProviderProbeWithVersion = ProviderProbe & { version: string | null }
+
+const styles = stylex.create({
+  popover: {
+    width: 'min(420px, calc(100vw - 16px))',
+    height: 390,
+    display: 'flex',
+    flexDirection: 'row',
+    overflow: 'hidden',
+  },
+  rail: {
+    width: 46,
+    flexShrink: 0,
+    backgroundColor: colors.inset,
+    borderRightWidth: 1,
+    borderRightStyle: 'solid',
+    borderRightColor: colors.border,
+    paddingBlock: 6,
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: 4,
+    overflowY: 'auto',
+  },
+  railBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: radii.sm,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.overlay,
+    },
+    color: colors.textTertiary,
+    cursor: 'pointer',
+    outline: 'none',
+    transitionProperty: 'background-color, color, transform',
+    transitionDuration: '120ms',
+    transform: {
+      default: 'scale(1)',
+      ':active': 'scale(0.93)',
+    },
+    ':disabled': {
+      opacity: 0.35,
+      cursor: 'not-allowed',
+      transform: 'none',
+    },
+  },
+  railBtnActive: {
+    backgroundColor: colors.overlayStrong,
+    color: colors.text,
+  },
+  main: {
+    flex: 1,
+    minWidth: 0,
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  searchBar: {
+    height: 44,
+    paddingInline: 8,
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    borderBottomWidth: 1,
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.border,
+    flexShrink: 0,
+  },
+  listWrap: {
+    flex: 1,
+    minHeight: 0,
+    paddingBlock: 4,
+  },
+  row: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    height: 36,
+    marginInline: 6,
+    paddingInline: 8,
+    borderRadius: radii.sm,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.overlay,
+    },
+    cursor: 'pointer',
+    width: 'calc(100% - 12px)',
+    textAlign: 'left',
+    transitionProperty: 'background-color',
+    transitionDuration: '100ms',
+  },
+  rowActive: {
+    backgroundColor: colors.overlayStrong,
+  },
+  rowLabel: {
+    flex: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: fonts.body,
+    color: colors.text,
+  },
+  rowSub: {
+    fontSize: fonts.caption,
+    color: colors.textTertiary,
+    flexShrink: 0,
+  },
+  empty: {
+    padding: 20,
+    textAlign: 'center',
+    fontSize: fonts.subhead,
+    color: colors.textGhost,
+  },
+  footer: {
+    height: 36,
+    paddingInline: 10,
+    borderTopWidth: 1,
+    borderTopStyle: 'solid',
+    borderTopColor: colors.border,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    fontSize: fonts.caption,
+    color: colors.textTertiary,
+    flexShrink: 0,
+  },
+  chipText: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    maxWidth: 180,
+  },
+})
 
 export function ModelPicker({
-  session,
-  currentProbe,
-  openSignal,
-  onOpenSignalHandled,
-  onChange,
-  returnFocus,
+  open,
+  onOpenChange,
+  provider,
+  modelId,
+  providerLocked,
+  disabled = false,
+  settings,
+  probes,
+  onSelect,
 }: {
-  session: AgentSession
-  currentProbe?: ProviderProbe
-  openSignal?: number
-  onOpenSignalHandled?: () => void
-  onChange: (provider: ProviderKind, model: ProviderModel) => void
-  returnFocus?: RefObject<HTMLElement | null>
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  provider: ProviderKind
+  modelId: string | null
+  providerLocked: boolean
+  disabled?: boolean
+  settings: DaemonSettings | undefined
+  probes: Partial<Record<ProviderKind, ProviderProbeWithVersion>>
+  onSelect: (provider: ProviderKind, modelId: string | null) => void
 }) {
   const { t } = useI18n()
-  const [open, setOpen] = useState(false)
-  const [query, setQuery] = useState('')
-  const [tab, setTab] = useState<PickerTab>(session.provider)
-  const [highlight, setHighlight] = useState<number | null>(null)
-  const [favorites, setFavorites] = useState<string[]>(() => {
-    if (typeof window === 'undefined') return []
-    try { return JSON.parse(window.localStorage.getItem('launcher.favorite-models') ?? '[]') as string[] }
-    catch { return [] }
+  const { client, config } = useDaemon()
+  const queryClient = useQueryClient()
+  const [tabState, setTabState] = useState<{ base: ProviderKind; value: 'favorites' | ProviderKind }>({
+    base: provider,
+    value: provider,
   })
-  const search = useRef<HTMLInputElement>(null)
-  const list = useRef<HTMLDivElement>(null)
-  const settings = useDaemonSettings()
-  const probes = useProviderProbes(open)
-  const lockedProvider = session.messages.length ? session.provider : null
-  const currentModel = currentProbe?.models.find((model) => model.id === session.model)
-    ?? currentProbe?.models.find((model) => model.is_default)
-    ?? currentProbe?.models[0]
-  const selectedModelId = session.model ?? currentModel?.id
-  const selectedName = currentModel?.name ?? session.model ?? providerMeta(session.provider).shortName
+  const tab = tabState.base === provider ? tabState.value : provider
+  const setTab = (value: 'favorites' | ProviderKind) => setTabState({ base: provider, value })
+  const [query, setQuery] = useState('')
+  const [highlightedIdx, setHighlightedIdx] = useState<number | null>(null)
+  const favorites = useFavoriteModels()
+  const [refreshing, setRefreshing] = useState(false)
+  const [updating, setUpdating] = useState(false)
+  const inputRef = useRef<HTMLInputElement>(null)
 
-  useEffect(() => {
-    if (!openSignal) return
-    setOpen(true)
-    onOpenSignalHandled?.()
-  }, [onOpenSignalHandled, openSignal])
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (disabled && nextOpen) return
+    if (nextOpen) {
+      setTabState({ base: provider, value: provider })
+      setQuery('')
+      setHighlightedIdx(null)
+    }
+    onOpenChange(nextOpen)
+  }
 
   useEffect(() => {
     if (!open) return
-    setQuery('')
-    setTab(session.provider)
-    setHighlight(null)
-  }, [open, session.provider])
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 0)
+    return () => window.clearTimeout(timer)
+  }, [open])
 
-  const probeMap = ({
-    ...(probes.data ?? {}),
-    ...(currentProbe ? { [session.provider]: currentProbe } : {}),
-  }) as Partial<Record<ProviderKind, ProviderProbe>>
+  const enabledProviders = useMemo(() => {
+    const disabled = settings?.disabled_providers ?? []
+    return PROVIDERS.map((p) => p.id).filter((id) => {
+      if (id === provider) return true
+      if (disabled.includes(id)) return false
+      const probe = probes[id]
+      return probe ? probe.installed : false
+    })
+  }, [settings, provider, probes])
 
-  const usable = PROVIDERS.filter(({ id }) => {
-    if (lockedProvider && id !== lockedProvider) return false
-    if (id === session.provider) return true
-    return !settings.data?.disabled_providers.includes(id) && probeMap[id]?.installed
-  })
-  const rows = (() => {
-    const normalized = query.trim().toLowerCase()
-    const providers = normalized ? usable : usable.filter(({ id }) => tab === 'favorites' || id === tab)
-    return providers.flatMap(({ id }) => (probeMap[id]?.models ?? [])
-      .filter((model) => {
-        const key = `${id}:${model.id}`
-        if (!normalized && tab === 'favorites' && !favorites.includes(key)) return false
-        return !normalized || `${model.name} ${model.id} ${model.sub_provider ?? ''} ${providerMeta(id).name}`.toLowerCase().includes(normalized)
-      })
-      .map((model) => ({ provider: id, model })))
-  })()
-  const selectedIndex = selectedModelPickerIndex(
-    rows,
-    session.provider,
-    selectedModelId,
+  const rows = useMemo(() => {
+    const tokens = query
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean)
+    const matchesTokens = (haystack: string) => tokens.every((tok) => haystack.includes(tok))
+    const out: Array<{ provider: ProviderKind; id: string; label: string; isDefault?: boolean }> =
+      []
+    if (tab === 'favorites' && tokens.length === 0) {
+      const disabled = new Set(settings?.disabled_providers ?? [])
+      for (const fav of favorites) {
+        if (providerLocked && fav.provider !== provider) continue
+        if (disabled.has(fav.provider)) continue
+        const probe = probes[fav.provider]
+        if (!probe?.installed) continue
+        const found = probe.models.find((m) => m.id === fav.modelId)
+        if (!found) continue
+        out.push({
+          provider: fav.provider,
+          id: fav.modelId,
+          label: found.sub_provider ? `${found.name} · ${found.sub_provider}` : found.name,
+          isDefault: found.is_default,
+        })
+      }
+      return out
+    }
+    const targetProviders =
+      tokens.length > 0 && !providerLocked
+        ? enabledProviders
+        : [tab === 'favorites' ? provider : tab]
+    for (const pKind of targetProviders) {
+      const probe = probes[pKind]
+      const models = probe?.models ?? []
+      const pName = PROVIDERS.find((p) => p.id === pKind)?.name ?? pKind
+      for (const model of models) {
+        const hay = `${model.name} ${model.id} ${model.sub_provider ?? ''} ${pName}`.toLowerCase()
+        if (!matchesTokens(hay)) continue
+        out.push({
+          provider: pKind,
+          id: model.id,
+          label: model.sub_provider ? `${model.name} · ${model.sub_provider}` : model.name,
+          isDefault: model.is_default,
+        })
+      }
+    }
+    return out
+  }, [
+    tab,
+    favorites,
+    probes,
+    query,
+    providerLocked,
+    provider,
+    enabledProviders,
+    settings?.disabled_providers,
+  ])
+
+  const activeProvider: ProviderKind = tab === 'favorites' ? provider : tab
+  const activeProbe = probes[activeProvider]
+  const currentModelLabel = useMemo(() => {
+    const probe = probes[provider]
+    const defaultModel = probe?.models.find((m) => m.is_default)
+    const found = modelId
+      ? probe?.models.find((m) => m.id === modelId)
+      : defaultModel
+    return found?.name ?? modelId ?? providerMeta(provider).shortName
+  }, [probes, provider, modelId])
+
+  function toggleFavorite(targetProvider: ProviderKind, targetModel: string) {
+    toggleFavoriteModel(targetProvider, targetModel)
+  }
+
+  async function handleRefresh() {
+    if (!client || !config || refreshing) return
+    setRefreshing(true)
+    try {
+      const binaryOverride = settings?.provider_binary_overrides?.[activeProvider] ?? null
+      const fresh = await refreshProviderModels(client, activeProvider, binaryOverride)
+      queryClient.setQueryData(
+        daemonKeys.provider(config.address, activeProvider, binaryOverride),
+        fresh,
+      )
+      writeProviderProbeCache(
+        browserProviderProbeStorage(),
+        config.address,
+        activeProvider,
+        binaryOverride,
+        fresh,
+      )
+      toast.success(t('providers.models_refreshed'))
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  async function handleUpdateCli() {
+    if (!client || !config || !activeProbe?.path || updating) return
+    setUpdating(true)
+    try {
+      const fresh = await updateProviderClient(client, activeProvider, activeProbe.path)
+      const binaryOverride = settings?.provider_binary_overrides?.[activeProvider] ?? null
+      queryClient.setQueryData(
+        daemonKeys.provider(config.address, activeProvider, binaryOverride),
+        fresh,
+      )
+      writeProviderProbeCache(
+        browserProviderProbeStorage(),
+        config.address,
+        activeProvider,
+        binaryOverride,
+        fresh,
+      )
+      toast.success(t('providers.updated'))
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setUpdating(false)
+    }
+  }
+
+  const railTabs = useMemo<Array<'favorites' | ProviderKind>>(
+    () => ['favorites', ...enabledProviders.filter((id) => !providerLocked || id === provider)],
+    [enabledProviders, providerLocked, provider],
   )
 
-  useEffect(() => {
-    setHighlight((current) => current === null
-      ? null
-      : Math.min(current, Math.max(0, rows.length - 1)))
-  }, [rows.length])
+  const activeRowIndex = useMemo(() => {
+    if (rows.length === 0) return -1
+    if (highlightedIdx !== null && highlightedIdx >= 0 && highlightedIdx < rows.length) {
+      return highlightedIdx
+    }
+    const found = rows.findIndex(
+      (r) => r.provider === provider && (r.id === modelId || (!modelId && r.isDefault)),
+    )
+    return found >= 0 ? found : 0
+  }, [rows, highlightedIdx, provider, modelId])
 
-  useEffect(() => {
-    if (!open || query.trim()) return
-    const frame = requestAnimationFrame(() => {
-      if (selectedIndex < 0) {
-        list.current?.scrollTo({ top: 0 })
-        return
-      }
-      list.current
-        ?.querySelector<HTMLElement>(`[data-model-index="${selectedIndex}"]`)
-        ?.scrollIntoView({ block: 'nearest' })
-    })
-    return () => cancelAnimationFrame(frame)
-  }, [open, query, selectedIndex, tab])
-
-  function choose(index: number) {
-    const row = rows[index]
-    if (!row) return
-    onChange(row.provider, row.model)
-    setOpen(false)
-  }
-
-  function toggleFavorite(provider: ProviderKind, model: string) {
-    const key = `${provider}:${model}`
-    setFavorites((current) => {
-      const next = current.includes(key) ? current.filter((item) => item !== key) : [...current, key]
-      window.localStorage.setItem('launcher.favorite-models', JSON.stringify(next))
-      return next
-    })
-  }
+  const isGlobalSearch = query.trim().length > 0 && !providerLocked
 
   return (
-    <Popover.Root modal={false} open={open} onOpenChange={setOpen}>
-      <Popover.Trigger
-        aria-label={t('models.choose')}
-        className={cn(
-          'flex h-6 max-w-[224px] items-center gap-1.5 rounded-[6px] px-[7px] text-[11.5px] text-[var(--text-secondary)] outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50',
-          open && 'bg-accent text-foreground',
-        )}
-        disabled={session.status !== 'idle'}
-      >
-        <ProviderIcon className="size-[10.5px]" provider={session.provider} />
-        <span className="truncate">{selectedName}</span>
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Positioner
-          align="start"
-          className="z-[100] outline-none"
-          collisionPadding={8}
-          side="top"
-          sideOffset={4}
+    <FloatingPopover
+      open={open && !disabled}
+      onOpenChange={handleOpenChange}
+      side="top"
+      align="start"
+      radius="lg"
+      xstyle={styles.popover}
+      trigger={
+        <MenuChip active={open && !disabled} disabled={disabled} aria-label={t('composer.choose_model')}>
+          <ProviderIcon provider={provider} size="sm" />
+          <span {...stylex.props(styles.chipText)}>{currentModelLabel}</span>
+          <LauncherIcon name="chevronDown" size="xs" />
+        </MenuChip>
+      }
+    >
+      <div {...stylex.props(styles.rail)}>
+        <button
+          type="button"
+          title={t('models.favorites')}
+          aria-label={t('models.favorites')}
+          onClick={() => {
+            setTab('favorites')
+            setQuery('')
+            setHighlightedIdx(null)
+          }}
+          {...stylex.props(styles.railBtn, tab === 'favorites' && styles.railBtnActive)}
         >
-          <Popover.Popup
-            aria-label={t('models.choose')}
-            className="launcher-popover-surface flex h-[390px] w-[460px] max-w-[calc(100vw-32px)] overflow-hidden rounded-[12px] outline-none"
-            finalFocus={returnFocus
-              ? (closeType) => closeType === 'keyboard' ? true : returnFocus.current
-              : undefined}
-            initialFocus={search}
-            role="dialog"
-          >
-          <div className="flex h-full w-[50px] shrink-0 flex-col items-center gap-1 overflow-y-auto border-r bg-background p-[5px]">
-            <ModelTab active={tab === 'favorites' && !query} label={t('models.favorites')} onClick={() => { setTab('favorites'); setQuery(''); setHighlight(null) }}>
-              <LauncherIcon className="size-[17px]" name="star" />
-            </ModelTab>
-            <div className="my-[3px] h-px w-[34px] shrink-0 bg-border" />
-            {PROVIDERS.map((provider) => {
-              const enabled = usable.some((candidate) => candidate.id === provider.id)
-              return (
-                <ModelTab
-                  active={tab === provider.id && !query}
-                  disabled={!enabled}
-                  key={provider.id}
-                  label={provider.name}
-                  onClick={() => { setTab(provider.id); setQuery(''); setHighlight(null) }}
-                >
-                  <ProviderIcon className="size-[18px]" provider={provider.id} />
-                </ModelTab>
-              )
-            })}
-          </div>
-          <div className="flex min-w-0 flex-1 flex-col bg-card">
-            <div className="h-[52px] shrink-0 px-3 pb-2 pt-2.5">
-              <label className="flex h-[34px] items-center gap-2 rounded-[9px] bg-[var(--raised)] px-2.5">
-                <LauncherIcon className="size-[15px] text-[var(--text-secondary)]" name="search" />
-                <input
-                  aria-activedescendant={highlight !== null && rows[highlight]
-                    ? `model-${rows[highlight]!.provider}-${rows[highlight]!.model.id}`
-                    : undefined}
-                  className="min-w-0 flex-1 bg-transparent text-[12px] outline-none placeholder:text-[var(--text-ghost)]"
-                  placeholder={t('input.search_models')}
-                  ref={search}
-                  value={query}
-                  onChange={(event) => {
-                    const next = event.target.value
-                    setQuery(next)
-                    setHighlight(next.trim() ? 0 : null)
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.key === 'ArrowDown') {
-                      event.preventDefault()
-                      setHighlight((current) => nextModelPickerHighlight(current, rows.length, 'next'))
-                    } else if (event.key === 'ArrowUp') {
-                      event.preventDefault()
-                      setHighlight((current) => nextModelPickerHighlight(current, rows.length, 'previous'))
-                    } else if (event.key === 'Enter') {
-                      event.preventDefault()
-                      choose(highlight ?? (selectedIndex >= 0 ? selectedIndex : 0))
-                    } else if (event.key === 'Tab' && !query) {
-                      event.preventDefault()
-                      const tabs: PickerTab[] = ['favorites', ...usable.map(({ id }) => id)]
-                      const current = tabs.indexOf(tab)
-                      const delta = event.shiftKey ? -1 : 1
-                      setTab(tabs[(current + delta + tabs.length) % tabs.length]!)
-                      setHighlight(null)
-                    }
-                  }}
-                />
-              </label>
+          <LauncherIcon name="star" size="sm" />
+        </button>
+        {enabledProviders.map((kind) => {
+          const itemDisabled = providerLocked && kind !== provider
+          return (
+            <button
+              key={kind}
+              type="button"
+              disabled={itemDisabled}
+              title={providerMeta(kind).name}
+              aria-label={providerMeta(kind).name}
+              onClick={() => {
+                setTab(kind)
+                setQuery('')
+                setHighlightedIdx(null)
+              }}
+              {...stylex.props(styles.railBtn, tab === kind && styles.railBtnActive)}
+            >
+              <ProviderIcon provider={kind} size="md" />
+            </button>
+          )
+        })}
+      </div>
+
+      <div {...stylex.props(styles.main)}>
+        <div {...stylex.props(styles.searchBar)}>
+          <TextField
+            ref={inputRef}
+            size="compact"
+            leadingIcon="search"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value)
+              setHighlightedIdx(0)
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown' && rows.length > 0) {
+                e.preventDefault()
+                setHighlightedIdx(nextModelPickerHighlight(activeRowIndex, rows.length, 'next'))
+              } else if (e.key === 'ArrowUp' && rows.length > 0) {
+                e.preventDefault()
+                setHighlightedIdx(
+                  nextModelPickerHighlight(activeRowIndex, rows.length, 'previous'),
+                )
+              } else if (e.key === 'Enter' && activeRowIndex >= 0 && rows[activeRowIndex]) {
+                e.preventDefault()
+                const chosen = rows[activeRowIndex]!
+                onSelect(chosen.provider, chosen.id)
+                onOpenChange(false)
+              } else if (e.key === 'Tab' && railTabs.length > 1) {
+                e.preventDefault()
+                const cur = railTabs.indexOf(tab)
+                const next =
+                  (cur + (e.shiftKey ? -1 : 1) + railTabs.length) % railTabs.length
+                setTab(railTabs[next]!)
+                setQuery('')
+                setHighlightedIdx(null)
+              }
+            }}
+            placeholder={t('models.search_placeholder')}
+          />
+          <IconButton
+            icon="rotateCw"
+            size="sm"
+            spin={refreshing}
+            aria-label={t('actions.refresh')}
+            onClick={() => void handleRefresh()}
+          />
+        </div>
+
+        <div {...stylex.props(styles.listWrap)}>
+          {rows.length === 0 ? (
+            <div {...stylex.props(styles.empty)}>
+              {tab === 'favorites' && !query.trim()
+                ? t('models.favorite_hint')
+                : t('models.none_found')}
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto p-[9px]" ref={list}>
-              {!rows.length && (
-                <div className="grid h-full place-items-center text-[11.5px] text-[var(--text-ghost)]">
-                  {t(query
-                    ? 'models.none_found'
-                    : tab === 'favorites'
-                      ? 'models.favorite_hint'
-                      : probes.isFetching
-                        ? 'models.loading'
-                        : 'models.none_reported')}
-                </div>
-              )}
-              {rows.map((row, index) => {
-                const selected = row.provider === session.provider && row.model.id === selectedModelId
-                const favorite = favorites.includes(`${row.provider}:${row.model.id}`)
+          ) : (
+            <Virtuoso
+              style={{ height: '100%' }}
+              data={rows}
+              itemContent={(idx, row) => {
+                const isSelected =
+                  row.provider === provider &&
+                  (row.id === modelId || (!modelId && row.isDefault))
+                const isHighlighted = idx === activeRowIndex
+                const isFav = isFavoriteModel(favorites, row.provider, row.id)
                 return (
                   <div
-                    aria-selected={selected}
-                    className={cn(
-                      'flex h-[58px] w-full items-center gap-2.5 rounded-[9px] border border-transparent px-3 text-left outline-none hover:bg-accent',
-                      selected && 'bg-accent',
-                      index === highlight && 'border-ring bg-accent',
-                    )}
-                    id={`model-${row.provider}-${row.model.id}`}
-                    key={`${row.provider}-${row.model.id}`}
-                    data-model-index={index}
-                    role="option"
+                    role="button"
                     tabIndex={0}
-                    onClick={() => choose(index)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault()
-                        choose(index)
+                    onMouseEnter={() => setHighlightedIdx(idx)}
+                    onClick={() => {
+                      onSelect(row.provider, row.id)
+                      onOpenChange(false)
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        onSelect(row.provider, row.id)
+                        onOpenChange(false)
                       }
                     }}
-                    onMouseEnter={() => setHighlight(index)}
+                    {...stylex.props(
+                      styles.row,
+                      (isSelected || isHighlighted) && styles.rowActive,
+                    )}
                   >
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[13px] font-semibold">{row.model.name}</span>
-                      <span className="mt-1 flex items-center gap-1.5 truncate text-[11px] text-[var(--text-tertiary)]">
-                        <ProviderIcon className="size-[10.5px]" provider={row.provider} />
-                        {row.model.sub_provider ?? providerMeta(row.provider).name}
-                      </span>
-                    </span>
-                    <span
-                      aria-label={t(favorite ? 'models.remove_favorite' : 'models.add_favorite')}
-                      className="grid size-7 shrink-0 place-items-center rounded-md hover:bg-[color:var(--foreground)]/[0.08]"
-                      role="button"
-                      tabIndex={0}
-                      onClick={(event) => { event.stopPropagation(); toggleFavorite(row.provider, row.model.id) }}
-                      onKeyDown={(event) => {
-                        if (event.key === 'Enter' || event.key === ' ') {
-                          event.preventDefault()
-                          event.stopPropagation()
-                          toggleFavorite(row.provider, row.model.id)
-                        }
+                    {tab === 'favorites' || isGlobalSearch ? (
+                      <ProviderIcon provider={row.provider} size="sm" />
+                    ) : null}
+                    <span {...stylex.props(styles.rowLabel)}>{row.label}</span>
+                    {isSelected ? <LauncherIcon name="check" size="xs" /> : null}
+                    <IconButton
+                      icon={isFav ? 'starFilled' : 'star'}
+                      size="xs"
+                      aria-label={
+                        isFav
+                          ? t('provider_page.unfavorite_model')
+                          : t('provider_page.favorite_model')
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        toggleFavorite(row.provider, row.id)
                       }}
-                    >
-                      <LauncherIcon className={cn('size-3.5 text-[var(--text-ghost)]', favorite && 'text-amber-500')} name={favorite ? 'starFilled' : 'star'} />
-                    </span>
+                    />
                   </div>
                 )
-              })}
-            </div>
-          </div>
-          </Popover.Popup>
-        </Popover.Positioner>
-      </Popover.Portal>
-    </Popover.Root>
-  )
-}
+              }}
+            />
+          )}
+        </div>
 
-function ModelTab({ children, label, active, disabled = false, onClick }: { children: React.ReactNode; label: string; active: boolean; disabled?: boolean; onClick: () => void }) {
-  return (
-    <button
-      aria-label={label}
-      className={cn('grid size-[38px] shrink-0 place-items-center rounded-[7px] text-[var(--text-tertiary)] outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-35', active && 'bg-accent text-foreground')}
-      disabled={disabled}
-      type="button"
-      onClick={onClick}
-    >
-      {children}
-    </button>
+        <div {...stylex.props(styles.footer)}>
+          <span>
+            {providerMeta(activeProvider).shortName}
+            {activeProbe?.version ? ` · v${activeProbe.version}` : ''}
+          </span>
+          {activeProbe?.path ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={updating}
+              onClick={() => void handleUpdateCli()}
+            >
+              {updating ? <LauncherIcon name="loaderCircle" size="xs" spin /> : null}
+              <span>{t('providers.update_cli')}</span>
+            </Button>
+          ) : null}
+        </div>
+      </div>
+    </FloatingPopover>
   )
 }

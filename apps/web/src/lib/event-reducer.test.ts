@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'vitest'
 import type { AgentSession, SequencedEvent } from '@launcher/client'
 import { reduceRuntimeEvent } from './event-reducer'
 

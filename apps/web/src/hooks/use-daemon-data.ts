@@ -6,6 +6,7 @@ import {
   daemonKeys,
   discoverComposerCommands,
   hydrateSession,
+  inspectProvider,
   inspectWorkspaceBranches,
   listSessionTurnRefs,
   listComposerFiles,
@@ -200,17 +201,46 @@ export function useProviderDetections(enabled = true) {
   const settings = useDaemonSettings()
   const active = enabled && phase === 'connected' && Boolean(client && config && settings.data)
   const queries = useQueries({
-    queries: PROVIDERS.map(({ id }) => ({
-      queryKey: daemonKeys.providerDetection(config?.address ?? 'disconnected', id),
-      queryFn: () => probeProvider(requireClient(client), id, settings.data!, {
-        discoverModels: false,
-        probeVersion: false,
-      }),
-      enabled: active,
-      staleTime: 60_000,
-    })),
+    queries: PROVIDERS.map(({ id }) => {
+      const binaryOverride = settings.data?.provider_binary_overrides?.[id] ?? null
+      return {
+        queryKey: daemonKeys.providerDetection(
+          config?.address ?? 'disconnected',
+          id,
+          binaryOverride,
+        ),
+        queryFn: () =>
+          probeProvider(requireClient(client), id, settings.data!, {
+            discoverModels: false,
+            probeVersion: false,
+          }),
+        enabled: active,
+        staleTime: 60_000,
+      }
+    }),
   })
   return collectProviderQueries(queries)
+}
+
+export function useProviderInspect(
+  provider: ProviderKind | null,
+  projectRoot?: string | null,
+) {
+  const { client, config, phase } = useDaemon()
+  const settings = useDaemonSettings()
+  const binaryOverride = provider ? (settings.data?.provider_binary_overrides?.[provider] ?? null) : null
+  return useQuery({
+    queryKey: daemonKeys.providerInspect(
+      config?.address ?? 'disconnected',
+      provider ?? 'codex',
+      projectRoot ?? null,
+      binaryOverride,
+    ),
+    queryFn: () =>
+      inspectProvider(requireClient(client), provider!, projectRoot ?? null, binaryOverride),
+    enabled: phase === 'connected' && Boolean(client && config && provider && settings.data),
+    staleTime: 30_000,
+  })
 }
 
 export function useUsageHistory(
@@ -218,10 +248,16 @@ export function useUsageHistory(
   projects: Parameters<typeof loadUsageHistory>[2],
 ) {
   const { client, config, phase } = useDaemon()
+  const projectRootsKey = projects
+    .map((p) => p.path)
+    .slice()
+    .sort()
+    .join('\0')
   return useQuery({
-    queryKey: daemonKeys.usage(config?.address ?? 'disconnected', window),
+    queryKey: daemonKeys.usage(config?.address ?? 'disconnected', window, projectRootsKey),
     queryFn: () => loadUsageHistory(requireClient(client), window, projects),
     enabled: phase === 'connected' && Boolean(client && config),
+    staleTime: 120_000,
     placeholderData: (previous) => previous,
   })
 }

@@ -1062,13 +1062,17 @@ pub struct AgentSession {
     /// `turns`. Those are empty because nothing fetched them, not because the
     /// session is empty — never persist a skeleton, and never conclude from one
     /// that a session has no history.
-    #[serde(skip, default = "detail_loaded_default")]
+    #[serde(default = "detail_loaded_default", skip_serializing_if = "is_true")]
     pub detail_loaded: bool,
 }
 
 /// Anything deserialized from a `data` blob carries its full detail.
 fn detail_loaded_default() -> bool {
     true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl AgentSession {

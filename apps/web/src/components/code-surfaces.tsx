@@ -1,3 +1,4 @@
+import * as stylex from '@stylexjs/stylex'
 import {
   parsePatchFiles,
   preloadHighlighter,
@@ -28,6 +29,37 @@ import {
 } from 'react'
 import { useI18n } from '../lib/i18n'
 import { compactReviewPatch, createReviewDiffLoader } from '../lib/review-diff'
+import { colors, fonts } from '@/styles/tokens.stylex'
+
+const surfaceStyles = stylex.create({
+  editorWrap: {
+    position: 'relative',
+    height: '100%',
+    minHeight: 0,
+    minWidth: 0,
+    flex: 1,
+    overflow: 'auto',
+    backgroundColor: colors.surface,
+  },
+  diffWrap: {
+    position: 'relative',
+    width: '100%',
+    height: '100%',
+    minHeight: 0,
+    minWidth: 0,
+    backgroundColor: colors.surface,
+  },
+  loading: {
+    pointerEvents: 'none',
+    position: 'absolute',
+    inset: 0,
+    display: 'grid',
+    placeItems: 'center',
+    backgroundColor: colors.surface,
+    fontSize: fonts.caption,
+    color: colors.textTertiary,
+  },
+})
 
 const sharedOptions = {
   overflow: 'wrap' as const,
@@ -175,12 +207,10 @@ export function CodeFileSurface({
 
   return (
     <EditProvider createEditor={createFileEditor}>
-      <div
-        className="relative h-full min-h-0 min-w-0 flex-1 overflow-auto bg-card"
-        onPointerDown={focusEditorFromCanvas}
-      >
+      <div {...stylex.props(surfaceStyles.editorWrap)} onPointerDown={focusEditorFromCanvas}>
         <DiffsFile
-          className="launcher-code-editor launcher-code-surface h-full min-h-full min-w-full bg-card"
+          className="launcher-code-editor launcher-code-surface"
+          style={{ height: '100%', minHeight: '100%', minWidth: '100%' }}
           disableWorkerPool
           edit
           editorOptions={editorOptions}
@@ -234,7 +264,7 @@ function CodeDiffSurfaceContent({
   const { t } = useI18n()
   const themeType = useResolvedTheme()
   const codeView = useRef<CodeViewHandle<undefined>>(null)
-  const [renderReady, setRenderReady] = useState(false)
+  const [readyCacheKey, setReadyCacheKey] = useState<string | null>(null)
   const [model] = useState(() => {
     // The daemon hydrates review patches so the native client can expand any
     // hidden range locally. Parse a compact patch for the initial render, then
@@ -280,23 +310,21 @@ function CodeDiffSurfaceContent({
     onFiles?.(model.files)
   }, [model.files, onFiles])
 
+  const renderReady = !model.items.length || readyCacheKey === model.cacheKey
+
   useEffect(() => {
-    setRenderReady(false)
-    if (!model.items.length) {
-      setRenderReady(true)
-      return
-    }
+    if (!model.items.length) return
     let frame = 0
     const check = () => {
       if (codeView.current?.getInstance()?.getRenderedItems().length) {
-        setRenderReady(true)
+        setReadyCacheKey(model.cacheKey)
         return
       }
       frame = window.requestAnimationFrame(check)
     }
     frame = window.requestAnimationFrame(check)
     return () => window.cancelAnimationFrame(frame)
-  }, [model.cacheKey])
+  }, [model.cacheKey, model.items.length])
 
   useImperativeHandle(forwardedRef, () => ({
     scrollToFile(id: string) {
@@ -305,11 +333,10 @@ function CodeDiffSurfaceContent({
   }), [])
 
   return (
-    <div className="relative size-full min-h-0 min-w-0 bg-background">
-      {/* CodeView virtualizes both the multi-file item list and each file's
-          rendered lines. Keep it as this surface's only scroll virtualizer. */}
+    <div {...stylex.props(surfaceStyles.diffWrap)}>
       <CodeView
-        className="launcher-code-surface size-full overflow-auto bg-background"
+        className="launcher-code-surface"
+        style={{ width: '100%', height: '100%', overflow: 'auto' }}
         disableWorkerPool={disableWorkerPool}
         items={model.items}
         options={options}
@@ -364,11 +391,7 @@ function CodeSurfaceWorkerBoundary({
 
 function CodeSurfaceLoading({ label }: { label: string }) {
   return (
-    <div
-      aria-live="polite"
-      className="pointer-events-none absolute inset-0 grid place-items-center bg-background text-[11px] text-[var(--text-tertiary)]"
-      role="status"
-    >
+    <div aria-live="polite" role="status" {...stylex.props(surfaceStyles.loading)}>
       {label}
     </div>
   )

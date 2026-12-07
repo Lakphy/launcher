@@ -1,143 +1,248 @@
-import { useEffect, useState, type FormEvent } from 'react'
-import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { StartupScreen } from '@/components/startup-screen'
-import { LauncherIcon } from '@/components/launcher-icon'
-import { useDocumentTitle } from '@/hooks/use-document-title'
-import { bundledWebUI, useDaemon } from '@/lib/daemon-context'
+import * as stylex from '@stylexjs/stylex'
+import { useState, type FormEvent } from 'react'
+import appIconUrl from '../../../../resources/app-icon.png'
+import { useDaemon, bundledWebUI } from '@/lib/daemon-context'
 import { useI18n } from '@/lib/i18n'
-import launcherAppIconUrl from '../../../../resources/app-icon.png'
+import { colors, fonts, radii } from '@/styles/tokens.stylex'
+import { LauncherIcon } from './launcher-icon'
+import { Button, CheckBox, IconButton, TextField } from './primitives'
 
-export function ConnectionPanel({ title }: { title?: string } = {}) {
-  const { t } = useI18n()
+const cardEnter = stylex.keyframes({
+  '0%': { opacity: 0, transform: 'scale(0.97) translateY(6px)' },
+  '100%': { opacity: 1, transform: 'scale(1) translateY(0)' },
+})
+
+const styles = stylex.create({
+  shell: {
+    width: '100%',
+    height: '100%',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 20,
+    backgroundColor: colors.sidebar,
+    color: colors.text,
+    overflowY: 'auto',
+  },
+  card: {
+    width: 'min(400px, 100%)',
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.raised,
+    padding: 24,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 18,
+    animationName: cardEnter,
+    animationDuration: '200ms',
+    animationTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
+    animationFillMode: 'both',
+  },
+  header: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: 10,
+    textAlign: 'center',
+  },
+  appIcon: {
+    width: 44,
+    height: 44,
+    borderRadius: radii.md,
+  },
+  title: {
+    margin: 0,
+    fontSize: fonts.title,
+    lineHeight: fonts.titleLine,
+    fontWeight: 600,
+    color: colors.text,
+  },
+  subtitle: {
+    margin: 0,
+    fontSize: fonts.subhead,
+    lineHeight: fonts.subheadLine,
+    color: colors.textTertiary,
+  },
+  form: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 12,
+  },
+  field: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+  },
+  label: {
+    fontSize: fonts.subhead,
+    lineHeight: fonts.subheadLine,
+    fontWeight: 500,
+    color: colors.textSecondary,
+  },
+  rememberRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    fontSize: fonts.subhead,
+    lineHeight: fonts.subheadLine,
+    color: colors.textSecondary,
+    cursor: 'pointer',
+    userSelect: 'none',
+  },
+  errorBox: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: 8,
+    paddingBlock: 8,
+    paddingInline: 10,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.dangerSoft,
+    color: colors.danger,
+    fontSize: fonts.subhead,
+    lineHeight: fonts.subheadLine,
+  },
+  note: {
+    margin: 0,
+    fontSize: fonts.caption,
+    lineHeight: fonts.captionLine,
+    color: colors.textTertiary,
+    textAlign: 'center',
+  },
+  submit: {
+    width: '100%',
+    marginTop: 2,
+  },
+})
+
+export function ConnectionPanel() {
   const { config, phase, error, connect } = useDaemon()
-  useDocumentTitle(title)
-  const [address, setAddress] = useState(config?.address ?? '')
-  const [token, setToken] = useState(config?.token ?? '')
-  const [tokenRevealed, setTokenRevealed] = useState(false)
-  const [remember, setRemember] = useState(config?.remember ?? false)
+  const { t } = useI18n()
+  const [address, setAddress] = useState(config?.address ?? 'ws://127.0.0.1:34123')
+  const [token, setToken] = useState(bundledWebUI ? '' : (config?.token ?? ''))
+  const [remember, setRemember] = useState(config?.remember ?? true)
+  const [showSecret, setShowSecret] = useState(false)
   const [localError, setLocalError] = useState<string | null>(null)
 
-  useEffect(() => {
-    if (!config) return
-    setAddress(config.address)
-    setToken(config.token)
-    setTokenRevealed(false)
-    setRemember(config.remember)
-  }, [config])
+  const connecting = phase === 'connecting'
+  const activeError = localError ?? error
 
-  if (phase === 'booting' || (phase === 'connecting' && config)) {
-    return <StartupScreen />
-  }
-
-  async function submit(event: FormEvent) {
+  async function handleSubmit(event: FormEvent) {
     event.preventDefault()
     setLocalError(null)
     try {
-      await connect({ address, token, remember })
+      await connect({
+        address: bundledWebUI ? '' : address.trim(),
+        token,
+        remember,
+      })
     } catch (cause) {
       setLocalError(cause instanceof Error ? cause.message : String(cause))
     }
   }
 
-  const visibilityLabel = bundledWebUI
-    ? t(tokenRevealed ? 'daemon.web_hide_password' : 'daemon.web_show_password')
-    : t(tokenRevealed ? 'daemon.hide_token' : 'daemon.reveal_token')
-
   return (
-    <main className="flex min-h-dvh w-full items-center justify-center overflow-y-auto bg-background p-5 pb-12">
-      <div className="w-full max-w-[520px]">
-        <div className="text-center">
-          <img
-            alt="Launcher"
-            className="mx-auto size-8 rounded-[8px]"
-            draggable={false}
-            src={launcherAppIconUrl}
-          />
-          <h1 className="mt-3 text-xl font-medium tracking-tight">{t('web.connect_title')}</h1>
-          <p className="mx-auto mt-2 max-w-sm text-[12.5px] leading-[19px] text-[var(--text-tertiary)]">
-            {t(bundledWebUI ? 'daemon.web_login_hint' : 'web.connect_description')}
+    <main {...stylex.props(styles.shell)}>
+      <section
+        {...stylex.props(styles.card)}
+        aria-label={bundledWebUI ? t('web.bundled_title') : t('web.connect_title')}
+      >
+        <header {...stylex.props(styles.header)}>
+          <img src={appIconUrl} alt="Launcher" {...stylex.props(styles.appIcon)} />
+          <h1 {...stylex.props(styles.title)}>
+            {bundledWebUI ? t('web.bundled_title') : t('web.connect_title')}
+          </h1>
+          <p {...stylex.props(styles.subtitle)}>
+            {bundledWebUI ? t('web.bundled_subtitle') : t('web.connect_subtitle')}
           </p>
-        </div>
+        </header>
 
-        <section className="mt-6 rounded-[13px] bg-[var(--raised)] p-5">
-          <form className="space-y-4" onSubmit={submit}>
-            {!bundledWebUI && <label className="grid gap-1.5 sm:grid-cols-[120px_1fr] sm:items-center">
-              <span className="text-[12px] font-medium">{t('daemon.websocket_url')}</span>
-              <Input
-                autoCapitalize="none"
-                autoCorrect="off"
-                className="bg-card"
-                inputMode="url"
-                placeholder="wss://launcher.example.com"
+        <form onSubmit={(e) => void handleSubmit(e)} {...stylex.props(styles.form)}>
+          {!bundledWebUI ? (
+            <label {...stylex.props(styles.field)}>
+              <span {...stylex.props(styles.label)}>{t('web.daemon_url')}</span>
+              <TextField
+                size="lg"
+                mono
+                leadingIcon="server"
                 value={address}
-                onChange={(event) => setAddress(event.target.value)}
+                onChange={(e) => setAddress(e.target.value)}
+                placeholder="wss://daemon.example.com"
+                autoComplete="url"
+                disabled={connecting}
+                required
               />
-            </label>}
-            <div className="grid gap-1.5 sm:grid-cols-[120px_1fr] sm:items-center">
-              <label className="text-[12px] font-medium" htmlFor="daemon-connection-token">
-                {t(bundledWebUI ? 'daemon.web_password' : 'daemon.token')}
-              </label>
-              <div className="relative">
-                <Input
-                  autoComplete="current-password"
-                  className="bg-card pr-10"
-                  id="daemon-connection-token"
-                  placeholder={t(bundledWebUI ? 'daemon.web_password' : 'web.token_placeholder')}
-                  required
-                  type={tokenRevealed ? 'text' : 'password'}
-                  value={token}
-                  onChange={(event) => setToken(event.target.value)}
-                />
-                <Button
-                  aria-label={visibilityLabel}
-                  aria-pressed={tokenRevealed}
-                  className="absolute right-1 top-1 size-7 text-[var(--text-tertiary)]"
-                  size="icon-sm"
-                  title={visibilityLabel}
-                  type="button"
-                  variant="ghost"
-                  onClick={() => setTokenRevealed((revealed) => !revealed)}
-                >
-                  <LauncherIcon name={tokenRevealed ? 'eyeOff' : 'eye'} />
-                </Button>
-              </div>
-            </div>
-            <label className="flex cursor-pointer items-start gap-2.5 border-t pt-4 text-[12px]">
-              <input
-                checked={remember}
-                className="mt-0.5 size-4 accent-foreground"
-                type="checkbox"
-                onChange={(event) => setRemember(event.target.checked)}
-              />
-              <span>
-                {t(bundledWebUI ? 'web.remember_me' : 'web.remember_device')}
-                <span className="mt-0.5 block text-[10.5px] leading-4 text-[var(--text-tertiary)]">
-                  {t(bundledWebUI ? 'web.remember_login_hint' : 'web.remember_device_description')}
-                </span>
-              </span>
             </label>
-            {(localError || error) && (
-              <div role="alert" className="rounded-lg bg-[var(--danger-soft)] px-3 py-2 text-[12px] text-destructive">
-                {localError || error}
-              </div>
-            )}
-            <div className="flex justify-end">
-              <Button className="rounded-full px-4" type="submit" disabled={phase === 'connecting'}>
-                {phase === 'connecting' ? t('web.connecting') : t('web.connect')}
-                {phase !== 'connecting' && <LauncherIcon name="arrowRight" />}
-              </Button>
-            </div>
-          </form>
-        </section>
+          ) : null}
 
-        {!bundledWebUI && <div className="mt-3 flex gap-2 rounded-lg bg-accent px-3 py-2 text-[10.5px] leading-4 text-[var(--text-tertiary)]">
-          <LauncherIcon className="mt-0.5 size-3.5 shrink-0" name="lock" />
-          <p>
-            {t('web.security_warning')}
-          </p>
-        </div>}
-      </div>
+          <label {...stylex.props(styles.field)}>
+            <span {...stylex.props(styles.label)}>
+              {bundledWebUI ? t('web.password_label') : t('web.token_label')}
+            </span>
+            <TextField
+              size="lg"
+              mono={!bundledWebUI}
+              leadingIcon="lock"
+              type={showSecret ? 'text' : 'password'}
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+              placeholder={
+                bundledWebUI ? t('web.password_placeholder') : t('web.token_placeholder')
+              }
+              autoComplete={bundledWebUI ? 'current-password' : 'off'}
+              autoFocus
+              disabled={connecting}
+              required
+              trailing={
+                <IconButton
+                  icon={showSecret ? 'eyeOff' : 'eye'}
+                  size="sm"
+                  aria-label={showSecret ? t('actions.hide') : t('actions.show')}
+                  onClick={() => setShowSecret((prev) => !prev)}
+                />
+              }
+            />
+          </label>
+
+          <label {...stylex.props(styles.rememberRow)}>
+            <CheckBox
+              checked={remember}
+              onCheckedChange={setRemember}
+              disabled={connecting}
+              aria-label={bundledWebUI ? t('web.remember_me') : t('web.remember_connection')}
+            />
+            <span>
+              {bundledWebUI ? t('web.remember_30_days') : t('web.remember_connection')}
+            </span>
+          </label>
+
+          {activeError ? (
+            <div role="alert" {...stylex.props(styles.errorBox)}>
+              <LauncherIcon name="alert" size="sm" />
+              <span>{activeError}</span>
+            </div>
+          ) : null}
+
+          <Button
+            type="submit"
+            variant="primary"
+            size="lg"
+            disabled={connecting || !token.trim() || (!bundledWebUI && !address.trim())}
+            xstyle={styles.submit}
+          >
+            {connecting ? <LauncherIcon name="loaderCircle" size="sm" spin /> : null}
+            <span>{connecting ? t('web.connecting') : t('web.connect_action')}</span>
+          </Button>
+        </form>
+
+        <p {...stylex.props(styles.note)}>
+          {bundledWebUI ? t('web.bundled_notice') : t('web.remote_notice')}
+        </p>
+      </section>
     </main>
   )
 }

@@ -196,11 +196,8 @@ impl Launcher {
         // and swapping to a spinner on every window click would blink away a
         // page that is still substantially right.
         let history = self.usage_history.as_ref().filter(|history| {
-            matches!(
-                (history.window, expected),
-                (UsageWindow::TrailingDays(_), UsageWindow::TrailingDays(_))
-                    | (UsageWindow::Months(_), UsageWindow::Months(_))
-            )
+            matches!(history.window, UsageWindow::Months(_))
+                == matches!(expected, UsageWindow::Months(_))
         });
         let range = history
             .map(|history| (history.since_day, history.until_day))
@@ -1427,7 +1424,12 @@ impl Launcher {
                     .map(|name| name.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| project.path.clone());
-        let home = crate::projectless::home_directory();
+        let home = self
+            .usage_history
+            .as_ref()
+            .and_then(|history| history.home_dir.as_deref())
+            .map(std::path::PathBuf::from)
+            .or_else(crate::projectless::home_directory);
         (name, Some(usage_project_path(path, home.as_deref())))
     }
 }

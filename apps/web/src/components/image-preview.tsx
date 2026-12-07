@@ -1,61 +1,100 @@
-import { Dialog as DialogPrimitive } from '@base-ui/react/dialog'
-import { LauncherIcon } from '@/components/launcher-icon'
+import * as stylex from '@stylexjs/stylex'
 import { useI18n } from '@/lib/i18n'
-import { cn } from '@/lib/utils'
+import { fonts, radii } from '@/styles/tokens.stylex'
+import { LauncherIcon } from './launcher-icon'
+import { ModalDialog } from './primitives'
 
-export function PreviewableImage({
-  source,
-  name,
-  buttonClassName,
-  imageClassName,
+const styles = stylex.create({
+  stage: {
+    position: 'relative',
+    width: '100%',
+    height: '100%',
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+  },
+  closeBtn: {
+    position: 'fixed',
+    top: 20,
+    right: 20,
+    width: 32,
+    height: 32,
+    borderRadius: radii.full,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: {
+      default: 'rgba(0, 0, 0, 0.56)',
+      ':hover': 'rgba(0, 0, 0, 0.78)',
+    },
+    color: '#FFFFFF',
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    cursor: 'pointer',
+    outline: 'none',
+    transitionProperty: 'background-color, transform',
+    transitionDuration: '130ms',
+    transform: {
+      default: 'scale(1)',
+      ':active': 'scale(0.92)',
+    },
+  },
+  img: {
+    maxWidth: '100%',
+    maxHeight: 'calc(100dvh - 112px)',
+    objectFit: 'contain',
+    borderRadius: radii.sm,
+  },
+  caption: {
+    paddingBlock: 5,
+    paddingInline: 12,
+    borderRadius: radii.full,
+    backgroundColor: 'rgba(0, 0, 0, 0.48)',
+    color: '#ECECEE',
+    fontSize: fonts.subhead,
+    lineHeight: fonts.subheadLine,
+    maxWidth: '80vw',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+})
+
+export function ImagePreview({
+  image,
+  onClose,
 }: {
-  source: string
-  name: string
-  buttonClassName?: string
-  imageClassName?: string
+  image: { src: string; alt: string } | null
+  onClose: () => void
 }) {
   const { t } = useI18n()
   return (
-    <DialogPrimitive.Root>
-      <DialogPrimitive.Trigger
-        aria-label={t('attachments.open_preview', { name })}
-        className={cn(
-          'block overflow-hidden outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring',
-          buttonClassName,
-        )}
-        title={t('attachments.open_preview', { name })}
-        type="button"
-      >
-        <img alt={name} className={imageClassName} src={source} />
-      </DialogPrimitive.Trigger>
-      <DialogPrimitive.Portal>
-        <DialogPrimitive.Backdrop className="fixed inset-0 z-[110] bg-black/80 transition-opacity data-[ending-style]:opacity-0 data-[starting-style]:opacity-0 motion-reduce:transition-none" />
-        <DialogPrimitive.Viewport className="fixed inset-0 z-[110] grid place-items-center overflow-hidden p-9">
-          <DialogPrimitive.Popup
-            className="relative flex max-h-full max-w-full min-h-0 min-w-0 flex-col items-center gap-3 outline-none transition-opacity data-[ending-style]:opacity-0 data-[starting-style]:opacity-0 motion-reduce:transition-none"
+    <ModalDialog open={Boolean(image)} onOpenChange={(open) => { if (!open) onClose() }} media>
+      {image ? (
+        <div {...stylex.props(styles.stage)} onClick={onClose}>
+          <button
+            type="button"
+            aria-label={t('actions.close')}
+            onClick={(e) => {
+              e.stopPropagation()
+              onClose()
+            }}
+            {...stylex.props(styles.closeBtn)}
           >
-            <DialogPrimitive.Title className="sr-only">{name}</DialogPrimitive.Title>
-            <DialogPrimitive.Close
-              aria-label={t('attachments.close_preview')}
-              className="absolute -right-[22px] -top-[22px] z-10 grid size-8 place-items-center rounded-full bg-black/50 text-white/90 outline-none hover:bg-black/70 focus-visible:ring-1 focus-visible:ring-white"
-              title={t('attachments.close_preview')}
-              type="button"
-            >
-              <LauncherIcon className="size-[13px]" name="x" />
-            </DialogPrimitive.Close>
-            <div className="flex min-h-0 min-w-0 items-center justify-center">
-              <img
-                alt={name}
-                className="block max-h-[calc(100dvh-124px)] max-w-[calc(100dvw-72px)] object-contain"
-                src={source}
-              />
-            </div>
-            <div className="max-w-[560px] shrink-0 truncate rounded-full bg-black/50 px-[11px] py-[5px] text-[11.5px] text-white/90">
-              {name}
-            </div>
-          </DialogPrimitive.Popup>
-        </DialogPrimitive.Viewport>
-      </DialogPrimitive.Portal>
-    </DialogPrimitive.Root>
+            <LauncherIcon name="x" size="md" />
+          </button>
+          <img
+            src={image.src}
+            alt={image.alt}
+            onClick={(e) => e.stopPropagation()}
+            {...stylex.props(styles.img)}
+          />
+          {image.alt ? <span {...stylex.props(styles.caption)}>{image.alt}</span> : null}
+        </div>
+      ) : null}
+    </ModalDialog>
   )
 }

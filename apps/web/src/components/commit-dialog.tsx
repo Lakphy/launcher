@@ -1,242 +1,278 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query'
-import type { AgentSession, Project } from '@launcher/client'
-import { useEffect, useState, type RefObject } from 'react'
-import { toast } from 'sonner'
-import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
-import { LauncherIcon, type LauncherIconName } from '@/components/launcher-icon'
+import * as stylex from '@stylexjs/stylex'
+import type { AgentInvocation, CommitSnapshot } from '@launcher/client'
+import { toast } from '@ui-sdk/react/toast'
+import { useEffect, useState } from 'react'
 import {
   commitWorkspace,
-  daemonKeys,
   generateWorkspaceCommitMessage,
   inspectWorkspaceCommit,
-  loadDaemonSettings,
-  probeProvider,
   pushWorkspace,
-  sessionCwd,
 } from '@/lib/daemon-api'
 import { useDaemon } from '@/lib/daemon-context'
 import { useI18n } from '@/lib/i18n'
-import { usePrimaryShortcut } from '@/lib/platform'
-import { cn } from '@/lib/utils'
+import { colors, fonts, radii } from '@/styles/tokens.stylex'
+import { LauncherIcon } from './launcher-icon'
+import { Button, CheckBox, IconButton, ModalDialog, ModalTitle, TextArea } from './primitives'
 
-type CommitAction = 'commit' | 'commitAndPush' | 'push'
+const styles = stylex.create({
+  header: {
+    height: 44,
+    paddingInline: 16,
+    borderBottomWidth: 1,
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.border,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  branchRow: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 8,
+    minWidth: 0,
+  },
+  body: {
+    padding: 16,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 12,
+  },
+  optionRow: {
+    height: 44,
+    paddingInline: 12,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    cursor: 'pointer',
+    transitionProperty: 'background-color, border-color',
+    transitionDuration: '120ms',
+  },
+  optionLeft: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 8,
+    fontSize: fonts.body,
+    color: colors.text,
+  },
+  stats: {
+    display: 'inline-flex',
+    gap: 6,
+    fontFamily: fonts.mono,
+    fontSize: fonts.caption,
+  },
+  actions: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+  },
+  actionBtn: {
+    width: '100%',
+    height: 36,
+    justifyContent: 'space-between',
+    paddingInline: 12,
+  },
+  hint: {
+    fontSize: fonts.caption,
+    color: colors.textTertiary,
+  },
+})
 
 export function CommitDialog({
   open,
-  session,
-  project,
-  returnFocus,
   onOpenChange,
+  cwd,
+  invocation,
+  onCompleted,
 }: {
   open: boolean
-  session: AgentSession | null
-  project?: Project
-  returnFocus?: RefObject<HTMLElement | null>
   onOpenChange: (open: boolean) => void
+  cwd: string | null
+  invocation: AgentInvocation | null
+  onCompleted: () => void
 }) {
   const { t } = useI18n()
-  const { client, config, phase } = useDaemon()
-  const queryClient = useQueryClient()
+  const { client } = useDaemon()
+  const [snapshot, setSnapshot] = useState<CommitSnapshot | null>(null)
   const [message, setMessage] = useState('')
   const [includeUnstaged, setIncludeUnstaged] = useState(true)
-  const [pending, setPending] = useState<CommitAction | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const commitShortcut = usePrimaryShortcut('⌘↩', 'Ctrl+Enter')
-  const cwd = session && project ? sessionCwd(session, project) : undefined
-
-  const snapshot = useQuery({
-    queryKey: ['daemon', config?.address ?? 'disconnected', 'commit', cwd ?? 'none'],
-    queryFn: () => inspectWorkspaceCommit(requireClient(client), cwd!),
-    enabled: open && phase === 'connected' && Boolean(client && config && cwd),
-  })
+  const [busy, setBusy] = useState<'commit' | 'commitPush' | 'push' | null>(null)
 
   useEffect(() => {
-    if (!open) return
-    setMessage('')
-    setIncludeUnstaged(true)
-    setPending(null)
-    setError(null)
-  }, [open, cwd])
-
-  const additions = includeUnstaged
-    ? snapshot.data?.additions ?? 0
-    : snapshot.data?.staged_additions ?? 0
-  const deletions = includeUnstaged
-    ? snapshot.data?.deletions ?? 0
-    : snapshot.data?.staged_deletions ?? 0
-  const canCommit = !snapshot.isPending && Boolean(
-    snapshot.data?.has_staged || (includeUnstaged && snapshot.data?.has_unstaged),
-  )
-  const canPush = !snapshot.isPending && Boolean(snapshot.data?.can_push)
-
-  async function run(action: CommitAction) {
-    if (!client || !config || !cwd || pending) return
-    setPending(action)
-    setError(null)
-    try {
-      if (action === 'push') {
-        await pushWorkspace(client, cwd)
-      } else {
-        let commitMessage = message.trim()
-        if (!commitMessage) {
-          if (!session) throw new Error(t('commit.no_task'))
-          const settings = await loadDaemonSettings(client)
-          const probe = await probeProvider(client, session.provider, settings)
-          if (!probe.installed || !probe.path) {
-            throw new Error(t('commit.agent_unavailable'))
-          }
-          commitMessage = await generateWorkspaceCommitMessage(
-            client,
-            cwd,
-            includeUnstaged,
-            {
-              provider: session.provider,
-              binary: probe.path,
-              model: session.model ?? null,
-              reasoning_effort: session.reasoning_effort ?? null,
-            },
-          )
-          setMessage(commitMessage)
+    if (!open || !client || !cwd) return
+    let cancelled = false
+    void inspectWorkspaceCommit(client, cwd)
+      .then((data) => {
+        if (!cancelled) {
+          setSnapshot(data)
+          setMessage('')
         }
-        await commitWorkspace(client, cwd, commitMessage, includeUnstaged, action === 'commitAndPush')
+      })
+      .catch((cause) => {
+        if (!cancelled) toast.error(cause instanceof Error ? cause.message : String(cause))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, client, cwd])
+
+  async function runCommit(push: boolean) {
+    if (!client || !cwd || busy) return
+    setBusy(push ? 'commitPush' : 'commit')
+    try {
+      let finalMessage = message.trim()
+      if (!finalMessage) {
+        if (!invocation) throw new Error(t('commit.message_required'))
+        finalMessage = await generateWorkspaceCommitMessage(
+          client,
+          cwd,
+          includeUnstaged,
+          invocation,
+        )
+        setMessage(finalMessage)
       }
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['daemon', config.address, 'workspace'] }),
-        queryClient.invalidateQueries({ queryKey: ['daemon', config.address, 'workspace-tree'] }),
-        queryClient.invalidateQueries({ queryKey: ['daemon', config.address, 'workspace-diff'] }),
-      ])
-      toast.success(t(action === 'commit'
-        ? 'commit.committed'
-        : action === 'commitAndPush'
-          ? 'commit.committed_and_pushed'
-          : 'commit.pushed'))
+      await commitWorkspace(client, cwd, finalMessage, includeUnstaged, push)
+      toast.success(push ? t('commit.committed_and_pushed') : t('commit.committed'))
+      onCompleted()
       onOpenChange(false)
     } catch (cause) {
-      setError(errorMessage(cause))
-      void snapshot.refetch()
+      toast.error(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      setPending(null)
+      setBusy(null)
     }
   }
 
+  async function runPush() {
+    if (!client || !cwd || busy) return
+    setBusy('push')
+    try {
+      await pushWorkspace(client, cwd)
+      toast.success(t('commit.pushed'))
+      onCompleted()
+      onOpenChange(false)
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const additions = includeUnstaged
+    ? (snapshot?.additions ?? 0)
+    : (snapshot?.staged_additions ?? 0)
+  const deletions = includeUnstaged
+    ? (snapshot?.deletions ?? 0)
+    : (snapshot?.staged_deletions ?? 0)
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-[420px] overflow-hidden rounded-[18px] bg-[var(--raised)] p-0" finalFocus={returnFocus}>
-        <DialogTitle className="sr-only">{t('environment.commit_or_push')}</DialogTitle>
-        <div className="flex h-12 items-center gap-2.5 px-4 text-[14px]">
-          <LauncherIcon className="size-[15px]" name="gitBranch" />
-          <span className="min-w-0 flex-1 truncate">{snapshot.data?.branch ?? 'HEAD'}</span>
+    <ModalDialog open={open} onOpenChange={onOpenChange}>
+      <div {...stylex.props(styles.header)}>
+        <div {...stylex.props(styles.branchRow)}>
+          <LauncherIcon name="gitBranch" size="sm" />
+          <ModalTitle>{snapshot?.branch ?? t('commit.title')}</ModalTitle>
         </div>
-        <textarea
-          autoFocus
-          aria-label={t('commit.message')}
-          className="h-28 w-full resize-none border-0 bg-transparent px-4 py-2.5 text-[14px] leading-[21px] outline-none placeholder:text-[var(--text-ghost)]"
-          disabled={Boolean(pending)}
-          placeholder={t('commit.message_placeholder')}
+        <IconButton icon="x" size="sm" aria-label={t('actions.close')} onClick={() => onOpenChange(false)} />
+      </div>
+
+      <div {...stylex.props(styles.body)}>
+        <TextArea
+          rows={4}
           value={message}
-          onChange={(event) => setMessage(event.target.value)}
-          onKeyDown={(event) => {
-            if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && canCommit) {
-              event.preventDefault()
-              void run('commit')
+          onChange={(e) => setMessage(e.target.value)}
+          placeholder={t('commit.message_placeholder')}
+          disabled={Boolean(busy)}
+          autoFocus
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+              e.preventDefault()
+              void runCommit(false)
             }
           }}
         />
-        <div className="px-2">
-          <button
-            aria-checked={includeUnstaged}
-            className="flex h-11 w-full items-center gap-2.5 rounded-[9px] px-3 text-[14px] outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-45"
-            disabled={Boolean(pending)}
-            role="checkbox"
-            type="button"
-            onClick={() => setIncludeUnstaged((current) => !current)}
+
+        <label {...stylex.props(styles.optionRow)}>
+          <span {...stylex.props(styles.optionLeft)}>
+            <CheckBox
+              checked={includeUnstaged}
+              onCheckedChange={setIncludeUnstaged}
+              disabled={Boolean(busy)}
+              aria-label={t('commit.include_unstaged')}
+            />
+            <span>{t('commit.include_unstaged')}</span>
+          </span>
+          <span {...stylex.props(styles.stats)}>
+            <span>+{additions}</span>
+            <span>-{deletions}</span>
+          </span>
+        </label>
+
+        <div {...stylex.props(styles.actions)}>
+          <Button
+            variant="primary"
+            disabled={
+              Boolean(busy) ||
+              (includeUnstaged
+                ? !(snapshot?.has_staged || snapshot?.has_unstaged)
+                : !snapshot?.has_staged)
+            }
+            xstyle={styles.actionBtn}
+            onClick={() => void runCommit(false)}
           >
-            <span className={cn(
-              'grid size-[15px] place-items-center rounded border',
-              includeUnstaged ? 'border-input bg-background' : 'border-[var(--text-ghost)]',
-            )}>
-              {includeUnstaged && <LauncherIcon className="size-3" name="check" />}
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <LauncherIcon
+                name={busy === 'commit' ? 'loaderCircle' : 'gitCommitHorizontal'}
+                size="sm"
+                spin={busy === 'commit'}
+              />
+              <span>{t('commit.action')}</span>
             </span>
-            <span className="min-w-0 flex-1 text-left">{t('commit.include_unstaged')}</span>
-            <span className="flex items-center gap-1.5 text-[13.5px] font-medium">
-              <span className="text-[var(--success)]">+{additions.toLocaleString()}</span>
-              <span className="text-destructive">-{deletions.toLocaleString()}</span>
+            <span style={{ fontSize: 11, opacity: 0.7 }}>⌘↩</span>
+          </Button>
+          <Button
+            variant="secondary"
+            disabled={
+              Boolean(busy) ||
+              (includeUnstaged
+                ? !(snapshot?.has_staged || snapshot?.has_unstaged)
+                : !snapshot?.has_staged)
+            }
+            xstyle={styles.actionBtn}
+            onClick={() => void runCommit(true)}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <LauncherIcon
+                name={busy === 'commitPush' ? 'loaderCircle' : 'cloudUpload'}
+                size="sm"
+                spin={busy === 'commitPush'}
+              />
+              <span>{t('commit.commit_and_push')}</span>
             </span>
-          </button>
+          </Button>
+          <Button
+            variant="secondary"
+            disabled={Boolean(busy) || !snapshot?.can_push}
+            xstyle={styles.actionBtn}
+            onClick={() => void runPush()}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <LauncherIcon
+                name={busy === 'push' ? 'loaderCircle' : 'arrowUpRight'}
+                size="sm"
+                spin={busy === 'push'}
+              />
+              <span>{t('commit.push_only')}</span>
+            </span>
+          </Button>
         </div>
-        {(error || snapshot.error) && (
-          <p className="px-5 pb-2 text-[11.5px] leading-4 text-destructive">
-            {error ?? errorMessage(snapshot.error)}
-          </p>
-        )}
-        <div className="mx-2 mt-1 border-t" />
-        <div className="flex flex-col gap-0.5 p-2">
-          <CommitActionRow
-            enabled={canCommit}
-            icon="gitCommitHorizontal"
-            label={pending === 'commit'
-              ? t(message.trim() ? 'commit.committing' : 'commit.generating_message')
-              : t('commit.commit')}
-            pending={pending === 'commit'}
-            shortcut={commitShortcut}
-            onClick={() => void run('commit')}
-          />
-          <CommitActionRow
-            enabled={canCommit}
-            icon="cloudUpload"
-            label={pending === 'commitAndPush'
-              ? t(message.trim() ? 'commit.committing_and_pushing' : 'commit.generating_message')
-              : t('commit.commit_and_push')}
-            pending={pending === 'commitAndPush'}
-            onClick={() => void run('commitAndPush')}
-          />
-          <CommitActionRow
-            enabled={canPush}
-            icon="cloudUpload"
-            label={t(pending === 'push' ? 'commit.pushing' : 'commit.push')}
-            pending={pending === 'push'}
-            onClick={() => void run('push')}
-          />
-        </div>
-      </DialogContent>
-    </Dialog>
+
+        <span {...stylex.props(styles.hint)}>{t('commit.auto_message_hint')}</span>
+      </div>
+    </ModalDialog>
   )
-}
-
-function CommitActionRow({
-  icon,
-  label,
-  shortcut,
-  enabled,
-  pending,
-  onClick,
-}: {
-  icon: LauncherIconName
-  label: string
-  shortcut?: string
-  enabled: boolean
-  pending: boolean
-  onClick: () => void
-}) {
-  return (
-    <button
-      className="flex min-h-9 w-full items-center gap-2.5 rounded-lg px-3 text-[13.5px] outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
-      disabled={!enabled || pending}
-      type="button"
-      onClick={onClick}
-    >
-      <LauncherIcon className={cn('size-3.5 text-[var(--text-secondary)]', pending && 'motion-safe:animate-spin')} name={pending ? 'loaderCircle' : icon} />
-      <span className="min-w-0 flex-1 truncate text-left">{label}</span>
-      {shortcut && <span className="text-[11px] text-[var(--text-ghost)]">{shortcut}</span>}
-    </button>
-  )
-}
-
-function requireClient<T>(client: T | null): T {
-  if (!client) throw new Error('launcher-daemon is disconnected')
-  return client
-}
-
-function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error)
 }

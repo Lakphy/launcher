@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'vitest'
 import { readThemeChoice, resolvedTheme } from './appearance'
 
 describe('appearance preferences', () => {

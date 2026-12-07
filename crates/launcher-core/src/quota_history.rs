@@ -86,9 +86,6 @@ impl QuotaHistoryStore {
         provider: ProviderKind,
         disabled: &[ProviderKind],
     ) -> anyhow::Result<(Vec<QuotaSample>, Vec<ProviderKind>)> {
-        if disabled.contains(&provider) {
-            return Ok((Vec::new(), Vec::new()));
-        }
         if !self.db_path.exists() && self.connection.lock().is_none() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -107,6 +104,9 @@ impl QuotaHistoryStore {
                 {
                     providers.push(kind);
                 }
+            }
+            if disabled.contains(&provider) {
+                return Ok((Vec::new(), providers));
             }
             let mut stmt = tx.prepare(&format!(
                 "SELECT at, usage FROM samples WHERE {VISIBLE_SAMPLES} ORDER BY minute"

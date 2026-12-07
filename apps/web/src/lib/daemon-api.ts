@@ -11,11 +11,14 @@ import type {
   MessageAttachment,
   PlanUsage,
   Project,
+  ProviderInspectSnapshot,
   ProviderKind,
+  ProviderMcpConfig,
   ProviderProbe,
   ProviderResumeCursor,
   ProviderSessionHistory,
   ProviderSessionSummary,
+  ProviderSkillDocument,
   QuotaSample,
   ReviewDiffData,
   ReviewDiffSource,
@@ -30,6 +33,7 @@ import type {
   WorkspaceOperation,
   WorkspaceResult,
 } from '@launcher/client'
+import { isProjectlessProject, PROJECTLESS_NAME } from './project-presentation'
 
 export type TaskState = Extract<ResponsePayload, { type: 'taskState' }>
 export type DaemonDirectory = Extract<WorkspaceResult, { type: 'directory' }>
@@ -43,16 +47,25 @@ export const daemonKeys = {
   providers: (address: string) => ['daemon', address, 'providers'] as const,
   provider: (address: string, provider: ProviderKind, binaryOverride: string | null = null) =>
     [...daemonKeys.providers(address), 'catalog', provider, binaryOverride] as const,
-  providerDetection: (address: string, provider: ProviderKind) =>
-    [...daemonKeys.providers(address), 'detection', provider] as const,
+  providerDetection: (
+    address: string,
+    provider: ProviderKind,
+    binaryOverride: string | null = null,
+  ) => [...daemonKeys.providers(address), 'detection', provider, binaryOverride] as const,
+  providerInspect: (
+    address: string,
+    provider: ProviderKind,
+    projectRoot: string | null = null,
+    binaryOverride: string | null = null,
+  ) => [...daemonKeys.providers(address), 'inspect', provider, projectRoot, binaryOverride] as const,
   planUsage: (address: string, provider: ProviderKind) =>
     ['daemon', address, 'plan-usage', provider] as const,
   quotaHistoryRoot: (address: string) =>
     ['daemon', address, 'quota-history'] as const,
   quotaHistory: (address: string, provider: ProviderKind) =>
     ['daemon', address, 'quota-history', provider] as const,
-  usage: (address: string, window: UsageWindow) =>
-    ['daemon', address, 'usage', JSON.stringify(window)] as const,
+  usage: (address: string, window: UsageWindow, projectRootsKey = '') =>
+    ['daemon', address, 'usage', JSON.stringify(window), projectRootsKey] as const,
   workspace: (address: string, cwd: string) =>
     ['daemon', address, 'workspace', cwd] as const,
   sessionTurnRefsRoot: (address: string) =>
@@ -196,6 +209,211 @@ export async function probeProvider(
     'providerProbe',
   )
   return { ...response.probe, version: response.version }
+}
+
+export async function inspectProvider(
+  client: LauncherClient,
+  provider: ProviderKind,
+  projectRoot?: string | null,
+  binaryOverride?: string | null,
+): Promise<ProviderInspectSnapshot> {
+  const response = expectResponse(
+    await client.request({
+      type: 'inspectProvider',
+      provider,
+      ...(projectRoot ? { projectRoot } : {}),
+      ...(binaryOverride ? { binaryOverride } : {}),
+    }),
+    'providerInspection',
+  )
+  return response.snapshot
+}
+
+export async function refreshProviderModels(
+  client: LauncherClient,
+  provider: ProviderKind,
+  binaryOverride: string | null,
+): Promise<ProviderProbe & { version: string | null }> {
+  const response = expectResponse(
+    await client.request({
+      type: 'refreshProviderModels',
+      provider,
+      binaryOverride,
+    }),
+    'providerProbe',
+  )
+  return { ...response.probe, version: response.version }
+}
+
+export async function updateProviderClient(
+  client: LauncherClient,
+  provider: ProviderKind,
+  expectedPath: string,
+): Promise<ProviderProbe & { version: string | null }> {
+  const response = expectResponse(
+    await client.request({
+      type: 'updateProviderClient',
+      provider,
+      expectedPath,
+    }),
+    'providerProbe',
+  )
+  return { ...response.probe, version: response.version }
+}
+
+export async function readProviderSkill(
+  client: LauncherClient,
+  provider: ProviderKind,
+  path: string,
+  projectRoot?: string | null,
+): Promise<ProviderSkillDocument> {
+  const response = expectResponse(
+    await client.request({
+      type: 'readProviderSkill',
+      provider,
+      path,
+      ...(projectRoot ? { projectRoot } : {}),
+    }),
+    'providerSkillDocument',
+  )
+  return response.document
+}
+
+export async function upsertProviderSkill(
+  client: LauncherClient,
+  params: {
+    provider: ProviderKind
+    projectRoot?: string | null
+    scope: string
+    originalPath?: string | null
+    name: string
+    description: string
+    body: string
+  },
+): Promise<void> {
+  expectResponse(
+    await client.request({
+      type: 'upsertProviderSkill',
+      provider: params.provider,
+      scope: params.scope,
+      name: params.name,
+      description: params.description,
+      body: params.body,
+      ...(params.projectRoot ? { projectRoot: params.projectRoot } : {}),
+      ...(params.originalPath ? { originalPath: params.originalPath } : {}),
+    }),
+    'ack',
+  )
+}
+
+export async function deleteProviderSkill(
+  client: LauncherClient,
+  provider: ProviderKind,
+  path: string,
+  projectRoot?: string | null,
+): Promise<void> {
+  expectResponse(
+    await client.request({
+      type: 'deleteProviderSkill',
+      provider,
+      path,
+      ...(projectRoot ? { projectRoot } : {}),
+    }),
+    'ack',
+  )
+}
+
+export async function readProviderMcp(
+  client: LauncherClient,
+  params: {
+    provider: ProviderKind
+    projectRoot?: string | null
+    name: string
+    scope: string
+    configPath?: string | null
+  },
+): Promise<ProviderMcpConfig> {
+  const response = expectResponse(
+    await client.request({
+      type: 'readProviderMcp',
+      provider: params.provider,
+      name: params.name,
+      scope: params.scope,
+      ...(params.projectRoot ? { projectRoot: params.projectRoot } : {}),
+      ...(params.configPath ? { configPath: params.configPath } : {}),
+    }),
+    'providerMcpConfig',
+  )
+  return response.config
+}
+
+export async function upsertProviderMcp(
+  client: LauncherClient,
+  params: {
+    provider: ProviderKind
+    projectRoot?: string | null
+    originalName?: string | null
+    config: ProviderMcpConfig
+  },
+): Promise<void> {
+  expectResponse(
+    await client.request({
+      type: 'upsertProviderMcp',
+      provider: params.provider,
+      config: params.config,
+      ...(params.projectRoot ? { projectRoot: params.projectRoot } : {}),
+      ...(params.originalName ? { originalName: params.originalName } : {}),
+    }),
+    'ack',
+  )
+}
+
+export async function deleteProviderMcp(
+  client: LauncherClient,
+  params: {
+    provider: ProviderKind
+    projectRoot?: string | null
+    name: string
+    scope: string
+    configPath?: string | null
+  },
+): Promise<void> {
+  expectResponse(
+    await client.request({
+      type: 'deleteProviderMcp',
+      provider: params.provider,
+      name: params.name,
+      scope: params.scope,
+      ...(params.projectRoot ? { projectRoot: params.projectRoot } : {}),
+      ...(params.configPath ? { configPath: params.configPath } : {}),
+    }),
+    'ack',
+  )
+}
+
+export async function setProviderMcpEnabled(
+  client: LauncherClient,
+  params: {
+    provider: ProviderKind
+    projectRoot?: string | null
+    name: string
+    scope: string
+    configPath?: string | null
+    enabled: boolean
+  },
+): Promise<void> {
+  expectResponse(
+    await client.request({
+      type: 'setProviderMcpEnabled',
+      provider: params.provider,
+      name: params.name,
+      scope: params.scope,
+      enabled: params.enabled,
+      ...(params.projectRoot ? { projectRoot: params.projectRoot } : {}),
+      ...(params.configPath ? { configPath: params.configPath } : {}),
+    }),
+    'ack',
+  )
 }
 
 export async function loadUsageHistory(
@@ -576,13 +794,19 @@ export async function materializeWorktree(
   }
 }
 
-export function createProject(path: string): Project {
+export function providerCursorId(cursor: ProviderResumeCursor): string {
+  return 'threadId' in cursor ? cursor.threadId : cursor.sessionId
+}
+
+export function createProject(path: string, options: { projectless?: boolean } = {}): Project {
   const input = path.trim()
   if (!input.startsWith('/') && !/^[a-z]:[\\/]/i.test(input)) {
     throw new Error('Enter an absolute path on the daemon host')
   }
   const normalized = input === '/' ? input : input.replace(/[\\/]+$/, '')
-  const name = normalized.split(/[\\/]/).filter(Boolean).at(-1) ?? 'Project'
+  const name = options.projectless
+    ? PROJECTLESS_NAME
+    : normalized.split(/[\\/]/).filter(Boolean).at(-1) ?? 'Project'
   return {
     id: crypto.randomUUID(),
     name,
@@ -615,14 +839,18 @@ export async function persistProject(
   }
 }
 
-export function selectableProjects(projects: Project[], selected?: Project): Project[] {
+export function selectableProjects(
+  projects: Project[],
+  selected?: Project,
+  projectlessRoot?: string | null,
+): Project[] {
   const choices = selected
     ? [selected, ...projects.filter((project) => project.id !== selected.id)]
     : projects
   let hasProjectless = false
   return choices.filter((project, index) => {
     if (choices.findIndex((candidate) => candidate.id === project.id) !== index) return false
-    if (project.name !== 'No project') return true
+    if (!isProjectlessProject(project, projectlessRoot)) return true
     if (hasProjectless) return false
     hasProjectless = true
     return true
@@ -758,6 +986,32 @@ export function sessionCwd(session: AgentSession, project: Project): string {
   return session.workspace?.kind === 'worktree' ? session.workspace.path : project.path
 }
 
+export async function renameSessionRuntime(
+  client: LauncherClient,
+  sessionId: string,
+  runtimeId: string,
+  title: string,
+): Promise<void> {
+  expectResponse(
+    await client.request({ type: 'renameSession', title }, sessionId, runtimeId),
+    'ack',
+  )
+}
+
+export async function deleteSessionRefs(
+  client: LauncherClient,
+  cwd: string,
+  sessionId: string,
+): Promise<void> {
+  await workspaceRequest(client, { type: 'deleteSessionRefs', cwd, session_id: sessionId }).catch(
+    () => {},
+  )
+}
+
+export async function sweepBlobs(client: LauncherClient): Promise<void> {
+  await client.request({ type: 'sweepBlobs' }).catch(() => {})
+}
+
 export function unixTime() {
   return Math.floor(Date.now() / 1_000)
 }
@@ -767,14 +1021,6 @@ function promptTitle(prompt: string): string | null {
   if (!title) return null
   if ([...title].length > 54) title = `${[...title].slice(0, 53).join('')}…`
   return title
-}
-
-function upsertProject(projects: Project[], project?: Project): Project[] {
-  if (!project) return projects
-  const found = projects.some((item) => item.id === project.id)
-  return found
-    ? projects.map((item) => (item.id === project.id ? project : item))
-    : [...projects, project]
 }
 
 function expectResponse<T extends ResponsePayload['type']>(

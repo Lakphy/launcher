@@ -1,45 +1,78 @@
-import { Button } from '@/components/ui/button'
-import { LauncherIcon } from '@/components/launcher-icon'
+import * as stylex from '@stylexjs/stylex'
+import appIconUrl from '../../../../resources/app-icon.png'
 import { useI18n } from '@/lib/i18n'
-import launcherAppIconUrl from '../../../../resources/app-icon.png'
+import { colors, fonts, radii } from '@/styles/tokens.stylex'
+import { LauncherIcon } from './launcher-icon'
+import { Button } from './primitives'
+
+const styles = stylex.create({
+  shell: {
+    width: '100%',
+    height: '100%',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.sidebar,
+    color: colors.text,
+    padding: 24,
+  },
+  card: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: 14,
+    maxWidth: 360,
+    textAlign: 'center',
+  },
+  icon: {
+    width: 44,
+    height: 44,
+    borderRadius: radii.md,
+    userSelect: 'none',
+  },
+  statusRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    fontSize: fonts.body,
+    lineHeight: fonts.bodyLine,
+    color: colors.textSecondary,
+  },
+  errorText: {
+    fontSize: fonts.subhead,
+    lineHeight: fonts.subheadLine,
+    color: colors.danger,
+  },
+})
 
 export function StartupScreen({
+  message,
   error,
   onRetry,
 }: {
-  error?: string
+  message?: string
+  error?: string | null
   onRetry?: () => void
 }) {
   const { t } = useI18n()
   return (
-    <main
-      aria-busy={!error}
-      aria-label={t(error ? 'web.start_failed_label' : 'web.starting_label')}
-      className="grid min-h-dvh place-items-center bg-background px-6"
-    >
-      <div className="flex max-w-sm flex-col items-center text-center">
-        <img
-          alt=""
-          aria-hidden="true"
-          className="size-8 rounded-[8px]"
-          draggable={false}
-          src={launcherAppIconUrl}
-        />
+    <main {...stylex.props(styles.shell)}>
+      <div {...stylex.props(styles.card)}>
+        <img src={appIconUrl} alt="Launcher" {...stylex.props(styles.icon)} />
         {error ? (
           <>
-            <h1 className="mt-4 text-[14px] font-medium">{t('web.load_failed')}</h1>
-            <p className="mt-1.5 break-words text-[11.5px] leading-[18px] text-[var(--text-tertiary)]">
-              {error}
-            </p>
-            {onRetry && (
-              <Button className="mt-4 rounded-full px-4" size="sm" type="button" onClick={onRetry}>
-                <LauncherIcon name="rotateCw" />
-                {t('web.try_again')}
+            <p {...stylex.props(styles.errorText)}>{error}</p>
+            {onRetry ? (
+              <Button variant="secondary" onClick={onRetry}>
+                {t('actions.retry')}
               </Button>
-            )}
+            ) : null}
           </>
         ) : (
-          <span className="mt-3 text-[11px] text-[var(--text-tertiary)]">{t('web.starting')}</span>
+          <div {...stylex.props(styles.statusRow)}>
+            <LauncherIcon name="loaderCircle" size="sm" spin />
+            <span>{message ?? t('web.connecting')}</span>
+          </div>
         )}
       </div>
     </main>

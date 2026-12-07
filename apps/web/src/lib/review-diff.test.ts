@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'vitest'
 import { hydratePartialDiff, parsePatchFiles } from '@pierre/diffs'
 import type { AgentSession, ReviewDiffSource } from '@launcher/client'
 import {

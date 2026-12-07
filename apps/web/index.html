@@ -3,8 +3,33 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="robots" content="noindex, nofollow" />
-    <title>Launcher Web</title>
+    <title>Launcher</title>
+    <script>
+      ;(() => {
+        try {
+          const root = document.documentElement
+          const theme = localStorage.getItem('launcher.theme')
+          const dark =
+            theme === 'dark' ||
+            (theme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)
+          root.classList.toggle('dark', dark)
+          root.classList.toggle('light', !dark)
+          const uiFont = Number(localStorage.getItem('launcher.ui-font-size'))
+          if (uiFont >= 11 && uiFont <= 20) root.style.fontSize = uiFont + 'px'
+          const codeFont = Number(localStorage.getItem('launcher.code-font-size'))
+          if (codeFont >= 11 && codeFont <= 20) {
+            root.style.setProperty('--launcher-code-font-size', codeFont + 'px')
+          }
+          const lang = localStorage.getItem('launcher.language')
+          if (lang === 'en' || lang === 'zh-CN' || lang === 'ja') {
+            root.lang = lang
+          }
+        } catch {}
+      })()
+    </script>
   </head>
-  <body><div id="root"></div><script type="module" src="/src/bundled.tsx"></script></body>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
 </html>

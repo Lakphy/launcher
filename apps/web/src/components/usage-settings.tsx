@@ -1,778 +1,2395 @@
+import * as stylex from '@stylexjs/stylex'
+import { toast } from '@ui-sdk/react/toast'
 import type {
   DaySlice,
-  ModelSlice,
   MonthSlice,
   Project,
   ProjectSlice,
   ProviderDay,
-  ProviderSlice,
+  ProviderKind,
   UsageHistory,
   UsageProvider,
   UsageWindow,
 } from '@launcher/client'
-import { useState, type ReactNode } from 'react'
+import {
+  USAGE_PROVIDERS,
+  daysInMonth,
+  enumerateDays,
+  enumerateMonths,
+  firstOfMonth,
+  formatCount,
+  formatDayShort,
+  formatMonth,
+  formatMonthShort,
+  formatPercent,
+  formatTokensCompact,
+  formatUsd,
+  niceScale,
+  providerDay,
+  smoothCurve,
+  usageProviderForKind,
+  usageProviderLabel,
+  usageTopModelsLabel,
+  usageWindowBounds,
+} from '@launcher/client/usage'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Virtuoso } from 'react-virtuoso'
-import { ControlMenu } from '@/components/control-menu'
-import { UsageTrendChart, type UsageMetric } from '@/components/usage-chart'
-import { ProviderIcon, LauncherIcon } from '@/components/launcher-icon'
 import { useUsageHistory } from '@/hooks/use-daemon-data'
-import { useI18n, type AppLocale } from '@/lib/i18n'
-import type { Translator } from '@/lib/transcript-presentation'
-import { projectDisplayName } from '@/lib/project-presentation'
-import { cn } from '@/lib/utils'
+import { useI18n } from '@/lib/i18n'
+import { colors, fonts, radii } from '@/styles/tokens.stylex'
+import { LauncherIcon, ProviderIcon } from './launcher-icon'
+import {
+  ActionMenu,
+  Button,
+  FloatingPopover,
+  HintTooltip,
+  IconButton,
+  MenuChip,
+  Segmented,
+  Skeleton,
+  TextField,
+} from './primitives'
 
-type UsageView = 'daily' | 'monthly' | 'projects'
+type UsageViewMode = 'daily' | 'monthly' | 'projects'
+type UsageMetric = 'cost' | 'tokens'
 type UsageBreakdown = 'model' | 'day'
 
-const USAGE_PROVIDERS: ReadonlyArray<{
-  id: UsageProvider
-  label: string
-  index: number
-  iconClass: string
-  barClass: string
-}> = [
-  { id: 'claude', label: 'Claude Code', index: 0, iconClass: 'text-[#d97757]', barClass: 'bg-[#d97757]' },
-  { id: 'codex', label: 'Codex', index: 1, iconClass: 'text-foreground', barClass: 'bg-[var(--provider-codex)]' },
-  { id: 'antigravity', label: 'Antigravity', index: 2, iconClass: 'text-[var(--provider-antigravity)]', barClass: 'bg-[var(--provider-antigravity)]' },
+const WINDOW_CHOICES: readonly UsageWindow[] = [
+  { trailingDays: 7 },
+  { trailingDays: 30 },
+  { trailingDays: 90 },
+  'thisMonth',
+  'lastMonth',
 ]
 
-function usageProviderMeta(provider: UsageProvider) {
-  return USAGE_PROVIDERS.find((entry) => entry.id === provider) ?? USAGE_PROVIDERS[0]
+const MONTHLY_WINDOW: UsageWindow = { months: 12 }
+const CHART_HEIGHT = 236
+const CHART_PLOT_TOP = 12
+const CHART_GUTTER = 56
+const CHART_TICKS = 4
+
+const styles = stylex.create({
+  page: {
+    flex: 1,
+    minHeight: 0,
+    overflowY: 'auto',
+    padding: 24,
+    display: 'flex',
+    justifyContent: 'center',
+  },
+  pageFill: {
+    overflowY: 'hidden',
+  },
+  inner: {
+    width: '100%',
+    maxWidth: 1024,
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  innerFill: {
+    flex: 1,
+    minHeight: 0,
+  },
+  topBar: {
+    marginTop: 4,
+    display: 'flex',
+    alignItems: 'center',
+    gap: 10,
+    flexWrap: 'wrap',
+  },
+  rangeLabel: {
+    flex: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: fonts.subhead,
+    lineHeight: fonts.subheadLine,
+    color: colors.textSecondary,
+  },
+  controls: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 8,
+    flexWrap: 'wrap',
+  },
+  noticeBox: {
+    marginTop: 14,
+    paddingBlock: 8,
+    paddingInline: 12,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.border,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 3,
+    fontSize: fonts.subhead,
+    color: colors.textTertiary,
+  },
+  errorCard: {
+    marginTop: 20,
+    paddingBlock: 14,
+    paddingInline: 16,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.border,
+    backgroundColor: colors.raised,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    fontSize: fonts.subhead,
+    color: colors.textSecondary,
+  },
+  dailyHero: {
+    marginTop: 20,
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: 28,
+    flexWrap: 'wrap',
+  },
+  summaryCol: {
+    width: 300,
+    flexShrink: 0,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 18,
+  },
+  headlineBlock: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 3,
+  },
+  kicker: {
+    fontSize: fonts.subhead,
+    lineHeight: fonts.subheadLine,
+    color: colors.textTertiary,
+    letterSpacing: '0.02em',
+  },
+  heroNumber: {
+    fontSize: fonts.display,
+    lineHeight: 1.15,
+    fontWeight: 500,
+    color: colors.text,
+    letterSpacing: '-0.02em',
+    fontVariantNumeric: 'tabular-nums',
+  },
+  caption: {
+    fontSize: fonts.subhead,
+    lineHeight: fonts.subheadLine,
+    color: colors.textTertiary,
+  },
+  providerBar: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+  },
+  providerBarHead: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    fontSize: fonts.subhead,
+    color: colors.text,
+  },
+  providerBarName: {
+    flex: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  tabular: {
+    fontVariantNumeric: 'tabular-nums',
+  },
+  barTrack: {
+    height: 4,
+    width: '100%',
+    borderRadius: radii.full,
+    backgroundColor: colors.overlayStrong,
+    overflow: 'hidden',
+  },
+  barFill: {
+    height: '100%',
+    borderRadius: radii.full,
+    transitionProperty: 'width',
+    transitionDuration: '200ms',
+  },
+  chartCol: {
+    flex: 1,
+    minWidth: 320,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 10,
+  },
+  chartHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 12,
+    flexWrap: 'wrap',
+  },
+  chartTitle: {
+    flex: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: fonts.subhead,
+    fontWeight: 500,
+    color: colors.text,
+  },
+  legend: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 14,
+    flexWrap: 'wrap',
+  },
+  legendItem: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 5,
+    fontSize: fonts.subhead,
+    color: colors.textSecondary,
+  },
+  plotRow: {
+    display: 'flex',
+    gap: 8,
+  },
+  yGutter: {
+    position: 'relative',
+    width: CHART_GUTTER,
+    height: CHART_HEIGHT,
+    flexShrink: 0,
+  },
+  yTick: {
+    position: 'absolute',
+    right: 0,
+    fontSize: fonts.subhead,
+    lineHeight: '14px',
+    color: colors.textTertiary,
+    fontVariantNumeric: 'tabular-nums',
+    whiteSpace: 'nowrap',
+  },
+  plotBox: {
+    position: 'relative',
+    flex: 1,
+    minWidth: 0,
+    height: CHART_HEIGHT,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: {
+      default: 'transparent',
+      ':focus-visible': colors.accent,
+    },
+    outline: 'none',
+    cursor: 'crosshair',
+  },
+  xAxis: {
+    paddingLeft: CHART_GUTTER + 8,
+    display: 'flex',
+    justifyContent: 'space-between',
+    fontSize: fonts.subhead,
+    color: colors.textTertiary,
+  },
+  readout: {
+    position: 'absolute',
+    top: 8,
+    minWidth: 176,
+    maxWidth: 240,
+    paddingBlock: 8,
+    paddingInline: 10,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.composer,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 4,
+    fontSize: fonts.subhead,
+    pointerEvents: 'none',
+    zIndex: 2,
+  },
+  readoutRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  readoutTotal: {
+    paddingTop: 4,
+    marginTop: 2,
+    borderTopWidth: 1,
+    borderTopStyle: 'solid',
+    borderTopColor: colors.border,
+    fontWeight: 500,
+    color: colors.text,
+  },
+  metricStrip: {
+    marginTop: 24,
+    borderTopWidth: 1,
+    borderTopStyle: 'solid',
+    borderTopColor: colors.border,
+    borderBottomWidth: 1,
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.border,
+    display: 'grid',
+    gridTemplateColumns: 'repeat(5, minmax(0, 1fr))',
+  },
+  metricCell: {
+    paddingBlock: 11,
+    paddingInline: 14,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 2,
+    minWidth: 0,
+  },
+  metricCellBorder: {
+    borderLeftWidth: 1,
+    borderLeftStyle: 'solid',
+    borderLeftColor: colors.border,
+  },
+  metricValue: {
+    fontSize: fonts.title,
+    lineHeight: fonts.titleLine,
+    color: colors.text,
+    fontVariantNumeric: 'tabular-nums',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  metricSub: {
+    fontSize: fonts.subhead,
+    lineHeight: fonts.subheadLine,
+    color: colors.textTertiary,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  bottomRow: {
+    marginTop: 24,
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: 32,
+    flexWrap: 'wrap',
+  },
+  breakdownCol: {
+    flex: 1,
+    minWidth: 320,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 10,
+  },
+  breakdownHead: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  sectionLabel: {
+    fontSize: fonts.subhead,
+    fontWeight: 500,
+    color: colors.text,
+  },
+  tableHeadRow: {
+    paddingBottom: 7,
+    borderBottomWidth: 1,
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.border,
+    display: 'flex',
+    alignItems: 'center',
+    gap: 12,
+    fontSize: fonts.subhead,
+    color: colors.textTertiary,
+  },
+  tableDataRow: {
+    paddingBlock: 8,
+    borderBottomWidth: 1,
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.border,
+    display: 'flex',
+    alignItems: 'center',
+    gap: 12,
+    fontSize: fonts.subhead,
+  },
+  numCell: {
+    flexShrink: 0,
+    textAlign: 'right',
+    fontVariantNumeric: 'tabular-nums',
+  },
+  qualityCol: {
+    width: 240,
+    flexShrink: 0,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 10,
+  },
+  qualityRow: {
+    paddingBlock: 8,
+    borderBottomWidth: 1,
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.border,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    fontSize: fonts.subhead,
+  },
+  listCard: {
+    marginTop: 20,
+    flex: 1,
+    minHeight: 340,
+    paddingBottom: 8,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.border,
+    backgroundColor: colors.raised,
+    display: 'flex',
+    flexDirection: 'column',
+    overflow: 'hidden',
+  },
+  listCardHead: {
+    flexShrink: 0,
+    paddingBlock: 13,
+    paddingInline: 20,
+    borderBottomWidth: 1,
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.border,
+    display: 'flex',
+    alignItems: 'center',
+    gap: 16,
+  },
+  listCardTitle: {
+    fontSize: fonts.headline,
+    fontWeight: 500,
+    color: colors.text,
+  },
+  listCardTotal: {
+    flexShrink: 0,
+    fontSize: fonts.title,
+    fontWeight: 500,
+    color: colors.text,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  listBody: {
+    flex: 1,
+    minHeight: 0,
+    overflowY: 'auto',
+    paddingInline: 20,
+  },
+  statementRow: {
+    paddingBlock: 13,
+    borderBottomWidth: 1,
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.border,
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  statementRowLast: {
+    borderBottomWidth: 0,
+  },
+  emptyMonthRow: {
+    paddingBlock: 11,
+    borderBottomWidth: 1,
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.border,
+    display: 'flex',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: 8,
+    fontSize: fonts.subhead,
+  },
+  splitTrack: {
+    height: 4,
+    width: '100%',
+    borderRadius: radii.full,
+    backgroundColor: colors.overlay,
+    overflow: 'hidden',
+  },
+  splitBar: {
+    height: '100%',
+    borderRadius: radii.full,
+    overflow: 'hidden',
+    display: 'flex',
+  },
+  providerValues: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 14,
+    flexWrap: 'wrap',
+  },
+  modelsTrigger: {
+    height: 24,
+    maxWidth: 300,
+    paddingInline: 6,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: 'transparent',
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.overlay,
+    },
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 5,
+    fontSize: fonts.subhead,
+    color: colors.textTertiary,
+    cursor: 'pointer',
+    transitionProperty: 'background-color, color',
+    transitionDuration: '120ms',
+  },
+  modelsPopover: {
+    width: 288,
+    maxHeight: 320,
+    overflowY: 'auto',
+    paddingBlock: 6,
+    paddingInline: 10,
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  modelsPopoverHead: {
+    paddingBottom: 6,
+    fontSize: fonts.caption,
+    fontWeight: 500,
+    color: colors.textTertiary,
+  },
+  modelsPopoverRow: {
+    minHeight: 34,
+    paddingBlock: 6,
+    borderTopWidth: 1,
+    borderTopStyle: 'solid',
+    borderTopColor: colors.border,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 14,
+    fontSize: fonts.subhead,
+  },
+  emptyRow: {
+    paddingBlock: 24,
+    textAlign: 'center',
+    fontSize: fonts.subhead,
+    color: colors.textTertiary,
+  },
+  auditFooter: {
+    marginTop: 18,
+    fontSize: fonts.caption,
+    lineHeight: fonts.captionLine,
+    color: colors.textTertiary,
+    flexShrink: 0,
+  },
+  /* Single-provider Usage view (inside Provider Settings) */
+  kpiGrid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+    gap: 12,
+  },
+  sectionCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.border,
+    backgroundColor: colors.raised,
+    padding: 16,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 10,
+  },
+  kpiValue: {
+    fontSize: fonts.pageTitle,
+    lineHeight: fonts.pageTitleLine,
+    fontWeight: 600,
+    color: colors.text,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  singleBarsWrap: {
+    height: 120,
+    width: '100%',
+    display: 'flex',
+    alignItems: 'flex-end',
+    gap: 2,
+    marginTop: 4,
+  },
+  windowChip: {
+    minWidth: 124,
+    justifyContent: 'space-between',
+  },
+  singleBar: {
+    flex: 1,
+    minWidth: 2,
+    borderTopLeftRadius: 2,
+    borderTopRightRadius: 2,
+    cursor: 'pointer',
+    transitionProperty: 'opacity',
+    transitionDuration: '120ms',
+  },
+})
+
+function isMonthlyWindow(window: UsageWindow): boolean {
+  return typeof window === 'object' && 'months' in window
 }
 
-function usageProviderDay(byProvider: ProviderDay[], index: number): ProviderDay {
-  return byProvider[index] ?? { costUsd: 0, totalTokens: 0 }
+function windowChoiceKey(window: UsageWindow): string {
+  if (window === 'thisMonth') return 'thisMonth'
+  if (window === 'lastMonth') return 'lastMonth'
+  if ('trailingDays' in window) return `days:${window.trailingDays}`
+  return `months:${window.months}`
 }
 
-const USAGE_WINDOWS: Array<{ window: UsageWindow; labelKey: string }> = [
-  { window: { trailingDays: 7 }, labelKey: 'usage.last_7_days' },
-  { window: { trailingDays: 30 }, labelKey: 'usage.last_30_days' },
-  { window: { trailingDays: 90 }, labelKey: 'usage.last_90_days' },
-  { window: 'thisMonth', labelKey: 'usage.this_month' },
-  { window: 'lastMonth', labelKey: 'usage.last_month' },
-]
-
-export function UsageSettings({ projects }: { projects: Project[] }) {
-  const { locale, t } = useI18n()
-  const [view, setView] = useState<UsageView>('daily')
-  const [window, setWindow] = useState<UsageWindow>({ trailingDays: 30 })
-  const [metric, setMetric] = useState<UsageMetric>('cost')
-  const [breakdown, setBreakdown] = useState<UsageBreakdown>('model')
-  const [projectFilter, setProjectFilter] = useState('')
-  const requestedWindow: UsageWindow = view === 'monthly' ? { months: 12 } : window
-  const usage = useUsageHistory(requestedWindow, projects)
-  const history = usage.data && historyMatchesView(usage.data, view) ? usage.data : undefined
-  const range = history
-    ? formatUsageRange(history.sinceDay, history.untilDay, view === 'monthly', locale, t)
-    : t('usage.scanning')
-
-  return (
-    <div className="mt-1.5 flex min-h-0 flex-col">
-      <div className="flex min-h-8 flex-wrap items-center gap-2.5">
-        <div className="min-w-0 flex-1 truncate text-[12.5px] text-[var(--text-secondary)]">{range}</div>
-        <Segmented
-          options={[['daily', t('usage.daily')], ['monthly', t('usage.monthly')], ['projects', t('usage.projects')]]}
-          value={view}
-          onChange={(next) => setView(next as UsageView)}
-        />
-        {view !== 'monthly' && (
-          <ControlMenu
-            align="right"
-            items={USAGE_WINDOWS.map((option) => ({
-              id: usageWindowKey(option.window),
-              label: t(option.labelKey),
-              selected: usageWindowKey(option.window) === usageWindowKey(window),
-              onSelect: () => setWindow(option.window),
-            }))}
-            label={usageWindowLabel(window, t)}
-            menuClassName="w-[170px]"
-            placement="below"
-            triggerClassName="h-7 w-[124px] max-w-none justify-between border bg-background px-2.5 text-[10.5px]"
-          />
-        )}
-        <button
-          aria-label={t(usage.isFetching ? 'usage.scanning' : 'usage.rescan')}
-          className="grid size-7 place-items-center rounded-[7px] border text-[var(--text-tertiary)] outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring"
-          title={t(usage.isFetching ? 'usage.scanning' : 'usage.rescan')}
-          type="button"
-          onClick={() => void usage.refetch()}
-        >
-          <LauncherIcon className={cn('size-3', usage.isFetching && 'motion-safe:animate-spin')} name={usage.isFetching ? 'loaderCircle' : 'rotateCw'} />
-        </button>
-      </div>
-
-      {usage.error && (
-        <UsageNotice>{errorMessage(usage.error)}</UsageNotice>
-      )}
-      {history && (history.errors.length > 0 || history.pricing === 'unavailable') && (
-        <UsageNotice>
-          {history.errors.map((error) => <div key={error}>{error}</div>)}
-          {history.pricing === 'unavailable' && <div>{t('usage.rates_unavailable')}</div>}
-        </UsageNotice>
-      )}
-
-      {!history ? (
-        <UsageSkeleton view={view} />
-      ) : (
-        <>
-          {view === 'daily' && (
-            <DailyUsage history={history} metric={metric} breakdown={breakdown} onMetricChange={setMetric} onBreakdownChange={setBreakdown} />
-          )}
-          {view === 'monthly' && <MonthlyUsage history={history} />}
-          {view === 'projects' && (
-            <ProjectsUsage history={history} projects={projects} filter={projectFilter} onFilterChange={setProjectFilter} />
-          )}
-          <div className="mt-4 text-[9.5px] text-[var(--text-ghost)]">
-            {t('usage.scan_summary', {
-              scanned: formatCount(history.scannedFiles, locale),
-              skipped: formatCount(history.skippedFiles, locale),
-              records: formatCount(history.records, locale),
-              seconds: formatDurationValue(history.scanDuration, locale),
-            })}
-          </div>
-        </>
-      )}
-    </div>
-  )
+function windowChoiceLabel(
+  window: UsageWindow,
+  t: (key: string, params?: Record<string, string | number>) => string,
+): string {
+  if (window === 'thisMonth') return t('usage.this_month')
+  if (window === 'lastMonth') return t('usage.last_month')
+  if ('trailingDays' in window) {
+    if (window.trailingDays === 7) return t('usage.last_7_days')
+    if (window.trailingDays === 30) return t('usage.last_30_days')
+    if (window.trailingDays === 90) return t('usage.last_90_days')
+  }
+  return t('usage.custom')
 }
 
-function DailyUsage({
-  history,
-  metric,
-  breakdown,
-  onMetricChange,
-  onBreakdownChange,
-}: {
-  history: UsageHistory
-  metric: UsageMetric
-  breakdown: UsageBreakdown
-  onMetricChange: (metric: UsageMetric) => void
-  onBreakdownChange: (breakdown: UsageBreakdown) => void
-}) {
-  const { t } = useI18n()
-  return (
-    <>
-      <div className="mt-5 flex flex-col items-start gap-7 xl:flex-row">
-        <UsageSummary history={history} metric={metric} />
-        <div className="min-w-0 flex-1 self-stretch">
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="min-w-0 flex-1 text-[12.5px] font-medium">
-              {t(metric === 'cost' ? 'usage.daily_cost' : 'usage.daily_processed_tokens')}
-            </div>
-            <MiniSegmented
-              options={[['cost', t('usage.cost_upper')], ['tokens', t('usage.tokens_upper')]]}
-              value={metric}
-              onChange={(next) => onMetricChange(next as UsageMetric)}
-            />
-            {USAGE_PROVIDERS.map((provider) => (
-              <ProviderLegend key={provider.id} label={provider.label} provider={provider.id} />
-            ))}
-          </div>
-          <div className="mt-2 min-w-0">
-            <UsageTrendChart history={history} metric={metric} />
-          </div>
-        </div>
-      </div>
-
-      <UsageMetricStrip history={history} />
-
-      <div className="mt-6 flex flex-col items-start gap-8 xl:flex-row">
-        <div className="min-w-0 flex-1 self-stretch">
-          <div className="flex items-center gap-3">
-            <div className="min-w-0 flex-1 text-[12.5px] font-medium">{t('usage.breakdown')}</div>
-            <MiniSegmented
-              options={[['model', t('usage.model_upper')], ['day', t('usage.day_upper')]]}
-              value={breakdown}
-              onChange={(next) => onBreakdownChange(next as UsageBreakdown)}
-            />
-          </div>
-          <div className="mt-2 min-w-0 overflow-x-auto">
-            {breakdown === 'model' ? <ModelTable models={history.models} /> : <DayTable days={history.daily} />}
-          </div>
-        </div>
-        <UsageQuality history={history} />
-      </div>
-    </>
-  )
+function countNoun(
+  count: number,
+  noun: 'project' | 'session' | 'model' | 'active day',
+  t: (key: string, params?: Record<string, string | number>) => string,
+): string {
+  const keys = {
+    project: ['usage.project_one', 'usage.project_many'],
+    session: ['usage.session_one', 'usage.session_many'],
+    model: ['usage.model_one', 'usage.model_many'],
+    'active day': ['usage.active_day_one', 'usage.active_day_many'],
+  } as const
+  const [singular, plural] = keys[noun]
+  return t(count === 1 ? singular : plural, { count: formatCount(count) })
 }
 
-function UsageSummary({ history, metric }: { history: UsageHistory; metric: UsageMetric }) {
-  const { locale, t } = useI18n()
-  const providers = [...history.providers].sort((left, right) => (
-    metric === 'cost' ? right.costUsd - left.costUsd : right.totalTokens - left.totalTokens
-  ))
-  return (
-    <div className="w-full shrink-0 xl:w-[300px]">
-      <div className="text-[10px] uppercase tracking-[0.02em] text-[var(--text-tertiary)]">
-        {t(metric === 'cost' ? 'usage.raw_token_cost' : 'usage.processed_tokens_upper')}
-      </div>
-      <div className="mt-0.5 text-[30px] font-medium leading-tight tabular-nums">
-        {metric === 'cost' ? `${formatMoney(history.costUsd, locale)}*` : formatNumber(history.totalTokens, locale)}
-      </div>
-      <div className="mt-1 text-[10.5px] text-[var(--text-tertiary)]">
-        {metric === 'cost'
-          ? t('usage.full_api_rate_note')
-          : t(history.sessions === 1 ? 'usage.session_one' : 'usage.session_many', { count: formatCount(history.sessions, locale) })}
-      </div>
-      <div className="mt-[18px] flex flex-col gap-[18px]">
-        {providers.length ? providers.map((provider) => (
-          <ProviderSummary key={provider.provider} metric={metric} provider={provider} />
-        )) : (
-          <div className="text-[11.5px] text-[var(--text-tertiary)]">{t('usage.no_activity_window')}</div>
-        )}
-      </div>
-    </div>
-  )
+function usageProviderShade(provider: UsageProvider): string {
+  switch (provider) {
+    case 'claude':
+      return 'var(--launcher-text, currentColor)'
+    case 'antigravity':
+      return 'var(--launcher-text-tertiary, currentColor)'
+    case 'codex':
+      return 'var(--launcher-text-ghost, currentColor)'
+  }
 }
 
-function ProviderSummary({ provider, metric }: { provider: ProviderSlice; metric: UsageMetric }) {
-  const { locale, t } = useI18n()
-  const share = metric === 'cost' ? provider.costShare : provider.tokenShare
-  const value = metric === 'cost' ? formatMoney(provider.costUsd, locale) : formatNumber(provider.totalTokens, locale)
-  const detail = metric === 'cost'
-    ? t('usage.cost_share', {
-        share: formatPercent(share, locale),
-        tokens: formatNumber(provider.totalTokens, locale),
-      })
-    : t('usage.token_share', {
-        share: formatPercent(share, locale),
-        cost: formatMoney(provider.costUsd, locale),
-      })
-  const meta = usageProviderMeta(provider.provider)
-  return (
-    <div>
-      <div className="flex items-center gap-2">
-        <ProviderIcon className={cn('size-3.5', meta.iconClass)} provider={provider.provider} />
-        <div className="min-w-0 flex-1 truncate text-[12.5px]">{meta.label}</div>
-        <div className="text-[12.5px] tabular-nums">{value}</div>
-      </div>
-      <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-[var(--inset)]">
-        <div className={cn('h-full rounded-full', meta.barClass)} style={{ width: `${Math.max(0, Math.min(100, share * 100))}%` }} />
-      </div>
-      <div className="mt-1 text-[10.5px] text-[var(--text-tertiary)]">{detail}</div>
-    </div>
-  )
+function resolveProjectIdentity(
+  project: ProjectSlice,
+  knownProjects: Project[],
+  t: (key: string, params?: Record<string, string | number>) => string,
+  homeDir?: string | null,
+): { name: string; pathCaption: string | null } {
+  if (!project.path) {
+    return { name: t('usage.other_sessions'), pathCaption: null }
+  }
+  const known = knownProjects.find((p) => p.path === project.path)
+  const basename = project.path.split(/[\\/]/).filter(Boolean).at(-1) ?? project.path
+  const name = known?.name?.trim() ? known.name : basename
+  let shortened = project.path
+  if (homeDir) {
+    const cleanHome = homeDir.replace(/[\\/]+$/, '')
+    if (shortened === cleanHome) {
+      shortened = '~'
+    } else if (shortened.startsWith(`${cleanHome}/`) || shortened.startsWith(`${cleanHome}\\`)) {
+      shortened = `~${shortened.slice(cleanHome.length)}`
+    }
+  } else {
+    shortened = project.path
+      .replace(/^\/Users\/[^/]+(?=\/|$)/, '~')
+      .replace(/^\/home\/[^/]+(?=\/|$)/, '~')
+  }
+  return { name, pathCaption: shortened }
 }
 
-function UsageMetricStrip({ history }: { history: UsageHistory }) {
-  const { locale, t } = useI18n()
-  const activeDays = history.daily.filter((day) => day.totalTokens > 0).length
-  const dailyAverage = activeDays ? history.totalTokens / activeDays : 0
-  const observedInput = history.totals.uncachedInput + history.totals.cachedInput
-  const cachedShare = observedInput ? history.totals.cachedInput / observedInput : 0
-  const savingsDetail = history.costUsd > 0
-    ? t('usage.raw_cost_multiple', {
-        multiple: new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(history.quality.cacheSavingsUsd / history.costUsd),
-      })
-    : t('usage.vs_full_input_rates')
-  const tiles = [
-    [t('usage.processed_tokens'), formatNumber(history.totalTokens, locale), t('usage.per_active_day', { count: formatNumber(dailyAverage, locale) })],
-    [t('usage.cached_input'), formatNumber(history.totals.cachedInput, locale), t('usage.observed_input_share', { share: formatPercent(cachedShare, locale) })],
-    [t('usage.uncached_input'), formatNumber(history.totals.uncachedInput, locale), t('usage.cache_writes', { count: formatNumber(history.totals.cacheCreation, locale) })],
-    [t('usage.output'), formatNumber(history.totals.output, locale), t('usage.includes_reasoning', { count: formatNumber(history.totals.reasoning, locale) })],
-    [t('usage.cache_savings'), formatMoney(history.quality.cacheSavingsUsd, locale), savingsDetail],
-  ]
-  return (
-    <div className="mt-6 grid border-y sm:grid-cols-2 lg:grid-cols-5">
-      {tiles.map(([label, value, detail], index) => (
-        <div className={cn('min-w-0 px-3.5 py-2.5', index > 0 && 'border-t sm:border-l sm:border-t-0', index === 2 && 'sm:border-l-0 lg:border-l')} key={label}>
-          <div className="truncate text-[10px] text-[var(--text-tertiary)]">{label}</div>
-          <div className="mt-0.5 truncate text-[15px] tabular-nums">{value}</div>
-          <div className="mt-0.5 truncate text-[9.5px] text-[var(--text-tertiary)]">{detail}</div>
-        </div>
-      ))}
-    </div>
-  )
-}
-
-function ModelTable({ models }: { models: ModelSlice[] }) {
-  const { locale, t } = useI18n()
-  return (
-    <UsageTable
-      columns={<><span className="flex-1">{t('usage.model')}</span><span className="w-20 text-right">{t('usage.cost')}</span><span className="w-16 text-right">{t('usage.share')}</span><span className="w-20 text-right">{t('usage.tokens')}</span></>}
-    >
-      {models.length ? models.map((model) => (
-        <div className="flex min-w-[500px] items-center gap-3 border-b py-2 text-[11.5px]" key={`${model.provider}:${model.model}`}>
-          <span className="flex min-w-0 flex-1 items-center gap-2">
-            <ProviderIcon className={cn('size-3', usageProviderMeta(model.provider).iconClass)} provider={model.provider} />
-            <span className="truncate">{model.model}</span>
-          </span>
-          <span className="w-20 text-right tabular-nums">{formatMoney(model.costUsd, locale)}</span>
-          <span className="w-16 text-right tabular-nums text-[var(--text-tertiary)]">{formatPercent(model.costShare, locale)}</span>
-          <span className="w-20 text-right tabular-nums text-[var(--text-tertiary)]">{formatNumber(model.totalTokens, locale)}</span>
-        </div>
-      )) : <UsageEmpty />}
-    </UsageTable>
-  )
-}
-
-function DayTable({ days }: { days: DaySlice[] }) {
-  const { locale, t } = useI18n()
-  return (
-    <UsageTable
-      headerClassName="min-w-[680px]"
-      columns={(
-        <>
-          <span className="flex-1">{t('usage.day')}</span>
-          {USAGE_PROVIDERS.map((provider) => (
-            <span className="w-20 text-right" key={provider.id}>{provider.label}</span>
-          ))}
-          <span className="w-20 text-right">{t('usage.total')}</span>
-          <span className="w-20 text-right">{t('usage.tokens')}</span>
-        </>
-      )}
-    >
-      {days.length ? [...days].reverse().slice(0, 8).map((day) => (
-        <div className="flex min-w-[680px] items-center gap-3 border-b py-2 text-[11.5px]" key={day.day}>
-          <span className="flex-1">{formatDay(day.day, locale)}</span>
-          {USAGE_PROVIDERS.map((provider) => (
-            <span className="w-20 text-right tabular-nums text-[var(--text-tertiary)]" key={provider.id}>
-              {formatMoney(usageProviderDay(day.byProvider, provider.index).costUsd, locale)}
-            </span>
-          ))}
-          <span className="w-20 text-right tabular-nums">{formatMoney(day.costUsd, locale)}</span>
-          <span className="w-20 text-right tabular-nums text-[var(--text-tertiary)]">{formatNumber(day.totalTokens, locale)}</span>
-        </div>
-      )) : <UsageEmpty />}
-    </UsageTable>
-  )
-}
-
-function UsageTable({
-  columns,
-  children,
-  headerClassName = 'min-w-[500px]',
-}: {
-  columns: ReactNode
-  children: ReactNode
-  headerClassName?: string
-}) {
-  return (
-    <div>
-      <div className={cn('flex items-center gap-3 border-b pb-[7px] text-[10.5px] text-[var(--text-tertiary)]', headerClassName)}>{columns}</div>
-      {children}
-    </div>
-  )
-}
-
-function UsageQuality({ history }: { history: UsageHistory }) {
-  const { locale, t } = useI18n()
-  const rows = [
-    [t('usage.provider_reported'), formatPercent(history.quality.providerReportedShare, locale)],
-    [t('usage.model_priced'), formatPercent(history.quality.modelPricedShare, locale)],
-    [t('usage.unpriced'), formatPercent(history.quality.unpricedShare, locale)],
-    [t('usage.cache_savings'), formatMoney(history.quality.cacheSavingsUsd, locale)],
-  ]
-  return (
-    <div className="w-full shrink-0 xl:w-[240px]">
-      <div className="text-[12.5px] font-medium">{t('usage.cost_quality')}</div>
-      <div className="mt-2">
-        {rows.map(([label, value]) => (
-          <div className="flex items-center gap-3 border-b py-2 text-[11.5px]" key={label}>
-            <span className="min-w-0 flex-1 text-[var(--text-secondary)]">{label}</span>
-            <span className="tabular-nums">{value}</span>
-          </div>
-        ))}
-      </div>
-    </div>
-  )
-}
-
-function MonthlyUsage({ history }: { history: UsageHistory }) {
-  const { locale, t } = useI18n()
-  const byCost = history.costUsd > 0
-  const months = [...history.months].reverse()
-  const peak = Math.max(0, ...months.map((month) => usageValue(month, byCost)))
-  return (
-    <UsageListCard
-      caption={t('usage.tokens_and_sessions', {
-        tokens: formatNumber(history.totalTokens, locale),
-        sessions: t(history.sessions === 1 ? 'usage.session_one' : 'usage.session_many', {
-          count: formatCount(history.sessions, locale),
-        }),
-      })}
-      title={t('usage.last_12_months')}
-      total={byCost ? formatMoney(history.costUsd, locale) : formatNumber(history.totalTokens, locale)}
-    >
-      <div className="h-[calc(100dvh-210px)] min-h-[360px] overflow-y-auto px-5 pb-2">
-        {months.length ? months.map((month) => (
-          <MonthUsageRow history={history} key={month.firstDay} locale={locale} month={month} byCost={byCost} peak={peak} t={t} />
-        )) : <UsageEmpty message={t('usage.no_activity_12_months')} />}
-      </div>
-    </UsageListCard>
-  )
-}
-
-function MonthUsageRow({
-  history,
-  month,
+function SplitProviderBar({
+  length,
+  byProvider,
   byCost,
-  peak,
-  locale,
-  t,
 }: {
-  history: UsageHistory
-  month: MonthSlice
+  length: number
+  byProvider: ProviderDay[]
   byCost: boolean
-  peak: number
-  locale: AppLocale
-  t: Translator
 }) {
-  const currentMonth = history.untilDay.slice(0, 7) === month.firstDay.slice(0, 7)
-  return (
-    <div className="border-b py-3.5">
-      <div className="flex items-baseline gap-2">
-        <span className="text-[13px] font-medium">{formatMonth(month.firstDay, locale)}</span>
-        {currentMonth && <span className="text-[9.5px] text-[var(--text-ghost)]">{t('usage.so_far')}</span>}
-        <span className="flex-1" />
-        <span className="text-[14px] font-medium tabular-nums">{byCost ? formatMoney(month.costUsd, locale) : formatNumber(month.totalTokens, locale)}</span>
-      </div>
-      <div className="mt-0.5 flex items-end gap-3">
-        <span className="min-w-0 flex-1 truncate text-[10.5px] text-[var(--text-tertiary)]">
-          {t('usage.month_caption', {
-            tokens: formatNumber(month.totalTokens, locale),
-            sessions: t(month.sessions === 1 ? 'usage.session_one' : 'usage.session_many', { count: formatCount(month.sessions, locale) }),
-            days: t(month.activeDays === 1 ? 'usage.active_day_one' : 'usage.active_day_many', { count: formatCount(month.activeDays, locale) }),
-          })}
-        </span>
-        <MonthActivityStrip history={history} month={month} byCost={byCost} />
-      </div>
-      <UsageSplitBar byProvider={month.byProvider} byCost={byCost} length={peak ? usageValue(month, byCost) / peak : 0} />
-      <div className="mt-1.5 flex items-center gap-3 text-[9.5px] text-[var(--text-tertiary)]">
-        {USAGE_PROVIDERS.map((provider) => {
-          const entry = usageProviderDay(month.byProvider, provider.index)
-          if (entry.totalTokens === 0 && entry.costUsd <= 0) return null
-          return <ProviderValue byCost={byCost} key={provider.id} locale={locale} provider={provider.id} value={providerValue(entry, byCost)} />
-        })}
-        <span className="min-w-0 flex-1 truncate text-right">{topModelsLabel(month.topModels)}</span>
-      </div>
-    </div>
-  )
-}
-
-function ProjectsUsage({
-  history,
-  projects,
-  filter,
-  onFilterChange,
-}: {
-  history: UsageHistory
-  projects: Project[]
-  filter: string
-  onFilterChange: (filter: string) => void
-}) {
-  const { locale, t } = useI18n()
-  const byCost = history.costUsd > 0
-  const normalized = filter.trim().toLocaleLowerCase()
-  const rows = history.projects.filter((project) => {
-    const identity = projectIdentity(project, projects, t)
-    return !normalized || `${identity.name} ${identity.path ?? ''}`.toLocaleLowerCase().includes(normalized)
+  const values = USAGE_PROVIDERS.map((p) => {
+    const entry = providerDay(byProvider, p)
+    return byCost ? entry.costUsd : entry.totalTokens
   })
-  const peak = Math.max(0, ...rows.map((project) => usageValue(project, byCost)))
+  const sum = values.reduce((acc, v) => acc + v, 0)
+  const widthPct = length > 0 ? Math.max(2, Math.min(100, length * 100)) : 0
   return (
-    <UsageListCard
-      caption={`${t('usage.projects_shown', {
-        shown: formatCount(rows.length, locale),
-        projects: formatCount(history.projects.length, locale),
-      })} · ${t(history.sessions === 1 ? 'usage.session_one' : 'usage.session_many', {
-        count: formatCount(history.sessions, locale),
-      })}`}
-      title={t('usage.by_project')}
-      total={byCost ? formatMoney(history.costUsd, locale) : formatNumber(history.totalTokens, locale)}
-      action={(
-        <label className="flex h-7 w-[240px] shrink-0 items-center gap-2 rounded-md border bg-background px-2.5 focus-within:border-ring">
-          <LauncherIcon className="size-3 text-[var(--text-tertiary)]" name="search" />
-          <input
-            aria-label={t('usage.filter_projects')}
-            className="min-w-0 flex-1 bg-transparent text-[11px] outline-none placeholder:text-[var(--text-ghost)]"
-            placeholder={t('usage.filter_projects')}
-            value={filter}
-            onChange={(event) => onFilterChange(event.target.value)}
-          />
-        </label>
-      )}
-    >
-      <div className="h-[calc(100dvh-210px)] min-h-[360px]">
-        {rows.length ? (
-          <Virtuoso
-            className="h-full pb-2"
-            computeItemKey={(_, project) => project.path || 'other-sessions'}
-            data={rows}
-            itemContent={(_, project) => (
-              <div className="px-5">
-                <ProjectUsageRow project={project} projects={projects} byCost={byCost} locale={locale} peak={peak} t={t} />
-              </div>
-            )}
-          />
-        ) : <UsageEmpty message={t(history.projects.length ? 'usage.no_projects_match' : 'usage.no_activity_window')} />}
+    <div {...stylex.props(styles.splitTrack)}>
+      <div {...stylex.props(styles.splitBar)} style={{ width: `${widthPct}%` }}>
+        {sum > 0
+          ? values.map((val, idx) =>
+              val > 0 ? (
+                <div
+                  key={USAGE_PROVIDERS[idx]}
+                  style={{
+                    height: '100%',
+                    width: `${(val / sum) * 100}%`,
+                    backgroundColor: usageProviderShade(USAGE_PROVIDERS[idx]!),
+                  }}
+                />
+              ) : null,
+            )
+          : null}
       </div>
-    </UsageListCard>
+    </div>
   )
 }
 
-function ProjectUsageRow({
-  project,
-  projects,
+function ProviderValueRow({
+  byProvider,
   byCost,
-  peak,
-  locale,
-  t,
 }: {
-  project: ProjectSlice
-  projects: Project[]
+  byProvider: ProviderDay[]
   byCost: boolean
-  peak: number
-  locale: AppLocale
-  t: Translator
 }) {
-  const identity = projectIdentity(project, projects, t)
-  const caption = [
-    byCost && project.costShare > 0 ? t('usage.percent_of_cost', { share: formatPercent(project.costShare, locale) }) : null,
-    t('usage.token_count', { count: formatNumber(project.totalTokens, locale) }),
-    t(project.sessions === 1 ? 'usage.session_one' : 'usage.session_many', { count: formatCount(project.sessions, locale) }),
-    project.lastDay ? t('usage.last_active', { date: formatDay(project.lastDay, locale) }) : null,
-  ].filter(Boolean).join(' · ')
   return (
-    <div className="border-b py-3.5">
-      <div className="flex items-baseline gap-2">
-        <span className="max-w-[40%] truncate text-[13px] font-medium">{identity.name}</span>
-        {identity.path && <span className="min-w-0 flex-1 truncate text-[9.5px] text-[var(--text-ghost)]">{identity.path}</span>}
-        <span className="shrink-0 text-[14px] font-medium tabular-nums">{byCost ? formatMoney(project.costUsd, locale) : formatNumber(project.totalTokens, locale)}</span>
-      </div>
-      <div className="mt-0.5 truncate text-[10.5px] text-[var(--text-tertiary)]">{caption}</div>
-      <UsageSplitBar byProvider={project.byProvider} byCost={byCost} length={peak ? usageValue(project, byCost) / peak : 0} />
-      <div className="mt-1.5 flex items-center gap-3 text-[9.5px] text-[var(--text-tertiary)]">
-        {USAGE_PROVIDERS.map((provider) => {
-          const entry = usageProviderDay(project.byProvider, provider.index)
-          if (entry.totalTokens === 0 && entry.costUsd <= 0) return null
-          return <ProviderValue byCost={byCost} key={provider.id} locale={locale} provider={provider.id} value={providerValue(entry, byCost)} />
-        })}
-        <span className="min-w-0 flex-1 truncate text-right">{topModelsLabel(project.topModels)}</span>
-      </div>
-    </div>
-  )
-}
-
-function UsageListCard({ title, caption, total, action, children }: { title: string; caption: string; total: string; action?: ReactNode; children: ReactNode }) {
-  return (
-    <section className="mt-5 min-h-0 overflow-hidden rounded-[13px] bg-[var(--raised)]">
-      <div className="flex items-center gap-4 border-b px-5 py-3.5">
-        <div className="min-w-0 flex-1">
-          <div className="text-[13.5px] font-medium">{title}</div>
-          <div className="mt-0.5 flex items-baseline gap-1.5">
-            <span className="text-[11.5px] font-medium tabular-nums">{total}</span>
-            <span className="min-w-0 truncate text-[10.5px] text-[var(--text-tertiary)]">· {caption}</span>
-          </div>
-        </div>
-        {action}
-      </div>
-      {children}
-    </section>
-  )
-}
-
-function UsageSplitBar({ byProvider, byCost, length }: { byProvider: ProviderDay[]; byCost: boolean; length: number }) {
-  const segments = USAGE_PROVIDERS.map((provider) => ({
-    ...provider,
-    value: providerValue(usageProviderDay(byProvider, provider.index), byCost),
-  }))
-  const total = segments.reduce((sum, segment) => sum + segment.value, 0)
-  return (
-    <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[var(--inset)]">
-      <div className="flex h-full min-w-px overflow-hidden rounded-full" style={{ width: `${Math.max(0, Math.min(100, length * 100))}%` }}>
-        {segments.map((segment) => (
-          <div className={cn('h-full', segment.barClass)} key={segment.id} style={{ width: `${total ? segment.value / total * 100 : 0}%` }} />
-        ))}
-      </div>
-    </div>
-  )
-}
-
-function MonthActivityStrip({ history, month, byCost }: { history: UsageHistory; month: MonthSlice; byCost: boolean }) {
-  const days = history.daily.filter((day) => day.day.startsWith(month.firstDay.slice(0, 7)))
-  const peak = Math.max(0, ...days.map((day) => byCost ? day.costUsd : day.totalTokens))
-  return (
-    <div className="flex h-5 w-[168px] shrink-0 items-end gap-px" aria-hidden="true">
-      {days.map((day) => {
-        const value = byCost ? day.costUsd : day.totalTokens
-        const segments = USAGE_PROVIDERS.map((provider) => ({
-          ...provider,
-          value: providerValue(usageProviderDay(day.byProvider, provider.index), byCost),
-        }))
-        const total = segments.reduce((sum, segment) => sum + segment.value, 0)
+    <div {...stylex.props(styles.providerValues)}>
+      {USAGE_PROVIDERS.map((p) => {
+        const entry = providerDay(byProvider, p)
+        if (entry.totalTokens === 0 && entry.costUsd <= 0) return null
         return (
-          <div className="flex h-full min-w-px flex-1 flex-col-reverse overflow-hidden rounded-t-[1px] bg-[var(--inset)]" key={day.day}>
-            {segments.map((segment) => (
-              <div className={cn('w-full', segment.barClass)} key={segment.id} style={{ height: `${peak && total ? value / peak * 100 * (segment.value / total) : 0}%` }} />
-            ))}
-          </div>
+          <span
+            key={p}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              fontSize: 'var(--launcher-font-subhead, 12px)',
+              color: 'var(--launcher-text-secondary)',
+              fontVariantNumeric: 'tabular-nums',
+            }}
+          >
+            <span style={{ color: usageProviderShade(p), display: 'inline-flex' }}>
+              <ProviderIcon provider={p} size="xs" />
+            </span>
+            <span>{byCost ? formatUsd(entry.costUsd) : formatTokensCompact(entry.totalTokens)}</span>
+          </span>
         )
       })}
     </div>
   )
 }
 
-function ProviderValue({
-  provider,
-  value,
-  byCost,
-  locale,
+function TopModelsDropdown({
+  topModels,
+  totalCost,
 }: {
-  provider: UsageProvider
-  value: number
-  byCost: boolean
-  locale: AppLocale
+  topModels: Array<[string, number]>
+  totalCost: number
 }) {
-  return (
-    <span className="flex items-center gap-1.5">
-      <ProviderIcon className={cn('size-[11px]', usageProviderMeta(provider).iconClass)} provider={provider} />
-      {byCost ? formatMoney(value, locale) : formatNumber(value, locale)}
-    </span>
-  )
-}
-
-function ProviderLegend({ provider, label }: { provider: UsageProvider; label: string }) {
-  return (
-    <span className="flex items-center gap-1.5 text-[10.5px] text-[var(--text-secondary)]">
-      <ProviderIcon className={cn('size-3', usageProviderMeta(provider).iconClass)} provider={provider} />
-      {label}
-    </span>
-  )
-}
-
-function Segmented({ value, options, onChange }: { value: string; options: Array<[string, string]>; onChange: (value: string) => void }) {
-  return (
-    <div className="flex overflow-hidden rounded-[7px] border">
-      {options.map(([id, label]) => (
-        <button
-          aria-pressed={value === id}
-          className={cn('h-[26px] px-[11px] text-[10.5px] text-[var(--text-secondary)] outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring', value === id && 'bg-accent text-foreground')}
-          key={id}
-          type="button"
-          onClick={() => onChange(id)}
-        >
-          {label}
-        </button>
-      ))}
-    </div>
-  )
-}
-
-function MiniSegmented(props: Parameters<typeof Segmented>[0]) {
-  return <Segmented {...props} />
-}
-
-function UsageNotice({ children }: { children: ReactNode }) {
-  return <div className="mt-3 rounded-lg border px-3 py-2 text-[10.5px] leading-4 text-[var(--text-tertiary)]">{children}</div>
-}
-
-function UsageSkeleton({ view }: { view: UsageView }) {
-  return (
-    <div className="mt-5 motion-safe:animate-pulse">
-      {view === 'daily' ? (
-        <>
-          <div className="flex gap-7"><div className="h-52 w-[300px] rounded-xl bg-[var(--raised)]" /><div className="h-52 flex-1 rounded-xl bg-[var(--raised)]" /></div>
-          <div className="mt-6 h-20 rounded-xl bg-[var(--raised)]" />
-        </>
-      ) : <div className="h-[calc(100dvh-210px)] min-h-[360px] rounded-[13px] bg-[var(--raised)]" />}
-    </div>
-  )
-}
-
-function UsageEmpty({ message }: { message?: string }) {
   const { t } = useI18n()
-  return <div className="py-8 text-center text-[11.5px] text-[var(--text-tertiary)]">{message ?? t('usage.no_activity_window')}</div>
-}
-
-function historyMatchesView(history: UsageHistory, view: UsageView) {
-  const monthly = typeof history.window === 'object' && 'months' in history.window
-  return view === 'monthly' ? monthly : !monthly
-}
-
-function usageWindowKey(window: UsageWindow) {
-  return typeof window === 'string' ? window : 'trailingDays' in window ? `days:${window.trailingDays}` : `months:${window.months}`
-}
-
-function usageWindowLabel(window: UsageWindow, t: Translator) {
-  const option = USAGE_WINDOWS.find((candidate) => usageWindowKey(candidate.window) === usageWindowKey(window))
-  return option ? t(option.labelKey) : t('usage.custom')
-}
-
-function formatUsageRange(
-  start: string,
-  end: string,
-  monthly: boolean,
-  locale: AppLocale,
-  t: Translator,
-) {
-  const formatter = new Intl.DateTimeFormat(locale, monthly
-    ? { month: 'short', year: 'numeric', timeZone: 'UTC' }
-    : { month: 'short', day: 'numeric', year: start.slice(0, 4) === end.slice(0, 4) ? undefined : 'numeric', timeZone: 'UTC' })
-  return t('usage.range', {
-    start: formatter.format(parseDay(start)),
-    end: formatter.format(parseDay(end)),
-  })
-}
-
-function formatDay(day: string, locale?: AppLocale) {
-  return new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', timeZone: 'UTC' }).format(parseDay(day))
-}
-
-function formatMonth(day: string, locale?: AppLocale) {
-  return new Intl.DateTimeFormat(locale, { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(parseDay(day))
-}
-
-function parseDay(day: string) {
-  return new Date(`${day}T00:00:00Z`)
-}
-
-function projectIdentity(project: ProjectSlice, projects: Project[], t?: Translator) {
-  if (!project.path) return { name: t ? t('usage.other_sessions') : 'Other sessions', path: null }
-  const known = projects.find((candidate) => candidate.path === project.path)
-  const normalized = project.path.replace(/[\\/]+$/, '')
-  return {
-    name: known
-      ? projectDisplayName(known, t ? t('project.no_project_name') : 'No project')
-      : normalized.split(/[\\/]/).at(-1) || project.path,
-    path: project.path,
-  }
-}
-
-function topModelsLabel(models: Array<[string, number]>) {
-  if (!models.length) return ''
-  return models.slice(0, 2).map(([model]) => model).join(' · ')
-}
-
-function providerValue(provider: ProviderDay, byCost: boolean) {
-  return byCost ? provider.costUsd : provider.totalTokens
-}
-
-function usageValue(item: { costUsd: number; totalTokens: number }, byCost: boolean) {
-  return byCost ? item.costUsd : item.totalTokens
-}
-
-function formatMoney(value: number, locale?: AppLocale) {
-  return new Intl.NumberFormat(locale, { style: 'currency', currency: 'USD', maximumFractionDigits: value < 10 ? 2 : 0 }).format(value)
-}
-
-function formatNumber(value: number, locale?: AppLocale) {
-  return new Intl.NumberFormat(locale, { notation: value >= 10_000 ? 'compact' : 'standard', maximumFractionDigits: 1 }).format(value)
-}
-
-function formatPercent(value: number, locale?: AppLocale) {
-  return new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 1 }).format(value)
-}
-
-function formatCount(value: number, locale?: AppLocale) {
-  return new Intl.NumberFormat(locale).format(value)
-}
-
-function formatDurationValue(duration: { secs: number; nanos: number }, locale: AppLocale) {
-  return new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(
-    duration.secs + duration.nanos / 1_000_000_000,
+  const label = usageTopModelsLabel(topModels)
+  if (!label) return null
+  const header =
+    totalCost > 0
+      ? t('usage.models_by_spend', { models: countNoun(topModels.length, 'model', t) })
+      : countNoun(topModels.length, 'model', t)
+  return (
+    <FloatingPopover
+      align="end"
+      trigger={
+        <button
+          type="button"
+          title={t('usage.show_models', { models: countNoun(topModels.length, 'model', t) })}
+          {...stylex.props(styles.modelsTrigger)}
+        >
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {label}
+          </span>
+          <LauncherIcon name="chevronDown" size="xs" />
+        </button>
+      }
+    >
+      <div {...stylex.props(styles.modelsPopover)}>
+        <div {...stylex.props(styles.modelsPopoverHead)}>{header}</div>
+        {topModels.map(([name, costUsd]) => (
+          <div key={name} {...stylex.props(styles.modelsPopoverRow)}>
+            <span
+              style={{
+                flex: 1,
+                minWidth: 0,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                color: 'var(--launcher-text-secondary)',
+              }}
+            >
+              {name}
+            </span>
+            {totalCost > 0 ? (
+              <div
+                style={{
+                  flexShrink: 0,
+                  textAlign: 'right',
+                  fontVariantNumeric: 'tabular-nums',
+                }}
+              >
+                <div style={{ color: 'var(--launcher-text)' }}>{formatUsd(costUsd)}</div>
+                <div style={{ color: 'var(--launcher-text-ghost)' }}>
+                  {formatPercent(costUsd / totalCost)}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ))}
+      </div>
+    </FloatingPopover>
   )
 }
 
-function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error)
+function MonthMiniStrip({
+  dayMap,
+  firstDay,
+  dayPeak,
+  byCost,
+}: {
+  dayMap: Map<string, DaySlice>
+  firstDay: string
+  dayPeak: number
+  byCost: boolean
+}) {
+  const count = daysInMonth(firstDay)
+  const prefix = firstDay.slice(0, 8)
+  const width = 168
+  const height = 20
+  const gap = 1
+  const barW = Math.max(1, (width - gap * (count - 1)) / Math.max(1, count))
+  if (dayPeak <= 0) {
+    return <div style={{ width, height, flexShrink: 0 }} />
+  }
+  return (
+    <svg width={width} height={height} style={{ flexShrink: 0 }} aria-hidden="true">
+      {Array.from({ length: count }, (_, idx) => {
+        const iso = `${prefix}${String(idx + 1).padStart(2, '0')}`
+        const slice = dayMap.get(iso)
+        if (!slice) return null
+        const x = idx * (barW + gap)
+        let yTop = height
+        return USAGE_PROVIDERS.map((p) => {
+          const entry = providerDay(slice.byProvider, p)
+          const val = byCost ? entry.costUsd : entry.totalTokens
+          if (val <= 0) return null
+          const h = Math.max(1.5, (val / dayPeak) * height)
+          yTop = Math.max(0, yTop - h)
+          return (
+            <rect
+              key={`${iso}-${p}`}
+              x={x}
+              y={yTop}
+              width={barW}
+              height={h}
+              fill={usageProviderShade(p)}
+            />
+          )
+        })
+      })}
+    </svg>
+  )
+}
+
+function DailyUsageChart({
+  history,
+  metric,
+  onMetricChange,
+  eastAsian,
+}: {
+  history: UsageHistory
+  metric: UsageMetric
+  onMetricChange: (next: UsageMetric) => void
+  eastAsian: boolean
+}) {
+  const { t } = useI18n()
+  const plotRef = useRef<HTMLDivElement>(null)
+  const [plotWidth, setPlotWidth] = useState(560)
+  const rangeKey = `${history.sinceDay}:${history.untilDay}`
+  const [hoverState, setHoverState] = useState<{ rangeKey: string; index: number } | null>(null)
+  const hoverIdx = hoverState?.rangeKey === rangeKey ? hoverState.index : null
+  const setHoverIdx = (next: number | null | ((prev: number | null) => number | null)) => {
+    setHoverState((prev) => {
+      const current = prev?.rangeKey === rangeKey ? prev.index : null
+      const resolved = typeof next === 'function' ? next(current) : next
+      return resolved === null ? null : { rangeKey, index: resolved }
+    })
+  }
+
+  useEffect(() => {
+    const el = plotRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const update = () => {
+      const w = el.clientWidth
+      if (w > 40) setPlotWidth(w)
+    }
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  const days = useMemo(
+    () => enumerateDays(history.sinceDay, history.untilDay),
+    [history.sinceDay, history.untilDay],
+  )
+  const dayMap = useMemo(() => {
+    const m = new Map<string, DaySlice>()
+    for (const d of history.daily) m.set(d.day, d)
+    return m
+  }, [history.daily])
+
+  const series = useMemo(() => {
+    return days.map((day) => {
+      const slice = dayMap.get(day)
+      return USAGE_PROVIDERS.map((p) => {
+        if (!slice) return 0
+        const entry = providerDay(slice.byProvider, p)
+        return metric === 'cost' ? entry.costUsd : entry.totalTokens
+      })
+    })
+  }, [days, dayMap, metric])
+
+  const peak = useMemo(() => {
+    let max = 0
+    for (const row of series) {
+      for (const v of row) {
+        if (v > max) max = v
+      }
+    }
+    return max
+  }, [series])
+
+  const { max: scaleMax, ticks } = useMemo(() => niceScale(peak, CHART_TICKS), [peak])
+  const formatVal = (v: number) => (metric === 'cost' ? formatUsd(v) : formatTokensCompact(v))
+  const toFraction = (v: number) =>
+    scaleMax <= 0 ? 1 : 1 - (v / scaleMax) * (1 - CHART_PLOT_TOP / CHART_HEIGHT)
+
+  // Paint heaviest series fill first so lighter series remain visible.
+  const curves = useMemo(() => {
+    const frac = (v: number) =>
+      scaleMax <= 0 ? 1 : 1 - (v / scaleMax) * (1 - CHART_PLOT_TOP / CHART_HEIGHT)
+    const totals = USAGE_PROVIDERS.map((p, pIdx) => ({
+      provider: p,
+      pIdx,
+      sum: series.reduce((acc, row) => acc + (row[pIdx] ?? 0), 0),
+    })).sort((a, b) => b.sum - a.sum)
+
+    const step = series.length <= 1 ? 0 : plotWidth / (series.length - 1)
+    return totals.map(({ provider, pIdx }) => {
+      const pts: Array<readonly [number, number]> = series.map((row, idx) => [
+        idx * step,
+        frac(row[pIdx] ?? 0) * CHART_HEIGHT,
+      ])
+      const segments = smoothCurve(pts)
+      let strokePath = ''
+      let areaPath = ''
+      if (segments.length > 0) {
+        const first = segments[0]!
+        strokePath = `M${first.from[0].toFixed(2)},${first.from[1].toFixed(2)}`
+        for (const seg of segments) {
+          strokePath += ` C${seg.c1[0].toFixed(2)},${seg.c1[1].toFixed(2)} ${seg.c2[0].toFixed(2)},${seg.c2[1].toFixed(2)} ${seg.to[0].toFixed(2)},${seg.to[1].toFixed(2)}`
+        }
+        areaPath = `${strokePath} L${plotWidth.toFixed(2)},${CHART_HEIGHT} L0,${CHART_HEIGHT} Z`
+      } else if (pts.length === 1) {
+        const [x, y] = pts[0]!
+        strokePath = `M${x.toFixed(2)},${y.toFixed(2)} L${x.toFixed(2)},${y.toFixed(2)}`
+      }
+      return { provider, strokePath, areaPath }
+    })
+  }, [series, plotWidth, scaleMax])
+
+  const activeIndex = hoverIdx !== null && hoverIdx < days.length ? hoverIdx : null
+  const activeDay = activeIndex !== null ? days[activeIndex] ?? null : null
+  const activeSlice = activeDay ? dayMap.get(activeDay) : undefined
+  const activeFraction =
+    activeIndex !== null && days.length > 1 ? activeIndex / (days.length - 1) : 0
+  const hoverX =
+    activeIndex !== null && days.length > 1
+      ? (activeIndex / (days.length - 1)) * plotWidth
+      : 0
+
+  return (
+    <div {...stylex.props(styles.chartCol)}>
+      <div {...stylex.props(styles.chartHeader)}>
+        <div {...stylex.props(styles.chartTitle)}>
+          {metric === 'cost' ? t('usage.daily_cost') : t('usage.daily_processed_tokens')}
+        </div>
+        <Segmented
+          compact
+          aria-label={t('usage.breakdown')}
+          value={metric}
+          onValueChange={onMetricChange}
+          options={[
+            { value: 'cost', label: t('usage.cost_upper') },
+            { value: 'tokens', label: t('usage.tokens_upper') },
+          ]}
+        />
+        <div {...stylex.props(styles.legend)}>
+          {USAGE_PROVIDERS.map((p) => (
+            <span key={p} {...stylex.props(styles.legendItem)}>
+              <span style={{ color: usageProviderShade(p), display: 'inline-flex' }}>
+                <ProviderIcon provider={p} size="xs" />
+              </span>
+              <span>{usageProviderLabel(p)}</span>
+            </span>
+          ))}
+        </div>
+      </div>
+
+      <div {...stylex.props(styles.plotRow)}>
+        <div {...stylex.props(styles.yGutter)}>
+          {ticks.map((tick) => (
+            <span
+              key={tick}
+              {...stylex.props(styles.yTick)}
+              style={{ top: Math.max(0, toFraction(tick) * CHART_HEIGHT - 7) }}
+            >
+              {tick === 0 ? '0' : formatVal(tick)}
+            </span>
+          ))}
+        </div>
+
+        <div
+          ref={plotRef}
+          tabIndex={0}
+          role="img"
+          aria-label={t('usage.chart_description', {
+            metric: metric === 'cost' ? t('usage.cost') : t('usage.tokens'),
+          })}
+          {...stylex.props(styles.plotBox)}
+          onMouseMove={(e) => {
+            if (days.length === 0) return
+            const rect = e.currentTarget.getBoundingClientRect()
+            if (rect.width <= 0) return
+            const fraction = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+            const idx = Math.min(
+              days.length - 1,
+              Math.round(fraction * Math.max(0, days.length - 1)),
+            )
+            setHoverIdx(idx)
+          }}
+          onMouseLeave={() => setHoverIdx(null)}
+          onKeyDown={(e) => {
+            if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
+            if (days.length === 0) return
+            const last = days.length - 1
+            if (e.key === 'ArrowLeft') {
+              e.preventDefault()
+              setHoverIdx((prev) => (prev === null ? last : Math.max(0, prev - 1)))
+            } else if (e.key === 'ArrowRight') {
+              e.preventDefault()
+              setHoverIdx((prev) => (prev === null ? 0 : Math.min(last, prev + 1)))
+            } else if (e.key === 'Home') {
+              e.preventDefault()
+              setHoverIdx(0)
+            } else if (e.key === 'End') {
+              e.preventDefault()
+              setHoverIdx(last)
+            } else if (e.key === 'Escape' && hoverIdx !== null) {
+              e.preventDefault()
+              setHoverIdx(null)
+            }
+          }}
+        >
+          <svg width={plotWidth} height={CHART_HEIGHT} style={{ display: 'block', overflow: 'visible' }}>
+            {ticks.map((tick) => {
+              const y = toFraction(tick) * CHART_HEIGHT
+              return (
+                <line
+                  key={tick}
+                  x1={0}
+                  x2={plotWidth}
+                  y1={y}
+                  y2={y}
+                  stroke="var(--launcher-border)"
+                  strokeWidth={1}
+                />
+              )
+            })}
+            {curves.map(({ provider, areaPath }) =>
+              areaPath ? (
+                <path
+                  key={`area-${provider}`}
+                  d={areaPath}
+                  fill={usageProviderShade(provider)}
+                  fillOpacity={0.12}
+                />
+              ) : null,
+            )}
+            {curves.map(({ provider, strokePath }) =>
+              strokePath ? (
+                <path
+                  key={`line-${provider}`}
+                  d={strokePath}
+                  fill="none"
+                  stroke={usageProviderShade(provider)}
+                  strokeWidth={2}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              ) : null,
+            )}
+            {activeIndex !== null ? (
+              <line
+                x1={hoverX}
+                x2={hoverX}
+                y1={CHART_PLOT_TOP}
+                y2={CHART_HEIGHT}
+                stroke="var(--launcher-text-ghost)"
+                strokeWidth={1}
+              />
+            ) : null}
+          </svg>
+
+          {activeDay ? (
+            <div
+              {...stylex.props(styles.readout)}
+              style={
+                activeFraction <= 0.5
+                  ? { left: `calc(${(activeFraction * 100).toFixed(2)}% + 12px)` }
+                  : { right: `calc(${((1 - activeFraction) * 100).toFixed(2)}% + 12px)` }
+              }
+            >
+              <div style={{ fontWeight: 500, color: 'var(--launcher-text)' }}>
+                {formatDayShort(activeDay, eastAsian)}
+              </div>
+              {USAGE_PROVIDERS.map((p) => {
+                const entry = activeSlice ? providerDay(activeSlice.byProvider, p) : { costUsd: 0, totalTokens: 0 }
+                const v = metric === 'cost' ? entry.costUsd : entry.totalTokens
+                return (
+                  <div key={p} {...stylex.props(styles.readoutRow)}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: 'var(--launcher-text-secondary)' }}>
+                      <span style={{ color: usageProviderShade(p), display: 'inline-flex' }}>
+                        <ProviderIcon provider={p} size="xs" />
+                      </span>
+                      <span>{usageProviderLabel(p)}</span>
+                    </span>
+                    <span style={{ color: 'var(--launcher-text)' }}>{formatVal(v)}</span>
+                  </div>
+                )
+              })}
+              <div {...stylex.props(styles.readoutRow, styles.readoutTotal)}>
+                <span>{t('usage.total')}</span>
+                <span>
+                  {formatVal(
+                    activeSlice
+                      ? metric === 'cost'
+                        ? activeSlice.costUsd
+                        : activeSlice.totalTokens
+                      : 0,
+                  )}
+                </span>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      <div {...stylex.props(styles.xAxis)}>
+        <span>{days[0] ? formatDayShort(days[0], eastAsian) : ''}</span>
+        <span>{days[Math.floor(days.length / 2)] ? formatDayShort(days[Math.floor(days.length / 2)]!, eastAsian) : ''}</span>
+        <span>{days.at(-1) ? formatDayShort(days.at(-1)!, eastAsian) : ''}</span>
+      </div>
+    </div>
+  )
+}
+
+function UsageSkeleton({ view }: { view: UsageViewMode }) {
+  if (view === 'daily') {
+    return (
+      <div style={{ marginTop: 20, display: 'flex', flexDirection: 'column', gap: 20 }}>
+        <div {...stylex.props(styles.dailyHero)}>
+          <div {...stylex.props(styles.summaryCol)}>
+            <Skeleton height={40} width={180} />
+            <Skeleton height={44} />
+            <Skeleton height={44} />
+          </div>
+          <div style={{ flex: 1, minWidth: 320 }}>
+            <Skeleton height={260} />
+          </div>
+        </div>
+        <Skeleton height={74} />
+        <Skeleton height={180} />
+      </div>
+    )
+  }
+  return (
+    <div {...stylex.props(styles.listCard)}>
+      <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
+        <Skeleton height={36} width={220} />
+        <Skeleton height={72} />
+        <Skeleton height={72} />
+        <Skeleton height={72} />
+      </div>
+    </div>
+  )
+}
+
+// Persist usage view preferences across page navigation (shared between full Usage
+// and SingleProviderUsage, matching Desktop's Launcher state).
+let persistedUsageView: UsageViewMode = 'daily'
+let persistedUsageMetric: UsageMetric = 'cost'
+let persistedUsageBreakdown: UsageBreakdown = 'model'
+let persistedUsageWindow: UsageWindow = { trailingDays: 30 }
+let persistedUsageProjectFilter = ''
+
+export function UsageSettings({ projects }: { projects: Project[] }) {
+  const { t, locale } = useI18n()
+  const eastAsian = locale === 'zh-CN' || locale === 'ja'
+  const [view, setViewState] = useState<UsageViewMode>(() => persistedUsageView)
+  const [metric, setMetricState] = useState<UsageMetric>(() => persistedUsageMetric)
+  const [breakdown, setBreakdownState] = useState<UsageBreakdown>(() => persistedUsageBreakdown)
+  const [selectedWindow, setSelectedWindowState] = useState<UsageWindow>(() => persistedUsageWindow)
+  const [projectFilter, setProjectFilterState] = useState(() => persistedUsageProjectFilter)
+
+  const setView = (next: UsageViewMode) => {
+    persistedUsageView = next
+    setViewState(next)
+  }
+  const setMetric = (next: UsageMetric) => {
+    persistedUsageMetric = next
+    setMetricState(next)
+  }
+  const setBreakdown = (next: UsageBreakdown) => {
+    persistedUsageBreakdown = next
+    setBreakdownState(next)
+  }
+  const setSelectedWindow = (next: UsageWindow) => {
+    persistedUsageWindow = next
+    setSelectedWindowState(next)
+  }
+  const setProjectFilter = (next: string) => {
+    persistedUsageProjectFilter = next
+    setProjectFilterState(next)
+  }
+
+  const effectiveWindow = view === 'monthly' ? MONTHLY_WINDOW : selectedWindow
+  const usageQuery = useUsageHistory(effectiveWindow, projects)
+  const rawHistory = usageQuery.data
+
+  // Prevent mismatched window shapes (trailing days vs 12-month statement)
+  // from masquerading as each other while a view switch scan is in flight.
+  const history =
+    rawHistory && isMonthlyWindow(rawHistory.window) === (view === 'monthly')
+      ? rawHistory
+      : undefined
+
+  const [rangeStart, rangeEnd] = history
+    ? [history.sinceDay, history.untilDay]
+    : usageWindowBounds(effectiveWindow)
+
+  const rangeCaption =
+    view === 'monthly'
+      ? t('usage.range', {
+          start: formatMonthShort(rangeStart, eastAsian),
+          end: formatMonthShort(rangeEnd, eastAsian),
+        })
+      : t('usage.range', {
+          start: formatDayShort(rangeStart, eastAsian),
+          end: formatDayShort(rangeEnd, eastAsian),
+        })
+
+  const dayMap = useMemo(() => {
+    const m = new Map<string, DaySlice>()
+    for (const d of history?.daily ?? []) m.set(d.day, d)
+    return m
+  }, [history?.daily])
+
+  const monthMap = useMemo(() => {
+    const m = new Map<string, MonthSlice>()
+    for (const item of history?.months ?? []) m.set(item.firstDay, item)
+    return m
+  }, [history?.months])
+
+  const sortedProviders = useMemo(() => {
+    const list = [...(history?.providers ?? [])]
+    if (metric === 'tokens') {
+      list.sort((a, b) => b.totalTokens - a.totalTokens)
+    }
+    return list
+  }, [history?.providers, metric])
+
+  const byCost = (history?.costUsd ?? 0) > 0
+
+  const filteredProjects = useMemo(() => {
+    const raw = history?.projects ?? []
+    const q = projectFilter.trim().toLowerCase()
+    if (!q) return raw
+    return raw.filter((item) => {
+      const { name } = resolveProjectIdentity(item, projects, t, history?.homeDir)
+      return name.toLowerCase().includes(q) || item.path.toLowerCase().includes(q)
+    })
+  }, [history?.projects, history?.homeDir, projectFilter, projects, t])
+
+  const projectPeak = useMemo(() => {
+    let max = 0
+    for (const p of filteredProjects) {
+      const v = byCost ? p.costUsd : p.totalTokens
+      if (v > max) max = v
+    }
+    return max
+  }, [filteredProjects, byCost])
+
+  const monthlyTimeline = useMemo(() => {
+    if (!history || history.months.length === 0) return []
+    const earliest = history.months[0]!.firstDay
+    return enumerateMonths(earliest, history.untilDay).reverse()
+  }, [history])
+
+  const monthPeak = useMemo(() => {
+    let max = 0
+    for (const m of history?.months ?? []) {
+      const v = byCost ? m.costUsd : m.totalTokens
+      if (v > max) max = v
+    }
+    return max
+  }, [history?.months, byCost])
+
+  const monthDayPeak = useMemo(() => {
+    let max = 0
+    for (const d of history?.daily ?? []) {
+      const v = byCost ? d.costUsd : d.totalTokens
+      if (v > max) max = v
+    }
+    return max
+  }, [history?.daily, byCost])
+
+  const fillLayout = view === 'monthly' || view === 'projects'
+
+  const renderMetricStrip = (h: UsageHistory) => {
+    const activeDays = h.daily.filter((d) => d.totalTokens > 0).length
+    const dailyAvg = activeDays === 0 ? 0 : h.totalTokens / activeDays
+    const observedInput = h.totals.uncachedInput + h.totals.cachedInput
+    const cachedShare = observedInput === 0 ? 0 : h.totals.cachedInput / observedInput
+    const savingsDetail =
+      h.costUsd > 0
+        ? t('usage.raw_cost_multiple', {
+            multiple: (h.quality.cacheSavingsUsd / h.costUsd).toFixed(1),
+          })
+        : t('usage.vs_full_input_rates')
+
+    const tiles: Array<[string, string, string]> = [
+      [
+        t('usage.processed_tokens'),
+        formatTokensCompact(h.totalTokens),
+        t('usage.per_active_day', { count: formatTokensCompact(dailyAvg) }),
+      ],
+      [
+        t('usage.cached_input'),
+        formatTokensCompact(h.totals.cachedInput),
+        t('usage.observed_input_share', { share: formatPercent(cachedShare) }),
+      ],
+      [
+        t('usage.uncached_input'),
+        formatTokensCompact(h.totals.uncachedInput),
+        t('usage.cache_writes', { count: formatTokensCompact(h.totals.cacheCreation) }),
+      ],
+      [
+        t('usage.output'),
+        formatTokensCompact(h.totals.output),
+        t('usage.includes_reasoning', { count: formatTokensCompact(h.totals.reasoning) }),
+      ],
+      [t('usage.cache_savings'), formatUsd(h.quality.cacheSavingsUsd), savingsDetail],
+    ]
+
+    return (
+      <div {...stylex.props(styles.metricStrip)}>
+        {tiles.map(([label, val, detail], idx) => (
+          <div
+            key={label}
+            {...stylex.props(styles.metricCell, idx > 0 && styles.metricCellBorder)}
+          >
+            <span {...stylex.props(styles.metricSub)}>{label}</span>
+            <span {...stylex.props(styles.metricValue)}>{val}</span>
+            <span {...stylex.props(styles.metricSub)}>{detail}</span>
+          </div>
+        ))}
+      </div>
+    )
+  }
+
+  return (
+    <div {...stylex.props(styles.page, fillLayout && styles.pageFill)}>
+      <div {...stylex.props(styles.inner, fillLayout && styles.innerFill)}>
+        <div {...stylex.props(styles.topBar)}>
+          <div {...stylex.props(styles.rangeLabel)}>{rangeCaption}</div>
+          <div {...stylex.props(styles.controls)}>
+            <Segmented
+              aria-label={t('settings.usage')}
+              value={view}
+              onValueChange={setView}
+              options={[
+                { value: 'daily', label: t('usage.daily') },
+                { value: 'monthly', label: t('usage.monthly') },
+                { value: 'projects', label: t('usage.projects') },
+              ]}
+            />
+            {view !== 'monthly' ? (
+              <ActionMenu
+                align="end"
+                sections={[
+                  {
+                    items: WINDOW_CHOICES.map((win) => ({
+                      id: windowChoiceKey(win),
+                      label: windowChoiceLabel(win, t),
+                      selected: windowChoiceKey(win) === windowChoiceKey(selectedWindow),
+                      onSelect: () => setSelectedWindow(win),
+                    })),
+                  },
+                ]}
+                trigger={
+                  <MenuChip outlined xstyle={styles.windowChip}>
+                    <span>{windowChoiceLabel(selectedWindow, t)}</span>
+                    <LauncherIcon name="chevronDown" size="xs" />
+                  </MenuChip>
+                }
+              />
+            ) : null}
+            <HintTooltip label={usageQuery.isFetching ? t('usage.scanning') : t('usage.rescan')}>
+              <IconButton
+                icon={usageQuery.isFetching ? 'loaderCircle' : 'rotateCw'}
+                size="md"
+                outlined
+                disabled={usageQuery.isFetching}
+                spin={usageQuery.isFetching}
+                aria-label={t('usage.rescan')}
+                onClick={() => {
+                  if (usageQuery.isFetching) return
+                  void usageQuery.refetch().then((res) => {
+                    if (res.isError && history) {
+                      toast.error(
+                        t('usage.refresh_failed', {
+                          error:
+                            res.error instanceof Error ? res.error.message : String(res.error),
+                        }),
+                      )
+                    }
+                  })
+                }}
+              />
+            </HintTooltip>
+          </div>
+        </div>
+
+        {usageQuery.isError && !history ? (
+          <div {...stylex.props(styles.errorCard)}>
+            <span>
+              {t('usage.refresh_failed', {
+                error:
+                  usageQuery.error instanceof Error
+                    ? usageQuery.error.message
+                    : String(usageQuery.error),
+              })}
+            </span>
+            <Button variant="secondary" size="sm" onClick={() => void usageQuery.refetch()}>
+              {t('provider_page.retry')}
+            </Button>
+          </div>
+        ) : !history ? (
+          <UsageSkeleton view={view} />
+        ) : (
+          <>
+            {history.errors.length > 0 || history.pricing === 'unavailable' ? (
+              <div {...stylex.props(styles.noticeBox)}>
+                {history.errors.map((err, i) => (
+                  <div key={i}>{err}</div>
+                ))}
+                {history.pricing === 'unavailable' ? (
+                  <div>{t('usage.rates_unavailable')}</div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {view === 'daily' ? (
+              <>
+                <div {...stylex.props(styles.dailyHero)}>
+                  <div {...stylex.props(styles.summaryCol)}>
+                    <div {...stylex.props(styles.headlineBlock)}>
+                      <div {...stylex.props(styles.kicker)}>
+                        {metric === 'cost'
+                          ? t('usage.raw_token_cost')
+                          : t('usage.processed_tokens_upper')}
+                      </div>
+                      <div {...stylex.props(styles.heroNumber)}>
+                        {metric === 'cost'
+                          ? `${formatUsd(history.costUsd)}*`
+                          : formatTokensCompact(history.totalTokens)}
+                      </div>
+                      <div {...stylex.props(styles.caption)}>
+                        {metric === 'cost'
+                          ? t('usage.full_api_rate_note')
+                          : t('usage.sessions_summary', { count: formatCount(history.sessions) })}
+                      </div>
+                    </div>
+
+                    {sortedProviders.length === 0 ? (
+                      <div {...stylex.props(styles.caption)}>{t('usage.no_activity_window')}</div>
+                    ) : (
+                      sortedProviders.map((slice) => {
+                        const share = metric === 'cost' ? slice.costShare : slice.tokenShare
+                        const shade = usageProviderShade(slice.provider)
+                        const detail =
+                          metric === 'cost'
+                            ? t('usage.cost_share', {
+                                share: formatPercent(share),
+                                tokens: formatTokensCompact(slice.totalTokens),
+                              })
+                            : t('usage.token_share', {
+                                share: formatPercent(share),
+                                cost: formatUsd(slice.costUsd),
+                              })
+                        return (
+                          <div key={slice.provider} {...stylex.props(styles.providerBar)}>
+                            <div {...stylex.props(styles.providerBarHead)}>
+                              <span style={{ color: shade, display: 'inline-flex' }}>
+                                <ProviderIcon provider={slice.provider} size="sm" />
+                              </span>
+                              <span {...stylex.props(styles.providerBarName)}>
+                                {usageProviderLabel(slice.provider)}
+                              </span>
+                              <span {...stylex.props(styles.tabular)}>
+                                {metric === 'cost'
+                                  ? formatUsd(slice.costUsd)
+                                  : formatTokensCompact(slice.totalTokens)}
+                              </span>
+                            </div>
+                            <div {...stylex.props(styles.barTrack)}>
+                              <div
+                                {...stylex.props(styles.barFill)}
+                                style={{
+                                  width: `${Math.max(0, Math.min(100, share * 100))}%`,
+                                  backgroundColor: shade,
+                                }}
+                              />
+                            </div>
+                            <div {...stylex.props(styles.caption)}>{detail}</div>
+                          </div>
+                        )
+                      })
+                    )}
+                  </div>
+
+                  <DailyUsageChart
+                    history={history}
+                    metric={metric}
+                    onMetricChange={setMetric}
+                    eastAsian={eastAsian}
+                  />
+                </div>
+
+                {renderMetricStrip(history)}
+
+                <div {...stylex.props(styles.bottomRow)}>
+                  <div {...stylex.props(styles.breakdownCol)}>
+                    <div {...stylex.props(styles.breakdownHead)}>
+                      <span {...stylex.props(styles.sectionLabel)}>{t('usage.breakdown')}</span>
+                      <Segmented
+                        compact
+                        aria-label={t('usage.breakdown')}
+                        value={breakdown}
+                        onValueChange={setBreakdown}
+                        options={[
+                          { value: 'model', label: t('usage.model_upper') },
+                          { value: 'day', label: t('usage.day_upper') },
+                        ]}
+                      />
+                    </div>
+
+                    {breakdown === 'model' ? (
+                      <div>
+                        <div {...stylex.props(styles.tableHeadRow)}>
+                          <span style={{ flex: 1, minWidth: 0 }}>{t('usage.model')}</span>
+                          <span {...stylex.props(styles.numCell)} style={{ width: 84 }}>
+                            {t('usage.cost')}
+                          </span>
+                          <span {...stylex.props(styles.numCell)} style={{ width: 64 }}>
+                            {t('usage.share')}
+                          </span>
+                          <span {...stylex.props(styles.numCell)} style={{ width: 84 }}>
+                            {t('usage.tokens')}
+                          </span>
+                        </div>
+                        {history.models.length === 0 ? (
+                          <div {...stylex.props(styles.emptyRow)}>
+                            {t('usage.no_activity_window')}
+                          </div>
+                        ) : (
+                          history.models.map((m) => (
+                            <div
+                              key={`${m.provider}:${m.model}`}
+                              {...stylex.props(styles.tableDataRow)}
+                            >
+                              <div
+                                style={{
+                                  flex: 1,
+                                  minWidth: 0,
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 7,
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    color: usageProviderShade(m.provider),
+                                    display: 'inline-flex',
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  <ProviderIcon provider={m.provider} size="xs" />
+                                </span>
+                                <span
+                                  style={{
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                    color: 'var(--launcher-text)',
+                                  }}
+                                >
+                                  {m.model}
+                                </span>
+                              </div>
+                              <span
+                                {...stylex.props(styles.numCell)}
+                                style={{ width: 84, color: 'var(--launcher-text)' }}
+                              >
+                                {formatUsd(m.costUsd)}
+                              </span>
+                              <span
+                                {...stylex.props(styles.numCell)}
+                                style={{ width: 64, color: 'var(--launcher-text-tertiary)' }}
+                              >
+                                {formatPercent(m.costShare)}
+                              </span>
+                              <span
+                                {...stylex.props(styles.numCell)}
+                                style={{ width: 84, color: 'var(--launcher-text-tertiary)' }}
+                              >
+                                {formatTokensCompact(m.totalTokens)}
+                              </span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    ) : (
+                      <div>
+                        <div {...stylex.props(styles.tableHeadRow)}>
+                          <span style={{ flex: 1, minWidth: 0 }}>{t('usage.day')}</span>
+                          {USAGE_PROVIDERS.map((p) => (
+                            <span key={p} {...stylex.props(styles.numCell)} style={{ width: 84 }}>
+                              {usageProviderLabel(p)}
+                            </span>
+                          ))}
+                          <span {...stylex.props(styles.numCell)} style={{ width: 84 }}>
+                            {t('usage.total')}
+                          </span>
+                          <span {...stylex.props(styles.numCell)} style={{ width: 84 }}>
+                            {t('usage.tokens')}
+                          </span>
+                        </div>
+                        {history.daily.length === 0 ? (
+                          <div {...stylex.props(styles.emptyRow)}>
+                            {t('usage.no_activity_window')}
+                          </div>
+                        ) : (
+                          history.daily
+                            .slice()
+                            .reverse()
+                            .slice(0, 8)
+                            .map((d) => (
+                              <div key={d.day} {...stylex.props(styles.tableDataRow)}>
+                                <span
+                                  style={{
+                                    flex: 1,
+                                    minWidth: 0,
+                                    color: 'var(--launcher-text)',
+                                  }}
+                                >
+                                  {formatDayShort(d.day, eastAsian)}
+                                </span>
+                                {USAGE_PROVIDERS.map((p) => (
+                                  <span
+                                    key={p}
+                                    {...stylex.props(styles.numCell)}
+                                    style={{ width: 84, color: 'var(--launcher-text-tertiary)' }}
+                                  >
+                                    {formatUsd(providerDay(d.byProvider, p).costUsd)}
+                                  </span>
+                                ))}
+                                <span
+                                  {...stylex.props(styles.numCell)}
+                                  style={{ width: 84, color: 'var(--launcher-text)' }}
+                                >
+                                  {formatUsd(d.costUsd)}
+                                </span>
+                                <span
+                                  {...stylex.props(styles.numCell)}
+                                  style={{ width: 84, color: 'var(--launcher-text-tertiary)' }}
+                                >
+                                  {formatTokensCompact(d.totalTokens)}
+                                </span>
+                              </div>
+                            ))
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div {...stylex.props(styles.qualityCol)}>
+                    <span {...stylex.props(styles.sectionLabel)}>{t('usage.cost_quality')}</span>
+                    <div>
+                      <div {...stylex.props(styles.qualityRow)}>
+                        <span style={{ color: 'var(--launcher-text-secondary)' }}>
+                          {t('usage.provider_reported')}
+                        </span>
+                        <span {...stylex.props(styles.tabular)} style={{ color: 'var(--launcher-text)' }}>
+                          {formatPercent(history.quality.providerReportedShare)}
+                        </span>
+                      </div>
+                      <div {...stylex.props(styles.qualityRow)}>
+                        <span style={{ color: 'var(--launcher-text-secondary)' }}>
+                          {t('usage.model_priced')}
+                        </span>
+                        <span {...stylex.props(styles.tabular)} style={{ color: 'var(--launcher-text)' }}>
+                          {formatPercent(history.quality.modelPricedShare)}
+                        </span>
+                      </div>
+                      <div {...stylex.props(styles.qualityRow)}>
+                        <span style={{ color: 'var(--launcher-text-secondary)' }}>
+                          {t('usage.unpriced')}
+                        </span>
+                        <span {...stylex.props(styles.tabular)} style={{ color: 'var(--launcher-text)' }}>
+                          {formatPercent(history.quality.unpricedShare)}
+                        </span>
+                      </div>
+                      <div {...stylex.props(styles.qualityRow)}>
+                        <span style={{ color: 'var(--launcher-text-secondary)' }}>
+                          {t('usage.cache_savings')}
+                        </span>
+                        <span {...stylex.props(styles.tabular)} style={{ color: 'var(--launcher-text)' }}>
+                          {formatUsd(history.quality.cacheSavingsUsd)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </>
+            ) : view === 'monthly' ? (
+              <div {...stylex.props(styles.listCard)}>
+                <div {...stylex.props(styles.listCardHead)}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div {...stylex.props(styles.listCardTitle)}>{t('usage.last_12_months')}</div>
+                    <div {...stylex.props(styles.caption)} style={{ marginTop: 3 }}>
+                      {t('usage.tokens_and_sessions', {
+                        tokens: formatTokensCompact(history.totalTokens),
+                        sessions: countNoun(history.sessions, 'session', t),
+                      })}
+                    </div>
+                  </div>
+                  <div {...stylex.props(styles.listCardTotal)}>
+                    {byCost ? formatUsd(history.costUsd) : formatTokensCompact(history.totalTokens)}
+                  </div>
+                </div>
+
+                <div {...stylex.props(styles.listBody)}>
+                  {monthlyTimeline.length === 0 ? (
+                    <div {...stylex.props(styles.emptyRow)}>{t('usage.no_activity_12_months')}</div>
+                  ) : (
+                    monthlyTimeline.map((firstDay, idx) => {
+                      const last = idx + 1 === monthlyTimeline.length
+                      const slice = monthMap.get(firstDay)
+                      if (!slice) {
+                        return (
+                          <div
+                            key={firstDay}
+                            {...stylex.props(styles.emptyMonthRow, last && styles.statementRowLast)}
+                          >
+                            <span style={{ color: 'var(--launcher-text-tertiary)' }}>
+                              {formatMonth(firstDay, eastAsian)}
+                            </span>
+                            <span style={{ color: 'var(--launcher-text-ghost)' }}>
+                              {t('usage.no_activity')}
+                            </span>
+                          </div>
+                        )
+                      }
+                      const currentMonth = firstOfMonth(history.untilDay) === firstDay
+                      const val = byCost ? slice.costUsd : slice.totalTokens
+                      return (
+                        <div
+                          key={firstDay}
+                          {...stylex.props(styles.statementRow, last && styles.statementRowLast)}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+                            <span style={{ fontWeight: 500, color: 'var(--launcher-text)' }}>
+                              {formatMonth(firstDay, eastAsian)}
+                            </span>
+                            {currentMonth ? (
+                              <span
+                                style={{
+                                  fontSize: 'var(--launcher-font-subhead, 12px)',
+                                  color: 'var(--launcher-text-ghost)',
+                                }}
+                              >
+                                {t('usage.so_far')}
+                              </span>
+                            ) : null}
+                            <span style={{ flex: 1 }} />
+                            <span
+                              {...stylex.props(styles.tabular)}
+                              style={{
+                                fontSize: 'var(--launcher-font-headline, 14px)',
+                                fontWeight: 500,
+                                color: 'var(--launcher-text)',
+                              }}
+                            >
+                              {byCost
+                                ? formatUsd(slice.costUsd)
+                                : formatTokensCompact(slice.totalTokens)}
+                            </span>
+                          </div>
+
+                          <div
+                            style={{
+                              marginTop: 2,
+                              display: 'flex',
+                              alignItems: 'flex-end',
+                              justifyContent: 'space-between',
+                              gap: 12,
+                            }}
+                          >
+                            <span {...stylex.props(styles.caption)} style={{ minWidth: 0 }}>
+                              {t('usage.month_caption', {
+                                tokens: formatTokensCompact(slice.totalTokens),
+                                sessions: countNoun(slice.sessions, 'session', t),
+                                days: countNoun(slice.activeDays, 'active day', t),
+                              })}
+                            </span>
+                            <MonthMiniStrip
+                              dayMap={dayMap}
+                              firstDay={firstDay}
+                              dayPeak={monthDayPeak}
+                              byCost={byCost}
+                            />
+                          </div>
+
+                          <div style={{ marginTop: 9 }}>
+                            <SplitProviderBar
+                              length={monthPeak > 0 ? val / monthPeak : 0}
+                              byProvider={slice.byProvider}
+                              byCost={byCost}
+                            />
+                          </div>
+
+                          <div
+                            style={{
+                              marginTop: 7,
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 12,
+                            }}
+                          >
+                            <ProviderValueRow byProvider={slice.byProvider} byCost={byCost} />
+                            <TopModelsDropdown
+                              topModels={slice.topModels}
+                              totalCost={slice.costUsd}
+                            />
+                          </div>
+                        </div>
+                      )
+                    })
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div {...stylex.props(styles.listCard)}>
+                <div {...stylex.props(styles.listCardHead)}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div {...stylex.props(styles.listCardTitle)}>{t('usage.by_project')}</div>
+                    <div
+                      style={{
+                        marginTop: 3,
+                        display: 'flex',
+                        alignItems: 'baseline',
+                        gap: 6,
+                        fontSize: 'var(--launcher-font-subhead, 12px)',
+                      }}
+                    >
+                      <span
+                        {...stylex.props(styles.tabular)}
+                        style={{ fontWeight: 500, color: 'var(--launcher-text)', flexShrink: 0 }}
+                      >
+                        {byCost
+                          ? formatUsd(history.costUsd)
+                          : formatTokensCompact(history.totalTokens)}
+                      </span>
+                      <span
+                        style={{
+                          color: 'var(--launcher-text-tertiary)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        ·{' '}
+                        {projectFilter.trim()
+                          ? t('usage.projects_shown', {
+                              shown: filteredProjects.length,
+                              projects: countNoun(history.projects.length, 'project', t),
+                            })
+                          : t('usage.projects_caption', {
+                              projects: countNoun(history.projects.length, 'project', t),
+                              tokens: formatTokensCompact(history.totalTokens),
+                              sessions: countNoun(history.sessions, 'session', t),
+                            })}
+                      </span>
+                    </div>
+                  </div>
+                  <div style={{ width: 240, flexShrink: 0 }}>
+                    <TextField
+                      leadingIcon="search"
+                      value={projectFilter}
+                      onChange={(e) => setProjectFilter(e.target.value)}
+                      placeholder={t('usage.filter_projects')}
+                    />
+                  </div>
+                </div>
+
+                {history.projects.length === 0 ? (
+                  <div {...stylex.props(styles.emptyRow)}>{t('usage.no_activity_window')}</div>
+                ) : filteredProjects.length === 0 ? (
+                  <div {...stylex.props(styles.emptyRow)}>{t('usage.no_projects_match')}</div>
+                ) : (
+                  <div style={{ flex: 1, minHeight: 0, paddingInline: 20 }}>
+                    <Virtuoso
+                      style={{ height: '100%' }}
+                      data={filteredProjects}
+                      itemContent={(idx, item) => {
+                        const { name, pathCaption } = resolveProjectIdentity(
+                          item,
+                          projects,
+                          t,
+                          history.homeDir,
+                        )
+                        const val = byCost ? item.costUsd : item.totalTokens
+                        const parts: string[] = []
+                        if (byCost && item.costShare > 0) {
+                          parts.push(
+                            t('usage.percent_of_cost', { share: formatPercent(item.costShare) }),
+                          )
+                        }
+                        parts.push(
+                          t('usage.token_count', { count: formatTokensCompact(item.totalTokens) }),
+                        )
+                        parts.push(countNoun(item.sessions, 'session', t))
+                        if (item.lastDay) {
+                          parts.push(
+                            t('usage.last_active', {
+                              date: formatDayShort(item.lastDay, eastAsian),
+                            }),
+                          )
+                        }
+                        const last = idx + 1 === filteredProjects.length
+                        return (
+                          <div
+                            {...stylex.props(styles.statementRow, last && styles.statementRowLast)}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+                              <span style={{ fontWeight: 500, color: 'var(--launcher-text)' }}>
+                                {name}
+                              </span>
+                              {pathCaption ? (
+                                <span
+                                  style={{
+                                    minWidth: 0,
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                    fontSize: 'var(--launcher-font-subhead, 12px)',
+                                    color: 'var(--launcher-text-ghost)',
+                                  }}
+                                >
+                                  {pathCaption}
+                                </span>
+                              ) : null}
+                              <span style={{ flex: 1 }} />
+                              <span
+                                {...stylex.props(styles.tabular)}
+                                style={{
+                                  fontSize: 'var(--launcher-font-headline, 14px)',
+                                  fontWeight: 500,
+                                  color: 'var(--launcher-text)',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {byCost
+                                  ? formatUsd(item.costUsd)
+                                  : formatTokensCompact(item.totalTokens)}
+                              </span>
+                            </div>
+
+                            <div {...stylex.props(styles.caption)} style={{ marginTop: 2 }}>
+                              {parts.join(' · ')}
+                            </div>
+
+                            <div style={{ marginTop: 9 }}>
+                              <SplitProviderBar
+                                length={projectPeak > 0 ? val / projectPeak : 0}
+                                byProvider={item.byProvider}
+                                byCost={byCost}
+                              />
+                            </div>
+
+                            <div
+                              style={{
+                                marginTop: 7,
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 12,
+                              }}
+                            >
+                              <ProviderValueRow byProvider={item.byProvider} byCost={byCost} />
+                              <TopModelsDropdown
+                                topModels={item.topModels}
+                                totalCost={item.costUsd}
+                              />
+                            </div>
+                          </div>
+                        )
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div {...stylex.props(styles.auditFooter)}>
+              {t('usage.scan_summary', {
+                scanned: formatCount(history.scannedFiles),
+                skipped: formatCount(history.skippedFiles),
+                records: formatCount(history.records),
+                seconds: (
+                  history.scanDuration.secs +
+                  history.scanDuration.nanos / 1_000_000_000
+                ).toFixed(1),
+              })}
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/**
+ * Single-provider Usage view used inside `ProviderSettingsPage` (matching
+ * `src/app/provider_page.rs::render_provider_usage_detail`).
+ */
+export function SingleProviderUsage({
+  provider,
+  projects,
+  onOpenFullUsage,
+}: {
+  provider: ProviderKind
+  projects: Project[]
+  onOpenFullUsage?: () => void
+}) {
+  const { t, locale } = useI18n()
+  const eastAsian = locale === 'zh-CN' || locale === 'ja'
+  const usageProvider = usageProviderForKind(provider)
+  const [metric, setMetricState] = useState<UsageMetric>(() => persistedUsageMetric)
+  const [selectedWindow, setSelectedWindowState] = useState<UsageWindow>(
+    () => persistedUsageWindow,
+  )
+  const setMetric = (next: UsageMetric) => {
+    persistedUsageMetric = next
+    setMetricState(next)
+  }
+  const setSelectedWindow = (next: UsageWindow) => {
+    persistedUsageWindow = next
+    setSelectedWindowState(next)
+  }
+
+  const usageQuery = useUsageHistory(selectedWindow, projects)
+  const history =
+    usageQuery.data && !isMonthlyWindow(usageQuery.data.window) ? usageQuery.data : undefined
+
+  if (!usageProvider) {
+    return (
+      <div {...stylex.props(styles.sectionCard)}>
+        <div style={{ fontWeight: 500, color: 'var(--launcher-text)' }}>
+          {t('provider_page.usage_unsupported')}
+        </div>
+        <div {...stylex.props(styles.caption)}>{t('provider_page.usage_unsupported_hint')}</div>
+      </div>
+    )
+  }
+
+  const shade = usageProviderShade(usageProvider)
+  const slice = history?.providers.find((p) => p.provider === usageProvider)
+  const totalCost = slice?.costUsd ?? 0
+  const totalTokens = slice?.totalTokens ?? 0
+  const costShare = slice?.costShare ?? 0
+  const tokenShare = slice?.tokenShare ?? 0
+
+  const days = history ? enumerateDays(history.sinceDay, history.untilDay) : []
+  const dayMap = new Map<string, DaySlice>()
+  for (const d of history?.daily ?? []) dayMap.set(d.day, d)
+  const dailyValues = days.map((day) => {
+    const entry = dayMap.get(day)
+    const pDay = entry ? providerDay(entry.byProvider, usageProvider) : { costUsd: 0, totalTokens: 0 }
+    return {
+      day,
+      value: metric === 'cost' ? pDay.costUsd : pDay.totalTokens,
+    }
+  })
+  const activeDays = dailyValues.filter((d) => d.value > 0).length
+  const peakDay = dailyValues.reduce((acc, d) => Math.max(acc, d.value), 0)
+
+  const providerModels = (history?.models ?? [])
+    .filter((m) => m.provider === usageProvider)
+    .slice()
+    .sort((a, b) =>
+      metric === 'cost' ? b.costUsd - a.costUsd : b.totalTokens - a.totalTokens,
+    )
+  const maxModelVal = providerModels.reduce(
+    (acc, m) => Math.max(acc, metric === 'cost' ? m.costUsd : m.totalTokens),
+    0,
+  )
+
+  const providerProjects = (history?.projects ?? [])
+    .map((p) => {
+      const pDay = providerDay(p.byProvider, usageProvider)
+      return { project: p, costUsd: pDay.costUsd, totalTokens: pDay.totalTokens }
+    })
+    .filter((item) => item.totalTokens > 0 || item.costUsd > 0)
+    .sort((a, b) =>
+      metric === 'cost' ? b.costUsd - a.costUsd : b.totalTokens - a.totalTokens,
+    )
+    .slice(0, 10)
+  const maxProjVal = providerProjects.reduce(
+    (acc, p) => Math.max(acc, metric === 'cost' ? p.costUsd : p.totalTokens),
+    0,
+  )
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <Segmented
+            compact
+            aria-label={t('settings.usage')}
+            value={metric}
+            onValueChange={setMetric}
+            options={[
+              { value: 'cost', label: t('usage.cost_upper') },
+              { value: 'tokens', label: t('usage.tokens_upper') },
+            ]}
+          />
+          <ActionMenu
+            align="end"
+            sections={[
+              {
+                items: WINDOW_CHOICES.map((win) => ({
+                  id: windowChoiceKey(win),
+                  label: windowChoiceLabel(win, t),
+                  selected: windowChoiceKey(win) === windowChoiceKey(selectedWindow),
+                  onSelect: () => setSelectedWindow(win),
+                })),
+              },
+            ]}
+            trigger={
+              <MenuChip outlined xstyle={styles.windowChip}>
+                <span>{windowChoiceLabel(selectedWindow, t)}</span>
+                <LauncherIcon name="chevronDown" size="xs" />
+              </MenuChip>
+            }
+          />
+          <Button
+            variant="secondary"
+            size="md"
+            disabled={usageQuery.isFetching}
+            onClick={() => void usageQuery.refetch()}
+          >
+            <LauncherIcon
+              name={usageQuery.isFetching ? 'loaderCircle' : 'rotateCw'}
+              size="sm"
+              spin={usageQuery.isFetching}
+            />
+            <span>{t('common.refresh')}</span>
+          </Button>
+        </div>
+        {onOpenFullUsage ? (
+          <Button variant="ghost" size="md" onClick={onOpenFullUsage}>
+            <span>{t('provider_page.open_full_usage')}</span>
+            <LauncherIcon name="arrowUpRight" size="xs" />
+          </Button>
+        ) : null}
+      </div>
+
+      {usageQuery.isPending && !history ? (
+        <div {...stylex.props(styles.sectionCard)}>
+          <Skeleton height={28} width={160} />
+          <Skeleton height={120} />
+        </div>
+      ) : !history ? (
+        <div {...stylex.props(styles.sectionCard)}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+            <span style={{ color: 'var(--launcher-text-secondary)' }}>
+              {t('provider_page.usage_load_failed')}
+            </span>
+            <Button variant="secondary" size="sm" onClick={() => void usageQuery.refetch()}>
+              {t('provider_page.retry')}
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div {...stylex.props(styles.kpiGrid)}>
+            <div {...stylex.props(styles.sectionCard)}>
+              <span {...stylex.props(styles.caption)}>{t('usage.raw_token_cost')}</span>
+              <span {...stylex.props(styles.kpiValue)}>{formatUsd(totalCost)}*</span>
+              <span {...stylex.props(styles.caption)}>
+                {t('usage.percent_of_cost', { share: formatPercent(costShare) })}
+              </span>
+            </div>
+            <div {...stylex.props(styles.sectionCard)}>
+              <span {...stylex.props(styles.caption)}>{t('usage.processed_tokens')}</span>
+              <span {...stylex.props(styles.kpiValue)}>{formatTokensCompact(totalTokens)}</span>
+              <span {...stylex.props(styles.caption)}>
+                {t('usage.token_share', {
+                  share: formatPercent(tokenShare),
+                  cost: formatUsd(totalCost),
+                })}
+              </span>
+            </div>
+            <div {...stylex.props(styles.sectionCard)}>
+              <span {...stylex.props(styles.caption)}>{t('provider_page.active_days_label')}</span>
+              <span {...stylex.props(styles.kpiValue)}>
+                {activeDays} / {days.length}
+              </span>
+              <span {...stylex.props(styles.caption)}>
+                {t('usage.range', {
+                  start: formatDayShort(history.sinceDay, eastAsian),
+                  end: formatDayShort(history.untilDay, eastAsian),
+                })}
+              </span>
+            </div>
+          </div>
+
+          <div {...stylex.props(styles.sectionCard)}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <span style={{ fontWeight: 500, color: 'var(--launcher-text)' }}>
+                {metric === 'cost' ? t('usage.daily_cost') : t('usage.daily_processed_tokens')}
+              </span>
+              <span {...stylex.props(styles.caption)}>
+                {formatDayShort(history.sinceDay, eastAsian)} –{' '}
+                {formatDayShort(history.untilDay, eastAsian)}
+              </span>
+            </div>
+            <div {...stylex.props(styles.singleBarsWrap)}>
+              {dailyValues.map(({ day, value }) => {
+                const ratio = peakDay > 0 ? Math.max(0, Math.min(1, value / peakDay)) : 0
+                const h = value > 0 ? Math.max(4, ratio * 110) : 2
+                const formatted =
+                  metric === 'cost' ? formatUsd(value) : formatTokensCompact(value)
+                return (
+                  <HintTooltip
+                    key={day}
+                    label={`${formatDayShort(day, eastAsian)}: ${formatted}`}
+                  >
+                    <div
+                      tabIndex={0}
+                      {...stylex.props(styles.singleBar)}
+                      style={{
+                        height: h,
+                        backgroundColor: value > 0 ? shade : 'var(--launcher-overlay)',
+                      }}
+                    />
+                  </HintTooltip>
+                )
+              })}
+            </div>
+          </div>
+
+          <div {...stylex.props(styles.sectionCard)}>
+            <span style={{ fontWeight: 500, color: 'var(--launcher-text)' }}>
+              {t('usage.model')}
+            </span>
+            {providerModels.length === 0 ? (
+              <div {...stylex.props(styles.caption)}>{t('usage.no_activity_window')}</div>
+            ) : (
+              providerModels.map((m) => {
+                const v = metric === 'cost' ? m.costUsd : m.totalTokens
+                const pct = maxModelVal > 0 ? Math.max(2, (v / maxModelVal) * 100) : 0
+                return (
+                  <div key={m.model} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, fontSize: 'var(--launcher-font-subhead, 12px)' }}>
+                      <span style={{ color: 'var(--launcher-text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {m.model}
+                      </span>
+                      <span {...stylex.props(styles.tabular)} style={{ color: 'var(--launcher-text-secondary)', flexShrink: 0 }}>
+                        {metric === 'cost' ? formatUsd(m.costUsd) : formatTokensCompact(m.totalTokens)}
+                      </span>
+                    </div>
+                    <div {...stylex.props(styles.barTrack)}>
+                      <div
+                        {...stylex.props(styles.barFill)}
+                        style={{ width: `${pct}%`, backgroundColor: shade }}
+                      />
+                    </div>
+                  </div>
+                )
+              })
+            )}
+          </div>
+
+          <div {...stylex.props(styles.sectionCard)}>
+            <span style={{ fontWeight: 500, color: 'var(--launcher-text)' }}>
+              {t('usage.by_project')}
+            </span>
+            {providerProjects.length === 0 ? (
+              <div {...stylex.props(styles.caption)}>{t('usage.no_activity_window')}</div>
+            ) : (
+              providerProjects.map(({ project, costUsd, totalTokens: projTokens }) => {
+                const { name } = resolveProjectIdentity(project, projects, t, history.homeDir)
+                const v = metric === 'cost' ? costUsd : projTokens
+                const pct = maxProjVal > 0 ? Math.max(2, (v / maxProjVal) * 100) : 0
+                return (
+                  <div
+                    key={project.path || 'other'}
+                    style={{ display: 'flex', flexDirection: 'column', gap: 4 }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, fontSize: 'var(--launcher-font-subhead, 12px)' }}>
+                      <span style={{ color: 'var(--launcher-text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {name}
+                      </span>
+                      <span {...stylex.props(styles.tabular)} style={{ color: 'var(--launcher-text-secondary)', flexShrink: 0 }}>
+                        {metric === 'cost' ? formatUsd(costUsd) : formatTokensCompact(projTokens)}
+                      </span>
+                    </div>
+                    <div {...stylex.props(styles.barTrack)}>
+                      <div
+                        {...stylex.props(styles.barFill)}
+                        style={{ width: `${pct}%`, backgroundColor: shade }}
+                      />
+                    </div>
+                  </div>
+                )
+              })
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  )
 }

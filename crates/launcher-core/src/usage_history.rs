@@ -15,9 +15,11 @@
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{Datelike as _, Local, NaiveDate, TimeZone as _, Utc};
+use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
@@ -622,26 +624,54 @@ fn write_rates_cache(path: &Path, fetched_at_ms: i64, rates: &HashMap<String, Mo
         })
         .collect();
     let document = serde_json::json!({ "fetched_at_ms": fetched_at_ms, "rates": entries });
-    // Best effort: a cache that fails to write only costs the next scan a
-    // refetch.
-    let _ = std::fs::write(path, document.to_string());
+    // Atomic write via unique temp file + rename so concurrent readers never
+    // observe a truncated JSON file.
+    let tmp = path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4().simple()));
+    if std::fs::write(&tmp, document.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
-/// Load the LiteLLM rate table, preferring the on-disk snapshot while it is
-/// within TTL, refetching otherwise, and degrading to the stale snapshot or an
-/// empty table rather than failing the scan. Blocking: disk plus up to one
-/// HTTPS round trip. Never call from the UI thread.
+struct CachedRateTable {
+    cache_dir: PathBuf,
+    fetched_at_ms: i64,
+    table: RateTable,
+}
+
+static MEMORY_RATE_TABLE: OnceLock<Mutex<Option<CachedRateTable>>> = OnceLock::new();
+
+/// Load the LiteLLM rate table, preferring an in-memory snapshot and then the
+/// on-disk snapshot while within TTL, serializing refreshes via singleflight
+/// mutex, and degrading to stale or empty rather than failing the scan.
 pub fn load_rate_table(cache_dir: &Path) -> RateTable {
+    let lock = MEMORY_RATE_TABLE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock();
+    let now_ms = unix_time_ms();
+    if let Some(cached) = guard.as_ref()
+        && cached.cache_dir == cache_dir
+        && !cached.table.rates.is_empty()
+        && now_ms.saturating_sub(cached.fetched_at_ms) < RATES_TTL.as_millis() as i64
+    {
+        return cached.table.clone();
+    }
+
     let cache_path = cache_dir.join(RATES_CACHE_FILE);
     let disk = read_rates_cache(&cache_path).filter(|(_, rates)| !rates.is_empty());
-    let now_ms = unix_time_ms();
     if let Some((fetched_at_ms, rates)) = &disk
         && now_ms.saturating_sub(*fetched_at_ms) < RATES_TTL.as_millis() as i64
     {
-        return RateTable {
+        let table = RateTable {
             rates: rates.clone(),
             status: PricingStatus::Cached,
         };
+        *guard = Some(CachedRateTable {
+            cache_dir: cache_dir.to_path_buf(),
+            fetched_at_ms: *fetched_at_ms,
+            table: table.clone(),
+        });
+        return table;
     }
 
     let fetched =
@@ -655,15 +685,29 @@ pub fn load_rate_table(cache_dir: &Path) -> RateTable {
     match (fetched, disk) {
         (Some(rates), _) => {
             write_rates_cache(&cache_path, now_ms, &rates);
-            RateTable {
+            let table = RateTable {
                 rates,
                 status: PricingStatus::Fresh,
-            }
+            };
+            *guard = Some(CachedRateTable {
+                cache_dir: cache_dir.to_path_buf(),
+                fetched_at_ms: now_ms,
+                table: table.clone(),
+            });
+            table
         }
-        (None, Some((_, rates))) => RateTable {
-            rates,
-            status: PricingStatus::Cached,
-        },
+        (None, Some((fetched_at_ms, rates))) => {
+            let table = RateTable {
+                rates,
+                status: PricingStatus::Cached,
+            };
+            *guard = Some(CachedRateTable {
+                cache_dir: cache_dir.to_path_buf(),
+                fetched_at_ms,
+                table: table.clone(),
+            });
+            table
+        }
         (None, None) => RateTable::unavailable(),
     }
 }
@@ -1422,6 +1466,7 @@ fn derive_history(
         skipped_files,
         errors,
         scan_duration,
+        home_dir: dirs::home_dir().map(|path| path.to_string_lossy().into_owned()),
     }
 }
 

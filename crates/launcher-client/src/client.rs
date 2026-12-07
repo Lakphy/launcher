@@ -36,6 +36,7 @@ struct ClientInner {
     pending_events: Mutex<HashMap<(Uuid, Uuid), VecDeque<SequencedEvent>>>,
     task_state_subscribers: Mutex<Vec<Sender<u64>>>,
     settings_subscribers: Mutex<Vec<Sender<u64>>>,
+    provider_config_subscribers: Mutex<Vec<Sender<ProviderKind>>>,
     quota_subscribers: Mutex<Vec<Sender<ProviderKind>>>,
     last_sequences: Mutex<HashMap<(Uuid, Uuid), LastSequence>>,
     disconnected: AtomicBool,
@@ -114,6 +115,7 @@ impl DaemonClient {
             pending_events: Mutex::new(HashMap::new()),
             task_state_subscribers: Mutex::new(Vec::new()),
             settings_subscribers: Mutex::new(Vec::new()),
+            provider_config_subscribers: Mutex::new(Vec::new()),
             quota_subscribers: Mutex::new(Vec::new()),
             last_sequences: Mutex::new(last_sequences),
             disconnected: AtomicBool::new(false),
@@ -168,6 +170,12 @@ impl DaemonClient {
     pub fn subscribe_settings_changes(&self) -> Receiver<u64> {
         let (events, receiver) = unbounded();
         self.inner.settings_subscribers.lock().push(events);
+        receiver
+    }
+
+    pub fn subscribe_provider_config_changes(&self) -> Receiver<ProviderKind> {
+        let (events, receiver) = unbounded();
+        self.inner.provider_config_subscribers.lock().push(events);
         receiver
     }
 
@@ -358,7 +366,7 @@ fn run_client(
                             }
                         }
                     }
-                    ServerMessage::TaskStateChanged { revision } => {
+                    ServerMessage::TaskStateChanged { revision, .. } => {
                         inner
                             .task_state_subscribers
                             .lock()
@@ -370,6 +378,13 @@ fn run_client(
                             .lock()
                             .retain(|subscriber| subscriber.send(revision).is_ok());
                     }
+                    ServerMessage::ProviderConfigChanged { provider } => {
+                        inner
+                            .provider_config_subscribers
+                            .lock()
+                            .retain(|subscriber| subscriber.send(provider).is_ok());
+                    }
+                    ServerMessage::ComposerDraftsChanged { .. } => {}
                     ServerMessage::QuotaUpdated { provider } => {
                         inner
                             .quota_subscribers
@@ -415,6 +430,7 @@ fn run_client(
     drop(std::mem::take(&mut *inner.sessions.lock()));
     inner.task_state_subscribers.lock().clear();
     inner.settings_subscribers.lock().clear();
+    inner.provider_config_subscribers.lock().clear();
     inner.quota_subscribers.lock().clear();
 }
 

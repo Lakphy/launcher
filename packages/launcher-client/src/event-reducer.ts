@@ -2,6 +2,8 @@ import type {
   ActivityItem,
   ActivityKind,
   AgentSession,
+  AgentTurn,
+  Message,
   ProviderResumeCursor,
   ReportedCommand,
   SequencedEvent,
@@ -49,19 +51,106 @@ const defaultClock: ReducerClock = {
   randomUUID: () => crypto.randomUUID(),
 }
 
+/** Structural-sharing draft state for a single reduce pass (or batch).
+ * Untouched historical turns, messages, and transcript blocks retain their
+ * exact object identities so React/UI memoization stays hot during streaming. */
+interface SessionDraft {
+  session: AgentSession
+  clonedTurns: Set<number>
+  clonedMessages: Set<number>
+  clonedBlocks: Set<number>
+}
+
+function createDraft(current: AgentSession): SessionDraft {
+  return {
+    session: {
+      ...current,
+      messages: current.messages.slice(),
+      transcript_blocks: current.transcript_blocks.slice(),
+      turns: current.turns.slice(),
+    },
+    clonedTurns: new Set(),
+    clonedMessages: new Set(),
+    clonedBlocks: new Set(),
+  }
+}
+
+function mutableTurn(draft: SessionDraft, index: number): AgentTurn {
+  if (!draft.clonedTurns.has(index)) {
+    draft.session.turns[index] = { ...draft.session.turns[index] }
+    draft.clonedTurns.add(index)
+  }
+  return draft.session.turns[index]
+}
+
+function mutableMessage(draft: SessionDraft, index: number): Message {
+  if (!draft.clonedMessages.has(index)) {
+    draft.session.messages[index] = { ...draft.session.messages[index] }
+    draft.clonedMessages.add(index)
+  }
+  return draft.session.messages[index]
+}
+
+function mutableBlockActivities(draft: SessionDraft, blockIndex: number): ActivityItem[] {
+  const existing = draft.session.transcript_blocks[blockIndex]
+  if (!draft.clonedBlocks.has(blockIndex)) {
+    const activities = activitiesForBlock(existing).slice()
+    draft.session.transcript_blocks[blockIndex] = {
+      ...existing,
+      content: { kind: 'activities', data: activities },
+    }
+    draft.clonedBlocks.add(blockIndex)
+  }
+  const block = draft.session.transcript_blocks[blockIndex]
+  return block.content.kind === 'activities' ? block.content.data : []
+}
+
 export function reduceRuntimeEvent(
   current: AgentSession,
   wire: SequencedEvent,
   clock: ReducerClock = defaultClock,
   processExitError: string | null = null,
 ): RuntimeEventResult {
-  const session = clone(current)
-  const { kind, payload } = wire.event
+  const draft = createDraft(current)
   const result: RuntimeEventResult = {
-    session,
+    session: draft.session,
     settled: false,
     removeRuntime: false,
   }
+  applyEventToDraft(draft, wire, result, clock, processExitError)
+  return result
+}
+
+export function reduceRuntimeEventBatch(
+  current: AgentSession,
+  wires: readonly SequencedEvent[],
+  clock: ReducerClock = defaultClock,
+  processExitError: string | null = null,
+): RuntimeEventResult {
+  if (wires.length === 0) {
+    return { session: current, settled: false, removeRuntime: false }
+  }
+  const draft = createDraft(current)
+  const result: RuntimeEventResult = {
+    session: draft.session,
+    settled: false,
+    removeRuntime: false,
+  }
+  for (const wire of wires) {
+    applyEventToDraft(draft, wire, result, clock, processExitError)
+  }
+  return result
+}
+
+function applyEventToDraft(
+  draft: SessionDraft,
+  wire: SequencedEvent,
+  result: RuntimeEventResult,
+  clock: ReducerClock,
+  processExitError: string | null,
+) {
+  const { session } = draft
+  const { kind, payload } = wire.event
 
   session.runtime_event_cursor = {
     runtime_id: wire.runtimeId,
@@ -76,7 +165,7 @@ export function reduceRuntimeEvent(
         session.provider_cursor?.provider === 'claude'
           && session.provider_cursor.resumeAt
       ) {
-        const turn = activeTurn(session)
+        const turn = mutableActiveTurn(draft)
         if (turn) turn.provider_resume_at = session.provider_cursor.resumeAt
       }
       if (session.status === 'connecting') session.status = 'working'
@@ -91,13 +180,10 @@ export function reduceRuntimeEvent(
       if (Array.isArray(payload)) session.available_commands = payload as ReportedCommand[]
       break
     case 'promptSubmitted': {
-      // A prompt reached this runtime — from another client, or the echo of
-      // this one. Mirror the desktop's `adopt_submitted_prompt`, reusing the
-      // submitter's ids so every client's projection names the same rows.
       const value = asRecord(payload)
       if (!value || typeof value.message !== 'string') break
       adoptSubmittedPrompt(
-        session,
+        draft,
         value.message,
         typeof value.turnId === 'string' ? value.turnId : clock.randomUUID(),
         typeof value.messageId === 'string' ? value.messageId : clock.randomUUID(),
@@ -106,22 +192,18 @@ export function reduceRuntimeEvent(
       break
     }
     case 'turnStarted': {
-      const turn = activeTurn(session)
+      const turn = mutableActiveTurn(draft)
       if (turn) {
         turn.provider_turn_started = true
         session.status = 'working'
       } else if (
-        (session.provider === 'codex' || session.provider === 'claude')
+        (session.provider === 'codex' || session.provider === 'claude' || session.provider === 'openCode')
         && !['connecting', 'working', 'waiting', 'background'].includes(session.status)
       ) {
-        // Some providers start turns on their own: Codex goal continuation
-        // pursues an active goal whenever the thread is idle, and Claude Code
-        // re-enters the model once a backgrounded command, subagent or monitor
-        // settles. Give the turn a transcript home — there is no user message
-        // for it — so its work streams in instead of being dropped.
+        const nextIndex = session.turns.length
         session.turns.push({
           id: clock.randomUUID(),
-          turn_count: session.turns.length + 1,
+          turn_count: nextIndex + 1,
           status: 'running',
           provider_turn_started: true,
           provider_resume_at: null,
@@ -129,35 +211,33 @@ export function reduceRuntimeEvent(
           completed_at: null,
           checkpoint: null,
         })
+        draft.clonedTurns.add(nextIndex)
         session.status = 'working'
       }
       break
     }
     case 'turnParked': {
-      // The provider's reply ended while detached work it will wake the
-      // session for still runs. The turn stays open for that wake; only the
-      // streaming state settles.
       if (!activeTurn(session)) break
-      finishStreamingMessages(session)
-      completeActivities(session)
+      finishStreamingMessages(draft)
+      completeActivities(draft)
       session.status = 'background'
       break
     }
     case 'textDelta':
-      if (typeof payload === 'string' && acceptsTurnOutput(session)) {
-        appendText(session, payload, clock)
+      if (typeof payload === 'string' && acceptTurnOutput(draft)) {
+        appendText(draft, payload, clock)
       }
       break
     case 'reasoningDelta':
-      if (typeof payload === 'string' && acceptsTurnOutput(session)) {
-        appendReasoning(session, payload, clock)
+      if (typeof payload === 'string' && acceptTurnOutput(draft)) {
+        appendReasoning(draft, payload, clock)
       }
       break
     case 'activity': {
       const value = asRecord(payload)
-      if (!acceptsTurnOutput(session) || !value || typeof value.title !== 'string') break
+      if (!acceptTurnOutput(draft) || !value || typeof value.title !== 'string') break
       upsertActivity(
-        session,
+        draft,
         {
           id: clock.randomUUID(),
           source_id: typeof value.id === 'string' ? value.id : null,
@@ -179,13 +259,13 @@ export function reduceRuntimeEvent(
       break
     }
     case 'richActivity':
-      if (acceptsTurnOutput(session) && asRecord(payload)) {
-        upsertActivity(session, payload as ActivityItem, clock)
+      if (acceptTurnOutput(draft) && asRecord(payload)) {
+        upsertActivity(draft, payload as ActivityItem, clock)
       }
       break
     case 'permission': {
       const value = asRecord(payload)
-      if (!acceptsTurnOutput(session) || !value || typeof value.requestId !== 'string') break
+      if (!acceptTurnOutput(draft) || !value || typeof value.requestId !== 'string') break
       result.permission = {
         requestId: value.requestId,
         title: typeof value.title === 'string' ? value.title : 'Permission required',
@@ -199,7 +279,7 @@ export function reduceRuntimeEvent(
     }
     case 'userInputRequested': {
       const value = asRecord(payload)
-      if (!acceptsTurnOutput(session) || !value || typeof value.requestId !== 'string') break
+      if (!acceptTurnOutput(draft) || !value || typeof value.requestId !== 'string') break
       const questions = Array.isArray(value.questions)
         ? value.questions.map(asUserInputQuestion).filter((question) => question !== null)
         : []
@@ -223,12 +303,8 @@ export function reduceRuntimeEvent(
       break
     }
     case 'goalUpdated': {
-      // Conversation meta like usage: it applies regardless of turn state,
-      // and `null` means the provider cleared the goal.
       const goal = asThreadGoal(payload)
       if (goal && session.messages.length === 0) {
-        // A goal-first task is named after its objective until the provider
-        // reports a better title.
         setTitleFromPrompt(session, goal.objective)
       }
       session.thread_goal = goal
@@ -237,12 +313,16 @@ export function reduceRuntimeEvent(
     case 'turnFinished': {
       const value = asRecord(payload)
       const success = value?.success === true
-      result.settled = settleTurn(
-        session,
-        success ? 'completed' : 'failed',
-        typeof value?.summary === 'string' ? value.summary : null,
-        clock,
-      )
+      if (
+        settleTurn(
+          draft,
+          success ? 'completed' : 'failed',
+          typeof value?.summary === 'string' ? value.summary : null,
+          clock,
+        )
+      ) {
+        result.settled = true
+      }
       result.permission = null
       result.userInput = null
       break
@@ -250,9 +330,6 @@ export function reduceRuntimeEvent(
     case 'error': {
       if (typeof payload !== 'string') break
       result.error = payload
-      // An optimistic pursuit turn has no submission to fail with. Unwind it
-      // so the error cannot strand a spinner; if the pursuit does start
-      // later, its own start report recreates the turn.
       const pursuit = session.turns.at(-1)
       if (
         pursuit && pursuit.status === 'running'
@@ -272,6 +349,7 @@ export function reduceRuntimeEvent(
       )
       session.status = 'failed'
       if (!hasAssistant) {
+        const idx = session.messages.length
         session.messages.push({
           id: clock.randomUUID(),
           turn_id: turn.id,
@@ -280,16 +358,21 @@ export function reduceRuntimeEvent(
           created_at: clock.nowSeconds(),
           streaming: false,
         })
+        draft.clonedMessages.add(idx)
       }
       break
     }
     case 'processExited':
-      result.settled = settleTurn(
-        session,
-        'failed',
-        processExitError ?? 'The agent exited before responding.',
-        clock,
-      )
+      if (
+        settleTurn(
+          draft,
+          'failed',
+          processExitError ?? 'The agent exited before responding.',
+          clock,
+        )
+      ) {
+        result.settled = true
+      }
       result.permission = null
       result.userInput = null
       result.removeRuntime = true
@@ -299,7 +382,6 @@ export function reduceRuntimeEvent(
   }
 
   session.updated_at = clock.nowSeconds()
-  return result
 }
 
 function asUserInputQuestion(value: unknown): PendingUserInput['questions'][number] | null {
@@ -312,8 +394,8 @@ function asUserInputQuestion(value: unknown): PendingUserInput['questions'][numb
     header: typeof question.header === 'string' ? question.header : 'Question',
     question: question.question,
     options: Array.isArray(question.options)
-      ? question.options.flatMap((value) => {
-          const option = asRecord(value)
+      ? question.options.flatMap((item) => {
+          const option = asRecord(item)
           return option && typeof option.label === 'string'
             ? [{
                 label: option.label,
@@ -328,18 +410,14 @@ function asUserInputQuestion(value: unknown): PendingUserInput['questions'][numb
   }
 }
 
-/** A running turn that already has a user message is the submitter's own
- * turn, or one hydrated after the submission was saved: leave it. A running
- * turn without one is a provider-started turn this client was following, and
- * the submission is its prompt. Otherwise open the turn here as the submitter
- * did, under the submitter's ids. */
 function adoptSubmittedPrompt(
-  session: AgentSession,
+  draft: SessionDraft,
   message: string,
   turnId: string,
   messageId: string,
   clock: ReducerClock,
 ) {
+  const { session } = draft
   const now = clock.nowSeconds()
   const active = activeTurn(session)
   if (active) {
@@ -347,6 +425,7 @@ function adoptSubmittedPrompt(
       (candidate) => candidate.turn_id === active.id && candidate.role === 'user',
     )
     if (hasPrompt) return
+    const idx = session.messages.length
     session.messages.push({
       id: messageId,
       turn_id: active.id,
@@ -355,12 +434,14 @@ function adoptSubmittedPrompt(
       created_at: now,
       streaming: false,
     })
+    draft.clonedMessages.add(idx)
     return
   }
   setTitleFromPrompt(session, message)
+  const turnIdx = session.turns.length
   session.turns.push({
     id: turnId,
-    turn_count: session.turns.length + 1,
+    turn_count: turnIdx + 1,
     status: 'running',
     provider_turn_started: false,
     provider_resume_at: null,
@@ -368,6 +449,8 @@ function adoptSubmittedPrompt(
     completed_at: null,
     checkpoint: null,
   })
+  draft.clonedTurns.add(turnIdx)
+  const msgIdx = session.messages.length
   session.messages.push({
     id: messageId,
     turn_id: turnId,
@@ -376,17 +459,22 @@ function adoptSubmittedPrompt(
     created_at: now,
     streaming: false,
   })
+  draft.clonedMessages.add(msgIdx)
   session.status = 'connecting'
   session.last_reply_at = now
 }
 
-function appendText(session: AgentSession, delta: string, clock: ReducerClock) {
+function appendText(draft: SessionDraft, delta: string, clock: ReducerClock) {
   if (!delta) return
-  completeReasoning(session)
-  const previous = session.messages.at(-1)
+  completeReasoning(draft)
+  const { session } = draft
+  const lastIndex = session.messages.length - 1
+  const previous = lastIndex >= 0 ? session.messages[lastIndex] : undefined
   if (previous?.role === 'assistant' && previous.streaming) {
-    previous.content += delta
+    const msg = mutableMessage(draft, lastIndex)
+    msg.content += delta
   } else {
+    const idx = session.messages.length
     session.messages.push({
       id: clock.randomUUID(),
       turn_id: activeTurn(session)?.id ?? null,
@@ -395,20 +483,31 @@ function appendText(session: AgentSession, delta: string, clock: ReducerClock) {
       created_at: clock.nowSeconds(),
       streaming: true,
     })
+    draft.clonedMessages.add(idx)
   }
 }
 
-function appendReasoning(session: AgentSession, delta: string, clock: ReducerClock) {
-  if (!delta.trim() && !lastReasoning(session)) return
-  finishStreamingMessages(session)
-  const existing = lastReasoning(session)
-  if (existing && !existing.activity.complete) {
-    existing.activity.reasoning!.content += delta
-    existing.activity.reasoning!.finished_at_ms = clock.nowMillis()
+function appendReasoning(draft: SessionDraft, delta: string, clock: ReducerClock) {
+  const { session } = draft
+  const existing = lastReasoningPosition(session)
+  if (!delta.trim() && !existing) return
+  finishStreamingMessages(draft)
+  if (existing && !existing.activity.complete && existing.activity.reasoning) {
+    const activities = mutableBlockActivities(draft, existing.blockIndex)
+    const prevActivity = activities[existing.activityIndex]
+    const prevReasoning = prevActivity.reasoning!
+    activities[existing.activityIndex] = {
+      ...prevActivity,
+      reasoning: {
+        ...prevReasoning,
+        content: prevReasoning.content + delta,
+        finished_at_ms: clock.nowMillis(),
+      },
+    }
     return
   }
   const now = clock.nowMillis()
-  pushActivity(session, {
+  pushActivity(draft, {
     id: clock.randomUUID(),
     source_id: null,
     kind: 'reasoning',
@@ -427,21 +526,33 @@ function appendReasoning(session: AgentSession, delta: string, clock: ReducerClo
 }
 
 function upsertActivity(
-  session: AgentSession,
+  draft: SessionDraft,
   incoming: ActivityItem,
   _clock: ReducerClock,
 ) {
-  finishStreamingMessages(session)
-  completeReasoning(session)
-  for (const block of [...session.transcript_blocks].reverse()) {
-    const activities = ensureActivities(block)
-    const matching = [...activities].reverse().find((activity) =>
-      incoming.source_id
-        ? activity.source_id === incoming.source_id
-        : activity.title === incoming.title && !activity.complete,
-    )
-    if (!matching) continue
-    Object.assign(matching, {
+  finishStreamingMessages(draft)
+  completeReasoning(draft)
+  const { session } = draft
+  for (let b = session.transcript_blocks.length - 1; b >= 0; b--) {
+    const rawActivities = activitiesForBlock(session.transcript_blocks[b])
+    let matchIndex = -1
+    for (let a = rawActivities.length - 1; a >= 0; a--) {
+      const activity = rawActivities[a]
+      if (
+        incoming.source_id
+          ? activity.source_id === incoming.source_id
+          : activity.title === incoming.title && !activity.complete
+      ) {
+        matchIndex = a
+        break
+      }
+    }
+    if (matchIndex === -1) continue
+    const activities = mutableBlockActivities(draft, b)
+    const matching = activities[matchIndex]
+    const hasArguments = incoming.arguments != null
+    activities[matchIndex] = {
+      ...matching,
       ...incoming,
       id: matching.id,
       tool_name: incoming.tool_name ?? matching.tool_name,
@@ -453,44 +564,56 @@ function upsertActivity(
       file_changes: incoming.file_changes?.length
         ? incoming.file_changes
         : matching.file_changes,
-      display_target: incoming.display_target ?? matching.display_target,
-      display_description: incoming.display_description ?? matching.display_description,
+      display_target:
+        matching.display_target == null || hasArguments
+          ? (incoming.display_target ?? matching.display_target)
+          : matching.display_target,
+      display_description:
+        matching.display_description == null || hasArguments
+          ? (incoming.display_description ?? matching.display_description)
+          : matching.display_description,
       reasoning: incoming.reasoning ?? matching.reasoning,
-    })
+    }
     return
   }
-  pushActivity(session, incoming)
+  pushActivity(draft, incoming)
 }
 
-function pushActivity(session: AgentSession, activity: ActivityItem) {
+function pushActivity(draft: SessionDraft, activity: ActivityItem) {
+  const { session } = draft
   const afterMessage = session.messages.length
   const turnId = activeTurn(session)?.id ?? null
-  const last = session.transcript_blocks.at(-1)
+  const lastIndex = session.transcript_blocks.length - 1
+  const last = lastIndex >= 0 ? session.transcript_blocks[lastIndex] : undefined
   if (last && last.after_message === afterMessage && last.turn_id === turnId) {
-    ensureActivities(last).push(activity)
+    mutableBlockActivities(draft, lastIndex).push(activity)
     return
   }
+  const idx = session.transcript_blocks.length
   session.transcript_blocks.push({
     after_message: afterMessage,
     turn_id: turnId,
     content: { kind: 'activities', data: [activity] },
   })
+  draft.clonedBlocks.add(idx)
 }
 
 function settleTurn(
-  session: AgentSession,
+  draft: SessionDraft,
   status: TurnStatus,
   fallback: string | null,
   clock: ReducerClock,
 ): boolean {
-  finishStreamingMessages(session)
-  completeActivities(session)
-  const turn = activeTurn(session)
+  finishStreamingMessages(draft)
+  completeActivities(draft)
+  const { session } = draft
+  const turn = mutableActiveTurn(draft)
   if (!turn) return false
   const hasAssistant = session.messages.some(
     (message) => message.turn_id === turn.id && message.role === 'assistant',
   )
   if (!hasAssistant) {
+    const idx = session.messages.length
     session.messages.push({
       id: clock.randomUUID(),
       turn_id: turn.id,
@@ -503,6 +626,7 @@ function settleTurn(
       created_at: clock.nowSeconds(),
       streaming: false,
     })
+    draft.clonedMessages.add(idx)
   }
   turn.status = status
   turn.completed_at = clock.nowSeconds()
@@ -511,27 +635,46 @@ function settleTurn(
   return true
 }
 
-function finishStreamingMessages(session: AgentSession) {
-  for (const message of session.messages) {
-    if (message.role === 'assistant') message.streaming = false
+function finishStreamingMessages(draft: SessionDraft) {
+  const { messages } = draft.session
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (message.role === 'assistant' && message.streaming) {
+      mutableMessage(draft, i).streaming = false
+    }
   }
 }
 
-function completeReasoning(session: AgentSession) {
-  const reasoning = lastReasoning(session)
-  if (reasoning) reasoning.activity.complete = true
-}
-
-function completeActivities(session: AgentSession) {
-  for (const block of session.transcript_blocks) {
-    for (const activity of ensureActivities(block)) activity.complete = true
+function completeReasoning(draft: SessionDraft) {
+  const pos = lastReasoningPosition(draft.session)
+  if (pos && !pos.activity.complete) {
+    const activities = mutableBlockActivities(draft, pos.blockIndex)
+    activities[pos.activityIndex] = { ...activities[pos.activityIndex], complete: true }
   }
 }
 
-function lastReasoning(session: AgentSession) {
-  const block = session.transcript_blocks.at(-1)
-  const activity = block ? ensureActivities(block).at(-1) : undefined
-  return activity?.reasoning ? { activity } : null
+function completeActivities(draft: SessionDraft) {
+  const { transcript_blocks } = draft.session
+  for (let b = transcript_blocks.length - 1; b >= 0; b--) {
+    const raw = activitiesForBlock(transcript_blocks[b])
+    if (!raw.some((activity) => !activity.complete)) continue
+    const activities = mutableBlockActivities(draft, b)
+    for (let a = 0; a < activities.length; a++) {
+      if (!activities[a].complete) {
+        activities[a] = { ...activities[a], complete: true }
+      }
+    }
+  }
+}
+
+function lastReasoningPosition(session: AgentSession) {
+  const blockIndex = session.transcript_blocks.length - 1
+  if (blockIndex < 0) return null
+  const activities = activitiesForBlock(session.transcript_blocks[blockIndex])
+  const activityIndex = activities.length - 1
+  if (activityIndex < 0) return null
+  const activity = activities[activityIndex]
+  return activity?.reasoning ? { blockIndex, activityIndex, activity } : null
 }
 
 export function activitiesForBlock(block: TranscriptBlock): ActivityItem[] {
@@ -557,13 +700,6 @@ export function activitiesForBlock(block: TranscriptBlock): ActivityItem[] {
   ]
 }
 
-function ensureActivities(block: TranscriptBlock): ActivityItem[] {
-  if (block.content.kind === 'activities') return block.content.data
-  const activities = activitiesForBlock(block)
-  block.content = { kind: 'activities', data: activities }
-  return activities
-}
-
 function asThreadGoal(payload: unknown): ThreadGoal | null {
   const value = asRecord(payload)
   if (!value || typeof value.objective !== 'string' || typeof value.status !== 'string') {
@@ -572,8 +708,6 @@ function asThreadGoal(payload: unknown): ThreadGoal | null {
   return value as unknown as ThreadGoal
 }
 
-/** Mirror of the desktop's prompt-derived title fallback: first seven words,
- * ellipsized at 54 characters, applied only while the task is unnamed. */
 function setTitleFromPrompt(session: AgentSession, prompt: string) {
   if (session.messages.length > 0 || session.title !== 'New task' || session.auto_title) return
   let title = prompt.split(/\s+/u).filter(Boolean).slice(0, 7).join(' ')
@@ -587,11 +721,25 @@ function activeTurn(session: AgentSession) {
   return turn?.status === 'running' ? turn : undefined
 }
 
-function acceptsTurnOutput(session: AgentSession) {
-  return Boolean(
-    activeTurn(session)
-      && ['connecting', 'working', 'waiting', 'background'].includes(session.status),
-  )
+function mutableActiveTurn(draft: SessionDraft) {
+  const idx = draft.session.turns.length - 1
+  if (idx < 0 || draft.session.turns[idx].status !== 'running') return undefined
+  return mutableTurn(draft, idx)
+}
+
+function acceptTurnOutput(draft: SessionDraft): boolean {
+  const { session } = draft
+  const turn = mutableActiveTurn(draft)
+  if (!turn || !['connecting', 'working', 'waiting', 'background'].includes(session.status)) {
+    return false
+  }
+  if (!turn.provider_turn_started) {
+    turn.provider_turn_started = true
+  }
+  if (session.status === 'connecting') {
+    session.status = 'working'
+  }
+  return true
 }
 
 function isActivityKind(value: unknown): value is ActivityKind {
@@ -627,8 +775,4 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T
 }

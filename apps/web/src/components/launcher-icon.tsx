@@ -1,215 +1,253 @@
+import * as stylex from '@stylexjs/stylex'
 import type { ProviderKind } from '@launcher/client'
+import { colors } from '@/styles/tokens.stylex'
 
 export const LAUNCHER_ICONS = {
-  alert: 'i-launcher-alert',
-  appearance: 'i-launcher-appearance',
-  arrowDown: 'i-launcher-arrow-down',
-  arrowLeft: 'i-launcher-arrow-left',
-  arrowRight: 'i-launcher-arrow-right',
-  arrowUp: 'i-launcher-arrow-up',
-  arrowUpRight: 'i-launcher-arrow-up-right',
-  bot: 'i-launcher-bot',
-  chartColumn: 'i-launcher-chart-column',
-  chartQuota: 'i-launcher-chart-quota',
-  check: 'i-launcher-check',
-  chevronDown: 'i-launcher-chevron-down',
-  chevronRight: 'i-launcher-chevron-right',
-  cloudUpload: 'i-launcher-cloud-upload',
-  command: 'i-launcher-command',
-  compose: 'i-launcher-compose',
-  copy: 'i-launcher-copy',
-  cornerDownRight: 'i-launcher-corner-down-right',
-  ellipsis: 'i-launcher-ellipsis',
-  eye: 'i-launcher-eye',
-  eyeOff: 'i-launcher-eye-off',
-  file: 'i-launcher-file',
-  fileDiff: 'i-launcher-file-diff',
-  folder: 'i-launcher-folder',
-  folderNew: 'i-launcher-folder-new',
-  fork: 'i-launcher-fork',
-  gauge: 'i-launcher-gauge',
-  gitBranch: 'i-launcher-git-branch',
-  gitCommitHorizontal: 'i-launcher-git-commit-horizontal',
-  globe: 'i-launcher-globe',
-  github: 'i-launcher-github',
-  hourglass: 'i-launcher-hourglass',
-  info: 'i-launcher-info',
-  laptop: 'i-launcher-laptop',
-  list: 'i-launcher-list',
-  loaderCircle: 'i-launcher-loader-circle',
-  lock: 'i-launcher-lock',
-  lockOpen: 'i-launcher-lock-open',
-  paperclip: 'i-launcher-paperclip',
-  panelLeft: 'i-launcher-panel-left',
-  panelRight: 'i-launcher-panel-right',
-  pencil: 'i-launcher-pencil',
-  plus: 'i-launcher-plus',
-  queue: 'i-launcher-queue',
-  rotateCw: 'i-launcher-rotate-cw',
-  rewind: 'i-launcher-rewind',
-  search: 'i-launcher-search',
-  server: 'i-launcher-server',
-  settings: 'i-launcher-settings',
-  sparkle: 'i-launcher-sparkle',
-  star: 'i-launcher-star',
-  starFilled: 'i-launcher-star-filled',
-  stop: 'i-launcher-stop',
-  target: 'i-launcher-target',
-  stopFilled: 'i-launcher-stop-filled',
-  terminal: 'i-launcher-terminal',
-  terminalSquare: 'i-launcher-terminal-square',
-  trash: 'i-launcher-trash',
-  wrench: 'i-launcher-wrench',
-  x: 'i-launcher-x',
-  zap: 'i-launcher-zap',
+  alert: 'li-alert',
+  appearance: 'li-appearance',
+  arrowDown: 'li-arrow-down',
+  arrowLeft: 'li-arrow-left',
+  arrowRight: 'li-arrow-right',
+  arrowUp: 'li-arrow-up',
+  arrowUpRight: 'li-arrow-up-right',
+  bot: 'li-bot',
+  caseSensitive: 'li-case-sensitive',
+  changes: 'li-changes',
+  chartColumn: 'li-chart-column',
+  chartQuota: 'li-chart-quota',
+  check: 'li-check',
+  chevronDown: 'li-chevron-down',
+  chevronRight: 'li-chevron-right',
+  chevronUp: 'li-chevron-up',
+  cloudUpload: 'li-cloud-upload',
+  command: 'li-command',
+  compose: 'li-compose',
+  copy: 'li-copy',
+  cornerDownRight: 'li-corner-down-right',
+  download: 'li-download',
+  ellipsis: 'li-ellipsis',
+  externalLink: 'li-external-link',
+  eye: 'li-eye',
+  eyeOff: 'li-eye-off',
+  file: 'li-file',
+  fileDiff: 'li-file-diff',
+  folder: 'li-folder',
+  folderNew: 'li-folder-new',
+  folderOpen: 'li-folder-open',
+  fork: 'li-fork',
+  gauge: 'li-gauge',
+  gitBranch: 'li-git-branch',
+  gitCommitHorizontal: 'li-git-commit-horizontal',
+  github: 'li-github',
+  globe: 'li-globe',
+  hourglass: 'li-hourglass',
+  info: 'li-info',
+  laptop: 'li-laptop',
+  list: 'li-list',
+  listFilter: 'li-list-filter',
+  loaderCircle: 'li-loader-circle',
+  lock: 'li-lock',
+  lockOpen: 'li-lock-open',
+  panelLeft: 'li-panel-left',
+  panelRight: 'li-panel-right',
+  paperclip: 'li-paperclip',
+  pencil: 'li-pencil',
+  plus: 'li-plus',
+  queue: 'li-queue',
+  regex: 'li-regex',
+  replace: 'li-replace',
+  rewind: 'li-rewind',
+  rotateCw: 'li-rotate-cw',
+  search: 'li-search',
+  server: 'li-server',
+  settings: 'li-settings',
+  slash: 'li-slash',
+  sparkle: 'li-sparkle',
+  star: 'li-star',
+  starFilled: 'li-star-filled',
+  stop: 'li-stop',
+  stopFilled: 'li-stop-filled',
+  target: 'li-target',
+  terminal: 'li-terminal',
+  terminalSquare: 'li-terminal-square',
+  trash: 'li-trash',
+  wholeWord: 'li-whole-word',
+  wrench: 'li-wrench',
+  x: 'li-x',
+  zap: 'li-zap',
 } as const
 
 export type LauncherIconName = keyof typeof LAUNCHER_ICONS
 
+const styles = stylex.create({
+  root: {
+    display: 'inline-grid',
+    placeItems: 'center',
+    flexShrink: 0,
+    verticalAlign: 'middle',
+  },
+  xs: { width: 11, height: 11 },
+  sm: { width: 13, height: 13 },
+  md: { width: 15, height: 15 },
+  lg: { width: 18, height: 18 },
+  xl: { width: 20, height: 20 },
+  spin: {
+    animationName: 'launcher-spin',
+    animationDuration: '900ms',
+    animationTimingFunction: 'linear',
+    animationIterationCount: 'infinite',
+  },
+  providerAmp: { color: '#f34e3f' },
+  providerClaude: { color: '#d97757' },
+  providerDeepSeek: { color: '#4d6bfe' },
+  providerMono: { color: colors.text },
+})
+
+export type IconSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl'
+
 export function LauncherIcon({
   name,
-  className,
+  size = 'md',
+  spin = false,
   label,
+  xstyle,
 }: {
   name: LauncherIconName
-  className?: string
+  size?: IconSize
+  spin?: boolean
   label?: string
+  xstyle?: stylex.StyleXStyles
 }) {
   return (
     <span
       aria-hidden={label ? undefined : true}
       aria-label={label}
-      className={`inline-grid size-4 shrink-0 place-items-center ${className ?? ''}`}
       role={label ? 'img' : undefined}
+      {...stylex.props(styles.root, styles[size], spin && styles.spin, xstyle)}
     >
-      <span
-        aria-hidden="true"
-        className={LAUNCHER_ICONS[name]}
-        style={{ width: '100%', height: '100%' }}
-      />
+      <span aria-hidden="true" className={`launcher-icon-glyph ${LAUNCHER_ICONS[name]}`} />
     </span>
   )
 }
 
 const FILE_TYPE_ICONS = {
-  angular: 'i-launcher-file-type-angular',
-  astro: 'i-launcher-file-type-astro',
-  audio: 'i-launcher-file-type-audio',
-  babel: 'i-launcher-file-type-babel',
-  biome: 'i-launcher-file-type-biome',
-  bun: 'i-launcher-file-type-bun',
-  c: 'i-launcher-file-type-c',
-  certificate: 'i-launcher-file-type-certificate',
-  clojure: 'i-launcher-file-type-clojure',
-  cmake: 'i-launcher-file-type-cmake',
-  coffee: 'i-launcher-file-type-coffee',
-  console: 'i-launcher-file-type-console',
-  cpp: 'i-launcher-file-type-cpp',
-  crystal: 'i-launcher-file-type-crystal',
-  csharp: 'i-launcher-file-type-csharp',
-  css: 'i-launcher-file-type-css',
-  dart: 'i-launcher-file-type-dart',
-  database: 'i-launcher-file-type-database',
-  deno: 'i-launcher-file-type-deno',
-  diff: 'i-launcher-file-type-diff',
-  docker: 'i-launcher-file-type-docker',
-  editorconfig: 'i-launcher-file-type-editorconfig',
-  elixir: 'i-launcher-file-type-elixir',
-  elm: 'i-launcher-file-type-elm',
-  erlang: 'i-launcher-file-type-erlang',
-  eslint: 'i-launcher-file-type-eslint',
-  exe: 'i-launcher-file-type-exe',
-  file: 'i-launcher-file-type-file',
-  firebase: 'i-launcher-file-type-firebase',
-  git: 'i-launcher-file-type-git',
-  gitlab: 'i-launcher-file-type-gitlab',
-  go: 'i-launcher-file-type-go',
-  gradle: 'i-launcher-file-type-gradle',
-  graphql: 'i-launcher-file-type-graphql',
-  haskell: 'i-launcher-file-type-haskell',
-  haxe: 'i-launcher-file-type-haxe',
-  helm: 'i-launcher-file-type-helm',
-  html: 'i-launcher-file-type-html',
-  image: 'i-launcher-file-type-image',
-  java: 'i-launcher-file-type-java',
-  javascript: 'i-launcher-file-type-javascript',
-  jinja: 'i-launcher-file-type-jinja',
-  json: 'i-launcher-file-type-json',
-  julia: 'i-launcher-file-type-julia',
-  kotlin: 'i-launcher-file-type-kotlin',
-  kubernetes: 'i-launcher-file-type-kubernetes',
-  lock: 'i-launcher-file-type-lock',
-  lua: 'i-launcher-file-type-lua',
-  makefile: 'i-launcher-file-type-makefile',
-  markdown: 'i-launcher-file-type-markdown',
-  nest: 'i-launcher-file-type-nest',
-  next: 'i-launcher-file-type-next',
-  nginx: 'i-launcher-file-type-nginx',
-  nix: 'i-launcher-file-type-nix',
-  nodejs: 'i-launcher-file-type-nodejs',
-  npm: 'i-launcher-file-type-npm',
-  nuxt: 'i-launcher-file-type-nuxt',
-  ocaml: 'i-launcher-file-type-ocaml',
-  pdf: 'i-launcher-file-type-pdf',
-  perl: 'i-launcher-file-type-perl',
-  php: 'i-launcher-file-type-php',
-  pnpm: 'i-launcher-file-type-pnpm',
-  powershell: 'i-launcher-file-type-powershell',
-  prettier: 'i-launcher-file-type-prettier',
-  prisma: 'i-launcher-file-type-prisma',
-  proto: 'i-launcher-file-type-proto',
-  pug: 'i-launcher-file-type-pug',
-  python: 'i-launcher-file-type-python',
-  react: 'i-launcher-file-type-react',
-  readme: 'i-launcher-file-type-readme',
-  rollup: 'i-launcher-file-type-rollup',
-  ruby: 'i-launcher-file-type-ruby',
-  rust: 'i-launcher-file-type-rust',
-  sass: 'i-launcher-file-type-sass',
-  scala: 'i-launcher-file-type-scala',
-  settings: 'i-launcher-file-type-settings',
-  solidity: 'i-launcher-file-type-solidity',
-  storybook: 'i-launcher-file-type-storybook',
-  stylelint: 'i-launcher-file-type-stylelint',
-  supabase: 'i-launcher-file-type-supabase',
-  svelte: 'i-launcher-file-type-svelte',
-  svg: 'i-launcher-file-type-svg',
-  swift: 'i-launcher-file-type-swift',
-  tailwindcss: 'i-launcher-file-type-tailwindcss',
-  terraform: 'i-launcher-file-type-terraform',
-  tex: 'i-launcher-file-type-tex',
-  turborepo: 'i-launcher-file-type-turborepo',
-  typescript: 'i-launcher-file-type-typescript',
-  video: 'i-launcher-file-type-video',
-  vite: 'i-launcher-file-type-vite',
-  vitest: 'i-launcher-file-type-vitest',
-  vue: 'i-launcher-file-type-vue',
-  webassembly: 'i-launcher-file-type-webassembly',
-  webpack: 'i-launcher-file-type-webpack',
-  xaml: 'i-launcher-file-type-xaml',
-  xml: 'i-launcher-file-type-xml',
-  yaml: 'i-launcher-file-type-yaml',
-  yarn: 'i-launcher-file-type-yarn',
-  zig: 'i-launcher-file-type-zig',
-  zip: 'i-launcher-file-type-zip',
+  angular: 'lift-angular',
+  astro: 'lift-astro',
+  audio: 'lift-audio',
+  babel: 'lift-babel',
+  biome: 'lift-biome',
+  bun: 'lift-bun',
+  c: 'lift-c',
+  certificate: 'lift-certificate',
+  clojure: 'lift-clojure',
+  cmake: 'lift-cmake',
+  coffee: 'lift-coffee',
+  console: 'lift-console',
+  cpp: 'lift-cpp',
+  crystal: 'lift-crystal',
+  csharp: 'lift-csharp',
+  css: 'lift-css',
+  dart: 'lift-dart',
+  database: 'lift-database',
+  deno: 'lift-deno',
+  diff: 'lift-diff',
+  docker: 'lift-docker',
+  editorconfig: 'lift-editorconfig',
+  elixir: 'lift-elixir',
+  elm: 'lift-elm',
+  erlang: 'lift-erlang',
+  eslint: 'lift-eslint',
+  exe: 'lift-exe',
+  file: 'lift-file',
+  firebase: 'lift-firebase',
+  git: 'lift-git',
+  gitlab: 'lift-gitlab',
+  go: 'lift-go',
+  gradle: 'lift-gradle',
+  graphql: 'lift-graphql',
+  haskell: 'lift-haskell',
+  haxe: 'lift-haxe',
+  helm: 'lift-helm',
+  html: 'lift-html',
+  image: 'lift-image',
+  java: 'lift-java',
+  javascript: 'lift-javascript',
+  jinja: 'lift-jinja',
+  json: 'lift-json',
+  julia: 'lift-julia',
+  kotlin: 'lift-kotlin',
+  kubernetes: 'lift-kubernetes',
+  lock: 'lift-lock',
+  lua: 'lift-lua',
+  makefile: 'lift-makefile',
+  markdown: 'lift-markdown',
+  nest: 'lift-nest',
+  next: 'lift-next',
+  nginx: 'lift-nginx',
+  nix: 'lift-nix',
+  nodejs: 'lift-nodejs',
+  npm: 'lift-npm',
+  nuxt: 'lift-nuxt',
+  ocaml: 'lift-ocaml',
+  pdf: 'lift-pdf',
+  perl: 'lift-perl',
+  php: 'lift-php',
+  pnpm: 'lift-pnpm',
+  powershell: 'lift-powershell',
+  prettier: 'lift-prettier',
+  prisma: 'lift-prisma',
+  proto: 'lift-proto',
+  pug: 'lift-pug',
+  python: 'lift-python',
+  react: 'lift-react',
+  readme: 'lift-readme',
+  rollup: 'lift-rollup',
+  ruby: 'lift-ruby',
+  rust: 'lift-rust',
+  sass: 'lift-sass',
+  scala: 'lift-scala',
+  settings: 'lift-settings',
+  solidity: 'lift-solidity',
+  storybook: 'lift-storybook',
+  stylelint: 'lift-stylelint',
+  supabase: 'lift-supabase',
+  svelte: 'lift-svelte',
+  svg: 'lift-svg',
+  swift: 'lift-swift',
+  tailwindcss: 'lift-tailwindcss',
+  terraform: 'lift-terraform',
+  tex: 'lift-tex',
+  turborepo: 'lift-turborepo',
+  typescript: 'lift-typescript',
+  video: 'lift-video',
+  vite: 'lift-vite',
+  vitest: 'lift-vitest',
+  vue: 'lift-vue',
+  webassembly: 'lift-webassembly',
+  webpack: 'lift-webpack',
+  xaml: 'lift-xaml',
+  xml: 'lift-xml',
+  yaml: 'lift-yaml',
+  yarn: 'lift-yarn',
+  zig: 'lift-zig',
+  zip: 'lift-zip',
 } as const
 
 type FileTypeIconName = keyof typeof FILE_TYPE_ICONS
 
 export function FileTypeIcon({
   path,
-  className,
+  size = 'sm',
+  xstyle,
 }: {
   path: string
-  className?: string
+  size?: IconSize
+  xstyle?: stylex.StyleXStyles
 }) {
   const name = fileTypeIconName(path)
   return (
-    <span
-      aria-hidden="true"
-      className={`inline-grid size-4 shrink-0 place-items-center ${className ?? ''}`}
-    >
-      <span className={FILE_TYPE_ICONS[name]} style={{ width: '100%', height: '100%' }} />
+    <span aria-hidden="true" {...stylex.props(styles.root, styles[size], xstyle)}>
+      <span className={`launcher-icon-glyph ${FILE_TYPE_ICONS[name]}`} />
     </span>
   )
 }
@@ -266,7 +304,7 @@ function fileTypeIconName(path: string): FileTypeIconName {
   if (name === 'gemfile' || name === 'gemfile.lock') return 'ruby'
   if (name === 'pom.xml') return 'java'
 
-  const extension = name.includes('.') ? name.split('.').at(-1) ?? '' : ''
+  const extension = name.includes('.') ? (name.split('.').at(-1) ?? '') : ''
   if (extension === 'rs') return 'rust'
   if (['js', 'mjs', 'cjs'].includes(extension)) return 'javascript'
   if (['ts', 'mts', 'cts'].includes(extension)) return 'typescript'
@@ -299,7 +337,13 @@ function fileTypeIconName(path: string): FileTypeIconName {
   if (['mp4', 'mov', 'avi', 'webm', 'mkv'].includes(extension)) return 'video'
   if (['zip', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'tar', 'jar'].includes(extension)) return 'zip'
   if (['wasm', 'wat'].includes(extension)) return 'webassembly'
-  if (['svelte', 'vue', 'lua', 'dart', 'astro', 'prisma', 'xaml', 'zig', 'nix', 'proto'].includes(extension)) return extension as FileTypeIconName
+  if (
+    ['svelte', 'vue', 'lua', 'dart', 'astro', 'prisma', 'xaml', 'zig', 'nix', 'proto'].includes(
+      extension,
+    )
+  ) {
+    return extension as FileTypeIconName
+  }
   if (['tf', 'tfvars'].includes(extension)) return 'terraform'
   if (['graphql', 'gql'].includes(extension)) return 'graphql'
   if (['coffee', 'cson'].includes(extension)) return 'coffee'
@@ -325,18 +369,18 @@ function fileTypeIconName(path: string): FileTypeIconName {
 }
 
 const PROVIDER_ICONS: Record<ProviderKind, string> = {
-  amp: 'i-launcher-provider-amp',
-  antigravity: 'i-launcher-provider-antigravity',
-  claude: 'i-launcher-provider-claude',
-  codex: 'i-launcher-provider-openai',
-  cursor: 'i-launcher-provider-cursor',
-  deepSeek: 'i-launcher-provider-deepseek',
-  fx: 'i-launcher-provider-fx',
-  openCode: 'i-launcher-provider-opencode',
-  grok: 'i-launcher-provider-grok',
-  kimi: 'i-launcher-provider-kimi',
-  ohMyPi: 'i-launcher-provider-ohmypi',
-  pi: 'i-launcher-provider-pi',
+  amp: 'li-provider-amp',
+  antigravity: 'li-provider-antigravity',
+  claude: 'li-provider-claude',
+  codex: 'li-provider-openai',
+  cursor: 'li-provider-cursor',
+  deepSeek: 'li-provider-deepseek',
+  fx: 'li-provider-fx',
+  openCode: 'li-provider-opencode',
+  grok: 'li-provider-grok',
+  kimi: 'li-provider-kimi',
+  ohMyPi: 'li-provider-ohmypi',
+  pi: 'li-provider-pi',
 }
 
 export const PROVIDERS: Array<{
@@ -368,32 +412,31 @@ export function providerMeta(provider: ProviderKind) {
 
 export function ProviderIcon({
   provider,
-  className,
+  size = 'md',
   label,
+  xstyle,
 }: {
   provider: ProviderKind
-  className?: string
+  size?: IconSize
   label?: string
+  xstyle?: stylex.StyleXStyles
 }) {
+  const tint =
+    provider === 'amp'
+      ? styles.providerAmp
+      : provider === 'claude'
+        ? styles.providerClaude
+        : provider === 'deepSeek'
+          ? styles.providerDeepSeek
+          : styles.providerMono
   return (
     <span
       aria-hidden={label ? undefined : true}
       aria-label={label}
-      className={`inline-grid size-4 shrink-0 place-items-center ${providerColor(provider)} ${className ?? ''}`}
       role={label ? 'img' : undefined}
+      {...stylex.props(styles.root, styles[size], tint, xstyle)}
     >
-      <span
-        aria-hidden="true"
-        className={PROVIDER_ICONS[provider]}
-        style={{ width: '100%', height: '100%' }}
-      />
+      <span aria-hidden="true" className={`launcher-icon-glyph ${PROVIDER_ICONS[provider]}`} />
     </span>
   )
-}
-
-function providerColor(provider: ProviderKind) {
-  if (provider === 'amp') return 'text-[#f34e3f]'
-  if (provider === 'claude') return 'text-[#d97757]'
-  if (provider === 'deepSeek') return 'text-[#4d6bfe]'
-  return 'text-[#34363b] dark:text-[#f3f3f3]'
 }

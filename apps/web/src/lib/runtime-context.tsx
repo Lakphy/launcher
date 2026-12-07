@@ -16,11 +16,12 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
 } from 'react'
-import { toast } from 'sonner'
+import { toast } from '@ui-sdk/react/toast'
 import { useDaemon } from './daemon-context'
 import { translate, useI18n } from './i18n'
 import {
@@ -44,9 +45,36 @@ import {
 } from './provider-probe-cache'
 import {
   reduceRuntimeEvent,
+  reduceRuntimeEventBatch,
   type PendingPermission,
   type PendingUserInput,
 } from './event-reducer'
+
+/** Coalesce streaming text/reasoning/activity deltas at ~8.3 Hz (120 ms),
+ * matching the native desktop app's STREAM_FRAME_INTERVAL cadence. */
+const STREAM_FRAME_INTERVAL_MS = 120
+
+const BATCHABLE_EVENT_KINDS = new Set<string>([
+  'textDelta',
+  'reasoningDelta',
+  'activity',
+  'richActivity',
+  'usageUpdated',
+])
+
+function summaryChanged(previous: AgentSession, next: AgentSession): boolean {
+  return (
+    previous.status !== next.status
+    || previous.title !== next.title
+    || previous.auto_title !== next.auto_title
+    || previous.project_id !== next.project_id
+    || previous.provider !== next.provider
+    || previous.turns.length !== next.turns.length
+    || (previous.messages.length === 0) !== (next.messages.length === 0)
+    || previous.last_reply_at !== next.last_reply_at
+    || previous.thread_goal?.status !== next.thread_goal?.status
+  )
+}
 
 interface RuntimeSummary {
   runtimeId: string
@@ -153,7 +181,7 @@ interface RuntimeContextValue {
 const RuntimeContext = createContext<RuntimeContextValue | null>(null)
 
 export function RuntimeProvider({ children }: { children: ReactNode }) {
-  const { client, config, phase } = useDaemon()
+  const { client, config, phase, connectionCount } = useDaemon()
   const { locale } = useI18n()
   const localeRef = useRef(locale)
   localeRef.current = locale
@@ -165,6 +193,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const projectionPersistTimers = useRef(new Map<string, number>())
   const saveGenerations = useRef(new Map<string, number>())
   const sendPromptRef = useRef<RuntimeContextValue['sendPrompt'] | null>(null)
+  const steerPromptRef = useRef<RuntimeContextValue['steerPrompt'] | null>(null)
+  const lastEpochRef = useRef<string | null>(null)
   const pendingSteers = useRef(
     new Map<
       string,
@@ -189,12 +219,20 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const [messageRewinds, setMessageRewinds] = useState<Record<string, number | undefined>>({})
 
   const cacheSession = useCallback(
-    (session: AgentSession, project?: Project) => {
+    (session: AgentSession, project?: Project, streamingOnly = false) => {
       if (!config) return
+      const previous = queryClient.getQueryData<AgentSession>(
+        daemonKeys.session(config.address, session.id),
+      )
       queryClient.setQueryData(
         daemonKeys.session(config.address, session.id),
         session,
       )
+      // During high-frequency streaming deltas, avoid rewriting the global
+      // taskState array unless a sidebar-visible summary field actually changed.
+      if (streamingOnly && !project && previous && !summaryChanged(previous, session)) {
+        return
+      }
       queryClient.setQueryData<TaskState>(
         daemonKeys.taskState(config.address),
         (current) => {
@@ -448,7 +486,37 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       }
       entries.current.set(session.id, entry)
       setRuntimes((current) => ({ ...current, [session.id]: publicRuntime(entry) }))
-      const unsubscribe = client.subscribe(session.id, runtimeId, (event) => {
+      const pendingDeltaQueue: SequencedEvent[] = []
+      let flushTimer: number | null = null
+
+      const flushPendingDeltas = () => {
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer)
+          flushTimer = null
+        }
+        if (pendingDeltaQueue.length === 0) return
+        const batch = pendingDeltaQueue.splice(0, pendingDeltaQueue.length)
+        const key = daemonKeys.session(config.address, session.id)
+        const current = queryClient.getQueryData<AgentSession>(key)
+        if (!current) return
+        const filtered = batch.filter((item) => !runtimeEventAlreadyApplied(current, item))
+        if (filtered.length === 0) return
+        const result = reduceRuntimeEventBatch(current, filtered, undefined, entry.lastDriverError)
+        cacheSession(result.session, undefined, true)
+        scheduleProjectionPersist(session.id)
+      }
+
+      const rawUnsubscribe = client.subscribe(session.id, runtimeId, (event) => {
+        if (BATCHABLE_EVENT_KINDS.has(event.event.kind)) {
+          pendingDeltaQueue.push(event)
+          if (flushTimer === null) {
+            flushTimer = window.setTimeout(flushPendingDeltas, STREAM_FRAME_INTERVAL_MS)
+          }
+          return
+        }
+
+        flushPendingDeltas()
+
         const key = daemonKeys.session(config.address, session.id)
         let current = queryClient.getQueryData<AgentSession>(key)
         if (!current || runtimeEventAlreadyApplied(current, event)) return
@@ -475,7 +543,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         if (event.event.kind === 'steerAccepted') {
           const payload = event.event.payload as { message?: string }
           const pending = pendingSteers.current.get(session.id)?.shift()
-          if (pending) {
+          const steerText = payload?.message ?? pending?.providerPrompt
+          if (pending || (typeof steerText === 'string' && steerText.trim())) {
             const turnId = current.turns.at(-1)?.id ?? null
             current = {
               ...current,
@@ -485,12 +554,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
                   id: crypto.randomUUID(),
                   turn_id: turnId,
                   role: 'user',
-                  content: payload.message ?? pending.providerPrompt,
+                  content: steerText ?? '',
                   display_content:
-                    pending.attachments.length || pending.providerPrompt !== pending.displayContent
+                    pending &&
+                    (pending.attachments.length || pending.providerPrompt !== pending.displayContent)
                       ? pending.displayContent
                       : null,
-                  attachments: pending.attachments,
+                  attachments: pending?.attachments ?? [],
                   created_at: Math.floor(Date.now() / 1_000),
                   streaming: false,
                 },
@@ -498,17 +568,52 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             }
           }
         } else if (event.event.kind === 'steerRejected') {
+          const payload = event.event.payload as { reason?: string } | null
           const pending = pendingSteers.current.get(session.id)?.shift()
           if (pending) {
-            current = queueSubmission(
-              current,
-              pending.displayContent,
-              pending.providerPrompt,
-              pending.attachments,
-            )
+            const existingQueue = current.queued_messages ?? []
+            const prepended: AgentSession = {
+              ...current,
+              queued_messages: [
+                {
+                  id: crypto.randomUUID(),
+                  content: pending.providerPrompt,
+                  display_content:
+                    pending.attachments.length || pending.providerPrompt !== pending.displayContent
+                      ? pending.displayContent
+                      : null,
+                  attachments: pending.attachments,
+                  created_at: Math.floor(Date.now() / 1_000),
+                },
+                ...existingQueue,
+              ],
+            }
+            current = prepended
             cacheSession(current)
             void persistOrdered(current).catch((error) => toast.error(errorMessage(error)))
-            toast.error(translate(localeRef.current, 'session.steer_rejected_plain'))
+            toast.error(
+              payload?.reason?.trim() || translate(localeRef.current, 'session.steer_rejected_plain'),
+            )
+            // If the turn already settled cleanly while the steer was in flight,
+            // drain the queued message immediately instead of stranding it.
+            const hasRunningTurn = current.turns.at(-1)?.status === 'running'
+            if (!hasRunningTurn && current.status === 'idle') {
+              const [nextQueued, ...restQueue] = current.queued_messages ?? []
+              if (nextQueued) {
+                const drained = { ...current, queued_messages: restQueue }
+                cacheSession(drained)
+                void persistOrdered(drained)
+                  .then(() =>
+                    sendPromptRef.current?.(
+                      drained,
+                      nextQueued.display_content ?? nextQueued.content,
+                      nextQueued.attachments ?? [],
+                      nextQueued.content,
+                    ),
+                  )
+                  .catch((error) => toast.error(errorMessage(error)))
+              }
+            }
           }
         }
         const result = reduceRuntimeEvent(current, event, undefined, entry.lastDriverError)
@@ -533,12 +638,39 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             window.clearTimeout(projectionTimer)
             projectionPersistTimers.current.delete(session.id)
           }
+          const activeRuntime = entries.current.get(session.id)
+          if (activeRuntime && client.connected) {
+            void client
+              .notify({ type: 'refreshBackgroundWork' }, session.id, activeRuntime.runtimeId)
+              .catch(() => {})
+          }
+          if (
+            typeof document !== 'undefined' &&
+            document.hidden &&
+            typeof Notification !== 'undefined' &&
+            Notification.permission === 'granted'
+          ) {
+            try {
+              const title = result.session.auto_title || result.session.title || 'Launcher'
+              new Notification(title, {
+                body:
+                  result.session.status === 'failed'
+                    ? translate(localeRef.current, 'session.stopped')
+                    : translate(localeRef.current, 'session.turn_completed'),
+              })
+            } catch {
+              // ignore notification failures
+            }
+          }
           void Promise.all([
             queryClient.invalidateQueries({
               queryKey: ['daemon', config.address, 'workspace'],
             }),
             queryClient.invalidateQueries({
               queryKey: ['daemon', config.address, 'workspace-tree'],
+            }),
+            queryClient.invalidateQueries({
+              queryKey: ['daemon', config.address, 'workspace-file'],
             }),
             queryClient.invalidateQueries({
               queryKey: ['daemon', config.address, 'workspace-diff'],
@@ -554,6 +686,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         }
         if (result.removeRuntime) removeRuntime(session.id)
       })
+      const unsubscribe = () => {
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer)
+          flushTimer = null
+        }
+        pendingDeltaQueue.length = 0
+        rawUnsubscribe()
+      }
       if (entries.current.get(session.id) === entry) {
         entry.unsubscribe = unsubscribe
       } else {
@@ -597,6 +737,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           ...previous,
           [session.id]: publicRuntime(runtime),
         }))
+        void client
+          .notify({ type: 'refreshBackgroundWork' }, session.id, runtime.runtimeId)
+          .catch(() => {})
         return true
       })().finally(() => {
         if (attachRequests.current.get(session.id) === request) {
@@ -632,6 +775,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       const currentSession = queryClient.getQueryData<AgentSession>(
         daemonKeys.session(config.address, inputSession.id),
       ) ?? inputSession
+      if (currentSession.status === 'background' && steerPromptRef.current) {
+        await steerPromptRef.current(currentSession, prompt, attachments, providerPrompt)
+        return
+      }
       if (
         currentSession.status === 'connecting' ||
         currentSession.status === 'working' ||
@@ -1039,6 +1186,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     [client, phase, sendPrompt],
   )
 
+  steerPromptRef.current = steerPrompt
+
   const removeQueuedMessage = useCallback(
     async (sessionId: string, messageId: string) => {
       if (!config) throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
@@ -1286,12 +1435,64 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     [client, config, phase, queryClient, cacheSession, removeRuntime, sendPrompt],
   )
 
+  // Poll daemon background work while any live process/subagent exists.
+  const hasLiveBackgroundWork = useMemo(
+    () =>
+      Object.values(backgroundWork).some((items) =>
+        items.some(
+          (item) =>
+            item.status === 'starting' ||
+            item.status === 'running' ||
+            item.status === 'monitoring',
+        ),
+      ),
+    [backgroundWork],
+  )
+
+  useEffect(() => {
+    if (!client || phase !== 'connected' || !hasLiveBackgroundWork) return
+    const timer = window.setInterval(() => {
+      for (const [sessionId, items] of Object.entries(backgroundWork)) {
+        if (
+          items.some(
+            (item) =>
+              item.status === 'starting' ||
+              item.status === 'running' ||
+              item.status === 'monitoring',
+          )
+        ) {
+          void refreshBackgroundWork(sessionId).catch(() => {})
+        }
+      }
+    }, 5_000)
+    return () => window.clearInterval(timer)
+  }, [client, phase, hasLiveBackgroundWork, backgroundWork, refreshBackgroundWork])
+
+  // If the daemon restarted (epoch changed) across a reconnect, drop stale
+  // local runtime entries so the next attach/send starts fresh.
+  useEffect(() => {
+    if (!client || phase !== 'connected') return
+    const epoch = client.serverEpoch
+    if (epoch && lastEpochRef.current && lastEpochRef.current !== epoch) {
+      for (const entry of entries.current.values()) entry.unsubscribe()
+      entries.current.clear()
+      attachRequests.current.clear()
+      pendingSteers.current.clear()
+      setRuntimes({})
+      setPermissions({})
+      setUserInputs({})
+      setBackgroundWork({})
+    }
+    if (epoch) lastEpochRef.current = epoch
+  }, [client, phase, connectionCount])
+
   useEffect(() => {
     const current = entries.current
-    for (const timer of projectionPersistTimers.current.values()) {
+    const persistTimers = projectionPersistTimers.current
+    for (const timer of persistTimers.values()) {
       window.clearTimeout(timer)
     }
-    projectionPersistTimers.current.clear()
+    persistTimers.clear()
     attachRequests.current.clear()
     persistenceTails.current.clear()
     checkpointCaptures.current.clear()
@@ -1306,37 +1507,61 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     setResponseForks({})
     setMessageRewinds({})
     return () => {
-      for (const timer of projectionPersistTimers.current.values()) {
+      for (const timer of persistTimers.values()) {
         window.clearTimeout(timer)
       }
-      projectionPersistTimers.current.clear()
+      persistTimers.clear()
       for (const entry of current.values()) entry.unsubscribe()
       current.clear()
     }
   }, [client])
 
-  const value: RuntimeContextValue = {
-    runtimes,
-    permissions,
-    userInputs,
-    backgroundWork,
-    responseForks,
-    messageRewinds,
-    attachSession,
-    sendPrompt,
-    sendGoalOperation,
-    steerPrompt,
-    cancel,
-    closeSession,
-    removeQueuedMessage,
-    respond,
-    respondUserInput,
-    refreshBackgroundWork,
-    stopBackgroundWork,
-    forkSessionFromResponse,
-    rewindSessionToMessage,
-    saveSession,
-  }
+  const value = useMemo<RuntimeContextValue>(
+    () => ({
+      runtimes,
+      permissions,
+      userInputs,
+      backgroundWork,
+      responseForks,
+      messageRewinds,
+      attachSession,
+      sendPrompt,
+      sendGoalOperation,
+      steerPrompt,
+      cancel,
+      closeSession,
+      removeQueuedMessage,
+      respond,
+      respondUserInput,
+      refreshBackgroundWork,
+      stopBackgroundWork,
+      forkSessionFromResponse,
+      rewindSessionToMessage,
+      saveSession,
+    }),
+    [
+      runtimes,
+      permissions,
+      userInputs,
+      backgroundWork,
+      responseForks,
+      messageRewinds,
+      attachSession,
+      sendPrompt,
+      sendGoalOperation,
+      steerPrompt,
+      cancel,
+      closeSession,
+      removeQueuedMessage,
+      respond,
+      respondUserInput,
+      refreshBackgroundWork,
+      stopBackgroundWork,
+      forkSessionFromResponse,
+      rewindSessionToMessage,
+      saveSession,
+    ],
+  )
 
   return <RuntimeContext.Provider value={value}>{children}</RuntimeContext.Provider>
 }
@@ -1398,7 +1623,10 @@ function mergeSessionSummary(previous: AgentSession, next: AgentSession): AgentS
     runtime_mode: next.runtime_mode,
     reasoning_effort: next.reasoning_effort,
     service_tier: next.service_tier,
+    context_window: next.context_window,
     agent_preset: next.agent_preset,
+    thread_goal: next.thread_goal,
+    queued_messages: next.queued_messages,
     status: next.status,
     updated_at: next.updated_at,
     last_reply_at: next.last_reply_at,

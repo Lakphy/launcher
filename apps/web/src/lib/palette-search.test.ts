@@ -1,4 +1,6 @@
-import { describe, expect, test } from 'bun:test'
+import { resolve } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { describe, expect, test } from 'vitest'
 import { parseRustI18nCatalog } from './i18n-core'
 import { fuzzyScore, shouldKeepPreviousPaletteItems } from './palette-search'
 
@@ -15,7 +17,7 @@ describe('command palette search parity', () => {
 
   test('finds the daemon settings by executable name in every supported language', async () => {
     for (const [locale, file] of [['en', 'app.yml'], ['zh-CN', 'zh-CN.yml'], ['ja', 'ja.yml']] as const) {
-      const catalog = await Bun.file(new URL(`../../../../locales/${file}`, import.meta.url)).text()
+      const catalog = await readFile(resolve(process.cwd(), '../../locales', file), 'utf8')
       const messages = parseRustI18nCatalog(catalog, locale)
       expect(messages['settings.daemon']).toBe('launcher-daemon')
       expect(messages['settings.daemon_keywords']).toContain('launcher-daemon')
