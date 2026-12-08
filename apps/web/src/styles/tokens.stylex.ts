@@ -109,8 +109,8 @@ export const sizes = stylex.defineVars({
  * so changing the UI Font Size setting scales all chrome typography smoothly.
  */
 export const fonts = stylex.defineVars({
-  sans: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Segoe UI', system-ui, sans-serif",
-  mono: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+  sans: 'var(--launcher-sans)',
+  mono: 'var(--launcher-mono)',
   display: '2.1429rem',
   pageTitle: '1.4286rem',
   pageTitleLine: '1.8571rem',

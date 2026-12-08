@@ -45,7 +45,9 @@ impl Render for Tooltip {
         // The outer wrapper is transparent and only offsets the card from the
         // cursor; the shadow needs a parent that does not clip it.
         div().pt(tokens::space::xs()).pl(px(2.0)).child(
+            // GPUI lays tooltips out as window roots, outside the launcher view.
             div()
+                .font(crate::assets::sans_font())
                 .px(tokens::space::sm())
                 .py(px(5.0))
                 .rounded(tokens::radius::sm())

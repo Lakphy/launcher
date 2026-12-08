@@ -60,6 +60,11 @@ fn wrap_transcript_list_with_scroll_boost(
     list_state: ListState,
     anchor_end_space: Pixels,
 ) -> Div {
+    // GPUI discards all height hints on its first layout and whenever its
+    // actual width changes. Restore them after that layout, retaining the
+    // measured sizes as hints for the next layout.
+    let previous_width = list_state.viewport_bounds().size.width;
+    let layout_state = list_state.clone();
     let accumulated_extra_y = Cell::new(Pixels::ZERO);
     div()
         .size_full()
@@ -79,6 +84,20 @@ fn wrap_transcript_list_with_scroll_boost(
             list_state.set_offset_from_scrollbar(point(Pixels::ZERO, current.y + total_extra_y));
         })
         .child(list_element)
+        .on_children_prepainted(move |_, window, _| {
+            if layout_state.viewport_bounds().size.width != previous_width
+                && layout_state.item_count() > 0
+                && layout_state.is_scrolled_to_end().is_none()
+            {
+                layout_state
+                    .clone()
+                    .with_uniform_item_height(px(TRANSCRIPT_ROW_HEIGHT_HINT));
+                // The hint pass keeps known heights but marks the visible rows
+                // unmeasured too. Restore their bounds for tail/search anchors.
+                let pane = window.current_view();
+                window.on_next_frame(move |_, cx| cx.notify(pane));
+            }
+        })
 }
 
 #[derive(Clone, Debug)]
@@ -162,13 +181,14 @@ impl ConversationNavigationRail {
             return;
         }
         let reset = self.snapshot.reset_generation != snapshot.reset_generation;
-        let turn_identity_changed = self.snapshot.turns.len() != snapshot.turns.len()
-            || self
-                .snapshot
-                .turns
-                .iter()
-                .zip(snapshot.turns.iter())
-                .any(|(previous, next)| previous.message_id != next.message_id);
+        let turn_identity_changed = !Rc::ptr_eq(&self.snapshot.turns, &snapshot.turns)
+            && (self.snapshot.turns.len() != snapshot.turns.len()
+                || self
+                    .snapshot
+                    .turns
+                    .iter()
+                    .zip(snapshot.turns.iter())
+                    .any(|(previous, next)| previous.message_id != next.message_id));
         let active_turn_changed = self.snapshot.active_turn != snapshot.active_turn;
         if reset {
             self.hovered_turn = None;
@@ -359,7 +379,7 @@ impl Launcher {
         const NAVIGATION_RAIL_ENABLED: bool = true;
         let navigation_rail = NAVIGATION_RAIL_ENABLED.then(|| {
             let viewport_size = viewport_bounds.size;
-            let navigation_turns = self.navigation_turns();
+            let navigation_turns = self.navigation_turns_for_current_rows();
             let navigation_rail_visible = should_show_navigation_rail(
                 transcript_scrollable,
                 navigation_turns.len(),
@@ -891,8 +911,9 @@ impl ConversationNavigationRail {
 
 impl Launcher {
     fn scroll_to_navigation_turn(&mut self, message_id: Uuid, cx: &mut Context<Self>) {
+        self.refresh_transcript_row_kinds();
         let row_index = self
-            .navigation_turns()
+            .navigation_turns_for_current_rows()
             .iter()
             .find(|turn| turn.message_id == message_id)
             .map(|turn| turn.row_index);
@@ -3188,15 +3209,19 @@ mod navigation_rail_scroll_tests {
 
     struct BoostedTranscriptHarness {
         transcript: ListState,
+        row_builds: Rc<Cell<usize>>,
     }
 
     impl Render for BoostedTranscriptHarness {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let row_builds = self.row_builds.clone();
             div()
                 .size_full()
                 .child(wrap_transcript_list_with_scroll_boost(
-                    list(self.transcript.clone(), |_, _, _| {
-                        div().h(px(24.0)).w_full().into_any_element()
+                    list(self.transcript.clone(), move |index, _, _| {
+                        row_builds.set(row_builds.get() + 1);
+                        let height = if index % 2 == 0 { 32.0 } else { 96.0 };
+                        div().h(px(height)).w_full().into_any_element()
                     })
                     .size_full(),
                     self.transcript.clone(),
@@ -3206,11 +3231,58 @@ mod navigation_rail_scroll_tests {
     }
 
     #[gpui::test]
+    fn fast_wheel_crosses_unmeasured_transcript_history(cx: &mut TestAppContext) {
+        for alignment in [ListAlignment::Top, ListAlignment::Bottom] {
+            let transcript = ListState::new(2_000, alignment, px(640.0));
+            let state = transcript.clone();
+            let row_builds = Rc::new(Cell::new(0));
+            let counter = row_builds.clone();
+            let (_, window) = cx.add_window_view(move |_, _| BoostedTranscriptHarness {
+                transcript: state,
+                row_builds: counter,
+            });
+            let direction = if alignment == ListAlignment::Top {
+                -1.0
+            } else {
+                1.0
+            };
+            let mut previous = None;
+            for flick in 0..8 {
+                if flick == 4 {
+                    let size = transcript.viewport_bounds().size;
+                    window.simulate_resize(gpui::size(size.width - px(80.0), size.height));
+                }
+                window.simulate_event(ScrollWheelEvent {
+                    position: point(px(120.0), px(120.0)),
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(direction * 1_024.0))),
+                    ..Default::default()
+                });
+                let current = transcript.logical_scroll_top().item_ix as isize;
+                if let Some(previous) = previous {
+                    // One flick is 1792 px after gain. At 64 px per row
+                    // on average this should advance about 28 rows.
+                    let progress = (previous - current) as f32 * direction;
+                    assert!(
+                        (24.0..=32.0).contains(&progress),
+                        "{alignment:?}: advanced {progress} rows in a flick"
+                    );
+                }
+                previous = Some(current);
+            }
+            assert!(
+                row_builds.get() < transcript.item_count(),
+                "scrolling and resizing must not lay out the entire history"
+            );
+        }
+    }
+
+    #[gpui::test]
     fn boosted_transcript_scrolls_farther_and_clamps_at_bounds(cx: &mut TestAppContext) {
         let transcript = ListState::new(100, ListAlignment::Top, px(640.0)).measure_all();
         let transcript_for_view = transcript.clone();
         let (_harness, cx) = cx.add_window_view(move |_, _| BoostedTranscriptHarness {
             transcript: transcript_for_view,
+            row_builds: Default::default(),
         });
 
         let start = f32::from(transcript.scroll_px_offset_for_scrollbar().y);

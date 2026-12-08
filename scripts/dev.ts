@@ -20,6 +20,7 @@ const daemonPath = join(
 const watchedDirectories = [
   "src",
   "crates",
+  "patches/usvg",
   "assets",
   "resources",
   "locales",

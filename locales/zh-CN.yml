@@ -916,6 +916,10 @@ find.replace_all: 全部替换（%{shortcut}）
 find.toggle_replace: 展开或收起替换栏
 common.dismiss_notification: 关闭通知
 common.reveal_in_finder: 在文件管理器中显示
+mermaid.open_fullscreen: 全屏查看图表
+mermaid.zoom_in: 放大
+mermaid.zoom_out: 缩小
+mermaid.fit: 适应窗口
 attachments.close_preview: 关闭图片预览
 attachments.open_preview: 打开%{name}
 attachments.preview_unavailable: 无法显示图片

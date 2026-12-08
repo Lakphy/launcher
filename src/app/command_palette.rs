@@ -6,7 +6,7 @@
 //! SQLite scan. Caret blinks therefore repaint one in-memory snapshot instead
 //! of re-fuzzy-matching history or touching storage every frame.
 
-use gpui::{KeyBinding, StyledText, TextRun, actions};
+use gpui::{HighlightStyle, KeyBinding, StyledText, actions};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Matcher, Utf32Str};
 
@@ -236,7 +236,6 @@ fn next_selection_index(selected: usize, len: usize, delta: isize) -> Option<usi
 fn palette_content_match_text(
     matched: &crate::persistence::SessionMessageMatch,
     query: &str,
-    window: &Window,
     theme: Theme,
 ) -> StyledText {
     let (source_label, source_color) = match matched.source {
@@ -250,53 +249,23 @@ fn palette_content_match_text(
     text.push_str(&label);
     text.push_str(&matched.snippet);
 
-    let mut normal_font = window.text_style().font();
-    normal_font.weight = FontWeight::NORMAL;
-    let mut emphasized_font = normal_font.clone();
-    emphasized_font.weight = FontWeight::SEMIBOLD;
-    let mut runs = vec![TextRun {
-        len: label.len(),
-        font: emphasized_font.clone(),
-        color: source_color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    }];
-
-    let query = query.trim();
-    let match_range = (!query.is_empty())
-        .then(|| {
-            matched
-                .snippet
-                .to_ascii_lowercase()
-                .find(&query.to_ascii_lowercase())
-                .map(|start| start..start + query.len())
-        })
-        .flatten();
-    let mut push = |len: usize, font, color| {
-        if len > 0 {
-            runs.push(TextRun {
-                len,
-                font,
-                color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            });
-        }
+    let emphasis = |color| HighlightStyle {
+        font_weight: Some(FontWeight::SEMIBOLD),
+        color: Some(color),
+        ..Default::default()
     };
-    if let Some(range) = match_range {
-        push(range.start, normal_font.clone(), theme.text_tertiary);
-        push(range.len(), emphasized_font, theme.text_secondary);
-        push(
-            matched.snippet.len().saturating_sub(range.end),
-            normal_font,
-            theme.text_tertiary,
-        );
-    } else {
-        push(matched.snippet.len(), normal_font, theme.text_tertiary);
+    let mut highlights = vec![(0..label.len(), emphasis(source_color))];
+    let query = query.trim();
+    if !query.is_empty()
+        && let Some(offset) = matched
+            .snippet
+            .to_ascii_lowercase()
+            .find(&query.to_ascii_lowercase())
+    {
+        let start = label.len() + offset;
+        highlights.push((start..start + query.len(), emphasis(theme.text_secondary)));
     }
-    StyledText::new(text).with_runs(runs)
+    StyledText::new(text).with_highlights(highlights)
 }
 
 fn command_palette_row_height(item: &CommandPaletteItem) -> f32 {
@@ -1983,10 +1952,10 @@ impl Launcher {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_size(tokens::font::subhead())
+                                            .text_color(theme.text_tertiary)
                                             .child(palette_content_match_text(
                                                 &matched,
                                                 &search_query,
-                                                window,
                                                 theme,
                                             )),
                                     )

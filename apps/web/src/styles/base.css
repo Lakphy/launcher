@@ -1,5 +1,6 @@
 @import '@ui-sdk/core/layer.css';
 @import '@wterm/react/css';
+@import '../fonts/fonts.css';
 
 @layer base {
   *,
@@ -10,8 +11,9 @@
 
   :root {
     --launcher-code-font-size: 13px;
-    --launcher-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Segoe UI', system-ui, sans-serif;
-    --launcher-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --launcher-sans: 'Google Sans', 'Noto Sans SC', system-ui, sans-serif;
+    --launcher-code-faces: 'Google Sans Code', 'Noto Sans SC';
+    --launcher-mono: var(--launcher-code-faces), ui-monospace, monospace;
     --launcher-border: rgba(10, 10, 10, 0.09);
     --launcher-overlay: rgba(10, 10, 10, 0.04);
     --launcher-composer: #FFFFFF;
@@ -67,6 +69,13 @@
   select {
     font: inherit;
     color: inherit;
+  }
+
+  pre,
+  code,
+  kbd,
+  samp {
+    font-family: var(--launcher-mono);
   }
 
   button {
@@ -373,7 +382,7 @@
   --term-color-7: #0a0a0b;
   --term-color-8: #52525b;
   --term-color-15: #0a0a0b;
-  --term-font-family: var(--launcher-mono);
+  --term-font-family: var(--launcher-code-faces), 'Symbols Nerd Font Mono', ui-monospace, monospace;
   --term-font-size: var(--launcher-code-font-size, 13px);
   --term-line-height: 1.45;
   --term-row-height: 19px;
@@ -396,6 +405,7 @@
 }
 
 .launcher-code-surface {
+  --diffs-header-font-family: var(--launcher-sans);
   --diffs-font-family: var(--launcher-mono);
   --diffs-font-size: var(--launcher-code-font-size, 13px);
   --diffs-line-height: 1.5;

@@ -17,7 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    Anchor, App, Bounds, Font, KeyBinding, Pixels, StyledText, TextRun, anchored, deferred,
+    Anchor, App, Bounds, HighlightStyle, KeyBinding, Pixels, StyledText, anchored, deferred,
 };
 use nucleo_matcher::Matcher;
 
@@ -495,8 +495,7 @@ impl Launcher {
             );
         } else {
             for (index, row) in rows.iter().enumerate() {
-                list = list
-                    .child(self.render_autocomplete_row(index, row, highlight, &theme, window, cx));
+                list = list.child(self.render_autocomplete_row(index, row, highlight, &theme, cx));
             }
         }
 
@@ -536,11 +535,9 @@ impl Launcher {
         row: &AutocompleteRow,
         highlight: usize,
         theme: &Theme,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let highlighted = highlight == index;
-        let font = window.text_style().font();
         let base = div()
             .id(index)
             .h(px(30.0))
@@ -573,8 +570,6 @@ impl Launcher {
                     .into_iter()
                     .map(|range| range.start + 1..range.end + 1)
                     .collect();
-                let mut name_font = font.clone();
-                name_font.weight = FontWeight::MEDIUM;
                 base.child(icon(icon_path, 12.0, theme.text_tertiary))
                     .child(
                         div()
@@ -582,13 +577,9 @@ impl Launcher {
                             .max_w(px(260.0))
                             .truncate()
                             .text_size(tokens::font::subhead())
-                            .child(matched_text(
-                                composer_text,
-                                name_ranges,
-                                theme.text,
-                                theme.accent,
-                                name_font,
-                            )),
+                            .text_color(theme.text)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(matched_text(composer_text, name_ranges, theme.accent)),
                     )
                     .when_some(command.argument_hint.clone(), |element, hint| {
                         element.child(
@@ -652,12 +643,11 @@ impl Launcher {
                             .max_w(px(300.0))
                             .truncate()
                             .text_size(tokens::font::subhead())
+                            .text_color(theme.text)
                             .child(matched_text(
                                 name.to_owned(),
                                 highlight_byte_ranges(name, &scored.positions, name_char_offset),
-                                theme.text,
                                 theme.accent,
-                                font.clone(),
                             )),
                     )
                     .when(!parent.is_empty(), |element| {
@@ -667,12 +657,11 @@ impl Launcher {
                                 .min_w_0()
                                 .truncate()
                                 .text_size(tokens::font::subhead())
+                                .text_color(theme.text_ghost)
                                 .child(matched_text(
                                     parent.to_owned(),
                                     highlight_byte_ranges(parent, &scored.positions, 0),
-                                    theme.text_ghost,
                                     theme.accent,
-                                    font,
                                 )),
                         )
                     })
@@ -685,38 +674,13 @@ impl Launcher {
 /// Text with the fuzzy-matched byte ranges lifted to the accent colour and a
 /// semibold weight, the runs tiling the string exactly. `ranges` are sorted
 /// and non-overlapping, as [`highlight_byte_ranges`] returns them.
-fn matched_text(
-    text: String,
-    ranges: Vec<std::ops::Range<usize>>,
-    base_color: Hsla,
-    accent: Hsla,
-    font: Font,
-) -> StyledText {
-    // A step above either base weight in these rows — regular file paths and
-    // medium command names both read as "a bit bolder", not shouting.
-    let mut accent_font = font.clone();
-    accent_font.weight = FontWeight::SEMIBOLD;
-    let run = |len: usize, font: Font, color: Hsla| TextRun {
-        len,
-        font,
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
+fn matched_text(text: String, ranges: Vec<std::ops::Range<usize>>, accent: Hsla) -> StyledText {
+    let highlight = HighlightStyle {
+        color: Some(accent),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..Default::default()
     };
-    let mut runs = Vec::new();
-    let mut cursor = 0;
-    for range in ranges {
-        if range.start > cursor {
-            runs.push(run(range.start - cursor, font.clone(), base_color));
-        }
-        runs.push(run(range.len(), accent_font.clone(), accent));
-        cursor = range.end;
-    }
-    if cursor < text.len() {
-        runs.push(run(text.len() - cursor, font.clone(), base_color));
-    }
-    StyledText::new(text).with_runs(runs)
+    StyledText::new(text).with_highlights(ranges.into_iter().map(|range| (range, highlight)))
 }
 
 /// The probe recording the composer card's bounds for the popup's anchor.

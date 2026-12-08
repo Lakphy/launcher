@@ -1,5 +1,27 @@
 use super::*;
 
+/// A provisional height for unseen history. GPUI replaces it with the row's
+/// actual wrapped height as the viewport or its overdraw reaches the row.
+pub(super) const TRANSCRIPT_ROW_HEIGHT_HINT: f32 = 64.0;
+
+const BULK_SPLICE_HINT_ROWS: usize = 32;
+
+fn splice_transcript_list(rows: &ListState, range: Range<usize>, count: usize) {
+    let old_count = rows.item_count();
+    let appending = range.start == old_count;
+    // When reading history, many small appends can also accumulate off-screen.
+    // Only revisit those missing hints at batch boundaries. If the reader is
+    // following the tail, layout normally measured the preceding appends.
+    let accumulated_appends = appending
+        && old_count / BULK_SPLICE_HINT_ROWS != (old_count + count) / BULK_SPLICE_HINT_ROWS
+        && rows.is_scrolled_to_end().is_none();
+    rows.splice(range, count);
+    if count >= BULK_SPLICE_HINT_ROWS || accumulated_appends {
+        rows.clone()
+            .with_uniform_item_height(px(TRANSCRIPT_ROW_HEIGHT_HINT));
+    }
+}
+
 /// O(1) lookup index over the active session's turns and messages, rebuilt
 /// alongside `transcript_row_kinds` whenever the transcript fingerprint moves.
 #[derive(Default)]
@@ -151,8 +173,7 @@ impl Launcher {
     /// unchanged [`transcript_rows_fingerprint`]: prompts are immutable once
     /// sent, a response snippet is read only after its turn stopped running,
     /// and completions, rewinds, and refolds all move the fingerprint.
-    pub(super) fn navigation_turns(&self) -> Rc<Vec<TranscriptNavigationTurn>> {
-        self.refresh_transcript_row_kinds();
+    pub(super) fn navigation_turns_for_current_rows(&self) -> Rc<Vec<TranscriptNavigationTurn>> {
         let fingerprint = self.transcript_row_kinds_fingerprint.get();
         if self.transcript_navigation_turns_fingerprint.get() != fingerprint {
             let turns = self
@@ -237,8 +258,9 @@ impl Launcher {
     /// Bulk-reset the transcript. Used for session/document replacement.
     pub(super) fn reset_transcript_rows(&self, count: usize) {
         self.transcript_is_scrolled.set(false);
-        self.transcript_rows.reset(count);
-        self.anchored_transcript_rows.reset(count);
+        for rows in [&self.transcript_rows, &self.anchored_transcript_rows] {
+            rows.reset_with_uniform_height(count, px(TRANSCRIPT_ROW_HEIGHT_HINT));
+        }
     }
 
     /// Apply a local disclosure change without replacing unchanged transcript
@@ -288,7 +310,7 @@ impl Launcher {
             transcript_row_splice(previous_kinds, &next_kinds)
         };
         if let Some((range, new_count)) = splice {
-            self.active_transcript_rows().splice(range, new_count);
+            splice_transcript_list(self.active_transcript_rows(), range, new_count);
         }
     }
 
@@ -392,9 +414,9 @@ impl Launcher {
         let Some((range, new_count)) = splice else {
             return;
         };
-        self.transcript_rows.splice(range.clone(), new_count);
+        splice_transcript_list(&self.transcript_rows, range.clone(), new_count);
         if self.transcript_anchor.get().is_some() {
-            self.anchored_transcript_rows.splice(range, new_count);
+            splice_transcript_list(&self.anchored_transcript_rows, range, new_count);
         }
     }
 
@@ -437,7 +459,7 @@ impl Launcher {
         let transcript_rows = self.active_transcript_rows();
         let current = transcript_rows.item_count();
         if count > current {
-            transcript_rows.splice(current..current, count - current);
+            splice_transcript_list(transcript_rows, current..current, count - current);
         } else if count < current {
             self.reset_transcript_rows(count);
         }

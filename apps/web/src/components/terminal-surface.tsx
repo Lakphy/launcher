@@ -62,8 +62,10 @@ export function TerminalSurface({
 
   useEffect(() => {
     let active = true
-    void GhosttyCore.load()
-      .then((loaded) => {
+    // wterm measures cell width on mount and caches it until the container resizes.
+    const cellFont = document.fonts?.load('13px "Google Sans Code"', 'W').catch(() => {})
+    void Promise.all([GhosttyCore.load(), cellFont])
+      .then(([loaded]) => {
         if (active) setCore(loaded)
       })
       .catch((cause) => {

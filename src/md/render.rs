@@ -3145,6 +3145,35 @@ fn render_alert(kind: AlertKind, children: &[Block], top_margin: f32, ctx: &Ctx)
         .into_any_element()
 }
 
+/// Capture the Markdown owner during render. GPUI has no current rendering
+/// view when it later dispatches a mouse or keyboard click.
+#[derive(IntoElement)]
+struct MarkdownBlockToggle {
+    button: gpui::Stateful<gpui::Div>,
+    state: Option<Rc<RefCell<HashMap<usize, bool>>>>,
+    layout: Option<Rc<RefCell<BlockLayoutCache>>>,
+    ordinal: usize,
+    default_value: bool,
+}
+
+impl gpui::RenderOnce for MarkdownBlockToggle {
+    fn render(self, window: &mut Window, _: &mut gpui::App) -> impl IntoElement {
+        let owner = window.current_view();
+        self.button.on_click(move |_, _, cx| {
+            if let Some(state) = &self.state {
+                let mut state = state.borrow_mut();
+                let value = state.entry(self.ordinal).or_insert(self.default_value);
+                *value = !*value;
+            }
+            if let Some(layout) = &self.layout {
+                layout.borrow_mut().clear();
+            }
+            cx.notify(owner);
+            cx.stop_propagation();
+        })
+    }
+}
+
 /// Interactive collapsible `<details><summary>...</summary>...</details>` block.
 /// Keyboard-operable (`tab_index(0)`, `focus_visible`, `Enter`/`Space` toggle).
 fn render_details(
@@ -3172,32 +3201,13 @@ fn render_details(
         None
     };
 
-    let details_state = ctx.cache.map(|cache| cache.details_open.clone());
-    let block_layout = ctx.cache.map(|cache| cache.block_layout.clone());
-    let toggle_action = {
-        let details_state = details_state.clone();
-        let block_layout = block_layout.clone();
-        Rc::new(move |window: &mut Window, cx: &mut gpui::App| {
-            if let Some(state) = &details_state {
-                let mut map = state.borrow_mut();
-                let current = map.get(&toggle_ordinal).copied().unwrap_or(default_open);
-                map.insert(toggle_ordinal, !current);
-            }
-            if let Some(layout) = &block_layout {
-                layout.borrow_mut().clear();
-            }
-            cx.notify(window.current_view());
-        })
-    };
-    let click_toggle = toggle_action.clone();
-    let key_toggle = toggle_action;
-
     let inner_radius = px(tokens::radius::concentric(tokens::radius::MD, 1.0));
     let header = div()
         .id(SharedString::from(format!(
             "details-{}-{}",
             toggle_key.row, toggle_ordinal
         )))
+        .debug_selector(|| "markdown-details-toggle".into())
         .tab_index(0)
         .w_full()
         .min_w_0()
@@ -3214,13 +3224,6 @@ fn render_details(
         .flex()
         .items_center()
         .gap(px(8.0))
-        .on_click(move |_, window, cx| click_toggle(window, cx))
-        .on_key_down(move |event: &KeyDownEvent, window, cx| {
-            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                key_toggle(window, cx);
-                cx.stop_propagation();
-            }
-        })
         .child(crate::ui::icon(
             if is_open {
                 "icons/chevron-down.svg"
@@ -3249,7 +3252,13 @@ fn render_details(
         .overflow_hidden()
         .flex()
         .flex_col()
-        .child(header)
+        .child(MarkdownBlockToggle {
+            button: header,
+            state: ctx.cache.map(|cache| cache.details_open.clone()),
+            layout: ctx.cache.map(|cache| cache.block_layout.clone()),
+            ordinal: toggle_ordinal,
+            default_value: default_open,
+        })
         .when_some(body, |el, rendered| {
             el.child(
                 div()
@@ -3670,145 +3679,62 @@ pub fn decode_data_url(url: &str) -> Option<std::sync::Arc<gpui::Image>> {
 /// Requests async background layout + SVG rasterization without blocking the UI
 /// thread. While pending, streaming, or if the diagram has invalid syntax,
 /// transparently falls back to `fallback_code` so the card is never blank.
+#[derive(IntoElement)]
 struct MermaidDiagramElement {
+    id: SharedString,
     source: std::sync::Arc<str>,
     is_dark: bool,
     defer_render: bool,
     fallback_code: AnyElement,
+    accent: Hsla,
 }
 
-enum MermaidLayoutState {
-    Diagram {
-        rendered: std::sync::Arc<mermaid::Rendered>,
-        display_size: Rc<Cell<(f32, f32)>>,
-    },
-    Fallback,
-}
-
-impl IntoElement for MermaidDiagramElement {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
-impl gpui::Element for MermaidDiagramElement {
-    type RequestLayoutState = MermaidLayoutState;
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<gpui::ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&gpui::GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        window: &mut Window,
-        cx: &mut gpui::App,
-    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
-        const MAX_DIAGRAM_HEIGHT: f32 = 560.0;
-
-        if !self.defer_render {
-            let key = mermaid::Key::new(self.source.clone(), self.is_dark, window.scale_factor());
-            if let mermaid::Lookup::Ready(rendered) =
-                mermaid::request(&key, window.current_view(), cx)
-            {
-                let nat_w = rendered.width.max(1.0);
-                let nat_h = rendered.height.max(1.0);
-                let display_size = Rc::new(Cell::new((nat_w, nat_h)));
-                let display_size_measure = display_size.clone();
-                let mut style = gpui::Style::default();
-                style.size.width = relative(1.0).into();
-                let layout_id = window.request_measured_layout(
-                    style,
-                    move |known, available, _, _| {
-                        let avail_w = known.width.or(match available.width {
-                            gpui::AvailableSpace::Definite(w) => Some(w),
-                            _ => None,
-                        });
-                        let container_w = avail_w
-                            .map(|w| f32::from(w).max(1.0))
-                            .unwrap_or_else(|| nat_w.min(680.0));
-                        let fit = (container_w / nat_w)
-                            .min(MAX_DIAGRAM_HEIGHT / nat_h)
-                            .min(1.0);
-                        let disp_w = (nat_w * fit).max(1.0);
-                        let disp_h = (nat_h * fit).max(1.0);
-                        display_size_measure.set((disp_w, disp_h));
-                        size(px(container_w), px(disp_h))
-                    },
-                );
-                return (
-                    layout_id,
-                    MermaidLayoutState::Diagram {
-                        rendered,
-                        display_size,
-                    },
-                );
-            }
+impl gpui::RenderOnce for MermaidDiagramElement {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        if self.defer_render {
+            return self.fallback_code;
         }
+        let key = mermaid::Key::new(self.source, self.is_dark, window.scale_factor());
+        let mermaid::Lookup::Ready(rendered) = mermaid::request(&key, window.current_view(), cx)
+        else {
+            return self.fallback_code;
+        };
 
-        let id = self.fallback_code.request_layout(window, cx);
-        (id, MermaidLayoutState::Fallback)
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&gpui::GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        _: Bounds<Pixels>,
-        state: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut gpui::App,
-    ) {
-        if matches!(state, MermaidLayoutState::Fallback) {
-            self.fallback_code.prepaint(window, cx);
-        }
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&gpui::GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        state: &mut Self::RequestLayoutState,
-        _: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut gpui::App,
-    ) {
-        match state {
-            MermaidLayoutState::Diagram {
-                rendered,
-                display_size,
-            } => {
-                if !bounds.intersects(&window.content_mask().bounds) {
-                    return;
-                }
-                let (disp_w, disp_h) = display_size.get();
-                let x_inset = ((f32::from(bounds.size.width) - disp_w) / 2.0).max(0.0);
-                let y_inset = ((f32::from(bounds.size.height) - disp_h) / 2.0).max(0.0);
-                let image_bounds = Bounds::new(
-                    bounds.origin + point(px(x_inset), px(y_inset)),
-                    size(px(disp_w), px(disp_h)),
-                );
-                let _ = window.paint_image(
-                    bounds,
-                    image_bounds,
-                    Default::default(),
-                    rendered.image.clone(),
-                    0,
-                    false,
-                );
-            }
-            MermaidLayoutState::Fallback => {
-                self.fallback_code.paint(window, cx);
-            }
-        }
+        let aspect = rendered.width / rendered.height;
+        let image = rendered.image.clone();
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .id(self.id)
+                    .debug_selector(|| "mermaid-diagram".into())
+                    .role(gpui::Role::Button)
+                    .aria_label(tr!("mermaid.open_fullscreen"))
+                    .tab_index(0)
+                    .w_full()
+                    .max_w(px(rendered.width.min(560.0 * aspect)))
+                    .aspect_ratio(aspect)
+                    .relative()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .focus_visible(|style| style.border_color(self.accent))
+                    .tooltip(Tooltip::text(tr!("mermaid.open_fullscreen")))
+                    .on_click(move |_, window, cx| {
+                        super::mermaid_viewer::open(rendered.clone(), window, cx);
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        img(image)
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Contain),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -3841,27 +3767,12 @@ fn render_mermaid(source: &str, top_margin: f32, ctx: &Ctx) -> AnyElement {
         .cache
         .is_some_and(|cache| cache.streaming && ordinal >= cache.volatile_from);
 
-    let toggle_state = ctx.cache.map(|cache| cache.mermaid_show_code.clone());
-    let block_layout = ctx.cache.map(|cache| cache.block_layout.clone());
-    let toggle_action = Rc::new(move |window: &mut Window, cx: &mut gpui::App| {
-        if let Some(state) = &toggle_state {
-            let mut map = state.borrow_mut();
-            let current = map.get(&ordinal).copied().unwrap_or(false);
-            map.insert(ordinal, !current);
-        }
-        if let Some(layout) = &block_layout {
-            layout.borrow_mut().clear();
-        }
-        cx.notify(window.current_view());
-    });
-    let click_toggle = toggle_action.clone();
-    let key_toggle = toggle_action;
-
     let toggle_button = div()
         .id(SharedString::from(format!(
             "mermaid-toggle-{}-{}",
             key.row, ordinal
         )))
+        .debug_selector(|| "mermaid-toggle".into())
         .tab_index(0)
         .h(tokens::size::control_sm())
         .px(px(8.0))
@@ -3884,14 +3795,7 @@ fn render_mermaid(source: &str, top_margin: f32, ctx: &Ctx) -> AnyElement {
             "Diagram"
         } else {
             "Source"
-        }))
-        .on_click(move |_, window, cx| click_toggle(window, cx))
-        .on_key_down(move |event: &KeyDownEvent, window, cx| {
-            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                key_toggle(window, cx);
-                cx.stop_propagation();
-            }
-        });
+        }));
 
     let copy_content = flat.text.clone();
     let keyboard_copy_content = copy_content.clone();
@@ -3969,6 +3873,8 @@ fn render_mermaid(source: &str, top_margin: f32, ctx: &Ctx) -> AnyElement {
             .px(px(12.0))
             .py(px(12.0))
             .child(MermaidDiagramElement {
+                id: format!("mermaid-diagram-{}-{ordinal}", key.row).into(),
+                accent: ctx.palette.accent,
                 source: std::sync::Arc::from(flat.text.as_ref()),
                 is_dark: ctx.palette.is_dark,
                 defer_render,
@@ -4018,7 +3924,13 @@ fn render_mermaid(source: &str, top_margin: f32, ctx: &Ctx) -> AnyElement {
                         .text_color(ctx.palette.tertiary)
                         .child(SharedString::from("mermaid")),
                 )
-                .child(toggle_button)
+                .child(MarkdownBlockToggle {
+                    button: toggle_button,
+                    state: ctx.cache.map(|cache| cache.mermaid_show_code.clone()),
+                    layout: ctx.cache.map(|cache| cache.block_layout.clone()),
+                    ordinal,
+                    default_value: false,
+                })
                 .child(copy_button),
         )
         .child(body)
@@ -5668,7 +5580,7 @@ FINDME_DETAILS_BODY
     }
 
     #[gpui::test]
-    fn mermaid_block_renders_natively_off_thread_and_falls_back_on_invalid_syntax(
+    fn mermaid_source_toggle_switches_between_diagram_and_selectable_code(
         cx: &mut TestAppContext,
     ) {
         struct Harness {
@@ -5695,7 +5607,11 @@ FINDME_DETAILS_BODY
 
         let valid = "```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```\n\nAfter diagram.";
         let mut view_state = MarkdownView::new();
-        view_state.set_text(valid, false);
+        let document = format!(
+            "{valid}\n\n<details open>\n<summary>Notes</summary>\n\nDiagram notes.\n\n</details>{}",
+            "\n\nMore text.".repeat(VIRTUALIZE_BLOCK_THRESHOLD)
+        );
+        view_state.set_text(&document, false);
         let (view, cx) = cx.add_window_view(|_, _| Harness {
             markdown: view_state,
             selection: TranscriptSelection::default(),
@@ -5721,6 +5637,39 @@ FINDME_DETAILS_BODY
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(ready, "valid mermaid diagram should rasterize on background worker");
+
+        cx.run_until_parked();
+        let text_visible = |cx: &gpui::VisualTestContext, text: &str| {
+            view.read_with(cx, |view, _| {
+                view.selection
+                    .registry
+                    .borrow()
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.text.as_ref() == text)
+            })
+        };
+        assert!(!text_visible(cx, &diagram_source));
+        let toggle = cx.debug_bounds("mermaid-toggle").unwrap().center();
+        cx.simulate_click(toggle, gpui::Modifiers::none());
+        assert!(text_visible(cx, &diagram_source));
+        cx.simulate_click(toggle, gpui::Modifiers::none());
+        assert!(!text_visible(cx, &diagram_source));
+
+        for (key, expected_source) in [("enter", true), ("space", false)] {
+            cx.simulate_keystrokes(key);
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+            });
+            assert_eq!(text_visible(cx, &diagram_source), expected_source);
+        }
+
+        let details = cx.debug_bounds("markdown-details-toggle").unwrap().center();
+        assert!(text_visible(cx, "Diagram notes."));
+        cx.simulate_click(details, gpui::Modifiers::none());
+        assert!(!text_visible(cx, "Diagram notes."));
+        cx.simulate_click(details, gpui::Modifiers::none());
+        assert!(text_visible(cx, "Diagram notes."));
 
         // Paragraph after the mermaid block keeps its exact block ordinal.
         view.read_with(cx, |view, _| {

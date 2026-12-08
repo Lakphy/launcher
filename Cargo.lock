@@ -3965,6 +3965,7 @@ dependencies = [
  "ratex-types",
  "raw-window-handle",
  "regex",
+ "resvg",
  "ropey",
  "rquickjs",
  "rust-i18n",
@@ -3972,6 +3973,7 @@ dependencies = [
  "serde_json",
  "smol",
  "tar",
+ "ttf-parser",
  "unicode-linebreak",
  "unicode-segmentation",
  "url",
@@ -8163,8 +8165,6 @@ dependencies = [
 [[package]]
 name = "usvg"
 version = "0.46.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e419dff010bb12512b0ae9e3d2f318dfbdf0167fde7eb05465134d4e8756076f"
 dependencies = [
  "base64",
  "data-url",

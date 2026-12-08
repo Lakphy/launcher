@@ -4,6 +4,7 @@ pub mod html;
 mod math;
 pub mod mend;
 mod mermaid;
+mod mermaid_viewer;
 pub mod parser;
 pub mod render;
 pub mod selection;

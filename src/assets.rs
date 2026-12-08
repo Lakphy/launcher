@@ -274,6 +274,11 @@ pub fn mono_font() -> Font {
     face
 }
 
+/// Embedded faces for background renderers with a private font database.
+pub(crate) fn bundled_text_fonts() -> impl Iterator<Item = &'static [u8]> {
+    TEXT_FONTS.iter().chain(CJK_FALLBACK_FONTS).copied()
+}
+
 pub fn register_fonts(cx: &App) -> Result<()> {
     register_fonts_with(cx.text_system())
 }

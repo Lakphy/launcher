@@ -962,6 +962,10 @@ find.toggle_replace: 置換欄の表示を切り替える
 common.dismiss_notification: 通知を閉じる
 common.reveal_in_finder: ファイルマネージャーで表示
 
+mermaid.open_fullscreen: 図を全画面で表示
+mermaid.zoom_in: 拡大
+mermaid.zoom_out: 縮小
+mermaid.fit: ウィンドウに合わせる
 attachments.close_preview: 画像プレビューを閉じる
 attachments.open_preview: "%{name} を開く"
 attachments.preview_unavailable: 画像を表示できません

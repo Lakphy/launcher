@@ -1879,6 +1879,14 @@ common.dismiss_notification:
 common.reveal_in_finder:
   en: Show in File Manager
 
+mermaid.open_fullscreen:
+  en: View diagram in full screen
+mermaid.zoom_in:
+  en: Zoom in
+mermaid.zoom_out:
+  en: Zoom out
+mermaid.fit:
+  en: Fit to window
 attachments.close_preview:
   en: Close image preview
 attachments.open_preview:

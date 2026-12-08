@@ -53,8 +53,11 @@ ratex-parser = "=0.1.14"
 ratex-layout = "=0.1.14"
 ratex-types = "=0.1.14"
 ratex-svg = { version = "=0.1.14", features = ["embed-fonts"] }
-# Native, offline Mermaid diagram layout + SVG generation; rasterized on workers via GPUI SvgRenderer.
+# Native, offline Mermaid layout and rasterization with the bundled fonts.
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+resvg = "0.46"
+ttf-parser = "0.25"
+image = { version = "0.25", default-features = false }
 regex = "1"
 rust-i18n = "4"
 smol = "2"
@@ -206,4 +209,6 @@ opt-level = 2
 # `block` 0.1.6 declares an extern static with an uninhabited type. This fork
 # is the crates.io release plus the future-incompatibility fix only.
 [patch.crates-io]
+# usvg 0.46.0 with opt-in, cluster-preserving fallback for Mermaid labels.
+usvg = { path = "patches/usvg" }
 block = { git = "https://github.com/Dicklesworthstone/rust-block", rev = "b39ae859d1ee8e8cb5eef6a516471f1578d26b96" }
