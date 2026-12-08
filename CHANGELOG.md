@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.3.3]
+
+- Open Mermaid diagrams in a fullscreen viewer and pan or zoom to read dense diagrams.
+- Load long transcripts with estimated heights for offscreen rows to reduce layout work when scrolling through history.
+- Bundle Google Sans, Google Sans Code, Noto Sans SC, and Nerd Font symbols for consistent typography across the web interface and terminal.
+
 ## [0.3.2]
 
 - Complete native GitHub Flavored Markdown (GFM) support: all five GitHub Alerts (`NOTE`, `TIP`, `IMPORTANT`, `WARNING`, `CAUTION`), reference-ordered footnotes, loose task lists, extended autolinks (`www.`, email), GitHub `:shortcode:` emoji expansion, YAML frontmatter tables, heading slugs, fenced `math` and backtick inline math, safe GitHub HTML (`<details>`/`<summary>`, `<kbd>`, `<mark>`, `<sup>`/`<sub>`, `<u>`, `<br>`, `<picture>`, `<div align=...>`, `<dl>`, linked images, badge rows, and theme-targeted image fragments), and expanded code syntax highlighting.
