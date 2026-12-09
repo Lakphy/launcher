@@ -398,7 +398,7 @@ pub fn run() {
 
             window
                 .update(cx, |_, window, cx| {
-                    crate::platform::install_scene_overlay_cursor_fix();
+                    crate::platform::sync_scene_overlay_cursor_rects(window);
                     crate::platform::configure_sidebar_material(
                         window,
                         crate::theme::Theme::current(cx).is_dark,

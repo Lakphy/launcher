@@ -460,10 +460,8 @@ pub fn titlebar_double_click(window: &Window) {
     }
 }
 
-/// Match Cursor's macOS glass window stack without asking GPUI's transparent
-/// Metal target to blend two translucent quads. The semantic tint is a native
-/// view above active Sidebar vibrancy; GPUI paints clear sidebar chrome and one
-/// translucent interaction layer above it.
+/// GPUI clears backgrounds inside its blur view on each layer update. Keep
+/// the shell tint in a sibling between that view and GPUI's Metal content.
 #[cfg(target_os = "macos")]
 pub fn configure_sidebar_material(window: &Window, dark: bool) {
     use objc2::{MainThreadMarker, MainThreadOnly};
@@ -515,12 +513,13 @@ pub fn configure_sidebar_material(window: &Window, dark: bool) {
             return;
         }
 
-        let (r, g, b, alpha) = if dark {
-            (0x16 as f64 / 255.0, 0x16 as f64 / 255.0, 0x18 as f64 / 255.0, 0.68)
+        // Leave about a fifth of the blurred backdrop visible. White needs
+        // slightly more coverage to keep dark windows from graying the shell.
+        let tint = if dark {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.07, 0.07, 0.07, 0.80)
         } else {
-            (0xFA as f64 / 255.0, 0xFA as f64 / 255.0, 0xFA as f64 / 255.0, 0.64)
+            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.82)
         };
-        let tint = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, alpha);
 
         SHELL_TINT_VIEW.with_borrow_mut(|slot| {
             let needs_new_view = slot.as_ref().is_none_or(|tint_view| {
@@ -539,6 +538,8 @@ pub fn configure_sidebar_material(window: &Window, dark: bool) {
                     NSAutoresizingMaskOptions::ViewWidthSizable
                         | NSAutoresizingMaskOptions::ViewHeightSizable,
                 );
+                // Assign the layer first so AppKit hosts our tint layer.
+                tint_view.setLayer(Some(&objc2_quartz_core::CALayer::layer()));
                 tint_view.setWantsLayer(true);
                 content_view.addSubview_positioned_relativeTo(
                     &tint_view,
@@ -598,17 +599,9 @@ pub fn set_window_appearance(window: &Window, dark: Option<bool>) {
 #[cfg(not(target_os = "macos"))]
 pub fn set_window_appearance(_: &Window, _: Option<bool>) {}
 
-/// Patch GPUI's macOS layered-scene `GPUIOverlayView` so tooltips and deferred
-/// overlays never drop the window's cursor style back to the default arrow.
-///
-/// The pinned `waku-webview` GPUI fork adds a full-window `GPUIOverlayView`
-/// subview above `GPUIView` whenever a native `WKWebView` enables layered scene
-/// rendering. `GPUIOverlayView` intercepts `hitTest:` whenever any tooltip or
-/// deferred surface is painted (`overlayInputActive == true`), but it omits
-/// `resetCursorRects` and `set_active_window_cursor_style` only invalidates
-/// `GPUIView`. As a result, hovering any button with a tooltip shows
-/// `pointingHand` for ~500 ms and snaps back to `arrow` the instant the tooltip
-/// appears — and menus/dialogs over the window lose pointer cursors too.
+/// GPUI's pinned macOS backend invalidates cursor rects only on style changes.
+/// AppKit can ask for the same cursor again without a new GPUI hit test. Cover
+/// both the ordinary window and the optional scene overlay above WKWebView.
 #[cfg(target_os = "macos")]
 pub fn install_scene_overlay_cursor_fix() {
     macos_overlay_cursor::install();
@@ -617,8 +610,7 @@ pub fn install_scene_overlay_cursor_fix() {
 #[cfg(not(target_os = "macos"))]
 pub fn install_scene_overlay_cursor_fix() {}
 
-/// Refresh cursor rects on `window`'s `GPUIOverlayView` (if attached) after
-/// enabling the scene overlay.
+/// Run once on window creation and again when the optional overlay is attached.
 #[cfg(target_os = "macos")]
 pub fn sync_scene_overlay_cursor_rects(window: &Window) {
     use objc2::MainThreadMarker;
@@ -640,6 +632,7 @@ pub fn sync_scene_overlay_cursor_rects(window: &Window) {
     unsafe {
         let view = handle.ns_view.cast::<NSView>().as_ref();
         if let Some(native_window) = view.window() {
+            macos_overlay_cursor::track_cursor_updates(view);
             native_window.invalidateCursorRectsForView(view);
         }
     }
@@ -674,14 +667,19 @@ mod macos_overlay_cursor {
 
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
-    use objc2::{ClassType, ffi, sel};
-    use objc2_app_kit::{NSView, NSWindow};
+    use objc2::{AnyThread, ClassType, ffi, msg_send, sel};
+    use objc2_app_kit::{
+        NSCursor, NSEvent, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    };
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     type AddCursorRectFn = unsafe extern "C-unwind" fn(&NSView, Sel, NSRect, *mut AnyObject);
+    type CursorUpdateFn = unsafe extern "C-unwind" fn(&NSView, Sel, &NSEvent);
     type HitTestFn = unsafe extern "C-unwind" fn(&NSView, Sel, NSPoint) -> *mut NSView;
     type InvalidateCursorRectsFn = unsafe extern "C-unwind" fn(&NSWindow, Sel, *mut NSView);
 
+    static CURSOR_KEY: u8 = 0;
+    static VIEW_UPDATES_INSTALLED: OnceLock<bool> = OnceLock::new();
     static INSTALL: Once = Once::new();
     static ORIG_ADD_CURSOR_RECT: OnceLock<AddCursorRectFn> = OnceLock::new();
     static ORIG_OVERLAY_HIT_TEST: OnceLock<HitTestFn> = OnceLock::new();
@@ -696,6 +694,9 @@ mod macos_overlay_cursor {
             let Some(gpui_view_cls) = AnyClass::get(c"GPUIView") else {
                 return;
             };
+            // Install independently of the webview fork's optional overlay.
+            VIEW_UPDATES_INSTALLED.get_or_init(|| install_view_cursor_updates(gpui_view_cls));
+
             let Some(overlay_cls) = AnyClass::get(c"GPUIOverlayView") else {
                 return;
             };
@@ -743,8 +744,7 @@ mod macos_overlay_cursor {
                 let _ = ORIG_OVERLAY_HIT_TEST.set(orig_hit);
 
                 let add_types = ffi::method_getTypeEncoding(nsview_add_method);
-                let add_imp: Imp =
-                    std::mem::transmute(overlay_add_cursor_rect as AddCursorRectFn);
+                let add_imp: Imp = std::mem::transmute(overlay_add_cursor_rect as AddCursorRectFn);
                 let _ = ffi::class_addMethod(
                     overlay_cls as *const AnyClass as *mut AnyClass,
                     add_cursor_sel,
@@ -757,10 +757,8 @@ mod macos_overlay_cursor {
             }
 
             let invalidate_sel = sel!(invalidateCursorRectsForView:);
-            let nswindow_invalidate_method = ffi::class_getInstanceMethod(
-                NSWindow::class() as *const AnyClass,
-                invalidate_sel,
-            );
+            let nswindow_invalidate_method =
+                ffi::class_getInstanceMethod(NSWindow::class() as *const AnyClass, invalidate_sel);
             if !nswindow_invalidate_method.is_null()
                 && let Some(orig_invalidate_imp) =
                     ffi::method_getImplementation(nswindow_invalidate_method)
@@ -787,6 +785,169 @@ mod macos_overlay_cursor {
         });
     }
 
+    fn install_view_cursor_updates(class: &AnyClass) -> bool {
+        // SAFETY: Only add overrides on GPUIView. Preserve NSView's encodings
+        // and leave a future upstream implementation in place.
+        unsafe {
+            let base = NSView::class() as *const AnyClass;
+            let class = std::ptr::from_ref(class).cast_mut();
+            let add = sel!(addCursorRect:cursor:);
+            let update = sel!(cursorUpdate:);
+            let add_method = ffi::class_getInstanceMethod(base, add);
+            let update_method = ffi::class_getInstanceMethod(base, update);
+            if add_method.is_null()
+                || update_method.is_null()
+                || ffi::class_getInstanceMethod(class, add) != add_method
+                || ffi::class_getInstanceMethod(class, update) != update_method
+            {
+                return false;
+            }
+            ffi::class_addMethod(
+                class,
+                add,
+                std::mem::transmute::<AddCursorRectFn, Imp>(view_add_cursor_rect),
+                ffi::method_getTypeEncoding(add_method),
+            )
+            .as_bool()
+                && ffi::class_addMethod(
+                    class,
+                    update,
+                    std::mem::transmute::<CursorUpdateFn, Imp>(view_cursor_update),
+                    ffi::method_getTypeEncoding(update_method),
+                )
+                .as_bool()
+        }
+    }
+
+    pub(super) fn track_cursor_updates(view: &NSView) {
+        use NSTrackingAreaOptions as Options;
+        let options = Options::CursorUpdate | Options::ActiveInKeyWindow | Options::InVisibleRect;
+        if VIEW_UPDATES_INSTALLED.get() != Some(&true)
+            || view.class().name() != c"GPUIView"
+            || view.trackingAreas().iter().any(|area| {
+                area.options().contains(Options::CursorUpdate)
+                    && area
+                        .owner()
+                        .as_deref()
+                        .is_some_and(|owner| std::ptr::eq(owner, view.as_ref()))
+            })
+        {
+            return;
+        }
+        // SAFETY: AppKit holds the owner weakly. The view owns the area, and
+        // InVisibleRect follows resizes without rebuilding it on each frame.
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::default(),
+                options,
+                Some(view),
+                None,
+            )
+        };
+        view.addTrackingArea(&area);
+    }
+
+    fn remember_cursor(owner: &AnyObject, cursor: &NSCursor) {
+        // SAFETY: The association retains the cursor until replacement or
+        // owner destruction. AppKit accesses the view on the main thread.
+        unsafe {
+            ffi::objc_setAssociatedObject(
+                std::ptr::from_ref(owner).cast_mut(),
+                (&raw const CURSOR_KEY).cast(),
+                std::ptr::from_ref(cursor).cast_mut().cast(),
+                ffi::OBJC_ASSOCIATION_RETAIN_NONATOMIC,
+            );
+        }
+    }
+
+    fn remembered_cursor(owner: &AnyObject) -> Option<Retained<NSCursor>> {
+        // SAFETY: Only remember_cursor writes this key. Retain the object
+        // across any reentrant AppKit work performed by NSCursor.set.
+        unsafe {
+            let cursor = ffi::objc_getAssociatedObject(owner, (&raw const CURSOR_KEY).cast());
+            Retained::retain(cursor.cast_mut().cast())
+        }
+    }
+
+    fn cursor_for_hit(view: &AnyObject, hit: &AnyObject) -> Option<Retained<NSCursor>> {
+        if std::ptr::eq(view, hit) || hit.class().name() == c"GPUIOverlayView" {
+            remembered_cursor(view)
+        } else {
+            None
+        }
+    }
+
+    unsafe extern "C-unwind" fn view_add_cursor_rect(
+        this: &NSView,
+        _: Sel,
+        rect: NSRect,
+        cursor: *mut AnyObject,
+    ) {
+        // The pinned GPUIView registers exactly one full-view NSCursor in
+        // resetCursorRects. Remember all styles, including arrow, without
+        // re-entering GPUI's private window lock or duplicating its mapping.
+        // SAFETY: The selector takes an NSCursor. Preserve normal registration.
+        unsafe {
+            if let Some(cursor) = cursor.cast::<NSCursor>().as_ref() {
+                remember_cursor(this, cursor);
+            }
+            let _: () =
+                msg_send![super(this, NSView::class()), addCursorRect: rect, cursor: cursor];
+        }
+    }
+
+    unsafe extern "C-unwind" fn view_cursor_update(this: &NSView, _: Sel, event: &NSEvent) {
+        // Ask AppKit who owns this point now. A visible webview or native
+        // titlebar control must keep its own cursor, even if GPUI last painted
+        // a pointing hand. A capturing overlay forwards input to GPUIView.
+        if let Some(window) = this.window()
+            && window.isKeyWindow()
+            && let Some(content) = window.contentView()
+            && let Some(root) = unsafe { content.superview() }
+            && let Some(hit) =
+                root.hitTest(root.convertPoint_fromView(event.locationInWindow(), None))
+            && let Some(cursor) = cursor_for_hit(this, &hit)
+        {
+            cursor.set();
+        }
+        // Do not call NSView.cursorUpdate: here. Its default implementation
+        // applies the view's full-size cursor rect even when a native child
+        // owns the hit or the window has already lost key status.
+    }
+
+    #[test]
+    fn cursor_updates_reuse_the_latest_style_per_view() {
+        use objc2::runtime::NSObject;
+
+        use objc2_app_kit::NSImage;
+
+        // No NSApplication runs in the test harness, so system cursors such
+        // as arrowCursor can be nil. Use two distinct native objects instead.
+        let make_cursor = || {
+            let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(8., 8.));
+            NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, NSPoint::default())
+        };
+        let first = NSObject::new();
+        let second = NSObject::new();
+        let native_child = NSObject::new();
+        let a = make_cursor();
+        let b = make_cursor();
+        assert!(cursor_for_hit(&first, &first).is_none());
+        remember_cursor(&first, &a);
+        remember_cursor(&second, &b);
+        for _ in 0..2 {
+            assert!(std::ptr::eq(&*cursor_for_hit(&first, &first).unwrap(), &*a));
+            assert!(std::ptr::eq(
+                &*cursor_for_hit(&second, &second).unwrap(),
+                &*b
+            ));
+            assert!(cursor_for_hit(&first, &native_child).is_none());
+        }
+        remember_cursor(&first, &b);
+        assert!(std::ptr::eq(&*cursor_for_hit(&first, &first).unwrap(), &*b));
+    }
+
     unsafe extern "C-unwind" fn overlay_add_cursor_rect(
         this: &NSView,
         cmd: Sel,
@@ -796,8 +957,8 @@ mod macos_overlay_cursor {
         let Some(orig_add) = ORIG_ADD_CURSOR_RECT.get() else {
             return;
         };
-        let overlay_active = ORIG_OVERLAY_HIT_TEST.get().is_some_and(|hit_test| {
-            unsafe { !hit_test(this, sel!(hitTest:), NSPoint::new(0.0, 0.0)).is_null() }
+        let overlay_active = ORIG_OVERLAY_HIT_TEST.get().is_some_and(|hit_test| unsafe {
+            !hit_test(this, sel!(hitTest:), NSPoint::new(0.0, 0.0)).is_null()
         });
         if overlay_active {
             unsafe { orig_add(this, cmd, rect, cursor) };
@@ -1028,7 +1189,8 @@ mod macos_tests {
         let overlay_view =
             AnyClass::get(c"GPUIOverlayView").expect("GPUIOverlayView should be registered");
         let gpui_window = AnyClass::get(c"GPUIWindow").expect("GPUIWindow should be registered");
-        let imp_addr = |method| unsafe { ffi::method_getImplementation(method).map(|f| f as usize) };
+        let imp_addr =
+            |method| unsafe { ffi::method_getImplementation(method).map(|f| f as usize) };
 
         unsafe {
             let gpui_reset =
@@ -1048,6 +1210,15 @@ mod macos_tests {
                 NSView::class() as *const AnyClass,
                 sel!(addCursorRect:cursor:),
             );
+            for selector in [sel!(addCursorRect:cursor:), sel!(cursorUpdate:)] {
+                let base = ffi::class_getInstanceMethod(NSView::class(), selector);
+                let view = ffi::class_getInstanceMethod(gpui_view, selector);
+                assert_ne!(
+                    imp_addr(view),
+                    imp_addr(base),
+                    "GPUIView must handle {selector}"
+                );
+            }
             let overlay_add = ffi::class_getInstanceMethod(
                 overlay_view as *const AnyClass,
                 sel!(addCursorRect:cursor:),

@@ -333,9 +333,6 @@ pub(super) fn format_time_ago(seconds: u64) -> String {
 /// One row of the virtualized sidebar session history.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SidebarRow {
-    /// Label above project groups. Not a control: it only names the history
-    /// and hosts the sidebar actions on its right.
-    HistoryLabel,
     /// Group header. Updated grouping puts the sidebar actions on the first
     /// header; project grouping puts them on the history label.
     Header(SidebarGroup),
@@ -354,9 +351,7 @@ fn sidebar_session_row_index(rows: &[SidebarRow], session_id: Uuid) -> Option<us
 
 fn sidebar_row_height(row: SidebarRow) -> Pixels {
     px(match row {
-        SidebarRow::HistoryLabel | SidebarRow::Header(_) => {
-            SIDEBAR_GROUP_HEADER_HEIGHT + SIDEBAR_GROUP_HEADER_BOTTOM_GAP
-        }
+        SidebarRow::Header(_) => SIDEBAR_GROUP_HEADER_HEIGHT + SIDEBAR_GROUP_HEADER_BOTTOM_GAP,
         SidebarRow::Session(_) => SIDEBAR_SESSION_ROW_HEIGHT,
         SidebarRow::ShowMore(_) => SIDEBAR_SHOW_MORE_ROW_HEIGHT,
         SidebarRow::GroupSpacer => SIDEBAR_GROUP_SPACER_HEIGHT,
@@ -539,7 +534,9 @@ impl Launcher {
     fn render_sidebar_history_label(&self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
         div()
+            .flex_none()
             .w_full()
+            .px(px(sidebar_ui::PADDING_X))
             .pb(px(SIDEBAR_GROUP_HEADER_BOTTOM_GAP))
             .child(
                 session_group_header(&theme)
@@ -835,11 +832,7 @@ impl Launcher {
             )
     }
 
-    pub(super) fn render_sidebar_body(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    pub(super) fn render_sidebar_body(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
         self.ensure_sidebar_branch_labels(cx);
 
@@ -871,7 +864,7 @@ impl Launcher {
             self.sidebar_list_state.scroll_px_offset_for_scrollbar().y < px(-0.5);
         let entity = cx.entity().downgrade();
 
-        sidebar_ui::scroll_body(
+        let history = sidebar_ui::scroll_body(
             "sidebar-scroll",
             history_scrolled,
             div().px(px(sidebar_ui::PADDING_X)).size_full().child(
@@ -890,7 +883,19 @@ impl Launcher {
             ),
             scrollbar::vertical(&self.sidebar_list_state, &self.sidebar_scrollbar),
             &theme,
-        )
+        );
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .when(
+                self.state.sidebar_grouping == SidebarGrouping::Project,
+                |body| body.child(self.render_sidebar_history_label(cx)),
+            )
+            .child(history)
     }
 
     /// Keep a newly selected task visible without disturbing the sidebar when
@@ -1014,9 +1019,14 @@ impl Launcher {
                         false,
                     );
                 }
+                // Keep the actions available even without a first date group.
+                if rows.is_empty() {
+                    rows.push(SidebarRow::Header(SidebarGroup::Updated(
+                        SessionDateGroup::Today,
+                    )));
+                }
             }
             SidebarGrouping::Project => {
-                rows.push(SidebarRow::HistoryLabel);
                 let recent_cutoff = now.saturating_sub(SIDEBAR_PROJECT_RECENT_WINDOW_SECONDS);
                 let session_timestamps = sorted_sessions
                     .iter()
@@ -1056,15 +1066,6 @@ impl Launcher {
                 }
             }
         }
-        if rows.len() == 1 {
-            // Updated grouping with no sessions still needs a header so the
-            // sidebar actions stay on screen. Project grouping already
-            // inserted the history label, which carries those actions.
-            debug_assert_eq!(self.state.sidebar_grouping, SidebarGrouping::Updated);
-            rows.push(SidebarRow::Header(SidebarGroup::Updated(
-                SessionDateGroup::Today,
-            )));
-        }
         rows
     }
 
@@ -1103,7 +1104,6 @@ impl Launcher {
             return div().into_any_element();
         };
         match *row {
-            SidebarRow::HistoryLabel => self.render_sidebar_history_label(cx).into_any_element(),
             SidebarRow::Header(group) => {
                 let has_expanded_children = rows.get(index + 1).is_some_and(|row| {
                     matches!(row, SidebarRow::Session(_) | SidebarRow::ShowMore(_))
