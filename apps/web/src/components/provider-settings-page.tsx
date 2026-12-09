@@ -36,6 +36,7 @@ import {
   upsertProviderSkill,
 } from '@/lib/daemon-api'
 import { useDaemon } from '@/lib/daemon-context'
+import { useRuntime } from '@/lib/runtime-context'
 import { useI18n } from '@/lib/i18n'
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
 import { LauncherIcon, ProviderIcon, providerMeta, type LauncherIconName } from './launcher-icon'
@@ -476,6 +477,7 @@ export function ProviderSettingsPage({
 }) {
   const { t } = useI18n()
   const { client, config } = useDaemon()
+  const { restartProvider, restartingProviders } = useRuntime()
   const queryClient = useQueryClient()
   const meta = providerMeta(provider)
 
@@ -516,7 +518,9 @@ export function ProviderSettingsPage({
   const binaryDraft = binaryState?.key === binaryKey ? binaryState.value : savedBinary
   const setBinaryDraft = (value: string) => setBinaryState({ key: binaryKey, value })
 
-  const [busyAction, setBusyAction] = useState(false)
+  const [actionPending, setBusyAction] = useState(false)
+  const restarting = restartingProviders.has(provider)
+  const busyAction = actionPending || restarting
   const [searchFilter, setSearchFilter] = useState('')
   const [confirmDeleteSkill, setConfirmDeleteSkill] = useState<string | null>(null)
   const [confirmDeleteMcp, setConfirmDeleteMcp] = useState<string | null>(null)
@@ -1060,7 +1064,7 @@ export function ProviderSettingsPage({
                         {probe?.path ?? providerCommand(provider)}
                       </span>
                     </div>
-                    <div style={{ display: 'inline-flex', gap: 6, flexShrink: 0 }}>
+                    <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
                       <Button
                         variant="secondary"
                         size="sm"
@@ -1070,6 +1074,16 @@ export function ProviderSettingsPage({
                         <LauncherIcon name="rotateCw" size="xs" spin={probeQuery.isFetching} />
                         <span>{t('actions.refresh')}</span>
                       </Button>
+                      {probe?.path ? (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={busyAction}
+                          onClick={() => void restartProvider(provider)}
+                        >
+                          {t(restarting ? 'models.restarting' : 'models.restart')}
+                        </Button>
+                      ) : null}
                       {probe?.path ? (
                         <Button
                           variant="secondary"

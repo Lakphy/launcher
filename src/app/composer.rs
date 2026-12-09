@@ -91,6 +91,20 @@ pub(super) fn sent_composer_prompts(session: Option<&AgentSession>) -> Vec<Strin
     prompts
 }
 
+fn queued_message_preview(message: &QueuedMessage) -> SharedString {
+    let visible = message.visible_content();
+    if !visible.trim().is_empty() {
+        return single_line_label(visible).into();
+    }
+    message
+        .attachments
+        .iter()
+        .map(|attachment| single_line_label(&attachment.name))
+        .collect::<Vec<_>>()
+        .join(", ")
+        .into()
+}
+
 fn push_sent_prompt(prompts: &mut Vec<String>, text: &str) {
     if !text.trim().is_empty() {
         prompts.push(text.to_owned());
@@ -209,7 +223,7 @@ impl Launcher {
                     .p(tokens::space::md())
                     .rounded(tokens::radius::lg())
                     .border_1()
-                    .border_color(theme.border_strong)
+                    .border_color(theme.warning_border())
                     .bg(theme.raised)
                     .child(
                         div()
@@ -597,7 +611,7 @@ impl Launcher {
                 .p(px(14.0))
                 .rounded(tokens::radius::lg())
                 .border_1()
-                .border_color(theme.warning.opacity(0.45))
+                .border_color(theme.warning_border())
                 .bg(theme.raised)
                 .child(
                     div()
@@ -950,6 +964,9 @@ impl Launcher {
         let session = self.selected_session();
         let provider = session.map(|session| session.provider).unwrap_or_default();
         let selected_model = session.and_then(|session| self.catalog_model_id_for_session(session));
+        let selected_sub_provider = session
+            .and_then(|session| self.model_metadata_for_session(session))
+            .and_then(|model| model.sub_provider.clone());
         let selected_model_name = self.model_display_name(provider, selected_model);
         let locked_provider = session
             .filter(|session| !session.messages.is_empty())
@@ -963,10 +980,14 @@ impl Launcher {
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .child(provider_mark(
+                .child(model_brand_mark(
                     provider,
-                    10.5,
-                    provider_color(&theme, provider).opacity(0.9),
+                    selected_model,
+                    Some(&selected_model_name),
+                    selected_sub_provider.as_deref(),
+                    12.0,
+                    0.95,
+                    &theme,
                 ))
                 .child(
                     div()
@@ -1121,7 +1142,15 @@ impl Launcher {
                 .label(tr!("models.no_providers"))
         } else {
             MenuChip::new("composer-provider-model")
-                .provider(provider, provider_color(&theme, provider).opacity(0.9))
+                .leading(model_brand_mark(
+                    provider,
+                    selected_model.as_deref(),
+                    Some(&selected_model_name),
+                    selected_sub_provider.as_deref(),
+                    tokens::size::ICON_SM,
+                    0.95,
+                    &theme,
+                ))
                 .label(selected_model_name)
         };
 
@@ -1231,14 +1260,11 @@ impl Launcher {
                                     },
                                 )
                             })
-                            .child(provider_mark(
+                            .child(provider_brand_mark(
                                 kind,
                                 18.0,
-                                provider_color(&theme, kind).opacity(if selected {
-                                    1.0
-                                } else {
-                                    0.82
-                                }),
+                                if selected { 1.0 } else { 0.85 },
+                                &theme,
                             )),
                     );
                 }
@@ -1361,9 +1387,15 @@ impl Launcher {
                             })
                             .hover(|element| element.bg(theme.overlay))
                             .active(|element| element.opacity(0.85))
-                            .when(action_provider.is_none(), |row| {
-                                row.child(provider_mark(kind, 14.0, provider_color(&theme, kind)))
-                            })
+                            .child(model_brand_mark(
+                                kind,
+                                Some(&model.id),
+                                Some(&model.name),
+                                model.sub_provider.as_deref(),
+                                14.0,
+                                1.0,
+                                &theme,
+                            ))
                             .child(
                                 div()
                                     .min_w_0()
@@ -1460,12 +1492,18 @@ impl Launcher {
                     weak.update(cx, |this, cx| this.model_picker_footer(kind, &theme, cx))
                         .ok()
                 });
+                let restart_weak = weak.clone();
                 let update_weak = weak.clone();
                 let refresh_weak = weak.clone();
                 div()
                     .when_some(action_provider, |panel, kind| {
                         panel
                             .key_context("ProviderModelPicker")
+                            .on_action(move |_: &crate::ui::menu::RestartPickerProvider, _, cx| {
+                                let _ = restart_weak.update(cx, |this, cx| {
+                                    this.run_provider_action(kind, ProviderAction::Restart, cx)
+                                });
+                            })
                             .on_action(move |_: &crate::ui::menu::UpdatePickerClient, _, cx| {
                                 let _ = update_weak.update(cx, |this, cx| {
                                     this.run_provider_action(kind, ProviderAction::UpdateClient, cx)
@@ -1568,7 +1606,7 @@ impl Launcher {
             .py(px(6.0))
             .border_t_1()
             .border_color(theme.border)
-            .child(provider_mark(kind, 14.0, provider_color(theme, kind)))
+            .child(provider_brand_mark(kind, 14.0, 1.0, theme))
             .child(
                 div()
                     .min_w_0()
@@ -1587,6 +1625,7 @@ impl Launcher {
                     .text_color(theme.text_tertiary)
                     .child(version),
             )
+            .child(self.model_picker_action_button(kind, ProviderAction::Restart, theme, cx))
             .child(self.model_picker_action_button(kind, ProviderAction::UpdateClient, theme, cx))
     }
 
@@ -1599,6 +1638,20 @@ impl Launcher {
     ) -> Stateful<Div> {
         let pending = self.provider_actions.get(&kind) == Some(&action);
         let (id, glyph, label, shortcut) = match action {
+            ProviderAction::Restart => (
+                "model-picker-restart-provider",
+                "icons/power.svg",
+                if pending {
+                    tr!("models.restarting")
+                } else {
+                    tr!("models.restart")
+                },
+                if cfg!(target_os = "macos") {
+                    "⌘⇧R"
+                } else {
+                    "Ctrl+Shift+R"
+                },
+            ),
             ProviderAction::UpdateClient => (
                 "model-picker-update-client",
                 "icons/download.svg",
@@ -2479,7 +2532,7 @@ impl Launcher {
                     return;
                 }
                 if self.commit_operation.is_some() {
-                    self.show_toast(tr!("commands.commit_in_progress"));
+                    self.show_warning_toast(tr!("commands.commit_in_progress"));
                     cx.notify();
                     return;
                 }
@@ -2509,7 +2562,7 @@ impl Launcher {
                     .filter(|handle| handle.has_trigger_bounds());
                 let Some(handle) = handle else {
                     drop(menus);
-                    self.show_toast(tr!("commands.branch_unavailable"));
+                    self.show_warning_toast(tr!("commands.branch_unavailable"));
                     cx.notify();
                     return;
                 };
@@ -2697,7 +2750,7 @@ impl Launcher {
         self.composer.update(cx, |input, cx| input.clear(cx));
         let Some(next_tier) = next_tier else {
             self.emit_slash_command_event("fast", true);
-            self.show_toast(tr!("commands.fast_unavailable"));
+            self.show_warning_toast(tr!("commands.fast_unavailable"));
             cx.notify();
             return true;
         };
@@ -2741,7 +2794,7 @@ impl Launcher {
                 let Some(current) = self.selected_session().map(|session| session.runtime_mode)
                 else {
                     self.emit_slash_command_event("mode", true);
-                    self.show_toast(tr!("commands.no_active_session"));
+                    self.show_warning_toast(tr!("commands.no_active_session"));
                     cx.notify();
                     return true;
                 };
@@ -2757,7 +2810,7 @@ impl Launcher {
                         Some(mode) => mode,
                         None => {
                             self.emit_slash_command_event("mode", true);
-                            self.show_toast(tr!("commands.invalid_mode", value = raw));
+                            self.show_warning_toast(tr!("commands.invalid_mode", value = raw));
                             cx.notify();
                             return true;
                         }
@@ -2778,13 +2831,13 @@ impl Launcher {
                     Some((model.reasoning_efforts.clone(), current))
                 }) else {
                     self.emit_slash_command_event("effort", true);
-                    self.show_toast(tr!("commands.effort_unavailable"));
+                    self.show_warning_toast(tr!("commands.effort_unavailable"));
                     cx.notify();
                     return true;
                 };
                 if efforts.is_empty() {
                     self.emit_slash_command_event("effort", true);
-                    self.show_toast(tr!("commands.effort_unavailable"));
+                    self.show_warning_toast(tr!("commands.effort_unavailable"));
                     cx.notify();
                     return true;
                 }
@@ -2805,7 +2858,7 @@ impl Launcher {
                                 .collect::<Vec<_>>()
                                 .join(", ");
                             self.emit_slash_command_event("effort", true);
-                            self.show_toast(tr!(
+                            self.show_warning_toast(tr!(
                                 "commands.invalid_effort",
                                 value = raw,
                                 options = valid
@@ -2834,7 +2887,7 @@ impl Launcher {
                     self.fork_session_from_response(session_id, turn_count, cx);
                 } else {
                     self.emit_slash_command_event("fork", true);
-                    self.show_toast(tr!("commands.nothing_to_fork"));
+                    self.show_warning_toast(tr!("commands.nothing_to_fork"));
                     cx.notify();
                 }
             }
@@ -2845,7 +2898,7 @@ impl Launcher {
                         Some(count) => count,
                         None => {
                             self.emit_slash_command_event("rewind", true);
-                            self.show_toast(tr!("commands.invalid_rewind", value = raw));
+                            self.show_warning_toast(tr!("commands.invalid_rewind", value = raw));
                             cx.notify();
                             return true;
                         }
@@ -2887,7 +2940,7 @@ impl Launcher {
                     self.pending_window_command = Some(PendingWindowCommand::BeginRewind(action));
                 } else {
                     self.emit_slash_command_event("rewind", true);
-                    self.show_toast(tr!("commands.nothing_to_rewind"));
+                    self.show_warning_toast(tr!("commands.nothing_to_rewind"));
                 }
                 cx.notify();
             }
@@ -2895,13 +2948,13 @@ impl Launcher {
                 let title = title.trim();
                 if title.is_empty() {
                     self.emit_slash_command_event("rename", true);
-                    self.show_toast(tr!("commands.rename_usage"));
+                    self.show_warning_toast(tr!("commands.rename_usage"));
                     cx.notify();
                     return true;
                 }
                 let Some(session_id) = self.state.selected_session else {
                     self.emit_slash_command_event("rename", true);
-                    self.show_toast(tr!("commands.no_active_session"));
+                    self.show_warning_toast(tr!("commands.no_active_session"));
                     cx.notify();
                     return true;
                 };
@@ -2910,7 +2963,7 @@ impl Launcher {
                     self.show_success_toast(tr!("commands.renamed", title = title));
                 } else {
                     self.emit_slash_command_event("rename", true);
-                    self.show_toast(tr!("commands.rename_unchanged"));
+                    self.show_default_toast(tr!("commands.rename_unchanged"));
                 }
                 cx.notify();
             }
@@ -3185,24 +3238,26 @@ impl Launcher {
     pub(super) fn render_queued_messages(&self, cx: &mut Context<Self>) -> Option<Div> {
         let session_id = self.state.selected_session?;
         let session = self.selected_session()?;
-        if session.queued_messages.is_empty() {
+        let queue = &session.queued_messages;
+        let mut previews = self.queued_previews.borrow_mut();
+        if queue.is_empty() {
+            previews.clear();
             return None;
+        }
+        if previews
+            .iter()
+            .map(|(id, _)| *id)
+            .ne(queue.iter().map(|message| message.id))
+        {
+            *previews = queue
+                .iter()
+                .map(|message| (message.id, queued_message_preview(message)))
+                .collect();
         }
         let theme = Theme::current(cx);
         let steerable = self.session_can_steer(session);
         let mut list = div().flex().flex_col().p(tokens::space::xs()).gap(px(2.0));
-        for message in &session.queued_messages {
-            let message_id = message.id;
-            let content = if message.visible_content().trim().is_empty() {
-                message
-                    .attachments
-                    .iter()
-                    .map(|attachment| attachment.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            } else {
-                message.visible_content().to_owned()
-            };
+        for &(message_id, ref content) in previews.iter() {
             let steer_control = steerable.then(|| {
                 button(
                     SharedString::from(format!("queued-message-steer-{message_id}")),
@@ -3279,7 +3334,7 @@ impl Launcher {
                             .truncate()
                             .text_size(tokens::font::subhead())
                             .text_color(theme.text)
-                            .child(SharedString::from(content)),
+                            .child(content.clone()),
                     )
                     .child(
                         div()
@@ -3515,7 +3570,11 @@ impl Launcher {
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .bg(theme.overlay_strong)
+                                        .bg(if escape_stop_armed {
+                                            theme.danger_soft
+                                        } else {
+                                            theme.overlay_strong
+                                        })
                                         .hover(|element| element.bg(theme.danger_soft))
                                         .active(|element| element.opacity(0.8))
                                         .when(escape_stop_armed, |element| {
@@ -3523,7 +3582,7 @@ impl Launcher {
                                                 div()
                                                     .text_size(tokens::font::caption())
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme.text)
+                                                    .text_color(theme.danger)
                                                     .child("Esc"),
                                             )
                                         })
@@ -4635,8 +4694,43 @@ pub(super) fn visible_picker_models(
 #[cfg(test)]
 mod tests {
     use super::super::{AgentSession, Message, MessageRole, ProviderKind, QueuedMessage};
-    use super::sent_composer_prompts;
+    use super::{queued_message_preview, sent_composer_prompts};
     use uuid::Uuid;
+
+    #[test]
+    fn queued_message_preview_flattens_only_the_visible_label() {
+        let text = "第一行\r\n\n  第二行\t第三行\u{2028}末尾";
+        let message = QueuedMessage::with_presentation(
+            "provider prompt @file",
+            Some(text.into()),
+            Vec::new(),
+        );
+        assert_eq!(
+            queued_message_preview(&message).as_ref(),
+            "第一行 第二行 第三行 末尾"
+        );
+        assert_eq!(message.visible_content(), text);
+        assert_eq!(message.content, "provider prompt @file");
+
+        let plain = QueuedMessage::new("one\ntwo");
+        assert_eq!(queued_message_preview(&plain).as_ref(), "one two");
+        assert_eq!(plain.content, "one\ntwo");
+    }
+
+    #[test]
+    fn queued_message_preview_flattens_attachment_names_when_text_is_blank() {
+        let attachment = super::MessageAttachment {
+            path: "file".into(),
+            mention: "@file".into(),
+            name: "some\nfile.txt".into(),
+            is_dir: false,
+            is_image: false,
+            blob_reference: None,
+        };
+        let message =
+            QueuedMessage::with_presentation("@file", Some("\n ".into()), vec![attachment]);
+        assert_eq!(queued_message_preview(&message).as_ref(), "some file.txt");
+    }
 
     #[test]
     fn sent_prompts_follow_user_messages_then_the_queue() {

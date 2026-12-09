@@ -402,11 +402,7 @@ impl Launcher {
         for (index, agent) in self.enabled_quota_tabs() {
             let selected = agent == provider;
             let no_data = self.quota_page.has_observations.get(&agent) == Some(&false);
-            let mark_color = if no_data {
-                theme.text_tertiary
-            } else {
-                provider_color(&theme, agent)
-            };
+            let mark_opacity = if no_data { 0.45 } else { 1.0 };
             tabs = tabs.child(
                 div()
                     .id(("quota-agent", index))
@@ -444,7 +440,7 @@ impl Launcher {
                     })
                     .active(|el| el.bg(theme.overlay_strong))
                     .focus_visible(|el| el.border_color(theme.accent))
-                    .child(provider_mark(agent, 15., mark_color))
+                    .child(provider_brand_mark(agent, 15., mark_opacity, &theme))
                     .child(agent.short_name())
                     .when(no_data, |el| el.child("–"))
                     .on_click(cx.listener(move |this, _, window, cx| {

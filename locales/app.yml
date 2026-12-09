@@ -970,6 +970,20 @@ common.default:
 composer.no_providers:
   en: Install or switch on a provider to send
 
+models.restart:
+  en: "Restart"
+models.restarting:
+  en: "Restarting…"
+models.restarted:
+  en: "%{provider} restarted"
+models.restart_idle:
+  en: "%{provider} has no running sessions. New sessions will use the latest configuration."
+models.restart_busy:
+  en: "Wait for %{provider} tasks and background work to finish or stop them before restarting."
+models.restart_changed:
+  en: "Session settings changed during the restart. Try again."
+models.restart_failed:
+  en: "Could not restart %{provider}. %{error}"
 models.update_client:
   en: "Update client"
 models.updating_client:

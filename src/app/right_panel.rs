@@ -367,8 +367,8 @@ pub(super) fn render_diff_code_row(
     style: DiffRowStyle,
     theme: &Theme,
 ) -> AnyElement {
-    let semantic_body_opacity = if theme.is_dark { 0.20 } else { 0.12 };
-    let semantic_gutter_opacity = if theme.is_dark { 0.15 } else { 0.09 };
+    let semantic_body_opacity = if theme.is_dark { 0.14 } else { 0.09 };
+    let semantic_gutter_opacity = if theme.is_dark { 0.10 } else { 0.06 };
     let (marker, body_background, gutter_background, edge, number_color) = match &line.kind {
         crate::review_diff::LineKind::Addition => (
             "+",

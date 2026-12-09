@@ -118,6 +118,26 @@ pub(super) fn session_has_active_provider_turn(session: &AgentSession) -> bool {
             .is_some_and(|turn| turn.status == TurnStatus::Running && turn.provider_turn_started)
 }
 
+/// None means that restarting would interrupt work. An empty batch means
+/// the CLI was probed but there is no resident session to replace.
+fn provider_restart_targets(
+    sessions: &[AgentSession],
+    provider: ProviderKind,
+    attached: impl Fn(Uuid) -> bool,
+    in_use: impl Fn(Uuid) -> bool,
+) -> Option<Vec<&AgentSession>> {
+    let mut targets = Vec::new();
+    for session in sessions.iter().filter(|s| s.provider == provider) {
+        if session.is_busy() || session.active_turn_id().is_some() || in_use(session.id) {
+            return None;
+        }
+        if attached(session.id) {
+            targets.push(session);
+        }
+    }
+    Some(targets)
+}
+
 /// Merge the daemon's list-only session projection into the desktop catalog.
 ///
 /// Existing rows may already contain a hydrated transcript, so only list
@@ -1178,7 +1198,12 @@ impl Launcher {
         snapshot: RemoteTaskStateSnapshot,
         cx: &mut Context<Self>,
     ) {
-        let runtime_ids = self.runtimes.keys().copied().collect::<HashSet<_>>();
+        let runtime_ids = self
+            .runtimes
+            .keys()
+            .chain(&self.promptless_runtime_starts)
+            .copied()
+            .collect::<HashSet<_>>();
         let removed = merge_remote_session_catalog(
             &mut self.state.sessions,
             snapshot.sessions,
@@ -1254,6 +1279,7 @@ impl Launcher {
 
     pub(super) fn start_runtime_attachment(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
         if self.runtimes.contains_key(&session_id)
+            || self.promptless_runtime_starts.contains(&session_id)
             || !self.runtime_attach_pending.insert(session_id)
         {
             return;
@@ -1537,7 +1563,7 @@ impl Launcher {
                 .provider_model_discoveries_pending
                 .contains_key(&provider)
             && match action {
-                ProviderAction::UpdateClient => {
+                ProviderAction::Restart | ProviderAction::UpdateClient => {
                     !self.provider_version_probes_pending.contains(&provider)
                 }
                 ProviderAction::RefreshModels => provider.supports_model_discovery(),
@@ -1561,6 +1587,12 @@ impl Launcher {
         };
         let binary_override = self.state.provider_binary_overrides.get(&provider).cloned();
         let command = match action {
+            ProviderAction::Restart => launcher_client::Command::ProbeProvider {
+                provider,
+                binary_override: binary_override.clone(),
+                discover_models: false,
+                probe_version: true,
+            },
             ProviderAction::UpdateClient => launcher_client::Command::UpdateProviderClient {
                 provider,
                 expected_path: path.clone(),
@@ -1598,6 +1630,20 @@ impl Launcher {
                 }
                 let name = provider.display_name();
                 match (action, result) {
+                    (ProviderAction::Restart, Ok((probe, version))) => {
+                        if probe.path.as_ref() != Some(&path) {
+                            this.refresh_provider_detection(Some(provider));
+                            this.show_toast(tr!("errors.provider_not_found", provider = name));
+                            return;
+                        }
+                        this.provider_versions.insert(provider, version);
+                        this.restart_provider_runtimes(provider, cx);
+                    }
+                    (ProviderAction::Restart, Err(error)) => this.show_toast(tr!(
+                        "models.restart_failed",
+                        provider = name,
+                        error = error.to_string()
+                    )),
                     (ProviderAction::UpdateClient, Ok((probe, version))) => {
                         this.provider_versions.insert(provider, version);
                         if let Some(existing) =
@@ -1643,6 +1689,133 @@ impl Launcher {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Start replaces the daemon runtime for one session and assigns a new
+    /// event stream. Only replace drivers attached here. An unattached driver
+    /// may belong to a different desktop or browser client.
+    fn restart_provider_runtimes(&mut self, provider: ProviderKind, cx: &mut Context<Self>) {
+        let name = provider.display_name();
+        let Some(targets) = provider_restart_targets(
+            &self.state.sessions,
+            provider,
+            |id| self.runtimes.contains_key(&id),
+            |id| {
+                self.session_has_live_background_work(id)
+                    || self.submission_preparations.contains(&id)
+                    || self.response_fork_preparations.contains_key(&id)
+                    || self.promptless_runtime_starts.contains(&id)
+                    || self.runtime_attach_pending.contains(&id)
+            },
+        ) else {
+            self.show_warning_toast(tr!("models.restart_busy", provider = name));
+            return;
+        };
+        // Prepare the whole batch before touching any healthy runtime.
+        let requests = targets
+            .into_iter()
+            .map(|session| {
+                let cwd = self
+                    .workspace_path_for_session(session)
+                    .ok_or_else(|| anyhow::anyhow!(tr!("errors.prepare_task_project_not_found")))?;
+                let request = self.driver_start_request_for_session(session, cwd.to_owned())?;
+                // A stopped turn may have intentionally parked follow-ups.
+                // Only resume the queue if it was empty before the restart.
+                Ok((request, session.queued_messages.is_empty()))
+            })
+            .collect::<anyhow::Result<Vec<_>>>();
+        let requests = match requests {
+            Ok(requests) => requests,
+            Err(error) => {
+                self.show_toast(tr!(
+                    "models.restart_failed",
+                    provider = name,
+                    error = error.to_string()
+                ));
+                return;
+            }
+        };
+        if requests.is_empty() {
+            self.show_success_toast(tr!("models.restart_idle", provider = name));
+            self.refresh_provider_model_discovery(provider);
+            self.ensure_provider_inspection(provider, true, cx);
+            return;
+        }
+        self.provider_actions
+            .insert(provider, ProviderAction::Restart);
+        for (request, _) in &requests {
+            self.promptless_runtime_starts.insert(request.session_id);
+            self.runtimes.remove(&request.session_id);
+        }
+        cx.spawn(async move |this, cx| {
+            let mut failure = None;
+            for (request, resume_queue) in requests {
+                let id = request.session_id;
+                if !this
+                    .read_with(cx, |this, _| this.promptless_runtime_starts.contains(&id))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let options = request.options.clone();
+                let cwd = options.cwd.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { start_driver(request, cwd) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let pending = this.promptless_runtime_starts.remove(&id);
+                    let current = pending
+                        && !this.runtimes.contains_key(&id)
+                        && this
+                            .state
+                            .sessions
+                            .iter()
+                            .find(|s| s.id == id && s.provider == provider)
+                            .and_then(|session| {
+                                let cwd = this.workspace_path_for_session(session)?;
+                                this.driver_start_request_for_session(session, cwd.to_owned())
+                                    .ok()
+                            })
+                            .is_some_and(|request| request.options == options);
+                    match result {
+                        Ok(driver) if current => {
+                            this.install_prepared_driver(id, driver);
+                        }
+                        Ok(driver) => {
+                            driver.handle.close();
+                            if pending {
+                                failure.get_or_insert_with(|| tr!("models.restart_changed"));
+                            }
+                        }
+                        Err(error) => {
+                            failure.get_or_insert_with(|| error.to_string());
+                        }
+                    }
+                    if pending {
+                        if this.pending_goal_operations.contains_key(&id) {
+                            this.start_goal_runtime(id, cx);
+                        }
+                        if resume_queue {
+                            this.drain_queued_message(id, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.provider_actions.remove(&provider);
+                if let Some(error) = failure {
+                    this.show_toast(tr!("models.restart_failed", provider = name, error = error));
+                } else {
+                    this.show_success_toast(tr!("models.restarted", provider = name));
+                }
+                this.refresh_provider_model_discovery(provider);
+                this.ensure_provider_inspection(provider, true, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Ask every installed CLI for its version, one short-lived subprocess per
@@ -2099,6 +2272,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         if self.response_fork_preparations.contains_key(&session_id)
+            || self.promptless_runtime_starts.contains(&session_id)
             || self.submission_preparations.contains(&session_id)
         {
             self.show_toast(tr!("session.response_cannot_fork"));
@@ -2274,7 +2448,7 @@ impl Launcher {
         self.drain_queued_message(session_id, cx);
         match checkpoint_warning {
             Some(error) => {
-                self.show_toast(tr!("session.forked_with_checkpoint_warning", error = error))
+                self.show_warning_toast(tr!("session.forked_with_checkpoint_warning", error = error))
             }
             None => self.show_success_toast(tr!("session.forked_from_response")),
         }
@@ -2354,7 +2528,7 @@ impl Launcher {
                     })
             })
         else {
-            self.show_toast(tr!("session.message_not_editable"));
+            self.show_default_toast(tr!("session.message_not_editable"));
             cx.notify();
             return;
         };
@@ -2440,7 +2614,7 @@ impl Launcher {
         // button path enters here with its own pre-clear content as well.
         let prompt = prompt.trim().to_owned();
         if prompt.is_empty() && edit.attachments.is_empty() {
-            self.show_toast(tr!("session.edited_message_empty"));
+            self.show_warning_toast(tr!("session.edited_message_empty"));
             cx.notify();
             return;
         }
@@ -2489,12 +2663,14 @@ impl Launcher {
             return;
         };
         if self.state.selected_session != Some(session_id) {
-            self.show_toast(tr!("session.select_before_rewind"));
+            self.show_warning_toast(tr!("session.select_before_rewind"));
             cx.notify();
             return;
         }
-        if !matches!(source.status, SessionStatus::Idle | SessionStatus::Failed) {
-            self.show_toast(tr!("session.stop_before_rewind"));
+        if self.promptless_runtime_starts.contains(&session_id)
+            || !matches!(source.status, SessionStatus::Idle | SessionStatus::Failed)
+        {
+            self.show_warning_toast(tr!("session.stop_before_rewind"));
             cx.notify();
             return;
         }
@@ -2638,6 +2814,7 @@ impl Launcher {
             return;
         };
         self.message_edit = None;
+        self.clear_session_unread(session_id);
         self.submission_preparations.insert(session_id);
         self.hide_toast();
         self.remeasure_transcript_message(edited_message_index);
@@ -3035,7 +3212,7 @@ impl Launcher {
     /// no turn begins and nothing lands in the transcript.
     pub(super) fn start_goal_runtime(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
         if self.runtimes.contains_key(&session_id)
-            || self.goal_runtime_starts.contains(&session_id)
+            || self.promptless_runtime_starts.contains(&session_id)
             || self.submission_preparations.contains(&session_id)
         {
             // An installed or installing runtime picks the queue up when the
@@ -3087,7 +3264,7 @@ impl Launcher {
                 _ => None,
             })
             .unwrap_or_else(|| tr!("goal.title"));
-        self.goal_runtime_starts.insert(session_id);
+        self.promptless_runtime_starts.insert(session_id);
         cx.notify();
         let workspace_client = launcher_client::WorkspaceClient::new(self.daemon.client());
         cx.spawn(async move |launcher, cx| {
@@ -3118,7 +3295,7 @@ impl Launcher {
         prepared: anyhow::Result<PreparedSubmission>,
         cx: &mut Context<Self>,
     ) {
-        if !self.goal_runtime_starts.remove(&session_id) {
+        if !self.promptless_runtime_starts.remove(&session_id) {
             return;
         }
         let prepared = match prepared {
@@ -3429,9 +3606,9 @@ impl Launcher {
         if session.is_busy()
             || session.queued_messages.is_empty()
             || self.ending_checkpoint_pending(session_id)
-            // Messages parked behind a goal-initiated provider start stay
+            // Messages parked behind a promptless provider start stay
             // queued until that runtime installs.
-            || self.goal_runtime_starts.contains(&session_id)
+            || self.promptless_runtime_starts.contains(&session_id)
         {
             return;
         }
@@ -3472,10 +3649,8 @@ impl Launcher {
             self.defer_queue_drain(session_id);
             return;
         }
-        // A goal operation is already starting this session's provider.
-        // Queue the message so it lands on that thread — after the goal —
-        // instead of racing a second provider process into existence.
-        if self.goal_runtime_starts.contains(&session_id) {
+        // A goal or restart already owns this session's next runtime.
+        if self.promptless_runtime_starts.contains(&session_id) {
             self.enqueue_follow_up_submission(session_id, submission, cx);
             self.defer_queue_drain(session_id);
             return;
@@ -3543,6 +3718,7 @@ impl Launcher {
         } else {
             None
         };
+        self.clear_session_unread(session_id);
         self.submission_preparations.insert(session_id);
         if selected {
             self.activities_expanded.clear();
@@ -3708,7 +3884,7 @@ impl Launcher {
         // anchor, and the working indicator all landed at accept time. Only
         // preparation's own output surfaces here.
         if selected && let Some(warning) = checkpoint_warning {
-            self.show_toast(warning);
+            self.show_warning_toast(warning);
         }
         let provider = self
             .state
@@ -4103,6 +4279,66 @@ mod response_fork_title_tests {
             next_response_fork_title("Plan (2026)", ["Plan (2026)"]),
             "Plan (2026) (2)"
         );
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    #[test]
+    fn provider_restart_only_targets_attached_sessions_of_the_chosen_provider() {
+        let project = Uuid::new_v4();
+        let mut sessions = [
+            AgentSession::new(project, ProviderKind::Codex),
+            AgentSession::new(project, ProviderKind::Claude),
+            AgentSession::new(project, ProviderKind::Codex),
+            AgentSession::new(project, ProviderKind::Codex),
+        ];
+        sessions[1].status = SessionStatus::Working;
+        sessions[2].status = SessionStatus::Failed;
+        let targets = provider_restart_targets(
+            &sessions,
+            ProviderKind::Codex,
+            |id| id != sessions[3].id,
+            |id| id == sessions[1].id,
+        )
+        .unwrap();
+        assert_eq!(
+            targets.iter().map(|s| s.id).collect::<Vec<_>>(),
+            [sessions[0].id, sessions[2].id]
+        );
+        assert!(
+            provider_restart_targets(&sessions, ProviderKind::Codex, |_| false, |_| false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn provider_restart_rejects_the_whole_batch_when_one_session_is_in_use() {
+        let project = Uuid::new_v4();
+        let provider = ProviderKind::Codex;
+        let mut sessions = [
+            AgentSession::new(project, provider),
+            AgentSession::new(project, provider),
+        ];
+        assert!(
+            provider_restart_targets(&sessions, provider, |_| true, |id| id == sessions[1].id)
+                .is_none()
+        );
+        for status in [
+            SessionStatus::Connecting,
+            SessionStatus::Working,
+            SessionStatus::Waiting,
+            SessionStatus::Background,
+        ] {
+            sessions[1].status = status;
+            assert!(provider_restart_targets(&sessions, provider, |_| true, |_| false).is_none());
+        }
+        sessions[1].begin_turn("pending");
+        sessions[1].status = SessionStatus::Idle;
+        assert!(provider_restart_targets(&sessions, provider, |_| true, |_| false).is_none());
     }
 }
 

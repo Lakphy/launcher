@@ -402,6 +402,35 @@ fn reveal_sidebar_list_row(list: &ListState, rows: &[SidebarRow], index: usize) 
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CollapsedGroupAttention {
+    Failed,
+    Waiting,
+    Unread,
+}
+
+impl CollapsedGroupAttention {
+    fn merge(current: Option<Self>, next: Self) -> Option<Self> {
+        match (current, next) {
+            (Some(Self::Failed), _) | (_, Self::Failed) => Some(Self::Failed),
+            (Some(Self::Waiting), _) | (_, Self::Waiting) => Some(Self::Waiting),
+            _ => Some(Self::Unread),
+        }
+    }
+}
+
+fn session_attention_indicator(
+    status: SessionStatus,
+    unread: bool,
+) -> Option<CollapsedGroupAttention> {
+    match status {
+        SessionStatus::Failed => Some(CollapsedGroupAttention::Failed),
+        SessionStatus::Waiting => Some(CollapsedGroupAttention::Waiting),
+        SessionStatus::Idle if unread => Some(CollapsedGroupAttention::Unread),
+        _ => None,
+    }
+}
+
 impl Launcher {
     // ── Sidebar ────────────────────────────────────────────────────────────
 
@@ -1133,6 +1162,53 @@ impl Launcher {
         }
     }
 
+    fn collapsed_group_attention(&self, group: SidebarGroup) -> Option<CollapsedGroupAttention> {
+        let today = matches!(group, SidebarGroup::Updated(_)).then(|| Local::now().date_naive());
+        let projectless_ids = matches!(group, SidebarGroup::Projectless).then(|| {
+            let root = crate::projectless::workspace_root();
+            self.state
+                .projects
+                .iter()
+                .filter(|project| sidebar_project_is_projectless(project, root.as_deref()))
+                .map(|project| project.id)
+                .collect::<HashSet<_>>()
+        });
+        let mut attention = None;
+        for session in &self.state.sessions {
+            if !session.has_started() {
+                continue;
+            }
+            let in_group = match group {
+                SidebarGroup::Updated(date_group) => {
+                    session_date_group(sidebar_session_timestamp(session), today.unwrap())
+                        == date_group
+                }
+                SidebarGroup::Project(project_id) => session.project_id == project_id,
+                SidebarGroup::Projectless => projectless_ids
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&session.project_id)),
+            };
+            if !in_group {
+                continue;
+            }
+            let selected = self.active_page.is_none()
+                && sidebar_session_selected(
+                    self.state.selected_session,
+                    self.pending_session_activation
+                        .map(|pending| pending.session_id),
+                    session.id,
+                );
+            let unread = !selected && self.is_session_unread(session.id);
+            if let Some(next) = session_attention_indicator(session.status, unread) {
+                attention = CollapsedGroupAttention::merge(attention, next);
+                if attention == Some(CollapsedGroupAttention::Failed) {
+                    break;
+                }
+            }
+        }
+        attention
+    }
+
     fn render_sidebar_group_header(
         &self,
         group: SidebarGroup,
@@ -1233,6 +1309,29 @@ impl Launcher {
                 )
         });
 
+        let collapsed_indicator = collapsed
+            .then(|| self.collapsed_group_attention(group))
+            .flatten()
+            .map(|attention| match attention {
+                CollapsedGroupAttention::Failed => div()
+                    .size(px(12.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(px(6.0)).rounded_full().bg(theme.danger))
+                    .into_any_element(),
+                CollapsedGroupAttention::Waiting => div()
+                    .size(px(12.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(px(6.0)).rounded_full().bg(theme.warning))
+                    .into_any_element(),
+                CollapsedGroupAttention::Unread => breathing_unread_dot(theme.accent),
+            });
+
         let header = session_group_header(&theme)
             .id(SharedString::from(format!(
                 "sidebar-group-toggle-{group_key}"
@@ -1278,6 +1377,9 @@ impl Launcher {
                     )
                     .child(div().flex_1()),
             )
+            .when_some(collapsed_indicator, |element, indicator| {
+                element.child(indicator)
+            })
             .when_some(compose, |element, compose| element.child(compose))
             .when(show_header_actions, |element| {
                 element.child(self.render_sidebar_header_actions(cx))
@@ -1548,6 +1650,8 @@ impl Launcher {
             session.status,
             SessionStatus::Connecting | SessionStatus::Working
         );
+        let unread =
+            session.status == SessionStatus::Idle && !selected && self.is_session_unread(session_id);
         let project = self
             .state
             .projects
@@ -1620,7 +1724,7 @@ impl Launcher {
                 .line_clamp(1)
                 .text_overflow(gpui::TextOverflow::Truncate("...".into()))
                 .text_size(tokens::font::body())
-                .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
+                .when(selected || unread, |el| el.font_weight(FontWeight::MEDIUM))
                 .text_color(theme.text)
                 .child(SharedString::from(localized_session_title(session)))
                 .into_any_element()
@@ -1685,6 +1789,9 @@ impl Launcher {
                             12.0,
                             status_color(&theme, session.status),
                         ))
+                    })
+                    .when(unread, |element| {
+                        element.child(breathing_unread_dot(theme.accent))
                     }),
             )
             .child(
@@ -2247,5 +2354,34 @@ mod tests {
             - offset.offset_in_item;
         assert_eq!(visible_height, px(400.0));
         assert_eq!(sidebar_session_row_index(&rows, Uuid::from_u128(41)), None);
+    }
+
+    #[test]
+    fn collapsed_group_attention_orders_failed_over_waiting_over_unread() {
+        assert_eq!(
+            session_attention_indicator(SessionStatus::Idle, false),
+            None
+        );
+        assert_eq!(
+            session_attention_indicator(SessionStatus::Idle, true),
+            Some(CollapsedGroupAttention::Unread)
+        );
+        assert_eq!(
+            session_attention_indicator(SessionStatus::Waiting, false),
+            Some(CollapsedGroupAttention::Waiting)
+        );
+        assert_eq!(
+            session_attention_indicator(SessionStatus::Failed, true),
+            Some(CollapsedGroupAttention::Failed)
+        );
+
+        let merged = CollapsedGroupAttention::merge(None, CollapsedGroupAttention::Unread);
+        assert_eq!(merged, Some(CollapsedGroupAttention::Unread));
+        let merged = CollapsedGroupAttention::merge(merged, CollapsedGroupAttention::Waiting);
+        assert_eq!(merged, Some(CollapsedGroupAttention::Waiting));
+        let merged = CollapsedGroupAttention::merge(merged, CollapsedGroupAttention::Failed);
+        assert_eq!(merged, Some(CollapsedGroupAttention::Failed));
+        let merged = CollapsedGroupAttention::merge(merged, CollapsedGroupAttention::Unread);
+        assert_eq!(merged, Some(CollapsedGroupAttention::Failed));
     }
 }

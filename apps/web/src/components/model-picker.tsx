@@ -10,6 +10,7 @@ import {
   updateProviderClient,
 } from '@/lib/daemon-api'
 import { useDaemon } from '@/lib/daemon-context'
+import { useRuntime } from '@/lib/runtime-context'
 import {
   isFavoriteModel,
   toggleFavoriteModel,
@@ -189,6 +190,7 @@ export function ModelPicker({
 }) {
   const { t } = useI18n()
   const { client, config } = useDaemon()
+  const { restartProvider, restartingProviders } = useRuntime()
   const queryClient = useQueryClient()
   const [tabState, setTabState] = useState<{ base: ProviderKind; value: 'favorites' | ProviderKind }>({
     base: provider,
@@ -289,6 +291,7 @@ export function ModelPicker({
 
   const activeProvider: ProviderKind = tab === 'favorites' ? provider : tab
   const activeProbe = probes[activeProvider]
+  const restarting = restartingProviders.has(activeProvider)
   const currentModelLabel = useMemo(() => {
     const probe = probes[provider]
     const defaultModel = probe?.models.find((m) => m.is_default)
@@ -434,7 +437,11 @@ export function ModelPicker({
               setHighlightedIdx(0)
             }}
             onKeyDown={(e) => {
-              if (e.key === 'ArrowDown' && rows.length > 0) {
+              if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'r'
+                && activeProbe?.path && tab !== 'favorites' && !isGlobalSearch) {
+                e.preventDefault()
+                if (!refreshing && !updating && !restarting) void restartProvider(activeProvider)
+              } else if (e.key === 'ArrowDown' && rows.length > 0) {
                 e.preventDefault()
                 setHighlightedIdx(nextModelPickerHighlight(activeRowIndex, rows.length, 'next'))
               } else if (e.key === 'ArrowUp' && rows.length > 0) {
@@ -463,6 +470,7 @@ export function ModelPicker({
             icon="rotateCw"
             size="sm"
             spin={refreshing}
+            disabled={restarting || refreshing || updating}
             aria-label={t('actions.refresh')}
             onClick={() => void handleRefresh()}
           />
@@ -532,15 +540,25 @@ export function ModelPicker({
         </div>
 
         <div {...stylex.props(styles.footer)}>
-          <span>
+          <span {...stylex.props(styles.chipText)}>
             {providerMeta(activeProvider).shortName}
             {activeProbe?.version ? ` · v${activeProbe.version}` : ''}
           </span>
+          {activeProbe?.path && tab !== 'favorites' && !isGlobalSearch ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={updating || refreshing || restarting}
+              onClick={() => void restartProvider(activeProvider)}
+            >
+              {t(restarting ? 'models.restarting' : 'models.restart')}
+            </Button>
+          ) : null}
           {activeProbe?.path ? (
             <Button
               variant="ghost"
               size="sm"
-              disabled={updating}
+              disabled={updating || refreshing || restarting}
               onClick={() => void handleUpdateCli()}
             >
               {updating ? <LauncherIcon name="loaderCircle" size="xs" spin /> : null}

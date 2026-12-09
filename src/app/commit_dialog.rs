@@ -121,7 +121,7 @@ impl Launcher {
                 ))
             })
         else {
-            self.show_toast(tr!("commit.no_task"));
+            self.show_warning_toast(tr!("commit.no_task"));
             cx.notify();
             return;
         };

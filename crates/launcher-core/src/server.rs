@@ -256,9 +256,30 @@ impl Hub {
         }
     }
 
-    fn begin_runtime(&self, session_id: Uuid, runtime_id: Uuid) {
+    fn begin_runtime(&self, session_id: Uuid, runtime_id: Uuid, provider_source: Option<u64>) {
         let mut state = self.state.lock();
-        state.active_runtimes.insert(session_id, runtime_id);
+        let previous = state.active_runtimes.insert(session_id, runtime_id);
+        // Once the generation changes, the old driver's eventual exit is
+        // filtered out. Retire its attachment on other clients now so their
+        // next prompt cannot go to a dead runtime. Terminals have no driver.
+        if let (Some(source), Some(previous)) = (provider_source, previous)
+            && previous != runtime_id
+        {
+            let sequence = state
+                .next_sequences
+                .get(&(session_id, previous))
+                .copied()
+                .unwrap_or_default()
+                .saturating_add(1);
+            let exit = ServerMessage::Event(SequencedEvent {
+                session_id,
+                runtime_id: previous,
+                epoch: self.epoch,
+                sequence,
+                event: WireDriverEvent::new("processExited", serde_json::Value::Null),
+            });
+            Self::broadcast(&mut state, &exit, Some(source));
+        }
         state
             .next_sequences
             .retain(|(candidate, _), _| *candidate != session_id);
@@ -1130,7 +1151,9 @@ fn handle_request(
         (cached, false)
     } else {
         if starts_runtime {
-            hub.begin_runtime(session_id, runtime_id);
+            let provider_source = matches!(&request.command, Command::Start { .. })
+                .then_some(source_subscriber_id);
+            hub.begin_runtime(session_id, runtime_id, provider_source);
         }
         let operation = request.command.operation_name();
         let provider = match &request.command {
@@ -2409,6 +2432,75 @@ mod tests {
         assert!(!token_matches("secret", "secret-extra"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn provider_restart_replaces_the_process_and_resumes_the_same_codex_thread() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("launcher-restart-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let binary = root.join("codex");
+        std::fs::write(&binary, include_str!("driver/fixtures/codex_fork.sh")).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let backend = LauncherBackend::new(
+            DaemonSettingsStore::open(root.join("settings.json")).unwrap(),
+            StateStore::daemon(root.join("app.db")),
+        )
+        .unwrap();
+        let hub = Arc::new(Hub::default());
+        let (tx, rx) = unbounded();
+        hub.subscribe(&[], Subscriber::new(tx).0);
+        let session_id = Uuid::new_v4();
+        let request = |runtime_id, command| {
+            backend
+                .handle(
+                    Request {
+                        request_id: Uuid::new_v4(),
+                        session_id,
+                        runtime_id,
+                        command,
+                    },
+                    hub.event_sink(session_id, runtime_id),
+                )
+                .unwrap()
+        };
+        let cursor = json!({"provider": "codex", "threadId": "thread-original"});
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        for id in [first, second] {
+            hub.begin_runtime(session_id, id, Some(1));
+            let options = WireDriverStartOptions {
+                binary: binary.clone(),
+                cwd: root.clone(),
+                provider_cursor: Some(cursor.clone()),
+                ..test_start_options()
+            };
+            assert!(matches!(
+                request(id, Command::Start { options }),
+                ResponsePayload::Started { .. }
+            ));
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let message = rx
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .unwrap();
+                if let ServerMessage::Event(event) = message
+                    && event.runtime_id == id
+                    && event.event.kind == "connected"
+                {
+                    assert_eq!(event.event.payload, cursor);
+                    break;
+                }
+            }
+        }
+        request(first, Command::CloseSession);
+        assert!(matches!(request(Uuid::nil(), Command::AttachSession),
+            ResponsePayload::SessionRuntime { runtime_id: Some(id), .. } if id == second));
+        request(second, Command::CloseSession);
+        drop(backend);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn replaced_runtime_ignores_late_events_from_the_old_generation() {
         let hub = Arc::new(Hub::default());
@@ -2418,7 +2510,7 @@ mod tests {
         let (outgoing, events) = unbounded();
         hub.subscribe(&[], Subscriber::new(outgoing).0);
 
-        hub.begin_runtime(session_id, old_runtime_id);
+        hub.begin_runtime(session_id, old_runtime_id, Some(1));
         let old_sink = hub.event_sink(session_id, old_runtime_id);
         old_sink
             .send(WireDriverEvent::new("old", serde_json::Value::Null))
@@ -2428,7 +2520,20 @@ mod tests {
             ServerMessage::Event(event) if event.runtime_id == old_runtime_id
         ));
 
-        hub.begin_runtime(session_id, new_runtime_id);
+        let (source_tx, source_events) = unbounded();
+        let source = hub.subscribe(&[], Subscriber::new(source_tx).0);
+        // Drain the source's replay before checking the replacement broadcast.
+        assert!(matches!(
+            source_events.try_recv(),
+            Ok(ServerMessage::Event(_))
+        ));
+        hub.begin_runtime(session_id, new_runtime_id, Some(source));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(ServerMessage::Event(event)) if event.runtime_id == old_runtime_id
+                && event.sequence == 2 && event.event.kind == "processExited"
+        ));
+        assert!(source_events.try_recv().is_err());
         old_sink
             .send(WireDriverEvent::new("stale", serde_json::Value::Null))
             .unwrap();
@@ -2450,7 +2555,7 @@ mod tests {
         let hub = Arc::new(Hub::default());
         let session_id = Uuid::new_v4();
         let runtime_id = Uuid::new_v4();
-        hub.begin_runtime(session_id, runtime_id);
+        hub.begin_runtime(session_id, runtime_id, None);
         hub.event_sink(session_id, runtime_id)
             .send(WireDriverEvent::new("new-daemon", serde_json::Value::Null))
             .unwrap();
@@ -2482,7 +2587,7 @@ mod tests {
         let (outgoing, events) = bounded(1);
         let (subscriber, kicked) = Subscriber::new(outgoing);
         hub.subscribe(&[], subscriber);
-        hub.begin_runtime(session_id, runtime_id);
+        hub.begin_runtime(session_id, runtime_id, None);
         let sink = hub.event_sink(session_id, runtime_id);
 
         sink.send(WireDriverEvent::new("one", serde_json::Value::Null))

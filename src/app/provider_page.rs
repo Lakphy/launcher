@@ -711,16 +711,17 @@ impl Launcher {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(provider_mark(
+                            .child(provider_brand_mark(
                                 provider,
                                 18.0,
-                                provider_color(theme, provider).opacity(if !installed {
+                                if !installed {
                                     0.4
                                 } else if disabled {
                                     0.6
                                 } else {
                                     1.0
-                                }),
+                                },
+                                theme,
                             )),
                     )
                     .child(
@@ -1203,6 +1204,43 @@ impl Launcher {
             })
         });
 
+        let can_restart = self.provider_action_available(provider, ProviderAction::Restart);
+        let restarting = self.provider_actions.get(&provider) == Some(&ProviderAction::Restart);
+        let restart_id = format!("provider-restart-{}", provider.id());
+        let restart_btn = button(
+            SharedString::from(restart_id.clone()),
+            ButtonVariant::Secondary,
+            ButtonSize::Md,
+            !can_restart,
+            theme,
+        )
+        .track_focus(&self.transcript_control_focus(restart_id, cx))
+        .tab_stop(can_restart)
+        .child(if restarting {
+            motion::spin_slow(icon(
+                "icons/loader-circle.svg",
+                tokens::size::ICON_SM,
+                theme.text_secondary,
+            ))
+        } else {
+            icon(
+                "icons/power.svg",
+                tokens::size::ICON_SM,
+                theme.text_secondary,
+            )
+            .into_any_element()
+        })
+        .child(if restarting {
+            tr!("models.restarting")
+        } else {
+            tr!("models.restart")
+        })
+        .when(can_restart, |el| {
+            el.on_activation(cx, move |this, _, cx| {
+                this.run_provider_action(provider, ProviderAction::Restart, cx);
+            })
+        });
+
         let update_btn = button(
             SharedString::from(format!("provider-update-{}", provider.id())),
             ButtonVariant::Secondary,
@@ -1248,12 +1286,13 @@ impl Launcher {
                 div()
                     .flex()
                     .items_start()
+                    .flex_wrap()
                     .justify_between()
                     .gap(px(16.0))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(155.0))
                             .child(
                                 div()
                                     .flex()
@@ -1301,7 +1340,9 @@ impl Launcher {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
+                            .tab_group()
                             .child(recheck_btn)
+                            .child(restart_btn)
                             .child(update_btn),
                     ),
             )
@@ -1977,7 +2018,7 @@ impl Launcher {
                                 },
                                 tokens::size::ICON_SM,
                                 if is_favorite {
-                                    theme.warning
+                                    theme.favorite
                                 } else {
                                     theme.text_tertiary
                                 },
@@ -1996,6 +2037,15 @@ impl Launcher {
                                     .flex_wrap()
                                     .items_center()
                                     .gap(px(6.0))
+                                    .child(model_brand_mark(
+                                        provider,
+                                        Some(&model.id),
+                                        Some(&model.name),
+                                        model.sub_provider.as_deref(),
+                                        14.0,
+                                        1.0,
+                                        theme,
+                                    ))
                                     .child(
                                         div()
                                             .text_size(tokens::font::subhead())
@@ -4251,6 +4301,7 @@ fn inspection_error_card(
     cx: &mut Context<Launcher>,
 ) -> AnyElement {
     section_card(theme)
+        .border_color(theme.danger_border())
         .child(
             div()
                 .flex()
@@ -4262,24 +4313,38 @@ fn inspection_error_card(
                         .flex_1()
                         .min_w_0()
                         .flex()
-                        .flex_col()
-                        .gap(px(4.0))
+                        .items_start()
+                        .gap(px(8.0))
                         .child(
                             div()
-                                .text_size(tokens::font::subhead())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text)
-                                .child(tr!("provider_page.inspection_failed")),
+                                .mt(px(2.0))
+                                .flex_none()
+                                .child(icon("icons/octagon-alert.svg", 14.0, theme.danger)),
                         )
-                        .when_some(detail, |col, msg| {
-                            col.child(
-                                div()
-                                    .text_size(tokens::font::caption())
-                                    .text_color(theme.text_secondary)
-                                    .whitespace_normal()
-                                    .child(SharedString::from(msg)),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(tokens::font::subhead())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.danger)
+                                        .child(tr!("provider_page.inspection_failed")),
+                                )
+                                .when_some(detail, |col, msg| {
+                                    col.child(
+                                        div()
+                                            .text_size(tokens::font::caption())
+                                            .text_color(theme.text_secondary)
+                                            .whitespace_normal()
+                                            .child(SharedString::from(msg)),
+                                    )
+                                }),
+                        ),
                 )
                 .child(
                     button(

@@ -96,8 +96,19 @@ pub fn button(
                     .hover(|style| style.bg(theme.overlay).text_color(theme.text))
                     .active(|style| style.bg(theme.overlay_strong)),
                 ButtonVariant::Destructive => element
-                    .hover(|style| style.bg(theme.overlay).text_color(theme.danger))
-                    .active(|style| style.bg(theme.overlay_strong).text_color(theme.danger)),
+                    .hover(|style| {
+                        style
+                            .bg(theme.danger_soft)
+                            .border_color(theme.danger_border())
+                            .text_color(theme.danger)
+                    })
+                    .active(|style| {
+                        style
+                            .bg(theme.danger_soft)
+                            .border_color(theme.danger_border())
+                            .text_color(theme.danger)
+                            .opacity(0.85)
+                    }),
             }
         })
 }

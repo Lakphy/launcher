@@ -34,11 +34,13 @@ fn native_override(preference: ThemePreference) -> Option<bool> {
     }
 }
 
-/// Launcher's visual language: a monochrome black/white/gray palette where
-/// hierarchy comes from surface contrast, hairline borders, and typography
-/// weight rather than chromatic accents. On macOS the sidebar's neutral tint is
-/// installed as a native translucent layer above Sidebar vibrancy; keeping the
-/// GPUI surface clear lets system vibrancy breathe without double-blending.
+/// Launcher's visual language: a monochrome black/white/gray chrome palette
+/// where hierarchy comes from surface contrast, hairline borders, and
+/// typography weight, paired with restrained semantic accents (error, warning,
+/// success, favorite) and authentic brand marks. On macOS the sidebar's neutral
+/// tint is installed as a native translucent layer above Sidebar vibrancy;
+/// keeping the GPUI surface clear lets system vibrancy breathe without
+/// double-blending.
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub is_dark: bool,
@@ -150,11 +152,11 @@ impl Theme {
             inverse: rgb(0xF2F2F4).into(),
             on_inverse: rgb(0x141416).into(),
 
-            warning: rgb(0xA1A1AA).into(),
-            success: rgb(0xE4E4E7).into(),
-            favorite: rgb(0xF2F2F4).into(),
-            danger: rgb(0xD4D4D8).into(),
-            danger_soft: hsla(0.0, 0.0, 1.0, 0.11),
+            warning: rgb(0xE3B341).into(),
+            success: rgb(0x3FB950).into(),
+            favorite: rgb(0xF5B942).into(),
+            danger: rgb(0xF87171).into(),
+            danger_soft: Hsla::from(rgb(0xF87171)).opacity(0.14),
         }
     }
 
@@ -200,12 +202,32 @@ impl Theme {
             inverse: rgb(0x0A0A0B).into(),
             on_inverse: rgb(0xFFFFFF).into(),
 
-            warning: rgb(0x52525B).into(),
-            success: rgb(0x18181B).into(),
-            favorite: rgb(0x0A0A0B).into(),
-            danger: rgb(0x27272A).into(),
-            danger_soft: hsla(0.0, 0.0, 0.04, 0.09),
+            warning: rgb(0x9A6700).into(),
+            success: rgb(0x1A7F37).into(),
+            favorite: rgb(0xB45309).into(),
+            danger: rgb(0xCF222E).into(),
+            danger_soft: Hsla::from(rgb(0xCF222E)).opacity(0.10),
         }
+    }
+
+    pub fn warning_soft(&self) -> Hsla {
+        self.warning.opacity(if self.is_dark { 0.14 } else { 0.10 })
+    }
+
+    pub fn success_soft(&self) -> Hsla {
+        self.success.opacity(if self.is_dark { 0.14 } else { 0.10 })
+    }
+
+    pub fn danger_border(&self) -> Hsla {
+        self.danger.opacity(if self.is_dark { 0.36 } else { 0.28 })
+    }
+
+    pub fn warning_border(&self) -> Hsla {
+        self.warning.opacity(if self.is_dark { 0.38 } else { 0.30 })
+    }
+
+    pub fn success_border(&self) -> Hsla {
+        self.success.opacity(if self.is_dark { 0.36 } else { 0.28 })
     }
 }
 
@@ -311,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn core_theme_palette_is_monochrome() {
+    fn chrome_palette_is_monochrome() {
         for theme in [Theme::dark(), Theme::light()] {
             let swatches = [
                 theme.accent,
@@ -321,21 +343,37 @@ mod tests {
                 theme.selection,
                 theme.code_text,
                 theme.code_wash,
-                theme.warning,
-                theme.success,
-                theme.favorite,
-                theme.danger,
-                theme.danger_soft,
             ];
             for swatch in swatches {
                 assert!(
                     swatch.s <= 0.12,
-                    "expected monochrome swatch, got saturation {}",
+                    "expected monochrome chrome swatch, got saturation {}",
                     swatch.s
                 );
             }
             assert!(theme.border.a < theme.border_strong.a);
             assert!(theme.border_strong.a < theme.input_border_focus.a);
+        }
+    }
+
+    #[test]
+    fn semantic_tokens_are_chromatic_and_meet_wcag_aa() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let semantic = [theme.danger, theme.warning, theme.success, theme.favorite];
+            for swatch in semantic {
+                assert!(
+                    swatch.s >= 0.45,
+                    "expected chromatic semantic swatch, got saturation {}",
+                    swatch.s
+                );
+                for surface in [theme.surface, theme.raised, theme.composer] {
+                    assert!(
+                        contrast_ratio(swatch, surface) >= 4.5,
+                        "semantic swatch failed WCAG AA contrast ({:.2})",
+                        contrast_ratio(swatch, surface)
+                    );
+                }
+            }
         }
     }
 }

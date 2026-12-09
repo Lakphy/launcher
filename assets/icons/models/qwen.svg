@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <defs>
+    <linearGradient id="qwen-grad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#615CED"/>
+      <stop offset="1" stop-color="#9B6BFF"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#qwen-grad)" fill-rule="evenodd" clip-rule="evenodd" d="M12 1.75 20.88 6.88v10.24L12 22.25 3.12 17.12V6.88L12 1.75Zm0 3.75L6.37 8.75v6.5L12 18.5l5.63-3.25v-6.5L12 5.5Zm0 2.9 3.12 1.8v3.6L12 15.6l-3.12-1.8v-3.6L12 8.4Z"/>
+</svg>

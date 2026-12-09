@@ -48,6 +48,7 @@ impl Launcher {
                 this.provider_page.reset_transient_state();
                 this.pending_window_command = None;
                 this.active_page = None;
+                this.clear_selected_session_unread();
                 let focus_handle = this.composer_focus(cx);
                 window.focus(&focus_handle, cx);
                 cx.notify();
@@ -156,11 +157,7 @@ impl Launcher {
             } else {
                 theme.text_secondary
             };
-            let mark_color = provider_color(&theme, kind).opacity(if selected {
-                1.0
-            } else {
-                dimmed_opacity
-            });
+            let mark_opacity = if selected { 1.0 } else { dimmed_opacity };
 
             div()
                 .id(page.sidebar_item_id())
@@ -194,7 +191,12 @@ impl Launcher {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(provider_mark(kind, tokens::size::ICON_MD, mark_color)),
+                        .child(provider_brand_mark(
+                            kind,
+                            tokens::size::ICON_MD,
+                            mark_opacity,
+                            &theme,
+                        )),
                 )
                 .child(
                     div()
@@ -1101,7 +1103,7 @@ impl Launcher {
                     .as_ref()
                     .is_some_and(|value| value.trim().is_empty() || value.chars().count() < 8))
         {
-            self.show_toast(tr!("daemon.web_password_hint"));
+            self.show_warning_toast(tr!("daemon.web_password_hint"));
             return;
         }
         settings.web_ui_enabled = enabled;
@@ -1208,7 +1210,7 @@ impl Launcher {
             return;
         }
         if self.daemon.is_remote() {
-            self.show_toast(tr!("daemon.external_description"));
+            self.show_warning_toast(tr!("daemon.external_description"));
             return;
         }
         if self
@@ -1217,7 +1219,7 @@ impl Launcher {
             .iter()
             .any(|session| !matches!(session.status, SessionStatus::Idle | SessionStatus::Failed))
         {
-            self.show_toast(tr!("daemon.stop_active_tasks"));
+            self.show_warning_toast(tr!("daemon.stop_active_tasks"));
             return;
         }
 

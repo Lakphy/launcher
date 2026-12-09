@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <defs>
+    <linearGradient id="glm-grad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3B66F5"/>
+      <stop offset="1" stop-color="#60A5FA"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#glm-grad)" d="M4 4.5h16a1 1 0 0 1 .78 1.62L10.35 17H19.5a1 1 0 0 1 1 1v1.5a1 1 0 0 1-1 1H4a1 1 0 0 1-.78-1.62L13.65 8H4.5a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1Z"/>
+</svg>

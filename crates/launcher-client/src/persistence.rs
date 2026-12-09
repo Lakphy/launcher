@@ -333,6 +333,8 @@ struct AppState {
     markdown_preview: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_state: Option<PersistedWindowState>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    unread_sessions: HashSet<Uuid>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -389,6 +391,8 @@ pub struct PersistedState {
     pub markdown_preview: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_state: Option<PersistedWindowState>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub unread_sessions: HashSet<Uuid>,
     #[serde(default = "default_computer_use_enabled")]
     pub computer_use_enabled: bool,
     #[serde(default)]
@@ -449,6 +453,7 @@ impl PersistedState {
             right_panel_width: DEFAULT_RIGHT_PANEL_WIDTH,
             markdown_preview: false,
             window_state: None,
+            unread_sessions: HashSet::new(),
             computer_use_enabled: false,
             computer_use_allowed_apps: Vec::new(),
             disabled_providers: Vec::new(),
@@ -591,6 +596,7 @@ impl PersistedState {
             right_panel_width: self.right_panel_width,
             markdown_preview: self.markdown_preview,
             window_state: self.window_state,
+            unread_sessions: self.persistable_unread_sessions(),
         }
     }
 
@@ -623,6 +629,19 @@ impl PersistedState {
         self.right_panel_width = app_state.right_panel_width;
         self.markdown_preview = app_state.markdown_preview;
         self.window_state = app_state.window_state;
+        self.unread_sessions = app_state.unread_sessions;
+    }
+
+    fn persistable_unread_sessions(&self) -> HashSet<Uuid> {
+        self.unread_sessions
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.sessions
+                    .iter()
+                    .any(|session| session.id == *id && session.has_started())
+            })
+            .collect()
     }
 
     fn persistable_selected_session(&self) -> Option<Uuid> {

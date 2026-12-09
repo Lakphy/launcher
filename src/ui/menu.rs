@@ -44,6 +44,7 @@ actions!(
         SelectPreviousTab,
         ConfirmEntry,
         UpdatePickerClient,
+        RestartPickerProvider,
         RefreshPickerModels
     ]
 );
@@ -74,6 +75,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(
             "secondary-shift-u",
             UpdatePickerClient,
+            Some("ProviderModelPicker"),
+        ),
+        KeyBinding::new(
+            "secondary-shift-r",
+            RestartPickerProvider,
             Some("ProviderModelPicker"),
         ),
         KeyBinding::new(

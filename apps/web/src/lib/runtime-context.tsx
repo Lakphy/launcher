@@ -7,6 +7,7 @@ import {
   type MessageAttachment,
   type PlanUsage,
   type Project,
+  type ProviderKind,
   type ProviderProbe,
   type SequencedEvent,
   type UserInputAnswer,
@@ -30,6 +31,7 @@ import {
   captureTurnCheckpoint,
   captureTurnStart,
   daemonKeys,
+  hydrateSession,
   loadDaemonSettings,
   loadTaskState,
   materializeWorktree,
@@ -134,6 +136,8 @@ type BackgroundWorkEvent =
   | { type: 'stopFailed'; key: BackgroundWorkKey; message: string }
 
 interface RuntimeContextValue {
+  restartingProviders: ReadonlySet<ProviderKind>
+  restartProvider: (provider: ProviderKind) => Promise<void>
   runtimes: Record<string, RuntimeSummary>
   permissions: Record<string, PendingPermission | undefined>
   userInputs: Record<string, PendingUserInput | undefined>
@@ -207,6 +211,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   )
   const responseForksInFlight = useRef(new Map<string, number>())
   const messageRewindsInFlight = useRef(new Map<string, number>())
+  const restartRequests = useRef(new Set<ProviderKind>())
+  const [restartingProviders, setRestartingProviders] = useState<ReadonlySet<ProviderKind>>(new Set())
   const [runtimes, setRuntimes] = useState<Record<string, RuntimeSummary>>({})
   const [permissions, setPermissions] = useState<
     Record<string, PendingPermission | undefined>
@@ -752,6 +758,134 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     [client, config, phase, queryClient, subscribe],
   )
 
+  // Start replaces the session's previous daemon process. Subscribe first
+  // so the new runtime's initial events cannot race its response.
+  const startRuntime = useCallback(
+    async (session: AgentSession, project: Project, binary: string) => {
+      if (!client) throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
+      const runtimeId = crypto.randomUUID()
+      const runtime = subscribe(session, runtimeId)
+      const response = await client.request(
+        {
+          type: 'start',
+          options: {
+            provider: session.provider,
+            binary,
+            cwd: sessionCwd(session, project),
+            mode: session.runtime_mode,
+            model: session.model ?? null,
+            reasoningEffort: session.reasoning_effort ?? null,
+            serviceTier: session.service_tier ?? null,
+            contextWindow: session.context_window ?? null,
+            agentPreset: session.agent_preset ?? null,
+            computerUseEnabled: false,
+            providerCursor: session.provider_cursor as never,
+          },
+        },
+        session.id,
+        runtimeId,
+      )
+      if (response.type !== 'started') {
+        throw new Error(translate(localeRef.current, 'errors.unexpected_daemon_response', {
+          expected: 'started', actual: response.type,
+        }))
+      }
+      if (entries.current.get(session.id) !== runtime) {
+        throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
+      }
+      runtime.supportsSteer = response.supportsSteer
+      runtime.starting = false
+      setRuntimes((current) => ({ ...current, [session.id]: publicRuntime(runtime) }))
+      return runtime
+    },
+    [client, subscribe],
+  )
+
+  const liveWork = useRef(backgroundWork)
+  liveWork.current = backgroundWork
+  const restartProvider = useCallback<RuntimeContextValue['restartProvider']>(
+    async (provider) => {
+      if (!client || !config || restartRequests.current.has(provider)) return
+      const name = providerName(provider)
+      const language = localeRef.current
+      restartRequests.current.add(provider)
+      setRestartingProviders(new Set(restartRequests.current))
+      try {
+        const settings = await loadDaemonSettings(client)
+        const override = settings.provider_binary_overrides?.[provider] ?? null
+        const [probe, state] = await Promise.all([
+          probeProvider(client, provider, settings),
+          loadTaskState(client),
+        ])
+        const binary = probe.path
+        if (!binary) throw new Error(translate(language, 'errors.provider_not_installed', { provider: name }))
+        if (!client.connected) throw new Error(translate(language, 'errors.daemon_disconnected'))
+        queryClient.setQueryData(daemonKeys.provider(config.address, provider, override), probe)
+        writeProviderProbeCache(browserProviderProbeStorage(), config.address, provider, override, probe)
+        // List rows omit the workspace and provider cursor. Recover any
+        // evicted session detail before taking the final busy-state snapshot.
+        const sessions = state.sessions.filter((session) => session.provider === provider)
+        await Promise.all(sessions.filter((session) => entries.current.has(session.id)).map(async ({ id }) => {
+          const key = daemonKeys.session(config.address, id)
+          const cached = queryClient.getQueryData<AgentSession>(key)
+          if (cached && cached.detail_loaded !== false) return
+          const detail = await hydrateSession(client, id)
+          const latest = queryClient.getQueryData<AgentSession>(key)
+          if (detail && (!latest || latest.detail_loaded === false)) queryClient.setQueryData(key, detail)
+        }))
+        const targets = []
+        for (const summary of sessions) {
+          const session = queryClient.getQueryData<AgentSession>(
+            daemonKeys.session(config.address, summary.id),
+          ) ?? summary
+          const entry = entries.current.get(session.id)
+          if (
+            session.provider !== provider || entry?.starting ||
+            !['idle', 'failed'].includes(summary.status) ||
+            !['idle', 'failed'].includes(session.status) ||
+            session.turns.at(-1)?.status === 'running' ||
+            attachRequests.current.has(session.id) || saveGenerations.current.has(session.id) ||
+            responseForksInFlight.current.has(session.id) || messageRewindsInFlight.current.has(session.id) ||
+            liveWork.current[session.id]?.some((item) => isLiveBackgroundStatus(item.status))
+          ) {
+            toast.error(translate(language, 'models.restart_busy', { provider: name }))
+            return
+          }
+          if (!entry) continue
+          if (session.detail_loaded === false) throw new Error(translate(language, 'models.restart_changed'))
+          const project = state.projects.find((item) => item.id === session.project_id)
+          if (!project) throw new Error(translate(language, 'errors.task_project_not_found'))
+          targets.push({ session, project, entry })
+        }
+        const results = await Promise.allSettled(targets.map(async ({ session, project, entry }) => {
+          entry.unsubscribe()
+          const started = startRuntime(session, project, binary)
+          const replacement = entries.current.get(session.id)
+          try {
+            await started
+          } catch (error) {
+            if (entries.current.get(session.id) === replacement) removeRuntime(session.id)
+            throw error
+          }
+        }))
+        const failed = results.find((result) => result.status === 'rejected')
+        if (failed) throw failed.reason
+        void queryClient.invalidateQueries({
+          queryKey: [...daemonKeys.providers(config.address), 'inspect', provider],
+        })
+        toast.success(translate(language, targets.length ? 'models.restarted' : 'models.restart_idle', {
+          provider: name,
+        }))
+      } catch (error) {
+        toast.error(translate(language, 'models.restart_failed', { provider: name, error: errorMessage(error) }))
+      } finally {
+        restartRequests.current.delete(provider)
+        setRestartingProviders(new Set(restartRequests.current))
+      }
+    },
+    [client, config, queryClient, removeRuntime, startRuntime],
+  )
+
   const sendPrompt = useCallback(
     async (
       inputSession: AgentSession,
@@ -873,40 +1007,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
       try {
         if (!runtime) {
-          const runtimeId = crypto.randomUUID()
-          runtime = subscribe(session, runtimeId)
-          const response = await client.request(
-            {
-              type: 'start',
-              options: {
-                provider: session.provider,
-                binary: startup!.probe.path!,
-                cwd: sessionCwd(session, project),
-                mode: session.runtime_mode,
-                model: session.model ?? null,
-                reasoningEffort: session.reasoning_effort ?? null,
-                serviceTier: session.service_tier ?? null,
-                contextWindow: session.context_window ?? null,
-                agentPreset: session.agent_preset ?? null,
-                computerUseEnabled: false,
-                providerCursor: session.provider_cursor as never,
-              },
-            },
-            session.id,
-            runtimeId,
-          )
-          if (response.type !== 'started') {
-            throw new Error(translate(localeRef.current, 'errors.unexpected_daemon_response', {
-              expected: 'started',
-              actual: response.type,
-            }))
-          }
-          runtime.supportsSteer = response.supportsSteer
-          runtime.starting = false
-          setRuntimes((current) => ({
-            ...current,
-            [session.id]: publicRuntime(runtime!),
-          }))
+          runtime = await startRuntime(session, project, startup!.probe.path!)
         }
         await client.request(
           {
@@ -939,7 +1040,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       queryClient,
       cacheSession,
       attachSession,
-      subscribe,
+      startRuntime,
       removeRuntime,
       persistOrdered,
       finishSettledTurn,
@@ -1097,42 +1198,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       )
       session = await persistOrdered(session)
       cacheSession(session)
-      const runtimeId = crypto.randomUUID()
-      const runtime = subscribe(session, runtimeId)
       try {
-        const response = await client.request(
-          {
-            type: 'start',
-            options: {
-              provider: session.provider,
-              binary: providerProbe.path,
-              cwd: sessionCwd(session, project),
-              mode: session.runtime_mode,
-              model: session.model ?? null,
-              reasoningEffort: session.reasoning_effort ?? null,
-              serviceTier: session.service_tier ?? null,
-              contextWindow: session.context_window ?? null,
-              agentPreset: session.agent_preset ?? null,
-              computerUseEnabled: false,
-              providerCursor: session.provider_cursor as never,
-            },
-          },
-          session.id,
-          runtimeId,
-        )
-        if (response.type !== 'started') {
-          throw new Error(translate(localeRef.current, 'errors.unexpected_daemon_response', {
-            expected: 'started',
-            actual: response.type,
-          }))
-        }
-        runtime.supportsSteer = response.supportsSteer
-        runtime.starting = false
-        setRuntimes((current) => ({
-          ...current,
-          [session.id]: publicRuntime(runtime),
-        }))
-        await client.notify({ type: 'goal', operation }, session.id, runtimeId)
+        const runtime = await startRuntime(session, project, providerProbe.path)
+        await client.notify({ type: 'goal', operation }, session.id, runtime.runtimeId)
       } catch (error) {
         removeRuntime(session.id)
         if (restoreOnFailure) cacheSession(restoreOnFailure)
@@ -1146,7 +1214,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       queryClient,
       cacheSession,
       attachSession,
-      subscribe,
+      startRuntime,
       removeRuntime,
       persistOrdered,
     ],
@@ -1519,6 +1587,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const value = useMemo<RuntimeContextValue>(
     () => ({
       runtimes,
+      restartingProviders,
+      restartProvider,
       permissions,
       userInputs,
       backgroundWork,
@@ -1541,6 +1611,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     }),
     [
       runtimes,
+      restartingProviders,
+      restartProvider,
       permissions,
       userInputs,
       backgroundWork,

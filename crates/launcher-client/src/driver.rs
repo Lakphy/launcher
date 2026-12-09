@@ -142,6 +142,7 @@ pub trait DriverControl: Send + Sync {
     fn close(&self) {}
 }
 
+#[derive(Clone, PartialEq)]
 pub struct DriverStartOptions {
     pub binary: PathBuf,
     pub cwd: PathBuf,

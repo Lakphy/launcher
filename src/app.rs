@@ -67,7 +67,8 @@ use crate::ui::skeleton;
 use crate::ui::text_field::TextField;
 use crate::ui::{
     ActivationExt, MenuChip, ProjectNameSelector, activity_icon, activity_noun, contain_scroll,
-    file_icon, icon, icon_button, motion, provider_color, provider_mark, status_color,
+    file_icon, icon, icon_button, model_brand_mark, motion, provider_brand_mark, provider_color,
+    status_color,
     toggle_switch, tokens, toolbar_icon_button,
 };
 use crate::{
@@ -203,6 +204,7 @@ enum ModelPickerTab {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProviderAction {
+    Restart,
     UpdateClient,
     RefreshModels,
 }
@@ -345,8 +347,10 @@ struct ToastState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ToastTone {
-    Alert,
+    Error,
+    Warning,
     Success,
+    Default,
 }
 
 fn paused_toast_duration(remaining: Duration, elapsed: Duration) -> Duration {
@@ -1324,10 +1328,9 @@ pub struct Launcher {
     /// attach to the provider thread, not to any turn, so `/goal` on a fresh
     /// task starts the provider and these drain once it installs.
     pending_goal_operations: HashMap<Uuid, Vec<crate::model::GoalOperation>>,
-    /// Sessions whose runtime is being started by a goal operation rather
-    /// than a submission. Submissions queue behind this instead of racing a
-    /// second provider process into existence.
-    goal_runtime_starts: HashSet<Uuid>,
+    /// A goal or provider restart is starting a runtime without a prompt.
+    /// Submissions queue behind it so only one process owns the session.
+    promptless_runtime_starts: HashSet<Uuid>,
     /// When each session's goal accounting was last reported. The chip adds
     /// the wall clock since then while an active goal's turn runs, so elapsed
     /// pursuit time ticks live the way the Codex CLI shows it.
@@ -1593,6 +1596,9 @@ pub struct Launcher {
     /// Fingerprint of the session's sent/queued user prompts so `render_composer`
     /// skips cloning every prompt string in the session on scroll/pulse frames.
     sent_prompts_fingerprint: Cell<Option<u64>>,
+    /// Queue entries are immutable. Editing removes the entry and requeueing
+    /// assigns a fresh ID, so pulse frames can reuse the single-line labels.
+    queued_previews: RefCell<Vec<(Uuid, SharedString)>>,
     /// The response row currently under the pointer. Response footers are
     /// separate virtual-list rows, so GPUI's ancestor-scoped `group_hover`
     /// cannot reveal them when a sibling response row is hovered.
@@ -1909,11 +1915,19 @@ impl Launcher {
     }
 
     pub(super) fn show_toast(&mut self, message: impl Into<String>) {
-        self.show_toast_with_tone(message, ToastTone::Alert);
+        self.show_toast_with_tone(message, ToastTone::Error);
+    }
+
+    pub(super) fn show_warning_toast(&mut self, message: impl Into<String>) {
+        self.show_toast_with_tone(message, ToastTone::Warning);
     }
 
     pub(super) fn show_success_toast(&mut self, message: impl Into<String>) {
         self.show_toast_with_tone(message, ToastTone::Success);
+    }
+
+    pub(super) fn show_default_toast(&mut self, message: impl Into<String>) {
+        self.show_toast_with_tone(message, ToastTone::Default);
     }
 
     fn show_toast_with_tone(&mut self, message: impl Into<String>, tone: ToastTone) {
@@ -2918,7 +2932,7 @@ impl Launcher {
                 goal_dialog_request: None,
                 pending_window_command: None,
                 pending_goal_operations: HashMap::new(),
-                goal_runtime_starts: HashSet::new(),
+                promptless_runtime_starts: HashSet::new(),
                 goal_observed_at: HashMap::new(),
                 commit_operation: None,
                 // Providers × workspaces; both scans are small, the cache
@@ -3041,7 +3055,7 @@ impl Launcher {
                 header_drag_armed: false,
                 toast: startup_toast.map(|message| ToastState {
                     message,
-                    tone: ToastTone::Alert,
+                    tone: ToastTone::Error,
                     id: 0,
                     timer_generation: 0,
                     duration_remaining: DEFAULT_TOAST_DURATION,
@@ -3075,6 +3089,7 @@ impl Launcher {
                 transcript_index: RefCell::new(transcript::TranscriptIndex::default()),
                 transcript_index_fingerprint: Cell::new(None),
                 sent_prompts_fingerprint: Cell::new(None),
+                queued_previews: RefCell::new(Vec::new()),
                 hovered_response_row: None,
                 checkpoint_ref_cache: RefCell::new(HashMap::new()),
                 checkpoint_ref_generation: Cell::new(0),

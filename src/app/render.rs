@@ -545,9 +545,31 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = Theme::current(cx);
-        let (status_icon, status_color) = match tone {
-            ToastTone::Alert => ("icons/alert.svg", theme.danger),
-            ToastTone::Success => ("icons/check.svg", theme.success),
+        let (status_icon, status_color, badge_bg, border_color) = match tone {
+            ToastTone::Error => (
+                "icons/octagon-alert.svg",
+                theme.danger,
+                Some(theme.danger_soft),
+                theme.danger_border(),
+            ),
+            ToastTone::Warning => (
+                "icons/alert.svg",
+                theme.warning,
+                Some(theme.warning_soft()),
+                theme.warning_border(),
+            ),
+            ToastTone::Success => (
+                "icons/check.svg",
+                theme.success,
+                Some(theme.success_soft()),
+                theme.success_border(),
+            ),
+            ToastTone::Default => (
+                "icons/info.svg",
+                theme.text_secondary,
+                None,
+                theme.border_strong,
+            ),
         };
         let palette = MarkdownPalette::from_theme(&theme);
         let text_ctx = MarkdownCtx::new(
@@ -612,7 +634,7 @@ impl Launcher {
                     .py(tokens::space::sm())
                     .rounded(tokens::radius::md())
                     .border_1()
-                    .border_color(theme.border_strong)
+                    .border_color(border_color)
                     .bg(theme.raised)
                     .flex()
                     .items_center()
@@ -625,7 +647,17 @@ impl Launcher {
                     }))
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(md::render::frame_reset(self.toast_selection.clone()))
-                    .child(icon(status_icon, 14.0, status_color))
+                    .child(
+                        div()
+                            .size(px(22.0))
+                            .flex_none()
+                            .rounded(tokens::radius::sm())
+                            .when_some(badge_bg, |badge, bg| badge.bg(bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(status_icon, 13.0, status_color)),
+                    )
                     .child(div().flex_1().min_w_0().whitespace_normal().child(message))
                     .child(dismiss)
                     .child(self.toast_selection_input()),

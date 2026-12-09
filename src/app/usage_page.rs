@@ -515,7 +515,7 @@ impl Launcher {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(provider_mark(kind, 14.0, color))
+                            .child(provider_brand_mark(kind, 14.0, 1.0, theme))
                             .child(
                                 div()
                                     .flex_1()
@@ -609,7 +609,7 @@ impl Launcher {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .child(provider_mark(kind, 12.0, usage_provider_color(theme, kind)))
+                    .child(provider_brand_mark(kind, 12.0, 1.0, theme))
                     .child(
                         div()
                             .text_size(tokens::font::subhead())
@@ -1521,7 +1521,7 @@ fn usage_chart_readout(
                 .flex()
                 .items_center()
                 .gap(px(10.0))
-                .child(provider_mark(kind, 11.0, usage_provider_color(theme, kind)))
+                .child(provider_brand_mark(kind, 11.0, 1.0, theme))
                 .child(
                     div()
                         .flex_1()
@@ -1731,7 +1731,15 @@ fn usage_model_table(history: &UsageHistory, theme: &Theme) -> Div {
                         .flex()
                         .items_center()
                         .gap(px(7.0))
-                        .child(provider_mark(kind, 12.0, usage_provider_color(theme, kind)))
+                        .child(model_brand_mark(
+                            kind,
+                            Some(&model.model),
+                            Some(&model.model),
+                            None,
+                            13.0,
+                            1.0,
+                            theme,
+                        ))
                         .child(
                             div()
                                 .min_w_0()
@@ -2019,9 +2027,12 @@ fn rank_by_cost(history: &UsageHistory) -> bool {
 
 pub(super) fn usage_provider_color(theme: &Theme, provider: ProviderKind) -> Hsla {
     match provider {
-        ProviderKind::Claude => theme.text,
-        ProviderKind::Antigravity => theme.text_tertiary,
-        _ => theme.text_ghost,
+        ProviderKind::Claude => gpui::rgb(0xD97757).into(),
+        ProviderKind::Antigravity => {
+            gpui::rgb(if theme.is_dark { 0x60A5FA } else { 0x2563EB }).into()
+        }
+        ProviderKind::Codex => gpui::rgb(if theme.is_dark { 0x34D399 } else { 0x10A37F }).into(),
+        _ => provider_color(theme, provider),
     }
 }
 
@@ -2172,7 +2183,7 @@ fn usage_provider_values(theme: &Theme, by_provider: &[ProviderDay], by_cost: bo
                 .flex()
                 .items_center()
                 .gap(px(5.0))
-                .child(provider_mark(kind, 11.0, usage_provider_color(theme, kind)))
+                .child(provider_brand_mark(kind, 11.0, 1.0, theme))
                 .child(
                     div()
                         .text_size(tokens::font::subhead())

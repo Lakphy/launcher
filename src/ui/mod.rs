@@ -195,9 +195,26 @@ where
     }
 }
 
-/// Monochrome ink for provider marks, matching the app's black/white/gray palette.
-pub fn provider_color(theme: &Theme, _provider: ProviderKind) -> Hsla {
-    theme.text
+/// Authentic brand ink for providers whose marks are single-color, or a
+/// representative chart/accent hue for polychrome brands. Pure monochrome
+/// brands (OpenAI, Cursor, Grok, OpenCode) adapt to dark/light foreground ink.
+pub fn provider_color(theme: &Theme, provider: ProviderKind) -> Hsla {
+    match provider {
+        ProviderKind::Claude => gpui::rgb(0xD97757).into(),
+        ProviderKind::DeepSeek => gpui::rgb(if theme.is_dark { 0x5B7BFF } else { 0x4D6BFE }).into(),
+        ProviderKind::Amp => gpui::rgb(0xF34E3F).into(),
+        ProviderKind::Antigravity => {
+            gpui::rgb(if theme.is_dark { 0x60A5FA } else { 0x2563EB }).into()
+        }
+        ProviderKind::Kimi => gpui::rgb(if theme.is_dark { 0x3B9BFF } else { 0x027AFF }).into(),
+        ProviderKind::OhMyPi => gpui::rgb(if theme.is_dark { 0xC084FC } else { 0x9333EA }).into(),
+        ProviderKind::Codex
+        | ProviderKind::Cursor
+        | ProviderKind::Fx
+        | ProviderKind::OpenCode
+        | ProviderKind::Grok
+        | ProviderKind::Pi => theme.text,
+    }
 }
 
 /// Recognizable provider marks, matching the model picker vocabulary.
@@ -218,13 +235,287 @@ pub fn provider_icon(provider: ProviderKind) -> &'static str {
     }
 }
 
-/// A provider mark in a fixed square that never shrinks inside a row.
-pub fn provider_mark(provider: ProviderKind, size: f32, color: Hsla) -> Div {
-    div()
+/// Polychrome SVG asset path for providers whose official mark contains
+/// gradients or multiple colors. Rendered via `img()` so GPUI preserves the
+/// SVG's authored palette instead of flattening it into a monochrome mask.
+pub fn provider_polychrome_icon(provider: ProviderKind, is_dark: bool) -> Option<&'static str> {
+    match provider {
+        ProviderKind::Antigravity => Some("icons/provider-antigravity-color.svg"),
+        ProviderKind::OhMyPi => Some("icons/provider-ohmypi.svg"),
+        ProviderKind::Kimi => Some(if is_dark {
+            "icons/provider-kimi-dark.svg"
+        } else {
+            "icons/provider-kimi-light.svg"
+        }),
+        _ => None,
+    }
+}
+
+/// A provider mark rendered in its authentic brand colors (polychrome `img()`
+/// for multi-color/gradient brands, brand-tinted or theme-adaptive `svg()` for
+/// single-color brands).
+pub fn provider_brand_mark(
+    provider: ProviderKind,
+    size: f32,
+    opacity: f32,
+    theme: &Theme,
+) -> Div {
+    let container = div()
         .w(sp(size))
         .h(sp(size))
         .flex_none()
-        .child(icon(provider_icon(provider), size, color))
+        .flex()
+        .items_center()
+        .justify_center();
+    if let Some(path) = provider_polychrome_icon(provider, theme.is_dark) {
+        container.child(
+            img(path)
+                .w(sp(size))
+                .h(sp(size))
+                .flex_none()
+                .when(opacity < 0.999, |el| el.opacity(opacity)),
+        )
+    } else {
+        container.child(icon(
+            provider_icon(provider),
+            size,
+            provider_color(theme, provider).opacity(opacity),
+        ))
+    }
+}
+
+/// Recognized model-family brands for rendering authentic model icons in
+/// multi-model pickers, composer triggers, and model catalogs.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ModelBrand {
+    Gemini,
+    Claude,
+    OpenAI,
+    DeepSeek,
+    Grok,
+    Kimi,
+    Qwen,
+    Glm,
+    MiniMax,
+    Meta,
+    Mistral,
+    Copilot,
+}
+
+impl ModelBrand {
+    pub fn detect(
+        model_id: Option<&str>,
+        model_name: Option<&str>,
+        sub_provider: Option<&str>,
+    ) -> Option<Self> {
+        let model_haystack = [model_id, model_name]
+            .into_iter()
+            .flatten()
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        if let Some(brand) = Self::detect_from_model_text(&model_haystack) {
+            return Some(brand);
+        }
+
+        let sub = sub_provider?.trim().to_ascii_lowercase();
+        Self::detect_from_sub_provider(&sub)
+    }
+
+    fn detect_from_model_text(text: &str) -> Option<Self> {
+        if text.is_empty() {
+            return None;
+        }
+        // Check concrete model families before generic aggregator prefixes
+        // (e.g. "github-copilot/gpt-5.6" or "openrouter/anthropic/claude").
+        if text.contains("claude") {
+            return Some(Self::Claude);
+        }
+        if text.contains("gemini") || text.contains("gemma") {
+            return Some(Self::Gemini);
+        }
+        if text.contains("deepseek") {
+            return Some(Self::DeepSeek);
+        }
+        if text.contains("grok") {
+            return Some(Self::Grok);
+        }
+        if text.contains("kimi") || text.contains("moonshot") {
+            return Some(Self::Kimi);
+        }
+        if text.contains("qwen") || text.contains("qwq") {
+            return Some(Self::Qwen);
+        }
+        if text.contains("glm") || text.contains("chatglm") {
+            return Some(Self::Glm);
+        }
+        if text.contains("minimax") || text.contains("abab") {
+            return Some(Self::MiniMax);
+        }
+        if text.contains("llama") {
+            return Some(Self::Meta);
+        }
+        if text.contains("mistral")
+            || text.contains("mixtral")
+            || text.contains("codestral")
+            || text.contains("devstral")
+            || text.contains("pixtral")
+            || text.contains("ministral")
+        {
+            return Some(Self::Mistral);
+        }
+        if text.contains("gpt")
+            || text.contains("chatgpt")
+            || text.contains("codex")
+            || has_openai_o_series_token(text)
+        {
+            return Some(Self::OpenAI);
+        }
+        None
+    }
+
+    fn detect_from_sub_provider(sub: &str) -> Option<Self> {
+        if sub.is_empty() {
+            return None;
+        }
+        if sub.contains("anthropic") || sub.contains("claude") {
+            Some(Self::Claude)
+        } else if sub.contains("google") || sub.contains("gemini") || sub.contains("vertex") {
+            Some(Self::Gemini)
+        } else if sub.contains("openai") {
+            Some(Self::OpenAI)
+        } else if sub.contains("deepseek") {
+            Some(Self::DeepSeek)
+        } else if sub.contains("xai") || sub.contains("x-ai") || sub.contains("grok") {
+            Some(Self::Grok)
+        } else if sub.contains("moonshot") || sub.contains("kimi") {
+            Some(Self::Kimi)
+        } else if sub.contains("qwen") || sub.contains("alibaba") || sub.contains("dashscope") {
+            Some(Self::Qwen)
+        } else if sub.contains("zhipu")
+            || sub.contains("bigmodel")
+            || sub.contains("glm")
+            || sub == "z.ai"
+            || sub == "zai"
+        {
+            Some(Self::Glm)
+        } else if sub.contains("minimax") {
+            Some(Self::MiniMax)
+        } else if sub.contains("meta") || sub.contains("llama") {
+            Some(Self::Meta)
+        } else if sub.contains("mistral") {
+            Some(Self::Mistral)
+        } else if sub.contains("copilot") {
+            Some(Self::Copilot)
+        } else {
+            None
+        }
+    }
+}
+
+fn has_openai_o_series_token(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| matches!(token, "o1" | "o3" | "o4"))
+}
+
+/// Render an authentic brand mark for a specific model family.
+pub fn brand_mark(brand: ModelBrand, size: f32, opacity: f32, theme: &Theme) -> Div {
+    let container = div()
+        .w(sp(size))
+        .h(sp(size))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center();
+    match brand {
+        ModelBrand::Gemini => container.child(
+            img("icons/models/gemini.svg")
+                .w(sp(size))
+                .h(sp(size))
+                .flex_none()
+                .when(opacity < 0.999, |el| el.opacity(opacity)),
+        ),
+        ModelBrand::Claude => container.child(icon(
+            "icons/provider-claude.svg",
+            size,
+            provider_color(theme, ProviderKind::Claude).opacity(opacity),
+        )),
+        ModelBrand::OpenAI => container.child(icon(
+            "icons/provider-openai.svg",
+            size,
+            theme.text.opacity(opacity),
+        )),
+        ModelBrand::DeepSeek => container.child(icon(
+            "icons/provider-deepseek.svg",
+            size,
+            provider_color(theme, ProviderKind::DeepSeek).opacity(opacity),
+        )),
+        ModelBrand::Grok => container.child(icon(
+            "icons/provider-grok.svg",
+            size,
+            theme.text.opacity(opacity),
+        )),
+        ModelBrand::Kimi => provider_brand_mark(ProviderKind::Kimi, size, opacity, theme),
+        ModelBrand::Qwen => container.child(
+            img("icons/models/qwen.svg")
+                .w(sp(size))
+                .h(sp(size))
+                .flex_none()
+                .when(opacity < 0.999, |el| el.opacity(opacity)),
+        ),
+        ModelBrand::Glm => container.child(
+            img("icons/models/glm.svg")
+                .w(sp(size))
+                .h(sp(size))
+                .flex_none()
+                .when(opacity < 0.999, |el| el.opacity(opacity)),
+        ),
+        ModelBrand::MiniMax => container.child(
+            img("icons/models/minimax.svg")
+                .w(sp(size))
+                .h(sp(size))
+                .flex_none()
+                .when(opacity < 0.999, |el| el.opacity(opacity)),
+        ),
+        ModelBrand::Meta => container.child(
+            img("icons/models/meta.svg")
+                .w(sp(size))
+                .h(sp(size))
+                .flex_none()
+                .when(opacity < 0.999, |el| el.opacity(opacity)),
+        ),
+        ModelBrand::Mistral => container.child(
+            img("icons/models/mistral.svg")
+                .w(sp(size))
+                .h(sp(size))
+                .flex_none()
+                .when(opacity < 0.999, |el| el.opacity(opacity)),
+        ),
+        ModelBrand::Copilot => container.child(icon(
+            "icons/models/copilot.svg",
+            size,
+            theme.text.opacity(opacity),
+        )),
+    }
+}
+
+/// Render a model's authentic family brand mark when recognized, falling back
+/// to its hosting provider's brand mark.
+pub fn model_brand_mark(
+    provider: ProviderKind,
+    model_id: Option<&str>,
+    model_name: Option<&str>,
+    sub_provider: Option<&str>,
+    size: f32,
+    opacity: f32,
+    theme: &Theme,
+) -> Div {
+    if let Some(brand) = ModelBrand::detect(model_id, model_name, sub_provider) {
+        brand_mark(brand, size, opacity, theme)
+    } else {
+        provider_brand_mark(provider, size, opacity, theme)
+    }
 }
 
 pub fn status_color(theme: &Theme, status: SessionStatus) -> Hsla {
@@ -271,6 +562,7 @@ pub fn activity_noun(kind: ActivityKind) -> (String, String) {
 pub struct MenuChip {
     base: Stateful<Div>,
     icon: Option<(&'static str, Hsla)>,
+    leading: Option<AnyElement>,
     label: SharedString,
     caret: bool,
     outlined: bool,
@@ -285,6 +577,7 @@ impl MenuChip {
         Self {
             base: div().id(id),
             icon: None,
+            leading: None,
             label: SharedString::default(),
             caret: true,
             outlined: false,
@@ -312,11 +605,13 @@ impl MenuChip {
 
     pub fn icon(mut self, path: &'static str, color: Hsla) -> Self {
         self.icon = Some((path, color));
+        self.leading = None;
         self
     }
 
-    pub fn provider(mut self, provider: ProviderKind, color: Hsla) -> Self {
-        self.icon = Some((provider_icon(provider), color));
+    pub fn leading(mut self, element: impl IntoElement) -> Self {
+        self.leading = Some(element.into_any_element());
+        self.icon = None;
         self
     }
 
@@ -400,6 +695,7 @@ impl RenderOnce for MenuChip {
             .when(self.disabled, |element| {
                 element.cursor_default().opacity(0.65)
             })
+            .when_some(self.leading, |element, leading| element.child(leading))
             .when_some(self.icon, |element, (path, color)| {
                 element.child(icon(path, tokens::size::ICON_SM, color))
             })
@@ -566,7 +862,22 @@ mod tests {
         ];
         for provider in ProviderKind::ALL {
             paths.push(provider_icon(provider));
+            if let Some(path) = provider_polychrome_icon(provider, false) {
+                paths.push(path);
+            }
+            if let Some(path) = provider_polychrome_icon(provider, true) {
+                paths.push(path);
+            }
         }
+        paths.extend([
+            "icons/models/copilot.svg",
+            "icons/models/gemini.svg",
+            "icons/models/glm.svg",
+            "icons/models/meta.svg",
+            "icons/models/minimax.svg",
+            "icons/models/mistral.svg",
+            "icons/models/qwen.svg",
+        ]);
         for kind in [
             ActivityKind::Reasoning,
             ActivityKind::Command,
@@ -586,5 +897,61 @@ mod tests {
                 "missing embedded icon: {path}"
             );
         }
+    }
+
+    #[test]
+    fn model_brand_detection_matches_direct_and_proxied_models() {
+        assert_eq!(
+            ModelBrand::detect(Some("gemini-4-neon-high"), Some("Gemini 4 Neon"), None),
+            Some(ModelBrand::Gemini)
+        );
+        assert_eq!(
+            ModelBrand::detect(
+                Some("openrouter/anthropic/claude-sonnet-4-6"),
+                Some("Claude Sonnet 4.6"),
+                Some("OpenRouter")
+            ),
+            Some(ModelBrand::Claude)
+        );
+        assert_eq!(
+            ModelBrand::detect(
+                Some("github-copilot/gpt-5.6-terra"),
+                Some("GPT-5.6-Terra"),
+                Some("Github Copilot")
+            ),
+            Some(ModelBrand::OpenAI)
+        );
+        assert_eq!(
+            ModelBrand::detect(Some("o3-mini"), Some("o3-mini"), None),
+            Some(ModelBrand::OpenAI)
+        );
+        assert_eq!(
+            ModelBrand::detect(Some("deepseek-r1"), None, None),
+            Some(ModelBrand::DeepSeek)
+        );
+        assert_eq!(
+            ModelBrand::detect(Some("qwen3-coder-plus"), None, None),
+            Some(ModelBrand::Qwen)
+        );
+        assert_eq!(
+            ModelBrand::detect(Some("glm-4.7"), None, Some("Zhipu")),
+            Some(ModelBrand::Glm)
+        );
+        assert_eq!(
+            ModelBrand::detect(Some("minimax-m2"), None, None),
+            Some(ModelBrand::MiniMax)
+        );
+        assert_eq!(
+            ModelBrand::detect(Some("kimi-k2.5"), None, Some("Moonshot")),
+            Some(ModelBrand::Kimi)
+        );
+        assert_eq!(
+            ModelBrand::detect(Some("devstral-small"), None, None),
+            Some(ModelBrand::Mistral)
+        );
+        assert_eq!(
+            ModelBrand::detect(Some("auto"), Some("Auto"), None),
+            None
+        );
     }
 }

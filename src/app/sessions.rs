@@ -14,6 +14,30 @@ fn new_task_runtime_mode(current: Option<&AgentSession>, remembered: RuntimeMode
 }
 
 impl Launcher {
+    pub(super) fn is_session_unread(&self, session_id: Uuid) -> bool {
+        self.state.unread_sessions.contains(&session_id)
+    }
+
+    pub(super) fn mark_session_unread_if_unseen(&mut self, session_id: Uuid) {
+        let viewing_now =
+            self.active_page.is_none() && self.state.selected_session == Some(session_id);
+        if !viewing_now {
+            self.state.unread_sessions.insert(session_id);
+        }
+    }
+
+    pub(super) fn clear_session_unread(&mut self, session_id: Uuid) -> bool {
+        self.state.unread_sessions.remove(&session_id)
+    }
+
+    pub(super) fn clear_selected_session_unread(&mut self) {
+        if let Some(session_id) = self.state.selected_session
+            && self.state.unread_sessions.remove(&session_id)
+        {
+            self.save();
+        }
+    }
+
     pub(crate) fn open_task_from_notification(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
         self.select_session(session_id, cx);
     }
@@ -177,6 +201,7 @@ impl Launcher {
             self.store_selected_right_panel_state();
         }
         self.state.selected_session = Some(session_id);
+        self.state.unread_sessions.remove(&session_id);
         self.task_switcher.record_access(session_id);
         if let Some((
             project_id,
@@ -300,7 +325,7 @@ impl Launcher {
 
     pub(super) fn remove_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
         if self.response_fork_preparations.contains_key(&session_id) {
-            self.show_toast(tr!("session.response_fork_in_progress"));
+            self.show_warning_toast(tr!("session.response_fork_in_progress"));
             cx.notify();
             return;
         }
@@ -326,13 +351,14 @@ impl Launcher {
             .map(std::path::Path::to_path_buf);
         let was_selected = self.state.selected_session == Some(session_id);
         self.submission_preparations.remove(&session_id);
-        self.goal_runtime_starts.remove(&session_id);
+        self.promptless_runtime_starts.remove(&session_id);
         self.pending_goal_operations.remove(&session_id);
         self.goal_observed_at.remove(&session_id);
         self.reset_session_runtime(session_id);
         self.background_work.remove(&session_id);
         self.remove_right_panel_session_state(session_id);
         self.remove_composer_draft(composer_draft_key, cx);
+        self.state.unread_sessions.remove(&session_id);
         self.state.sessions.remove(index);
         if let Err(error) = self.store.remove_session(session_id) {
             self.show_toast(tr!("errors.save_local_state", error = error));
@@ -756,6 +782,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         self.active_page = None;
+        self.clear_selected_session_unread();
         let focus_handle = self.composer_focus(cx);
         window.focus(&focus_handle, cx);
         cx.notify();

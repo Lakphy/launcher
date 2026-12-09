@@ -2282,7 +2282,11 @@ impl Launcher {
                 .overflow_hidden()
                 .rounded(tokens::radius::md())
                 .border_1()
-                .border_color(theme.border)
+                .border_color(if activity.failed {
+                    theme.danger_border()
+                } else {
+                    theme.border
+                })
                 .bg(activity_surface)
                 .flex()
                 .flex_col()

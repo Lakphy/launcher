@@ -474,6 +474,13 @@ permission.agent_wants_to: 智能体想要执行 %{action}
 common.close: 关闭
 common.default: 默认
 composer.no_providers: 请安装或启用一个服务商后再发送
+models.restart: "重启"
+models.restarting: "重启中…"
+models.restarted: "%{provider} 已重启"
+models.restart_idle: "%{provider} 当前没有运行中的会话，下次启动时将使用最新配置。"
+models.restart_busy: "请等待 %{provider} 的任务和后台工作完成，或先停止它们再重启。"
+models.restart_changed: "重启期间会话设置已更改，请重试。"
+models.restart_failed: "重启 %{provider} 失败。%{error}"
 models.update_client: "更新客户端"
 models.updating_client: "正在更新…"
 models.refresh: "刷新模型"

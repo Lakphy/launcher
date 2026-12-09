@@ -499,6 +499,13 @@ common.close: 閉じる
 common.default: デフォルト
 
 composer.no_providers: 送信するにはプロバイダーをインストールするか有効にしてください
+models.restart: "再起動"
+models.restarting: "再起動中…"
+models.restarted: "%{provider} を再起動しました"
+models.restart_idle: "%{provider} に実行中のセッションはありません。次回起動時に最新の設定が適用されます。"
+models.restart_busy: "%{provider} のタスクとバックグラウンド処理が完了するか、停止してから再起動してください。"
+models.restart_changed: "再起動中にセッション設定が変更されました。もう一度お試しください。"
+models.restart_failed: "%{provider} を再起動できませんでした。%{error}"
 models.update_client: "クライアントを更新"
 models.updating_client: "更新中…"
 models.refresh: "モデルを再取得"

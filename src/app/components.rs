@@ -22,6 +22,40 @@ pub(super) fn pulse_dot(size: f32, color: Hsla) -> AnyElement {
     .into_any_element()
 }
 
+/// Gentle breathing ink dot for completed-but-unread sessions in the sidebar
+/// history. Rides the shared self-parking pulse clock at a low cadence (~10 Hz)
+/// targeting only the cached sidebar island, and holds full opacity with zero
+/// scheduled ticks under system reduce-motion (`phase == 0.0` → `cos(0) == 1`).
+pub(super) fn breathing_unread_dot(color: Hsla) -> AnyElement {
+    motion::pulse(Duration::from_millis(2400), move |phase| {
+        let breath = 0.5 + 0.5 * (phase * std::f32::consts::TAU).cos();
+        div()
+            .size(px(12.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .size(px(10.0))
+                    .rounded_full()
+                    .bg(color.opacity(0.06 + 0.16 * breath))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(color.opacity(0.40 + 0.60 * breath)),
+                    ),
+            )
+            .into_any_element()
+    })
+    .every(3)
+    .into_any_element()
+}
+
 /// Three dots chasing a brightness wave, the transcript's "still working"
 /// signal. Each dot rides the shared pulse clock with a phase offset, so the
 /// bright spot travels left to right. Under reduce-motion the clock holds the

@@ -1746,11 +1746,7 @@ impl Launcher {
                                 .flex()
                                 .items_center()
                                 .gap(px(7.0))
-                                .child(provider_mark(
-                                    provider,
-                                    13.0,
-                                    provider_color(&theme, provider),
-                                ))
+                                .child(provider_brand_mark(provider, 13.0, 1.0, &theme))
                                 .child(
                                     div()
                                         .text_size(tokens::font::subhead())
@@ -1776,11 +1772,7 @@ impl Launcher {
                                 .cursor_pointer()
                                 .hover(|button| button.bg(theme.overlay))
                                 .active(|button| button.bg(theme.overlay_strong))
-                                .child(provider_mark(
-                                    provider,
-                                    13.0,
-                                    provider_color(&theme, provider),
-                                ))
+                                .child(provider_brand_mark(provider, 13.0, 1.0, &theme))
                                 .child(
                                     div()
                                         .text_size(tokens::font::subhead())
@@ -1819,27 +1811,24 @@ impl Launcher {
                 }
 
                 let highlighted = index == selected;
-                let icon_color = match item.icon {
-                    PaletteIcon::Asset(_) if highlighted => theme.text,
-                    PaletteIcon::Asset(_) => theme.text_tertiary,
-                    PaletteIcon::Provider(provider) => {
-                        if highlighted {
-                            provider_color(&theme, provider)
-                        } else {
-                            theme.text_tertiary
-                        }
-                    }
-                };
-                // A provider row renders through `provider_mark`; an asset row
-                // stays a plain tinted icon.
+                // A provider row renders in its authentic brand mark; an asset
+                // row stays a plain tinted icon.
                 let row_mark = match item.icon {
                     PaletteIcon::Asset(path) => {
+                        let icon_color = if highlighted {
+                            theme.text
+                        } else {
+                            theme.text_tertiary
+                        };
                         icon(path, tokens::size::ICON_MD, icon_color).into_any_element()
                     }
-                    PaletteIcon::Provider(provider) => {
-                        provider_mark(provider, tokens::size::ICON_MD, icon_color)
-                            .into_any_element()
-                    }
+                    PaletteIcon::Provider(provider) => provider_brand_mark(
+                        provider,
+                        tokens::size::ICON_MD,
+                        if highlighted { 1.0 } else { 0.85 },
+                        &theme,
+                    )
+                    .into_any_element(),
                 };
                 let importing = match &item.action {
                     PaletteAction::ResumeProviderSession(summary) => self
@@ -1895,7 +1884,11 @@ impl Launcher {
                                     motion::spin(icon(
                                         "icons/loader-circle.svg",
                                         tokens::size::ICON_MD,
-                                        icon_color,
+                                        if highlighted {
+                                            theme.text
+                                        } else {
+                                            theme.text_tertiary
+                                        },
                                     ))
                                 } else {
                                     row_mark

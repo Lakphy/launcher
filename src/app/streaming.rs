@@ -693,6 +693,11 @@ impl Launcher {
                         );
                     }
                 }
+                if success {
+                    self.mark_session_unread_if_unseen(session_id);
+                } else {
+                    self.clear_session_unread(session_id);
+                }
                 self.finish_active_turn(
                     session_id,
                     if success {
@@ -796,6 +801,7 @@ impl Launcher {
                 } else {
                     false
                 };
+                self.clear_session_unread(session_id);
                 let finished_turn = should_finish_turn
                     && self
                         .finish_active_turn(session_id, TurnStatus::Failed)
