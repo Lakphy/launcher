@@ -16,6 +16,10 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.3.7]
+
+- Improve the reliability of Linux and Windows release checks for Claude model discovery and quota retries. This patch has no user-facing changes.
+
 ## [0.3.6]
 
 - Restart running coding-agent providers from the model picker (`Cmd/Ctrl+Shift+R`) or Provider Settings across desktop and web without losing session state.
