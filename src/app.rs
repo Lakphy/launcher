@@ -1230,6 +1230,7 @@ pub struct Launcher {
     /// When each provider's last fetch settled, successful or not — the
     /// refresh backoff measures from here.
     plan_usage_checked_at: HashMap<ProviderKind, std::time::SystemTime>,
+    plan_usage_received_at: HashMap<ProviderKind, i64>,
     /// Providers whose turn settled since the last fetch, so the meters have
     /// moved.
     plan_usage_stale: HashSet<ProviderKind>,
@@ -1659,7 +1660,8 @@ pub struct Launcher {
     /// Positioned, syntax-tokenized diff rows for expanded file-change
     /// activities. Built once when the activity is expanded and dropped when it
     /// collapses or its changes are replaced, so a frame only indexes rows.
-    activity_diffs: RefCell<HashMap<Uuid, Rc<activity_diff::Diff>>>,
+    activity_diffs: HashMap<Uuid, (u64, Option<activity_diff::Diff>)>,
+    activity_diff_generation: u64,
     /// Viewports for those diffs. Separate from `activity_scroll_viewports`
     /// because a failed edit shows both its diff and the error it returned.
     activity_diff_viewports: RefCell<HashMap<Uuid, ActivityScrollViewport>>,
@@ -2870,6 +2872,7 @@ impl Launcher {
                 plan_usage_pending: HashMap::new(),
                 plan_usage_unconfigured: HashSet::new(),
                 plan_usage_checked_at: HashMap::new(),
+                plan_usage_received_at: HashMap::new(),
                 plan_usage_stale: HashSet::new(),
                 usage_history: None,
                 usage_history_pending_for: None,
@@ -3094,7 +3097,8 @@ impl Launcher {
                 activity_markdown: RefCell::new(HashMap::new()),
                 reasoning_window_starts: RefCell::new(HashMap::new()),
                 activity_scroll_viewports: RefCell::new(HashMap::new()),
-                activity_diffs: RefCell::new(HashMap::new()),
+                activity_diffs: HashMap::new(),
+                activity_diff_generation: 0,
                 activity_diff_viewports: RefCell::new(HashMap::new()),
                 markdown_link_handler,
                 transcript_selection: TranscriptSelection::default(),

@@ -2279,6 +2279,8 @@ quota.no_deepseek:
   en: "Requires an official DeepSeek API account key"
 quota.no_account:
   en: "No supported account credentials found"
+quota.last_success:
+  en: "Last reading %{time}"
 quota.failed:
   en: "Latest check failed"
 quota.waiting:

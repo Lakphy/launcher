@@ -6,7 +6,7 @@
 //! syntax-tokenized rows the Review panel reads. This module only decides how
 //! much of that snapshot a transcript row should carry.
 
-use crate::model::ActivityItem;
+use crate::model::ActivityFileChange;
 use crate::review_diff::{self, LineKind, Snapshot};
 
 /// A diff inside a transcript row is a summary, not a review surface: past
@@ -42,15 +42,22 @@ impl Diff {
 ///
 /// Runs once when the activity is expanded — never from a row builder — and
 /// the caller keeps the result until the activity's changes are replaced.
-pub(super) fn build(activity: &ActivityItem) -> Diff {
-    let mut snapshot = review_diff::from_file_changes(&activity.file_changes);
+pub(super) fn build(changes: &[ActivityFileChange]) -> Diff {
+    let single = changes
+        .iter()
+        .filter(|change| change.diff.is_some())
+        .take(2)
+        .count()
+        == 1;
+    let (mut snapshot, omitted) =
+        review_diff::from_file_changes_limited(changes, MAX_ROWS + usize::from(single));
     // One file needs no header: the activity's own row already names it.
     if snapshot.files.len() < 2 {
         snapshot
             .lines
             .retain(|line| line.kind != LineKind::FileHeader);
     }
-    let hidden_rows = snapshot.lines.len().saturating_sub(MAX_ROWS);
+    let hidden_rows = omitted + snapshot.lines.len().saturating_sub(MAX_ROWS);
     snapshot.lines.truncate(MAX_ROWS);
     Diff {
         snapshot,
@@ -61,14 +68,6 @@ pub(super) fn build(activity: &ActivityItem) -> Diff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ActivityFileChange, ActivityKind};
-
-    fn activity(changes: Vec<ActivityFileChange>) -> ActivityItem {
-        let mut activity = ActivityItem::new(None, ActivityKind::FileChange, "Edit", None, true);
-        activity.file_changes = changes;
-        activity
-    }
-
     fn change(path: &str, diff: &str) -> ActivityFileChange {
         ActivityFileChange {
             path: path.into(),
@@ -81,10 +80,10 @@ mod tests {
 
     #[test]
     fn positioned_hunks_number_both_sides() {
-        let diff = build(&activity(vec![change(
+        let diff = build(&[change(
             "src/lib.rs",
             "@@ -10,3 +10,3 @@\n let kept = 1;\n-let old = 2;\n+let new = 2;\n",
-        )]));
+        )]);
 
         let code = diff
             .snapshot
@@ -119,10 +118,7 @@ mod tests {
 
     #[test]
     fn positionless_hunks_render_without_inventing_line_numbers() {
-        let diff = build(&activity(vec![change(
-            "src/lib.rs",
-            "@@\n-let old = 2;\n+let new = 2;\n",
-        )]));
+        let diff = build(&[change("src/lib.rs", "@@\n-let old = 2;\n+let new = 2;\n")]);
 
         assert!(!diff.has_line_numbers());
         assert!(
@@ -135,7 +131,7 @@ mod tests {
 
     #[test]
     fn several_files_are_labeled_and_a_single_file_is_not() {
-        let one = build(&activity(vec![change("src/one.rs", "@@\n+one\n")]));
+        let one = build(&[change("src/one.rs", "@@\n+one\n")]);
         assert!(
             one.snapshot
                 .lines
@@ -143,10 +139,10 @@ mod tests {
                 .all(|line| line.kind != LineKind::FileHeader)
         );
 
-        let two = build(&activity(vec![
+        let two = build(&[
             change("src/one.rs", "@@\n+one\n"),
             change("src/two.rs", "@@\n+two\n"),
-        ]));
+        ]);
         let files = two
             .snapshot
             .lines
@@ -161,12 +157,13 @@ mod tests {
     #[test]
     fn an_oversized_diff_is_capped_and_reports_what_it_dropped() {
         let body = std::iter::once("@@\n".to_owned())
-            .chain((0..MAX_ROWS + 20).map(|line| format!("+line {line}\n")))
+            .chain((0..MAX_ROWS + 50_000).map(|line| format!("+line {line}\n")))
             .collect::<String>();
 
-        let diff = build(&activity(vec![change("src/lib.rs", &body)]));
+        let diff = build(&[change("src/lib.rs", &body)]);
 
         assert_eq!(diff.snapshot.lines.len(), MAX_ROWS);
-        assert_eq!(diff.hidden_rows, 20);
+        assert_eq!(diff.hidden_rows, 50_000);
+        assert!(diff.snapshot.lines.capacity() < MAX_ROWS * 2);
     }
 }

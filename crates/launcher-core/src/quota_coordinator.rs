@@ -1,15 +1,16 @@
 //! Daemon-owned quota coordination: per-provider singleflight, short-lived
 //! cache, live driver snapshot merging, and background staggered polling.
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use crossbeam_channel::unbounded;
 use launcher_protocol::model::ProviderKind;
 use launcher_protocol::usage::PlanUsage;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
+use uuid::Uuid;
 
 use crate::quota_history::QuotaHistoryStore;
 use crate::server::QuotaNotifier;
@@ -18,7 +19,7 @@ use crate::settings::DaemonSettingsStore;
 /// Coalesce bursty multi-client opens (e.g. desktop + web opening the meter
 /// within seconds) without serving stale numbers after a turn completes.
 const CACHE_TTL_OK: Duration = Duration::from_secs(30);
-const CACHE_TTL_ERR: Duration = Duration::from_secs(15);
+const MAX_RETRY: Duration = Duration::from_secs(30 * 60);
 const SCHEDULER_TICK: Duration = Duration::from_secs(1);
 const SCHEDULER_RETRY_INTERVAL: Duration = Duration::from_secs(90);
 const SCHEDULER_DISABLED_RECHECK: Duration = Duration::from_secs(30);
@@ -30,41 +31,61 @@ const SCHEDULER_STAGGER_STEP: Duration = Duration::from_secs(3);
 struct SettledQuota {
     at: Instant,
     revision: u64,
+    fetch_id: Uuid,
+    fetch_ms: u64,
+    failures: u32,
     result: Result<Option<PlanUsage>, String>,
+}
+
+impl SettledQuota {
+    fn ttl(&self) -> Duration {
+        if self.failures == 0 {
+            return CACHE_TTL_OK;
+        }
+        // Stable for every reader of this result. Never let the desktop's
+        // periodic reads bypass the scheduler's retry deadline.
+        let base = SCHEDULER_RETRY_INTERVAL * (1 << (self.failures - 1).min(5));
+        let jitter = self.fetch_id.as_bytes()[0] as u32 % 11;
+        (base + base * jitter / 100).min(MAX_RETRY)
+    }
+
+    fn read(
+        &self,
+        request: Option<Uuid>,
+        provider: ProviderKind,
+        source: &'static str,
+        wait: Duration,
+    ) -> anyhow::Result<Option<PlanUsage>> {
+        if let Some(request) = request {
+            let mut event = launcher_diagnostics::Event::new("quota.read");
+            event.request = Some(request);
+            event.provider = Some(provider.id());
+            event.fetch_id = Some(self.fetch_id);
+            event.source = Some(source);
+            event.fetch_ms = Some(self.fetch_ms);
+            event.wait_ms = Some(wait.as_millis() as u64);
+            event.emit();
+        }
+        self.result.clone().map_err(|message| anyhow!(message))
+    }
+}
+
+struct Probe {
+    revision: u64,
+    result: OnceLock<SettledQuota>,
 }
 
 #[derive(Default)]
 struct ProviderSlot {
-    in_flight: bool,
-    in_flight_generation: u64,
+    in_flight: Option<Arc<Probe>>,
     last_settled: Option<SettledQuota>,
-    last_waiter_result: Option<(u64, Result<Option<PlanUsage>, String>)>,
 }
 
 #[derive(Default)]
 struct ProviderQuotaState {
     slot: Mutex<ProviderSlot>,
-    done: Condvar,
-}
-
-struct InFlightGuard<'a> {
-    state: &'a ProviderQuotaState,
-    generation: u64,
-    finished: bool,
-}
-
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            let mut slot = self.state.slot.lock();
-            slot.in_flight = false;
-            slot.last_waiter_result = Some((
-                self.generation,
-                Err("quota probe aborted unexpectedly".into()),
-            ));
-            self.state.done.notify_all();
-        }
-    }
+    // Serialize publication to history and memory, never the upstream fetch.
+    publish: Mutex<()>,
 }
 
 pub(crate) struct QuotaCoordinator {
@@ -124,24 +145,18 @@ impl QuotaCoordinator {
     pub fn fetch(
         &self,
         provider: ProviderKind,
-        _binary_override: Option<&str>,
+        request: Option<Uuid>,
         cli_version: Option<&str>,
         force: bool,
     ) -> anyhow::Result<Option<PlanUsage>> {
         self.remember_cli_version(provider, cli_version);
-        let settings_doc = self.settings.get();
-        let resolved_override = settings_doc
-            .provider_binary_overrides
-            .get(&provider)
-            .cloned();
-        let resolved_version = cli_version
-            .map(str::to_owned)
-            .or_else(|| self.cached_cli_version(provider));
-        self.fetch_with(provider, force, move || {
+        self.fetch_with(provider, request, force, || {
+            let settings = self.settings.get();
+            let version = self.cached_cli_version(provider);
             crate::usage::fetch_provider_quota(
                 provider,
-                resolved_override.as_deref(),
-                resolved_version.as_deref(),
+                settings.provider_binary_overrides.get(&provider).map(String::as_str),
+                version.as_deref(),
             )
         })
     }
@@ -149,6 +164,7 @@ impl QuotaCoordinator {
     pub(crate) fn fetch_with<F>(
         &self,
         provider: ProviderKind,
+        request: Option<Uuid>,
         force: bool,
         fetcher: F,
     ) -> anyhow::Result<Option<PlanUsage>>
@@ -159,57 +175,90 @@ impl QuotaCoordinator {
             return Ok(None);
         };
         let state = self.provider_state(provider);
-        let generation = {
+        let probe = {
             let mut slot = state.slot.lock();
-            if !force
-                && let Some(settled) = &slot.last_settled
-                && settled.revision == revision
+            if let Some(probe) = &slot.in_flight
+                && probe.revision == revision
             {
-                let ttl = if settled.result.is_ok() {
-                    CACHE_TTL_OK
-                } else {
-                    CACHE_TTL_ERR
-                };
-                if settled.at.elapsed() < ttl {
-                    return settled
-                        .result
-                        .clone()
-                        .map_err(|message| anyhow!(message));
-                }
-            }
-            if slot.in_flight {
-                let target_gen = slot.in_flight_generation;
-                while slot.in_flight && slot.in_flight_generation == target_gen {
-                    state.done.wait(&mut slot);
-                }
-                if self.settings.quota_revision(provider) != Some(revision) {
-                    return Ok(None);
-                }
-                if let Some((result_gen, result)) = &slot.last_waiter_result
-                    && *result_gen >= target_gen
+                Arc::clone(probe)
+            } else {
+                if !force
+                    && let Some(settled) = &slot.last_settled
+                    && settled.revision == revision
+                    && settled.at.elapsed() < settled.ttl()
                 {
-                    return result.clone().map_err(|message| anyhow!(message));
+                    return settled.read(request, provider, "cache", Duration::ZERO);
                 }
-                return Ok(None);
+                let probe = Arc::new(Probe {
+                    revision,
+                    result: OnceLock::new(),
+                });
+                slot.in_flight = Some(Arc::clone(&probe));
+                probe
             }
-            slot.in_flight = true;
-            slot.in_flight_generation = slot.in_flight_generation.saturating_add(1);
-            slot.in_flight_generation
         };
 
-        let mut guard = InFlightGuard {
-            state: &state,
-            generation,
-            finished: false,
-        };
+        // Waiters hold this exact probe, so a subsequent forced refresh
+        // cannot replace their result or its diagnostic identity.
+        let waiting = Instant::now();
+        let mut direct = false;
+        let mut notify = false;
+        let settled = probe.result.get_or_init(|| {
+            direct = true;
+            let (settled, changed) = self.collect(provider, &state, revision, fetcher);
+            notify = changed;
+            settled
+        });
+        if direct {
+            let mut slot = state.slot.lock();
+            if slot
+                .in_flight
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &probe))
+            {
+                slot.in_flight = None;
+            }
+            drop(slot);
+            if notify {
+                self.notify_updated(provider);
+            }
+        }
+        if self.settings.quota_revision(provider) != Some(revision) {
+            return Ok(None);
+        }
+        if direct {
+            settled.read(request, provider, "direct", Duration::ZERO)
+        } else {
+            settled.read(request, provider, "joined", waiting.elapsed())
+        }
+    }
+
+    fn collect(
+        &self,
+        provider: ProviderKind,
+        state: &ProviderQuotaState,
+        revision: u64,
+        fetcher: impl FnOnce() -> anyhow::Result<Option<PlanUsage>>,
+    ) -> (SettledQuota, bool) {
         let started = Instant::now();
+        let fetch_id = Uuid::new_v4();
         let result = fetcher();
+        let fetch_ms = started.elapsed().as_millis() as u64;
         if let Err(error) = &result {
             let mut event = launcher_diagnostics::Event::new("quota.fetch_failed");
             event.provider = Some(provider.id());
-            event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+            event.fetch_id = Some(fetch_id);
+            event.elapsed_ms = Some(fetch_ms);
             event.describe_error(error.root_cause());
             event.emit();
+        }
+        let _publish = state.publish.lock();
+        // A live driver reading received during a slow probe is newer.
+        if let Some(live) = &state.slot.lock().last_settled
+            && live.revision == revision
+            && live.at >= started
+        {
+            return (live.clone(), false);
         }
         let still_valid = self.settings.quota_revision(provider) == Some(revision);
         let outcome = if still_valid {
@@ -228,29 +277,31 @@ impl QuotaCoordinator {
             Ok(None)
         };
 
-        let should_notify = {
-            let mut slot = state.slot.lock();
-            slot.in_flight = false;
-            let was_empty = slot
-                .last_settled
+        let mut slot = state.slot.lock();
+        let was_empty = slot.last_settled.as_ref().is_some_and(|settled| {
+            settled.revision == revision && matches!(settled.result, Ok(None))
+        });
+        let failures = if outcome.is_err() {
+            slot.last_settled
                 .as_ref()
-                .is_some_and(|settled| settled.revision == revision && matches!(settled.result, Ok(None)));
-            if still_valid {
-                slot.last_settled = Some(SettledQuota {
-                    at: Instant::now(),
-                    revision,
-                    result: outcome.clone(),
-                });
-            }
-            slot.last_waiter_result = Some((generation, outcome.clone()));
-            guard.finished = true;
-            state.done.notify_all();
-            still_valid && !(was_empty && matches!(outcome, Ok(None)))
+                .filter(|last| last.revision == revision)
+                .map_or(1, |last| last.failures.saturating_add(1))
+        } else {
+            0
         };
-        if should_notify {
-            self.notify_updated(provider);
+        let notify = still_valid && !(was_empty && matches!(outcome, Ok(None)));
+        let settled = SettledQuota {
+            at: Instant::now(),
+            revision,
+            fetch_id,
+            fetch_ms,
+            failures,
+            result: outcome,
+        };
+        if still_valid {
+            slot.last_settled = Some(settled.clone());
         }
-        outcome.map_err(|message| anyhow!(message))
+        (settled, notify)
     }
 
     /// Merge and persist a live rate-limit snapshot pushed by an active driver
@@ -264,6 +315,7 @@ impl QuotaCoordinator {
     ) -> Option<PlanUsage> {
         let revision = self.settings.quota_revision(provider)?;
         let state = self.provider_state(provider);
+        let publish = state.publish.lock();
         let cached_previous = {
             let slot = state.slot.lock();
             slot.last_settled
@@ -289,9 +341,13 @@ impl QuotaCoordinator {
             slot.last_settled = Some(SettledQuota {
                 at: Instant::now(),
                 revision,
+                fetch_id: Uuid::new_v4(),
+                fetch_ms: 0,
+                failures: 0,
                 result: Ok(Some(merged.clone())),
             });
         }
+        drop(publish);
         self.notify_updated(provider);
         Some(merged)
     }
@@ -375,7 +431,14 @@ impl QuotaCoordinator {
                             let outcome = coordinator.fetch(provider, None, None, false);
                             let interval = match outcome {
                                 Ok(_) => crate::usage::quota_poll_interval(provider),
-                                Err(_) => SCHEDULER_RETRY_INTERVAL,
+                                Err(_) => coordinator
+                                    .provider_state(provider)
+                                    .slot
+                                    .lock()
+                                    .last_settled
+                                    .as_ref()
+                                    .and_then(|last| last.ttl().checked_sub(last.at.elapsed()))
+                                    .unwrap_or(SCHEDULER_RETRY_INTERVAL),
                             };
                             let _ = worker_tx.send((provider, interval));
                         });
@@ -474,7 +537,7 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
                 coordinator
-                    .fetch_with(ProviderKind::Codex, false, || {
+                    .fetch_with(ProviderKind::Codex, None, false, || {
                         calls.fetch_add(1, Ordering::SeqCst);
                         std::thread::sleep(Duration::from_millis(80));
                         Ok(Some(PlanUsage {
@@ -495,7 +558,7 @@ mod tests {
 
         // Cached reading serves subsequent non-forced calls without re-probing.
         let cached = coordinator
-            .fetch_with(ProviderKind::Codex, false, || {
+            .fetch_with(ProviderKind::Codex, None, false, || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok(None)
             })
@@ -506,7 +569,7 @@ mod tests {
 
         // `force = true` bypasses the cache and triggers a fresh probe.
         let forced = coordinator
-            .fetch_with(ProviderKind::Codex, true, || {
+            .fetch_with(ProviderKind::Codex, None, true, || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok(Some(PlanUsage {
                     plan_label: Some("Pro".into()),
@@ -519,6 +582,86 @@ mod tests {
             .unwrap();
         assert_eq!(forced.plan_label.as_deref(), Some("Pro"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        drop(coordinator);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failures_back_off_per_provider_and_force_can_recover() {
+        let root = std::env::temp_dir().join(format!("launcher-backoff-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let coordinator = make_coordinator(&root);
+        let provider = ProviderKind::Grok;
+        let state = coordinator.provider_state(provider);
+        let mut prior = Duration::ZERO;
+        let reading = PlanUsage {
+            plan_label: Some("Pro".into()),
+            windows: vec![],
+            balances: vec![PlanBalance::credits(0.0)],
+            banked_resets: vec![],
+        };
+        coordinator
+            .fetch_with(provider, None, true, || Ok(Some(reading.clone())))
+            .unwrap();
+        state.slot.lock().last_settled.as_mut().unwrap().at -= CACHE_TTL_OK;
+        for _ in 0..7 {
+            assert!(
+                coordinator
+                    .fetch_with(provider, None, false, || Err(anyhow!("timeout")))
+                    .is_err()
+            );
+            let ttl = state.slot.lock().last_settled.as_ref().unwrap().ttl();
+            assert!(ttl > prior || ttl == MAX_RETRY);
+            assert!(ttl <= MAX_RETRY);
+            prior = ttl;
+            assert!(
+                coordinator
+                    .fetch_with(provider, None, false, || panic!("cached"))
+                    .is_err()
+            );
+            state.slot.lock().last_settled.as_mut().unwrap().at -= ttl;
+        }
+        assert_eq!(prior, MAX_RETRY);
+        coordinator
+            .fetch_with(ProviderKind::Codex, None, false, || Ok(None))
+            .unwrap();
+        assert_eq!(
+            coordinator.history.latest_usage(provider).unwrap(),
+            Some(reading.clone())
+        );
+        coordinator
+            .fetch_with(provider, None, true, || Ok(Some(reading)))
+            .unwrap();
+        assert_eq!(
+            state.slot.lock().last_settled.as_ref().unwrap().ttl(),
+            CACHE_TTL_OK
+        );
+        drop(coordinator);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn slow_probe_cannot_replace_newer_live_quota() {
+        let root = std::env::temp_dir().join(format!("launcher-live-race-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let coordinator = make_coordinator(&root);
+        let provider = ProviderKind::Codex;
+        let live = PlanUsage {
+            plan_label: Some("live".into()),
+            windows: vec![],
+            balances: vec![PlanBalance::credits(5.0)],
+            banked_resets: vec![],
+        };
+        let result = coordinator
+            .fetch_with(provider, None, false, || {
+                coordinator
+                    .record_live_update(provider, live.clone())
+                    .unwrap();
+                Err(anyhow!("late timeout"))
+            })
+            .unwrap();
+        assert_eq!(result.as_ref(), Some(&live));
+        assert_eq!(coordinator.history.latest_usage(provider).unwrap(), result);
         drop(coordinator);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -561,7 +704,7 @@ mod tests {
             }],
         };
         coordinator
-            .fetch_with(ProviderKind::Codex, true, || Ok(Some(initial)))
+            .fetch_with(ProviderKind::Codex, None, true, || Ok(Some(initial)))
             .unwrap();
 
         let partial = PlanUsage {

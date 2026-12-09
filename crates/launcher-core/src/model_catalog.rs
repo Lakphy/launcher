@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use crate::model::{ProviderAgentPreset, ProviderKind, ProviderModel, ProviderModelOption};
 use launcher_protocol::model_catalog::normalize_cursor_reasoning_effort;
 
+const MODEL_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const CODEX_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The probe answers only after the agent has finished loading its extensions,
@@ -143,7 +144,10 @@ pub(crate) fn discover_live_catalog(
         // Amp exposes stable agent modes rather than a model inventory. Keep
         // the picker aligned with the modes advertised by the current CLI.
         ProviderKind::Amp => (Vec::new(), None),
-        ProviderKind::Antigravity => (discover_antigravity_models(binary), None),
+        ProviderKind::Antigravity => (
+            discover_antigravity_models(binary, MODEL_COMMAND_TIMEOUT),
+            None,
+        ),
         ProviderKind::Codex => (discover_codex_models(binary), None),
         ProviderKind::Claude => (discover_claude_models(binary), None),
         ProviderKind::Cursor => (discover_cursor_models(binary), None),
@@ -328,11 +332,24 @@ fn claude_release_label(label: &str, description: Option<&str>) -> String {
     }
 }
 
-fn discover_antigravity_models(binary: &Path) -> Vec<ProviderModel> {
+fn discover_antigravity_models(binary: &Path, timeout: Duration) -> Vec<ProviderModel> {
     let mut command = crate::command_env::command(binary);
     let command = command.arg("models").stdin(Stdio::null());
-    let Ok(output) = crate::command_env::output(command) else {
-        return Vec::new();
+    let started = Instant::now();
+    let output = match crate::command_env::run_capture(command, timeout) {
+        Ok(output) if output.status.success() => output,
+        result => {
+            let mut event = launcher_diagnostics::Event::new("provider.discovery_failed");
+            event.provider = Some(ProviderKind::Antigravity.id());
+            event.operation = Some("models");
+            event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+            match result {
+                Err(error) => event.describe_error(error.root_cause()),
+                Ok(_) => event.cause = Some("process_exit"),
+            }
+            event.emit();
+            return Vec::new();
+        }
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
     let default_setting = read_antigravity_default_model();
@@ -562,7 +579,7 @@ fn discover_cursor_models(binary: &Path) -> Vec<ProviderModel> {
     }
     let mut command = crate::command_env::command(binary);
     let command = command.arg("models");
-    let Ok(output) = crate::command_env::output(command) else {
+    let Ok(output) = crate::command_env::run_capture(command, MODEL_COMMAND_TIMEOUT) else {
         return Vec::new();
     };
     let combined = format!(
@@ -1052,7 +1069,7 @@ fn parse_deepseek_model_catalog(catalog: &Value) -> Vec<ProviderModel> {
 fn discover_fx_models(binary: &Path) -> Vec<ProviderModel> {
     let mut command = crate::command_env::command(binary);
     let command = command.args(["models", "--json"]);
-    let Ok(output) = crate::command_env::output(command) else {
+    let Ok(output) = crate::command_env::run_capture(command, MODEL_COMMAND_TIMEOUT) else {
         return Vec::new();
     };
     let Ok(catalog) = serde_json::from_slice::<Value>(&output.stdout) else {
@@ -1064,7 +1081,7 @@ fn discover_fx_models(binary: &Path) -> Vec<ProviderModel> {
 fn discover_fx_default_model(binary: &Path) -> Option<String> {
     let mut command = crate::command_env::command(binary);
     let command = command.args(["status", "--json"]);
-    let output = crate::command_env::output(command).ok()?;
+    let output = crate::command_env::run_capture(command, MODEL_COMMAND_TIMEOUT).ok()?;
     let status = serde_json::from_slice::<Value>(&output.stdout).ok()?;
     status
         .get("model")
@@ -1100,7 +1117,7 @@ fn parse_fx_models(catalog: &Value, default_model: Option<&str>) -> Vec<Provider
 fn discover_grok_models(binary: &Path) -> Vec<ProviderModel> {
     let mut command = crate::command_env::command(binary);
     let command = command.arg("models");
-    let Ok(output) = crate::command_env::output(command) else {
+    let Ok(output) = crate::command_env::run_capture(command, MODEL_COMMAND_TIMEOUT) else {
         return Vec::new();
     };
     let combined = format!(
@@ -1157,7 +1174,7 @@ fn parse_grok_models(output: &str) -> Vec<ProviderModel> {
 fn discover_kimi_models(binary: &Path) -> Vec<ProviderModel> {
     let mut command = crate::command_env::command(binary);
     let command = command.args(["provider", "list", "--json"]);
-    let Ok(output) = crate::command_env::output(command) else {
+    let Ok(output) = crate::command_env::run_capture(command, MODEL_COMMAND_TIMEOUT) else {
         return Vec::new();
     };
     let Ok(catalog) = serde_json::from_slice::<Value>(&output.stdout) else {
@@ -1169,7 +1186,7 @@ fn discover_kimi_models(binary: &Path) -> Vec<ProviderModel> {
 fn discover_kimi_default_model(binary: &Path) -> Option<String> {
     let mut command = crate::command_env::command(binary);
     let command = command.args(["provider", "list"]);
-    let output = crate::command_env::output(command).ok()?;
+    let output = crate::command_env::run_capture(command, MODEL_COMMAND_TIMEOUT).ok()?;
     parse_kimi_default_model(&String::from_utf8_lossy(&output.stdout))
 }
 
@@ -1852,6 +1869,33 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&path, permissions).unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_model_discovery_does_not_block_version_detection() {
+        let binary = write_fake_model_cli(
+            "stalled",
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo 1.2.3
+    exit 0
+fi
+sleep 110
+"#,
+        );
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let models =
+                scope.spawn(|| discover_antigravity_models(&binary, Duration::from_millis(200)));
+            assert_eq!(
+                crate::model::probe_provider_version(&binary).as_deref(),
+                Some("1.2.3")
+            );
+            assert!(models.join().unwrap().is_empty());
+        });
+        assert!(started.elapsed() < Duration::from_secs(5));
+        std::fs::remove_file(binary).unwrap();
     }
 
     #[test]

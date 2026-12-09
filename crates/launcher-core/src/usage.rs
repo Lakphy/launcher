@@ -474,12 +474,22 @@ fn grok_billing_over_stdio(child: &mut std::process::Child) -> anyhow::Result<Va
     let wait_for = |id: u64| -> anyhow::Result<Value> {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
+            let timeout = || {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    tr!("usage_error.grok_billing_timeout"),
+                )
+            };
             let remaining = deadline
                 .checked_duration_since(std::time::Instant::now())
-                .ok_or_else(|| anyhow!(tr!("usage_error.grok_billing_timeout")))?;
-            let message = lines
-                .recv_timeout(remaining)
-                .map_err(|_| anyhow!(tr!("usage_error.grok_billing_timeout")))?;
+                .ok_or_else(timeout)?;
+            let message = lines.recv_timeout(remaining).map_err(|error| match error {
+                crossbeam_channel::RecvTimeoutError::Timeout => timeout(),
+                crossbeam_channel::RecvTimeoutError::Disconnected => std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    tr!("usage_error.grok_stdout_unavailable"),
+                ),
+            })?;
             if message.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }

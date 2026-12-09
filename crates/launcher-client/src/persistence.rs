@@ -1003,17 +1003,22 @@ impl StateStore {
     pub fn save(&self, state: &mut PersistedState) -> io::Result<()> {
         self.write_app_settings(&state.app_settings())?;
         self.write_app_state(&state.app_state())?;
+        self.save_tasks(state)
+    }
+
+    /// Provider events change the session projection only. Keep the ordered
+    /// daemon notification, without rewriting and syncing desktop preferences.
+    pub fn save_tasks(&self, state: &mut PersistedState) -> io::Result<()> {
         if !self.task_state_loaded.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "task state was not loaded; refusing to overwrite daemon data",
             ));
         }
-        let dirty_ids = state.dirty_sessions.clone();
         let sessions = state
             .sessions
             .iter()
-            .filter(|session| dirty_ids.contains(&session.id))
+            .filter(|session| state.dirty_sessions.contains(&session.id))
             .cloned()
             .collect();
         let live_session_ids = state.sessions.iter().map(|session| session.id).collect();

@@ -176,10 +176,13 @@ impl Launcher {
                         // Mirror the latest persisted snapshot into `plan_usage`
                         // if we have not fetched this provider live yet.
                         if !this.plan_usage.contains_key(&provider)
-                            && let Some(latest) =
-                                samples.iter().rev().find_map(|s| s.usage.clone())
+                            && let Some((at, latest)) = samples
+                                .iter()
+                                .rev()
+                                .find_map(|s| s.usage.as_ref().map(|usage| (s.at, usage)))
                         {
-                            this.plan_usage.insert(provider, latest);
+                            this.plan_usage_received_at.insert(provider, at);
+                            this.plan_usage.insert(provider, latest.clone());
                         }
                         this.quota_page.samples = Some(samples);
                         this.quota_page.error = None;
@@ -330,9 +333,18 @@ impl Launcher {
         }
     }
 
+    pub(super) fn quota_failure_status(&self, provider: ProviderKind) -> String {
+        let mut status = tr!("quota.failed");
+        if let Some(at) = self.plan_usage_received_at.get(&provider) {
+            status.push_str(" · ");
+            status.push_str(&tr!("quota.last_success", time = local_stamp(*at)));
+        }
+        status
+    }
+
     fn quota_status(&self, provider: ProviderKind) -> Option<String> {
         if self.plan_usage_error.contains_key(&provider) {
-            return Some(tr!("quota.failed"));
+            return Some(self.quota_failure_status(provider));
         }
         if self.plan_usage_unconfigured.contains(&provider) {
             return Some(match provider {

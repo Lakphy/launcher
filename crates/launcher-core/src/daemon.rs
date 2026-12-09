@@ -1,9 +1,11 @@
 //! Provider backend and driver-event wire translation for `launcher-daemon`.
 
+mod discovery;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Weak};
 
 use crate::command_env::ensure_shell_environment;
 use crate::{
@@ -49,6 +51,7 @@ fn trim_resident_transcripts(state: &mut PersistedState, pinned: &HashSet<Uuid>)
 pub struct LauncherBackend {
     sessions: Mutex<HashMap<Uuid, (Uuid, DriverHandle)>>,
     updating_providers: Mutex<HashSet<ProviderKind>>,
+    discovery: discovery::Discovery,
     terminals: Mutex<HashMap<Uuid, (Uuid, crate::terminal::DaemonTerminal)>>,
     #[cfg(all(test, unix))]
     terminal_shell: Option<alacritty_terminal::tty::Shell>,
@@ -67,7 +70,7 @@ pub struct LauncherBackend {
             (std::time::Instant, crate::usage_history::UsageHistory),
         >,
     >,
-    checkpoint_capture_locks: Mutex<HashMap<(PathBuf, Uuid, usize), Arc<Mutex<()>>>>,
+    checkpoint_capture_locks: Mutex<HashMap<(PathBuf, Uuid, usize), Weak<Mutex<()>>>>,
     usage_rates_dir: std::path::PathBuf,
     default_cwd: std::path::PathBuf,
 }
@@ -102,6 +105,7 @@ impl LauncherBackend {
         Ok(Self {
             sessions: Mutex::new(HashMap::new()),
             updating_providers: Mutex::default(),
+            discovery: discovery::Discovery::default(),
             terminals: Mutex::new(HashMap::new()),
             #[cfg(all(test, unix))]
             terminal_shell: None,
@@ -158,13 +162,18 @@ impl LauncherBackend {
         session_id: Uuid,
         turn_count: usize,
     ) -> anyhow::Result<Checkpoint> {
+        let mut timer = crate::checkpoint::CaptureTimer::new(session_id, turn_count);
         let key = (cwd.clone(), session_id, turn_count);
-        let capture_lock = self
-            .checkpoint_capture_locks
-            .lock()
-            .entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone();
+        let capture_lock = {
+            let mut locks = self.checkpoint_capture_locks.lock();
+            // Completed turns should not retain a path and mutex forever.
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            locks.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                locks.insert(key, Arc::downgrade(&lock));
+                lock
+            })
+        };
         let _capture = capture_lock.lock();
 
         {
@@ -192,7 +201,9 @@ impl LauncherBackend {
             }
         }
 
+        timer.stage("lock_and_hydrate", None);
         let checkpoint = crate::checkpoint::capture_turn(&cwd, session_id, turn_count)?;
+        let mut timer = crate::checkpoint::CaptureTimer::new(session_id, turn_count);
         let mut state = self.task_state.lock();
         if let Some(index) = state
             .sessions
@@ -210,6 +221,7 @@ impl LauncherBackend {
                 self.task_store.save(&mut state)?;
             }
         }
+        timer.stage("persist", Some(checkpoint.files.len()));
         Ok(checkpoint)
     }
 }
@@ -247,8 +259,12 @@ fn migrate_projectless_state(
     Ok(())
 }
 
-impl Backend for LauncherBackend {
-    fn handle(&self, request: Request, events: EventSink) -> anyhow::Result<ResponsePayload> {
+impl LauncherBackend {
+    fn execute_request(
+        &self,
+        request: Request,
+        events: EventSink,
+    ) -> anyhow::Result<ResponsePayload> {
         let session_id = request.session_id;
         let runtime_id = request.runtime_id;
         match request.command {
@@ -495,14 +511,14 @@ impl Backend for LauncherBackend {
             }
             Command::FetchPlanUsage {
                 provider,
-                binary_override,
+                binary_override: _,
                 cli_version,
                 force,
             } => {
                 ensure_shell_environment();
                 let usage = self.quota.fetch(
                     provider,
-                    binary_override.as_deref(),
+                    Some(request.request_id),
                     cli_version.as_deref(),
                     force,
                 )?;
@@ -1130,6 +1146,13 @@ impl Backend for LauncherBackend {
                 handle_driver_command(&driver, command)
             }
         }
+    }
+}
+
+impl Backend for LauncherBackend {
+    fn handle(&self, request: Request, events: EventSink) -> anyhow::Result<ResponsePayload> {
+        self.discovery
+            .run(request, |request| self.execute_request(request, events))
     }
 
     fn start_background_tasks(
@@ -2159,6 +2182,7 @@ pub fn encode_enum<T: Serialize>(value: T) -> anyhow::Result<String> {
 struct ProviderTiming {
     started: Option<std::time::Instant>,
     awaiting_output: bool,
+    awaiting_activity: bool,
     output_bytes: u64,
 }
 
@@ -2179,6 +2203,7 @@ impl ProviderTiming {
             DriverEvent::TurnStarted => {
                 self.started = Some(std::time::Instant::now());
                 self.awaiting_output = true;
+                self.awaiting_activity = true;
                 self.output_bytes = 0;
                 "provider.turn_started"
             }
@@ -2190,6 +2215,13 @@ impl ProviderTiming {
                 self.awaiting_output = false;
                 elapsed = self.started.map(|t| t.elapsed());
                 "provider.first_output"
+            }
+            DriverEvent::Activity { .. } | DriverEvent::RichActivity(_)
+                if self.awaiting_activity && self.awaiting_output =>
+            {
+                self.awaiting_activity = false;
+                elapsed = self.started.map(|t| t.elapsed());
+                "provider.first_activity"
             }
             DriverEvent::TurnFinished { success, summary } => {
                 self.awaiting_output = false;
@@ -2213,8 +2245,14 @@ impl ProviderTiming {
         };
         let total_bytes =
             matches!(event, DriverEvent::TurnFinished { .. }).then_some(self.output_bytes);
+        let source = match event {
+            DriverEvent::ReasoningDelta(_) => Some("reasoning"),
+            DriverEvent::TextDelta(_) => Some("text"),
+            _ => None,
+        };
         let mut event = launcher_diagnostics::Event::scoped(name, session, runtime);
         event.output_bytes = total_bytes;
+        event.source = source;
         event.provider = Some(provider.id());
         if let Some(message) = cause {
             event.describe(message);
@@ -2498,10 +2536,20 @@ mod tests {
         let mut timing = ProviderTiming::default();
         let session = Uuid::new_v4();
         let runtime = Uuid::new_v4();
-        let mut record = |event| {
-            timing.observe(&event, crate::model::ProviderKind::Codex, session, runtime)
-        };
+        let mut record =
+            |event| timing.observe(&event, crate::model::ProviderKind::Codex, session, runtime);
         assert!(record(DriverEvent::TurnStarted).is_some());
+        let activity = || DriverEvent::Activity {
+            id: None,
+            kind: ActivityKind::Tool,
+            title: "private".into(),
+            detail: None,
+            complete: false,
+        };
+        let progress = serde_json::to_value(record(activity()).unwrap()).unwrap();
+        assert_eq!(progress["name"], "provider.first_activity");
+        assert!(!progress.to_string().contains("private"));
+        assert!(record(activity()).is_none());
         assert!(record(DriverEvent::TextDelta(String::new())).is_none());
         let first = record(DriverEvent::ReasoningDelta("private reasoning".into())).unwrap();
         let first = serde_json::to_value(first).unwrap();

@@ -1164,6 +1164,7 @@ quota.no_pi: "Pi に対応する Claude または Codex の OAuth アカウン�
 quota.no_fx: "Vercel AI Gateway キー（AI_GATEWAY_API_KEY）が必要です"
 quota.no_deepseek: "DeepSeek 公式 API のアカウントキーが必要です"
 quota.no_account: "対応するアカウントの認証情報がありません"
+quota.last_success: "前回の取得 %{time}"
 quota.failed: "直近の取得に失敗"
 quota.waiting: "取得待ち"
 quota.loading: "履歴を読み込み中…"

@@ -5,8 +5,9 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context as _, anyhow, bail};
 
@@ -309,13 +310,12 @@ struct DiffRange {
 fn collect_review_diff(cwd: &Path, source: ReviewDiffSource) -> anyhow::Result<ReviewDiffData> {
     ensure_repository(cwd)?;
     let range = resolve_diff_range(cwd, source)?;
-    let numstat = diff_output(cwd, &range, &["--numstat"])?;
-    let hydrated = diff_output(cwd, &range, &["--unified=2147483647"])?;
-    let (patch, complete_context) = if hydrated.len() <= MAX_HYDRATED_PATCH_BYTES {
-        (hydrated, true)
-    } else {
-        (diff_output(cwd, &range, &["--unified=3"])?, false)
-    };
+    let stats = diff_command(cwd, &range, "--numstat").output()?;
+    if !stats.status.success() {
+        bail!("{}", command_error(&stats));
+    }
+    let numstat = diff_text(stats.stdout);
+    let (patch, complete_context) = review_patch(cwd, &range, MAX_HYDRATED_PATCH_BYTES)?;
     Ok(ReviewDiffData {
         source,
         numstat,
@@ -425,28 +425,84 @@ fn index_tree(cwd: &Path) -> anyhow::Result<String> {
     }
 }
 
-fn diff_output(cwd: &Path, range: &DiffRange, modes: &[&str]) -> anyhow::Result<String> {
-    let output = crate::command_env::plain_command("git")
+fn diff_command(cwd: &Path, range: &DiffRange, mode: &str) -> Command {
+    let mut command = crate::command_env::plain_command("git");
+    command
         .args([
             "-c",
             "core.quotePath=false",
             "diff",
             "--no-ext-diff",
             "--no-color",
+            mode,
+            "--no-renames",
         ])
-        .args(modes)
-        .arg("--no-renames")
         .arg(&range.from)
         .arg(&range.to)
         .args(["--", "."])
-        .current_dir(cwd)
-        .output()
-        .context("failed to generate Git diff")?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        bail!("{}", command_error(&output))
+        .current_dir(cwd);
+    command
+}
+
+fn diff_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
+fn review_patch(cwd: &Path, range: &DiffRange, limit: usize) -> anyhow::Result<(String, bool)> {
+    for (mode, full) in [("--unified=2147483647", true), ("--unified=3", false)] {
+        let mut child = diff_command(cwd, range, mode)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to generate Git diff")?;
+        // Drain diagnostics concurrently so a full stderr pipe cannot stall
+        // the producer while we read stdout. Always reap it, even on errors.
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let mut bytes = Vec::new();
+        let (overflow, status, error) = std::thread::scope(|scope| {
+            let errors = scope.spawn(move || {
+                let mut error = Vec::new();
+                let _ = stderr.by_ref().take(64 * 1024).read_to_end(&mut error);
+                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+                error
+            });
+            let overflow = stdout
+                .by_ref()
+                .take(limit as u64)
+                .read_to_end(&mut bytes)
+                .and_then(|_| stdout.read(&mut [0u8; 1]))
+                .map(|n| n != 0);
+            drop(stdout);
+            if !matches!(overflow, Ok(false)) {
+                let _ = child.kill();
+            }
+            (overflow, child.wait(), errors.join().unwrap())
+        });
+        let status = status?;
+        if overflow? {
+            if full {
+                // Drop the full-context buffer before starting compact Git.
+                continue;
+            }
+            // A generated file may exceed the limit even without context.
+            // Keep complete lines only. The numstat summary remains intact.
+            bytes.truncate(bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1));
+        } else if !status.success() {
+            bail!(
+                "{}",
+                command_error(&Output {
+                    status,
+                    stdout: Vec::new(),
+                    stderr: error
+                })
+            );
+        }
+        return Ok((diff_text(bytes), full));
     }
+    unreachable!("the compact diff always returns a result")
 }
 
 fn ensure_repository(cwd: &Path) -> anyhow::Result<()> {
@@ -629,6 +685,31 @@ mod tests {
             .is_err()
         );
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_patch_falls_back_and_bounds_even_compact_output() {
+        let root = repository();
+        let file = root.join("src/lib.rs");
+        fs::write(&file, "same\n".repeat(5000)).unwrap();
+        let from = crate::checkpoint::capture_worktree_commit(&root).unwrap();
+        fs::write(&file, format!("{}changed\n", "same\n".repeat(5000))).unwrap();
+        let to = crate::checkpoint::capture_worktree_commit(&root).unwrap();
+        let (patch, full) = review_patch(
+            &root,
+            &DiffRange {
+                from: from.clone(),
+                to,
+            },
+            512,
+        )
+        .unwrap();
+        assert!(!full && patch.contains("+changed") && patch.len() <= 512);
+        fs::write(&file, "新内容\n".repeat(5000)).unwrap();
+        let to = crate::checkpoint::capture_worktree_commit(&root).unwrap();
+        let (patch, full) = review_patch(&root, &DiffRange { from, to }, 512).unwrap();
+        assert!(!full && patch.ends_with('\n') && patch.len() <= 512);
         fs::remove_dir_all(root).unwrap();
     }
 

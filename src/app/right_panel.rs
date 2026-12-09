@@ -4246,16 +4246,32 @@ impl Launcher {
         direction: crate::review_diff::ExpansionDirection,
         cx: &mut Context<Self>,
     ) {
-        let expansion = self
-            .right_panel_diff_snapshot
-            .as_mut()
-            .and_then(|snapshot| Arc::make_mut(snapshot).expand_gap(line_index, direction));
-        let Some(expansion) = expansion else {
+        let Some(snapshot) = self.right_panel_diff_snapshot.clone() else {
             return;
         };
-        self.right_panel_diff_list_state
-            .splice(line_index..line_index + 1, expansion.replacement_count);
-        cx.notify();
+        let original = Arc::downgrade(&snapshot);
+        cx.spawn(async move |launcher, cx| {
+            let prepared = cx
+                .background_executor()
+                .spawn(async move { snapshot.prepare_gap(line_index, direction) })
+                .await;
+            let Some(prepared) = prepared else { return };
+            let _ = launcher.update(cx, |launcher, cx| {
+                let Some(current) = launcher.right_panel_diff_snapshot.as_mut() else {
+                    return;
+                };
+                // A refresh or another expansion can invalidate every row index.
+                if !original.ptr_eq(&Arc::downgrade(current)) {
+                    return;
+                }
+                let expansion = Arc::make_mut(current).apply_gap(line_index, prepared);
+                launcher
+                    .right_panel_diff_list_state
+                    .splice(line_index..line_index + 1, expansion.replacement_count);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// One listener set covers every selectable code line registered while

@@ -513,13 +513,10 @@ pub fn configure_sidebar_material(window: &Window, dark: bool) {
             return;
         }
 
-        // Leave about a fifth of the blurred backdrop visible. White needs
-        // slightly more coverage to keep dark windows from graying the shell.
-        let tint = if dark {
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.07, 0.07, 0.07, 0.80)
-        } else {
-            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.82)
-        };
+        // Keep the shell lighter than the dark content card even over black,
+        // and darker than the white card even over white.
+        let (gray, alpha) = if dark { (0.19, 0.80) } else { (0.94, 0.82) };
+        let tint = NSColor::colorWithSRGBRed_green_blue_alpha(gray, gray, gray, alpha);
 
         SHELL_TINT_VIEW.with_borrow_mut(|slot| {
             let needs_new_view = slot.as_ref().is_none_or(|tint_view| {

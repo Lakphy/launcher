@@ -95,6 +95,7 @@ impl Launcher {
         session_id: Uuid,
         runtime: &mut SessionRuntime,
         item: ActivityItem,
+        cx: &mut Context<Self>,
     ) {
         let previous_phase = runtime.stream_phase;
         if previous_phase == Some(StreamPhase::Text) {
@@ -109,7 +110,7 @@ impl Launcher {
             Some(StreamPhase::Reasoning | StreamPhase::Activity)
         );
         if let Some(session) = self.state.session_mut(session_id) {
-            for block in session.transcript_blocks.iter_mut().rev() {
+            for (block_index, block) in session.transcript_blocks.iter_mut().enumerate().rev() {
                 let matching = block.activities.iter_mut().rev().find(|activity| {
                     item.source_id
                         .as_ref()
@@ -162,10 +163,8 @@ impl Launcher {
                     }
                     session.updated_at = unix_time();
                     runtime.stream_phase = Some(StreamPhase::Activity);
-                    if replaces_changes {
-                        // The rows this activity's diff was built from are gone;
-                        // an expanded card rebuilds from the new ones.
-                        self.activity_diffs.borrow_mut().remove(&activity_id);
+                    if replaces_changes && self.state.selected_session == Some(session_id) {
+                        self.refresh_activity_diff(activity_id, block_index, cx);
                     }
                     return;
                 }
@@ -423,7 +422,7 @@ impl Launcher {
                         && self.state.selected_session == Some(session_id);
                     let item = ActivityItem::new(id, kind, title, detail, complete);
                     self.observe_foreground_command_activity(session_id, &item);
-                    self.update_activity(session_id, runtime, item);
+                    self.update_activity(session_id, runtime, item, cx);
                     if refresh_branch {
                         self.refresh_selected_branch_snapshot(cx);
                     }
@@ -435,7 +434,7 @@ impl Launcher {
                         should_refresh_branch_after_activity(item.kind, item.complete)
                             && self.state.selected_session == Some(session_id);
                     self.observe_foreground_command_activity(session_id, &item);
-                    self.update_activity(session_id, runtime, item);
+                    self.update_activity(session_id, runtime, item, cx);
                     if refresh_branch {
                         self.refresh_selected_branch_snapshot(cx);
                     }
@@ -570,6 +569,8 @@ impl Launcher {
                     && self.provider_enabled(provider)
                 {
                     self.plan_usage.insert(provider, usage);
+                    self.plan_usage_received_at
+                        .insert(provider, unix_time() as i64);
                     self.plan_usage_error.remove(&provider);
                     self.plan_usage_unconfigured.remove(&provider);
                     self.plan_usage_checked_at
@@ -992,7 +993,11 @@ pub(super) fn pop_stream_batch(
                 match (kind, event) {
                     (StreamDeltaKind::Text, DriverEvent::TextDelta(text))
                     | (StreamDeltaKind::Reasoning, DriverEvent::ReasoningDelta(text)) => {
-                        chunk.push_str(&text);
+                        if chunk.is_empty() {
+                            chunk = text;
+                        } else {
+                            chunk.push_str(&text);
+                        }
                     }
                     _ => unreachable!("the stream kind was checked before removing the event"),
                 }
@@ -1035,10 +1040,10 @@ pub(super) fn append_text_delta_to_session(
     if let Some(Some(message)) = existing {
         message.content.push_str(&delta);
     } else {
-        let mut message = session
-            .active_turn_id()
-            .map(|turn_id| Message::new_for_turn(MessageRole::Assistant, delta.clone(), turn_id))
-            .unwrap_or_else(|| Message::new(MessageRole::Assistant, delta));
+        let mut message = match session.active_turn_id() {
+            Some(turn_id) => Message::new_for_turn(MessageRole::Assistant, delta, turn_id),
+            None => Message::new(MessageRole::Assistant, delta),
+        };
         message.streaming = true;
         session.messages.push(message);
     }

@@ -140,8 +140,14 @@ pub(super) fn merge_remote_session_catalog(
         .collect::<Vec<_>>();
     local.retain(|session| !session.has_started() || remote_ids.contains(&session.id));
 
+    let mut positions = local
+        .iter()
+        .enumerate()
+        .map(|(index, session)| (session.id, index))
+        .collect::<HashMap<_, _>>();
     for remote in remote {
-        if let Some(local) = local.iter_mut().find(|session| session.id == remote.id) {
+        if let Some(&index) = positions.get(&remote.id) {
+            let local = &mut local[index];
             local.title = remote.title;
             local.auto_title = remote.auto_title;
             local.project_id = remote.project_id;
@@ -154,6 +160,7 @@ pub(super) fn merge_remote_session_catalog(
                 local.updated_at = remote.updated_at;
             }
         } else {
+            positions.insert(remote.id, local.len());
             local.push(remote);
         }
     }
@@ -2073,7 +2080,8 @@ impl Launcher {
                             // turn's final stream save can disappear on relaunch.
                             cx.spawn(async move |launcher, cx| {
                                 cx.background_executor().timer(STREAM_FRAME_INTERVAL).await;
-                                let _ = launcher.update(cx, |launcher, _| launcher.save());
+                                let _ = launcher
+                                    .update(cx, |launcher, _| launcher.save_task_projection());
                             })
                             .detach();
                         }
@@ -2798,7 +2806,7 @@ impl Launcher {
         }
         if selected {
             self.activities_expanded.clear();
-            self.expanded_activity_items.clear();
+            self.clear_expanded_activities();
             self.expanded_turns.clear();
             self.expanded_changed_files.clear();
             self.transcript_control_focuses.borrow_mut().clear();
@@ -3538,7 +3546,7 @@ impl Launcher {
         self.submission_preparations.insert(session_id);
         if selected {
             self.activities_expanded.clear();
-            self.expanded_activity_items.clear();
+            self.clear_expanded_activities();
             self.expanded_turns.clear();
             self.expanded_changed_files.clear();
             self.transcript_control_focuses.borrow_mut().clear();
@@ -3767,24 +3775,27 @@ impl Launcher {
         // `|` on purpose: a busy provider must not starve the other result
         // queues just because its own drain reported a change first.
         let started = Instant::now();
-        let drivers_changed = self.drain_driver_events(cx);
+        let mut timer = DrainTimer::new();
+        let drivers_changed = self.drain_driver_events(cx, &mut timer);
         let providers_changed =
             self.drain_provider_probe_events() | self.drain_provider_detection_events();
         if providers_changed {
             self.sync_quota_availability(cx);
         }
-        if drivers_changed
+        timer.stage("provider_discovery");
+        let changed = drivers_changed
             | providers_changed
             | self.drain_provider_version_events()
             | self.drain_computer_permission_events()
             | self.drain_plan_usage_events(cx)
             | self.drain_daemon_quota_events(cx)
             | self.drain_daemon_provider_config_events(cx)
-            | self.drain_daemon_settings_sync_events(cx)
-            | self.drain_task_state_sync_events(cx)
-        {
+            | self.drain_daemon_settings_sync_events(cx);
+        timer.stage("settings_and_quota");
+        if changed | self.drain_task_state_sync_events(cx) {
             cx.notify();
         }
+        timer.stage("task_sync");
         if std::mem::take(&mut self.workspace_queries_stale) {
             self.invalidate_workspace_queries(cx);
         }
@@ -3795,13 +3806,14 @@ impl Launcher {
         // A finished turn asks for a checkpoint from a handler with no
         // `Context`; this is where that `git` work leaves the UI thread.
         self.start_pending_checkpoint_captures(cx);
-        launcher_diagnostics::drained(started.elapsed());
+        timer.stage("workspace_refresh");
+        timer.finish(started.elapsed());
 
-        if self
-            .runtimes
-            .values()
-            .any(|runtime| !runtime.pending_events.is_empty() || runtime.stream_remeasure_pending)
-        {
+        if self.runtimes.values().any(|runtime| {
+            !runtime.pending_events.is_empty()
+                || !runtime.events.is_empty()
+                || runtime.stream_remeasure_pending
+        }) {
             EventPumpSchedule::StreamFrame
         } else if let Some(delay) = self.background_output_refresh_delay() {
             EventPumpSchedule::BackgroundOutput(delay)
@@ -3845,19 +3857,22 @@ impl Launcher {
         changed
     }
 
-    pub(super) fn drain_driver_events(&mut self, cx: &mut Context<Self>) -> bool {
+    fn drain_driver_events(&mut self, cx: &mut Context<Self>, timer: &mut DrainTimer) -> bool {
         let session_ids = self.runtimes.keys().copied().collect::<Vec<_>>();
         let mut changed = false;
         let mut persisted_state_changed = false;
         let mut force_save = false;
         let mut selected_changed = false;
+        // Bound catch-up after a burst. Always service at least one batch per
+        // runtime, even if another runtime consumed the whole frame budget.
+        let deadline = Instant::now() + Duration::from_millis(6);
         for session_id in session_ids {
             let Some(mut runtime) = self.runtimes.remove(&session_id) else {
                 continue;
             };
             let follow_up_remeasure = std::mem::take(&mut runtime.stream_remeasure_pending);
-            Self::collect_runtime_events(&mut runtime);
-            launcher_diagnostics::pending(runtime.pending_events.len());
+            collect_driver_window(&runtime.events, &mut runtime.pending_events);
+            launcher_diagnostics::pending(runtime.pending_events.len() + runtime.events.len());
             let mut runtime_changed = false;
             let mut background_changed = false;
             let mut markdown_changed = false;
@@ -3900,7 +3915,11 @@ impl Launcher {
                     event,
                     DriverEvent::TextDelta(_) | DriverEvent::ReasoningDelta(_)
                 );
-                if background_output_delta {
+                if matches!(event, DriverEvent::RuntimeEventCursorAdvanced(_)) {
+                    // Persist replay progress, but an acknowledgement alone
+                    // changes no rows (including after background output).
+                    persisted_state_changed = true;
+                } else if background_output_delta {
                     // The registry batches log text into SharedString at 10Hz;
                     // repainting and saving for every provider chunk would
                     // turn a noisy command into UI-thread work.
@@ -3909,8 +3928,26 @@ impl Launcher {
                 } else {
                     runtime_changed = true;
                 }
+                let kind = match &event {
+                    DriverEvent::TextDelta(_) => "text",
+                    DriverEvent::ReasoningDelta(_) => "reasoning",
+                    DriverEvent::RichActivity(_) | DriverEvent::Activity { .. } => "activity",
+                    DriverEvent::TurnFinished { .. } => "turn_finished",
+                    DriverEvent::BackgroundWork(_) => "background_work",
+                    DriverEvent::PromptSubmitted { .. } => "prompt",
+                    DriverEvent::RuntimeEventCursorAdvanced(_) => "cursor",
+                    _ => "driver_other",
+                };
+                let started = Instant::now();
                 keep_runtime &= self.handle_driver_event(session_id, &mut runtime, event, true, cx);
-                if !keep_runtime {
+                timer.driver_event(kind, started.elapsed());
+                if !keep_runtime
+                    || (Instant::now() >= deadline
+                        && !matches!(
+                            runtime.pending_events.front(),
+                            Some(DriverEvent::RuntimeEventCursorAdvanced(_))
+                        ))
+                {
                     break;
                 }
             }
@@ -3927,6 +3964,7 @@ impl Launcher {
             }
         }
 
+        timer.stage("driver_batch");
         if !self.pending_queue_drains.is_empty() {
             let drains = std::mem::take(&mut self.pending_queue_drains);
             for session_id in drains {
@@ -3945,12 +3983,98 @@ impl Launcher {
         if selected_changed {
             self.remeasure_transcript_tail();
         }
+        timer.stage("queue_and_layout");
         if self.stream_state_dirty
             && (force_save || self.last_stream_save.elapsed() >= STREAM_SAVE_INTERVAL)
         {
-            self.save();
+            self.save_task_projection();
         }
+        timer.stage("task_save");
         changed || selected_changed
+    }
+
+    fn save_task_projection(&mut self) {
+        self.last_stream_save = Instant::now();
+        match self.store.save_tasks(&mut self.state) {
+            Ok(()) => self.stream_state_dirty = false,
+            Err(error) => {
+                self.stream_state_dirty = true;
+                launcher_diagnostics::failed("state.save_failed", &error);
+                self.show_toast(tr!("errors.save_local_state", error = error));
+            }
+        }
+    }
+}
+
+// Leave excess payloads in the receiver until the next stream frame. Keep
+// an already queued replay cursor with the event at the window boundary.
+pub(super) fn collect_driver_window(
+    events: &Receiver<DriverEvent>,
+    pending: &mut VecDeque<DriverEvent>,
+) {
+    const WINDOW: usize = 1024;
+    let room = WINDOW.saturating_sub(pending.len());
+    pending.extend(events.try_iter().take(room));
+    if pending.len() == WINDOW
+        && !matches!(
+            pending.back(),
+            Some(DriverEvent::RuntimeEventCursorAdvanced(_))
+        )
+        && let Ok(event) = events.try_recv()
+    {
+        pending.push_back(event);
+    }
+}
+
+// Keep only the slowest stage and handler, with no per-event allocations.
+struct DrainTimer {
+    last: Instant,
+    slowest: (&'static str, Duration),
+    handler: (&'static str, Duration),
+    count: usize,
+}
+
+impl DrainTimer {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            slowest: ("", Duration::ZERO),
+            handler: ("", Duration::ZERO),
+            count: 0,
+        }
+    }
+
+    fn stage(&mut self, name: &'static str) {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last);
+        self.last = now;
+        if elapsed > self.slowest.1 {
+            self.slowest = (name, elapsed);
+        }
+    }
+
+    fn driver_event(&mut self, name: &'static str, elapsed: Duration) {
+        self.count += 1;
+        if elapsed > self.handler.1 {
+            self.handler = (name, elapsed);
+        }
+    }
+
+    fn finish(self, elapsed: Duration) {
+        launcher_diagnostics::drained(elapsed);
+        if elapsed < Duration::from_millis(50) {
+            return;
+        }
+        let mut event = launcher_diagnostics::Event::new("desktop.slow_drain");
+        event.operation = Some(self.slowest.0);
+        event.elapsed_ms = Some(elapsed.as_millis() as u64);
+        event.stage_ms = Some(self.slowest.1.as_millis() as u64);
+        event.count = Some(self.count);
+        if self.count > 0 {
+            event.source = Some(self.handler.0);
+            event.handler_ms = Some(self.handler.1.as_millis() as u64);
+        }
+        event.emit();
     }
 }
 

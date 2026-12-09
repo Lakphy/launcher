@@ -189,9 +189,15 @@ impl BackgroundWorkRegistry {
             return;
         };
         self.output_viewports.entry(key.clone()).or_default();
-        item.output.get_or_insert_with(String::new).push_str(delta);
+        // Trim before copying. Draining after a large append would keep
+        // the entire allocation alive for the lifetime of the command.
+        let output = item.output.get_or_insert_with(String::new);
+        let tail = output_tail(delta, MAX_BACKGROUND_OUTPUT_BYTES);
+        let keep = output_tail(output, MAX_BACKGROUND_OUTPUT_BYTES - tail.len()).len();
+        item.output_truncated |= keep < output.len() || tail.len() < delta.len();
+        output.drain(..output.len() - keep);
+        output.push_str(tail);
         item.updated_at_ms = unix_time_millis();
-        bound_output(item);
         self.dirty_output.insert(key.clone());
     }
 
@@ -372,19 +378,18 @@ fn merge_option<T>(target: &mut Option<T>, incoming: Option<T>) {
     }
 }
 
+fn output_tail(text: &str, limit: usize) -> &str {
+    let start = text.len().saturating_sub(limit);
+    &text[text.ceil_char_boundary(start)..]
+}
+
 fn bound_output(item: &mut BackgroundWorkItem) {
-    let Some(output) = item.output.as_mut() else {
-        return;
-    };
-    if output.len() <= MAX_BACKGROUND_OUTPUT_BYTES {
-        return;
+    if let Some(output) = item.output.as_mut()
+        && output.len() > MAX_BACKGROUND_OUTPUT_BYTES
+    {
+        *output = output_tail(output, MAX_BACKGROUND_OUTPUT_BYTES).to_owned();
+        item.output_truncated = true;
     }
-    let mut cut = output.len() - MAX_BACKGROUND_OUTPUT_BYTES;
-    while !output.is_char_boundary(cut) {
-        cut += 1;
-    }
-    output.drain(..cut);
-    item.output_truncated = true;
 }
 
 fn strip_ansi(text: &str) -> String {
@@ -547,7 +552,11 @@ impl Launcher {
         );
         item.command = activity.display_target.clone();
         item.detail = activity.detail.clone();
-        item.output = activity.output.clone();
+        if let Some(output) = activity.output.as_deref() {
+            let tail = output_tail(output, MAX_BACKGROUND_OUTPUT_BYTES);
+            item.output_truncated = tail.len() < output.len();
+            item.output = Some(tail.to_owned());
+        }
         item.origin_activity_id = Some(provider_id);
         self.handle_background_work_event(session_id, BackgroundWorkEvent::Upsert(item));
     }
@@ -2098,7 +2107,9 @@ mod tests {
             &"界".repeat(MAX_BACKGROUND_OUTPUT_BYTES),
         );
         let output = registry.items.values().next().unwrap();
-        assert!(output.output.as_ref().unwrap().len() <= MAX_BACKGROUND_OUTPUT_BYTES);
+        let text = output.output.as_ref().unwrap();
+        assert_eq!(text.len(), MAX_BACKGROUND_OUTPUT_BYTES / 3 * 3);
+        assert!(text.capacity() <= MAX_BACKGROUND_OUTPUT_BYTES);
         assert!(output.output_truncated);
     }
 

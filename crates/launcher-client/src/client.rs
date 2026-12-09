@@ -297,6 +297,8 @@ fn run_client(
     // while the socket is still open. A few of those are ignored; a peer that
     // is actually gone keeps failing and the client still disconnects.
     let mut reset_streak = 0u8;
+    let mut payload_window = std::time::Instant::now();
+    let mut largest_payload = 0;
     'connection: loop {
         while let Ok(message) = outgoing.try_recv() {
             match message {
@@ -320,6 +322,19 @@ fn run_client(
                     launcher_diagnostics::Event::new("connection.invalid_response").emit();
                     continue;
                 };
+                // Sample only new large high-water marks on the socket thread.
+                // No extra serialization, payload copies, or user text in logs.
+                if text.len() >= 1024 * 1024 {
+                    if payload_window.elapsed() >= Duration::from_secs(30) {
+                        payload_window = std::time::Instant::now();
+                        largest_payload = 0;
+                    }
+                    if text.len() > largest_payload {
+                        largest_payload = text.len();
+                        record_large_message(&message, text.len(), inner.pending.lock().len());
+                    }
+                }
+                drop(text);
                 match message {
                     ServerMessage::Response {
                         request_id,
@@ -432,6 +447,35 @@ fn run_client(
     inner.settings_subscribers.lock().clear();
     inner.provider_config_subscribers.lock().clear();
     inner.quota_subscribers.lock().clear();
+}
+
+fn record_large_message(message: &ServerMessage, bytes: usize, pending: usize) {
+    let mut event = launcher_diagnostics::Event::new("connection.large_payload");
+    event.operation = Some(match message {
+        ServerMessage::Response {
+            request_id,
+            outcome: ResponseOutcome::Ok { payload },
+        } => {
+            event.request = Some(*request_id);
+            match payload {
+                ResponsePayload::BlobData { .. } => "blob",
+                ResponsePayload::Session { .. } => "session",
+                ResponsePayload::TaskState { .. } => "task_state",
+                ResponsePayload::UsageHistory { .. } => "usage_history",
+                ResponsePayload::Workspace {
+                    result: launcher_protocol::WorkspaceResult::ReviewDiff { .. },
+                } => "review_diff",
+                ResponsePayload::Workspace { .. } => "workspace",
+                _ => "other_response",
+            }
+        }
+        ServerMessage::Event(_) => "runtime_event",
+        _ => "other",
+    });
+    event.output_bytes = Some(bytes as u64);
+    event.count = Some(pending);
+    event.sample_memory();
+    event.emit();
 }
 
 fn set_client_read_timeout(

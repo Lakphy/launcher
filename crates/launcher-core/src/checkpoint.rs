@@ -6,6 +6,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
+use std::time::Instant;
 
 use anyhow::{Context as _, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,37 @@ struct TurnStartMetadata {
     head: Option<String>,
     branch: Option<String>,
     refs: BTreeMap<String, String>,
+}
+
+pub(crate) struct CaptureTimer {
+    session: Uuid,
+    turn_count: usize,
+    started: Instant,
+}
+
+impl CaptureTimer {
+    pub(crate) fn new(session: Uuid, turn_count: usize) -> Self {
+        Self {
+            session,
+            turn_count,
+            started: Instant::now(),
+        }
+    }
+
+    pub(crate) fn stage(&mut self, operation: &'static str, count: Option<usize>) {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.started);
+        self.started = now;
+        if elapsed.as_millis() >= 100 {
+            let mut event = launcher_diagnostics::Event::new("checkpoint.slow_stage");
+            event.session = Some(self.session);
+            event.turn_count = Some(self.turn_count);
+            event.operation = Some(operation);
+            event.elapsed_ms = Some(elapsed.as_millis() as u64);
+            event.count = count;
+            event.emit();
+        }
+    }
 }
 
 pub fn checkpoint_ref(session_id: Uuid, turn_count: usize) -> String {
@@ -44,6 +76,7 @@ pub fn capture_turn_start(cwd: &Path, session_id: Uuid, turn_count: usize) -> an
         return Ok(());
     }
 
+    let mut timer = CaptureTimer::new(session_id, turn_count);
     let head = resolve_ref(cwd, "HEAD");
     let branch = symbolic_head(cwd);
     let refs = repository_refs(cwd)?;
@@ -68,14 +101,19 @@ pub fn capture_turn_start(cwd: &Path, session_id: Uuid, turn_count: usize) -> an
             parents.push(commit.clone());
         }
     }
-    let commit = capture_worktree_commit_from(cwd, head.as_deref(), &message, &parents)?;
+    timer.stage("start_refs", Some(metadata.refs.len()));
+    let (commit, _) =
+        capture_worktree_commit_from(cwd, head.as_deref(), &message, &parents, Some(&mut timer))?;
+    timer.stage("start_snapshot", None);
     let start_ref = turn_start_ref(session_id, turn_count);
     let baseline_ref = checkpoint_ref(session_id, turn_count.saturating_sub(1));
     let mut commands = format!("update {start_ref} {commit}\n");
     if !has_ref(cwd, &baseline_ref) {
         commands.push_str(&format!("update {baseline_ref} {commit}\n"));
     }
-    update_refs(cwd, commands)
+    let result = update_refs(cwd, commands);
+    timer.stage("start_publish", None);
+    result
 }
 
 pub fn capture_turn(cwd: &Path, session_id: Uuid, turn_count: usize) -> anyhow::Result<Checkpoint> {
@@ -92,34 +130,45 @@ pub fn capture_turn(cwd: &Path, session_id: Uuid, turn_count: usize) -> anyhow::
         });
     }
 
+    let mut timer = CaptureTimer::new(session_id, turn_count);
     let end_branch = symbolic_head(cwd);
     let end_head = resolve_ref(cwd, "HEAD");
-    let end_commit =
-        capture_worktree_commit_from(cwd, end_head.as_deref(), "Launcher worktree snapshot", &[])?;
-    git_output(cwd, ["update-ref", &git_ref, &end_commit])?;
-    let files = if turn_count == 0 {
-        Vec::new()
+    let (end_commit, end_tree) = capture_worktree_commit_from(
+        cwd,
+        end_head.as_deref(),
+        "Launcher worktree snapshot",
+        &[],
+        Some(&mut timer),
+    )?;
+    timer.stage("end_snapshot", None);
+
+    // Publish the snapshot and its review base together. Compare immutable
+    // objects even if a later request replaces a ref during the diff.
+    let mut commands = format!("update {git_ref} {end_commit}\n");
+    let base = if turn_count == 0 {
+        None
+    } else if let Some(start) = resolve_ref(cwd, &turn_start_ref(session_id, turn_count)) {
+        let (commit, same_tree) = prepare_turn_diff_base(
+            cwd,
+            &start,
+            end_head.as_deref(),
+            end_branch.as_deref(),
+            &end_tree,
+        )?;
+        let diff_ref = turn_diff_base_ref(session_id, turn_count);
+        commands.push_str(&format!("update {diff_ref} {commit}\n"));
+        (!same_tree).then_some(commit)
     } else {
-        let start_ref = turn_start_ref(session_id, turn_count);
-        let legacy_ref = checkpoint_ref(session_id, turn_count - 1);
-        let diff_base = if has_ref(cwd, &start_ref) {
-            prepare_turn_diff_base(
-                cwd,
-                session_id,
-                turn_count,
-                &start_ref,
-                end_head.as_deref(),
-                end_branch.as_deref(),
-            )?
-        } else {
-            legacy_ref
-        };
-        if has_ref(cwd, &diff_base) {
-            diff_files(cwd, &diff_base, &git_ref)?
-        } else {
-            Vec::new()
-        }
+        resolve_ref(cwd, &checkpoint_ref(session_id, turn_count - 1))
     };
+    timer.stage("diff_base", None);
+    update_refs(cwd, commands)?;
+    timer.stage("end_publish", None);
+    let files = match base {
+        Some(base) => diff_files(cwd, &base, &end_commit)?,
+        None => Vec::new(),
+    };
+    timer.stage("numstat", Some(files.len()));
     let additions = files.iter().map(|file| file.additions).sum();
     let deletions = files.iter().map(|file| file.deletions).sum();
     Ok(Checkpoint {
@@ -154,7 +203,14 @@ pub fn capture_worktree_commit(cwd: &Path) -> anyhow::Result<String> {
     }
 
     let head = resolve_ref(cwd, "HEAD");
-    capture_worktree_commit_from(cwd, head.as_deref(), "Launcher worktree snapshot", &[])
+    capture_worktree_commit_from(
+        cwd,
+        head.as_deref(),
+        "Launcher worktree snapshot",
+        &[],
+        None,
+    )
+    .map(|(commit, _)| commit)
 }
 
 fn capture_worktree_commit_from(
@@ -162,30 +218,41 @@ fn capture_worktree_commit_from(
     head: Option<&str>,
     message: &str,
     parents: &[String],
-) -> anyhow::Result<String> {
-    if !is_git_repository(cwd) {
-        bail!("worktree snapshots require a Git repository");
+    mut timer: Option<&mut CaptureTimer>,
+) -> anyhow::Result<(String, String)> {
+    // Keep Git's stat cache for clean tracked files. Each worktree gets its
+    // own seed. Renaming claims it exclusively without serializing concurrent
+    // captures: a racing caller can always build a fresh private index.
+    let git_dir = git_output(cwd, ["rev-parse", "--absolute-git-dir"])?;
+    let git_dir = Path::new(git_dir.trim_end_matches('\n'));
+    if !git_dir.is_absolute() {
+        bail!("git did not return an absolute worktree Git directory");
     }
-
-    let common_dir = git_output(cwd, ["rev-parse", "--git-common-dir"])?
-        .trim()
-        .to_owned();
-    if common_dir.is_empty() {
-        bail!("git did not return its common directory");
-    }
-    let common_dir = PathBuf::from(common_dir);
-    let common_dir = if common_dir.is_absolute() {
-        common_dir
-    } else {
-        cwd.join(common_dir)
-    };
-    let temporary_index = common_dir.join(format!("launcher-checkpoint-index-{}", Uuid::new_v4()));
+    let seed = git_dir.join("launcher-checkpoint-index");
+    let temporary_index = git_dir.join(format!("launcher-checkpoint-index-{}", Uuid::new_v4()));
 
     let result = (|| {
         if let Some(head) = head {
-            git_with_index(cwd, &temporary_index, ["read-tree", head])?;
+            // Always reset to this capture's HEAD without -u. In particular,
+            // previously untracked files must pass today's ignore rules.
+            let reused = fs::rename(&seed, &temporary_index).is_ok();
+            if !reused
+                || git_with_index(cwd, &temporary_index, ["read-tree", "--reset", head]).is_err()
+            {
+                if reused {
+                    fs::remove_file(&temporary_index)?;
+                }
+                git_with_index(cwd, &temporary_index, ["read-tree", head])?;
+            }
         }
-        git_with_index(cwd, &temporary_index, ["add", "-A", "--", "."])?;
+        if let Some(timer) = timer.as_deref_mut() {
+            timer.stage("prepare_index", None);
+        }
+        let add = git_with_index(cwd, &temporary_index, ["add", "-A", "--", "."]);
+        if let Some(timer) = timer {
+            timer.stage("add_worktree", None);
+        }
+        add?;
         let tree = git_with_index(cwd, &temporary_index, ["write-tree"])?
             .trim()
             .to_owned();
@@ -194,7 +261,7 @@ fn capture_worktree_commit_from(
         }
         let mut arguments = vec![
             "commit-tree".to_owned(),
-            tree,
+            tree.clone(),
             "-m".to_owned(),
             message.to_owned(),
         ];
@@ -208,48 +275,48 @@ fn capture_worktree_commit_from(
         if commit.is_empty() {
             bail!("git commit-tree returned no object id");
         }
-        Ok(commit)
+        Ok((commit, tree))
     })();
 
-    let _ = fs::remove_file(&temporary_index);
+    if result.is_err() || head.is_none() || fs::rename(&temporary_index, &seed).is_err() {
+        let _ = fs::remove_file(&temporary_index);
+    }
     let _ = fs::remove_file(temporary_index.with_extension("lock"));
     result
 }
 
 fn prepare_turn_diff_base(
     cwd: &Path,
-    session_id: Uuid,
-    turn_count: usize,
-    start_ref: &str,
+    start: &str,
     end_head: Option<&str>,
     end_branch: Option<&str>,
-) -> anyhow::Result<String> {
-    let metadata = turn_start_metadata(cwd, start_ref)?;
+    end_tree: &str,
+) -> anyhow::Result<(String, bool)> {
+    // Read the raw commit once. Turn starts can have many parents, and
+    // reading metadata must never invoke merge diff or signature machinery.
+    let raw = git_output(cwd, ["cat-file", "commit", start])?;
+    let start_tree = raw
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("tree "));
+    let encoded = raw
+        .lines()
+        .find_map(|line| line.strip_prefix(TURN_START_METADATA_PREFIX))
+        .ok_or_else(|| anyhow!("turn starting checkpoint metadata is unavailable"))?;
+    let metadata: TurnStartMetadata =
+        serde_json::from_str(encoded).context("invalid turn starting checkpoint metadata")?;
     let same_line = match (metadata.branch.as_deref(), end_branch) {
         (Some(start), Some(end)) => start == end,
         (None, None) => metadata.head.as_deref() == end_head,
         _ => false,
     };
 
-    let commit = if same_line {
-        resolve_ref(cwd, start_ref)
-            .ok_or_else(|| anyhow!("turn starting checkpoint `{start_ref}` is unavailable"))?
-    } else {
-        let target_base = target_branch_start(cwd, start_ref, &metadata, end_head, end_branch)?;
-        virtual_branch_start(cwd, start_ref, metadata.head.as_deref(), &target_base)?
-    };
-    let diff_ref = turn_diff_base_ref(session_id, turn_count);
-    git_output(cwd, ["update-ref", &diff_ref, &commit])?;
-    Ok(diff_ref)
-}
-
-fn turn_start_metadata(cwd: &Path, start_ref: &str) -> anyhow::Result<TurnStartMetadata> {
-    let message = git_output(cwd, ["show", "-s", "--format=%B", start_ref])?;
-    let encoded = message
-        .lines()
-        .find_map(|line| line.strip_prefix(TURN_START_METADATA_PREFIX))
-        .ok_or_else(|| anyhow!("turn starting checkpoint metadata is unavailable"))?;
-    serde_json::from_str(encoded).context("invalid turn starting checkpoint metadata")
+    if same_line {
+        return Ok((start.to_owned(), start_tree == Some(end_tree)));
+    }
+    let target_base = target_branch_start(cwd, start, &metadata, end_head, end_branch)?;
+    let base = virtual_branch_start(cwd, start, metadata.head.as_deref(), &target_base)?;
+    Ok((base, false))
 }
 
 fn target_branch_start(
@@ -742,6 +809,7 @@ where
 {
     let mut command = crate::command_env::plain_command("git");
     command
+        .args(["-c", "core.ignoreStat=false", "-c", "core.splitIndex=false"])
         .args(args)
         .current_dir(cwd)
         .env("GIT_INDEX_FILE", index);
@@ -817,6 +885,67 @@ mod tests {
         git_ok(&directory, &["add", "main-only.txt"]);
         git_ok(&directory, &["commit", "--quiet", "-m", "main"]);
         directory
+    }
+
+    #[test]
+    fn concurrent_snapshots_claim_private_indexes_and_publish_one_seed() {
+        let cwd = diverged_repository();
+        let first = capture_worktree_commit(&cwd).unwrap();
+        let expected = git_text(&cwd, &["rev-parse", &format!("{first}^{{tree}}")]);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    let commit = capture_worktree_commit(&cwd).unwrap();
+                    assert_eq!(
+                        git_text(&cwd, &["rev-parse", &format!("{commit}^{{tree}}")]),
+                        expected
+                    );
+                });
+            }
+        });
+        let indexes = fs::read_dir(cwd.join(".git"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("launcher-checkpoint-index"))
+            .collect::<Vec<_>>();
+        assert_eq!(indexes, ["launcher-checkpoint-index"]);
+        fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[test]
+    fn warm_index_respects_edits_ignore_rules_and_user_staging() {
+        let cwd = diverged_repository();
+        fs::write(cwd.join("extra"), "untracked").unwrap();
+        fs::write(cwd.join("main-only.txt"), "staged").unwrap();
+        git_ok(&cwd, &["add", "main-only.txt"]);
+        let staged = git_text(&cwd, &["write-tree"]);
+        let first = capture_worktree_commit(&cwd).unwrap();
+        assert_eq!(
+            git_text(&cwd, &["show", &format!("{first}:extra")]),
+            "untracked"
+        );
+        fs::write(cwd.join("shared.txt"), "edited\n").unwrap();
+        fs::write(cwd.join(".gitignore"), "extra\n").unwrap();
+        fs::remove_file(cwd.join("main-only.txt")).unwrap();
+        let second = capture_worktree_commit(&cwd).unwrap();
+        assert_eq!(
+            git_text(&cwd, &["show", &format!("{second}:shared.txt")]),
+            "edited"
+        );
+        assert_eq!(
+            git_text(&cwd, &["ls-tree", "--name-only", &second]),
+            ".gitignore\nshared.txt"
+        );
+        assert_eq!(git_text(&cwd, &["write-tree"]), staged);
+        let seed = cwd.join(".git/launcher-checkpoint-index");
+        assert!(seed.is_file());
+        fs::write(&seed, "broken").unwrap();
+        let third = capture_worktree_commit(&cwd).unwrap();
+        assert_eq!(
+            git_text(&cwd, &["rev-parse", &format!("{second}^{{tree}}")]),
+            git_text(&cwd, &["rev-parse", &format!("{third}^{{tree}}")])
+        );
+        fs::remove_dir_all(cwd).unwrap();
     }
 
     #[test]
@@ -1109,6 +1238,29 @@ mod tests {
             turn.files
         );
         fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn unchanged_tree_still_publishes_both_restore_and_review_refs() {
+        let directory = diverged_repository();
+        let session = Uuid::new_v4();
+        fs::write(directory.join("untracked.txt"), "pre-existing").unwrap();
+        capture_turn_start(&directory, session, 1).unwrap();
+        let end = capture_turn(&directory, session, 1).unwrap();
+        assert!(end.files.is_empty());
+        assert_eq!(
+            resolve_ref(&directory, &turn_diff_base_ref(session, 1)),
+            resolve_ref(&directory, &turn_start_ref(session, 1))
+        );
+        assert_eq!(
+            git_text(
+                &directory,
+                &["show", &format!("{}:untracked.txt", end.git_ref)]
+            ),
+            "pre-existing"
+        );
+        assert!(git_text(&directory, &["diff", "--cached", "--name-only"]).is_empty());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

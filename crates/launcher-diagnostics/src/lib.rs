@@ -51,6 +51,24 @@ pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetch_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetch_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handler_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resident_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     file: Option<String>,
@@ -74,6 +92,15 @@ impl Event {
             runtime: None,
             request: None,
             elapsed_ms: None,
+            turn_count: None,
+            count: None,
+            fetch_id: None,
+            source: None,
+            fetch_ms: None,
+            wait_ms: None,
+            stage_ms: None,
+            handler_ms: None,
+            resident_bytes: None,
             line: None,
             file: None,
         }
@@ -94,16 +121,29 @@ impl Event {
         if let Some(io) = error.downcast_ref::<std::io::Error>() {
             self.os_error = io.raw_os_error();
             self.io_kind = Some(format!("{:?}", io.kind()));
+            self.cause = match io.kind() {
+                std::io::ErrorKind::TimedOut => Some("timeout"),
+                std::io::ErrorKind::UnexpectedEof => Some("unexpected_eof"),
+                _ => self.cause,
+            };
         }
         self.hint = Some(error_prefix(error));
     }
 
     fn classify(&mut self, include_excerpt: bool) {
         if let Some(hint) = self.hint.take() {
-            self.cause = Some(cause(&hint));
+            self.cause.get_or_insert_with(|| cause(&hint));
             if include_excerpt && !looks_sensitive(&hint) {
                 self.error_excerpt = Some(hint);
             }
+        }
+    }
+
+    /// Call only on a background thread at a large allocation boundary.
+    pub fn sample_memory(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.resident_bytes = resident_bytes();
         }
     }
 
@@ -144,6 +184,10 @@ fn cause(message: &str) -> &'static str {
     let prefix =
         message[..message.floor_char_boundary(768.min(message.len()))].to_ascii_lowercase();
     for (needle, category) in [
+        (
+            "workspace routing discovery failed",
+            "workspace_routing_discovery_failed",
+        ),
         ("permission denied", "permission_denied"),
         ("operation not permitted", "permission_denied"),
         ("unauthorized", "authentication"),
@@ -155,9 +199,9 @@ fn cause(message: &str) -> &'static str {
         ("429 too many", "rate_limited"),
         ("http 429", "rate_limited"),
         ("rate limit", "rate_limited"),
-        ("quota", "quota"),
         ("timed out", "timeout"),
         ("timeout", "timeout"),
+        ("quota", "quota"),
         ("no space", "disk_full"),
         ("database is locked", "database_busy"),
         ("database disk image is malformed", "database_corrupt"),
@@ -471,6 +515,10 @@ mod tests {
         let json = serde_json::to_string(&event).unwrap();
         assert!(json.contains("permission_denied"));
         assert!(!json.contains("secret"));
+        assert_eq!(
+            cause("workspace routing discovery failed: timeout"),
+            "workspace_routing_discovery_failed"
+        );
         assert_eq!(cause(&"私".repeat(400)), "unclassified");
     }
 }

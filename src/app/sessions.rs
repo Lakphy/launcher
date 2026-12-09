@@ -815,7 +815,7 @@ impl Launcher {
 
     pub(super) fn reset_visible_state(&mut self) {
         self.activities_expanded.clear();
-        self.expanded_activity_items.clear();
+        self.clear_expanded_activities();
         self.expanded_turns.clear();
         self.expanded_changed_files.clear();
         self.transcript_control_focuses.borrow_mut().clear();

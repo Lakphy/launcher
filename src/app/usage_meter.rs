@@ -31,6 +31,7 @@ impl Launcher {
                 self.plan_usage_error.remove(&provider);
                 self.plan_usage_unconfigured.remove(&provider);
                 self.plan_usage_checked_at.remove(&provider);
+                self.plan_usage_received_at.remove(&provider);
                 self.plan_usage_stale.remove(&provider);
             }
         }
@@ -144,10 +145,13 @@ impl Launcher {
                         || self.plan_usage_error.contains_key(&provider)
                         || self.plan_usage_unconfigured.contains(&provider);
                     self.plan_usage.insert(provider, usage);
+                    self.plan_usage_received_at
+                        .insert(provider, unix_time() as i64);
                     self.plan_usage_error.remove(&provider);
                     self.plan_usage_unconfigured.remove(&provider);
                 }
                 Ok(None) => {
+                    self.plan_usage_received_at.remove(&provider);
                     let had_usage = self.plan_usage.remove(&provider).is_some();
                     let had_error = self.plan_usage_error.remove(&provider).is_some();
                     let newly_unconfigured = self.plan_usage_unconfigured.insert(provider);
@@ -218,6 +222,13 @@ impl Launcher {
         let theme = Theme::current(cx);
         let plan = self.plan_usage.get(&provider).cloned();
         let error = self.plan_usage_error.get(&provider).cloned();
+        let panel_error = error.as_ref().map(|error| {
+            if plan.is_some() {
+                self.quota_failure_status(provider)
+            } else {
+                tr!("usage.unavailable", error = error)
+            }
+        });
         // Fetchable but nothing cached yet: the panel shows a skeleton
         // whether the fetch is already in flight or lands on the next tick.
         let plan_loading = self.provider_enabled(provider)
@@ -310,7 +321,7 @@ impl Launcher {
                     provider,
                     context,
                     plan.clone(),
-                    error.as_deref(),
+                    panel_error.as_deref(),
                     plan_loading,
                     cx,
                 )
@@ -472,6 +483,9 @@ fn usage_panel(
     }
 
     if let Some(plan) = plan {
+        if let Some(status) = error {
+            panel = panel.child(div().text_color(theme.warning).child(status.to_owned()));
+        }
         let header = match &plan.plan_label {
             Some(label) => tr!("usage.plan_limits_named", plan = label),
             None => tr!("usage.plan_limits"),
@@ -588,7 +602,7 @@ fn usage_panel(
                     div()
                         .text_size(tokens::font::subhead())
                         .text_color(theme.text_secondary)
-                        .child(SharedString::from(tr!("usage.unavailable", error = error))),
+                        .child(SharedString::from(error.to_owned())),
                 ),
         );
     }

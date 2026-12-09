@@ -760,6 +760,54 @@ fn fenced_code_collects_all_blocks_without_languages() {
 }
 
 #[test]
+fn driver_window_preserves_the_boundary_cursor_and_resumes_in_order() {
+    let (sender, events) = crossbeam_channel::unbounded();
+    for i in 0..1024 {
+        sender.send(DriverEvent::TextDelta(i.to_string())).unwrap();
+    }
+    sender
+        .send(DriverEvent::RuntimeEventCursorAdvanced(
+            RuntimeEventCursor {
+                runtime_id: Uuid::new_v4(),
+                epoch: Uuid::new_v4(),
+                sequence: 1024,
+            },
+        ))
+        .unwrap();
+    sender.send(DriverEvent::ProcessExited).unwrap();
+    let mut pending = VecDeque::new();
+    super::runtime::collect_driver_window(&events, &mut pending);
+    assert_eq!(events.len(), 1);
+    for i in 0..1024 {
+        assert!(
+            matches!(pending.pop_front(), Some(DriverEvent::TextDelta(s)) if s == i.to_string())
+        );
+    }
+    super::runtime::collect_driver_window(&events, &mut pending);
+    assert!(
+        matches!(pending.pop_front(), Some(DriverEvent::RuntimeEventCursorAdvanced(cursor)) if cursor.sequence == 1024)
+    );
+    assert!(matches!(
+        pending.pop_front(),
+        Some(DriverEvent::ProcessExited)
+    ));
+    assert!(pending.is_empty() && events.is_empty());
+}
+
+#[test]
+fn single_stream_delta_reuses_its_buffer() {
+    let text = "x".repeat(1024 * 1024);
+    let ptr = text.as_ptr();
+    let mut events = VecDeque::from([DriverEvent::TextDelta(text)]);
+    let Some(DriverEvent::TextDelta(batch)) = pop_stream_batch(&mut events, StreamDeltaKind::Text)
+    else {
+        panic!("expected a text batch");
+    };
+    assert_eq!(batch.as_ptr(), ptr);
+    assert!(events.is_empty());
+}
+
+#[test]
 fn stream_batches_commit_full_adjacent_text_and_preserve_event_order() {
     let runtime_id = Uuid::new_v4();
     let epoch = Uuid::new_v4();

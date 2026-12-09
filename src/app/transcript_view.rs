@@ -976,10 +976,13 @@ impl Launcher {
                 // Collapsed: the rows would only be rebuilt from the same
                 // changes if it reopens, so do not keep them alive for every
                 // edit the session ever made.
-                this.activity_diffs.borrow_mut().remove(&id);
+                this.activity_diffs.remove(&id);
                 this.activity_diff_viewports.borrow_mut().remove(&id);
             }
         });
+        if !current {
+            self.refresh_activity_diff(id, block_index, cx);
+        }
     }
 
     /// Opens a file a tool changed in the right panel's viewer.
@@ -1029,17 +1032,54 @@ impl Launcher {
             .into_any_element()
     }
 
-    /// Diff rows for an expanded file-change activity, built on first sight and
-    /// held until the activity collapses or its changes are replaced.
-    fn activity_diff_rows(&self, activity: &ActivityItem) -> Rc<activity_diff::Diff> {
-        if let Some(diff) = self.activity_diffs.borrow().get(&activity.id) {
-            return diff.clone();
+    pub(super) fn clear_expanded_activities(&mut self) {
+        self.expanded_activity_items.clear();
+        self.activity_diffs.clear();
+        self.activity_diff_viewports.borrow_mut().clear();
+    }
+
+    pub(super) fn refresh_activity_diff(
+        &mut self,
+        id: Uuid,
+        block_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.activity_diffs.remove(&id);
+        if self.expanded_activity_items.get(&id) != Some(&true) {
+            return;
         }
-        let diff = Rc::new(activity_diff::build(activity));
-        self.activity_diffs
-            .borrow_mut()
-            .insert(activity.id, diff.clone());
-        diff
+        let Some(activity) = self
+            .selected_transcript_blocks()
+            .get(block_index)
+            .and_then(|block| block.activities.iter().find(|a| a.id == id))
+            .filter(|a| activity_shows_diff(a))
+        else {
+            return;
+        };
+        let changes = activity.file_changes.clone();
+        self.activity_diff_generation = self.activity_diff_generation.wrapping_add(1);
+        let generation = self.activity_diff_generation;
+        self.activity_diffs.insert(id, (generation, None));
+        cx.spawn(async move |launcher, cx| {
+            let diff = cx
+                .background_executor()
+                .spawn(async move { activity_diff::build(&changes) })
+                .await;
+            let _ = launcher.update(cx, |launcher, cx| {
+                // Collapse, session changes and provider replacements invalidate
+                // the pending entry even when a reopened item has the same id.
+                let Some((current, rows)) = launcher.activity_diffs.get_mut(&id) else {
+                    return;
+                };
+                if *current != generation {
+                    return;
+                }
+                *rows = Some(diff);
+                launcher.remeasure_transcript_block(block_index);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn toggle_turn_fold(
@@ -2442,17 +2482,12 @@ impl Launcher {
                         .child(activity_scroll_guard(reasoning_viewport, reasoning_live)),
                 );
             }
-            if item_expanded && shows_diff {
-                let diff = self.activity_diff_rows(activity);
-                if !diff.is_empty() {
-                    item = item.child(self.render_activity_diff(
-                        id,
-                        &diff,
-                        activity_surface,
-                        theme,
-                        cx,
-                    ));
-                }
+            if item_expanded
+                && shows_diff
+                && let Some((_, Some(diff))) = self.activity_diffs.get(&id)
+                && !diff.is_empty()
+            {
+                item = item.child(self.render_activity_diff(id, diff, activity_surface, theme, cx));
             }
             if item_expanded
                 && reasoning.is_none()

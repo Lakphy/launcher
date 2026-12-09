@@ -1518,6 +1518,8 @@ struct CodexStreamState {
     compaction_error: Option<String>,
     active_turn_is_compact: bool,
     turn_finished: bool,
+    last_turn_error: Option<String>,
+    retries: usize,
     pending_control: Arc<Mutex<PendingControlRpcs>>,
 }
 
@@ -1533,6 +1535,8 @@ impl CodexStreamState {
         self.compaction_completed = false;
         self.compaction_error = None;
         self.turn_finished = false;
+        self.last_turn_error = None;
+        self.retries = 0;
     }
 
     fn capture_citations(&mut self, item: &Value) {
@@ -1982,6 +1986,29 @@ fn handle_codex_message(
     };
     let params = value.get("params").cloned().unwrap_or(Value::Null);
 
+    if matches!(method, "turn/started" | "turn/completed" | "error") {
+        if let Some(thread) = params.get("threadId").and_then(Value::as_str)
+            && thread_id
+                .lock()
+                .as_deref()
+                .is_some_and(|active| active != thread)
+        {
+            return;
+        }
+        if method != "turn/started"
+            && let Some(turn) = params
+                .get("turnId")
+                .or_else(|| params.pointer("/turn/id"))
+                .and_then(Value::as_str)
+            && turn_id
+                .lock()
+                .as_deref()
+                .is_some_and(|active| active != turn)
+        {
+            return;
+        }
+    }
+
     match method {
         "turn/started" => {
             stream_state.begin_turn();
@@ -2144,7 +2171,14 @@ fn handle_codex_message(
                 let error = params
                     .pointer("/turn/error/message")
                     .and_then(Value::as_str)
-                    .map(str::to_owned);
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        if status == "failed" {
+                            stream_state.last_turn_error.take()
+                        } else {
+                            None
+                        }
+                    });
                 let _ = events.send(DriverEvent::TurnFinished {
                     success: status == "completed",
                     summary: error,
@@ -2223,7 +2257,39 @@ fn handle_codex_message(
             }
         }
         "error" => {
-            if let Some(message) = params.get("message").and_then(Value::as_str) {
+            let Some(message) = params
+                .pointer("/error/message")
+                .or_else(|| params.get("message"))
+                .and_then(Value::as_str)
+            else {
+                return;
+            };
+            if stream_state.turn_finished && params.get("turnId").is_some() {
+                return;
+            }
+            stream_state.last_turn_error = Some(message.to_owned());
+            if params.get("willRetry").and_then(Value::as_bool) == Some(true) {
+                // Codex owns reconnection. Update one activity, keeping the
+                // turn open and cancellable until its actual terminal event.
+                stream_state.retries += 1;
+                let _ = events.send(DriverEvent::Activity {
+                    id: Some(format!(
+                        "codex-retry:{}",
+                        params
+                            .get("turnId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                    )),
+                    kind: ActivityKind::Tool,
+                    title: format!(
+                        "{} ({})",
+                        tr!("activity.provider_retrying"),
+                        stream_state.retries
+                    ),
+                    detail: Some(message.to_owned()),
+                    complete: false,
+                });
+            } else {
                 let _ = events.send(DriverEvent::Error(message.to_owned()));
             }
         }
@@ -3012,7 +3078,10 @@ mod tests {
         }
 
         fn handle(&self, value: Value) {
-            let mut stream_state = CodexStreamState::default();
+            self.handle_in_turn(value, &mut CodexStreamState::default());
+        }
+
+        fn handle_in_turn(&self, value: Value, stream_state: &mut CodexStreamState) {
             handle_codex_message(
                 value,
                 &self.thread_id,
@@ -3024,8 +3093,60 @@ mod tests {
                 &self.goals,
                 &self.commands,
                 &self.events,
-                &mut stream_state,
+                stream_state,
             );
+        }
+    }
+
+    #[test]
+    fn retries_do_not_settle_or_resubmit_the_turn() {
+        let harness = GoalHarness::new();
+        let mut state = CodexStreamState::default();
+        for (turn, status) in [("a", "completed"), ("b", "failed"), ("c", "interrupted")] {
+            let mut send = |method: &str, params: Value| {
+                harness.handle_in_turn(json!({"method": method, "params": params}), &mut state)
+            };
+            send("turn/started", json!({"turn": {"id": turn}}));
+            send(
+                "turn/completed",
+                json!({"turn": {"id": "previous", "status": "failed"}}),
+            );
+            let mut error = json!({
+                "threadId": "thread-1", "turnId": turn, "willRetry": true,
+                "error": {"message": "workspace routing discovery failed"}
+            });
+            send("error", error.clone());
+            if status == "failed" {
+                error["willRetry"] = json!(false);
+                send("error", error);
+            }
+            send(
+                "turn/completed",
+                json!({"turn": {"id": turn, "status": status}}),
+            );
+            send(
+                "turn/completed",
+                json!({"turn": {"id": turn, "status": "failed"}}),
+            );
+            let events = harness.received.try_iter().collect::<Vec<_>>();
+            assert!(matches!(events[0], DriverEvent::TurnStarted));
+            assert!(matches!(
+                events[1],
+                DriverEvent::Activity {
+                    complete: false,
+                    ..
+                }
+            ));
+            assert_eq!(events.len(), if status == "failed" { 4 } else { 3 });
+            let Some(DriverEvent::TurnFinished { success, summary }) = events.last() else {
+                panic!("expected a terminal event");
+            };
+            assert_eq!(*success, status == "completed");
+            assert_eq!(
+                summary.as_deref(),
+                (status == "failed").then_some("workspace routing discovery failed")
+            );
+            assert!(harness.command_rx.is_empty());
         }
     }
 

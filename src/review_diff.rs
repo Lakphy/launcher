@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use uuid::Uuid;
 
@@ -19,6 +20,9 @@ pub const DEFAULT_EXPANSION_LINE_COUNT: usize = 100;
 /// unbounded in-memory document. The complete file summary remains available
 /// in the tree when rendered lines are capped.
 const MAX_RENDERED_DIFF_LINES: usize = 50_000;
+/// Minified/generated lines can produce millions of spans from one row.
+/// Retain their exact text but omit expensive paint-only highlighting.
+const MAX_HIGHLIGHT_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum Source {
@@ -75,10 +79,46 @@ pub struct Gap {
     pub id: u64,
     /// The number displayed when full context could not be retained.
     count: u32,
-    /// Still-hidden context in file order. An empty vector with a non-zero
-    /// count is a deliberately non-expandable compact-patch fallback.
-    hidden: Vec<Line>,
+    // Compact patches have a count but no source to reveal.
+    hidden: Option<Arc<HiddenContext>>,
+    offset: usize,
     pub position: GapPosition,
+}
+
+/// Store text once, without per-line strings, token arrays or row objects.
+/// A seek point per expansion page bounds lexer replay from either edge.
+#[derive(Debug, PartialEq)]
+struct HiddenContext {
+    text: String,
+    pages: Vec<(usize, Carry)>,
+    language: Option<Lang>,
+    old_line: Option<u32>,
+    new_line: Option<u32>,
+}
+
+impl HiddenContext {
+    fn reveal(&self, file_index: usize, start: usize, len: usize, rows: &mut Vec<Line>) {
+        if len == 0 {
+            return;
+        }
+        let page = start / DEFAULT_EXPANSION_LINE_COUNT;
+        let (byte, mut carry) = self.pages[page];
+        let base = page * DEFAULT_EXPANSION_LINE_COUNT;
+        for (i, content) in (base..start + len).zip(self.text[byte..].split_terminator('\n')) {
+            let (tokens, next) = tokenize(self.language, content, carry);
+            carry = next;
+            if i >= start {
+                rows.push(Line {
+                    file_index,
+                    old_line: self.old_line.map(|n| n.saturating_add(i as u32)),
+                    new_line: self.new_line.map(|n| n.saturating_add(i as u32)),
+                    kind: LineKind::Context,
+                    content: content.to_owned(),
+                    tokens,
+                });
+            }
+        }
+    }
 }
 
 impl Gap {
@@ -87,7 +127,7 @@ impl Gap {
     }
 
     pub fn is_expandable(&self) -> bool {
-        self.count > 0 && self.hidden.len() == self.count as usize
+        self.count > 0 && self.hidden.is_some()
     }
 }
 
@@ -150,92 +190,73 @@ impl Snapshot {
         ))
     }
 
-    /// Reveal retained context without touching Git or the filesystem. The
-    /// returned replacement count feeds `ListState::splice`, which keeps the
-    /// viewport anchored while the separator turns into ordinary code rows.
-    pub fn expand_gap(
+    #[cfg(test)]
+    fn expand_gap(
         &mut self,
         line_index: usize,
         direction: ExpansionDirection,
     ) -> Option<GapExpansion> {
-        let line = self.lines.get(line_index)?.clone();
-        let LineKind::Gap(mut gap) = line.kind else {
+        let prepared = self.prepare_gap(line_index, direction)?;
+        Some(self.apply_gap(line_index, prepared))
+    }
+
+    pub fn prepare_gap(
+        &self,
+        line_index: usize,
+        direction: ExpansionDirection,
+    ) -> Option<PreparedGap> {
+        let line = self.lines.get(line_index)?;
+        let LineKind::Gap(gap) = &line.kind else {
             return None;
         };
-        if !gap.is_expandable() {
-            return None;
-        }
-
-        let visible_without_gap = self.lines.len().saturating_sub(1);
-        let available = MAX_RENDERED_DIFF_LINES.saturating_sub(visible_without_gap);
-        if available == 0 {
-            self.truncated = true;
-            return None;
-        }
-
-        let requested = match direction {
+        let hidden = gap.hidden.as_ref()?;
+        let count = gap.count as usize;
+        let requested = count.min(match direction {
             ExpansionDirection::Start | ExpansionDirection::End => DEFAULT_EXPANSION_LINE_COUNT,
-            ExpansionDirection::Both => DEFAULT_EXPANSION_LINE_COUNT.saturating_mul(2),
-            ExpansionDirection::All => gap.hidden.len(),
+            ExpansionDirection::Both => DEFAULT_EXPANSION_LINE_COUNT * 2,
+            ExpansionDirection::All => count,
+        });
+        // Partial expansion needs a slot for the remaining separator.
+        let free = MAX_RENDERED_DIFF_LINES.saturating_sub(self.lines.len());
+        let reveal = if requested == count && count <= free + 1 {
+            count
+        } else {
+            requested.min(free)
         };
-        let reveal_count = requested.min(gap.hidden.len()).min(available);
-        if reveal_count == 0 {
-            return None;
+        let from_start = match (direction, gap.position) {
+            (ExpansionDirection::Start, _) | (ExpansionDirection::All, GapPosition::Trailing) => {
+                reveal
+            }
+            (ExpansionDirection::End, _) | (ExpansionDirection::All, GapPosition::Leading) => 0,
+            _ => reveal.div_ceil(2),
+        };
+        let from_end = reveal - from_start;
+        let mut replacement = Vec::with_capacity(reveal + 1);
+        hidden.reveal(line.file_index, gap.offset, from_start, &mut replacement);
+        if reveal < count {
+            let mut remaining = gap.clone();
+            remaining.offset += from_start;
+            remaining.count -= reveal as u32;
+            push_gap(&mut replacement, line.file_index, remaining);
         }
-        if direction == ExpansionDirection::All && reveal_count < gap.hidden.len() {
-            self.truncated = true;
-        }
+        hidden.reveal(
+            line.file_index,
+            gap.offset + count - from_end,
+            from_end,
+            &mut replacement,
+        );
+        Some(PreparedGap {
+            replacement,
+            truncated: reveal < requested,
+        })
+    }
 
-        let mut replacement = Vec::with_capacity(reveal_count + 1);
-        match direction {
-            ExpansionDirection::Start => {
-                replacement.extend(gap.hidden.drain(..reveal_count));
-                push_remaining_gap(&mut replacement, line.file_index, gap);
-            }
-            ExpansionDirection::End => {
-                let revealed = gap.hidden.split_off(gap.hidden.len() - reveal_count);
-                push_remaining_gap(&mut replacement, line.file_index, gap);
-                replacement.extend(revealed);
-            }
-            ExpansionDirection::Both if reveal_count == gap.hidden.len() => {
-                replacement.extend(gap.hidden);
-            }
-            ExpansionDirection::Both => {
-                let from_start = reveal_count.div_ceil(2);
-                let from_end = reveal_count - from_start;
-                replacement.extend(gap.hidden.drain(..from_start));
-                let revealed_end = gap.hidden.split_off(gap.hidden.len() - from_end);
-                push_remaining_gap(&mut replacement, line.file_index, gap);
-                replacement.extend(revealed_end);
-            }
-            ExpansionDirection::All if reveal_count == gap.hidden.len() => {
-                replacement.extend(gap.hidden);
-            }
-            ExpansionDirection::All => match gap.position {
-                GapPosition::Leading => {
-                    let revealed = gap.hidden.split_off(gap.hidden.len() - reveal_count);
-                    push_remaining_gap(&mut replacement, line.file_index, gap);
-                    replacement.extend(revealed);
-                }
-                GapPosition::Trailing => {
-                    replacement.extend(gap.hidden.drain(..reveal_count));
-                    push_remaining_gap(&mut replacement, line.file_index, gap);
-                }
-                GapPosition::Between => {
-                    let from_start = reveal_count.div_ceil(2);
-                    let from_end = reveal_count - from_start;
-                    replacement.extend(gap.hidden.drain(..from_start));
-                    let revealed_end = if from_end == 0 {
-                        Vec::new()
-                    } else {
-                        gap.hidden.split_off(gap.hidden.len() - from_end)
-                    };
-                    push_remaining_gap(&mut replacement, line.file_index, gap);
-                    replacement.extend(revealed_end);
-                }
-            },
-        }
-
+    pub fn apply_gap(&mut self, line_index: usize, prepared: PreparedGap) -> GapExpansion {
+        let PreparedGap {
+            replacement,
+            truncated,
+        } = prepared;
+        self.truncated |= truncated;
         let replacement_count = replacement.len();
         self.lines.splice(line_index..line_index + 1, replacement);
         let inserted = replacement_count.saturating_sub(1);
@@ -253,15 +274,16 @@ impl Snapshot {
                 }
             }
         }
-        Some(GapExpansion { replacement_count })
+        GapExpansion { replacement_count }
     }
 }
 
-fn push_remaining_gap(replacement: &mut Vec<Line>, file_index: usize, mut gap: Gap) {
-    if gap.hidden.is_empty() {
-        return;
-    }
-    gap.count = gap.hidden.len() as u32;
+pub struct PreparedGap {
+    replacement: Vec<Line>,
+    truncated: bool,
+}
+
+fn push_gap(replacement: &mut Vec<Line>, file_index: usize, gap: Gap) {
     replacement.push(Line {
         file_index,
         old_line: None,
@@ -296,6 +318,15 @@ pub fn parse_collected(
 /// tool-call diff — and context is never complete, because the provider sent
 /// hunks rather than whole files.
 pub fn from_file_changes(changes: &[crate::model::ActivityFileChange]) -> Snapshot {
+    from_file_changes_limited(changes, MAX_RENDERED_DIFF_LINES).0
+}
+
+/// Inline cards have a much smaller budget than the Review panel. Count
+/// omitted rows without building their strings or syntax spans.
+pub fn from_file_changes_limited(
+    changes: &[crate::model::ActivityFileChange],
+    limit: usize,
+) -> (Snapshot, usize) {
     let mut numstat = String::new();
     let mut patch = String::new();
     for change in changes {
@@ -326,7 +357,7 @@ pub fn from_file_changes(changes: &[crate::model::ActivityFileChange]) -> Snapsh
             patch.push('\n');
         }
     }
-    parse(Source::default(), &numstat, &patch, false)
+    parse_limited(Source::default(), &numstat, &patch, false, limit)
 }
 
 pub fn wire_source(source: Source) -> launcher_client::workspace::ReviewDiffSource {
@@ -349,6 +380,23 @@ pub fn wire_source(source: Source) -> launcher_client::workspace::ReviewDiffSour
 }
 
 fn parse(source: Source, numstat: &str, patch: &str, complete_context: bool) -> Snapshot {
+    parse_limited(
+        source,
+        numstat,
+        patch,
+        complete_context,
+        MAX_RENDERED_DIFF_LINES,
+    )
+    .0
+}
+
+fn parse_limited(
+    source: Source,
+    numstat: &str,
+    patch: &str,
+    complete_context: bool,
+    limit: usize,
+) -> (Snapshot, usize) {
     let mut files = parse_numstat(numstat);
     let mut path_indexes = files
         .iter()
@@ -367,7 +415,20 @@ fn parse(source: Source, numstat: &str, patch: &str, complete_context: bool) -> 
     // Whether the current hunk told us where in the file it sits.
     let mut positioned = true;
 
-    for raw in patch.lines() {
+    let mut language = None;
+    let mut saw_change = false;
+    let mut omitted = 0;
+    let mut raws = patch.lines();
+    while let Some(raw) = raws.next() {
+        // Continue collecting file metadata after the row budget runs out.
+        // Never allocate or highlight the omitted body.
+        let at_limit = lines.len() >= limit;
+        if at_limit && raw.starts_with([' ', '+', '-', '\\', '@']) {
+            if !raw.starts_with("--- ") && !raw.starts_with("+++ ") {
+                omitted += 1;
+            }
+            continue;
+        }
         if let Some(path) = parse_diff_header_path(raw) {
             let file_index = path_indexes.get(&path).copied().unwrap_or_else(|| {
                 let index = files.len();
@@ -382,6 +443,12 @@ fn parse(source: Source, numstat: &str, patch: &str, complete_context: bool) -> 
                 index
             });
             current_file = Some(file_index);
+            if at_limit {
+                omitted += 1;
+                continue;
+            }
+            language = language_for_path(&files[file_index].path);
+            saw_change = false;
             old_line = 0;
             new_line = 0;
             previous_old_next = 1;
@@ -413,6 +480,10 @@ fn parse(source: Source, numstat: &str, patch: &str, complete_context: bool) -> 
         }
         if raw.starts_with("Binary files ") || raw == "GIT binary patch" {
             files[file_index].status = FileStatus::Binary;
+            if at_limit {
+                omitted += 1;
+                continue;
+            }
             lines.push(Line {
                 file_index,
                 old_line: None,
@@ -469,7 +540,8 @@ fn parse(source: Source, numstat: &str, patch: &str, complete_context: bool) -> 
                     kind: LineKind::Gap(Gap {
                         id: next_gap_id,
                         count: gap,
-                        hidden: Vec::new(),
+                        hidden: None,
+                        offset: 0,
                         position: if first_hunk {
                             GapPosition::Leading
                         } else {
@@ -500,22 +572,103 @@ fn parse(source: Source, numstat: &str, patch: &str, complete_context: bool) -> 
         let Some(marker) = raw.as_bytes().first().copied() else {
             continue;
         };
-        let content = raw.get(1..).unwrap_or_default().to_owned();
-        let language = language_for_path(&files[file_index].path);
-        let (kind, shown_old, shown_new, tokens) = match marker {
-            b' ' => {
-                let (tokens, next_new_carry) = tokenize(language, &content, new_carry);
-                let (_, next_old_carry) = tokenize(language, &content, old_carry);
-                let shown = (
-                    positioned.then_some(old_line),
-                    positioned.then_some(new_line),
-                );
+        if marker == b' ' {
+            // Look ahead over just this run, then consume it once. Only the
+            // visible edges need owned rows. Both lexers still cross the gap.
+            let mut ahead = raws.clone();
+            let mut len = 1usize;
+            let after = if complete_context {
+                loop {
+                    match ahead.next() {
+                        Some(line) if line.starts_with(' ') => len += 1,
+                        other => break other.is_some_and(|s| s.starts_with(['+', '-'])),
+                    }
+                }
+            } else {
+                false
+            };
+            let start = if saw_change {
+                COLLAPSED_CONTEXT_LINES
+            } else {
+                0
+            };
+            let end = if after {
+                len.saturating_sub(COLLAPSED_CONTEXT_LINES)
+            } else {
+                len
+            };
+            let fold =
+                (after || saw_change) && end.saturating_sub(start) > COLLAPSED_CONTEXT_THRESHOLD;
+            let mut hidden = None;
+            for (i, row) in std::iter::once(raw)
+                .chain(raws.by_ref().take(len - 1))
+                .enumerate()
+            {
+                if lines.len() >= limit {
+                    omitted += 1;
+                    break;
+                }
+                let content = &row[1..];
+                let (tokens, next) = tokenize(language, content, new_carry);
+                if fold && (start..end).contains(&i) {
+                    let block = hidden.get_or_insert_with(|| HiddenContext {
+                        text: String::new(),
+                        pages: Vec::new(),
+                        language,
+                        old_line: positioned.then_some(old_line),
+                        new_line: positioned.then_some(new_line),
+                    });
+                    if (i - start) % DEFAULT_EXPANSION_LINE_COUNT == 0 {
+                        block.pages.push((block.text.len(), new_carry));
+                    }
+                    block.text.push_str(content);
+                    block.text.push('\n');
+                    if i + 1 == end {
+                        push_gap(
+                            &mut lines,
+                            file_index,
+                            Gap {
+                                id: next_gap_id,
+                                count: (end - start) as u32,
+                                hidden: hidden.take().map(Arc::new),
+                                offset: 0,
+                                position: if !saw_change {
+                                    GapPosition::Leading
+                                } else if after {
+                                    GapPosition::Between
+                                } else {
+                                    GapPosition::Trailing
+                                },
+                            },
+                        );
+                        next_gap_id += 1;
+                    }
+                } else {
+                    lines.push(Line {
+                        file_index,
+                        old_line: positioned.then_some(old_line),
+                        new_line: positioned.then_some(new_line),
+                        kind: LineKind::Context,
+                        content: content.to_owned(),
+                        tokens,
+                    });
+                }
+                old_carry = if old_carry == new_carry {
+                    next
+                } else {
+                    tokenize(language, content, old_carry).1
+                };
+                new_carry = next;
                 old_line = old_line.saturating_add(1);
                 new_line = new_line.saturating_add(1);
-                old_carry = next_old_carry;
-                new_carry = next_new_carry;
-                (LineKind::Context, shown.0, shown.1, tokens)
             }
+            previous_old_next = old_line;
+            previous_new_next = new_line;
+            continue;
+        }
+        saw_change |= matches!(marker, b'-' | b'+');
+        let content = raw.get(1..).unwrap_or_default().to_owned();
+        let (kind, shown_old, shown_new, tokens) = match marker {
             b'-' => {
                 let (tokens, carry) = tokenize(language, &content, old_carry);
                 let shown = positioned.then_some(old_line);
@@ -545,151 +698,21 @@ fn parse(source: Source, numstat: &str, patch: &str, complete_context: bool) -> 
         });
     }
 
-    let lines = if complete_context {
-        collapse_context(lines)
-    } else {
-        lines
-    };
-    let (lines, truncated) = cap_visible_lines(lines);
     let file_header_lines = recompute_diff_lines(&mut files, &lines);
     let additions = files.iter().map(|file| file.additions).sum();
     let deletions = files.iter().map(|file| file.deletions).sum();
-    Snapshot {
-        source,
-        files,
-        lines,
-        additions,
-        deletions,
-        truncated,
-        file_header_lines,
-    }
-}
-
-fn collapse_context(lines: Vec<Line>) -> Vec<Line> {
-    let mut collapsed = Vec::new();
-    let mut next_gap_id = 0u64;
-    let mut file_start = 0;
-    while file_start < lines.len() {
-        let file_index = lines[file_start].file_index;
-        let mut file_end = file_start + 1;
-        while file_end < lines.len() && lines[file_end].file_index == file_index {
-            file_end += 1;
-        }
-        collapse_file_context(
-            &lines[file_start..file_end],
-            &mut collapsed,
-            &mut next_gap_id,
-        );
-        file_start = file_end;
-    }
-    collapsed
-}
-
-fn collapse_file_context(lines: &[Line], output: &mut Vec<Line>, next_gap_id: &mut u64) {
-    let mut change_after = vec![false; lines.len() + 1];
-    for index in (0..lines.len()).rev() {
-        change_after[index] = change_after[index + 1] || is_change_line(&lines[index]);
-    }
-
-    let mut saw_change = false;
-    let mut index = 0;
-    while index < lines.len() {
-        if lines[index].kind != LineKind::Context {
-            saw_change |= is_change_line(&lines[index]);
-            output.push(lines[index].clone());
-            index += 1;
-            continue;
-        }
-
-        let run_start = index;
-        while index < lines.len() && lines[index].kind == LineKind::Context {
-            index += 1;
-        }
-        let run = &lines[run_start..index];
-        let has_later_change = change_after[index];
-        match (saw_change, has_later_change) {
-            (false, true) => collapse_leading_context(run, output, next_gap_id),
-            (true, false) => collapse_trailing_context(run, output, next_gap_id),
-            (true, true) => collapse_between_context(run, output, next_gap_id),
-            (false, false) => output.extend_from_slice(run),
-        }
-    }
-}
-
-fn collapse_leading_context(lines: &[Line], output: &mut Vec<Line>, next_gap_id: &mut u64) {
-    let kept = COLLAPSED_CONTEXT_LINES.min(lines.len());
-    let hidden = &lines[..lines.len() - kept];
-    if hidden.len() <= COLLAPSED_CONTEXT_THRESHOLD {
-        output.extend_from_slice(lines);
-        return;
-    }
-    push_context_gap(output, hidden, GapPosition::Leading, next_gap_id);
-    output.extend_from_slice(&lines[lines.len() - kept..]);
-}
-
-fn collapse_trailing_context(lines: &[Line], output: &mut Vec<Line>, next_gap_id: &mut u64) {
-    let kept = COLLAPSED_CONTEXT_LINES.min(lines.len());
-    let hidden = &lines[kept..];
-    if hidden.len() <= COLLAPSED_CONTEXT_THRESHOLD {
-        output.extend_from_slice(lines);
-        return;
-    }
-    output.extend_from_slice(&lines[..kept]);
-    push_context_gap(output, hidden, GapPosition::Trailing, next_gap_id);
-}
-
-fn collapse_between_context(lines: &[Line], output: &mut Vec<Line>, next_gap_id: &mut u64) {
-    let kept_start = COLLAPSED_CONTEXT_LINES.min(lines.len());
-    let kept_end = COLLAPSED_CONTEXT_LINES.min(lines.len().saturating_sub(kept_start));
-    let hidden = &lines[kept_start..lines.len() - kept_end];
-    if hidden.len() <= COLLAPSED_CONTEXT_THRESHOLD {
-        output.extend_from_slice(lines);
-        return;
-    }
-    output.extend_from_slice(&lines[..kept_start]);
-    push_context_gap(output, hidden, GapPosition::Between, next_gap_id);
-    output.extend_from_slice(&lines[lines.len() - kept_end..]);
-}
-
-fn push_context_gap(
-    output: &mut Vec<Line>,
-    hidden: &[Line],
-    position: GapPosition,
-    next_gap_id: &mut u64,
-) {
-    let Some(first) = hidden.first() else {
-        return;
-    };
-    let count = hidden.len().min(u32::MAX as usize) as u32;
-    output.push(Line {
-        file_index: first.file_index,
-        old_line: None,
-        new_line: None,
-        kind: LineKind::Gap(Gap {
-            id: *next_gap_id,
-            count,
-            hidden: hidden[..count as usize].to_vec(),
-            position,
-        }),
-        content: String::new(),
-        tokens: Vec::new(),
-    });
-    *next_gap_id = next_gap_id.wrapping_add(1);
-}
-
-fn is_change_line(line: &Line) -> bool {
-    matches!(line.kind, LineKind::Addition | LineKind::Deletion)
-}
-
-fn cap_visible_lines(lines: Vec<Line>) -> (Vec<Line>, bool) {
-    let truncated = lines.len() > MAX_RENDERED_DIFF_LINES;
-    let mut visible = Vec::with_capacity(lines.len().min(MAX_RENDERED_DIFF_LINES));
-    for line in lines {
-        if !push_line(&mut visible, line) {
-            break;
-        }
-    }
-    (visible, truncated)
+    (
+        Snapshot {
+            source,
+            files,
+            lines,
+            additions,
+            deletions,
+            truncated: omitted > 0,
+            file_header_lines,
+        },
+        omitted,
+    )
 }
 
 fn recompute_diff_lines(files: &mut [File], lines: &[Line]) -> Vec<usize> {
@@ -706,15 +729,6 @@ fn recompute_diff_lines(files: &mut [File], lines: &[Line]) -> Vec<usize> {
         }
     }
     file_header_lines
-}
-
-fn push_line(lines: &mut Vec<Line>, line: Line) -> bool {
-    if lines.len() >= MAX_RENDERED_DIFF_LINES {
-        false
-    } else {
-        lines.push(line);
-        true
-    }
 }
 
 fn parse_numstat(output: &str) -> Vec<File> {
@@ -801,6 +815,9 @@ pub fn language_for_path(path: &str) -> Option<Lang> {
 }
 
 pub fn tokenize(language: Option<Lang>, content: &str, carry: Carry) -> (Vec<Token>, Carry) {
+    if content.len() > MAX_HIGHLIGHT_LINE_BYTES {
+        return (Vec::new(), Carry::None);
+    }
     language.map_or_else(
         || (Vec::new(), Carry::None),
         |language| tokenize_line(language, content, carry),
@@ -859,6 +876,64 @@ index 1111111..2222222 100644
             }
         }
         patch
+    }
+
+    #[test]
+    fn paged_context_replays_highlighting_and_line_numbers_from_both_edges() {
+        let patch = full_patch(436, &[2, 432])
+            .replace(" line 6\n", " /* 多行\n")
+            .replace(" line 321\n", " \n")
+            .replace(" line 425\n", " end */ let x = 1;\n");
+        let expected = parse(Source::Uncommitted, "", &patch, false);
+        let mut snapshot = parse(Source::Uncommitted, "", &patch, true);
+        for direction in [
+            ExpansionDirection::Both,
+            ExpansionDirection::End,
+            ExpansionDirection::All,
+        ] {
+            let index = snapshot
+                .lines
+                .iter()
+                .position(|l| matches!(l.kind, LineKind::Gap(_)))
+                .unwrap();
+            snapshot.expand_gap(index, direction).unwrap();
+        }
+        assert_eq!(snapshot.lines, expected.lines);
+    }
+
+    #[test]
+    fn oversized_single_row_keeps_text_without_allocating_syntax_spans() {
+        let content = "let x = 42;".repeat(10000);
+        let patch = format!("diff --git a/a.rs b/a.rs\n+{content}\n");
+        let snapshot = parse(Source::Uncommitted, "", &patch, true);
+        assert_eq!(snapshot.lines[1].content, content);
+        assert!(snapshot.lines[1].tokens.is_empty());
+    }
+
+    #[test]
+    fn omitted_files_keep_their_status_but_have_no_row_anchor() {
+        let patch = format!(
+            "diff --git a/a b/a\n{}diff --git a/b b/b\nnew file mode 100644\n+new\n",
+            "+x\n".repeat(MAX_RENDERED_DIFF_LINES)
+        );
+        let snapshot = parse(Source::Uncommitted, "50000\t0\ta\n1\t0\tb\n", &patch, true);
+        assert!(snapshot.truncated);
+        assert_eq!(snapshot.lines.len(), MAX_RENDERED_DIFF_LINES);
+        assert_eq!(snapshot.files[1].status, FileStatus::Added);
+        assert_eq!(snapshot.files[1].diff_line, None);
+    }
+
+    #[test]
+    fn expansion_reserves_a_row_for_context_beyond_the_limit() {
+        let patch = full_patch(MAX_RENDERED_DIFF_LINES as u32 + 20, &[1]);
+        let mut snapshot = parse(Source::Uncommitted, "", &patch, true);
+        let index = snapshot.lines.len() - 1;
+        snapshot.expand_gap(index, ExpansionDirection::All).unwrap();
+        assert!(snapshot.truncated);
+        assert_eq!(snapshot.lines.len(), MAX_RENDERED_DIFF_LINES);
+        assert!(
+            matches!(&snapshot.lines.last().unwrap().kind, LineKind::Gap(g) if g.count() == 23)
+        );
     }
 
     #[test]
