@@ -16,6 +16,11 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.3.4]
+
+- Keep the History header and its controls visible while scrolling sessions grouped by project.
+- Fix the sidebar tint and prevent the pointer from reverting to the wrong shape on macOS.
+
 ## [0.3.3]
 
 - Open Mermaid diagrams in a fullscreen viewer and pan or zoom to read dense diagrams.
