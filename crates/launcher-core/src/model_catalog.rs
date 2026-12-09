@@ -2073,17 +2073,12 @@ sleep 110
     #[cfg(unix)]
     #[test]
     fn discovers_claude_models_from_sessionless_initialization() {
-        let binary = write_fake_model_cli(
-            "claude",
-            r#"#!/bin/sh
-read -r request
-printf '%s\n' '{"type":"control_response","response":{"request_id":"launcher-initialize-catalog","response":{"models":[{"value":"cc-switch-model","resolvedModel":"cc-switch-model","displayName":"CC Switch Model"}]}}}'
-"#,
-        );
-
+        // Execute a read-only fixture. On Linux a concurrent fork can inherit
+        // a temporary script's writer and make an immediate exec fail with ETXTBSY.
+        let binary =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/driver/fixtures/claude_catalog.sh");
         let models = discover_claude_models(&binary);
 
-        let _ = std::fs::remove_file(binary);
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "cc-switch-model");
         assert_eq!(models[0].name, "CC Switch Model");

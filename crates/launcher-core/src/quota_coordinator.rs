@@ -171,6 +171,17 @@ impl QuotaCoordinator {
     where
         F: FnOnce() -> anyhow::Result<Option<PlanUsage>>,
     {
+        self.fetch_with_cache_clock(provider, request, force, Instant::now, fetcher)
+    }
+
+    fn fetch_with_cache_clock(
+        &self,
+        provider: ProviderKind,
+        request: Option<Uuid>,
+        force: bool,
+        cache_now: impl FnOnce() -> Instant,
+        fetcher: impl FnOnce() -> anyhow::Result<Option<PlanUsage>>,
+    ) -> anyhow::Result<Option<PlanUsage>> {
         let Some(revision) = self.settings.quota_revision(provider) else {
             return Ok(None);
         };
@@ -185,7 +196,7 @@ impl QuotaCoordinator {
                 if !force
                     && let Some(settled) = &slot.last_settled
                     && settled.revision == revision
-                    && settled.at.elapsed() < settled.ttl()
+                    && cache_now().duration_since(settled.at) < settled.ttl()
                 {
                     return settled.read(request, provider, "cache", Duration::ZERO);
                 }
@@ -603,23 +614,39 @@ mod tests {
         coordinator
             .fetch_with(provider, None, true, || Ok(Some(reading.clone())))
             .unwrap();
-        state.slot.lock().last_settled.as_mut().unwrap().at -= CACHE_TTL_OK;
-        for _ in 0..7 {
+        // Check expiry by looking forward. A fresh Windows runner's monotonic
+        // clock may not have 30 minutes of representable history.
+        let mut expires = state.slot.lock().last_settled.as_ref().unwrap().at + CACHE_TTL_OK;
+        for failures in 1..=7 {
             assert!(
                 coordinator
-                    .fetch_with(provider, None, false, || Err(anyhow!("timeout")))
+                    .fetch_with_cache_clock(
+                        provider,
+                        None,
+                        false,
+                        || expires,
+                        || Err(anyhow!("timeout")),
+                    )
                     .is_err()
             );
-            let ttl = state.slot.lock().last_settled.as_ref().unwrap().ttl();
+            let settled = state.slot.lock().last_settled.clone().unwrap();
+            assert_eq!(settled.failures, failures);
+            let ttl = settled.ttl();
             assert!(ttl > prior || ttl == MAX_RETRY);
             assert!(ttl <= MAX_RETRY);
             prior = ttl;
+            expires = settled.at + ttl;
             assert!(
                 coordinator
-                    .fetch_with(provider, None, false, || panic!("cached"))
+                    .fetch_with_cache_clock(
+                        provider,
+                        None,
+                        false,
+                        || settled.at + (ttl - Duration::from_millis(1)),
+                        || panic!("expected cached failure before expiry"),
+                    )
                     .is_err()
             );
-            state.slot.lock().last_settled.as_mut().unwrap().at -= ttl;
         }
         assert_eq!(prior, MAX_RETRY);
         coordinator

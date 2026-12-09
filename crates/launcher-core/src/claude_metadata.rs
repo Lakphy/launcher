@@ -56,7 +56,12 @@ pub(crate) fn initialize(
         command.current_dir(cwd);
     }
     isolate_process_group(&mut command);
-    let mut child = crate::command_env::spawn(&mut command).ok()?;
+    let child = crate::command_env::spawn(&mut command);
+    #[cfg(test)]
+    if let Err(error) = &child {
+        eprintln!("Claude initialization failed to start {binary:?}: {error}");
+    }
+    let mut child = child.ok()?;
     let Some(mut stdin) = child.stdin.take() else {
         terminate_child(&mut child);
         return None;
@@ -86,8 +91,13 @@ pub(crate) fn initialize(
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break None;
             };
-            let Ok(value) = rx.recv_timeout(remaining) else {
-                break None;
+            let value = match rx.recv_timeout(remaining) {
+                Ok(value) => value,
+                Err(_error) => {
+                    #[cfg(test)]
+                    eprintln!("Waiting for Claude initialization response failed: {_error}");
+                    break None;
+                }
             };
             if value.get("type").and_then(Value::as_str) == Some("control_response")
                 && value
