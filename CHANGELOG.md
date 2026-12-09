@@ -16,6 +16,13 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.3.6]
+
+- Restart running coding-agent providers from the model picker (`Cmd/Ctrl+Shift+R`) or Provider Settings across desktop and web without losing session state.
+- Mark completed background tasks as unread with sidebar, collapsed-project, and task-switcher indicators that persist across restarts.
+- Render authentic color brand icons for providers and model families across the composer, model picker, sidebar, usage, and quota views.
+- Restore distinct semantic colors for status badges, alerts, destructive actions, and toast notifications in both light and dark themes.
+
 ## [0.3.5]
 
 - Speed up repeated Git checkpoints in large repositories without changing staged files.
