@@ -16,6 +16,13 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.3.5]
+
+- Speed up repeated Git checkpoints in large repositories without changing staged files.
+- Reduce memory use when reviewing large diffs and keep the desktop responsive while expanding changes or streaming command output.
+- Show when provider usage data is stale and reduce repeated requests when a provider is rate-limited.
+- Improve contrast between the macOS sidebar and the main content in both light and dark themes.
+
 ## [0.3.4]
 
 - Keep the History header and its controls visible while scrolling sessions grouped by project.
