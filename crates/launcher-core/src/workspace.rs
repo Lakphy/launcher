@@ -9,10 +9,9 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{Context as _, anyhow, bail, ensure};
 
 const MAX_HYDRATED_PATCH_BYTES: usize = 32 * 1024 * 1024;
-const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 pub use launcher_protocol::workspace::{
     ReviewDiffData, ReviewDiffSource, WorkingTreeEntry, WorkspaceOperation, WorkspaceResult,
@@ -88,7 +87,11 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
                 cwd: crate::projectless::migrate_workspace(&path)?.cwd,
             }
         }
-        WorkspaceOperation::InspectBranches { cwd } => WorkspaceResult::Branches {
+        WorkspaceOperation::InspectBranches {
+            cwd,
+            recursive: Some(true),
+        } => inspect_repositories(&cwd),
+        WorkspaceOperation::InspectBranches { cwd, .. } => WorkspaceResult::Branches {
             snapshot: crate::git_branch::inspect(&cwd)?,
         },
         WorkspaceOperation::CheckoutBranch {
@@ -117,16 +120,28 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
                 base_branch.as_deref(),
             )?,
         },
-        WorkspaceOperation::InspectCommit { cwd } => WorkspaceResult::CommitSnapshot {
-            snapshot: crate::git_commit::inspect(&cwd)?,
+        WorkspaceOperation::InspectCommit { cwd, repository } => WorkspaceResult::CommitSnapshot {
+            snapshot: match repository {
+                Some(repository) => {
+                    crate::git_commit::inspect_review(&review_repository(&cwd, &repository)?)?
+                }
+                None => crate::git_commit::inspect(&cwd)?,
+            },
         },
         WorkspaceOperation::GenerateCommitMessage {
             cwd,
+            repository,
             include_unstaged,
             invocation,
-        } => WorkspaceResult::CommitMessage {
-            message: crate::git_commit::generate_message(&cwd, include_unstaged, &invocation)?,
-        },
+        } => {
+            let root = match repository {
+                Some(repository) => review_repository(&cwd, &repository)?,
+                None => cwd,
+            };
+            WorkspaceResult::CommitMessage {
+                message: crate::git_commit::generate_message(&root, include_unstaged, &invocation)?,
+            }
+        }
         WorkspaceOperation::Commit {
             cwd,
             message,
@@ -141,6 +156,43 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
         }
         WorkspaceOperation::Push { cwd } => {
             crate::git_commit::push(&cwd)?;
+            WorkspaceResult::Ack
+        }
+        WorkspaceOperation::SetReviewFileStaged {
+            cwd,
+            repository,
+            relative_path,
+            staged,
+        } => {
+            let root = review_repository(&cwd, &repository)?;
+            set_review_file_staged(&root, &relative_path, staged)?;
+            WorkspaceResult::Ack
+        }
+        WorkspaceOperation::ReviewCommit {
+            cwd,
+            repository,
+            message,
+            push,
+        } => {
+            let root = review_repository(&cwd, &repository)?;
+            crate::git_commit::commit_review(&root, &message)?;
+            if push {
+                crate::git_commit::push_review(&root)
+                    .context("commit succeeded but push failed")?;
+            }
+            WorkspaceResult::Ack
+        }
+        WorkspaceOperation::ReviewPush { cwd, repository } => {
+            let root = review_repository(&cwd, &repository)?;
+            crate::git_commit::push_review(&root)?;
+            WorkspaceResult::Ack
+        }
+        WorkspaceOperation::Fetch { cwd } => {
+            crate::repo_sync::fetch(&cwd)?;
+            WorkspaceResult::Ack
+        }
+        WorkspaceOperation::Pull { cwd } => {
+            crate::repo_sync::pull(&cwd)?;
             WorkspaceResult::Ack
         }
         WorkspaceOperation::CaptureTurnStart {
@@ -212,10 +264,59 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
             )?;
             WorkspaceResult::Ack
         }
-        WorkspaceOperation::CollectReviewDiff { cwd, source } => WorkspaceResult::ReviewDiff {
-            data: collect_review_diff(&cwd, source)?,
-        },
+        WorkspaceOperation::CollectReviewDiff {
+            cwd,
+            repository,
+            source,
+        } => {
+            let root = match repository {
+                Some(repository) => review_repository(&cwd, &repository)?,
+                None => cwd,
+            };
+            WorkspaceResult::ReviewDiff {
+                data: collect_review_diff(&root, source)?,
+            }
+        }
     })
+}
+
+fn inspect_repositories(cwd: &Path) -> WorkspaceResult {
+    use std::time::{Duration, Instant};
+
+    let discovery = crate::repo_discovery::discover_repositories(cwd);
+    let mut entries: Vec<_> = discovery
+        .roots
+        .into_iter()
+        .map(|root| launcher_protocol::git::Repository { root, status: None })
+        .collect();
+    // Preserve the discovery order. Use the current worker for one subtree
+    // and at most three additional workers, even for a directory of hundreds.
+    let batch_size = entries.len().div_ceil(4).max(1);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    std::thread::scope(|scope| {
+        let read = |batch: &mut [launcher_protocol::git::Repository]| {
+            for entry in batch {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let limit = deadline.min(now + Duration::from_secs(4));
+                entry.status = crate::repo_status::read(&entry.root, limit).ok();
+            }
+        };
+        let mut batches = entries.chunks_mut(batch_size);
+        let first = batches.next();
+        for batch in batches {
+            scope.spawn(move || read(batch));
+        }
+        if let Some(first) = first {
+            read(first);
+        }
+    });
+    WorkspaceResult::Repositories {
+        entries,
+        incomplete: discovery.incomplete || Instant::now() >= deadline,
+    }
 }
 
 fn resolve_workspace_path(root: &Path, relative: &Path) -> anyhow::Result<PathBuf> {
@@ -305,6 +406,139 @@ fn list_directory(directory: &Path) -> anyhow::Result<Vec<WorkingTreeEntry>> {
 struct DiffRange {
     from: String,
     to: String,
+    /// HEAD → index → worktree, captured only for a combined review.
+    index_tree: Option<String>,
+}
+
+/// A stored selection can outlive a checkout. In particular, never allow Git
+/// to fall back to its parent when the selected checkout's marker disappears.
+fn review_repository(cwd: &Path, repository: &Path) -> anyhow::Result<PathBuf> {
+    fn root_of(directory: &Path) -> anyhow::Result<PathBuf> {
+        let path = git(directory, ["rev-parse", "--show-toplevel"])?;
+        Ok(fs::canonicalize(path.strip_suffix('\n').unwrap_or(&path))?)
+    }
+
+    let workspace = fs::canonicalize(cwd)?;
+    let root = fs::canonicalize(repository)?;
+    // Discovery never descends through symlinks. If a nested checkout is
+    // replaced by a link, do not redirect a stale button to a sibling.
+    if let Ok(relative) = repository.strip_prefix(cwd)
+        && workspace.join(relative) != root
+    {
+        bail!("the selected repository is no longer available");
+    }
+    if let Ok(relative) = root.strip_prefix(&workspace) {
+        if relative.components().any(|part| part.as_os_str() == ".git") {
+            bail!("cannot review Git storage directories");
+        }
+    } else if !workspace.starts_with(&root) || root_of(&workspace)? != root {
+        bail!("the selected repository is outside this workspace");
+    }
+    if root_of(&root)? != root {
+        bail!("the selected repository is no longer available");
+    }
+    Ok(root)
+}
+
+fn set_review_file_staged(root: &Path, relative: &Path, staged: bool) -> anyhow::Result<()> {
+    let name = relative.to_str().context("invalid review file name")?;
+    let invalid = "expected a single file in the selected repository";
+    let file = resolve_workspace_path(root, relative)?;
+    let mut parent = root.to_owned();
+    for component in relative.components() {
+        ensure!(!component.as_os_str().eq_ignore_ascii_case(".git"), invalid);
+        parent.push(component);
+        if parent == file {
+            break;
+        }
+        // Deleted files may have lost their containing directories too.
+        match parent.symlink_metadata() {
+            Ok(metadata) => {
+                ensure!(metadata.is_dir(), invalid);
+                ensure!(!parent.join(".git").try_exists()?, invalid);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    match file.symlink_metadata() {
+        Ok(metadata) => ensure!(metadata.is_file() || metadata.is_symlink(), invalid),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    // Even a literal pathspec can match a whole subtree, including a
+    // directory that has just been deleted. Check Git's exact NUL-delimited
+    // names before writing. Never feed a rendered name back to a shell.
+    let checkout = crate::repo_sync::Checkout::open(root)?;
+    let candidates = if staged {
+        checkout.run(&[
+            "--literal-pathspecs",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            name,
+        ])?
+    } else {
+        checkout.run(&[
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--",
+            name,
+        ])?
+    };
+    ensure!(
+        candidates.status.success()
+            && candidates.stdout.strip_suffix(&[0]) == Some(name.as_bytes()),
+        invalid
+    );
+    let result = if staged {
+        checkout.run(&["--literal-pathspecs", "add", "-A", "--", name])?
+    } else {
+        // The path form of reset only touches the index and also handles
+        // paths staged before the repository's first commit.
+        checkout.run(&["--literal-pathspecs", "reset", "--quiet", "--", name])?
+    };
+    ensure!(
+        result.status.success(),
+        "could not update the selected Git index"
+    );
+    Ok(())
+}
+
+fn changed_names(cwd: &Path, from: &str, to: &str) -> anyhow::Result<Vec<String>> {
+    let output = crate::command_env::plain_command("git")
+        .current_dir(cwd)
+        .args([
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            from,
+            to,
+            "--",
+            ".",
+        ])
+        .output()?;
+    ensure!(output.status.success(), "could not inspect the Git index");
+    Ok(output
+        .stdout
+        .split(|&byte| byte == 0)
+        .filter(|name| !name.is_empty())
+        // A lossy conversion must never target a different file.
+        .filter_map(|name| std::str::from_utf8(name).ok().map(str::to_owned))
+        .collect())
 }
 
 fn collect_review_diff(cwd: &Path, source: ReviewDiffSource) -> anyhow::Result<ReviewDiffData> {
@@ -315,17 +549,29 @@ fn collect_review_diff(cwd: &Path, source: ReviewDiffSource) -> anyhow::Result<R
         bail!("{}", command_error(&stats));
     }
     let numstat = diff_text(stats.stdout);
+    let (staged_paths, unstaged_paths) = match &range.index_tree {
+        Some(index) => (
+            changed_names(cwd, &range.from, index)?,
+            changed_names(cwd, index, &range.to)?,
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
     let (patch, complete_context) = review_patch(cwd, &range, MAX_HYDRATED_PATCH_BYTES)?;
     Ok(ReviewDiffData {
         source,
         numstat,
         patch,
         complete_context,
+        staged_paths,
+        unstaged_paths,
     })
 }
 
 fn resolve_diff_range(cwd: &Path, source: ReviewDiffSource) -> anyhow::Result<DiffRange> {
-    let head = resolve(cwd, "HEAD").unwrap_or_else(|| EMPTY_TREE.to_owned());
+    let head = match resolve(cwd, "HEAD") {
+        Some(head) => head,
+        None => empty_tree(cwd)?,
+    };
     Ok(match source {
         ReviewDiffSource::LastTurn {
             session_id,
@@ -340,6 +586,7 @@ fn resolve_diff_range(cwd: &Path, source: ReviewDiffSource) -> anyhow::Result<Di
             let legacy_ref = crate::checkpoint::checkpoint_ref(session_id, turn_count - 1);
             let to_ref = crate::checkpoint::checkpoint_ref(session_id, turn_count);
             DiffRange {
+                index_tree: None,
                 from: resolve(cwd, &diff_base_ref)
                     .or_else(|| resolve(cwd, &start_ref))
                     .or_else(|| resolve(cwd, &legacy_ref))
@@ -348,27 +595,24 @@ fn resolve_diff_range(cwd: &Path, source: ReviewDiffSource) -> anyhow::Result<Di
                     .ok_or_else(|| anyhow!("the turn's ending checkpoint is unavailable"))?,
             }
         }
-        ReviewDiffSource::Uncommitted => DiffRange {
-            from: head,
-            to: crate::checkpoint::capture_worktree_commit(cwd)?,
-        },
-        ReviewDiffSource::Unstaged => DiffRange {
-            from: index_tree(cwd)?,
-            to: crate::checkpoint::capture_worktree_commit(cwd)?,
-        },
-        ReviewDiffSource::Staged => DiffRange {
-            from: head,
-            to: index_tree(cwd)?,
-        },
+        ReviewDiffSource::Uncommitted | ReviewDiffSource::Unstaged | ReviewDiffSource::Staged => {
+            local_review_range(cwd, source, head)?
+        }
         ReviewDiffSource::Committed => DiffRange {
+            index_tree: None,
             from: branch_base(cwd)?,
             to: head,
         },
-        ReviewDiffSource::Branch => DiffRange {
-            from: branch_base(cwd)?,
-            to: crate::checkpoint::capture_worktree_commit(cwd)?,
-        },
+        ReviewDiffSource::Branch => local_review_range(cwd, source, branch_base(cwd)?)?,
     })
+}
+
+// New repositories can use either SHA-1 or SHA-256. Compute the empty
+// tree with the repository's object format, without writing a placeholder.
+fn empty_tree(cwd: &Path) -> anyhow::Result<String> {
+    Ok(git(cwd, ["hash-object", "-t", "tree", "--stdin"])?
+        .trim()
+        .to_owned())
 }
 
 fn branch_base(cwd: &Path) -> anyhow::Result<String> {
@@ -376,7 +620,7 @@ fn branch_base(cwd: &Path) -> anyhow::Result<String> {
         bail!("the workspace is not a Git repository");
     };
     let Some(head) = resolve(cwd, "HEAD") else {
-        return Ok(EMPTY_TREE.to_owned());
+        return empty_tree(cwd);
     };
     let current = snapshot.current.as_deref();
     let default_branch = snapshot
@@ -406,23 +650,133 @@ fn branch_base(cwd: &Path) -> anyhow::Result<String> {
     })
 }
 
-fn index_tree(cwd: &Path) -> anyhow::Result<String> {
-    let output = crate::command_env::plain_command("git")
-        .args(["write-tree"])
-        .current_dir(cwd)
-        .output()
-        .context("failed to snapshot the Git index")?;
-    if output.status.success() {
-        let tree = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if !tree.is_empty() {
-            return Ok(tree);
+/// Snapshot the user's index once, then work on a private copy. Even
+/// write-tree can refresh the cache-tree extension. Keeping the real index
+/// untouched also lets Staged and Unstaged use a consistent base.
+fn local_review_range(
+    cwd: &Path,
+    source: ReviewDiffSource,
+    base: String,
+) -> anyhow::Result<DiffRange> {
+    use std::io::{BufRead as _, Write as _};
+    use std::time::{Duration, Instant};
+
+    let directory = git(cwd, ["rev-parse", "--absolute-git-dir"])?;
+    let directory = Path::new(directory.strip_suffix('\n').unwrap_or(&directory));
+    if !directory.is_absolute() {
+        bail!("Git did not return an absolute index directory");
+    }
+    let index = directory.join(format!("launcher-review-index-{}", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let original = directory.join("index");
+        if original.try_exists()? {
+            fs::copy(original, &index).context("could not copy the Git index")?;
         }
-    }
-    if resolve(cwd, "HEAD").is_none() {
-        Ok(EMPTY_TREE.to_owned())
-    } else {
-        bail!("{}", command_error(&output))
-    }
+        // write-tree can revalidate an entry with a racy timestamp and
+        // invoke its clean filter, so apply the overrides to every command.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let overrides = crate::repo_status::filter_overrides(cwd, deadline)?;
+        let command = || {
+            let mut cmd = crate::command_env::plain_command("git");
+            for setting in &overrides {
+                cmd.arg("-c").arg(setting);
+            }
+            cmd.current_dir(cwd)
+                .env("GIT_INDEX_FILE", &index)
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_ALLOW_PROTOCOL", "")
+                .args([
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ]);
+            cmd
+        };
+        let write_tree = || -> anyhow::Result<String> {
+            let output = command().arg("write-tree").output()?;
+            if !output.status.success() {
+                bail!("{}", command_error(&output));
+            }
+            Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+        };
+        if source == ReviewDiffSource::Staged {
+            return Ok(DiffRange {
+                index_tree: None,
+                from: base,
+                to: write_tree()?,
+            });
+        }
+        let from = if source == ReviewDiffSource::Unstaged {
+            write_tree()?
+        } else {
+            base
+        };
+        // An unmerged index cannot be written as a tree. Still show the
+        // combined patch, without guessing stage/unstage actions for it.
+        let index_tree = if source == ReviewDiffSource::Uncommitted {
+            write_tree().ok()
+        } else {
+            None
+        };
+
+        // A normal add -A would record an independent child checkout as a
+        // gitlink, or fail outright when the child has no commits. Stream
+        // Git's untracked list and retain only the directory records. Tracked
+        // submodules keep their usual gitlink semantics. NUL-delimited literal
+        // exclusions are safe for arbitrary filenames and avoid ARG_MAX.
+        let (exit, paths) = crate::repo_status::run(
+            command().args([
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ".",
+            ]),
+            deadline,
+            |mut input| {
+                let mut paths = b".\0".to_vec();
+                let mut name = Vec::new();
+                while input.read_until(0, &mut name)? != 0 {
+                    if let Some(directory) = name.strip_suffix(b"/\0") {
+                        paths.extend_from_slice(b":(exclude,literal)");
+                        paths.extend_from_slice(directory);
+                        paths.push(0);
+                    }
+                    name.clear();
+                }
+                Ok(paths)
+            },
+        )?;
+        if !exit.success() {
+            bail!("could not list untracked files for review");
+        }
+        let mut child = command()
+            .args(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        let (output, sent) = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || input.write_all(&paths));
+            (child.wait_with_output(), writer.join().unwrap())
+        });
+        let output = output?;
+        if !output.status.success() {
+            bail!("{}", command_error(&output));
+        }
+        sent?;
+        Ok(DiffRange {
+            from,
+            to: write_tree()?,
+            index_tree,
+        })
+    })();
+    let _ = fs::remove_file(&index);
+    let _ = fs::remove_file(index.with_extension("lock"));
+    result
 }
 
 fn diff_command(cwd: &Path, range: &DiffRange, mode: &str) -> Command {
@@ -433,6 +787,9 @@ fn diff_command(cwd: &Path, range: &DiffRange, mode: &str) -> Command {
             "core.quotePath=false",
             "diff",
             "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--no-color",
             mode,
             "--no-renames",
@@ -595,9 +952,60 @@ mod tests {
         root
     }
 
+    #[test]
+    fn recursive_branch_query_reports_real_divergence_and_nested_changes() {
+        let root = repository();
+        // Two local commits on different sides of the recorded upstream.
+        // No network access, external remote or credentials are needed.
+        git_ok(&root, &["config", "user.name", "Launcher Tests"]);
+        git_ok(&root, &["config", "user.email", "launcher@example.com"]);
+        git_ok(&root, &["remote", "add", "origin", "."]);
+        git_ok(&root, &["checkout", "-b", "other"]);
+        git_ok(&root, &["commit", "--allow-empty", "-m", "remote"]);
+        git_ok(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git_ok(&root, &["checkout", "main"]);
+        git_ok(&root, &["branch", "--set-upstream-to=origin/main"]);
+        git_ok(&root, &["commit", "--allow-empty", "-m", "local"]);
+
+        let child = root.join("packages/service");
+        fs::create_dir_all(&child).unwrap();
+        git_ok(&child, &["init", "-b", "feature"]);
+        fs::write(child.join("one"), "staged").unwrap();
+        git_ok(&child, &["add", "-f", "one"]);
+        fs::write(child.join("one"), "changed again").unwrap();
+        fs::write(child.join("two"), "untracked").unwrap();
+        let WorkspaceResult::Repositories {
+            entries,
+            incomplete,
+        } = execute(WorkspaceOperation::InspectBranches {
+            cwd: root.clone(),
+            recursive: Some(true),
+        })
+        .unwrap()
+        else {
+            panic!("expected repository overview")
+        };
+        assert!(!incomplete);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].root, root);
+        let main = entries[0].status.as_ref().unwrap();
+        assert_eq!(main.upstream.as_deref(), Some("origin/main"));
+        assert_eq!(main.divergence, Some((1, 1)));
+        assert_eq!(entries[1].root, child);
+        let nested = entries[1].status.as_ref().unwrap();
+        assert_eq!(nested.branch, "feature");
+        assert_eq!(nested.upstream, None);
+        assert_eq!(
+            (nested.uncommitted, nested.staged, nested.unstaged),
+            (2, 1, 2)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn collect(root: &Path, source: ReviewDiffSource) -> ReviewDiffData {
         let WorkspaceResult::ReviewDiff { data } = execute(WorkspaceOperation::CollectReviewDiff {
             cwd: root.to_path_buf(),
+            repository: None,
             source,
         })
         .unwrap() else {
@@ -701,6 +1109,7 @@ mod tests {
             &DiffRange {
                 from: from.clone(),
                 to,
+                index_tree: None,
             },
             512,
         )
@@ -708,7 +1117,16 @@ mod tests {
         assert!(!full && patch.contains("+changed") && patch.len() <= 512);
         fs::write(&file, "新内容\n".repeat(5000)).unwrap();
         let to = crate::checkpoint::capture_worktree_commit(&root).unwrap();
-        let (patch, full) = review_patch(&root, &DiffRange { from, to }, 512).unwrap();
+        let (patch, full) = review_patch(
+            &root,
+            &DiffRange {
+                from,
+                to,
+                index_tree: None,
+            },
+            512,
+        )
+        .unwrap();
         assert!(!full && patch.ends_with('\n') && patch.len() <= 512);
         fs::remove_dir_all(root).unwrap();
     }
@@ -760,6 +1178,258 @@ mod tests {
         assert_eq!(numstat_summary(&uncommitted.numstat), (2, 3, 0));
         assert_eq!(numstat_summary(&branch.numstat), (2, 4, 1));
         fs::remove_dir_all(root).ok();
+    }
+
+    fn review_in(
+        cwd: &Path,
+        repository: &Path,
+        source: ReviewDiffSource,
+    ) -> anyhow::Result<ReviewDiffData> {
+        let WorkspaceResult::ReviewDiff { data } =
+            execute(WorkspaceOperation::CollectReviewDiff {
+                cwd: cwd.to_owned(),
+                repository: Some(repository.to_owned()),
+                source,
+            })?
+        else {
+            panic!("unexpected workspace response")
+        };
+        Ok(data)
+    }
+
+    fn set_staged(cwd: &Path, repository: &Path, name: &str, staged: bool) -> anyhow::Result<()> {
+        let result = execute(WorkspaceOperation::SetReviewFileStaged {
+            cwd: cwd.to_owned(),
+            repository: repository.to_owned(),
+            relative_path: PathBuf::from(name),
+            staged,
+        })?;
+        assert!(matches!(result, WorkspaceResult::Ack));
+        Ok(())
+    }
+
+    #[test]
+    fn review_stages_one_literal_file_in_an_unborn_child_and_preserves_edits() {
+        use ReviewDiffSource::{Staged, Uncommitted};
+        let root = repository();
+        let child = root.join("child");
+        fs::create_dir_all(&child).unwrap();
+        git_ok(&child, &["init", "-b", "main"]);
+        let name = ":(glob)*";
+        let other = "-quote\" 文件\n";
+        fs::write(child.join(name), "first\n").unwrap();
+        fs::write(child.join(other), "other\n").unwrap();
+        let parent_index = fs::read(root.join(".git/index")).unwrap();
+        set_staged(&root, &child, name, true).unwrap();
+        fs::write(child.join(name), "first\nsecond\n").unwrap();
+        let all = review_in(&root, &child, Uncommitted).unwrap();
+        assert_eq!(all.staged_paths, [name]);
+        assert_eq!(all.unstaged_paths, [other, name]);
+        assert!(
+            !review_in(&root, &child, Staged)
+                .unwrap()
+                .patch
+                .contains("second")
+        );
+        set_staged(&root, &child, other, true).unwrap();
+        set_staged(&root, &child, name, false).unwrap();
+        let all = review_in(&root, &child, Uncommitted).unwrap();
+        assert_eq!(all.staged_paths, [other]);
+        assert_eq!(all.unstaged_paths, [name]);
+        assert_eq!(
+            fs::read_to_string(child.join(name)).unwrap(),
+            "first\nsecond\n"
+        );
+        set_staged(&root, &child, other, false).unwrap();
+        assert!(review_in(&root, &child, Staged).unwrap().numstat.is_empty());
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), parent_index);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_can_stage_and_unstage_a_deletion_without_resetting_siblings() {
+        let root = repository();
+        fs::write(root.join("keep"), "unrelated\n").unwrap();
+        git_ok(&root, &["add", "keep"]);
+        fs::remove_dir_all(root.join("src")).unwrap();
+        assert!(set_staged(&root, &root, "src", true).is_err());
+        set_staged(&root, &root, "src/lib.rs", true).unwrap();
+        let staged = collect(&root, ReviewDiffSource::Staged);
+        assert!(staged.patch.contains("deleted file mode"));
+        assert!(set_staged(&root, &root, "src", false).is_err());
+        set_staged(&root, &root, "src/lib.rs", false).unwrap();
+        assert!(!root.join("src/lib.rs").exists());
+        let all = collect(&root, ReviewDiffSource::Uncommitted);
+        assert_eq!(all.staged_paths, ["keep"]);
+        assert_eq!(all.unstaged_paths, ["src/lib.rs"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_writes_reject_invalid_paths_and_stale_checkouts() {
+        let root = repository();
+        let child = root.join("child");
+        fs::create_dir_all(&child).unwrap();
+        git_ok(&child, &["init", "-b", "main"]);
+        fs::write(child.join("file"), "child\n").unwrap();
+        fs::write(root.join("src/lib.rs"), "edited\n").unwrap();
+        let parent_index = fs::read(root.join(".git/index")).unwrap();
+        for path in [
+            "",
+            ".",
+            "src",
+            "/tmp",
+            "src/../src/lib.rs",
+            ".git/config",
+            "child/file",
+        ] {
+            assert!(set_staged(&root, &root, path, true).is_err(), "{path}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("src", root.join("link")).unwrap();
+            assert!(set_staged(&root, &root, "link/lib.rs", true).is_err());
+            std::os::unix::fs::symlink("child", root.join("alias")).unwrap();
+            assert!(set_staged(&root, &root.join("alias"), "file", true).is_err());
+        }
+        fs::remove_dir_all(child.join(".git")).unwrap();
+        assert!(set_staged(&root, &child, "file", true).is_err());
+        assert!(
+            execute(WorkspaceOperation::ReviewCommit {
+                cwd: root.clone(),
+                repository: child.clone(),
+                message: "must fail".to_owned(),
+                push: false
+            })
+            .is_err()
+        );
+        assert!(
+            execute(WorkspaceOperation::ReviewPush {
+                cwd: root.clone(),
+                repository: child,
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), parent_index);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_selects_the_exact_checkout_and_keeps_unborn_children_isolated() {
+        use ReviewDiffSource::{Staged, Uncommitted, Unstaged};
+        let root = repository();
+        let child = root.join("a [child]");
+        fs::create_dir_all(child.join("src")).unwrap();
+        git_ok(&child, &["init", "-b", "main"]);
+        fs::write(root.join("parent.txt"), "parent only\n").unwrap();
+        fs::write(child.join("src/staged.txt"), "index version\n").unwrap();
+        git_ok(&child, &["add", "src/staged.txt"]);
+        fs::write(child.join("src/staged.txt"), "index version\nextra line\n").unwrap();
+        fs::write(child.join("new file.txt"), "child only\n").unwrap();
+        fs::write(child.join("blob.bin"), b"\0binary").unwrap();
+        let parent_index = fs::read(root.join(".git/index")).unwrap();
+        let child_index = fs::read(child.join(".git/index")).unwrap();
+
+        let parent = review_in(&root, &root, Uncommitted).unwrap();
+        assert_eq!(parent.numstat, "1\t0\tparent.txt\n");
+        let all = review_in(&root, &child, Uncommitted).unwrap();
+        assert_eq!(numstat_summary(&all.numstat), (3, 3, 0));
+        assert!(all.patch.contains("+child only"));
+        assert!(all.patch.contains("Binary files"));
+        assert!(!all.patch.contains("parent only"));
+        let staged = review_in(&root, &child, Staged).unwrap();
+        assert_eq!(staged.numstat, "1\t0\tsrc/staged.txt\n");
+        assert!(staged.patch.contains("+index version"));
+        assert!(!staged.patch.contains("+extra line"));
+        let unstaged = review_in(&root, &child, Unstaged).unwrap();
+        assert!(unstaged.patch.contains("+extra line"));
+        assert!(!unstaged.patch.contains("+index version"));
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), parent_index);
+        assert_eq!(fs::read(child.join(".git/index")).unwrap(), child_index);
+
+        // A workspace opened below a repository can select its enclosing
+        // checkout, but never a further ancestor or a sibling.
+        let subdir = child.join("src");
+        assert_eq!(
+            review_in(&subdir, &child, Uncommitted).unwrap().numstat,
+            all.numstat
+        );
+        assert!(review_in(&subdir, &root, Uncommitted).is_err());
+        assert!(review_in(&root.join("src"), &child, Uncommitted).is_err());
+        assert!(review_in(&root, &subdir, Uncommitted).is_err());
+        assert_eq!(
+            collect(&subdir, Uncommitted).numstat,
+            "2\t0\tsrc/staged.txt\n"
+        );
+        fs::remove_dir_all(child.join(".git")).unwrap();
+        assert!(review_in(&root, &child, Uncommitted).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_ignores_embedded_checkouts_but_reports_tracked_gitlinks() {
+        let root = repository();
+        let child = root.join("child");
+        fs::create_dir_all(&child).unwrap();
+        git_ok(&child, &["init", "-b", "main"]);
+        git_ok(&child, &["config", "user.name", "Tests"]);
+        git_ok(&child, &["config", "user.email", "launcher@example.com"]);
+        git_ok(&child, &["commit", "--allow-empty", "-m", "first"]);
+        assert!(
+            collect(&root, ReviewDiffSource::Uncommitted)
+                .numstat
+                .is_empty()
+        );
+        git_ok(&root, &["add", "child"]);
+        let data = collect(&root, ReviewDiffSource::Uncommitted);
+        assert!(data.patch.contains("Subproject commit"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_of_a_new_checkout_preserves_links_and_skips_custom_helpers() {
+        let root = std::env::temp_dir().join(format!("launcher-review-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-b", "main"]);
+        fs::write(root.join("file"), "plain text\n").unwrap();
+        fs::write(
+            root.join(".git/info/attributes"),
+            "file filter=custom diff=custom\n",
+        )
+        .unwrap();
+        git_ok(
+            &root,
+            &[
+                "config",
+                "filter.custom.clean",
+                "echo invoked > invoked; cat",
+            ],
+        );
+        git_ok(&root, &["config", "filter.custom.required", "true"]);
+        git_ok(
+            &root,
+            &[
+                "config",
+                "diff.custom.textconv",
+                "echo invoked > invoked; cat",
+            ],
+        );
+        std::os::unix::fs::symlink("file", root.join("pointer")).unwrap();
+
+        assert!(
+            review_in(&root, &root, ReviewDiffSource::Staged)
+                .unwrap()
+                .numstat
+                .is_empty()
+        );
+        let data = review_in(&root, &root, ReviewDiffSource::Uncommitted).unwrap();
+        assert!(data.patch.contains("new file mode 120000"));
+        assert!(data.patch.contains("+file\n"));
+        assert!(data.patch.contains("+plain text"));
+        assert!(!root.join("invoked").exists());
+        assert!(!root.join(".git/index").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

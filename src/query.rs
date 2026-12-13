@@ -125,8 +125,15 @@ impl<K: Clone + Eq + Hash, V> QueryCache<K, V> {
         })
     }
 
+    /// Return whether a fetch is already in flight without claiming a miss.
+    pub fn is_loading(&self, key: &K) -> bool {
+        matches!(
+            self.entries.get(key).map(|entry| &entry.slot),
+            Some(Slot::Loading)
+        )
+    }
+
     /// Reads without claiming a fetch, for callers that only want a hit.
-    #[cfg(test)]
     pub fn peek(&self, key: &K) -> Option<Arc<V>> {
         match self.entries.get(key) {
             Some(Cached {
@@ -214,16 +221,19 @@ mod tests {
     #[test]
     fn a_miss_hands_out_one_token_and_later_readers_wait() {
         let mut cache = cache();
+        assert!(!cache.is_loading(&"a"));
 
         let Query::Missing(token) = cache.read(&"a") else {
             panic!("first read owns the fetch");
         };
+        assert!(cache.is_loading(&"a"));
         assert!(
             matches!(cache.read(&"a"), Query::Pending),
             "a second reader must not start duplicate work"
         );
 
         assert!(cache.fulfill(token, "value".into()));
+        assert!(!cache.is_loading(&"a"));
         let Query::Ready(value) = cache.read(&"a") else {
             panic!("resolved");
         };

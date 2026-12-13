@@ -5,7 +5,7 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 use crate::composer::{FileEntry, SlashCommand};
-use crate::git::{AgentInvocation, BranchSnapshot, CommitSnapshot, CreatedWorktree};
+use crate::git::{AgentInvocation, BranchSnapshot, CommitSnapshot, CreatedWorktree, Repository};
 use crate::model::{Checkpoint, ProviderKind};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
@@ -30,6 +30,12 @@ pub struct ReviewDiffData {
     pub numstat: String,
     pub patch: String,
     pub complete_context: bool,
+    /// In the combined uncommitted view a partially staged path appears
+    /// in both lists. Names are literal paths relative to the checkout.
+    #[serde(default)]
+    pub staged_paths: Vec<String>,
+    #[serde(default)]
+    pub unstaged_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
@@ -93,6 +99,11 @@ pub enum WorkspaceOperation {
     InspectBranches {
         #[ts(type = "string")]
         cwd: PathBuf,
+        /// Return the current branch and status of every working tree instead
+        /// of the branch picker snapshot. Older daemons ignore this option.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        recursive: Option<bool>,
     },
     CheckoutBranch {
         #[ts(type = "string")]
@@ -111,10 +122,16 @@ pub enum WorkspaceOperation {
     InspectCommit {
         #[ts(type = "string")]
         cwd: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        repository: Option<PathBuf>,
     },
     GenerateCommitMessage {
         #[ts(type = "string")]
         cwd: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        repository: Option<PathBuf>,
         include_unstaged: bool,
         invocation: AgentInvocation,
     },
@@ -126,6 +143,39 @@ pub enum WorkspaceOperation {
         push: bool,
     },
     Push {
+        #[ts(type = "string")]
+        cwd: PathBuf,
+    },
+    // Review writes require an explicit checkout. A daemon predating these
+    // operations must reject them rather than silently targeting the parent.
+    SetReviewFileStaged {
+        #[ts(type = "string")]
+        cwd: PathBuf,
+        #[ts(type = "string")]
+        repository: PathBuf,
+        #[ts(type = "string")]
+        relative_path: PathBuf,
+        staged: bool,
+    },
+    ReviewCommit {
+        #[ts(type = "string")]
+        cwd: PathBuf,
+        #[ts(type = "string")]
+        repository: PathBuf,
+        message: String,
+        push: bool,
+    },
+    ReviewPush {
+        #[ts(type = "string")]
+        cwd: PathBuf,
+        #[ts(type = "string")]
+        repository: PathBuf,
+    },
+    Fetch {
+        #[ts(type = "string")]
+        cwd: PathBuf,
+    },
+    Pull {
         #[ts(type = "string")]
         cwd: PathBuf,
     },
@@ -188,6 +238,11 @@ pub enum WorkspaceOperation {
     CollectReviewDiff {
         #[ts(type = "string")]
         cwd: PathBuf,
+        /// A discovered checkout to review in full. Omit for workspace-relative
+        /// diffs, including turn checkpoints.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        repository: Option<PathBuf>,
         source: ReviewDiffSource,
     },
 }
@@ -225,6 +280,10 @@ pub enum WorkspaceResult {
     },
     Branches {
         snapshot: Option<BranchSnapshot>,
+    },
+    Repositories {
+        entries: Vec<Repository>,
+        incomplete: bool,
     },
     BranchChanged {
         snapshot: BranchSnapshot,

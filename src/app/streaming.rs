@@ -424,7 +424,7 @@ impl Launcher {
                     self.observe_foreground_command_activity(session_id, &item);
                     self.update_activity(session_id, runtime, item, cx);
                     if refresh_branch {
-                        self.refresh_selected_branch_snapshot(cx);
+                        self.refresh_after_workspace_activity(cx);
                     }
                 }
             }
@@ -436,7 +436,7 @@ impl Launcher {
                     self.observe_foreground_command_activity(session_id, &item);
                     self.update_activity(session_id, runtime, item, cx);
                     if refresh_branch {
-                        self.refresh_selected_branch_snapshot(cx);
+                        self.refresh_after_workspace_activity(cx);
                     }
                 }
             }
@@ -807,6 +807,9 @@ impl Launcher {
                         .finish_active_turn(session_id, TurnStatus::Failed)
                         .is_some();
                 if finished_turn {
+                    if self.state.selected_session == Some(session_id) {
+                        self.workspace_queries_stale = true;
+                    }
                     self.capture_latest_turn_checkpoint_for(session_id);
                 }
                 if let Some(previous_kinds) = previous_kinds.as_deref() {

@@ -3,7 +3,7 @@
 //! The daemon captures Git output. This desktop module only parses and expands
 //! that returned data off the UI thread; a frame only indexes stored rows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -47,8 +47,17 @@ pub enum FileStatus {
     Binary,
 }
 
+/// Whole-file operations available for this exact diff, not just its A/M/D
+/// label. The index and working tree can both have edits to the same file.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Staging {
+    pub staged: bool,
+    pub unstaged: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct File {
+    pub staging: Staging,
     pub path: String,
     pub additions: u64,
     pub deletions: u64,
@@ -190,6 +199,32 @@ impl Snapshot {
         ))
     }
 
+    /// A file can disappear from Staged or Unstaged after an index edit.
+    /// Prefer its path, then the next file (or the last remaining one).
+    pub fn remap_file(&self, previous: &Self, index: usize) -> Option<usize> {
+        let path = &previous.files.get(index)?.path;
+        self.files
+            .iter()
+            .position(|f| &f.path == path)
+            .or_else(|| self.files.len().checked_sub(1).map(|last| index.min(last)))
+    }
+
+    pub fn remap_line(&self, previous: &Self, line: usize) -> Option<usize> {
+        let old_index = previous.lines.get(line)?.file_index;
+        let old_file = previous.files.get(old_index)?;
+        let file = self.files.get(self.remap_file(previous, old_index)?)?;
+        let header = file.diff_line?;
+        if file.path != old_file.path {
+            return Some(header);
+        }
+        let offset = line.saturating_sub(old_file.diff_line?);
+        let end = self
+            .file_headers_around(header)?
+            .1
+            .unwrap_or(self.lines.len());
+        Some((header + offset).min(end.saturating_sub(1)))
+    }
+
     #[cfg(test)]
     fn expand_gap(
         &mut self,
@@ -299,13 +334,33 @@ fn push_gap(replacement: &mut Vec<Line>, file_index: usize, gap: Gap) {
 /// no subprocess is started here.
 pub fn parse_collected(
     source: Source,
-    numstat: &str,
-    patch: &str,
-    complete_context: bool,
+    data: &launcher_client::workspace::ReviewDiffData,
 ) -> Snapshot {
-    let mut snapshot = parse(source, numstat, patch, complete_context);
-    if !complete_context {
-        snapshot.truncated = true;
+    let mut snapshot = parse(source, &data.numstat, &data.patch, data.complete_context);
+    snapshot.truncated |= !data.complete_context;
+    let staged: HashSet<_> = data.staged_paths.iter().collect();
+    let unstaged: HashSet<_> = data.unstaged_paths.iter().collect();
+    for file in &mut snapshot.files {
+        // Git output is decoded lossily for display. Never write through a
+        // path that might stand for a different, non-UTF8 filename.
+        if file.path.contains(char::REPLACEMENT_CHARACTER) {
+            continue;
+        }
+        file.staging = match source {
+            Source::Uncommitted => Staging {
+                staged: staged.contains(&file.path),
+                unstaged: unstaged.contains(&file.path),
+            },
+            Source::Staged => Staging {
+                staged: true,
+                unstaged: false,
+            },
+            Source::Unstaged => Staging {
+                staged: false,
+                unstaged: true,
+            },
+            _ => Staging::default(),
+        };
     }
     snapshot
 }
@@ -433,6 +488,7 @@ fn parse_limited(
             let file_index = path_indexes.get(&path).copied().unwrap_or_else(|| {
                 let index = files.len();
                 files.push(File {
+                    staging: Staging::default(),
                     path: path.clone(),
                     additions: 0,
                     deletions: 0,
@@ -738,8 +794,13 @@ fn parse_numstat(output: &str) -> Vec<File> {
             let mut columns = line.splitn(3, '\t');
             let additions = columns.next()?;
             let deletions = columns.next()?;
-            let path = columns.next()?.to_owned();
+            let path = columns.next()?;
+            let path = match path.strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
+                Some(quoted) => unescape_git_path(quoted),
+                None => path.to_owned(),
+            };
             Some(File {
+                staging: Staging::default(),
                 path,
                 additions: additions.parse().unwrap_or(0),
                 deletions: deletions.parse().unwrap_or(0),
@@ -756,14 +817,20 @@ fn parse_numstat(output: &str) -> Vec<File> {
 
 fn parse_diff_header_path(line: &str) -> Option<String> {
     let rest = line.strip_prefix("diff --git ")?;
-    let path = if let Some((_, right)) = rest.rsplit_once(" b/") {
-        right
-    } else if let Some((_, right)) = rest.rsplit_once(" \"b/") {
-        right.strip_suffix('"').unwrap_or(right)
-    } else {
-        return None;
-    };
-    Some(unescape_git_path(path))
+    if let Some((_, quoted)) = rest.split_once(" \"b/") {
+        return Some(unescape_git_path(quoted.strip_suffix('"')?));
+    }
+    // The daemon requests --no-renames, so both sides name the same file.
+    // A filename may itself contain " b/". Only the separator at the
+    // midpoint of the header divides two identical paths.
+    if let Some(left) = rest.strip_prefix("a/")
+        && let Some(midpoint) = left.len().checked_sub(3).map(|len| len / 2)
+        && let Some(right) = left.get(midpoint..).and_then(|s| s.strip_prefix(" b/"))
+        && left.get(..midpoint) == Some(right)
+    {
+        return Some(right.to_owned());
+    }
+    rest.rsplit_once(" b/").map(|(_, path)| path.to_owned())
 }
 
 fn unescape_git_path(path: &str) -> String {
@@ -773,6 +840,23 @@ fn unescape_git_path(path: &str) -> String {
         if character == '\\' {
             if let Some(escaped) = chars.next() {
                 output.push(match escaped {
+                    'a' => '\x07',
+                    'b' => '\x08',
+                    'f' => '\x0c',
+                    'v' => '\x0b',
+                    '0'..='3' => {
+                        // core.quotePath=false still octal-quotes control bytes.
+                        let digits = [
+                            escaped,
+                            chars.next().unwrap_or(' '),
+                            chars.next().unwrap_or(' '),
+                        ];
+                        u8::from_str_radix(&digits.into_iter().collect::<String>(), 8)
+                            .ok()
+                            .filter(u8::is_ascii)
+                            .map(char::from)
+                            .unwrap_or(char::REPLACEMENT_CHARACTER)
+                    }
                     't' => '\t',
                     'n' => '\n',
                     'r' => '\r',
@@ -827,6 +911,71 @@ pub fn tokenize(language: Option<Lang>, content: &str, carry: Carry) -> (Vec<Tok
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_keeps_scroll_on_the_same_file_or_next_remaining_file() {
+        let snapshot = |paths: &[&str]| {
+            let patch = paths
+                .iter()
+                .map(|f| format!("diff --git a/{f} b/{f}\n@@ -0,0 +1 @@\n+hello\n"))
+                .collect::<String>();
+            parse(Source::Unstaged, "", &patch, false)
+        };
+        let before = snapshot(&["a", "b", "c"]);
+        let after = snapshot(&["b", "c"]);
+        let line = before.files[1].diff_line.unwrap() + 1;
+        assert_eq!(after.remap_line(&before, line), Some(1));
+        assert_eq!(after.remap_file(&before, 1), Some(0));
+        assert_eq!(after.remap_file(&before, 2), Some(1));
+        assert_eq!(snapshot(&["a", "c"]).remap_file(&before, 1), Some(1));
+        assert_eq!(snapshot(&[]).remap_line(&before, line), None);
+    }
+
+    #[test]
+    fn staging_actions_follow_the_index_and_source_including_partial_changes() {
+        let data = launcher_client::workspace::ReviewDiffData {
+            source: wire_source(Source::Uncommitted),
+            numstat: "1\t0\tfirst\n1\t0\tsecond\n2\t0\t\"part\\tial\"\n1\t0\tunknown\n".to_owned(),
+            patch: String::new(),
+            complete_context: true,
+            staged_paths: vec!["first".into(), "part\tial".into()],
+            unstaged_paths: vec!["second".into(), "part\tial".into()],
+        };
+        let flags = |source| {
+            parse_collected(source, &data)
+                .files
+                .into_iter()
+                .map(|f| (f.staging.staged, f.staging.unstaged))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            flags(Source::Uncommitted),
+            [(true, false), (false, true), (true, true), (false, false)]
+        );
+        assert_eq!(flags(Source::Staged), [(true, false); 4]);
+        assert_eq!(flags(Source::Unstaged), [(false, true); 4]);
+        for source in [Source::Branch, Source::Committed] {
+            assert_eq!(flags(source), [(false, false); 4]);
+        }
+        assert_eq!(unescape_git_path(r"foo\001\177"), "foo\x01\x7f");
+    }
+
+    #[test]
+    fn quoted_and_spaced_git_paths_share_their_numstat_row() {
+        let numstat = "1\t0\t\"quote\\\"file\"\n1\t0\tfolder b/file\n";
+        let patch = r#"diff --git "a/quote\"file" "b/quote\"file"
+new file mode 100644
++first
+diff --git a/folder b/file b/folder b/file
+new file mode 100644
++second
+"#;
+        let snapshot = parse(Source::Uncommitted, numstat, patch, false);
+        assert_eq!(snapshot.files.len(), 2);
+        assert_eq!(snapshot.files[0].path, "quote\"file");
+        assert_eq!(snapshot.files[1].path, "folder b/file");
+        assert!(snapshot.files.iter().all(|file| file.diff_line.is_some()));
+    }
 
     #[test]
     fn parses_file_headers_gaps_line_numbers_and_syntax() {

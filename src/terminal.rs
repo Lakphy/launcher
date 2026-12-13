@@ -1067,9 +1067,6 @@ impl Render for TerminalView {
         self.ensure_cursor_focus_tracking(window, cx);
         let theme = Theme::current(cx);
         let selection_color = theme.selection;
-        let viewport = window.viewport_size();
-        let panel_width = self.panel_width;
-        let body_height = (f32::from(viewport.height) - 48.0 - TERMINAL_TOOLBAR_HEIGHT).max(120.0);
         // The rows are laid out by `StyledText` at the font's own advance, so
         // the grid must be sized from that same measured advance or the text
         // wraps short of (or past) the panel edge.
@@ -1080,12 +1077,16 @@ impl Render for TerminalView {
                 .advance(font_id, px(TERMINAL_FONT_SIZE), 'm')
                 .map_or(TERMINAL_CELL_WIDTH, |advance| f32::from(advance.width))
         });
-        let columns = ((panel_width - TERMINAL_PADDING_X * 2.0) / cell_width)
-            .floor()
-            .max(TERMINAL_MIN_COLUMNS as f32) as usize;
-        let rows = ((body_height - TERMINAL_PADDING_Y * 2.0) / TERMINAL_CELL_HEIGHT)
-            .floor()
-            .max(TERMINAL_MIN_ROWS as f32) as usize;
+        // Estimate only until the first layout. The canvas measures the
+        // drawable grid inside the padding, below all right-panel controls.
+        let grid_size = self.grid_bounds.get().map(|b| b.size).unwrap_or_else(|| {
+            gpui::size(
+                px(self.panel_width - TERMINAL_PADDING_X * 2.0),
+                window.viewport_size().height
+                    - px(48.0 + TERMINAL_TOOLBAR_HEIGHT + TERMINAL_PADDING_Y * 2.0),
+            )
+        });
+        let (columns, rows) = terminal_grid_size(grid_size, cell_width);
 
         let terminal_focused = window.is_window_active() && self.focus_handle.is_focused(window);
         let cursor_style =
@@ -1217,7 +1218,15 @@ impl Render for TerminalView {
         let grid_bounds = self.grid_bounds.clone();
         screen = screen.child(
             canvas(
-                move |bounds, _, _| grid_bounds.set(Some(bounds)),
+                move |bounds, window, _| {
+                    // Keep hit testing current even on a pure translation.
+                    // Only a change in whole cells needs a second frame.
+                    grid_bounds.set(Some(bounds));
+                    if terminal_grid_size(bounds.size, cell_width) != (columns, rows) {
+                        let terminal = window.current_view();
+                        window.on_next_frame(move |_, cx| cx.notify(terminal));
+                    }
+                },
                 |_, _, _, _| {},
             )
             .absolute()
@@ -1226,7 +1235,7 @@ impl Render for TerminalView {
 
         let context_terminal = cx.entity();
         let screen = context_menu(
-            div().size_full().child(screen),
+            div().size_full().flex().flex_col().child(screen),
             "terminal-context-menu",
             &self.context_menu,
             move |cx| {
@@ -1360,6 +1369,15 @@ fn terminal_cursor_style(focused: bool, blink_visible: bool) -> TerminalCursorSt
     } else {
         TerminalCursorStyle::Hidden
     }
+}
+
+fn terminal_grid_size(size: gpui::Size<Pixels>, cell_width: f32) -> (usize, usize) {
+    let columns = (f32::from(size.width) / cell_width).floor() as usize;
+    let rows = (f32::from(size.height) / TERMINAL_CELL_HEIGHT).floor() as usize;
+    (
+        columns.max(TERMINAL_MIN_COLUMNS),
+        rows.max(TERMINAL_MIN_ROWS),
+    )
 }
 
 fn terminal_grid_point(
@@ -1948,6 +1966,16 @@ mod tests {
             terminal_cursor_style(true, true),
             TerminalCursorStyle::Solid
         );
+    }
+
+    #[test]
+    fn measured_terminal_grid_tracks_panel_controls_and_width_in_whole_cells() {
+        let cells = |width, height| terminal_grid_size(size(px(width), px(height)), 7.5);
+        assert_eq!(cells(450.0, 540.0), (60, 30));
+        assert_eq!(cells(450.0, 540.0 - 94.0), (60, 24));
+        assert_eq!(cells(449.0, 446.0), (59, 24));
+        assert_eq!(cells(449.0, 540.0), (59, 30));
+        assert_eq!(cells(0.0, 0.0), (TERMINAL_MIN_COLUMNS, TERMINAL_MIN_ROWS));
     }
 
     #[test]

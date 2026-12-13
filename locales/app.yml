@@ -574,6 +574,50 @@ project.without_a_project:
 project.your_project:
   en: your project
 
+repositories.choose:
+  en: "Choose repository"
+repositories.review:
+  en: "Review %{repo} · %{source}"
+repositories.fetch:
+  en: "Fetch remote updates for %{repo} without changing working files"
+repositories.pull:
+  en: "Pull %{repo} · Fast-forward only"
+repositories.fetched:
+  en: "Fetched updates for %{repo}"
+repositories.pulled:
+  en: "%{repo} includes the latest upstream commits"
+repositories.clean_required:
+  en: "Resolve local changes before pulling"
+repositories.upstream_required:
+  en: "Set a remote upstream before pulling"
+repositories.diverged:
+  en: "Branches have diverged. No automatic merge was made."
+repositories.timeout:
+  en: "Git timed out. Check your connection."
+repositories.unavailable:
+  en: "This repository is unavailable. Refresh the list."
+repositories.sync_failed:
+  en: "%{action} failed. Check the remote, network and access permissions."
+repositories.title:
+  en: "Git repositories"
+repositories.ahead:
+  en: "Ahead"
+repositories.behind:
+  en: "Behind"
+repositories.no_upstream:
+  en: "No upstream"
+repositories.no_comparison:
+  en: "Unavailable"
+repositories.comparison:
+  en: "Compared with %{upstream} at last fetch · %{ahead} ahead, %{behind} behind"
+repositories.changes:
+  en: "%{total} changed files · %{unstaged} unstaged (including untracked) · %{staged} staged"
+repositories.partial:
+  en: "Scan incomplete"
+repositories.failed:
+  en: "Could not read Git status"
+repositories.refresh:
+  en: "Refresh repositories"
 onboarding.open_project_to_begin:
   en: Open a project to begin
 onboarding.description:
@@ -1502,6 +1546,16 @@ session.rewound:
 session.rewound_with_stale_refs:
   en: "Rewound to before turn %{turn}; stale refs remain: %{error}"
 
+right_panel.overview:
+  en: "Workspace overview"
+right_panel.quick_access:
+  en: "Quick access"
+right_panel.copy_path:
+  en: "Copy workspace path"
+right_panel.show_repositories:
+  en: "Show Git details"
+right_panel.hide_repositories:
+  en: "Hide Git details"
 right_panel.browser:
   en: Browser
 right_panel.terminal:
@@ -1559,6 +1613,20 @@ environment.task_id:
 environment.agent_cli_thread_id:
   en: Agent CLI thread ID
 
+commit.staged_only:
+  en: "Only staged changes will be committed"
+commit.push_failed:
+  en: "Push failed. Check the remote and your access."
+commit.commit_failed:
+  en: "Commit failed. Check your staged changes and Git configuration."
+commit.stage_first:
+  en: "Stage files in Review before committing"
+commit.confirm_push:
+  en: "Push the current branch’s local commits to the remote?"
+commit.push_unavailable:
+  en: "No commits to push or no remote configured for this branch"
+commit.push_failed_after_commit:
+  en: "Committed locally. Push failed. Check the remote and retry the push."
 commit.message_placeholder:
   en: Commit message (leave blank to generate)…
 commit.message:
@@ -1775,6 +1843,22 @@ file_picker.file:
 file_picker.typed_file:
   en: "%{type} file"
 
+diff.stage:
+  en: "Stage"
+diff.unstage:
+  en: "Unstage"
+diff.stage_file:
+  en: "Stage all changes in %{path} · %{repo}"
+diff.unstage_file:
+  en: "Unstage %{path} and keep local edits · %{repo}"
+diff.stage_failed:
+  en: "Couldn’t stage %{path} in %{repo}. Refresh and try again."
+diff.unstage_failed:
+  en: "Couldn’t unstage %{path} in %{repo}. Refresh and try again."
+diff.review_commit:
+  en: "Commit staged changes in %{repo}"
+diff.review_push:
+  en: "Push the current branch of %{repo}"
 diff.no_changes:
   en: No changes
 diff.no_changes_description:

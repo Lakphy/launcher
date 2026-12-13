@@ -280,6 +280,28 @@ project.default_folder: 默认文件夹
 project.project_lower: 项目
 project.without_a_project: 不使用项目
 project.your_project: 你的项目
+repositories.choose: "选择仓库"
+repositories.review: "审阅 %{repo} · %{source}"
+repositories.fetch: "Fetch · 获取 %{repo} 的远程更新，保留工作区文件"
+repositories.pull: "Pull · 仅快进更新 %{repo} 的当前分支"
+repositories.fetched: "%{repo} 已获取远程更新"
+repositories.pulled: "%{repo} 已包含上游的最新提交"
+repositories.clean_required: "Pull 需要干净的工作区，请先处理本地变更"
+repositories.upstream_required: "Pull 需要先设置远程跟踪分支"
+repositories.diverged: "分支已分叉，无法快进。未自动合并。"
+repositories.timeout: "Git 操作超时，请检查网络连接"
+repositories.unavailable: "此仓库已不可用，请刷新仓库列表"
+repositories.sync_failed: "%{action} 失败，请检查远程地址、网络和访问权限"
+repositories.title: "Git 仓库"
+repositories.ahead: "领先"
+repositories.behind: "落后"
+repositories.no_upstream: "未设置上游"
+repositories.no_comparison: "无法比较"
+repositories.comparison: "与本地记录的 %{upstream} 相比，领先 %{ahead} 个提交，落后 %{behind} 个提交"
+repositories.changes: "共 %{total} 个文件有变更，未暂存 %{unstaged} 个（含未跟踪），已暂存 %{staged} 个"
+repositories.partial: "部分目录未扫描"
+repositories.failed: "无法读取 Git 状态"
+repositories.refresh: "刷新仓库状态"
 onboarding.open_project_to_begin: 打开一个项目即可开始
 onboarding.description: Launcher 会在你选择的文件夹中运行编程智能体。代码、任务和历史记录都保留在这台电脑上
 onboarding.web_description: 请选择守护进程主机上的路径，或在不使用项目的情况下开始。
@@ -734,6 +756,11 @@ session.pre_turn_checkpoint_missing: 缺少该消息发送前的 Git 检查点
 session.rewind_title: "%{title}（回退）"
 session.rewound: 已回退到第 %{turn} 轮任务之前
 session.rewound_with_stale_refs: "已回退到第 %{turn} 轮任务之前，但仍有过期引用：%{error}"
+right_panel.overview: "工作区概览"
+right_panel.quick_access: "快捷打开"
+right_panel.copy_path: "复制工作区路径"
+right_panel.show_repositories: "展开仓库详情"
+right_panel.hide_repositories: "收起仓库详情"
 right_panel.browser: 浏览器
 right_panel.terminal: 终端
 right_panel.files: 文件
@@ -761,6 +788,13 @@ environment.commit_or_push: 提交或推送
 environment.compare_branch: 比较分支
 environment.task_id: 任务 ID
 environment.agent_cli_thread_id: 智能体 CLI 线程 ID
+commit.staged_only: "仅提交已暂存的更改"
+commit.push_failed: "推送失败，请检查远程仓库和访问权限"
+commit.commit_failed: "提交失败，请检查暂存内容和 Git 配置"
+commit.stage_first: "请先在审阅页暂存要提交的文件"
+commit.confirm_push: "将当前分支的本地提交推送到远程仓库？"
+commit.push_unavailable: "当前分支没有可推送的提交，或未配置远程仓库"
+commit.push_failed_after_commit: "已在本地提交，但推送失败。请检查远程仓库后重试推送。"
 commit.message_placeholder: 提交信息（留空以自动生成）…
 commit.message: 提交信息
 commit.include_unstaged: 包含未暂存的更改
@@ -867,6 +901,14 @@ file_picker.open: 打开
 file_picker.folder: 文件夹
 file_picker.file: 文件
 file_picker.typed_file: "%{type} 文件"
+diff.stage: "暂存"
+diff.unstage: "取消暂存"
+diff.stage_file: "暂存 %{path} 的全部更改 · %{repo}"
+diff.unstage_file: "取消暂存 %{path}，保留本地修改 · %{repo}"
+diff.stage_failed: "无法在 %{repo} 中暂存 %{path}，请刷新后重试"
+diff.unstage_failed: "无法在 %{repo} 中取消暂存 %{path}，请刷新后重试"
+diff.review_commit: "提交 %{repo} 中已暂存的更改"
+diff.review_push: "推送 %{repo} 的当前分支"
 diff.no_changes: 没有更改
 diff.no_changes_description: 此来源没有可审阅的文件更改
 diff.filter_files: 筛选文件…

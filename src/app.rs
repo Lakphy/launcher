@@ -66,9 +66,8 @@ use crate::ui::sidebar as sidebar_ui;
 use crate::ui::skeleton;
 use crate::ui::text_field::TextField;
 use crate::ui::{
-    ActivationExt, MenuChip, ProjectNameSelector, activity_icon, activity_noun, contain_scroll,
-    file_icon, icon, icon_button, model_brand_mark, motion, provider_brand_mark, provider_color,
-    status_color,
+    ActivationExt, MenuChip, activity_icon, activity_noun, contain_scroll, file_icon, icon,
+    icon_button, model_brand_mark, motion, provider_brand_mark, provider_color, status_color,
     toggle_switch, tokens, toolbar_icon_button,
 };
 use crate::{
@@ -797,13 +796,14 @@ struct RightPanelSessionState {
     visible: bool,
     surfaces: Vec<RightPanelSurface>,
     active_surface: Option<usize>,
+    repositories_expanded: bool,
     tabs_scroll_handle: ScrollHandle,
     pending_tab_reveal: Option<usize>,
     expanded_paths: HashSet<PathBuf>,
     files_selected_path: Option<String>,
     file_tree_width: f32,
     file_editors: HashMap<String, RightPanelFileEditor>,
-    diff_source: ReviewDiffSource,
+    diff_target: right_panel::ReviewTarget,
     diff_snapshot: Option<Arc<ReviewDiffSnapshot>>,
     diff_selected_file: Option<usize>,
     diff_expanded_paths: HashSet<String>,
@@ -815,13 +815,14 @@ impl RightPanelSessionState {
             visible,
             surfaces: Vec::new(),
             active_surface: None,
+            repositories_expanded: false,
             tabs_scroll_handle: ScrollHandle::new(),
             pending_tab_reveal: None,
             expanded_paths: HashSet::new(),
             files_selected_path: None,
             file_tree_width: DEFAULT_FILE_TREE_WIDTH,
             file_editors: HashMap::new(),
-            diff_source: ReviewDiffSource::default(),
+            diff_target: right_panel::ReviewTarget::default(),
             diff_snapshot: None,
             diff_selected_file: None,
             diff_expanded_paths: HashSet::new(),
@@ -1153,6 +1154,7 @@ pub struct Launcher {
     page_focus: FocusHandle,
     onboarding_add_project_focus: FocusHandle,
     onboarding_projectless_focus: FocusHandle,
+    repository_card: repository_card::RepositoryCard,
     /// Mirror of Sparkle's persisted automatic-check setting. Refreshed when
     /// settings opens and on toggle, so frames never read user defaults —
     /// that lookup can reach cfprefsd.
@@ -1464,8 +1466,10 @@ pub struct Launcher {
     right_panel_session_states: HashMap<Uuid, RightPanelSessionState>,
     right_panel_surfaces: Vec<RightPanelSurface>,
     right_panel_active_surface: Option<usize>,
+    right_panel_repositories_expanded: bool,
     right_panel_tabs_scroll_handle: ScrollHandle,
-    right_panel_files_scroll_handle: ScrollHandle,
+    right_panel_files_list: ListState,
+    right_panel_files_cursor: usize,
     right_panel_files_scrollbar: Rc<ScrollbarState>,
     right_panel_diff_filter: Entity<TextInput>,
     /// Unified diff rows and changed-file tree rows are independently
@@ -1495,7 +1499,7 @@ pub struct Launcher {
     /// the primary find shortcut and kept for the window's lifetime so the
     /// query and toggles survive closing the bar; `open` says whether it shows.
     file_search: Option<file_search::FileSearch>,
-    right_panel_diff_source: ReviewDiffSource,
+    right_panel_diff_target: right_panel::ReviewTarget,
     right_panel_diff_snapshot: Option<Arc<ReviewDiffSnapshot>>,
     right_panel_diff_loading: bool,
     right_panel_diff_error: Option<String>,
@@ -1506,7 +1510,7 @@ pub struct Launcher {
     right_panel_diff_tree_cursor: Option<usize>,
     /// The working tree as currently drawn. Held so a refresh can redraw the
     /// previous listing instead of blanking the panel.
-    right_panel_working_tree: Vec<right_panel::WorkingTreeEntry>,
+    right_panel_working_tree: Arc<Vec<right_panel::WorkingTreeEntry>>,
     /// Working tree per project path. Walking it is filesystem I/O and must
     /// never happen in a frame.
     working_trees: QueryCache<PathBuf, Vec<right_panel::WorkingTreeEntry>>,
@@ -1726,6 +1730,7 @@ mod provider_editors;
 mod provider_page;
 mod quota;
 mod render;
+mod repository_card;
 mod right_panel;
 mod runtime;
 mod sessions;
@@ -2841,6 +2846,7 @@ impl Launcher {
                 page_focus,
                 onboarding_add_project_focus,
                 onboarding_projectless_focus,
+                repository_card: repository_card::RepositoryCard::new(cx),
                 automatic_updates_enabled: cx
                     .try_global::<crate::updater::UpdaterState>()
                     .and_then(|updater| updater.0.as_ref())
@@ -3004,8 +3010,10 @@ impl Launcher {
                 right_panel_session_states: HashMap::new(),
                 right_panel_surfaces: Vec::new(),
                 right_panel_active_surface: None,
+                right_panel_repositories_expanded: false,
                 right_panel_tabs_scroll_handle: ScrollHandle::new(),
-                right_panel_files_scroll_handle: ScrollHandle::new(),
+                right_panel_files_list: ListState::new(0, ListAlignment::Top, px(60.0)),
+                right_panel_files_cursor: 0,
                 right_panel_files_scrollbar: ScrollbarState::new(),
                 right_panel_diff_filter,
                 right_panel_diff_list_state: ListState::new(0, ListAlignment::Top, px(512.0)),
@@ -3027,7 +3035,7 @@ impl Launcher {
                 right_panel_file_tree_width: DEFAULT_FILE_TREE_WIDTH,
                 right_panel_file_editors: HashMap::new(),
                 file_search: None,
-                right_panel_diff_source: ReviewDiffSource::default(),
+                right_panel_diff_target: right_panel::ReviewTarget::default(),
                 right_panel_diff_snapshot: None,
                 right_panel_diff_loading: false,
                 right_panel_diff_error: None,
@@ -3036,7 +3044,7 @@ impl Launcher {
                 right_panel_diff_expanded_paths: HashSet::new(),
                 right_panel_diff_tree_rows: RefCell::new(Vec::new()),
                 right_panel_diff_tree_cursor: None,
-                right_panel_working_tree: Vec::new(),
+                right_panel_working_tree: Arc::default(),
                 working_trees: QueryCache::new(MAX_CACHED_WORKSPACES),
                 workspace_queries_stale: false,
                 right_panel_terminals: HashMap::new(),

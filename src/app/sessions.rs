@@ -1,4 +1,5 @@
 use super::*;
+use crate::persistence::ComposerDraftKey;
 
 fn retain_runtime_after_cancel(provider: ProviderKind) -> bool {
     // Codex's app-server owns the Computer Use process tree, and Amp offers no
@@ -11,6 +12,13 @@ fn new_task_runtime_mode(current: Option<&AgentSession>, remembered: RuntimeMode
     current
         .map(|session| session.runtime_mode)
         .unwrap_or(remembered)
+}
+
+// Blank drafts are stored by project, but a delayed workspace reply belongs
+// only to the exact task that requested the change.
+fn project_change_source(session: Option<&AgentSession>) -> Option<(Uuid, ComposerDraftKey)> {
+    let session = session.filter(|session| !session.has_started() && !session.is_busy())?;
+    Some((session.id, ComposerDraftKey::NewSession(session.project_id)))
 }
 
 impl Launcher {
@@ -276,11 +284,15 @@ impl Launcher {
             return;
         };
         self.branch_snapshots.invalidate(&workspace_path);
+        self.repository_card.invalidate(&workspace_path);
         self.sidebar_branch_scan_fingerprint.set(None);
         self.sidebar_branch_scan_generation
             .set(self.sidebar_branch_scan_generation.get().wrapping_add(1));
         self.refresh_workspace_surfaces(cx);
         self.invalidate_composer_sources(cx);
+        if self.right_panel_visible || render::should_render_empty_state(self.selected_session()) {
+            cx.notify();
+        }
     }
 
     pub(super) fn create_session_for(
@@ -545,6 +557,15 @@ impl Launcher {
             return;
         }
         self.right_panel_visible = visible;
+        // The greeting already keeps its overview visible. During a chat,
+        // there is no scan while the panel is closed, so refresh on reveal.
+        if !visible {
+            self.repository_card.activity_refresh = None;
+        } else if !render::should_render_empty_state(self.selected_session())
+            && let Some(path) = self.selected_workspace_path().map(Path::to_owned)
+        {
+            self.repository_card.invalidate(&path);
+        }
         self.right_panel_slide = if self.active_page.is_none() {
             self.begin_panel_slide(self.right_panel_rendered_width, cx)
         } else {
@@ -1592,6 +1613,22 @@ impl Launcher {
     }
 
     pub(super) fn create_projectless_session(&mut self, cx: &mut Context<Self>) {
+        self.open_projectless_session(None, cx);
+    }
+
+    pub(super) fn create_projectless_session_from_composer(&mut self, cx: &mut Context<Self>) {
+        let source = project_change_source(self.selected_session());
+        if source.is_some() || self.selected_session().is_none() {
+            self.open_projectless_session(source, cx);
+        }
+    }
+
+    fn open_projectless_session(
+        &mut self,
+        source: Option<(Uuid, ComposerDraftKey)>,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = source.map(|(_, key)| key);
         if let Some(draft_id) = self
             .state
             .sessions
@@ -1607,6 +1644,7 @@ impl Launcher {
             .map(|session| session.id)
         {
             self.select_session(draft_id, cx);
+            self.move_composer_draft_after_project_change(draft, cx);
             return;
         }
 
@@ -1625,17 +1663,26 @@ impl Launcher {
                     }
                 })
                 .await;
-            let _ = launcher.update(cx, |launcher, cx| match result {
-                Ok(cwd) => {
-                    let mut project = Project::from_path(cwd);
-                    project.name = Project::PROJECTLESS_NAME.to_owned();
-                    let project_id = project.id;
-                    launcher.state.projects.push(project);
-                    launcher.create_session_for(project_id, launcher.state.last_provider, cx);
+            let _ = launcher.update(cx, |launcher, cx| {
+                if source.is_some()
+                    && (launcher.pending_session_activation.is_some()
+                        || project_change_source(launcher.selected_session()) != source)
+                {
+                    return;
                 }
-                Err(error) => {
-                    launcher.show_toast(tr!("errors.create_projectless_task", error = error));
-                    cx.notify();
+                match result {
+                    Ok(cwd) => {
+                        let mut project = Project::from_path(cwd);
+                        project.name = Project::PROJECTLESS_NAME.to_owned();
+                        let project_id = project.id;
+                        launcher.state.projects.push(project);
+                        launcher.create_session_for(project_id, launcher.state.last_provider, cx);
+                        launcher.move_composer_draft_after_project_change(draft, cx);
+                    }
+                    Err(error) => {
+                        launcher.show_toast(tr!("errors.create_projectless_task", error = error));
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -1646,6 +1693,28 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_change_only_follows_the_original_unsent_task() {
+        let project_id = Uuid::new_v4();
+        let mut draft = AgentSession::new(project_id, ProviderKind::Codex);
+        let source = project_change_source(Some(&draft));
+        assert_eq!(
+            source,
+            Some((draft.id, ComposerDraftKey::NewSession(project_id)))
+        );
+
+        let replacement = AgentSession::new(project_id, ProviderKind::Codex);
+        assert_ne!(project_change_source(Some(&replacement)), source);
+        draft.detail_loaded = false;
+        assert_eq!(project_change_source(Some(&draft)), None);
+        draft.detail_loaded = true;
+        draft.status = SessionStatus::Connecting;
+        assert_eq!(project_change_source(Some(&draft)), None);
+        draft.status = SessionStatus::Idle;
+        draft.begin_turn("Submit while the workspace is being created");
+        assert_eq!(project_change_source(Some(&draft)), None);
+    }
 
     #[test]
     fn new_task_carries_the_current_tasks_access_mode() {

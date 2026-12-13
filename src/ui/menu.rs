@@ -235,6 +235,9 @@ impl MenuItem {
 #[derive(Default)]
 struct MenuState {
     open: Option<Point<Pixels>>,
+    /// Optional placement bounds for a split control. Only the trigger's
+    /// own bounds participate in hit testing and outside-click dismissal.
+    anchor_bounds: Option<Bounds<Pixels>>,
     /// A nested hit target can contribute actions to its ancestor's menu.
     /// Snapshot them on opening so streaming/reflow cannot retarget an action.
     pending_context_items: Vec<MenuItem>,
@@ -314,6 +317,25 @@ impl ContextMenuHandle {
     /// Stable focus identity for a keyboard-operable menu trigger.
     pub fn trigger_focus_handle(&self) -> &FocusHandle {
         &self.trigger_focus
+    }
+
+    /// Place this probe inside a compound control to anchor the popup to
+    /// its full outline without making sibling buttons toggle the popup.
+    pub fn anchor_bounds_probe(&self) -> impl IntoElement + use<> {
+        let state = self.state.clone();
+        canvas(
+            move |bounds, _, _| state.borrow_mut().anchor_bounds = Some(bounds),
+            |_, _, _, _| (),
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn anchor_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.state
+            .borrow()
+            .anchor_bounds
+            .or(self.trigger_bounds.get())
     }
 
     /// Opens a context menu from its trigger instead of a pointer event. The
@@ -456,17 +478,25 @@ pub enum MenuAlign {
     /// Below the trigger, left edges aligned.
     #[default]
     BelowLeft,
+    /// Below the trigger, horizontally centered.
+    BelowCenter,
     /// Below the trigger, right edges aligned.
     BelowRight,
     /// Above the trigger, left edges aligned.
     AboveLeft,
+    /// Above the trigger, horizontally centered.
+    AboveCenter,
     /// Above the trigger, right edges aligned.
     AboveRight,
 }
 
 impl MenuAlign {
     fn above(self) -> bool {
-        matches!(self, Self::AboveLeft | Self::AboveRight)
+        matches!(self, Self::AboveLeft | Self::AboveCenter | Self::AboveRight)
+    }
+
+    fn centered(self) -> bool {
+        matches!(self, Self::BelowCenter | Self::AboveCenter)
     }
 
     fn right_aligned(self) -> bool {
@@ -482,9 +512,11 @@ impl MenuAlign {
         }
     }
 
-    /// The point on the trigger the card's corner attaches to.
+    /// The point on the trigger the card attaches to.
     fn anchor_point(self, bounds: gpui::Bounds<Pixels>, gap: Pixels) -> Point<Pixels> {
-        let x = if self.right_aligned() {
+        let x = if self.centered() {
+            bounds.center().x
+        } else if self.right_aligned() {
             bounds.right()
         } else {
             bounds.left()
@@ -509,7 +541,7 @@ struct FloatingPlacement {
 ///
 /// 1. Keep the requested vertical side while it fits.
 /// 2. Flip to the opposite side when it fits better.
-/// 3. Try the opposite horizontal alignment, then shift inside the viewport.
+/// 3. For edge-aligned cards, try the opposite edge. Shift inside the viewport.
 ///
 /// Unlike GPUI's point-based anchor switching, a vertical flip uses the
 /// trigger's opposite edge, so the card never lands across the trigger merely
@@ -553,29 +585,27 @@ fn resolve_floating_placement(
         !preferred_above
     };
 
-    let left_aligned_x = trigger_left;
-    let right_aligned_x = trigger_right - width;
-    let overflow = |x: f32| (viewport_left - x).max(0.0) + (x + width - viewport_right).max(0.0);
-    let preferred_right = preferred.right_aligned();
-    let preferred_x = if preferred_right {
-        right_aligned_x
+    let (align, mut x) = if preferred.centered() {
+        let align = if above {
+            MenuAlign::AboveCenter
+        } else {
+            MenuAlign::BelowCenter
+        };
+        (align, f32::from(trigger.center().x) - width / 2.0)
     } else {
-        left_aligned_x
-    };
-    let opposite_x = if preferred_right {
-        left_aligned_x
-    } else {
-        right_aligned_x
-    };
-    let right_aligned = if overflow(preferred_x) <= overflow(opposite_x) {
-        preferred_right
-    } else {
-        !preferred_right
-    };
-    let mut x = if right_aligned {
-        right_aligned_x
-    } else {
-        left_aligned_x
+        let overflow =
+            |x: f32| (viewport_left - x).max(0.0) + (x + width - viewport_right).max(0.0);
+        let preferred_right = preferred.right_aligned();
+        let (preferred_x, opposite_x) = if preferred_right {
+            (trigger_right - width, trigger_left)
+        } else {
+            (trigger_left, trigger_right - width)
+        };
+        if overflow(preferred_x) <= overflow(opposite_x) {
+            (MenuAlign::from_sides(above, preferred_right), preferred_x)
+        } else {
+            (MenuAlign::from_sides(above, !preferred_right), opposite_x)
+        }
     };
     let mut y = if above {
         trigger_top - gap - height
@@ -601,7 +631,7 @@ fn resolve_floating_placement(
 
     FloatingPlacement {
         bounds: Bounds::new(Point::new(px(x), px(y)), surface_size),
-        align: MenuAlign::from_sides(above, right_aligned),
+        align,
     }
 }
 
@@ -792,8 +822,7 @@ pub fn open_popover(
         return true;
     }
     let Some(anchor) = handle
-        .trigger_bounds
-        .get()
+        .anchor_bounds()
         .map(|bounds| align.anchor_point(bounds, px(TRIGGER_GAP)))
     else {
         return false;
@@ -859,8 +888,7 @@ where
         return trigger.into_any_element();
     };
     let trigger_bounds = handle
-        .trigger_bounds
-        .get()
+        .anchor_bounds()
         .unwrap_or_else(|| Bounds::new(position, Size::default()));
 
     trigger
@@ -890,8 +918,7 @@ fn toggle_anchored_surface(
         return;
     }
     let anchor = handle
-        .trigger_bounds
-        .get()
+        .anchor_bounds()
         .map(|bounds| align.anchor_point(bounds, px(TRIGGER_GAP)))
         .unwrap_or_else(|| window.mouse_position());
     open_menu(handle, anchor, focus_target, true, window, cx);
@@ -1540,6 +1567,45 @@ mod tests {
         assert_eq!(placement.align, MenuAlign::AboveRight);
         assert_eq!(placement.bounds.origin, point(px(460.0), px(316.0)));
         assert_eq!(placement.bounds.bottom() + px(4.0), trigger.top());
+    }
+
+    #[test]
+    fn floating_surface_centers_on_the_trigger_even_after_a_vertical_flip() {
+        for (top, align, y) in [
+            (200.0, MenuAlign::BelowCenter, 224.0),
+            (500.0, MenuAlign::AboveCenter, 316.0),
+        ] {
+            let trigger = Bounds::new(point(px(250.0), px(top)), size(px(100.0), px(20.0)));
+            let placement = resolve_floating_placement(
+                trigger,
+                size(px(240.0), px(180.0)),
+                Bounds::new(Point::default(), size(px(800.0), px(600.0))),
+                MenuAlign::BelowCenter,
+                px(4.0),
+                px(8.0),
+            );
+
+            assert_eq!(placement.align, align);
+            assert_eq!(placement.bounds.center().x, trigger.center().x);
+            assert_eq!(placement.bounds.top(), px(y));
+        }
+    }
+
+    #[test]
+    fn floating_surface_shifts_centered_cards_to_the_nearest_viewport_margin() {
+        for (left, x) in [(10.0, 8.0), (750.0, 552.0)] {
+            let placement = resolve_floating_placement(
+                Bounds::new(point(px(left), px(200.0)), size(px(40.0), px(20.0))),
+                size(px(240.0), px(180.0)),
+                Bounds::new(Point::default(), size(px(800.0), px(600.0))),
+                MenuAlign::BelowCenter,
+                px(4.0),
+                px(8.0),
+            );
+
+            assert_eq!(placement.align, MenuAlign::BelowCenter);
+            assert_eq!(placement.bounds.origin, point(px(x), px(224.0)));
+        }
     }
 
     #[test]

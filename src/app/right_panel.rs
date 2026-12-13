@@ -3,8 +3,47 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 
+mod review_actions;
+use review_actions::FileActionSite;
+
 const TAB_SCROLL_FADE_WIDTH: f32 = 24.0;
 const REVIEW_DIFF_FILE_HEADER_HEIGHT: f32 = 36.0;
+
+/// A review belongs to a particular checkout inside a task. Turn refs always
+/// use the original workspace and its path scope, including subdirectory tasks.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct ReviewTarget {
+    workspace: PathBuf,
+    repository: Option<PathBuf>,
+    source: ReviewDiffSource,
+}
+
+impl ReviewTarget {
+    fn new(workspace: PathBuf, repository: Option<PathBuf>, source: ReviewDiffSource) -> Self {
+        let repository =
+            repository.filter(|_| !matches!(source, ReviewDiffSource::LastTurn { .. }));
+        Self {
+            workspace,
+            repository,
+            source,
+        }
+    }
+
+    fn supports_checkpoints(&self) -> bool {
+        self.repository
+            .as_ref()
+            .is_none_or(|root| self.workspace.starts_with(root))
+    }
+
+    fn for_repository(&self, root: &Path) -> ReviewDiffSource {
+        match self.source {
+            ReviewDiffSource::LastTurn { .. } if !self.workspace.starts_with(root) => {
+                ReviewDiffSource::Uncommitted
+            }
+            source => source,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct WorkingTreeEntry {
@@ -15,6 +54,43 @@ pub(super) struct WorkingTreeEntry {
     file_icon: Option<&'static str>,
     expanded: bool,
     depth: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TreeNavigation {
+    Move(usize),
+    Activate(usize),
+}
+
+fn working_tree_navigation(
+    entries: &[WorkingTreeEntry],
+    index: usize,
+    key: &str,
+) -> Option<TreeNavigation> {
+    use TreeNavigation::*;
+    let row = entries.get(index)?;
+    Some(match key {
+        "up" => Move(index.saturating_sub(1)),
+        "down" => Move((index + 1).min(entries.len() - 1)),
+        "home" => Move(0),
+        "end" => Move(entries.len() - 1),
+        "left" if row.expanded => Activate(index),
+        "left" => Move(
+            entries[..index]
+                .iter()
+                .rposition(|parent| parent.depth < row.depth)?,
+        ),
+        "right" if row.is_dir && !row.expanded => Activate(index),
+        "right"
+            if entries
+                .get(index + 1)
+                .is_some_and(|child| child.depth > row.depth) =>
+        {
+            Move(index + 1)
+        }
+        "enter" | "space" => Activate(index),
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -865,6 +941,69 @@ fn read_right_panel_file(
     }
 }
 
+/// Keep the workspace launcher and the tab bar's + menu in the same order.
+#[derive(Clone, Copy)]
+enum PanelTool {
+    Files,
+    Review,
+    Terminal,
+    Browser,
+}
+
+impl PanelTool {
+    const ALL: [Self; 4] = [Self::Files, Self::Review, Self::Terminal, Self::Browser];
+
+    fn presentation(self) -> (&'static str, SharedString, SharedString) {
+        match self {
+            Self::Files => (
+                "icons/folder.svg",
+                tr_cow!("right_panel.files").into(),
+                tr_cow!("right_panel.files_description").into(),
+            ),
+            Self::Review => (
+                "icons/file-diff.svg",
+                tr_cow!("right_panel.diff").into(),
+                tr_cow!("right_panel.diff_description").into(),
+            ),
+            Self::Terminal => (
+                "icons/terminal-square.svg",
+                tr_cow!("right_panel.terminal").into(),
+                tr_cow!("right_panel.terminal_description").into(),
+            ),
+            Self::Browser => (
+                "icons/globe.svg",
+                tr_cow!("right_panel.browser").into(),
+                tr_cow!("right_panel.browser_description").into(),
+            ),
+        }
+    }
+
+    fn open(self) -> RightPanelSurface {
+        match self {
+            Self::Files => RightPanelSurface::Files,
+            Self::Review => RightPanelSurface::Diff,
+            Self::Terminal => RightPanelSurface::new_terminal(),
+            Self::Browser => RightPanelSurface::new_browser(),
+        }
+    }
+}
+
+fn active_tab_after_close(
+    active: Option<usize>,
+    removed: usize,
+    remaining: usize,
+) -> Option<usize> {
+    // The overview is independent of open tabs. The last tool closes back to it.
+    let last = remaining.checked_sub(1)?;
+    let active = active?;
+    let next = if active >= removed {
+        active.saturating_sub(1)
+    } else {
+        active
+    };
+    Some(next.min(last))
+}
+
 impl RightPanelSurface {
     fn new_browser() -> Self {
         Self::Browser(Uuid::new_v4())
@@ -1141,6 +1280,7 @@ mod tests {
 
     fn review_file(path: &str) -> crate::review_diff::File {
         crate::review_diff::File {
+            staging: Default::default(),
             path: path.into(),
             additions: 1,
             deletions: 0,
@@ -1424,6 +1564,23 @@ mod tests {
 
         let expanded = HashSet::from([root.join("src")]);
         let visible = visible_working_tree_entries(&root, &expanded);
+        use TreeNavigation::{Activate, Move};
+        assert_eq!(
+            working_tree_navigation(&collapsed, 0, "right"),
+            Some(Activate(0))
+        );
+        assert_eq!(working_tree_navigation(&visible, 0, "right"), Some(Move(1)));
+        assert_eq!(working_tree_navigation(&visible, 2, "left"), Some(Move(0)));
+        assert_eq!(
+            working_tree_navigation(&visible, 0, "left"),
+            Some(Activate(0))
+        );
+        assert_eq!(working_tree_navigation(&visible, 2, "right"), None);
+        assert_eq!(
+            working_tree_navigation(&visible, 2, "enter"),
+            Some(Activate(2))
+        );
+        assert_eq!(working_tree_navigation(&[], 0, "down"), None);
         let nested = Path::new("src")
             .join("nested")
             .to_string_lossy()
@@ -1639,6 +1796,50 @@ mod tests {
     }
 
     #[test]
+    fn review_targets_separate_checkouts_and_keep_turns_scoped_to_the_task() {
+        let turn = ReviewDiffSource::LastTurn {
+            session_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            turn_count: 1,
+        };
+        let task = ReviewTarget::new("project".into(), Some("project/child".into()), turn);
+        assert_eq!(task.repository, None);
+        assert_eq!(
+            task.for_repository(Path::new("project/child")),
+            ReviewDiffSource::Uncommitted
+        );
+        assert_eq!(task.for_repository(Path::new("project")), turn);
+        let staged = ReviewTarget::new(
+            "project".into(),
+            Some("project/child".into()),
+            ReviewDiffSource::Staged,
+        );
+        assert!(!staged.supports_checkpoints());
+        assert_eq!(
+            staged.for_repository(Path::new("project")),
+            ReviewDiffSource::Staged
+        );
+        assert_ne!(
+            staged,
+            ReviewTarget::new(
+                "project".into(),
+                Some("project".into()),
+                ReviewDiffSource::Staged
+            )
+        );
+    }
+
+    #[test]
+    fn closing_a_tab_preserves_overview_or_selects_a_neighbor() {
+        assert_eq!(active_tab_after_close(None, 0, 2), None);
+        assert_eq!(active_tab_after_close(Some(0), 0, 0), None);
+        assert_eq!(active_tab_after_close(Some(0), 0, 2), Some(0));
+        assert_eq!(active_tab_after_close(Some(1), 1, 2), Some(0));
+        assert_eq!(active_tab_after_close(Some(2), 0, 2), Some(1));
+        assert_eq!(active_tab_after_close(Some(0), 1, 2), Some(0));
+    }
+
+    #[test]
     fn right_panel_state_isolated_by_session() {
         let session_with_terminal = Uuid::new_v4();
         let other_session = Uuid::new_v4();
@@ -1647,17 +1848,28 @@ mod tests {
         let mut terminal_state = RightPanelSessionState::empty(true);
         terminal_state.surfaces = vec![RightPanelSurface::Terminal(terminal_id)];
         terminal_state.active_surface = Some(0);
+        terminal_state.repositories_expanded = true;
+        let target = ReviewTarget::new(
+            "app".into(),
+            Some("app/child".into()),
+            ReviewDiffSource::Staged,
+        );
+        terminal_state.diff_target = target.clone();
         terminal_state.file_tree_width = 248.0;
         states.insert(session_with_terminal, terminal_state);
 
         let other_state = RightPanelSessionState::take_or_closed(&mut states, other_session);
         assert!(!other_state.visible);
+        assert!(!other_state.repositories_expanded);
+        assert_eq!(other_state.diff_target, ReviewTarget::default());
         assert!(other_state.surfaces.is_empty());
         assert_eq!(other_state.active_surface, None);
         assert_eq!(other_state.file_tree_width, DEFAULT_FILE_TREE_WIDTH);
 
         let restored = RightPanelSessionState::take_or_closed(&mut states, session_with_terminal);
         assert!(restored.visible);
+        assert!(restored.repositories_expanded);
+        assert_eq!(restored.diff_target, target);
         assert_eq!(
             restored.surfaces,
             vec![RightPanelSurface::Terminal(terminal_id)]
@@ -1776,6 +1988,7 @@ impl Launcher {
             session_id,
         );
         self.replace_active_right_panel_state(state);
+        self.right_panel_diff_filter.update(cx, |input, cx| input.clear(cx));
         self.sync_right_panel_diff_tree_rows(cx);
         // A read in flight when this session was switched away from had its
         // result dropped, and the flag it left behind would stop the editor
@@ -1832,6 +2045,7 @@ impl Launcher {
             visible: self.right_panel_visible,
             surfaces: std::mem::take(&mut self.right_panel_surfaces),
             active_surface: self.right_panel_active_surface.take(),
+            repositories_expanded: self.right_panel_repositories_expanded,
             tabs_scroll_handle: std::mem::replace(
                 &mut self.right_panel_tabs_scroll_handle,
                 ScrollHandle::new(),
@@ -1841,7 +2055,7 @@ impl Launcher {
             files_selected_path: self.right_panel_files_selected_path.take(),
             file_tree_width: self.right_panel_file_tree_width,
             file_editors: std::mem::take(&mut self.right_panel_file_editors),
-            diff_source: self.right_panel_diff_source,
+            diff_target: std::mem::take(&mut self.right_panel_diff_target),
             diff_snapshot: self.right_panel_diff_snapshot.take(),
             diff_selected_file: self.right_panel_diff_selected_file.take(),
             diff_expanded_paths: std::mem::take(&mut self.right_panel_diff_expanded_paths),
@@ -1852,15 +2066,19 @@ impl Launcher {
         self.right_panel_visible = state.visible;
         self.right_panel_surfaces = state.surfaces;
         self.right_panel_active_surface = state.active_surface;
+        self.right_panel_repositories_expanded = state.repositories_expanded;
         self.right_panel_tabs_scroll_handle = state.tabs_scroll_handle;
         self.right_panel_pending_tab_reveal = state.pending_tab_reveal;
         self.right_panel_expanded_paths = state.expanded_paths;
+        self.right_panel_working_tree = Arc::default();
+        self.right_panel_files_list.reset(0);
+        self.right_panel_files_cursor = 0;
         self.right_panel_files_selected_path = state.files_selected_path;
         self.right_panel_file_tree_width = state.file_tree_width;
         self.right_panel_file_editors = state.file_editors;
         self.right_panel_diff_generation = self.right_panel_diff_generation.wrapping_add(1);
         self.right_panel_diff_selection.clear();
-        self.right_panel_diff_source = state.diff_source;
+        self.right_panel_diff_target = state.diff_target;
         self.right_panel_diff_snapshot = state.diff_snapshot;
         self.right_panel_diff_loading = false;
         self.right_panel_diff_error = None;
@@ -2021,15 +2239,14 @@ impl Launcher {
         }) else {
             return;
         };
-        self.right_panel_diff_source = ReviewDiffSource::LastTurn {
-            session_id,
-            turn_id,
-            turn_count,
-        };
-        self.right_panel_diff_selection.clear();
-        self.right_panel_diff_snapshot = None;
-        self.right_panel_diff_selected_file = None;
-        self.open_right_panel_surface(RightPanelSurface::Diff, cx);
+        self.set_right_panel_diff_source(
+            ReviewDiffSource::LastTurn {
+                session_id,
+                turn_id,
+                turn_count,
+            },
+            cx,
+        );
     }
 
     fn open_right_panel_file(&mut self, relative_path: String, cx: &mut Context<Self>) {
@@ -2099,26 +2316,35 @@ impl Launcher {
             self.remove_right_panel_browser(browser_id);
         }
         self.right_panel_surfaces.remove(index);
-        self.right_panel_active_surface = if self.right_panel_surfaces.is_empty() {
-            None
+        let closed_active = self.right_panel_active_surface == Some(index);
+        let next = active_tab_after_close(
+            self.right_panel_active_surface,
+            index,
+            self.right_panel_surfaces.len(),
+        );
+        if closed_active {
+            self.select_right_panel_tab(next, cx);
         } else {
-            Some(match self.right_panel_active_surface {
-                Some(active) if active > index => active - 1,
-                Some(active) if active == index => index.saturating_sub(1),
-                Some(active) => active.min(self.right_panel_surfaces.len() - 1),
-                None => 0,
-            })
-        };
-        if let Some(active) = self.right_panel_active_surface {
+            // An inactive close moves indices without changing focus.
+            self.right_panel_active_surface = next;
+            if let Some(active) = next {
+                self.reveal_right_panel_tab(active);
+            }
+            cx.notify();
+        }
+    }
+
+    fn select_right_panel_tab(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        self.right_panel_active_surface = index;
+        if let Some(active) = index {
+            self.refresh_workspace_surfaces(cx);
             self.reveal_right_panel_tab(active);
-            self.request_active_terminal_focus();
-            self.request_active_browser_focus();
         } else {
             self.right_panel_pending_tab_reveal = None;
-            self.right_panel_pending_terminal_focus = None;
-            self.right_panel_pending_browser_focus = None;
-            self.set_right_panel_visible(false, cx);
+            self.refresh_revealed_repositories();
         }
+        self.request_active_terminal_focus();
+        self.request_active_browser_focus();
         cx.notify();
     }
 
@@ -2128,11 +2354,13 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_page.is_none()
-            && let Some(active) = self.right_panel_active_surface
-        {
-            self.close_right_panel_surface(active, cx);
-            if self.right_panel_surfaces.is_empty() {
+        if self.active_page.is_none() && self.right_panel_visible {
+            if let Some(active) = self.right_panel_active_surface {
+                self.close_right_panel_surface(active, cx);
+            } else {
+                self.set_right_panel_visible(false, cx);
+            }
+            if self.right_panel_active_surface.is_none() {
                 let focus_handle = self.composer_focus(cx);
                 window.focus(&focus_handle, cx);
             }
@@ -2144,14 +2372,14 @@ impl Launcher {
     pub(super) fn render_right_panel_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = Theme::current(cx);
         toolbar_icon_button("toggle-right-panel", "icons/panel-right.svg", theme)
-            .tooltip(|window, cx| Tooltip::new(tr!("right_panel.toggle")).build(window, cx))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
+            .track_focus(&self.transcript_control_focus("toggle-right-panel", cx))
+            .tab_index(0)
+            .tab_stop(true)
+            .tooltip(Tooltip::text(tr!("right_panel.toggle")))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_activation(cx, |this, _, cx| {
                 this.set_right_panel_visible(!this.right_panel_visible, cx);
-            }))
+            })
     }
 
     pub(super) fn render_right_panel(
@@ -2172,8 +2400,26 @@ impl Launcher {
             window.focus(&focus_handle, cx);
             self.right_panel_pending_terminal_focus = None;
         }
-        let body = match self.active_right_panel_surface().cloned() {
-            None => self.render_right_panel_chooser(cx).into_any_element(),
+        let active = self.active_right_panel_surface().cloned();
+        let mut repositories = repository_card::CardSite::right_panel(
+            self.selected_session(),
+            self.right_panel_visible,
+            active.is_none(),
+        )
+        .and_then(|site| {
+            let inner = width - tokens::size::WINDOW_EDGE_INSET - 2.0;
+            let available = if active.is_none() {
+                (inner - 2.0 * tokens::space::LG)
+                    .min(f32::from(sp(560.0).to_pixels(window.rem_size())))
+            } else {
+                inner
+            };
+            self.render_repository_card(site, available, window, cx)
+        });
+        let body = match active {
+            None => self
+                .render_right_panel_chooser(repositories.take(), cx)
+                .into_any_element(),
             Some(RightPanelSurface::BackgroundWork { key, .. }) => self
                 .render_background_work_surface(&key, cx)
                 .into_any_element(),
@@ -2250,6 +2496,7 @@ impl Launcher {
                             .border_color(theme.border)
                             .overflow_hidden()
                             .relative()
+                            .children(repositories)
                             .child(body),
                     ),
             )
@@ -2513,6 +2760,43 @@ impl Launcher {
         }
     }
 
+    fn navigate_panel_tabs(
+        &mut self,
+        current: usize,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        // The pinned overview is position zero. Move focus without stealing
+        // it for a live terminal or webview until Enter / Space is pressed.
+        let last = self.right_panel_surfaces.len();
+        let position = match event.keystroke.key.as_str() {
+            "home" => 0,
+            "end" => last,
+            "left" => current.checked_sub(1).unwrap_or(last),
+            "right" => (current + 1) % (last + 1),
+            "escape" => {
+                window.focus(&self.composer_focus(cx), cx);
+                cx.stop_propagation();
+                return;
+            }
+            _ => return,
+        };
+        let focus = if position == 0 {
+            self.transcript_control_focus("right-panel-overview", cx)
+        } else {
+            let index = position - 1;
+            self.reveal_right_panel_tab(index);
+            self.transcript_control_focus(format!("panel-tab-{index}"), cx)
+        };
+        window.focus(&focus, cx);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     fn render_right_panel_header(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = Theme::current(cx);
         let active_surface = self.right_panel_active_surface;
@@ -2546,11 +2830,22 @@ impl Launcher {
             let uses_file_icon = matches!(&surface, RightPanelSurface::File(_))
                 || matches!(&surface, RightPanelSurface::Files)
                     && self.right_panel_files_selected_path.is_some();
-            let activate_weak = cx.entity().downgrade();
-            let close_weak = cx.entity().downgrade();
+            let focus = self.transcript_control_focus(format!("panel-tab-{index}"), cx);
+            let close_focus = self.transcript_control_focus(format!("close-panel-tab-{index}"), cx);
+            let close_title = tr!("right_panel.close_tab", title = label.clone());
             tabs = tabs.child(
                 div()
-                    .id(SharedString::from(format!("right-panel-tab-{index}")))
+                    .id(("right-panel-tab", index))
+                    .track_focus(&focus)
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .tooltip(Tooltip::text(label.clone()))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        this.navigate_panel_tabs(index + 1, event, window, cx);
+                    }))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .focus_visible(|style| style.border_color(theme.accent))
                     .h(tokens::size::control_md())
                     .min_w(px(100.0))
                     .max_w(px(176.0))
@@ -2564,7 +2859,9 @@ impl Launcher {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
-                    .when(active, |element| element.bg(theme.overlay_strong))
+                    .when(active, |element| {
+                        element.bg(theme.surface).border_color(theme.border)
+                    })
                     .when(!active, |element| {
                         element.hover(|element| element.bg(theme.overlay))
                     })
@@ -2608,7 +2905,15 @@ impl Launcher {
                     })
                     .child(
                         div()
-                            .id(SharedString::from(format!("close-right-panel-tab-{index}")))
+                            .id(("close-right-panel-tab", index))
+                            .track_focus(&close_focus)
+                            .tab_index(0)
+                            .tab_stop(true)
+                            .tooltip(Tooltip::text(close_title))
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .focus_visible(|style| style.border_color(theme.accent))
+                            .flex_none()
                             .size(tokens::size::control_xs())
                             .rounded(tokens::radius::xs())
                             .flex()
@@ -2620,20 +2925,14 @@ impl Launcher {
                                 tokens::size::ICON_XS,
                                 theme.text_tertiary,
                             ))
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                let _ = close_weak.update(cx, |this, cx| {
-                                    this.close_right_panel_surface(index, cx);
-                                });
+                            .on_activation(cx, move |this, _, cx| {
+                                this.close_right_panel_surface(index, cx);
                             }),
                     )
-                    .on_click(move |_, _, cx| {
-                        let _ = activate_weak.update(cx, |this, cx| {
-                            this.right_panel_active_surface = Some(index);
-                            this.reveal_right_panel_tab(index);
-                            this.request_active_terminal_focus();
-                            cx.notify();
-                        });
+                    .on_activation(cx, move |this, _, cx| {
+                        if this.right_panel_active_surface != Some(index) {
+                            this.select_right_panel_tab(Some(index), cx);
+                        }
                     }),
             );
         }
@@ -2646,8 +2945,38 @@ impl Launcher {
             .flex()
             .items_center()
             .gap(px(4.0))
-            .pl(px(0.0))
             .pr(tokens::size::window_edge_inset())
+            .when(self.right_panel_surfaces.is_empty(), |el| {
+                el.child(
+                    div()
+                        .pl(px(12.0))
+                        .flex()
+                        .items_center()
+                        .gap(sp(7.0))
+                        .text_size(tokens::font::body())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .child(icon("icons/layout-grid.svg", 14.0, theme.text_secondary))
+                        .child(tr_cow!("workspace.workspace")),
+                )
+            })
+            .when(!self.right_panel_surfaces.is_empty(), |el| {
+                el.child(
+                    toolbar_icon_button("right-panel-overview", "icons/layout-grid.svg", theme)
+                        .track_focus(&self.transcript_control_focus("right-panel-overview", cx))
+                        .tab_index(0)
+                        .tab_stop(true)
+                        .tooltip(Tooltip::text(tr!("right_panel.overview")))
+                        .on_key_down(cx.listener(|this, event, window, cx| {
+                            this.navigate_panel_tabs(0, event, window, cx);
+                        }))
+                        .when(active_surface.is_none(), |button| {
+                            button.bg(theme.surface).border_color(theme.border)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_activation(cx, |this, _, cx| this.select_right_panel_tab(None, cx)),
+                )
+            })
             .child(
                 div()
                     .relative()
@@ -2667,13 +2996,10 @@ impl Launcher {
 
         if !self.right_panel_surfaces.is_empty() {
             let weak = cx.entity().downgrade();
-            let existing_surfaces = self.right_panel_surfaces.clone();
-            let options = [
-                RightPanelSurface::new_browser(),
-                RightPanelSurface::new_terminal(),
-                RightPanelSurface::Files,
-                RightPanelSurface::Diff,
-            ];
+            let files_open = self
+                .right_panel_surfaces
+                .contains(&RightPanelSurface::Files);
+            let review_open = self.right_panel_surfaces.contains(&RightPanelSurface::Diff);
             let handle = self.menu_handle("add-right-panel-surface", cx);
             header = header.child(
                 div()
@@ -2682,26 +3008,28 @@ impl Launcher {
                         cx.stop_propagation();
                     })
                     .child(dropdown_menu(
-                        icon_button("add-right-panel-surface", "icons/plus.svg", theme),
+                        icon_button("add-right-panel-surface", "icons/plus.svg", theme)
+                            .tooltip(Tooltip::text(tr!("right_panel.add_tab"))),
                         "add-right-panel-surface-menu",
                         &handle,
                         MenuAlign::BelowRight,
                         move |_| {
-                            options
-                                .clone()
+                            PanelTool::ALL
                                 .into_iter()
-                                .map(|surface| {
+                                .map(|tool| {
                                     let weak = weak.clone();
-                                    let open_surface = surface.clone();
-                                    let already_open =
-                                        reusable_surface_index(&existing_surfaces, &surface)
-                                            .is_some();
-                                    MenuItem::new(surface.label(), move |_, cx| {
+                                    let (glyph, title, _) = tool.presentation();
+                                    let already_open = match tool {
+                                        PanelTool::Files => files_open,
+                                        PanelTool::Review => review_open,
+                                        PanelTool::Browser | PanelTool::Terminal => false,
+                                    };
+                                    MenuItem::new(title, move |_, cx| {
                                         let _ = weak.update(cx, |this, cx| {
-                                            this.open_right_panel_surface(open_surface.clone(), cx);
+                                            this.open_right_panel_surface(tool.open(), cx);
                                         });
                                     })
-                                    .icon(surface.icon_path())
+                                    .icon(glyph)
                                     .selected(already_open)
                                 })
                                 .collect()
@@ -2722,133 +3050,213 @@ impl Launcher {
         )
     }
 
-    fn render_right_panel_chooser(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_right_panel_chooser(
+        &self,
+        repositories: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let theme = Theme::current(cx);
+        let project = self.selected_project().filter(|p| !p.is_projectless());
+        let workspace = project.map(|project| {
+            let root = self.selected_workspace_path().unwrap_or(&project.path);
+            let path = super::settings::abbreviate_home_path(root, self.home_directory.as_deref());
+            let absolute = root.to_string_lossy().into_owned();
+            let copy = icon_button("copy-workspace-path", "icons/copy.svg", theme)
+                .track_focus(&self.transcript_control_focus("copy-workspace-path", cx))
+                .tab_index(0)
+                .tab_stop(true)
+                .flex_none()
+                .tooltip(Tooltip::text(tr!("right_panel.copy_path")))
+                .on_activation(cx, move |this, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(absolute.clone()));
+                    this.show_success_toast(tr!("common.copied"));
+                    cx.notify();
+                });
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(sp(11.0))
+                .child(
+                    div()
+                        .size(sp(38.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(tokens::radius::md())
+                        .bg(theme.overlay)
+                        .child(icon("icons/folder-open.svg", 20.0, theme.text_secondary)),
+                )
+                .child(
+                    div()
+                        .id("workspace-location")
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(sp(2.0))
+                        .tooltip(Tooltip::text(path.clone()))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(tokens::font::title())
+                                .line_height(tokens::font::title_line())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(project.display_name()),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(tokens::font::subhead())
+                                .line_height(tokens::font::subhead_line())
+                                .text_color(theme.text_tertiary)
+                                .child(path),
+                        ),
+                )
+                .child(copy)
+        });
+
+        // One vertical list keeps the hit targets and descriptions intact at
+        // the narrowest width. Terminal and browser ids belong to an actual
+        // open action, never to a render of the workspace.
+        let tools = div()
+            .w_full()
+            .flex_none()
+            .rounded(tokens::radius::md())
+            .border_1()
+            .border_color(theme.border_strong)
+            .flex()
+            .flex_col()
+            .p(px(4.0))
+            .children(
+                PanelTool::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, tool)| self.render_right_panel_tool(tool, index, cx)),
+            );
+        let content = div()
+            .w_full()
+            .max_w(sp(560.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(sp(18.0))
+            .children(workspace)
+            .children(repositories)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(sp(8.0))
+                    .child(
+                        div()
+                            .pl(px(2.0))
+                            .text_size(tokens::font::subhead())
+                            .line_height(tokens::font::subhead_line())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_tertiary)
+                            .child(tr_cow!("right_panel.quick_access")),
+                    )
+                    .child(tools),
+            );
+
         div()
             .id("right-panel-chooser")
             .flex_1()
             .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
             .flex()
+            .flex_col()
             .items_center()
-            .justify_center()
-            .px(px(20.0))
-            .pb(px(32.0))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(420.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_size(tokens::font::title())
-                            .line_height(tokens::font::title_line())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text)
-                            .child(tr!("right_panel.open_surface")),
-                    )
-                    .child(
-                        div()
-                            .mt(tokens::space::xs())
-                            .text_size(tokens::font::body())
-                            .line_height(tokens::font::body_line())
-                            .text_color(theme.text_secondary)
-                            .child(tr!("right_panel.choose_surface")),
-                    )
-                    .child(
-                        div()
-                            .mt(px(18.0))
-                            .w_full()
-                            .flex()
-                            .gap(px(8.0))
-                            .child(self.render_right_panel_card(
-                                RightPanelSurface::new_browser(),
-                                tr!("right_panel.browser_description"),
-                                cx,
-                            ))
-                            .child(self.render_right_panel_card(
-                                RightPanelSurface::new_terminal(),
-                                tr!("right_panel.terminal_description"),
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .mt(px(8.0))
-                            .w_full()
-                            .flex()
-                            .gap(px(8.0))
-                            .child(self.render_right_panel_card(
-                                RightPanelSurface::Files,
-                                tr!("right_panel.files_description"),
-                                cx,
-                            ))
-                            .child(self.render_right_panel_card(
-                                RightPanelSurface::Diff,
-                                tr!("right_panel.diff_description"),
-                                cx,
-                            )),
-                    ),
-            )
+            .px(tokens::space::lg())
+            .py(tokens::space::xl())
+            .child(content)
     }
 
-    fn render_right_panel_card(
+    fn render_right_panel_tool(
         &self,
-        surface: RightPanelSurface,
-        description: String,
+        tool: PanelTool,
+        index: usize,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme = Theme::current(cx);
-        let icon_path = surface.icon_path();
-        let label = surface.label();
+        let (glyph, title, description) = tool.presentation();
+        let focus = self.transcript_control_focus(format!("panel-tool-{index}"), cx);
         div()
-            .id(SharedString::from(format!(
-                "right-panel-card-{}",
-                label.to_lowercase()
-            )))
-            .h(px(116.0))
-            .flex_1()
-            .min_w_0()
-            .p(px(14.0))
-            .rounded(tokens::radius::md())
+            .id(("workspace-tool", index))
+            .relative()
+            .track_focus(&focus)
+            .tab_index(0)
+            .tab_stop(true)
+            .w_full()
+            .flex_none()
+            .px(sp(10.0))
+            .py(sp(10.0))
+            .rounded(tokens::radius::sm())
             .border_1()
-            .border_color(theme.border)
-            .bg(theme.raised)
+            .border_color(gpui::transparent_black())
             .flex()
-            .flex_col()
-            .items_start()
+            .items_center()
+            .gap(sp(11.0))
             .cursor_pointer()
-            .hover(|element| {
-                element
-                    .bg(theme.raised.blend(theme.overlay))
-                    .border_color(theme.border_strong)
+            .hover(|style| style.bg(theme.overlay))
+            .active(|style| style.bg(theme.overlay_strong))
+            .focus_visible(|style| style.border_color(theme.accent).bg(theme.overlay))
+            .when(index > 0, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(-1.0))
+                        .left(sp(52.0))
+                        .right(sp(10.0))
+                        .h(px(1.0))
+                        .bg(theme.border),
+                )
             })
-            .active(|element| element.bg(theme.overlay_strong))
-            .child(icon(icon_path, tokens::size::ICON_LG, theme.text_secondary))
             .child(
                 div()
-                    .mt(tokens::space::md())
-                    .text_size(tokens::font::headline())
-                    .line_height(tokens::font::headline_line())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text)
-                    .child(label),
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(sp(30.0))
+                    .rounded(tokens::radius::sm())
+                    .flex_none()
+                    .bg(theme.overlay)
+                    .child(icon(glyph, 16.0, theme.text_secondary)),
             )
             .child(
                 div()
-                    .mt(tokens::space::xs())
-                    .text_size(tokens::font::subhead())
-                    .line_height(tokens::font::subhead_line())
-                    .text_color(theme.text_secondary)
-                    .whitespace_normal()
-                    .line_clamp(2)
-                    .text_overflow(gpui::TextOverflow::Truncate("...".into()))
-                    .child(description),
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(sp(2.0))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(tokens::font::body())
+                            .line_height(tokens::font::body_line())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_size(tokens::font::subhead())
+                            .line_height(tokens::font::subhead_line())
+                            .text_color(theme.text_tertiary)
+                            .child(description),
+                    ),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_right_panel_surface(surface.clone(), cx);
-            }))
+            .child(icon("icons/chevron-right.svg", 13.0, theme.text_ghost))
+            .on_activation(cx, move |this, _, cx| {
+                this.open_right_panel_surface(tool.open(), cx);
+            })
     }
 
     fn render_right_panel_files(
@@ -2860,13 +3268,14 @@ impl Launcher {
         if let Some(relative_path) = self.right_panel_files_selected_path.clone() {
             self.render_right_panel_file(relative_path, panel_width, window, cx)
         } else {
-            self.render_right_panel_working_tree(None, cx)
+            self.render_right_panel_working_tree(None, window, cx)
         }
     }
 
     fn render_right_panel_working_tree(
         &self,
         selected_path: Option<&str>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
@@ -2881,44 +3290,48 @@ impl Launcher {
         // Read only. The walk is filesystem I/O, so it happens in
         // `refresh_right_panel_working_tree`, never in a frame.
         let entries = self.right_panel_working_tree.clone();
-
-        let mut list = div().flex().flex_col().py(px(6.0));
-        for entry in entries {
-            let relative_path = entry.relative_path.clone();
-            let absolute_path = entry.absolute_path.clone();
-            let is_dir = entry.is_dir;
-            let selected = selected_path == Some(relative_path.as_str());
+        let selected_path = selected_path.map(str::to_owned);
+        let focus = self.transcript_control_focus("right-panel-files", cx);
+        let cursor = focus
+            .is_focused(window)
+            .then_some(self.right_panel_files_cursor);
+        let weak = cx.entity().downgrade();
+        let rows = list(self.right_panel_files_list.clone(), move |index, _, _| {
+            let Some(entry) = entries.get(index) else {
+                return div().h(px(30.0)).into_any_element();
+            };
+            let selected = selected_path.as_deref() == Some(&entry.relative_path);
+            let weak = weak.clone();
+            let path = entry.relative_path.clone();
             let row = div()
-                .id(SharedString::from(format!(
-                    "right-panel-file-{relative_path}"
-                )))
+                .id(("workspace-file", index))
                 .h(px(30.0))
-                .mx(px(8.0))
-                .pl(px(8.0 + entry.depth as f32 * 16.0))
-                .pr(px(8.0))
+                .w_full()
+                .pl(px(6.0 + entry.depth as f32 * 15.0))
+                .pr(px(6.0))
                 .rounded(tokens::radius::sm())
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .when(cursor == Some(index), |el| el.border_color(theme.accent))
                 .flex()
                 .items_center()
                 .gap(px(6.0))
                 .cursor_pointer()
-                .when(selected, |element| element.bg(theme.overlay_strong))
-                .hover(|element| element.bg(theme.overlay))
-                .child(if is_dir {
-                    icon(
-                        if entry.expanded {
-                            "icons/chevron-down.svg"
-                        } else {
-                            "icons/chevron-right.svg"
-                        },
-                        10.0,
-                        theme.text_ghost,
-                    )
-                    .into_any_element()
-                } else {
-                    div().w(px(10.0)).h(px(10.0)).flex_none().into_any_element()
+                .tooltip(Tooltip::text(path.clone()))
+                .when(selected, |el| el.bg(theme.overlay_strong))
+                .hover(|el| el.bg(theme.overlay))
+                .when(entry.is_dir, |el| {
+                    let (chevron, folder) = if entry.expanded {
+                        ("icons/chevron-down.svg", "icons/folder-open.svg")
+                    } else {
+                        ("icons/chevron-right.svg", "icons/folder.svg")
+                    };
+                    el.child(icon(chevron, 10.0, theme.text_tertiary))
+                        .child(icon(folder, 14.0, theme.text_secondary))
                 })
-                .when_some(entry.file_icon, |element, file_icon_path| {
-                    element.child(file_icon(file_icon_path, 14.0))
+                .when_some(entry.file_icon, |el, file| {
+                    el.child(div().w(px(10.0)).flex_none())
+                        .child(file_icon(file, 14.0))
                 })
                 .child(
                     div()
@@ -2926,24 +3339,30 @@ impl Launcher {
                         .flex_1()
                         .truncate()
                         .text_size(tokens::font::subhead())
-                        .text_color(theme.text_secondary)
-                        .child(entry.name),
-                );
-            list = if is_dir {
-                list.child(row.on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.right_panel_expanded_paths.remove(&absolute_path) {
-                        this.right_panel_expanded_paths
-                            .insert(absolute_path.clone());
-                    }
-                    this.refresh_right_panel_working_tree(cx);
-                    cx.notify();
-                })))
-            } else {
-                list.child(row.on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_right_panel_file(relative_path.clone(), cx);
-                })))
-            };
-        }
+                        .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
+                        .text_color(if selected {
+                            theme.text
+                        } else {
+                            theme.text_secondary
+                        })
+                        .child(entry.name.clone()),
+                )
+                .on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        // A background refresh may have replaced the clicked row.
+                        if this
+                            .right_panel_working_tree
+                            .get(index)
+                            .is_some_and(|row| row.relative_path == path)
+                        {
+                            window
+                                .focus(&this.transcript_control_focus("right-panel-files", cx), cx);
+                            this.activate_working_tree_entry(index, cx);
+                        }
+                    });
+                });
+            div().w_full().px(px(6.0)).child(row).into_any_element()
+        });
 
         div()
             .flex_1()
@@ -2952,15 +3371,16 @@ impl Launcher {
             .flex_col()
             .child(
                 div()
-                    .h(px(42.0))
+                    .h(sp(38.0))
                     .flex_none()
-                    .px(px(16.0))
+                    .pl(px(14.0))
+                    .pr(px(6.0))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(icon("icons/folder.svg", 13.0, theme.text_tertiary))
+                    .child(icon("icons/folder-open.svg", 14.0, theme.text_tertiary))
                     .child(
                         div()
                             .min_w_0()
@@ -2970,6 +3390,16 @@ impl Launcher {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_secondary)
                             .child(project_name),
+                    )
+                    .child(
+                        icon_button("refresh-panel-files", "icons/rotate-cw.svg", theme)
+                            .track_focus(&self.transcript_control_focus("refresh-panel-files", cx))
+                            .tab_index(0)
+                            .tab_stop(true)
+                            .tooltip(Tooltip::text(tr!("files.refresh")))
+                            .on_activation(cx, |this, _, cx| {
+                                this.refresh_right_panel_working_tree(cx)
+                            }),
                     ),
             )
             .child(
@@ -2977,19 +3407,60 @@ impl Launcher {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .child(
-                        div()
-                            .id("right-panel-files-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.right_panel_files_scroll_handle)
-                            .child(list),
-                    )
+                    .id("right-panel-files-scroll")
+                    .track_focus(&focus)
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.modifiers.modified() {
+                            return;
+                        }
+                        let key = event.keystroke.key.as_str();
+                        if key == "escape" {
+                            window.focus(&this.composer_focus(cx), cx);
+                        } else if let Some(action) = working_tree_navigation(
+                            &this.right_panel_working_tree,
+                            this.right_panel_files_cursor,
+                            key,
+                        ) {
+                            match action {
+                                TreeNavigation::Activate(index) => {
+                                    this.activate_working_tree_entry(index, cx)
+                                }
+                                TreeNavigation::Move(index) => {
+                                    this.right_panel_files_cursor = index;
+                                    this.right_panel_files_list.scroll_to_reveal_item(index);
+                                    cx.notify();
+                                }
+                            }
+                        } else {
+                            return;
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .child(rows.size_full().py(px(5.0)))
                     .child(scrollbar::vertical(
-                        &self.right_panel_files_scroll_handle,
+                        &self.right_panel_files_list,
                         &self.right_panel_files_scrollbar,
                     )),
             )
+    }
+
+    fn activate_working_tree_entry(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.right_panel_working_tree.get(index) else {
+            return;
+        };
+        self.right_panel_files_cursor = index;
+        if entry.is_dir {
+            if !self.right_panel_expanded_paths.remove(&entry.absolute_path) {
+                self.right_panel_expanded_paths
+                    .insert(entry.absolute_path.clone());
+            }
+            self.refresh_right_panel_working_tree(cx);
+        } else {
+            self.open_right_panel_file(entry.relative_path.clone(), cx);
+        }
+        cx.notify();
     }
 
     fn render_right_panel_file(
@@ -3101,7 +3572,7 @@ impl Launcher {
                     .relative()
                     .border_l_1()
                     .border_color(theme.border_strong)
-                    .child(self.render_right_panel_working_tree(Some(&relative_path), cx))
+                    .child(self.render_right_panel_working_tree(Some(&relative_path), window, cx))
                     .child(self.render_panel_resize_handle(
                         "right-panel-file-tree-resize-handle",
                         PanelResizeTarget::FileTree,
@@ -3612,6 +4083,7 @@ impl Launcher {
                 }
                 match result {
                     Ok(()) => {
+                        launcher.repository_card.invalidate(&project_path);
                         if let Some(editor) =
                             launcher.right_panel_file_editors.get_mut(&relative_path)
                             && editor.read_epoch == epoch
@@ -3640,7 +4112,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
-        let toolbar = self.render_right_panel_diff_toolbar(cx);
+        let toolbar = self.render_right_panel_diff_toolbar(panel_width, cx);
         let content = match self.right_panel_diff_snapshot.clone() {
             Some(snapshot) => {
                 let tree_width = fitted_file_tree_width(
@@ -3652,7 +4124,11 @@ impl Launcher {
                     .min_h_0()
                     .min_w_0()
                     .flex()
-                    .child(self.render_right_panel_unified_diff(snapshot.clone(), cx))
+                    .child(self.render_right_panel_unified_diff(
+                        snapshot.clone(),
+                        panel_width - tree_width,
+                        cx,
+                    ))
                     .child(
                         div()
                             .w(px(tree_width))
@@ -3703,10 +4179,33 @@ impl Launcher {
             .child(self.right_panel_diff_selection_input())
     }
 
-    fn render_right_panel_diff_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_right_panel_diff_toolbar(
+        &self,
+        panel_width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::current(cx);
-        let selected = self.right_panel_diff_source;
-        let latest_turn = self.latest_review_turn_source();
+        let selected = self.right_panel_diff_target.source;
+        let latest_turn = self
+            .right_panel_diff_target
+            .supports_checkpoints()
+            .then(|| self.latest_review_turn_source())
+            .flatten();
+        let narrow = panel_width < 660.0;
+        let compact = panel_width < 410.0;
+        let mut publish = self.review_publish_controls(compact, cx);
+        let picker_width = if !narrow {
+            (panel_width * 0.35).min(320.0)
+        } else if compact {
+            (panel_width - 112.0).max(84.0)
+        } else {
+            panel_width - 204.0
+        };
+        let mut repository = self.render_review_repository_picker(
+            self.right_panel_diff_target.repository.as_deref(),
+            picker_width,
+            cx,
+        );
         let source_label = self.review_diff_source_label(selected);
         let weak = cx.entity().downgrade();
         let handle = self.menu_handle("right-panel-diff-source", cx);
@@ -3744,9 +4243,8 @@ impl Launcher {
                     let choice_weak = weak.clone();
                     items.push(
                         MenuItem::new(label, move |_, cx| {
-                            let _ = choice_weak.update(cx, |this, cx| {
-                                this.set_right_panel_diff_source(choice, cx)
-                            });
+                            let _ = choice_weak
+                                .update(cx, |this, cx| this.change_review_source(choice, cx));
                         })
                         .selected(choice == selected),
                     );
@@ -3759,9 +4257,8 @@ impl Launcher {
                     let choice_weak = weak.clone();
                     items.push(
                         MenuItem::new(label, move |_, cx| {
-                            let _ = choice_weak.update(cx, |this, cx| {
-                                this.set_right_panel_diff_source(choice, cx)
-                            });
+                            let _ = choice_weak
+                                .update(cx, |this, cx| this.change_review_source(choice, cx));
                         })
                         .selected(choice == selected),
                     );
@@ -3808,15 +4305,14 @@ impl Launcher {
                 }
             }));
 
-        div()
-            .h(px(44.0))
+        let tools = div()
+            .h(px(42.0))
             .flex_none()
-            .px(px(12.0))
+            .px(px(10.0))
             .flex()
             .items_center()
-            .gap(px(8.0))
-            .border_b_1()
-            .border_color(theme.border)
+            .gap(px(6.0))
+            .when(!narrow, |row| row.children(repository.take()))
             .child(source)
             .child(
                 div()
@@ -3836,18 +4332,42 @@ impl Launcher {
                 row.child(
                     div()
                         .text_size(tokens::font::subhead())
+                        .min_w_0()
+                        .truncate()
                         .text_color(theme.warning)
                         .child(tr!("diff.truncated")),
                 )
             })
             .child(div().flex_1())
             .child(refresh)
+            .when(!narrow, |el| el.children(publish.take()));
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .border_b_1()
+            .border_color(theme.border)
+            .when_some(repository, |el, picker| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .px(px(10.0))
+                        .pt(px(6.0))
+                        .child(picker)
+                        .child(div().flex_1())
+                        .children(publish),
+                )
+            })
+            .child(tools)
             .into_any_element()
     }
 
     fn render_right_panel_unified_diff(
         &self,
         snapshot: Arc<ReviewDiffSnapshot>,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if snapshot.files.is_empty() {
@@ -3859,7 +4379,8 @@ impl Launcher {
                 )
                 .into_any_element();
         }
-        let sticky_header = self.render_right_panel_diff_sticky_header(&snapshot, cx);
+        let labels = width >= 420.0;
+        let sticky_header = self.render_right_panel_diff_sticky_header(&snapshot, labels, cx);
         let entity = cx.entity().downgrade();
         div()
             .flex_1()
@@ -3875,7 +4396,7 @@ impl Launcher {
                             .upgrade()
                             .map(|entity| {
                                 entity.update(cx, |this, cx| {
-                                    this.render_right_panel_diff_line(index, cx)
+                                    this.render_right_panel_diff_line(index, labels, cx)
                                 })
                             })
                             .unwrap_or_else(|| div().into_any_element())
@@ -3894,6 +4415,7 @@ impl Launcher {
     fn render_right_panel_diff_sticky_header(
         &self,
         snapshot: &ReviewDiffSnapshot,
+        labels: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let scroll_top = self.right_panel_diff_list_state.logical_scroll_top();
@@ -3923,7 +4445,13 @@ impl Launcher {
                 .top(top_offset)
                 .left_0()
                 .w_full()
-                .child(self.render_right_panel_diff_file_header(header_index, file, true, cx))
+                .child(self.render_right_panel_diff_file_header(
+                    line.file_index,
+                    file,
+                    true,
+                    labels,
+                    cx,
+                ))
                 .into_any_element(),
         )
     }
@@ -3933,6 +4461,7 @@ impl Launcher {
         index: usize,
         file: &crate::review_diff::File,
         sticky: bool,
+        labels: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::current(cx);
@@ -3979,10 +4508,26 @@ impl Launcher {
                     .text_color(theme.danger)
                     .child(format!("-{}", file.deletions)),
             )
+            .children(self.review_file_controls(
+                index,
+                file,
+                if sticky {
+                    FileActionSite::Sticky
+                } else {
+                    FileActionSite::Header
+                },
+                labels,
+                cx,
+            ))
             .into_any_element()
     }
 
-    fn render_right_panel_diff_line(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_right_panel_diff_line(
+        &self,
+        index: usize,
+        labels: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(snapshot) = self.right_panel_diff_snapshot.as_ref() else {
             return div().into_any_element();
         };
@@ -3999,7 +4544,7 @@ impl Launcher {
 
         match &line.kind {
             crate::review_diff::LineKind::FileHeader => {
-                self.render_right_panel_diff_file_header(index, file, false, cx)
+                self.render_right_panel_diff_file_header(line.file_index, file, false, labels, cx)
             }
             crate::review_diff::LineKind::Gap(gap) => {
                 let expandable = gap.is_expandable();
@@ -4452,8 +4997,8 @@ impl Launcher {
                             .h(px(26.0))
                             .flex_1()
                             .min_w_0()
-                            .pl(px(23.0 + depth as f32 * 14.0))
-                            .pr(px(7.0))
+                            .pl(px(23.0 + depth.min(4) as f32 * 14.0))
+                            .pr(px(3.0))
                             .rounded(tokens::radius::sm())
                             .flex()
                             .items_center()
@@ -4498,6 +5043,13 @@ impl Launcher {
                                     .text_color(status_color)
                                     .child(status),
                             )
+                            .children(self.review_file_controls(
+                                file_index,
+                                file,
+                                FileActionSite::Tree,
+                                false,
+                                cx,
+                            ))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let focus =
                                     this.transcript_control_focus("right-panel-diff-tree", cx);
@@ -4557,6 +5109,21 @@ impl Launcher {
         }
     }
 
+    fn publish_working_tree(&mut self, entries: Arc<Vec<WorkingTreeEntry>>) {
+        let list = &self.right_panel_files_list;
+        if list.item_count() != entries.len() {
+            let offset = list.logical_scroll_top();
+            list.reset_with_uniform_height(entries.len(), px(30.0));
+            if offset.item_ix < entries.len() {
+                list.scroll_to(offset);
+            }
+        }
+        self.right_panel_files_cursor = self
+            .right_panel_files_cursor
+            .min(entries.len().saturating_sub(1));
+        self.right_panel_working_tree = entries;
+    }
+
     /// Re-walks the project's working tree.
     ///
     /// `read_dir` plus a `stat` per entry, recursively over expanded
@@ -4568,16 +5135,17 @@ impl Launcher {
             .selected_workspace_path()
             .map(std::path::Path::to_path_buf)
         else {
-            self.right_panel_working_tree.clear();
+            self.publish_working_tree(Arc::default());
             return;
         };
         // The tree on disk moves under us, and the expanded set may just have
         // changed, so a cached listing is only good until something asks again.
         self.working_trees.invalidate(&project_path);
         match self.working_trees.read(&project_path) {
-            Query::Ready(entries) => self.right_panel_working_tree = (*entries).clone(),
+            Query::Ready(entries) => self.publish_working_tree(entries),
             Query::Pending => {}
             Query::Missing(token) => {
+                let session_id = self.state.selected_session;
                 let expanded = self.right_panel_expanded_paths.clone();
                 let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
                 cx.spawn(async move |launcher, cx| {
@@ -4614,12 +5182,13 @@ impl Launcher {
                         .await;
                     launcher
                         .update(cx, |launcher, cx| {
-                            if launcher.working_trees.fulfill(token, entries.clone())
-                                && launcher
-                                    .selected_workspace_path()
-                                    .is_some_and(|path| path == project_path)
+                            if launcher.working_trees.fulfill(token, entries)
+                                && launcher.state.selected_session == session_id
+                                && launcher.selected_workspace_path()
+                                    == Some(project_path.as_path())
+                                && let Some(entries) = launcher.working_trees.peek(&project_path)
                             {
-                                launcher.right_panel_working_tree = entries;
+                                launcher.publish_working_tree(entries);
                                 cx.notify();
                             }
                         })
@@ -4668,51 +5237,132 @@ impl Launcher {
         }
     }
 
+    /// Commands in the transcript and title bar refer to the task itself.
     pub(super) fn set_right_panel_diff_source(
         &mut self,
         source: ReviewDiffSource,
         cx: &mut Context<Self>,
     ) {
-        if self.right_panel_diff_source != source {
-            self.right_panel_diff_selection.clear();
-            self.right_panel_diff_source = source;
-            self.right_panel_diff_snapshot = None;
-            self.right_panel_diff_error = None;
-            self.right_panel_diff_selected_file = None;
-            self.right_panel_diff_expanded_paths.clear();
-            self.right_panel_diff_tree_cursor = None;
-            self.right_panel_diff_tree_rows.borrow_mut().clear();
-            self.right_panel_diff_tree_list_state.reset(0);
-            self.right_panel_diff_list_state.reset(0);
-        }
+        self.open_review(None, source, cx);
+    }
+
+    fn change_review_source(&mut self, source: ReviewDiffSource, cx: &mut Context<Self>) {
+        self.open_review(self.right_panel_diff_target.repository.clone(), source, cx);
+    }
+
+    pub(super) fn select_review_repository(&mut self, repository: PathBuf, cx: &mut Context<Self>) {
+        let source = self.right_panel_diff_target.for_repository(&repository);
+        self.open_review(Some(repository), source, cx);
+    }
+
+    pub(super) fn open_review(
+        &mut self,
+        repository: Option<PathBuf>,
+        source: ReviewDiffSource,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.review_workspace() else {
+            return;
+        };
+        let repository = repository.or_else(|| self.repository_card.default_root(&workspace));
+        self.set_review_target(ReviewTarget::new(workspace, repository, source), cx);
         self.open_right_panel_surface(RightPanelSurface::Diff, cx);
     }
 
-    /// Captures one stable Git range and turns it into render-ready rows. Git,
-    /// patch parsing, and syntax tokenization all stay off the UI thread; the
-    /// generation check prevents an old source or session from landing late.
-    fn refresh_right_panel_diff(&mut self, cx: &mut Context<Self>) {
-        let Some(session_id) = self.state.selected_session else {
-            self.right_panel_diff_selection.clear();
-            self.right_panel_diff_snapshot = None;
-            self.right_panel_diff_loading = false;
-            self.right_panel_diff_error = Some(tr!("diff.unavailable"));
-            return;
-        };
-        let Some(project_path) = self
-            .selected_workspace_path()
-            .map(std::path::Path::to_path_buf)
-        else {
-            self.right_panel_diff_selection.clear();
-            self.right_panel_diff_snapshot = None;
-            self.right_panel_diff_loading = false;
-            self.right_panel_diff_error = Some(tr!("diff.unavailable"));
-            return;
-        };
+    pub(super) fn active_review_repository(&self) -> Option<&Path> {
+        if self.active_right_panel_surface() == Some(&RightPanelSurface::Diff) {
+            self.right_panel_diff_target.repository.as_deref()
+        } else {
+            None
+        }
+    }
 
+    fn review_workspace(&self) -> Option<PathBuf> {
+        self.selected_workspace_path()
+            .or_else(|| {
+                self.selected_project()
+                    .map(|project| project.path.as_path())
+            })
+            .map(Path::to_owned)
+    }
+
+    fn set_review_target(&mut self, target: ReviewTarget, cx: &mut Context<Self>) {
+        if self.right_panel_diff_target != target {
+            self.right_panel_diff_target = target;
+            self.reset_review_content(cx);
+        }
+    }
+
+    fn reset_review_content(&mut self, cx: &mut Context<Self>) {
+        self.right_panel_diff_generation = self.right_panel_diff_generation.wrapping_add(1);
+        self.right_panel_diff_selection.clear();
+        self.right_panel_diff_snapshot = None;
+        self.right_panel_diff_error = None;
+        self.right_panel_diff_loading = false;
+        self.right_panel_diff_selected_file = None;
+        self.right_panel_diff_expanded_paths.clear();
+        self.right_panel_diff_tree_cursor = None;
+        self.right_panel_diff_tree_rows.borrow_mut().clear();
+        self.right_panel_diff_tree_list_state.reset(0);
+        self.right_panel_diff_list_state.reset(0);
+        self.right_panel_diff_filter
+            .update(cx, |input, cx| input.clear(cx));
+    }
+
+    /// A plain directory can contain multiple checkouts but has no diff of
+    /// its own. Resume an initial review once shared discovery has finished.
+    pub(super) fn review_repositories_ready(&mut self, workspace: &Path, cx: &mut Context<Self>) {
+        if !matches!(
+            self.active_right_panel_surface(),
+            Some(RightPanelSurface::Diff)
+        ) || matches!(
+            self.right_panel_diff_target.source,
+            ReviewDiffSource::LastTurn { .. }
+        ) {
+            return;
+        }
+        if self.right_panel_diff_target.workspace != workspace
+            || self.right_panel_diff_target.repository.is_none()
+        {
+            self.refresh_right_panel_diff(cx);
+        } else if let Some(root) = &self.right_panel_diff_target.repository
+            && self.repository_card.repository_missing(workspace, root)
+        {
+            self.reset_review_content(cx);
+            self.right_panel_diff_error = Some(tr!("repositories.unavailable"));
+        }
+    }
+
+    /// Never apply a reply to a different worktree, repository, source or task.
+    fn refresh_right_panel_diff(&mut self, cx: &mut Context<Self>) {
+        let Some(project_path) = self.review_workspace() else {
+            self.reset_review_content(cx);
+            self.right_panel_diff_error = Some(tr!("diff.unavailable"));
+            return;
+        };
+        let session_id = self.state.selected_session;
+        let mut target = self.right_panel_diff_target.clone();
+        if target.workspace != project_path {
+            target = ReviewTarget::new(project_path.clone(), None, ReviewDiffSource::Uncommitted);
+        }
+        if target.repository.is_none()
+            && !matches!(target.source, ReviewDiffSource::LastTurn { .. })
+            && self.selected_project().is_some_and(|p| !p.is_projectless())
+        {
+            self.request_repository_snapshot(&project_path, cx);
+            if !self.repository_card.has_snapshot(&project_path) {
+                self.set_review_target(target, cx);
+                self.right_panel_diff_loading = true;
+                cx.notify();
+                return;
+            }
+            target.repository = self.repository_card.default_root(&project_path);
+        }
+        self.set_review_target(target.clone(), cx);
         self.right_panel_diff_generation = self.right_panel_diff_generation.wrapping_add(1);
         let generation = self.right_panel_diff_generation;
-        let source = self.right_panel_diff_source;
+        let source = target.source;
+        let repository = target.repository.clone();
         let had_snapshot = self.right_panel_diff_snapshot.is_some();
         let previous_directories = self
             .right_panel_diff_snapshot
@@ -4720,12 +5370,6 @@ impl Launcher {
             .map_or_else(HashSet::new, |snapshot| {
                 review_diff_directory_paths(&snapshot.files)
             });
-        let selected_path = self.right_panel_diff_selected_file.and_then(|index| {
-            self.right_panel_diff_snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.files.get(index))
-                .map(|file| file.path.clone())
-        });
         self.right_panel_diff_loading = true;
         self.right_panel_diff_error = None;
         cx.notify();
@@ -4740,16 +5384,12 @@ impl Launcher {
                         match workspace.request(
                             launcher_client::WorkspaceOperation::CollectReviewDiff {
                                 cwd: project_path,
+                                repository,
                                 source: crate::review_diff::wire_source(source),
                             },
                         )? {
                             launcher_client::WorkspaceResult::ReviewDiff { data } => {
-                                Ok(crate::review_diff::parse_collected(
-                                    source,
-                                    &data.numstat,
-                                    &data.patch,
-                                    data.complete_context,
-                                ))
+                                Ok(crate::review_diff::parse_collected(source, &data))
                             }
                             _ => anyhow::bail!("the daemon returned an invalid diff response"),
                         }
@@ -4758,12 +5398,10 @@ impl Launcher {
                 .await;
             launcher
                 .update(cx, |launcher, cx| {
-                    let still_current = launcher.state.selected_session == Some(session_id)
+                    let still_current = launcher.state.selected_session == session_id
                         && launcher.right_panel_diff_generation == generation
-                        && launcher.right_panel_diff_source == source
-                        && launcher
-                            .selected_workspace_path()
-                            .is_some_and(|path| path == project_path);
+                        && launcher.right_panel_diff_target == target
+                        && launcher.review_workspace().as_ref() == Some(&project_path);
                     if !still_current {
                         return;
                     }
@@ -4783,17 +5421,35 @@ impl Launcher {
                             } else {
                                 launcher.right_panel_diff_expanded_paths = directories;
                             }
-                            launcher.right_panel_diff_selected_file = selected_path
-                                .as_deref()
-                                .and_then(|path| {
-                                    snapshot.files.iter().position(|file| file.path == path)
+                            let old = launcher.right_panel_diff_snapshot.as_deref();
+                            let top = launcher.right_panel_diff_list_state.logical_scroll_top();
+                            let tree_top = launcher
+                                .right_panel_diff_tree_list_state
+                                .logical_scroll_top();
+                            let anchor = old.and_then(|old| snapshot.remap_line(old, top.item_ix));
+                            launcher.right_panel_diff_selected_file = old
+                                .and_then(|old| {
+                                    snapshot
+                                        .remap_file(old, launcher.right_panel_diff_selected_file?)
                                 })
                                 .or_else(|| (!snapshot.files.is_empty()).then_some(0));
                             let line_count = snapshot.lines.len();
                             launcher.right_panel_diff_snapshot = Some(Arc::new(snapshot));
                             launcher.right_panel_diff_error = None;
                             launcher.right_panel_diff_list_state.reset(line_count);
+                            if let Some(item_ix) = anchor {
+                                launcher
+                                    .right_panel_diff_list_state
+                                    .scroll_to(ListOffset { item_ix, ..top });
+                            }
                             launcher.sync_right_panel_diff_tree_rows(cx);
+                            let tree = &launcher.right_panel_diff_tree_list_state;
+                            if had_snapshot && tree.item_count() > 0 {
+                                tree.scroll_to(ListOffset {
+                                    item_ix: tree_top.item_ix.min(tree.item_count() - 1),
+                                    ..tree_top
+                                });
+                            }
                         }
                         Err(error) => {
                             let message = error.to_string();

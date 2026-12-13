@@ -814,6 +814,7 @@ impl Launcher {
                         let branch = match workspace.request(
                             launcher_client::WorkspaceOperation::InspectBranches {
                                 cwd: path.clone(),
+                                recursive: None,
                             },
                         ) {
                             Ok(launcher_client::WorkspaceResult::Branches {
@@ -1905,9 +1906,15 @@ impl Launcher {
 
     // ── Empty states ───────────────────────────────────────────────────────
 
-    pub(super) fn render_empty_state(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_empty_state(
+        &self,
+        width: f32,
+        repositories: Option<AnyElement>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = Theme::current(cx);
-        if self.selected_project().is_none() {
+        let Some(project) = self.selected_project() else {
             return div()
                 .flex_1()
                 .flex()
@@ -2011,54 +2018,71 @@ impl Launcher {
                                 })),
                         ),
                 );
-        }
-        let projectless_selected = self.selected_project().is_some_and(Project::is_projectless);
-        let project_name = self
-            .selected_project()
-            .map(|project| {
-                if project.is_projectless() {
-                    tr!("project.without_a_project")
-                } else {
-                    project.display_name()
-                }
-            })
-            .unwrap_or_else(|| tr!("project.your_project"));
-        let handle = self.project_picker_handle(ProjectPickerSite::EmptyState, cx);
-        let project_selector = self.render_project_picker(
-            ProjectNameSelector::new("empty-state-project", project_name)
-                .selected(handle.is_open()),
-            &handle,
-            ProjectPickerSite::EmptyState,
-            cx,
-        );
+        };
+
+        let headline = div()
+            .mt(px(14.0))
+            .min_h(sp(tokens::size::CONTROL_LG))
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(tokens::font::page_title())
+            .line_height(tokens::font::page_title_line())
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.text);
+        let headline = if project.is_projectless() {
+            headline.child(tr_cow!("onboarding.what_should_we_build"))
+        } else {
+            let site = ProjectPickerSite::EmptyState;
+            let handle = self.project_picker_handle(site, cx);
+            let clear = icon_button("clear-empty-state-project", "icons/x.svg", theme)
+                .track_focus(&self.onboarding_projectless_focus)
+                .tooltip(Tooltip::text(tr!("project.no_project")))
+                .on_activation(cx, |this, window, cx| {
+                    window.focus(&this.composer_focus(cx), cx);
+                    this.create_projectless_session_from_composer(cx);
+                });
+            let pill = crate::ui::project_pill(
+                project.name.clone().into(),
+                &handle,
+                &theme,
+                clear,
+                |trigger| self.render_project_picker(trigger, &handle, site, cx),
+            );
+            // Keep the complete localized question together when the two
+            // side panels or a larger UI font leave little room for a name.
+            if px(width) < sp(380.0).to_pixels(window.rem_size()) {
+                headline
+                    .flex_col()
+                    .gap(tokens::space::sm())
+                    .child(tr_cow!("onboarding.what_should_we_build"))
+                    .child(pill)
+            } else {
+                headline
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(tr_cow!("onboarding.what_should_we_build_in")),
+                    )
+                    .child(pill)
+                    .child(div().flex_none().child(tr_cow!("onboarding.question_mark")))
+            }
+        };
+
         div()
             .flex_1()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .px_8()
+            .px(tokens::space::lg())
+            .min_h_0()
+            .overflow_hidden()
             .pb(px(52.0))
             .child(icon("icons/sparkle.svg", 20.0, theme.accent))
-            .child(
-                div()
-                    .mt(px(14.0))
-                    .flex()
-                    .items_baseline()
-                    .text_size(tokens::font::page_title())
-                    .line_height(tokens::font::page_title_line())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text)
-                    .when(projectless_selected, |element| {
-                        element.child(tr_cow!("onboarding.what_should_we_build"))
-                    })
-                    .when(!projectless_selected, |element| {
-                        element
-                            .child(tr_cow!("onboarding.what_should_we_build_in"))
-                            .child(project_selector)
-                            .child(tr_cow!("onboarding.question_mark"))
-                    }),
-            )
+            .child(headline)
+            .children(repositories)
     }
 }
 

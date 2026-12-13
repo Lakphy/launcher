@@ -6,6 +6,7 @@ use std::time::Instant;
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum Key {
     Branches(PathBuf),
+    Repositories(PathBuf),
     Files(PathBuf, usize),
     Commands(PathBuf, ProviderKind, Option<String>),
     Probe {
@@ -31,7 +32,13 @@ impl Key {
                 version: *probe_version,
             }),
             Command::Workspace { operation } => match operation {
-                WorkspaceOperation::InspectBranches { cwd } => Some(Self::Branches(cwd.clone())),
+                WorkspaceOperation::InspectBranches { cwd, recursive } => {
+                    Some(if recursive.unwrap_or(false) {
+                        Self::Repositories(cwd.clone())
+                    } else {
+                        Self::Branches(cwd.clone())
+                    })
+                }
                 WorkspaceOperation::ListProjectFiles { root, cap } => {
                     Some(Self::Files(root.clone(), *cap))
                 }
@@ -74,6 +81,12 @@ impl Discovery {
                     operation: WorkspaceOperation::CheckoutBranch { .. }
                         | WorkspaceOperation::WriteTextFile { .. }
                         | WorkspaceOperation::Commit { .. }
+                        | WorkspaceOperation::Push { .. }
+                        | WorkspaceOperation::SetReviewFileStaged { .. }
+                        | WorkspaceOperation::ReviewCommit { .. }
+                        | WorkspaceOperation::ReviewPush { .. }
+                        | WorkspaceOperation::Fetch { .. }
+                        | WorkspaceOperation::Pull { .. }
                         | WorkspaceOperation::RestoreRef { .. }
                         | WorkspaceOperation::CreateWorktree { .. }
                 } | Command::UpdateProviderClient { .. }
@@ -120,7 +133,7 @@ impl Discovery {
             }
             Key::Commands(_, provider, _) => event.provider = Some(provider.id()),
             Key::Files(_, cap) => event.count = Some(*cap),
-            Key::Branches(_) => {}
+            Key::Branches(_) | Key::Repositories(_) => {}
         }
         let started = Instant::now();
         let mut leader = false;

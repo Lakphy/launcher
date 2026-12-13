@@ -1,6 +1,6 @@
 use super::*;
 
-fn should_render_empty_state(session: Option<&AgentSession>) -> bool {
+pub(super) fn should_render_empty_state(session: Option<&AgentSession>) -> bool {
     // Turns count as content even before any message exists: a
     // provider-initiated turn (Codex goal continuation) reasons for a while
     // before its first text delta, and the transcript's working indicator —
@@ -279,7 +279,15 @@ impl Launcher {
             .flex()
             .flex_col()
             .child(if empty {
-                self.render_empty_state(cx).into_any_element()
+                let width = self.chat_viewport_width(window);
+                let repositories = self.render_repository_card(
+                    repository_card::CardSite::Greeting,
+                    width - 2.0 * tokens::space::LG,
+                    window,
+                    cx,
+                );
+                self.render_empty_state(width, repositories, window, cx)
+                    .into_any_element()
             } else {
                 self.transcript_pane
                     .clone()

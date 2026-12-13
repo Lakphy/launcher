@@ -1,0 +1,923 @@
+//! Shared by the new-task greeting and the workspace pane. Only one
+//! location owns the card at a time, including its list and keyboard focus.
+
+use super::*;
+use launcher_client::git::{RepoStatus, Repository};
+use launcher_client::{WorkspaceOperation, WorkspaceResult};
+
+mod actions;
+mod picker;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) enum CardSite {
+    Greeting,
+    Overview,
+    Tool,
+}
+
+impl CardSite {
+    pub(super) fn right_panel(
+        session: Option<&AgentSession>,
+        visible: bool,
+        overview: bool,
+    ) -> Option<Self> {
+        if !visible || !session?.detail_loaded || super::render::should_render_empty_state(session)
+        {
+            return None;
+        }
+        Some(if overview { Self::Overview } else { Self::Tool })
+    }
+
+    fn visible_rows(self, height: f32, count: usize) -> usize {
+        // Reserve space for the composer, quick actions, or active tool.
+        let (reserve, limit) = match self {
+            Self::Greeting => (356.0, 4),
+            Self::Overview => (444.0, 4),
+            Self::Tool => (330.0, 2),
+        };
+        (((height - reserve) / 62.0) as usize)
+            .clamp(1, limit)
+            .min(count)
+    }
+}
+
+pub(super) struct RepositoryCard {
+    pub(super) activity_refresh: Option<gpui::Task<()>>,
+    disclosure: FocusHandle,
+    operations: HashMap<PathBuf, actions::Operation>,
+    picker: picker::RepositoryPicker,
+    queries: QueryCache<PathBuf, Snapshot>,
+    visible: Option<(PathBuf, Arc<Snapshot>)>,
+    list: ListState,
+    row_height: Pixels,
+    scrollbar: Rc<ScrollbarState>,
+    focus: FocusHandle,
+    refresh: FocusHandle,
+}
+
+impl RepositoryCard {
+    pub(super) fn new(cx: &mut Context<Launcher>) -> Self {
+        Self {
+            activity_refresh: None,
+            disclosure: cx.focus_handle(),
+            operations: HashMap::new(),
+            picker: picker::RepositoryPicker::new(cx),
+            queries: QueryCache::new(MAX_CACHED_WORKSPACES),
+            visible: None,
+            list: ListState::new(0, ListAlignment::Top, px(72.0)),
+            row_height: px(0.0),
+            scrollbar: ScrollbarState::new(),
+            focus: cx.focus_handle(),
+            refresh: cx.focus_handle(),
+        }
+    }
+
+    fn snapshot(&self, workspace: &Path) -> Option<&Arc<Snapshot>> {
+        self.visible
+            .as_ref()
+            .filter(|(path, _)| path == workspace)
+            .map(|(_, snapshot)| snapshot)
+    }
+
+    pub(super) fn has_snapshot(&self, workspace: &Path) -> bool {
+        self.snapshot(workspace).is_some()
+    }
+
+    pub(super) fn review_checkout<'a>(
+        &'a self,
+        workspace: &Path,
+        selected: Option<&Path>,
+    ) -> Option<(&'a Path, &'a str)> {
+        let snapshot = self.snapshot(workspace)?;
+        let row = match selected {
+            Some(root) => snapshot.rows.get(snapshot.index_of(root)?)?,
+            // Historical reviews are scoped to the task. A container folder
+            // with no checkout of its own must never publish its first child.
+            None => snapshot
+                .rows
+                .first()
+                .filter(|row| workspace.starts_with(&row.root))?,
+        };
+        Some((row.root.as_path(), row.label.as_ref()))
+    }
+
+    pub(super) fn default_root(&self, workspace: &Path) -> Option<PathBuf> {
+        self.snapshot(workspace)?
+            .preferred()
+            .map(|row| row.root.clone())
+    }
+
+    pub(super) fn repository_missing(&self, workspace: &Path, root: &Path) -> bool {
+        self.snapshot(workspace)
+            .is_some_and(|snapshot| !snapshot.incomplete && snapshot.index_of(root).is_none())
+    }
+
+    pub(super) fn is_loading(&self, path: &PathBuf) -> bool {
+        self.queries.is_loading(path)
+    }
+
+    pub(super) fn invalidate(&mut self, path: &PathBuf) {
+        self.activity_refresh = None;
+        self.queries.invalidate(path);
+    }
+}
+
+#[derive(Default)]
+struct Snapshot {
+    rows: Vec<Row>,
+    incomplete: bool,
+}
+
+struct Row {
+    root: PathBuf,
+    path: SharedString,
+    label: SharedString,
+    name: SharedString,
+    depth: usize,
+    continuations: u8,
+    status: Option<RepoStatus>,
+}
+
+impl Snapshot {
+    fn index_of(&self, root: &Path) -> Option<usize> {
+        self.rows
+            .binary_search_by(|row| row.root.as_path().cmp(root))
+            .ok()
+    }
+
+    fn preferred(&self) -> Option<&Row> {
+        self.rows
+            .iter()
+            .find(|row| row.depth == 0 || row.status.is_some())
+            .or_else(|| self.rows.first())
+    }
+
+    fn load(workspace: launcher_client::WorkspaceClient, cwd: PathBuf) -> Self {
+        match workspace.request(WorkspaceOperation::InspectBranches {
+            cwd: cwd.clone(),
+            recursive: Some(true),
+        }) {
+            Ok(WorkspaceResult::Repositories {
+                entries,
+                incomplete,
+            }) => Self {
+                rows: tree_rows(&cwd, entries),
+                incomplete,
+            },
+            // A daemon predating recursive branch inspection still serves
+            // the regular picker. Leave the optional overview out in that case.
+            Ok(WorkspaceResult::Branches { .. }) => Self::default(),
+            _ => Self {
+                rows: vec![],
+                incomplete: true,
+            },
+        }
+    }
+}
+
+/// Parent-first path order lets us compact intermediate folders into a
+/// relative path, while preserving separate rows for actual nested checkouts.
+fn tree_rows(cwd: &Path, entries: Vec<Repository>) -> Vec<Row> {
+    let folder_root = entries
+        .first()
+        .is_some_and(|repo| !cwd.starts_with(&repo.root));
+    let mut ancestors = Vec::<PathBuf>::new();
+    let mut rows = Vec::with_capacity(entries.len());
+    for Repository { root, status } in entries {
+        while ancestors
+            .last()
+            .is_some_and(|parent| !root.starts_with(parent))
+        {
+            ancestors.pop();
+        }
+        let parent = ancestors.last().map_or(cwd, PathBuf::as_path);
+        let name = root
+            .strip_prefix(parent)
+            .ok()
+            .filter(|relative| !relative.as_os_str().is_empty())
+            .map(Path::as_os_str)
+            .or_else(|| root.file_name())
+            .unwrap_or(root.as_os_str());
+        let label = root
+            .strip_prefix(cwd)
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::as_os_str)
+            .unwrap_or(name);
+        rows.push(Row {
+            root: root.clone(),
+            label: label.to_string_lossy().into_owned().into(),
+            path: root.to_string_lossy().into_owned().into(),
+            name: name.to_string_lossy().into_owned().into(),
+            depth: ancestors.len() + usize::from(folder_root),
+            continuations: 0,
+            status,
+        });
+        ancestors.push(root);
+    }
+    // The visible guides show which ancestors still have following
+    // siblings. Three levels leave room for names even in a narrow panel.
+    let mut guides = 0;
+    for row in rows.iter_mut().rev() {
+        let depth = row.depth.min(3);
+        guides &= (1 << depth) - 1;
+        row.continuations = guides;
+        if depth > 0 {
+            guides |= 1 << (depth - 1);
+        }
+    }
+    rows
+}
+
+impl Launcher {
+    /// Revealing details after using a terminal should pick up changes that
+    /// didn't produce an agent activity. Don't restart an in-flight scan.
+    pub(super) fn refresh_revealed_repositories(&mut self) {
+        if let Some(path) = self.selected_workspace_path().map(Path::to_owned)
+            && !self.repository_card.is_loading(&path)
+        {
+            self.branch_snapshots.invalidate(&path);
+            self.repository_card.invalidate(&path);
+        }
+    }
+
+    fn show_repository_snapshot(&mut self, path: &Path, snapshot: Arc<Snapshot>) {
+        let card = &mut self.repository_card;
+        match card.snapshot(path) {
+            Some(current) if Arc::ptr_eq(current, &snapshot) => return,
+            None => card.list.scroll_to(ListOffset::default()),
+            _ => {}
+        }
+        card.visible = Some((path.to_owned(), snapshot));
+    }
+
+    /// Review and the card share a single in-flight discovery per workspace.
+    pub(super) fn request_repository_snapshot(
+        &mut self,
+        path: &PathBuf,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let query = self.repository_card.queries.read(path);
+        let refreshing = !matches!(query, Query::Ready(_));
+        match query {
+            Query::Missing(token) => {
+                let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
+                let path = path.clone();
+                let cwd = path.clone();
+                cx.spawn(async move |launcher, cx| {
+                    let snapshot = cx
+                        .background_executor()
+                        .spawn(async move { Snapshot::load(workspace, cwd) })
+                        .await;
+                    let _ = launcher.update(cx, |this, cx| {
+                        if this.repository_card.queries.fulfill(token, snapshot)
+                            && this
+                                .selected_workspace_path()
+                                .or_else(|| this.selected_project().map(|p| p.path.as_path()))
+                                == Some(path.as_path())
+                        {
+                            if let Some(result) = this.repository_card.queries.peek(&path) {
+                                this.show_repository_snapshot(&path, result);
+                                this.review_repositories_ready(&path, cx);
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            Query::Ready(snapshot) => self.show_repository_snapshot(path, snapshot),
+            Query::Pending => {}
+        }
+        refreshing
+    }
+
+    pub(super) fn render_repository_card(
+        &mut self,
+        site: CardSite,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let project = self.selected_project().filter(|p| !p.is_projectless())?;
+        let path = self
+            .selected_workspace_path()
+            .unwrap_or(&project.path)
+            .to_owned();
+        let refreshing = self.request_repository_snapshot(&path, cx);
+        // Keep the previous results while refreshing, but never reuse another
+        // workspace's tree (including when switching to a projectless draft).
+        let card = &self.repository_card;
+        let snapshot = card.snapshot(&path)?.clone();
+        let count = snapshot.rows.len();
+        if count == 0 && !snapshot.incomplete {
+            return None;
+        }
+
+        let theme = Theme::current(cx);
+        let rem = window.rem_size();
+        let compact = px(width) < sp(394.0).to_pixels(rem);
+        let tool = site == CardSite::Tool;
+        let collapsed = tool && !self.right_panel_repositories_expanded;
+        let single = count == 1
+            && !snapshot.incomplete
+            && snapshot.rows[0].path.as_ref() == path.to_string_lossy().as_ref()
+            && snapshot.rows[0].status.is_some();
+        let refresh_path = path.clone();
+        let refresh = icon_button("refresh-repositories", "icons/rotate-cw.svg", theme)
+            .track_focus(&card.refresh)
+            .tab_index(0)
+            .tab_stop(true)
+            .flex_none()
+            .tooltip(Tooltip::text(tr!("repositories.refresh")))
+            .when(refreshing, |el| el.opacity(0.45))
+            .on_activation(cx, move |this, _, cx| {
+                if !refreshing {
+                    // The title bar and footer share a separate branch query.
+                    this.branch_snapshots.invalidate(&refresh_path);
+                    this.repository_card.invalidate(&refresh_path);
+                    cx.notify();
+                }
+            });
+        let heading = div()
+            .id("repository-heading")
+            .flex()
+            .items_center()
+            .flex_none()
+            .w_full()
+            .h(sp(36.0))
+            .pl(if tool {
+                px(6.0)
+            } else {
+                sp(14.0).to_pixels(rem)
+            })
+            .pr(px(6.0))
+            .gap(sp(6.0))
+            .bg(theme.overlay)
+            .rounded_t(px(tokens::radius::concentric(
+                if tool {
+                    tokens::radius::LG
+                } else {
+                    tokens::radius::MD
+                },
+                1.0,
+            )))
+            .border_b_1()
+            .border_color(theme.border)
+            .when(tool, |heading| {
+                let glyph = if collapsed {
+                    "icons/chevron-right.svg"
+                } else {
+                    "icons/chevron-down.svg"
+                };
+                let label = if collapsed {
+                    tr!("right_panel.show_repositories")
+                } else {
+                    tr!("right_panel.hide_repositories")
+                };
+                heading
+                    .track_focus(&card.disclosure)
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .hover(|el| el.bg(theme.overlay_strong))
+                    .focus_visible(|el| el.border_color(theme.accent).bg(theme.overlay_strong))
+                    .child(
+                        div()
+                            .id("repository-disclosure")
+                            .flex_none()
+                            .size(tokens::size::control_sm())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(Tooltip::text(label))
+                            .child(icon(glyph, tokens::size::ICON_SM, theme.text_secondary)),
+                    )
+                    // The refresh control handles its own activation and stops
+                    // propagation. The rest of the strip is one large target.
+                    .on_activation(cx, |this, _, cx| {
+                        this.right_panel_repositories_expanded =
+                            !this.right_panel_repositories_expanded;
+                        if this.right_panel_repositories_expanded {
+                            this.refresh_revealed_repositories();
+                        }
+                        cx.notify();
+                    })
+            });
+        let mut container = div()
+            .w_full()
+            .when(site == CardSite::Greeting, |el| {
+                el.mt(sp(20.0))
+                    .max_w(sp(if single { 412.0 } else { 468.0 }))
+            })
+            .when(site != CardSite::Greeting, |el| el.flex_none())
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .when(tool, |el| {
+                el.rounded_t(px(tokens::radius::concentric(tokens::radius::LG, 1.0)))
+            })
+            .when(!tool, |el| {
+                el.rounded(tokens::radius::md())
+                    .border_1()
+                    .border_color(theme.border_strong)
+            })
+            .when(tool && !collapsed, |el| {
+                el.border_b_1().border_color(theme.border)
+            })
+            .bg(theme.surface)
+            .text_size(tokens::font::subhead())
+            .line_height(tokens::font::subhead_line())
+            .text_color(theme.text_secondary);
+
+        if single {
+            let row = &snapshot.rows[0];
+            let status = row.status.as_ref().unwrap();
+            let controls = self.repository_controls(row, status, 0, compact, theme, cx);
+            container = container
+                .child(
+                    heading
+                        .child(branch_label(status, !compact, theme))
+                        .child(controls.remote)
+                        .child(refresh),
+                )
+                .when(!collapsed, |el| {
+                    el.child(div().px(sp(14.0)).py(sp(11.0)).child(metrics(
+                        status,
+                        compact,
+                        0.0,
+                        controls.reviews,
+                        theme,
+                    )))
+                });
+        } else {
+            container =
+                container.child(
+                    heading
+                        .child(icon(
+                            "icons/git-commit-horizontal.svg",
+                            15.0,
+                            theme.text_secondary,
+                        ))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(tr_cow!("repositories.title")),
+                        )
+                        .when(count > 0, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .min_w(sp(18.0))
+                                    .h(sp(18.0))
+                                    .px(sp(5.0))
+                                    .bg(theme.overlay_strong)
+                                    .text_color(theme.text_secondary)
+                                    .text_size(tokens::font::caption())
+                                    .child(count.to_string()),
+                            )
+                        })
+                        .child(div().flex_1())
+                        .when(collapsed && !snapshot.incomplete, |el| {
+                            let root = self
+                                .active_review_repository()
+                                .and_then(|path| snapshot.index_of(path))
+                                .and_then(|i| snapshot.rows.get(i))
+                                .or_else(|| snapshot.rows.first().filter(|row| row.depth == 0));
+                            el.when_some(root.and_then(|row| row.status.as_ref()), |el, status| {
+                                el.child(icon("icons/git-branch.svg", 13.0, theme.text_tertiary))
+                                    .child(div().min_w_0().truncate().child(status.branch.clone()))
+                            })
+                        })
+                        .when(snapshot.incomplete, |el| {
+                            el.child(div().truncate().text_color(theme.warning).child(
+                                if count == 0 {
+                                    tr_cow!("repositories.failed")
+                                } else {
+                                    tr_cow!("repositories.partial")
+                                },
+                            ))
+                        })
+                        .child(refresh),
+                );
+            if count > 0 && !collapsed {
+                let card = &mut self.repository_card;
+                let row_height = sp(62.0).to_pixels(rem).ceil();
+                if card.list.item_count() != count || card.row_height != row_height {
+                    card.list.reset_with_uniform_height(count, row_height);
+                    card.row_height = row_height;
+                }
+                let visible = site.visible_rows(
+                    f32::from(window.viewport_size().height) / f32::from(sp(1.0).to_pixels(rem)),
+                    count,
+                );
+                let list_state = card.list.clone();
+                let data = snapshot.clone();
+                let launcher = cx.entity().downgrade();
+                let height = row_height * visible as f32;
+                let rows = div()
+                    .id("repository-tree")
+                    .relative()
+                    .w_full()
+                    .min_h_0()
+                    .h(height)
+                    .rounded_b(tokens::radius::md())
+                    .when(count > visible && site == CardSite::Overview, |el| {
+                        el.on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    })
+                    .when(count > 1, |el| {
+                        el.track_focus(&card.focus)
+                            .tab_index(0)
+                            .tab_stop(true)
+                            .focus_visible(|style| style.bg(theme.overlay))
+                            .on_key_down(cx.listener(
+                                move |this, event: &KeyDownEvent, window, cx| {
+                                    let list = &this.repository_card.list;
+                                    if event.keystroke.modifiers.modified() {
+                                        return;
+                                    }
+                                    match event.keystroke.key.as_str() {
+                                        "up" => list.scroll_by(-row_height),
+                                        "down" => list.scroll_by(row_height),
+                                        "pageup" => list.scroll_by(-height),
+                                        "pagedown" => list.scroll_by(height),
+                                        "home" => list.scroll_to(ListOffset::default()),
+                                        "end" => list.scroll_to_end(),
+                                        "escape" => window.focus(&this.composer_focus(cx), cx),
+                                        _ => return,
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                },
+                            ))
+                    })
+                    .child(
+                        list(list_state.clone(), move |index, _, cx| {
+                            let Some(row) = data.rows.get(index) else {
+                                return div().into_any_element();
+                            };
+                            let controls = row.status.as_ref().and_then(|status| {
+                                launcher
+                                    .update(cx, |this, cx| {
+                                        this.repository_controls(
+                                            row, status, index, compact, theme, cx,
+                                        )
+                                    })
+                                    .ok()
+                            });
+                            repository_row(row, index, row_height, compact, controls, theme)
+                        })
+                        .size_full(),
+                    )
+                    .when(count > 1, |el| {
+                        el.child(scrollbar::edge_fade(
+                            list_state.clone(),
+                            scrollbar::FadeEdge::Bottom,
+                            theme.surface,
+                        ))
+                        .child(scrollbar::vertical(&list_state, &card.scrollbar))
+                    });
+                container = container.child(rows);
+            }
+        }
+        Some(container.into_any_element())
+    }
+}
+
+fn branch_label(status: &RepoStatus, show_upstream: bool, theme: Theme) -> Stateful<Div> {
+    let label = match &status.upstream {
+        Some(upstream) => format!("{} → {upstream}", status.branch),
+        None => status.branch.clone(),
+    };
+    div()
+        .id("repository-branch")
+        .tooltip(Tooltip::text(label))
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap(sp(5.0))
+        .child(icon("icons/git-branch.svg", 14.0, theme.text_tertiary))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(theme.text)
+                .font_weight(FontWeight::MEDIUM)
+                .child(status.branch.clone()),
+        )
+        .when_some(
+            status.upstream.as_ref().filter(|_| show_upstream),
+            |el, upstream| {
+                el.child(icon("icons/arrow-right.svg", 12.0, theme.text_ghost))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.text_tertiary)
+                            .child(upstream.clone()),
+                    )
+            },
+        )
+}
+
+fn repository_row(
+    row: &Row,
+    index: usize,
+    height: Pixels,
+    compact: bool,
+    controls: Option<actions::RowControls>,
+    theme: Theme,
+) -> AnyElement {
+    let step = if compact { 9.0 } else { 14.0 };
+    let depth = row.depth.min(3);
+    let indent = step * depth as f32;
+    let mut body = div()
+        .id(("repository", index))
+        .relative()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .w_full()
+        .h(height)
+        .px(sp(14.0))
+        .gap(sp(3.0))
+        .when(index > 0, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(sp(14.0 + indent))
+                    .right(sp(14.0))
+                    .h(px(1.0))
+                    .bg(theme.border),
+            )
+        });
+
+    for level in 0..depth {
+        let x = sp(15.0 + step * level as f32);
+        if row.continuations & (1 << level) != 0 {
+            body = body.child(
+                div()
+                    .absolute()
+                    .left(x)
+                    .top_0()
+                    .bottom_0()
+                    .w(px(1.0))
+                    .bg(theme.border_strong),
+            );
+        }
+        if level + 1 == depth {
+            body = body.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(x)
+                    .h(sp(20.0))
+                    .w(sp(step - 4.0))
+                    .border_l_1()
+                    .border_b_1()
+                    .rounded_bl(tokens::radius::xs())
+                    .border_color(theme.border_strong),
+            );
+        }
+    }
+    let name = div()
+        .id(("repository-name", index))
+        .flex()
+        .items_center()
+        .gap(sp(6.0))
+        .min_w_0()
+        .w(gpui::relative(if compact { 0.43 } else { 0.39 }))
+        .pl(sp(indent))
+        .text_color(theme.text)
+        .font_weight(FontWeight::SEMIBOLD)
+        .tooltip(Tooltip::text(row.path.clone()))
+        .child(icon("icons/folder.svg", 14.0, theme.text_tertiary))
+        .child(div().min_w_0().truncate().child(row.name.clone()));
+    let line = div()
+        .flex()
+        .w_full()
+        .items_center()
+        .gap(sp(if compact { 3.0 } else { 6.0 }))
+        .child(name);
+    if let (Some(status), Some(controls)) = (&row.status, controls) {
+        body = body
+            .child(
+                line.child(branch_label(status, !compact, theme).justify_end())
+                    .child(controls.remote),
+            )
+            .child(metrics(status, compact, indent, controls.reviews, theme));
+    } else {
+        body = body.child(line).child(
+            div()
+                .text_color(theme.warning)
+                .child(tr_cow!("repositories.failed")),
+        );
+    }
+    body.into_any_element()
+}
+
+/// The left group is measured in commits; the right group is measured in
+/// files. The latter deliberately counts partial staging in both columns.
+fn metrics(status: &RepoStatus, compact: bool, indent: f32, reviews: Div, theme: Theme) -> Div {
+    let metric = |glyph: &'static str, label: SharedString, value: usize, ink: Hsla| {
+        let color = if value == 0 { theme.text_tertiary } else { ink };
+        div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap(sp(4.0))
+            .when(!glyph.is_empty(), |el| el.child(icon(glyph, 13.0, color)))
+            .when(!label.is_empty(), |el| {
+                el.child(div().truncate().min_w_0().child(label))
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(color)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(value.to_string()),
+            )
+    };
+    // Keep the divider and file counts in the same columns at every depth.
+    let gutter = sp(if compact { 7.0 } else { 17.0 });
+    let mut commits = div()
+        .id("upstream-commits")
+        .min_w_0()
+        .w(gpui::relative(if compact { 0.37 } else { 0.46 }))
+        .pl(sp(indent))
+        .pr(gutter)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(sp(4.0));
+    if let (Some(upstream), Some((ahead, behind))) = (&status.upstream, status.divergence) {
+        commits = commits
+            .tooltip(Tooltip::text(tr!(
+                "repositories.comparison",
+                upstream = upstream,
+                ahead = ahead,
+                behind = behind
+            )))
+            .child(metric(
+                "icons/arrow-up.svg",
+                if compact {
+                    "".into()
+                } else {
+                    tr!("repositories.ahead").into()
+                },
+                ahead,
+                theme.success,
+            ))
+            .child(metric(
+                "icons/arrow-down.svg",
+                if compact {
+                    "".into()
+                } else {
+                    tr!("repositories.behind").into()
+                },
+                behind,
+                theme.warning,
+            ));
+    } else {
+        let label = if status.upstream.is_some() {
+            tr_cow!("repositories.no_comparison")
+        } else {
+            tr_cow!("repositories.no_upstream")
+        };
+        commits = commits.child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(theme.text_tertiary)
+                .child(label),
+        );
+    }
+
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .text_color(theme.text_tertiary)
+        .text_size(tokens::font::subhead())
+        .line_height(tokens::font::subhead_line())
+        .child(commits)
+        .child(
+            div()
+                .w(px(1.0))
+                .h(sp(12.0))
+                .flex_none()
+                .bg(theme.border_strong),
+        )
+        .child(reviews.pl(gutter))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_card_only_moves_into_a_visible_panel_with_loaded_content() {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        assert_eq!(CardSite::right_panel(None, true, true), None);
+        assert_eq!(CardSite::right_panel(Some(&session), true, true), None);
+        session.begin_turn("check the branch");
+        assert_eq!(CardSite::right_panel(Some(&session), false, true), None);
+        assert_eq!(
+            CardSite::right_panel(Some(&session), true, true),
+            Some(CardSite::Overview)
+        );
+        assert_eq!(
+            CardSite::right_panel(Some(&session), true, false),
+            Some(CardSite::Tool)
+        );
+        session.detail_loaded = false;
+        assert_eq!(CardSite::right_panel(Some(&session), true, true), None);
+    }
+
+    #[test]
+    fn repository_list_keeps_room_for_tools_and_small_windows() {
+        assert_eq!(CardSite::Greeting.visible_rows(900.0, 0), 0);
+        assert_eq!(CardSite::Overview.visible_rows(400.0, 12), 1);
+        assert_eq!(CardSite::Overview.visible_rows(900.0, 12), 4);
+        assert_eq!(CardSite::Tool.visible_rows(900.0, 12), 2);
+        assert_eq!(CardSite::Tool.visible_rows(900.0, 1), 1);
+    }
+
+    fn rows(root: &str, paths: &[&str]) -> Vec<Row> {
+        tree_rows(
+            Path::new(root),
+            paths
+                .iter()
+                .map(|path| Repository {
+                    root: PathBuf::from(path),
+                    status: None,
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn review_choices_preserve_distinct_relative_paths_and_pick_a_default() {
+        let snapshot = Snapshot {
+            rows: rows(
+                "work",
+                &["work/apps/ui", "work/apps/ui/shared", "work/tools/ui"],
+            ),
+            incomplete: false,
+        };
+        assert_eq!(
+            snapshot.preferred().unwrap().root,
+            Path::new("work/apps/ui")
+        );
+        assert_eq!(snapshot.index_of(Path::new("work/tools/ui")), Some(2));
+        assert_eq!(snapshot.index_of(Path::new("work/ui")), None);
+        assert_eq!(snapshot.rows[1].label.as_ref(), "apps/ui/shared");
+        assert_eq!(snapshot.rows[2].label.as_ref(), "tools/ui");
+    }
+
+    #[test]
+    fn paths_stay_distinct_and_follow_only_their_own_ancestors() {
+        let tree = rows(
+            "app",
+            &[
+                "app",
+                "app/api",
+                "app/api/vendor/core",
+                "app/api-v2",
+                "app/frontend/core",
+            ],
+        );
+        assert_eq!(
+            tree.iter()
+                .map(|row| row.name.as_ref())
+                .collect::<Vec<&str>>(),
+            ["app", "api", "vendor/core", "api-v2", "frontend/core"]
+        );
+        assert_eq!(
+            tree.iter().map(|row| row.depth).collect::<Vec<_>>(),
+            [0, 1, 2, 1, 1]
+        );
+        assert_eq!(
+            tree.iter().map(|row| row.continuations).collect::<Vec<_>>(),
+            [0, 1, 1, 1, 0]
+        );
+    }
+
+    #[test]
+    fn plain_folder_and_checkout_subdirectory_have_different_roots() {
+        assert!(rows("empty", &[]).is_empty());
+        let folder = rows("work", &["work/client", "work/server"]);
+        assert_eq!(folder[0].depth, 1);
+        assert_eq!(folder[1].name.as_ref(), "server");
+        let inner = rows("work/client/src", &["work/client", "work/client/src/lib"]);
+        assert_eq!(inner[0].depth, 0);
+        assert_eq!(inner[0].name.as_ref(), "client");
+        assert_eq!(inner[1].depth, 1);
+        assert_eq!(inner[1].name.as_ref(), "src/lib");
+    }
+}

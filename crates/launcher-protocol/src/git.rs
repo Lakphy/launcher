@@ -29,6 +29,28 @@ impl BranchSnapshot {
     }
 }
 
+/// A single working tree. A failure in a nested repository must not hide
+/// its siblings or turn into a misleading clean status.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+pub struct Repository {
+    #[ts(type = "string")]
+    pub root: PathBuf,
+    pub status: Option<RepoStatus>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+pub struct RepoStatus {
+    pub branch: String,
+    pub upstream: Option<String>,
+    /// Local commits ahead of and behind the last known upstream, respectively.
+    pub divergence: Option<(usize, usize)>,
+    /// Distinct changed files, including untracked files. A partially staged
+    /// file belongs to both sets below, but counts only once here.
+    pub uncommitted: usize,
+    pub unstaged: usize,
+    pub staged: usize,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
 pub struct CommitSnapshot {
     pub branch: String,
@@ -39,6 +61,10 @@ pub struct CommitSnapshot {
     pub has_staged: bool,
     pub has_unstaged: bool,
     pub can_push: bool,
+    /// Review confirmation shows only the remote name and branch, never its URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub push_destination: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]

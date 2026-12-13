@@ -294,6 +294,28 @@ project.project_lower: プロジェクト
 project.without_a_project: プロジェクトなし
 project.your_project: あなたのプロジェクト
 
+repositories.choose: "リポジトリを選択"
+repositories.review: "%{repo} · %{source} をレビュー"
+repositories.fetch: "Fetch · %{repo} のリモートの更新を取得"
+repositories.pull: "Pull · %{repo} の現在のブランチを早送りで更新"
+repositories.fetched: "%{repo} の更新を取得しました"
+repositories.pulled: "%{repo} は上流の最新のコミットを含んでいます"
+repositories.clean_required: "Pull の前にローカルの変更を整理してください"
+repositories.upstream_required: "Pull の前にリモート追跡ブランチを設定してください"
+repositories.diverged: "ブランチが分岐しています。自動マージは行われませんでした。"
+repositories.timeout: "Git がタイムアウトしました。接続を確認してください。"
+repositories.unavailable: "このリポジトリは利用できません。一覧を更新してください。"
+repositories.sync_failed: "%{action} に失敗しました。リモート、接続、アクセス権を確認してください。"
+repositories.title: "Git リポジトリ"
+repositories.ahead: "先行"
+repositories.behind: "遅延"
+repositories.no_upstream: "上流なし"
+repositories.no_comparison: "比較不可"
+repositories.comparison: "最後に取得した %{upstream} より %{ahead} コミット先行、%{behind} コミット遅れ"
+repositories.changes: "変更ファイル %{total} 件、未ステージ（未追跡を含む）%{unstaged} 件、ステージ済み %{staged} 件"
+repositories.partial: "一部未検索"
+repositories.failed: "Git の状態を取得できません"
+repositories.refresh: "リポジトリを更新"
 onboarding.open_project_to_begin: プロジェクトを開いて始めましょう
 onboarding.description: Launcher は選択したフォルダでコーディングエージェントを実行します。コード、タスク、履歴はこのコンピュータに保存されます
 onboarding.web_description: デーモンホスト上のパスを選ぶか、プロジェクトなしで開始してください。
@@ -770,6 +792,11 @@ session.rewind_title: "%{title}（巻き戻し）"
 session.rewound: タスクをターン %{turn} の前まで巻き戻しました
 session.rewound_with_stale_refs: "タスクをターン %{turn} の前まで巻き戻しましたが、古い ref が残っています：%{error}"
 
+right_panel.overview: "ワークスペースの概要"
+right_panel.quick_access: "クイックアクセス"
+right_panel.copy_path: "ワークスペースのパスをコピー"
+right_panel.show_repositories: "Git の詳細を表示"
+right_panel.hide_repositories: "Git の詳細を隠す"
 right_panel.browser: ブラウザ
 right_panel.terminal: ターミナル
 right_panel.files: ファイル
@@ -800,6 +827,13 @@ environment.compare_branch: ブランチを比較
 environment.task_id: タスク ID
 environment.agent_cli_thread_id: エージェント CLI スレッド ID
 
+commit.staged_only: "ステージ済みの変更のみをコミットします"
+commit.push_failed: "プッシュに失敗しました。リモートとアクセス権を確認してください。"
+commit.commit_failed: "コミットに失敗しました。ステージ済みの変更と Git 設定を確認してください。"
+commit.stage_first: "先にレビューでファイルをステージしてください"
+commit.confirm_push: "現在のブランチのローカルコミットをリモートにプッシュしますか？"
+commit.push_unavailable: "プッシュするコミットがないか、リモートが設定されていません"
+commit.push_failed_after_commit: "ローカルにコミットしましたが、プッシュに失敗しました。リモートを確認して再試行してください。"
 commit.message_placeholder: コミットメッセージ（空欄の場合は自動生成）…
 commit.message: コミットメッセージ
 commit.include_unstaged: ステージしていない変更を含める
@@ -909,6 +943,14 @@ file_picker.folder: フォルダ
 file_picker.file: ファイル
 file_picker.typed_file: "%{type} ファイル"
 
+diff.stage: "ステージ"
+diff.unstage: "ステージ解除"
+diff.stage_file: "%{path} の変更をすべてステージ · %{repo}"
+diff.unstage_file: "%{path} のステージを解除し、ローカルの変更を保持 · %{repo}"
+diff.stage_failed: "%{repo} で %{path} をステージできません。更新して再試行してください。"
+diff.unstage_failed: "%{repo} で %{path} のステージを解除できません。更新して再試行してください。"
+diff.review_commit: "%{repo} のステージ済みの変更をコミット"
+diff.review_push: "%{repo} の現在のブランチをプッシュ"
 diff.no_changes: 変更はありません
 diff.no_changes_description: このソースにはレビューするファイル変更がありません
 diff.filter_files: ファイルを絞り込む…

@@ -65,6 +65,7 @@ impl Launcher {
                                 match workspace.request(
                                     launcher_client::WorkspaceOperation::InspectBranches {
                                         cwd: fetch_path.clone(),
+                                        recursive: None,
                                     },
                                 ) {
                                     Ok(launcher_client::WorkspaceResult::Branches { snapshot }) => {
@@ -123,16 +124,60 @@ impl Launcher {
         }
     }
 
-    pub(super) fn refresh_selected_branch_snapshot(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self
-            .selected_workspace_path()
-            .map(std::path::Path::to_path_buf)
-        else {
+    fn invalidate_selected_branch(&mut self, cx: &mut Context<Self>) -> Option<PathBuf> {
+        let Some(path) = self.selected_workspace_path().map(Path::to_owned) else {
             self.visible_branch_snapshot = None;
-            return;
+            return None;
         };
         self.branch_snapshots.invalidate(&path);
         cx.notify();
+        Some(path)
+    }
+
+    pub(super) fn refresh_selected_branch_snapshot(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.invalidate_selected_branch(cx) {
+            self.repository_card.invalidate(&path);
+        }
+    }
+
+    /// The footer follows each completed activity. The recursive overview
+    /// only refreshes for an open panel, once per burst of commands or edits.
+    pub(super) fn refresh_after_workspace_activity(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.invalidate_selected_branch(cx) else {
+            return;
+        };
+        if !self.right_panel_visible
+            || self.repository_card.activity_refresh.is_some()
+            || self.selected_project().is_none_or(Project::is_projectless)
+        {
+            return;
+        }
+        self.repository_card.activity_refresh = Some(cx.spawn(async move |launcher, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                // Let a slow scan publish before requesting a follow-up. A
+                // steady stream of commands must not starve the first result.
+                if !launcher
+                    .read_with(cx, |this, _| this.repository_card.is_loading(&path))
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+            let _ = launcher.update(cx, |this, cx| {
+                // Explicit invalidation cancels queued timers. Detach this
+                // timer before invalidating from within its own callback.
+                if let Some(task) = this.repository_card.activity_refresh.take() {
+                    task.detach();
+                }
+                if this.right_panel_visible
+                    && this.selected_workspace_path() == Some(path.as_path())
+                {
+                    this.repository_card.invalidate(&path);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Select an existing branch. A planned worktree remembers it as the base

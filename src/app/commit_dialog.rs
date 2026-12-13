@@ -1,9 +1,10 @@
-//! Modal Git commit/push flow opened from the Environment summary.
+//! Modal Git commit/push flow opened from the Environment summary or review.
 //!
 //! Git inspection, mutation, and one-shot agent CLI generation all run on the
 //! background executor. UI surfaces only paint the cached state below.
 
 use gpui::{KeyBinding, actions};
+use launcher_client::WorkspaceOperation;
 
 use super::*;
 
@@ -40,9 +41,71 @@ enum CommitPending {
     Git(CommitAction),
 }
 
+/// Capture both paths at open time. A delayed generation or retry must never
+/// resolve its destination from whichever tab is selected when it finishes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CommitTarget {
+    workspace: PathBuf,
+    repository: Option<PathBuf>,
+}
+
+impl CommitTarget {
+    fn root(&self) -> &Path {
+        self.repository.as_deref().unwrap_or(&self.workspace)
+    }
+
+    fn label(&self) -> Option<String> {
+        let root = self.repository.as_ref()?;
+        let label = root
+            .strip_prefix(&self.workspace)
+            .ok()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(Path::as_os_str)
+            .or_else(|| root.file_name())
+            .unwrap_or(root.as_os_str());
+        Some(label.to_string_lossy().into_owned())
+    }
+
+    fn inspect(&self) -> WorkspaceOperation {
+        WorkspaceOperation::InspectCommit {
+            cwd: self.root().to_owned(),
+            repository: self.repository.clone(),
+        }
+    }
+
+    fn operation(
+        &self,
+        action: CommitAction,
+        message: String,
+        include_unstaged: bool,
+    ) -> WorkspaceOperation {
+        let cwd = self.workspace.clone();
+        let push = action == CommitAction::CommitAndPush;
+        match (&self.repository, action) {
+            (Some(repository), CommitAction::Push) => WorkspaceOperation::ReviewPush {
+                cwd,
+                repository: repository.clone(),
+            },
+            (Some(repository), _) => WorkspaceOperation::ReviewCommit {
+                cwd,
+                repository: repository.clone(),
+                message,
+                push,
+            },
+            (None, CommitAction::Push) => WorkspaceOperation::Push { cwd },
+            (None, _) => WorkspaceOperation::Commit {
+                cwd,
+                message,
+                include_unstaged,
+                push,
+            },
+        }
+    }
+}
+
 pub(super) struct CommitOperationState {
     id: Uuid,
-    workspace: PathBuf,
+    target: CommitTarget,
     pending: CommitPending,
 }
 
@@ -65,9 +128,11 @@ fn commit_pending_status_label(pending: CommitPending) -> String {
 
 pub(super) struct CommitDialogState {
     id: Uuid,
-    workspace: PathBuf,
+    target: CommitTarget,
     invocation: Option<crate::git_commit::AgentInvocation>,
+    push_only: bool,
     message: Entity<TextInput>,
+    close_focus: FocusHandle,
     include_unstaged: bool,
     snapshot: crate::git_commit::Snapshot,
     snapshot_loading: bool,
@@ -80,12 +145,22 @@ pub(super) struct CommitDialogState {
 
 impl CommitDialogState {
     fn can_commit(&self) -> bool {
-        !self.snapshot_loading
+        !self.push_only
+            && !self.snapshot_loading
             && (self.snapshot.has_staged || (self.include_unstaged && self.snapshot.has_unstaged))
     }
 
+    fn can_commit_and_push(&self) -> bool {
+        // The new commit may be the first one ahead of the remote.
+        self.can_commit()
+            && (self.target.repository.is_none() || self.snapshot.push_destination.is_some())
+    }
+
     fn can_push(&self) -> bool {
-        !self.snapshot_loading && self.snapshot.can_push
+        (self.target.repository.is_none()
+            || (self.push_only && self.snapshot.push_destination.is_some()))
+            && !self.snapshot_loading
+            && self.snapshot.can_push
     }
 
     fn displayed_counts(&self) -> (u64, u64) {
@@ -107,38 +182,75 @@ impl Launcher {
             .map(CommitOperationState::status_label)
     }
 
+    pub(super) fn pending_commit_repository(&self) -> Option<&Path> {
+        self.commit_operation
+            .as_ref()
+            .map(|operation| operation.target.root())
+    }
+
     pub(super) fn open_commit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.commit_operation.is_some() {
-            return;
-        }
-        let Some((workspace, provider, model, reasoning_effort)) =
-            self.selected_session().and_then(|session| {
-                Some((
-                    self.workspace_path_for_session(session)?.to_path_buf(),
-                    session.provider,
-                    self.model_for_session(session).map(str::to_owned),
-                    session.reasoning_effort.clone(),
-                ))
-            })
-        else {
+        let Some(workspace) = self.selected_workspace_path().map(Path::to_owned) else {
             self.show_warning_toast(tr!("commit.no_task"));
             cx.notify();
             return;
         };
+        self.open_commit_target(
+            CommitTarget {
+                workspace,
+                repository: None,
+            },
+            false,
+            window,
+            cx,
+        );
+    }
 
-        let invocation = self
-            .provider_probe(provider)
-            .and_then(|probe| probe.path.clone())
-            .map(|binary| crate::git_commit::AgentInvocation {
+    pub(super) fn open_review_commit_dialog(
+        &mut self,
+        workspace: PathBuf,
+        repository: PathBuf,
+        push_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_commit_target(
+            CommitTarget {
+                workspace,
+                repository: Some(repository),
+            },
+            push_only,
+            window,
+            cx,
+        );
+    }
+
+    fn open_commit_target(
+        &mut self,
+        target: CommitTarget,
+        push_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.commit_operation.is_some()
+            || self.commit_dialog.is_some()
+            || self.repository_busy(target.root())
+        {
+            return;
+        }
+        let invocation = self.selected_session().and_then(|session| {
+            let provider = session.provider;
+            let binary = self.provider_probe(provider)?.path.clone()?;
+            Some(crate::git_commit::AgentInvocation {
                 provider,
                 binary,
-                model,
-                reasoning_effort,
-            });
+                model: self.model_for_session(session).map(str::to_owned),
+                reasoning_effort: session.reasoning_effort.clone(),
+            })
+        });
         let cached_branch = self
             .visible_branch_snapshot
             .as_ref()
-            .filter(|(path, _)| path == &workspace)
+            .filter(|(path, _)| path == target.root())
             .map(|(_, snapshot)| snapshot);
         let snapshot = crate::git_commit::Snapshot {
             branch: cached_branch
@@ -152,29 +264,40 @@ impl Launcher {
         let message = cx.new(|cx| {
             TextInput::new(window, cx)
                 .multi_line()
-                .placeholder(tr!("commit.message_placeholder"))
+                .placeholder(if invocation.is_some() {
+                    tr!("commit.message_placeholder")
+                } else {
+                    tr!("commit.message")
+                })
         });
-        let message_focus = message.read(cx).focus();
+        let push_focus = cx.focus_handle();
+        let initial_focus = if push_only {
+            push_focus.clone()
+        } else {
+            message.read(cx).focus()
+        };
         let id = Uuid::new_v4();
         self.commit_dialog = Some(CommitDialogState {
             id,
-            workspace: workspace.clone(),
+            target: target.clone(),
             invocation,
+            push_only,
             message,
-            include_unstaged: true,
+            close_focus: cx.focus_handle(),
+            include_unstaged: target.repository.is_none(),
             snapshot,
             snapshot_loading: true,
             error: None,
             include_focus: cx.focus_handle(),
             commit_focus: cx.focus_handle(),
             commit_push_focus: cx.focus_handle(),
-            push_focus: cx.focus_handle(),
+            push_focus,
         });
         // Like Launcher's other deferred surfaces, the modal joins the dispatch
         // tree only after it has drawn. Focus it two frames later so typing
         // cannot fall through to the composer beneath it.
         window.on_next_frame(move |window, _| {
-            window.on_next_frame(move |window, cx| window.focus(&message_focus, cx));
+            window.on_next_frame(move |window, cx| window.focus(&initial_focus, cx));
         });
         cx.notify();
 
@@ -183,11 +306,7 @@ impl Launcher {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    match workspace_client.request(
-                        launcher_client::WorkspaceOperation::InspectCommit {
-                            cwd: workspace.clone(),
-                        },
-                    ) {
+                    match workspace_client.request(target.inspect()) {
                         Ok(launcher_client::WorkspaceResult::CommitSnapshot { snapshot }) => {
                             Ok(snapshot)
                         }
@@ -207,7 +326,13 @@ impl Launcher {
                 dialog.snapshot_loading = false;
                 match result {
                     Ok(snapshot) => dialog.snapshot = snapshot,
-                    Err(error) => dialog.error = Some(error),
+                    Err(error) => {
+                        dialog.error = Some(if dialog.target.repository.is_some() {
+                            tr!("repositories.unavailable")
+                        } else {
+                            error
+                        });
+                    }
                 }
                 cx.notify();
             });
@@ -231,6 +356,9 @@ impl Launcher {
         let Some(dialog) = self.commit_dialog.as_mut() else {
             return;
         };
+        if dialog.target.repository.is_some() {
+            return;
+        }
         dialog.include_unstaged = !dialog.include_unstaged;
         dialog.error = None;
         cx.notify();
@@ -248,8 +376,12 @@ impl Launcher {
         let Some(dialog) = self.commit_dialog.as_ref() else {
             return;
         };
+        if self.repository_busy(dialog.target.root()) {
+            return;
+        }
         let enabled = match action {
-            CommitAction::Commit | CommitAction::CommitAndPush => dialog.can_commit(),
+            CommitAction::Commit => dialog.can_commit(),
+            CommitAction::CommitAndPush => dialog.can_commit_and_push(),
             CommitAction::Push => dialog.can_push(),
         };
         if !enabled {
@@ -257,7 +389,7 @@ impl Launcher {
         }
 
         let id = dialog.id;
-        let workspace = dialog.workspace.clone();
+        let target = dialog.target.clone();
         let include_unstaged = dialog.include_unstaged;
         let invocation = dialog.invocation.clone();
         let message = dialog.message.read(cx).content().trim().to_owned();
@@ -279,13 +411,13 @@ impl Launcher {
             }
             self.commit_operation = Some(CommitOperationState {
                 id,
-                workspace: workspace.clone(),
+                target: target.clone(),
                 pending: CommitPending::Generating(action),
             });
             self.spawn_commit_message_generation(
                 id,
                 action,
-                workspace,
+                target,
                 include_unstaged,
                 invocation,
                 window_handle,
@@ -303,13 +435,13 @@ impl Launcher {
         }
         self.commit_operation = Some(CommitOperationState {
             id,
-            workspace: workspace.clone(),
+            target: target.clone(),
             pending: CommitPending::Git(action),
         });
         self.spawn_git_action(
             id,
             action,
-            workspace,
+            target,
             message,
             include_unstaged,
             window_handle,
@@ -322,7 +454,7 @@ impl Launcher {
         &mut self,
         id: Uuid,
         action: CommitAction,
-        workspace: PathBuf,
+        target: CommitTarget,
         include_unstaged: bool,
         invocation: crate::git_commit::AgentInvocation,
         window_handle: gpui::AnyWindowHandle,
@@ -330,17 +462,16 @@ impl Launcher {
     ) {
         let workspace_client = launcher_client::WorkspaceClient::new(self.daemon.client());
         cx.spawn(async move |launcher, cx| {
-            let generation_workspace = workspace.clone();
+            let generation_target = target.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    match workspace_client.request(
-                        launcher_client::WorkspaceOperation::GenerateCommitMessage {
-                            cwd: generation_workspace,
-                            include_unstaged,
-                            invocation,
-                        },
-                    ) {
+                    match workspace_client.request(WorkspaceOperation::GenerateCommitMessage {
+                        cwd: generation_target.root().to_owned(),
+                        repository: generation_target.repository,
+                        include_unstaged,
+                        invocation,
+                    }) {
                         Ok(launcher_client::WorkspaceResult::CommitMessage { message }) => {
                             Ok(message)
                         }
@@ -354,7 +485,7 @@ impl Launcher {
             let _ = launcher.update(cx, |launcher, cx| {
                 let current = launcher.commit_operation.as_ref().is_some_and(|operation| {
                     operation.id == id
-                        && operation.workspace == workspace
+                        && operation.target == target
                         && operation.pending == CommitPending::Generating(action)
                 });
                 if !current {
@@ -377,7 +508,7 @@ impl Launcher {
                         launcher.spawn_git_action(
                             id,
                             action,
-                            workspace,
+                            target,
                             message,
                             include_unstaged,
                             window_handle,
@@ -410,7 +541,7 @@ impl Launcher {
         &mut self,
         id: Uuid,
         action: CommitAction,
-        workspace: PathBuf,
+        target: CommitTarget,
         message: String,
         include_unstaged: bool,
         window_handle: gpui::AnyWindowHandle,
@@ -418,29 +549,11 @@ impl Launcher {
     ) {
         let workspace_client = launcher_client::WorkspaceClient::new(self.daemon.client());
         cx.spawn(async move |launcher, cx| {
-            let operation_workspace = workspace.clone();
+            let operation = target.operation(action, message, include_unstaged);
+            let inspect = target.inspect();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let operation = match action {
-                        CommitAction::Commit => launcher_client::WorkspaceOperation::Commit {
-                            cwd: operation_workspace.clone(),
-                            message,
-                            include_unstaged,
-                            push: false,
-                        },
-                        CommitAction::CommitAndPush => {
-                            launcher_client::WorkspaceOperation::Commit {
-                                cwd: operation_workspace.clone(),
-                                message,
-                                include_unstaged,
-                                push: true,
-                            }
-                        }
-                        CommitAction::Push => launcher_client::WorkspaceOperation::Push {
-                            cwd: operation_workspace.clone(),
-                        },
-                    };
                     let result = match workspace_client.request(operation) {
                         Ok(launcher_client::WorkspaceResult::Ack) => Ok(()),
                         Ok(_) => Err(anyhow::anyhow!(
@@ -449,11 +562,7 @@ impl Launcher {
                         Err(error) => Err(error),
                     };
                     let snapshot = result.as_ref().err().and_then(|_| {
-                        match workspace_client.request(
-                            launcher_client::WorkspaceOperation::InspectCommit {
-                                cwd: operation_workspace.clone(),
-                            },
-                        ) {
+                        match workspace_client.request(inspect) {
                             Ok(launcher_client::WorkspaceResult::CommitSnapshot { snapshot }) => {
                                 Some(snapshot)
                             }
@@ -466,7 +575,7 @@ impl Launcher {
             let focus = launcher.update(cx, |launcher, cx| {
                 let current = launcher.commit_operation.as_ref().is_some_and(|operation| {
                     operation.id == id
-                        && operation.workspace == workspace
+                        && operation.target == target
                         && operation.pending == CommitPending::Git(action)
                 });
                 if !current {
@@ -474,14 +583,7 @@ impl Launcher {
                 }
                 let (result, refreshed_snapshot) = result;
                 launcher.commit_operation = None;
-                if launcher
-                    .selected_workspace_path()
-                    .is_some_and(|path| path == workspace)
-                {
-                    launcher.invalidate_workspace_queries(cx);
-                } else {
-                    launcher.branch_snapshots.invalidate(&workspace);
-                }
+                launcher.refresh_changed_repository(&target.workspace, target.root(), cx);
                 let focus = match result {
                     Ok(()) => {
                         let dialog_was_open = launcher
@@ -491,14 +593,32 @@ impl Launcher {
                         if dialog_was_open {
                             launcher.commit_dialog = None;
                         }
-                        launcher.show_success_toast(match action {
+                        let message = match action {
                             CommitAction::Commit => tr!("commit.committed"),
                             CommitAction::CommitAndPush => tr!("commit.committed_and_pushed"),
                             CommitAction::Push => tr!("commit.pushed"),
+                        };
+                        launcher.show_success_toast(match target.label() {
+                            Some(label) => format!("{label} · {message}"),
+                            None => message,
                         });
                         dialog_was_open.then(|| launcher.composer_focus(cx))
                     }
                     Err(error) => {
+                        let committed = action == CommitAction::CommitAndPush
+                            && target.repository.is_some()
+                            && error.contains("commit succeeded but push failed");
+                        let error = if target.repository.is_none() {
+                            error
+                        } else if committed {
+                            tr!("commit.push_failed_after_commit")
+                        } else if error.contains("there are no staged changes") {
+                            tr!("commit.stage_first")
+                        } else if action == CommitAction::Push {
+                            tr!("commit.push_failed")
+                        } else {
+                            tr!("commit.commit_failed")
+                        };
                         if let Some(dialog) = launcher
                             .commit_dialog
                             .as_mut()
@@ -509,13 +629,24 @@ impl Launcher {
                                 dialog.snapshot = snapshot;
                                 dialog.snapshot_loading = false;
                             }
-                            dialog
-                                .message
-                                .update(cx, |message, _| message.set_read_only(false));
+                            if committed {
+                                // A retry can only push, even if another file
+                                // has been staged since the successful commit.
+                                dialog.push_only = true;
+                                Some(dialog.push_focus.clone())
+                            } else {
+                                dialog
+                                    .message
+                                    .update(cx, |message, _| message.set_read_only(false));
+                                None
+                            }
                         } else {
-                            launcher.show_toast(error);
+                            launcher.show_toast(match target.label() {
+                                Some(label) => format!("{label} · {error}"),
+                                None => error,
+                            });
+                            None
                         }
-                        None
                     }
                 };
                 cx.notify();
@@ -532,6 +663,10 @@ impl Launcher {
         let dialog = self.commit_dialog.as_ref()?;
         let theme = Theme::current(cx);
         let branch = dialog.snapshot.branch.clone();
+        let push_only = dialog.push_only;
+        let review = dialog.target.repository.is_some();
+        let repository = dialog.target.label();
+        let busy = self.repository_busy(dialog.target.root());
         let message = dialog.message.clone();
         let include_unstaged = dialog.include_unstaged;
         let pending = self
@@ -541,13 +676,37 @@ impl Launcher {
             .map(|operation| operation.pending);
         let include_enabled = pending.is_none();
         let (additions, deletions) = dialog.displayed_counts();
-        let can_commit = pending.is_none() && dialog.can_commit();
-        let can_push = pending.is_none() && dialog.can_push();
+        let ready = !busy && pending.is_none();
+        let destination = dialog
+            .snapshot
+            .push_destination
+            .as_deref()
+            .filter(|_| review);
+        let can_commit = ready && dialog.can_commit();
+        let can_push = ready && dialog.can_push();
         let pending_status = pending.map(commit_pending_status_label);
         let error = dialog.error.clone();
+        let show_counts = !push_only && !dialog.snapshot_loading && dialog.snapshot.has_staged;
+        let review_hint = if !review || error.is_some() {
+            None
+        } else if dialog.snapshot_loading {
+            Some(tr!("common.loading"))
+        } else if push_only {
+            Some(if dialog.can_push() {
+                tr!("commit.confirm_push")
+            } else {
+                tr!("commit.push_unavailable")
+            })
+        } else {
+            Some(if dialog.snapshot.has_staged {
+                tr!("commit.staged_only")
+            } else {
+                tr!("commit.stage_first")
+            })
+        };
         let weak = cx.entity().downgrade();
 
-        let include = {
+        let include = (!review).then(|| {
             let click_weak = weak.clone();
             let key_weak = weak.clone();
             div()
@@ -640,7 +799,7 @@ impl Launcher {
                         }
                     })
                 })
-        };
+        });
 
         let commit_active = pending.is_some_and(|pending| match pending {
             CommitPending::Generating(action) | CommitPending::Git(action) => {
@@ -660,6 +819,7 @@ impl Launcher {
             },
             can_commit,
             commit_active,
+            None,
             Some(crate::platform::primary_shortcut("⌘↩", "Ctrl+Enter")),
             CommitAction::Commit,
             weak.clone(),
@@ -681,8 +841,9 @@ impl Launcher {
             } else {
                 tr!("commit.commit_and_push")
             },
-            can_commit,
+            ready && dialog.can_commit_and_push(),
             commit_and_push_active,
+            destination,
             None,
             CommitAction::CommitAndPush,
             weak.clone(),
@@ -700,7 +861,8 @@ impl Launcher {
             },
             can_push,
             push_active,
-            None,
+            destination,
+            push_only.then(|| crate::platform::primary_shortcut("⌘↩", "Ctrl+Enter")),
             CommitAction::Push,
             weak,
             &theme,
@@ -710,8 +872,13 @@ impl Launcher {
             .id("commit-dialog-card")
             .key_context(DIALOG_CONTEXT)
             .on_action(
-                cx.listener(|launcher, _: &ConfirmCommitDialog, window, cx| {
-                    launcher.request_commit_action(CommitAction::Commit, window, cx)
+                cx.listener(move |launcher, _: &ConfirmCommitDialog, window, cx| {
+                    let action = if push_only {
+                        CommitAction::Push
+                    } else {
+                        CommitAction::Commit
+                    };
+                    launcher.request_commit_action(action, window, cx)
                 }),
             )
             .on_action(
@@ -742,20 +909,80 @@ impl Launcher {
                     .text_size(tokens::font::headline())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
-                    .child(icon("icons/git-branch.svg", tokens::size::ICON_MD, theme.text))
-                    .child(div().min_w_0().truncate().child(branch)),
+                    .when_some(repository, |row, label| {
+                        row.child(icon(
+                            "icons/folder.svg",
+                            tokens::size::ICON_MD,
+                            theme.text_secondary,
+                        ))
+                        .child(
+                            div()
+                                .id("commit-repository")
+                                .min_w_0()
+                                .max_w(gpui::relative(0.55))
+                                .truncate()
+                                .tooltip(Tooltip::text(dialog.target.root().display().to_string()))
+                                .child(label),
+                        )
+                    })
+                    .child(icon(
+                        "icons/git-branch.svg",
+                        tokens::size::ICON_MD,
+                        theme.text_secondary,
+                    ))
+                    .child(div().flex_1().min_w_0().truncate().child(branch))
+                    .child(
+                        icon_button("commit-close", "icons/x.svg", theme)
+                            .track_focus(&dialog.close_focus)
+                            .tab_index(0)
+                            .tab_stop(true)
+                            .flex_none()
+                            .tooltip(Tooltip::text(tr!("common.close")))
+                            .on_activation(cx, |this, window, cx| {
+                                this.close_commit_dialog(window, cx)
+                            }),
+                    ),
             )
-            .child(
-                div()
-                    .h(px(112.0))
-                    .px(px(16.0))
-                    .py(px(10.0))
-                    .text_size(tokens::font::headline())
-                    .line_height(sp(21.0))
-                    .text_color(theme.text)
-                    .child(message),
-            )
-            .child(div().px(px(8.0)).child(include))
+            .when(!push_only, |card| {
+                card.child(
+                    div()
+                        .h(px(112.0))
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .text_size(tokens::font::headline())
+                        .line_height(sp(21.0))
+                        .text_color(theme.text)
+                        .child(message),
+                )
+            })
+            .when_some(include, |card, include| {
+                card.child(div().px(px(8.0)).child(include))
+            })
+            .when_some(review_hint, |card, hint| {
+                card.child(
+                    div()
+                        .px(tokens::space::lg())
+                        .pb(tokens::space::md())
+                        .flex()
+                        .items_center()
+                        .gap(tokens::space::sm())
+                        .text_size(tokens::font::body())
+                        .text_color(theme.text_secondary)
+                        .child(div().min_w_0().flex_1().child(hint))
+                        .when(show_counts, |row| {
+                            row.child(
+                                div()
+                                    .text_color(theme.success)
+                                    .child(format!("+{}", grouped_number(additions))),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme.danger)
+                                    .child(format!("-{}", grouped_number(deletions))),
+                            )
+                        }),
+                )
+            })
             .when_some(error, |card, error| {
                 card.child(
                     div()
@@ -774,9 +1001,8 @@ impl Launcher {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(commit)
-                    .child(commit_and_push)
-                    .child(push),
+                    .when(!push_only, |row| row.child(commit).child(commit_and_push))
+                    .when(!review || push_only, |row| row.child(push)),
             );
 
         let scrim = tokens::scrim::modal(&theme);
@@ -807,6 +1033,7 @@ fn render_commit_action_row(
     label: String,
     enabled: bool,
     active: bool,
+    destination: Option<&str>,
     shortcut: Option<&'static str>,
     action: CommitAction,
     weak: WeakEntity<Launcher>,
@@ -850,6 +1077,19 @@ fn render_commit_action_row(
         })
         .child(indicator)
         .child(div().min_w_0().flex_1().truncate().child(label))
+        .when_some(destination, |row, destination| {
+            row.child(
+                div()
+                    .id("commit-push-destination")
+                    .min_w_0()
+                    .max_w(gpui::relative(0.5))
+                    .truncate()
+                    .text_size(tokens::font::subhead())
+                    .text_color(theme.text_secondary)
+                    .tooltip(Tooltip::text(destination.to_owned()))
+                    .child(destination.to_owned()),
+            )
+        })
         .when_some(shortcut, |row, shortcut| {
             row.child(
                 div()
@@ -905,6 +1145,47 @@ fn grouped_number(value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_operations_pin_the_child_checkout_for_inspection_commit_and_push() {
+        let workspace = PathBuf::from("/project");
+        let repository = workspace.join("apps/api");
+        let target = CommitTarget {
+            workspace: workspace.clone(),
+            repository: Some(repository.clone()),
+        };
+        assert_eq!(target.label().as_deref(), Some("apps/api"));
+        assert!(matches!(
+            target.inspect(),
+            WorkspaceOperation::InspectCommit { cwd, repository: Some(root) }
+                if cwd == repository && root == repository
+        ));
+        for action in [CommitAction::Commit, CommitAction::CommitAndPush] {
+            assert!(matches!(
+                target.operation(action, "message".into(), true),
+                WorkspaceOperation::ReviewCommit { cwd, repository: root, push, .. }
+                    if cwd == workspace && root == repository && push == (action == CommitAction::CommitAndPush)
+            ));
+        }
+        assert!(matches!(
+            target.operation(CommitAction::Push, String::new(), false),
+            WorkspaceOperation::ReviewPush { cwd, repository: root }
+                if cwd == workspace && root == repository
+        ));
+    }
+
+    #[test]
+    fn task_commit_keeps_its_existing_include_unstaged_option() {
+        let workspace = PathBuf::from("/project");
+        let target = CommitTarget {
+            workspace: workspace.clone(),
+            repository: None,
+        };
+        assert!(matches!(
+            target.operation(CommitAction::Commit, "message".into(), true),
+            WorkspaceOperation::Commit { cwd, include_unstaged: true, push: false, .. } if cwd == workspace
+        ));
+    }
 
     #[test]
     fn groups_change_counts() {

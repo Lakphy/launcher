@@ -1,7 +1,7 @@
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Hsla, Img, InteractiveElement, Interactivity,
-    KeyDownEvent, ParentElement, PathBuilder, Pixels, RenderOnce, ScrollHandle, SharedString,
-    Stateful, StyleRefinement, Styled, Svg, Window, canvas, div, img, point, prelude::*, px, svg,
+    KeyDownEvent, ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString, Stateful,
+    StyleRefinement, Styled, Svg, Window, div, img, prelude::*, px, svg,
 };
 
 pub mod button;
@@ -720,90 +720,151 @@ impl RenderOnce for MenuChip {
     }
 }
 
-/// An inline, link-like dropdown trigger used for the project name in the
-/// empty-state headline.
-#[derive(IntoElement)]
-pub struct ProjectNameSelector {
-    base: Stateful<Div>,
-    label: SharedString,
-    selected: bool,
-}
+/// The name and the clear button share one outline, but have independent
+/// hit targets. Only the name should participate in the popover's mouse-down
+/// toggle and outside-click exemption.
+pub fn project_pill(
+    name: SharedString,
+    handle: &menu::ContextMenuHandle,
+    theme: &Theme,
+    clear: Stateful<Div>,
+    with_picker: impl FnOnce(Stateful<Div>) -> AnyElement,
+) -> Div {
+    let open = handle.is_open();
+    let trigger = div()
+        .id("empty-state-project")
+        .min_w_0()
+        .h_full()
+        .pl(px(10.0))
+        .pr(tokens::space::xs())
+        .rounded_full()
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .focus_visible(|style| style.border_color(theme.accent))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .when(!open, |element| {
+            element.tooltip(tooltip::Tooltip::text(name.clone()))
+        })
+        .child(icon(
+            "icons/folder.svg",
+            tokens::size::ICON_LG,
+            theme.text_secondary,
+        ))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(sp(18.0))
+                .line_height(tokens::font::title_line())
+                .child(name),
+        );
 
-impl ProjectNameSelector {
-    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
-        Self {
-            base: div().id(id),
-            label: label.into(),
-            selected: false,
-        }
-    }
-
-    /// Emphasised underline while its menu is open.
-    pub fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-}
-
-impl Styled for ProjectNameSelector {
-    fn style(&mut self) -> &mut StyleRefinement {
-        self.base.style()
-    }
-}
-
-impl InteractiveElement for ProjectNameSelector {
-    fn interactivity(&mut self) -> &mut Interactivity {
-        self.base.interactivity()
-    }
-}
-
-impl ParentElement for ProjectNameSelector {
-    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.base.extend(elements);
-    }
-}
-
-impl RenderOnce for ProjectNameSelector {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = Theme::current(cx);
-        let underline_color = if self.selected {
-            theme.text_secondary
+    div()
+        .tab_index(0)
+        .tab_group()
+        .tab_stop(false)
+        .min_w(px(90.0))
+        .max_w(px(320.0))
+        .h(sp(tokens::size::CONTROL_LG))
+        .min_h(tokens::size::control_md())
+        .pr(tokens::space::xs())
+        .flex()
+        .items_center()
+        .rounded_full()
+        .border_1()
+        .border_color(if open {
+            theme.border_strong
         } else {
-            theme.text_tertiary
-        };
-
-        self.base
-            .relative()
-            .flex_none()
-            .rounded(tokens::radius::xs())
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .cursor_pointer()
-            .focus_visible(|style| style.border_color(theme.accent))
-            .child(self.label)
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        let y = bounds.origin.y + bounds.size.height - px(0.5);
-                        let mut builder =
-                            PathBuilder::stroke(px(1.0)).dash_array(&[px(1.0), px(2.0)]);
-                        builder.move_to(point(bounds.origin.x, y));
-                        builder.line_to(point(bounds.origin.x + bounds.size.width, y));
-                        if let Ok(line) = builder.build() {
-                            window.paint_path(line, underline_color);
-                        }
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
-    }
+            theme.border
+        })
+        .bg(if open {
+            theme.overlay_strong
+        } else {
+            theme.overlay
+        })
+        .hover(|style| style.bg(theme.overlay_strong))
+        .relative()
+        .child(handle.anchor_bounds_probe())
+        .child(with_picker(trigger))
+        .child(clear.tab_index(1).flex_none().rounded_full())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn project_pill_keeps_clear_outside_the_picker_trigger(cx: &mut gpui::TestAppContext) {
+        use super::menu::{ContextMenuHandle, MenuAlign, popover};
+        use gpui::{FocusHandle, Modifiers, Render};
+        use std::{cell::Cell, rc::Rc};
+
+        struct Pill {
+            menu: ContextMenuHandle,
+            clear_focus: FocusHandle,
+            clears: Rc<Cell<usize>>,
+        }
+        impl Render for Pill {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = Theme::current(cx);
+                let clear = icon_button("clear", "icons/x.svg", theme)
+                    .debug_selector(|| "clear".into())
+                    .track_focus(&self.clear_focus)
+                    .on_activation(cx, |this, _, _| this.clears.set(this.clears.get() + 1));
+                div().w(px(160.0)).flex().child(project_pill(
+                    "a-project-with-an-extra-long-name".into(),
+                    &self.menu,
+                    &theme,
+                    clear,
+                    |trigger| {
+                        popover(
+                            trigger.debug_selector(|| "name".into()),
+                            &self.menu,
+                            MenuAlign::BelowCenter,
+                            |_, _, _| {
+                                div()
+                                    .debug_selector(|| "picker".into())
+                                    .w(px(120.0))
+                                    .h(px(100.0))
+                                    .into_any_element()
+                            },
+                        )
+                    },
+                ))
+            }
+        }
+
+        let menu = cx.update(ContextMenuHandle::new);
+        let clear_focus = cx.update(|cx| cx.focus_handle());
+        let clears = Rc::new(Cell::new(0));
+        let (_view, cx) = cx.add_window_view(|_, _| Pill {
+            menu: menu.clone(),
+            clear_focus: clear_focus.clone(),
+            clears: clears.clone(),
+        });
+        cx.run_until_parked();
+        let name = cx.debug_bounds("name").unwrap();
+        let clear = cx.debug_bounds("clear").unwrap();
+        assert!(name.right() <= clear.left() && clear.right() <= px(160.0));
+        cx.simulate_click(name.center(), Modifiers::none());
+        assert!(menu.is_open());
+        cx.run_until_parked();
+        // The panel centers on the complete 160pt pill, including the ×.
+        assert_eq!(cx.debug_bounds("picker").unwrap().center().x, px(80.0));
+        assert_eq!(clears.get(), 0);
+        for count in 1..=2 {
+            cx.simulate_click(clear.center(), Modifiers::none());
+            assert!(!menu.is_open());
+            assert_eq!(clears.get(), count);
+        }
+        cx.update(|window, cx| window.focus(&clear_focus, cx));
+        cx.simulate_keystrokes("space");
+        assert!(!menu.is_open());
+        assert_eq!(clears.get(), 3);
+    }
 
     #[test]
     fn nested_scroll_chains_only_after_reaching_a_boundary() {
@@ -825,6 +886,7 @@ mod tests {
 
         let mut paths = vec![
             "icons/panel-left.svg",
+            "icons/minus.svg",
             "icons/plus.svg",
             "icons/arrow-left.svg",
             "icons/arrow-right.svg",
@@ -855,6 +917,9 @@ mod tests {
             "icons/sparkle.svg",
             "icons/zap.svg",
             "icons/panel-right.svg",
+            "icons/layout-grid.svg",
+            "icons/cloud-download.svg",
+            "icons/download.svg",
             "icons/x.svg",
             "icons/bot.svg",
             "icons/rotate-cw.svg",
