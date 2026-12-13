@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.3.8]
+
+- Switch projects from the redesigned new task picker or clear the selected project with one click.
+- See branches, ahead and behind counts, and local changes for each repository in the new task view and chat sidebar. Fetch or pull directly from the repository list.
+- Open a repository’s diff from its change counts, switch repositories in the review panel, and stage or unstage individual files. Commit staged changes and push the selected branch from the same panel.
+
 ## [0.3.7]
 
 - Improve the reliability of Linux and Windows release checks for Claude model discovery and quota retries. This patch has no user-facing changes.
