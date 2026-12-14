@@ -16,6 +16,14 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.4.0]
+
+- Embed Ghostty on macOS with daemon-managed terminal sessions that can be discovered, resumed, pinned, and handed off across desktop, web, and mobile clients.
+- Add a standalone tabbed Terminal page to the home sidebar with a top tab bar, directory picker, tab and screen shortcuts, font zoom, and in-place shell restart.
+- Ship the managed Launcher daemon CLI with remote updates and recoverable sessions.
+- Align desktop and web Git workflows with daemon-guarded repository writes and improved Windows checkout handling.
+- Improve provider client updates, checkpoint warnings, idle rendering, and macOS Computer Use reliability.
+
 ## [0.3.8]
 
 - Switch projects from the redesigned new task picker or clear the selected project with one click.
