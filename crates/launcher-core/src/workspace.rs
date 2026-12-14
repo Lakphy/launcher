@@ -753,7 +753,7 @@ fn local_review_range(
             None
         };
 
-        let paths = repo_sync::add_pathspecs(&mut command(), deadline)?;
+        let paths = repo_sync::add_pathspecs(&mut command(), ".", deadline)?;
         let output = crate::command_env::run_capture_with_input(
             command().args(repo_sync::ADD_ARGS),
             deadline.saturating_duration_since(Instant::now()),
@@ -1225,13 +1225,23 @@ mod tests {
 
     #[test]
     fn review_stages_one_literal_file_in_an_unborn_child_and_preserves_edits() {
+        // Both names are valid on Windows. As a Git pathspec the bracket
+        // expression would also select the sibling with a leading dash.
+        assert_literal_review_staging("[-] 文件.txt", "- 文件.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_treats_pathspec_magic_quotes_and_newlines_as_literal_names() {
+        assert_literal_review_staging(":(glob)*", "-quote\" 文件\n");
+    }
+
+    fn assert_literal_review_staging(name: &str, other: &str) {
         use ReviewDiffSource::{Staged, Uncommitted};
         let root = repository();
         let child = root.join("child");
         fs::create_dir_all(&child).unwrap();
         git_ok(&child, &["init", "-b", "main"]);
-        let name = ":(glob)*";
-        let other = "-quote\" 文件\n";
         fs::write(child.join(name), "first\n").unwrap();
         fs::write(child.join(other), "other\n").unwrap();
         let parent_index = fs::read(root.join(".git/index")).unwrap();

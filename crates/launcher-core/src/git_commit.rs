@@ -329,7 +329,7 @@ pub(crate) fn commit_and_push(
     let target = CommitTarget::read(&checkout)?;
     target.verify(&checkout, expected_revision)?;
     if let Some(cwd) = add_from {
-        checkout.add_changes(cwd)?;
+        checkout.add_changes(&worktree_scope(root, cwd)?)?;
     }
     match checkout
         .run(&["diff", "--cached", "--no-ext-diff", "--quiet", "--"])?
@@ -887,10 +887,12 @@ fn worktree_scope(root: &Path, cwd: &Path) -> anyhow::Result<String> {
     if relative.as_os_str().is_empty() {
         return Ok(".".into());
     }
-    Ok(format!(
-        ":(literal){}",
-        relative.to_str().context("invalid workspace path")?
-    ))
+    let path = relative.to_str().context("invalid workspace path")?;
+    // Git consumes slash-separated pathspecs, including those read from stdin.
+    // Backslashes are valid filename characters on Unix.
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    Ok(format!(":(literal){path}"))
 }
 
 fn worktree_status(checkout: &Checkout<'_>, scope: &str) -> anyhow::Result<String> {
@@ -1025,7 +1027,7 @@ mod tests {
     #[test]
     fn ordinary_commit_keeps_the_message_and_excludes_child_repositories_and_siblings() {
         let root = repository();
-        let cwd = root.join("sub [project]");
+        let cwd = root.join("outer").join("sub [project]");
         let nested = cwd.join("child [1]");
         fs::create_dir_all(&nested).unwrap();
         run_git(&nested, &["init", "-b", "main"]);
@@ -1059,7 +1061,7 @@ mod tests {
         );
         assert_eq!(
             git_stdout(&root, &["ls-files"]).unwrap(),
-            "README.md\nsub [project]/changed.txt"
+            "README.md\nouter/sub [project]/changed.txt"
         );
         fs::remove_dir_all(root).unwrap();
     }

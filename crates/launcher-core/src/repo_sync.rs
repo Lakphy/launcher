@@ -130,17 +130,16 @@ impl<'a> Checkout<'a> {
 
     pub(crate) fn command(&self) -> Command {
         let mut command = self.git();
-        command
-            .arg("--git-dir")
-            .arg(self.root.join(".git"))
-            .arg("--work-tree")
-            .arg(self.root);
+        // Keep the validated root as the process cwd. Git for Windows cannot
+        // reliably parse canonical Win32 verbatim paths as Git arguments.
+        // An explicit .git still prevents discovery of a parent checkout.
+        command.args(["--git-dir=.git", "--work-tree=."]);
         command
     }
 
-    pub(crate) fn add_changes(&self, cwd: &Path) -> Result<()> {
-        let paths = add_pathspecs(self.command().current_dir(cwd), self.deadline)?;
-        let output = self.capture(self.command().current_dir(cwd).args(ADD_ARGS), Some(paths))?;
+    pub(crate) fn add_changes(&self, scope: &str) -> Result<()> {
+        let paths = add_pathspecs(&mut self.command(), scope, self.deadline)?;
+        let output = self.capture(self.command().args(ADD_ARGS), Some(paths))?;
         ensure!(output.status.success(), "could not stage workspace changes");
         Ok(())
     }
@@ -185,7 +184,13 @@ pub(crate) const ADD_ARGS: [&str; 4] =
 
 /// Exclude independent child repositories from both the review's temporary
 /// index and an explicit "include unstaged" commit. Tracked gitlinks remain.
-pub(crate) fn add_pathspecs(command: &mut Command, deadline: Instant) -> Result<Vec<u8>> {
+pub(crate) fn add_pathspecs(
+    command: &mut Command,
+    scope: &str,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    let mut paths = scope.as_bytes().to_vec();
+    paths.push(0);
     let (exit, paths) = crate::repo_status::run(
         command.args([
             "ls-files",
@@ -193,11 +198,10 @@ pub(crate) fn add_pathspecs(command: &mut Command, deadline: Instant) -> Result<
             "--exclude-standard",
             "-z",
             "--",
-            ".",
+            scope,
         ]),
         deadline,
-        |mut input| {
-            let mut paths = b".\0".to_vec();
+        move |mut input| {
             let mut name = Vec::new();
             while input.read_until(0, &mut name)? != 0 {
                 if let Some(directory) = name.strip_suffix(b"/\0") {
@@ -476,5 +480,14 @@ mod tests {
                 assert_eq!(action(&replaced).unwrap_err().to_string(), UNAVAILABLE);
             }
         }
+        // The child can disappear after validation and locking, too.
+        let canonical = cwd.canonicalize().unwrap();
+        let checkout = Checkout::open(&canonical).unwrap();
+        let _guard = checkout.begin_write().unwrap();
+        fs::write(cwd.join("local.txt"), "child only").unwrap();
+        fs::remove_file(cwd.join(".git")).unwrap();
+        let result = checkout.run(&["add", "--", "local.txt"]).unwrap();
+        assert!(!result.status.success());
+        assert!(git(&fixture.root, &["ls-files"]).is_empty());
     }
 }
