@@ -1,0 +1,243 @@
+import type { RepoStatus, WorkspaceOperation, WorkspaceResult } from '@launcher/client'
+import { QueryClient, QueryClientProvider, defaultScheduler, notifyManager } from '@tanstack/react-query'
+import { act, useState, type ReactNode } from 'react'
+import { createRoot } from 'react-dom/client'
+import { expect, onTestFinished, test, vi } from 'vitest'
+import type { ActionMenuSection } from './primitives'
+import { RightPanel, type RightPanelTab } from './right-panel'
+
+// Exercise the real panel, query cache and daemon RPCs without browser layout,
+// menu portals or viewport measurements.
+vi.mock('@stylexjs/stylex', () => ({
+  create: (styles: unknown) => styles,
+  defineVars: (tokens: unknown) => tokens,
+  props: () => ({}),
+}))
+vi.mock('./code-surfaces', () => ({
+  CodeFileSurface: ({ contents, onChange }: { contents: string; onChange: (value: string) => void }) => (
+    <button data-editor onClick={() => onChange('unsaved draft')}>{contents}</button>
+  ),
+  CodeDiffSurface: () => null,
+}))
+vi.mock('./markdown-view', () => ({ MarkdownView: () => null }))
+vi.mock('./primitives/menu', () => ({
+  ActionMenu: ({ sections }: { sections: ActionMenuSection[] }) => sections.flatMap(({ items }) =>
+    items.map((item) => (
+      <button key={item.id} disabled={item.disabled} onClick={item.onSelect}>{item.label}</button>
+    )),
+  ),
+}))
+vi.mock('react-virtuoso', () => ({
+  Virtuoso: ({ data, itemContent }: {
+    data: unknown[]
+    itemContent: (index: number, item: unknown) => ReactNode
+  }) => data.map((row, index) => <div key={index}>{itemContent(index, row)}</div>),
+}))
+vi.mock('@ui-sdk/react/toast', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
+const client = vi.hoisted(() => ({ request: vi.fn() }))
+vi.mock('@/lib/daemon-context', () => ({
+  useDaemon: () => ({ client, phase: 'connected', config: { address: 'host' } }),
+}))
+
+const cwd = '/project'
+const repository = '/project/packages/nested'
+const path = 'src/new file.ts'
+const clean: RepoStatus = {
+  branch: 'main', upstream: 'origin/main', divergence: [0, 1],
+  staged: 0, unstaged: 0, uncommitted: 0,
+}
+
+async function renderPanel(legacy = false, editPath = 'packages/nested/' + path) {
+  const state = { dirty: true, staged: false, available: true }
+  const operations: WorkspaceOperation[] = []
+  function respond(operation: WorkspaceOperation): WorkspaceResult {
+    operations.push(operation)
+    switch (operation.type) {
+      case 'listTree':
+        return { type: 'workingTree', entries: [] }
+      case 'readTextFile':
+        return { type: 'textFile', content: 'disk version' }
+      case 'inspectBranches': {
+        if (legacy) return { type: 'branches', snapshot: null }
+        const status = state.dirty
+          ? { ...clean, uncommitted: 1, staged: Number(state.staged), unstaged: Number(!state.staged) }
+          : clean
+        const entries = [{ root: cwd, status: clean }]
+        if (state.available) entries.push({ root: repository, status })
+        return { type: 'repositories', entries, incomplete: false }
+      }
+      case 'collectReviewDiff': {
+        const changed = operation.repository === repository && state.dirty
+        return {
+          type: 'reviewDiff',
+          data: {
+            source: operation.source, patch: '', numstat: changed ? `1\t0\t${path}\n` : '',
+            completeContext: true,
+            stagedPaths: changed && state.staged ? [path] : [],
+            unstagedPaths: changed && !state.staged ? [path] : [],
+          },
+        }
+      }
+      case 'setReviewFileStaged':
+        state.staged = operation.staged
+        return { type: 'ack' }
+      case 'fetch':
+      case 'pull':
+        return { type: 'ack' }
+      default:
+        throw new Error(`Unexpected operation: ${operation.type}`)
+    }
+  }
+  client.request.mockImplementation(async ({ operation }: { operation: WorkspaceOperation }) => ({
+    type: 'workspace', result: respond(operation),
+  }))
+
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  notifyManager.setScheduler(queueMicrotask)
+  const queryClient = new QueryClient()
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  onTestFinished(() => {
+    act(() => root.unmount())
+    queryClient.clear()
+    notifyManager.setScheduler(defaultScheduler)
+    vi.unstubAllGlobals()
+    client.request.mockReset()
+  })
+  const onPublish = vi.fn()
+  function Panel({ workspace }: { workspace: string }) {
+    const [activeId, setActiveId] = useState('git')
+    const [tab, setTab] = useState<RightPanelTab>({ id: 'git', kind: 'diff', source: 'uncommitted' })
+    return (
+      <RightPanel
+        width={500}
+        cwd={workspace}
+        tabs={[tab, { id: 'edit', kind: 'files', selectedPath: editPath }]}
+        activeTabId={activeId}
+        backgroundWork={[]}
+        onUpdateTab={(_, patch) => setTab((current) => ({ ...current, ...patch } as RightPanelTab))}
+        onPublish={onPublish}
+        onSelectTab={setActiveId}
+        onCloseTab={vi.fn()}
+        onAddTab={vi.fn()}
+        onStopBackgroundWork={vi.fn()}
+        onClosePanel={vi.fn()}
+      />
+    )
+  }
+  const showWorkspace = (workspace: string) => act(async () => root.render(
+    <QueryClientProvider client={queryClient}><Panel workspace={workspace} /></QueryClientProvider>,
+  ))
+  await showWorkspace(cwd)
+  const button = (label: string) => Array.from(host.querySelectorAll('button'))
+    .find((item) => item.textContent === label || item.getAttribute('aria-label') === label)
+  const click = (label: string) => act(async () => button(label)!.click())
+  if (!legacy) await click('packages/nested')
+  return { state, host, operations, onPublish, button, click, showWorkspace }
+}
+
+test('staging refreshes the selected checkout and passes it to both publish actions', async () => {
+  const { click, button, operations, onPublish } = await renderPanel()
+  expect(button('+')?.title).toContain(repository)
+  await click('+')
+  expect(button('+')).toBeUndefined()
+  await click('Commit')
+  await click('Push')
+  expect(onPublish.mock.calls).toEqual([[repository, false], [repository, true]])
+  await click('−')
+  expect(button('+')?.disabled).toBe(false)
+  expect(operations.filter((op) => op.type === 'setReviewFileStaged')).toEqual([
+    { type: 'setReviewFileStaged', cwd, repository, relative_path: path, staged: true },
+    { type: 'setReviewFileStaged', cwd, repository, relative_path: path, staged: false },
+  ])
+})
+
+test('a dirty checkout rejects pull, then fetch refreshes status and enables pull on the same checkout', async () => {
+  const { click, button, operations, state } = await renderPanel()
+  expect(button('Pull')?.getAttribute('aria-disabled')).toBe('true')
+  await click('Pull')
+  expect(operations.some((op) => op.type === 'pull')).toBe(false)
+  state.dirty = false
+  await click('Fetch')
+  expect(button('Pull')?.getAttribute('aria-disabled')).toBe('false')
+  await click('Pull')
+  expect(operations.filter((op) => op.type === 'fetch' || op.type === 'pull')).toEqual([
+    { type: 'fetch', cwd: repository }, { type: 'pull', cwd: repository },
+  ])
+})
+
+test('refreshing a vanished checkout never changes the target back to the parent', async () => {
+  const { click, button, operations, state, host } = await renderPanel()
+  expect(button('Commit')?.disabled).toBe(false)
+  state.available = false
+  operations.length = 0
+  await click('Refresh')
+  expect(host.querySelector('[role="status"]')?.textContent).toContain('unavailable')
+  for (const action of ['Commit', 'Push', 'Fetch', 'Pull', '+']) {
+    expect(button(action)).toBeUndefined()
+  }
+  for (const operation of operations) {
+    if (operation.type === 'collectReviewDiff') expect(operation.repository).toBe(repository)
+  }
+})
+
+
+test('switching to review preserves unsaved edits and blocks a pull into the editor', async () => {
+  const { state, host, click, button, operations } = await renderPanel()
+  state.dirty = false
+  await click('Refresh')
+  expect(button('Pull')?.getAttribute('aria-disabled')).toBe('false')
+  const tab = (index: number) => act(async () => {
+    host.querySelectorAll<HTMLElement>('[role="tab"]')[index]!.click()
+    await vi.dynamicImportSettled()
+  })
+  await tab(1)
+  await act(async () => { await vi.dynamicImportSettled() })
+  await click('disk version')
+  await tab(0)
+  expect(button('Pull')?.getAttribute('aria-disabled')).toBe('true')
+  await click('Pull')
+  expect(operations.some((op) => op.type === 'pull')).toBe(false)
+  await tab(1)
+  expect(host.querySelector('[data-editor]')?.textContent).toBe('unsaved draft')
+})
+
+test('an older daemon retains workspace diff without offering checkout writes', async () => {
+  const { operations, button } = await renderPanel(true)
+  expect(operations).toContainEqual({ type: 'collectReviewDiff', cwd, source: 'uncommitted' })
+  for (const action of ['Commit', 'Push', 'Fetch', 'Pull', '+']) {
+    expect(button(action)).toBeUndefined()
+  }
+})
+
+test('a new worktree never receives a pending edit from the previous checkout', async () => {
+  const { click, host, operations, showWorkspace } = await renderPanel()
+  await act(async () => host.querySelectorAll<HTMLElement>('[role="tab"]')[1]!.click())
+  await act(async () => { await vi.dynamicImportSettled() })
+  await click('disk version')
+  await showWorkspace('/another/worktree')
+  const original = host.querySelector('textarea')
+  expect(original?.readOnly).toBe(true)
+  expect(original?.value).toBe('unsaved draft')
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('workspace changed')
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { ctrlKey: true, key: 's' })) })
+  expect(operations.some((op) => op.type === 'writeTextFile')).toBe(false)
+  await showWorkspace(cwd)
+  expect(host.querySelector('[data-editor]')?.textContent).toBe('unsaved draft')
+})
+
+test('a second session protects edits to the same checkout across worktree changes', async () => {
+  const first = await renderPanel()
+  const second = await renderPanel()
+  second.state.dirty = false
+  await second.click('Refresh')
+  expect(second.button('Pull')?.getAttribute('aria-disabled')).toBe('false')
+  await act(async () => first.host.querySelectorAll<HTMLElement>('[role="tab"]')[1]!.click())
+  await act(async () => { await vi.dynamicImportSettled() })
+  await first.click('disk version')
+  expect(second.button('Pull')?.getAttribute('aria-disabled')).toBe('true')
+  // Moving the editing session keeps the unsaved draft bound to its old checkout.
+  await first.showWorkspace('/unrelated')
+  expect(second.button('Pull')?.getAttribute('aria-disabled')).toBe('true')
+  await first.showWorkspace(cwd)
+})

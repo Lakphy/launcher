@@ -4,4 +4,9 @@ export type CommitSnapshot = { branch: string, additions: number, deletions: num
 /**
  * Review confirmation shows only the remote name and branch, never its URL.
  */
-push_destination?: string, };
+push_destination?: string,
+/**
+ * Opaque identity of the checkout, HEAD, index, and push destination.
+ * Keep absent when talking to a daemon that predates guarded Git writes.
+ */
+revision?: string, };

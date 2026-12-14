@@ -5,7 +5,39 @@ enum BranchOperation {
     Create(String),
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct BranchPickerTarget {
+    session_id: Uuid,
+    workspace: PathBuf,
+    repository: PathBuf,
+    planned: bool,
+}
+
 impl Launcher {
+    pub(super) fn current_branch_picker_target(&self) -> Option<BranchPickerTarget> {
+        let session = self.selected_session()?;
+        let workspace = self.workspace_path_for_session(session)?;
+        let (path, snapshot) = self.visible_branch_snapshot.as_ref()?;
+        (path == workspace).then(|| BranchPickerTarget {
+            session_id: session.id,
+            workspace: path.clone(),
+            repository: snapshot.repository.clone(),
+            planned: matches!(session.workspace, SessionWorkspace::NewWorktree { .. }),
+        })
+    }
+
+    fn branch_picker_current(&self) -> bool {
+        let Some(target) = self.branch_picker_target.as_ref() else {
+            return false;
+        };
+        self.current_branch_picker_target().as_ref() == Some(target)
+            && self
+                .selected_session()
+                .is_some_and(|session| !session.is_busy())
+            && !self.promptless_runtime_starts.contains(&target.session_id)
+            && !self.repository_busy(&target.repository)
+    }
+
     pub(super) fn sync_branch_picker_rows(&self, rows: &[crate::git_branch::BranchEntry]) {
         let mut cached = self.branch_picker_row_cache.borrow_mut();
         if cached.as_slice() == rows {
@@ -195,7 +227,7 @@ impl Launcher {
         let Some(session) = self.selected_session() else {
             return false;
         };
-        if session.is_busy() || self.branch_operation_pending {
+        if !self.branch_picker_current() {
             return false;
         }
         if matches!(session.workspace, SessionWorkspace::NewWorktree { .. }) {
@@ -236,7 +268,7 @@ impl Launcher {
     }
 
     pub(super) fn begin_branch_creation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.branch_operation_pending
+        if !self.branch_picker_current()
             || self.selected_session().is_none_or(|session| {
                 session.is_busy()
                     || matches!(session.workspace, SessionWorkspace::NewWorktree { .. })
@@ -272,7 +304,12 @@ impl Launcher {
     }
 
     pub(super) fn confirm_branch_creation(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.branch_picker_mode != BranchPickerMode::Create || self.branch_operation_pending {
+        if self.branch_picker_mode != BranchPickerMode::Create
+            || !self.branch_picker_current()
+            || self.selected_session().is_some_and(|session| {
+                matches!(session.workspace, SessionWorkspace::NewWorktree { .. })
+            })
+        {
             return false;
         }
         let branch = self
@@ -357,10 +394,14 @@ impl Launcher {
         operation: BranchOperation,
         cx: &mut Context<Self>,
     ) {
-        if self.branch_operation_pending {
+        if self.repository_has_unsaved_files(self.repository_root(&path)) {
+            self.show_warning_toast(tr!("repositories.save_first"));
+            cx.notify();
             return;
         }
-        self.branch_operation_pending = true;
+        let Some(root) = self.reserve_checkout(&path) else {
+            return;
+        };
         cx.notify();
         let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
         cx.spawn(async move |launcher, cx| {
@@ -368,6 +409,7 @@ impl Launcher {
                 .background_executor()
                 .spawn({
                     let path = path.clone();
+                    let repository = root.clone();
                     async move {
                         let (branch, create) = match operation {
                             BranchOperation::Checkout(branch) => (branch, false),
@@ -376,6 +418,7 @@ impl Launcher {
                         match workspace.request(
                             launcher_client::WorkspaceOperation::CheckoutBranch {
                                 cwd: path,
+                                repository: Some(repository),
                                 branch,
                                 create,
                             },
@@ -389,17 +432,16 @@ impl Launcher {
                 })
                 .await;
             let _ = launcher.update(cx, |launcher, cx| {
-                launcher.branch_operation_pending = false;
+                launcher.release_checkout(&root);
+                // A failed response may still follow a successful switch.
+                // Invalidate the original checkout even after a session change.
+                launcher.refresh_changed_repository(&path, &root, cx);
                 match result {
                     Ok(snapshot) => {
                         let current = snapshot.current.clone();
                         launcher.cache_sidebar_branch_label(&path, snapshot.display_branch());
-                        launcher.visible_branch_snapshot = Some((path.clone(), snapshot));
-                        launcher.branch_snapshots.invalidate(&path);
-                        let selected_path = launcher
-                            .selected_workspace_path()
-                            .map(std::path::Path::to_path_buf);
-                        if selected_path.as_ref() == Some(&path) {
+                        if launcher.selected_workspace_path() == Some(path.as_path()) {
+                            launcher.visible_branch_snapshot = Some((path.clone(), snapshot));
                             if let Some(current) = current
                                 && let Some(session) = launcher.selected_session_mut()
                                 && let SessionWorkspace::Worktree { branch, .. } =
@@ -407,14 +449,26 @@ impl Launcher {
                             {
                                 *branch = current;
                             }
-                            launcher.invalidate_workspace_queries(cx);
-                            launcher.reload_clean_right_panel_file_editors(cx);
                             launcher.save();
                         }
                     }
                     Err(error) => {
-                        launcher.show_toast(tr!("errors.change_branch", error = error));
+                        let detail = error.to_string();
+                        launcher.show_toast(
+                            if detail.contains("Git operation already in progress") {
+                                tr!("repositories.busy")
+                            } else if detail.contains("selected repository") {
+                                tr!("repositories.unavailable")
+                            } else {
+                                tr!("errors.change_branch", error = error)
+                            },
+                        );
                     }
+                }
+                if launcher.selected_workspace_path().is_some_and(|current| {
+                    current == path || current.starts_with(&root) || root.starts_with(current)
+                }) {
+                    launcher.reload_clean_right_panel_file_editors(cx);
                 }
                 cx.notify();
             });

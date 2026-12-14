@@ -98,6 +98,7 @@ impl RepositoryCard {
                 .first()
                 .filter(|row| workspace.starts_with(&row.root))?,
         };
+        row.status.as_ref()?;
         Some((row.root.as_path(), row.label.as_ref()))
     }
 

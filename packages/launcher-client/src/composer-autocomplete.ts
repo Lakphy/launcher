@@ -42,7 +42,9 @@ export function detectComposerTrigger(text: string, cursor: number): ComposerTri
 function isSupportedInNonDesktopClient(
   command: SlashCommand,
   provider?: ProviderKind,
+  localCommands?: ReadonlySet<string>,
 ): boolean {
+  if (localCommands?.has(command.name)) return true
   if (command.scope === 'Launcher') {
     return command.name === 'resume'
   }
@@ -59,15 +61,18 @@ export function mergeComposerCommands(
   discovered: SlashCommand[],
   reported: ReportedCommand[],
   provider?: ProviderKind,
+  /** Extra Launcher tools supported by this client, e.g. Git on the web. */
+  localCommands?: ReadonlySet<string>,
 ): SlashCommand[] {
   const merged = discovered
-    .filter((command) => isSupportedInNonDesktopClient(command, provider))
+    .filter((command) => isSupportedInNonDesktopClient(command, provider, localCommands))
     .map((command) => ({ ...command }))
   const byName = new Map(merged.map((command) => [command.name, command]))
   for (const report of reported) {
     const known = byName.get(report.name)
     if (known) {
-      if (known.bridged) {
+      if (known.bridged || (known.scope === 'Launcher' && localCommands?.has(known.name))) {
+        known.scope = 'Builtin'
         known.bridged = false
         known.argument_hint = null
         known.template = null

@@ -3,8 +3,10 @@
 //! background executor; render code consumes only the returned snapshots.
 
 use crate::command_env::{CapturedOutput, run_capture};
+use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -16,7 +18,6 @@ use crate::model::ProviderKind;
 use crate::repo_sync::Checkout;
 pub use launcher_protocol::git::{AgentInvocation, CommitSnapshot as Snapshot};
 
-const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const AGENT_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_DIFF_BYTES: usize = 96 * 1024;
 const MAX_ERROR_CHARS: usize = 4_000;
@@ -34,47 +35,56 @@ const CODEX_COMMIT_MODEL: &str = "gpt-5.6-luna";
 const CODEX_COMMIT_EFFORT: &str = r#"model_reasoning_effort="none""#;
 
 pub fn inspect(cwd: &Path) -> anyhow::Result<Snapshot> {
-    ensure_repository(cwd)?;
-    let current = git_optional_stdout(cwd, &["branch", "--show-current"])?
-        .filter(|branch| !branch.is_empty());
-    let attached = current.is_some()
-        && git_capture(cwd, &["rev-parse", "--verify", "HEAD"])?
-            .status
-            .success();
-    let branch = current
-        .or_else(|| {
-            git_optional_stdout(cwd, &["rev-parse", "--short", "HEAD"])
-                .ok()
-                .flatten()
-        })
-        .unwrap_or_else(|| "HEAD".to_owned());
-    let status = git_stdout(cwd, &["status", "--porcelain=v1", "--untracked-files=all"])?;
-    let (has_staged, has_unstaged) = status_flags(&status);
-    let (additions, deletions) = numstat(cwd, &["diff", "--numstat", "HEAD", "--"])
-        .unwrap_or_else(|_| combined_numstat(cwd));
-    let (staged_additions, staged_deletions) =
-        numstat(cwd, &["diff", "--cached", "--numstat", "--"]).unwrap_or_default();
-    let can_push = attached
-        && (push_target(cwd, &branch)?
-            .and_then(|target| {
-                git_optional_stdout(cwd, &["rev-list", "--count", &format!("{target}..HEAD")])
-                    .ok()
-                    .flatten()
-            })
-            .and_then(|count| count.parse::<u64>().ok())
-            .is_some_and(|count| count > 0)
-            || (upstream(cwd)?.is_none() && remote_for_branch(cwd, &branch)?.is_some()));
-    Ok(Snapshot {
-        branch,
-        additions,
-        deletions,
-        staged_additions,
-        staged_deletions,
-        has_staged,
-        has_unstaged,
-        can_push,
-        push_destination: None,
-    })
+    let root = crate::repo_sync::root(cwd)?;
+    let checkout = Checkout::open(&root)?;
+    let mut snapshot = inspect_checkout(&checkout)?;
+    let scope = worktree_scope(&root, cwd)?;
+    let status = worktree_status(&checkout, &scope)?;
+    snapshot.has_unstaged = status
+        .lines()
+        .any(|line| line.as_bytes().get(1).is_some_and(|y| *y != b' '));
+    let tracked = |base: &[&str]| {
+        let mut args = vec![
+            "diff",
+            "--numstat",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+        ];
+        args.extend_from_slice(base);
+        args.extend_from_slice(&["--", scope.as_str()]);
+        numstat(&checkout, &args)
+    };
+    // A commit always consumes the entire index. Only automatic staging is
+    // restricted to the workspace directory when it is below the root.
+    if let Ok((mut additions, mut deletions)) = tracked(&["HEAD"]) {
+        if scope != "." && snapshot.has_staged {
+            let outside = scope.replacen(":(literal)", ":(exclude,literal)", 1);
+            let (added, removed) = numstat(
+                &checkout,
+                &[
+                    "diff",
+                    "--cached",
+                    "--numstat",
+                    "--no-renames",
+                    "--",
+                    &outside,
+                ],
+            )?;
+            additions += added;
+            deletions += removed;
+        }
+        snapshot.additions = additions;
+        snapshot.deletions = deletions;
+    } else {
+        let (added, removed) = tracked(&[])?;
+        snapshot.additions += added;
+        snapshot.deletions += removed;
+    }
+    if status.lines().any(|line| line.starts_with("?? ")) {
+        snapshot.additions += crate::git_branch::untracked_line_additions(cwd);
+    }
+    Ok(snapshot)
 }
 
 pub fn generate_message(
@@ -160,43 +170,27 @@ pub fn generate_message(
 }
 
 pub fn commit(cwd: &Path, message: &str, include_unstaged: bool) -> anyhow::Result<()> {
-    ensure_repository(cwd)?;
-    let message = normalize_message(message).ok_or_else(|| anyhow!("enter a commit message"))?;
-    if include_unstaged {
-        git_success(cwd, &["add", "-A", "--", "."])?;
-    }
-    let staged = git_capture(cwd, &["diff", "--cached", "--quiet", "--"])?;
-    match staged.status.code() {
-        Some(1) => {}
-        Some(0) => bail!("there are no staged changes to commit"),
-        _ => bail!(
-            "could not inspect staged changes: {}",
-            command_error(&staged)
-        ),
-    }
-    git_success(cwd, &["commit", "-m", &message])?;
-    Ok(())
+    commit_and_push(
+        &crate::repo_sync::root(cwd)?,
+        message,
+        include_unstaged.then_some(cwd),
+        false,
+        None,
+    )
 }
 
 pub fn push(cwd: &Path) -> anyhow::Result<()> {
-    ensure_repository(cwd)?;
-    if upstream(cwd)?.is_some() {
-        git_success(cwd, &["push"])?;
-        return Ok(());
-    }
-    let branch = git_optional_stdout(cwd, &["branch", "--show-current"])?
-        .filter(|branch| !branch.is_empty())
-        .ok_or_else(|| anyhow!("cannot push a detached HEAD"))?;
-    let remote = remote_for_branch(cwd, &branch)?
-        .ok_or_else(|| anyhow!("no Git remote is configured for this branch"))?;
-    git_success(cwd, &["push", "--set-upstream", &remote, &branch])?;
-    Ok(())
+    push_checkout(&crate::repo_sync::root(cwd)?, None)
 }
 
-/// The review dialog always acts on the index. Read only that tree, including
-/// for an unborn branch, and keep the destination logic identical to Push.
+/// Review and ordinary commits share the same target and push rules.
 pub(crate) fn inspect_review(cwd: &Path) -> anyhow::Result<Snapshot> {
-    let checkout = Checkout::open(cwd)?;
+    inspect_checkout(&Checkout::open(cwd)?)
+}
+
+fn inspect_checkout(checkout: &Checkout<'_>) -> anyhow::Result<Snapshot> {
+    let target = CommitTarget::read(checkout)?;
+    let revision = Some(target.revision(checkout)?);
     let staged = checkout.run(&[
         "diff",
         "--cached",
@@ -209,33 +203,26 @@ pub(crate) fn inspect_review(cwd: &Path) -> anyhow::Result<Snapshot> {
     ensure!(staged.status.success(), "could not inspect staged changes");
     let (staged_additions, staged_deletions) =
         parse_numstat(&String::from_utf8_lossy(&staged.stdout));
-    let branch = review_branch(&checkout)?;
-    let (push_destination, can_push) = if let Some(branch) = &branch
-        && let Ok(target) = review_push_target(&checkout, branch)
-    {
-        // Commit & Push can publish the first commit, but standalone Push
-        // requires a branch that already points at a commit.
-        let destination = format!("{}/{branch}", target.remote);
-        let tracking = format!("refs/remotes/{destination}");
-        let can_push = target.has_commit
-            && (target.set_upstream
-                || !checkout
-                    .run(&["merge-base", "--is-ancestor", "HEAD", &tracking])?
-                    .status
-                    .success());
-        (Some(destination), can_push)
-    } else {
-        (None, false)
-    };
-    let branch = match branch {
+    let (push_destination, can_push) =
+        if let (Some(branch), Some(push)) = (&target.branch, &target.push) {
+            let destination = format!("{}/{branch}", push.remote);
+            let tracking = format!("refs/remotes/{destination}");
+            let can_push = target.head.is_some()
+                && (push.set_upstream
+                    || !checkout
+                        .run(&["merge-base", "--is-ancestor", "HEAD", &tracking])?
+                        .status
+                        .success());
+            (Some(destination), can_push)
+        } else {
+            (None, false)
+        };
+    let branch = match target.branch {
         Some(branch) => branch,
-        None => {
-            let hash = checkout.run(&["rev-parse", "--short", "HEAD"])?;
-            ensure!(hash.status.success(), "Git repository unavailable");
-            String::from_utf8(hash.stdout)?.trim_end().to_owned()
-        }
+        None => git_stdout(checkout, &["rev-parse", "--short", "HEAD"])?,
     };
     Ok(Snapshot {
+        revision,
         branch,
         additions: staged_additions,
         deletions: staged_deletions,
@@ -248,12 +235,102 @@ pub(crate) fn inspect_review(cwd: &Path) -> anyhow::Result<Snapshot> {
     })
 }
 
-/// A review action must never imply 'git add -A'. Partially staged files
-/// retain their other changes, even when the user enters a multiline message.
-pub(crate) fn commit_review(cwd: &Path, message: &str) -> anyhow::Result<()> {
-    let checkout = Checkout::open(cwd)?;
+struct CommitTarget {
+    branch: Option<String>,
+    head: Option<String>,
+    push: Option<ReviewPushTarget>,
+}
+
+impl CommitTarget {
+    fn read(checkout: &Checkout<'_>) -> anyhow::Result<Self> {
+        let branch = review_branch(checkout)?;
+        let output = checkout.run(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
+        let head = match output.status.code() {
+            Some(0) => Some(String::from_utf8(output.stdout)?.trim_end().to_owned()),
+            Some(1) if branch.is_some() => None,
+            _ => bail!("Git repository unavailable"),
+        };
+        // A repository without a usable remote can still be committed locally.
+        let push = branch
+            .as_deref()
+            .and_then(|name| review_push_target(checkout, name).ok());
+        Ok(Self { branch, head, push })
+    }
+
+    fn revision(&self, checkout: &Checkout<'_>) -> anyhow::Result<String> {
+        let mut digest = Sha256::new();
+        digest.update(checkout.root.canonicalize()?.as_os_str().as_encoded_bytes());
+        for field in [&self.branch, &self.head] {
+            digest.update([0]);
+            digest.update(field.as_deref().unwrap_or_default().as_bytes());
+        }
+        digest.update([0]);
+        if let Some(target) = &self.push {
+            digest.update(target.remote.as_bytes());
+            digest.update([0, u8::from(target.set_upstream)]);
+            digest.update(target.urls_digest);
+        }
+        digest.update([0]);
+        // Stream the entire NUL-delimited diff. A bounded command capture
+        // would silently miss changes beyond the first MiB of a large index.
+        let (exit, revision) = crate::repo_status::run(
+            checkout.command().args([
+                "diff",
+                "--cached",
+                "--raw",
+                "-z",
+                "--no-abbrev",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "--",
+            ]),
+            checkout.deadline,
+            move |mut input| {
+                let mut chunk = [0; 8192];
+                loop {
+                    let n = input.read(&mut chunk)?;
+                    if n == 0 {
+                        return Ok(format!("{:x}", digest.finalize()));
+                    }
+                    digest.update(&chunk[..n]);
+                }
+            },
+        )?;
+        ensure!(exit.success(), "could not inspect staged changes");
+        Ok(revision)
+    }
+
+    fn verify(&self, checkout: &Checkout<'_>, expected: Option<&str>) -> anyhow::Result<()> {
+        if let Some(expected) = expected {
+            ensure!(
+                self.revision(checkout)? == expected,
+                "Git target changed since inspection"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Only an ordinary workspace commit can request staging. Keep the checkout,
+/// write permit and deadline across validation, optional add, commit and push.
+pub(crate) fn commit_and_push(
+    root: &Path,
+    message: &str,
+    add_from: Option<&Path>,
+    push: bool,
+    expected_revision: Option<&str>,
+) -> anyhow::Result<()> {
+    let checkout = Checkout::open(root)?;
+    let _write = checkout.begin_write()?;
     let message = message.trim();
     ensure!(!message.is_empty(), "enter a commit message");
+    let target = CommitTarget::read(&checkout)?;
+    target.verify(&checkout, expected_revision)?;
+    if let Some(cwd) = add_from {
+        checkout.add_changes(cwd)?;
+    }
     match checkout
         .run(&["diff", "--cached", "--no-ext-diff", "--quiet", "--"])?
         .status
@@ -265,6 +342,9 @@ pub(crate) fn commit_review(cwd: &Path, message: &str) -> anyhow::Result<()> {
     }
     let output = checkout.run(&["commit", "-m", message])?;
     ensure!(output.status.success(), "Git commit failed");
+    if push {
+        push_after_commit(&checkout, &target).context("commit succeeded but push failed")?;
+    }
     Ok(())
 }
 
@@ -275,18 +355,15 @@ fn review_branch(checkout: &Checkout<'_>) -> anyhow::Result<Option<String>> {
     Ok((!name.is_empty()).then_some(name))
 }
 
+#[derive(PartialEq, Eq)]
 struct ReviewPushTarget {
     remote: String,
     set_upstream: bool,
-    has_commit: bool,
+    urls_digest: [u8; 32],
 }
 
 fn review_push_target(checkout: &Checkout<'_>, branch: &str) -> anyhow::Result<ReviewPushTarget> {
     let branch_ref = format!("refs/heads/{branch}");
-    let has_commit = checkout
-        .run(&["show-ref", "--verify", "--quiet", &branch_ref])?
-        .status
-        .success();
     let config = |key: &str| -> anyhow::Result<Option<String>> {
         let output = checkout.run(&["config", "--get", key])?;
         match output.status.code() {
@@ -322,18 +399,48 @@ fn review_push_target(checkout: &Checkout<'_>, branch: &str) -> anyhow::Result<R
             || merge.as_ref().is_none_or(|name| name == &branch_ref),
         "the upstream branch has a different name"
     );
+    // Changing the push URL under the same remote name also invalidates a
+    // confirmation. Never return a credential-bearing URL in the snapshot.
+    let urls = checkout.run(&["remote", "get-url", "--push", "--all", "--", remote])?;
+    ensure!(
+        urls.status.success(),
+        "could not inspect Git push configuration"
+    );
     Ok(ReviewPushTarget {
         remote: remote.to_owned(),
         set_upstream: merge.is_none() || tracking_remote.is_none(),
-        has_commit,
+        urls_digest: Sha256::digest(&urls.stdout).into(),
     })
 }
 
-pub(crate) fn push_review(cwd: &Path) -> anyhow::Result<()> {
-    let checkout = Checkout::open(cwd)?;
-    let branch = review_branch(&checkout)?.ok_or_else(|| anyhow!("cannot push a detached HEAD"))?;
-    let target = review_push_target(&checkout, &branch)?;
-    ensure!(target.has_commit, "cannot push an unborn branch");
+pub(crate) fn push_checkout(root: &Path, expected_revision: Option<&str>) -> anyhow::Result<()> {
+    let checkout = Checkout::open(root)?;
+    let _write = checkout.begin_write()?;
+    let target = CommitTarget::read(&checkout)?;
+    target.verify(&checkout, expected_revision)?;
+    push_target(&checkout, &target)
+}
+
+fn push_after_commit(checkout: &Checkout<'_>, before: &CommitTarget) -> anyhow::Result<()> {
+    // A post-commit hook may have switched branches or changed a remote.
+    let after = CommitTarget::read(checkout)?;
+    ensure!(
+        before.branch == after.branch && before.push == after.push,
+        "Git target changed since inspection"
+    );
+    push_target(checkout, &after)
+}
+
+fn push_target(checkout: &Checkout<'_>, current: &CommitTarget) -> anyhow::Result<()> {
+    let branch = current
+        .branch
+        .as_deref()
+        .context("cannot push a detached HEAD")?;
+    ensure!(current.head.is_some(), "cannot push an unborn branch");
+    let target = current
+        .push
+        .as_ref()
+        .context("no Git remote is configured for this branch")?;
     // Explicitly push one named branch. Ignore broad remote.*.push refspecs,
     // mirror mode, automatic tags and submodule recursion.
     let mirror = format!("remote.{}.mirror=false", target.remote);
@@ -356,19 +463,44 @@ pub(crate) fn push_review(cwd: &Path) -> anyhow::Result<()> {
 }
 
 fn commit_prompt(cwd: &Path, include_unstaged: bool) -> anyhow::Result<String> {
-    ensure_repository(cwd)?;
-    let staged_status = git_stdout(cwd, &["diff", "--cached", "--name-status", "--"])?;
+    let root = if include_unstaged {
+        crate::repo_sync::root(cwd)?
+    } else {
+        cwd.to_owned()
+    };
+    let checkout = Checkout::open(&root)?;
     let staged = git_stdout(
-        cwd,
-        &["diff", "--cached", "--no-ext-diff", "--no-color", "--"],
+        &checkout,
+        &[
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--",
+        ],
     )?;
     let (status, unstaged) = if include_unstaged {
+        let scope = worktree_scope(&root, cwd)?;
         (
-            git_stdout(cwd, &["status", "--short", "--untracked-files=all"])?,
-            git_stdout(cwd, &["diff", "--no-ext-diff", "--no-color", "--"])?,
+            worktree_status(&checkout, &scope)?,
+            git_stdout(
+                &checkout,
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--",
+                    &scope,
+                ],
+            )?,
         )
     } else {
-        (staged_status, String::new())
+        (
+            git_stdout(&checkout, &["diff", "--cached", "--name-status", "--"])?,
+            String::new(),
+        )
     };
     if status.trim().is_empty() && staged.trim().is_empty() && unstaged.trim().is_empty() {
         bail!("there are no changes to describe");
@@ -749,34 +881,40 @@ fn truncate_utf8(mut value: String, limit: usize) -> (String, bool) {
     (value, true)
 }
 
-fn ensure_repository(cwd: &Path) -> anyhow::Result<()> {
-    git_success(cwd, &["rev-parse", "--git-dir"]).map(|_| ())
+fn worktree_scope(root: &Path, cwd: &Path) -> anyhow::Result<String> {
+    let directory = cwd.canonicalize()?;
+    let relative = directory.strip_prefix(root)?;
+    if relative.as_os_str().is_empty() {
+        return Ok(".".into());
+    }
+    Ok(format!(
+        ":(literal){}",
+        relative.to_str().context("invalid workspace path")?
+    ))
 }
 
-fn status_flags(status: &str) -> (bool, bool) {
-    status
+fn worktree_status(checkout: &Checkout<'_>, scope: &str) -> anyhow::Result<String> {
+    // Preserve the leading space marking an unstaged-only path. With -uall
+    // a trailing slash on an untracked record denotes a separate checkout.
+    let status = git_stdout(
+        checkout,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--",
+            scope,
+        ],
+    )?;
+    Ok(status
         .lines()
-        .fold((false, false), |(staged, unstaged), line| {
-            let bytes = line.as_bytes();
-            if bytes.len() < 2 {
-                return (staged, unstaged);
-            }
-            let x = bytes[0];
-            let y = bytes[1];
-            (
-                staged || (x != b' ' && x != b'?'),
-                unstaged || y != b' ' || x == b'?',
-            )
-        })
+        .filter(|line| !(line.starts_with("?? ") && (line.ends_with('/') || line.ends_with("/\""))))
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
-fn combined_numstat(cwd: &Path) -> (u64, u64) {
-    let staged = numstat(cwd, &["diff", "--cached", "--numstat", "--"]).unwrap_or_default();
-    let unstaged = numstat(cwd, &["diff", "--numstat", "--"]).unwrap_or_default();
-    (staged.0 + unstaged.0, staged.1 + unstaged.1)
-}
-
-fn numstat(cwd: &Path, args: &[&str]) -> anyhow::Result<(u64, u64)> {
+fn numstat(cwd: &Checkout<'_>, args: &[&str]) -> anyhow::Result<(u64, u64)> {
     let output = git_stdout(cwd, args)?;
     Ok(parse_numstat(&output))
 }
@@ -793,85 +931,12 @@ fn parse_numstat(output: &str) -> (u64, u64) {
     })
 }
 
-fn upstream(cwd: &Path) -> anyhow::Result<Option<String>> {
-    git_optional_stdout(
-        cwd,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-    )
-}
-
-fn remote_for_branch(cwd: &Path, branch: &str) -> anyhow::Result<Option<String>> {
-    let remotes = git_stdout(cwd, &["remote"])?;
-    let mut remotes = remotes.lines().filter(|remote| !remote.is_empty());
-    if remotes.clone().any(|remote| remote == "origin") {
-        return Ok(Some("origin".to_owned()));
-    }
-    let _ = branch;
-    Ok(remotes.next().map(str::to_owned))
-}
-
-fn push_target(cwd: &Path, branch: &str) -> anyhow::Result<Option<String>> {
-    if let Some(upstream) = upstream(cwd)? {
-        return Ok(Some(upstream));
-    }
-    let Some(remote) = remote_for_branch(cwd, branch)? else {
-        return Ok(None);
-    };
-    let target = format!("{remote}/{branch}");
-    let exists = git_capture(
-        cwd,
-        &[
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/remotes/{target}"),
-        ],
-    )?;
-    Ok(exists.status.success().then_some(target))
-}
-
-fn git_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let output = git_success(cwd, args)?;
+fn git_stdout(checkout: &Checkout<'_>, args: &[&str]) -> anyhow::Result<String> {
+    let output = checkout.run(args)?;
+    ensure!(output.status.success(), "Git command failed");
     Ok(String::from_utf8_lossy(&output.stdout)
         .trim_end()
         .to_owned())
-}
-
-fn git_optional_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<Option<String>> {
-    let output = git_capture(cwd, args)?;
-    if output.status.success() {
-        return Ok(Some(
-            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-        ));
-    }
-    if output.status.code() == Some(1) || output.status.code() == Some(128) {
-        return Ok(None);
-    }
-    bail!("Git command failed: {}", command_error(&output))
-}
-
-fn git_success(cwd: &Path, args: &[&str]) -> anyhow::Result<CapturedOutput> {
-    let output = git_capture(cwd, args)?;
-    if output.status.success() {
-        Ok(output)
-    } else {
-        bail!("Git command failed: {}", command_error(&output))
-    }
-}
-
-fn git_capture(cwd: &Path, args: &[&str]) -> anyhow::Result<CapturedOutput> {
-    let mut command = crate::command_env::command("git");
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_EDITOR", "true");
-    run_capture(&mut command, GIT_TIMEOUT)
 }
 
 fn command_error(output: &CapturedOutput) -> String {
@@ -892,6 +957,15 @@ fn command_error(output: &CapturedOutput) -> String {
 mod tests {
     use super::*;
     use crate::workspace::{WorkspaceOperation, WorkspaceResult, execute};
+
+    fn git_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
+        let output = crate::repo_sync::plain_git()
+            .current_dir(cwd)
+            .args(args)
+            .output()?;
+        ensure!(output.status.success(), "Git command failed");
+        Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
+    }
 
     fn run_git(cwd: &Path, args: &[&str]) {
         let output = crate::command_env::plain_command("git")
@@ -949,14 +1023,163 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_commit_keeps_the_message_and_excludes_child_repositories_and_siblings() {
+        let root = repository();
+        let cwd = root.join("sub [project]");
+        let nested = cwd.join("child [1]");
+        fs::create_dir_all(&nested).unwrap();
+        run_git(&nested, &["init", "-b", "main"]);
+        fs::write(nested.join("secret"), "other checkout\n").unwrap();
+        fs::write(cwd.join("changed.txt"), "in scope\n").unwrap();
+        fs::write(root.join("README.md"), "outside scope\n").unwrap();
+        let preview = inspect(&cwd).unwrap();
+        assert!(!preview.has_staged && preview.has_unstaged);
+        assert_eq!((preview.additions, preview.deletions), (1, 0));
+        let prompt = commit_prompt(&cwd, true).unwrap();
+        assert!(prompt.contains("changed.txt"));
+        assert!(!prompt.contains("README.md") && !prompt.contains("outside scope"));
+        let expected_revision = preview.revision;
+        assert!(expected_revision.is_some());
+        let message = "A subject.\n\nA second line.";
+        execute(WorkspaceOperation::Commit {
+            cwd,
+            message: message.to_owned(),
+            include_unstaged: true,
+            push: false,
+            expected_revision,
+        })
+        .unwrap();
+        assert_eq!(
+            git_stdout(&root, &["log", "-1", "--pretty=%B"]).unwrap(),
+            message
+        );
+        assert_eq!(
+            git_stdout(&root, &["show", "HEAD:README.md"]).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            git_stdout(&root, &["ls-files"]).unwrap(),
+            "README.md\nsub [project]/changed.txt"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn confirmations_reject_changed_content_even_when_counts_match_and_do_not_stage() {
+        let root = repository();
+        fs::write(root.join("README.md"), "first\n").unwrap();
+        run_git(&root, &["add", "README.md"]);
+        let preview = inspect_review(&root).unwrap();
+        assert!(preview.revision.is_some());
+        assert_eq!(preview.revision, inspect(&root).unwrap().revision);
+        fs::write(root.join("README.md"), "second\n").unwrap();
+        run_git(&root, &["add", "README.md"]);
+        fs::write(root.join("README.md"), "third\n").unwrap();
+        let updated = inspect_review(&root).unwrap();
+        assert_eq!(preview.staged_additions, updated.staged_additions);
+        assert_ne!(preview.revision, updated.revision);
+        for operation in [
+            WorkspaceOperation::ReviewCommit {
+                cwd: root.clone(),
+                repository: root.clone(),
+                message: "stale".into(),
+                push: false,
+                expected_revision: preview.revision.clone(),
+            },
+            WorkspaceOperation::Commit {
+                cwd: root.clone(),
+                message: "stale".into(),
+                include_unstaged: true,
+                push: true,
+                expected_revision: preview.revision,
+            },
+        ] {
+            assert_eq!(
+                execute(operation).unwrap_err().to_string(),
+                "Git target changed since inspection"
+            );
+        }
+        assert_eq!(
+            git_stdout(&root, &["show", ":README.md"]).unwrap(),
+            "second"
+        );
+        assert_eq!(
+            git_stdout(&root, &["show", "HEAD:README.md"]).unwrap(),
+            "one"
+        );
+        execute(WorkspaceOperation::ReviewCommit {
+            cwd: root.clone(),
+            repository: root.clone(),
+            message: "confirmed".into(),
+            push: false,
+            expected_revision: updated.revision,
+        })
+        .unwrap();
+        assert_eq!(
+            git_stdout(&root, &["show", "HEAD:README.md"]).unwrap(),
+            "second"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn push_confirmation_is_bound_to_remote_url_branch_and_head() {
+        let root = repository();
+        run_git(&root, &["init", "--bare", "other.git"]);
+        run_git(&root, &["remote", "add", "origin", "./unavailable.git"]);
+        let before = inspect_review(&root).unwrap();
+        assert_eq!(before.push_destination.as_deref(), Some("origin/main"));
+        assert_eq!(before.revision.as_ref().unwrap().len(), 64);
+        run_git(
+            &root,
+            &["remote", "set-url", "--push", "origin", "./other.git"],
+        );
+        let redirected = inspect_review(&root).unwrap();
+        assert_eq!(before.push_destination, redirected.push_destination);
+        assert_ne!(before.revision, redirected.revision);
+        for operation in [
+            WorkspaceOperation::ReviewPush {
+                cwd: root.clone(),
+                repository: root.clone(),
+                expected_revision: before.revision.clone(),
+            },
+            WorkspaceOperation::Push {
+                cwd: root.clone(),
+                expected_revision: before.revision,
+            },
+        ] {
+            assert_eq!(
+                execute(operation).unwrap_err().to_string(),
+                "Git target changed since inspection"
+            );
+        }
+        assert!(
+            git_stdout(&root.join("other.git"), &["for-each-ref"])
+                .unwrap()
+                .is_empty()
+        );
+        run_git(&root, &["switch", "-c", "topic"]);
+        let switched = inspect_review(&root).unwrap();
+        assert_ne!(switched.revision, redirected.revision);
+        run_git(&root, &["commit", "--allow-empty", "-m", "changed head"]);
+        assert_eq!(
+            push_checkout(&root, switched.revision.as_deref())
+                .unwrap_err()
+                .to_string(),
+            "Git target changed since inspection",
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn review_commit_uses_only_the_selected_checkout_index_even_on_an_unborn_branch() {
         let parent = repository();
         fs::write(parent.join("README.md"), "parent\n").unwrap();
         run_git(&parent, &["add", "README.md"]);
         let child = parent.join("child");
         fs::create_dir(&child).unwrap();
-        assert!(commit_review(&child, "must not reach parent").is_err());
-        assert!(push_review(&child).is_err());
+        assert!(commit_and_push(&child, "must not reach parent", None, false, None).is_err());
+        assert!(push_checkout(&child, None).is_err());
 
         run_git(&child, &["init", "-b", "main"]);
         run_git(&child, &["config", "user.name", "Launcher Tests"]);
@@ -971,8 +1194,9 @@ mod tests {
         assert!(preview.has_staged && !preview.can_push);
         assert_eq!(preview.push_destination.as_deref(), Some("origin/main"));
         assert_eq!(preview.staged_additions, 1);
-        assert!(commit_review(&child, "  ").is_err());
+        assert!(commit_and_push(&child, "  ", None, false, None).is_err());
         let partial = execute(WorkspaceOperation::ReviewCommit {
+            expected_revision: None,
             cwd: parent.clone(),
             repository: child.clone(),
             message: "Initial change\n\nMore detail.".into(),
@@ -993,7 +1217,7 @@ mod tests {
             fs::read_to_string(child.join("README.md")).unwrap(),
             "staged\nlater\n"
         );
-        assert!(commit_review(&child, "no more staged changes").is_err());
+        assert!(commit_and_push(&child, "no more staged changes", None, false, None).is_err());
         assert_eq!(
             git_stdout(&parent, &["show", "HEAD:README.md"]).unwrap(),
             "one"
@@ -1025,6 +1249,7 @@ mod tests {
         assert_eq!(preview.push_destination.as_deref(), Some("publish/main"));
         assert!(matches!(
             execute(WorkspaceOperation::ReviewPush {
+                expected_revision: None,
                 cwd: checkout.clone(),
                 repository: checkout.clone()
             }),
@@ -1035,15 +1260,15 @@ mod tests {
             "refs/heads/main"
         );
         assert_eq!(
-            upstream(&checkout).unwrap().as_deref(),
-            Some("publish/main")
+            git_stdout(&checkout, &["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap(),
+            "publish/main"
         );
         assert!(!inspect_review(&checkout).unwrap().can_push);
         fs::write(checkout.join("README.md"), "new\n").unwrap();
         run_git(&checkout, &["add", "README.md"]);
-        commit_review(&checkout, "Update").unwrap();
+        commit_and_push(&checkout, "Update", None, false, None).unwrap();
         assert!(inspect_review(&checkout).unwrap().can_push);
-        push_review(&checkout).unwrap();
+        push_checkout(&checkout, None).unwrap();
         assert_eq!(
             git_stdout(&remote, &["log", "-1", "--pretty=%s"]).unwrap(),
             "Update"
@@ -1058,14 +1283,14 @@ mod tests {
             ],
         );
         assert_eq!(
-            push_review(&checkout).unwrap_err().to_string(),
+            push_checkout(&checkout, None).unwrap_err().to_string(),
             "Git push failed"
         );
         run_git(&checkout, &["checkout", "--detach"]);
         let detached = inspect_review(&checkout).unwrap();
         assert!(!detached.can_push && detached.push_destination.is_none());
         assert!(!inspect(&checkout).unwrap().can_push);
-        assert!(push_review(&checkout).is_err());
+        assert!(push_checkout(&checkout, None).is_err());
         fs::remove_dir_all(checkout).unwrap();
     }
 

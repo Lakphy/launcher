@@ -670,6 +670,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
               queryKey: ['daemon', config.address, 'workspace'],
             }),
             queryClient.invalidateQueries({
+              queryKey: ['daemon', config.address, 'workspace-repositories'],
+            }),
+            queryClient.invalidateQueries({
               queryKey: ['daemon', config.address, 'workspace-tree'],
             }),
             queryClient.invalidateQueries({
@@ -1487,6 +1490,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           }),
           queryClient.invalidateQueries({
             queryKey: ['daemon', config.address, 'workspace'],
+          }),
+          queryClient.invalidateQueries({
+            queryKey: ['daemon', config.address, 'workspace-repositories'],
           }),
           queryClient.invalidateQueries({
             queryKey: ['daemon', config.address, 'workspace-tree'],

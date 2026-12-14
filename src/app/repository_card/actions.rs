@@ -11,6 +11,7 @@ pub(super) enum RemoteAction {
 pub(super) enum Operation {
     Remote(RemoteAction),
     Index { path: String, staged: bool },
+    Checkout,
 }
 
 impl RemoteAction {
@@ -31,7 +32,9 @@ impl RemoteAction {
 
     fn failure(self, detail: &str) -> String {
         // Never reflect an RPC error containing a remote URL in the UI.
-        if detail.contains("requires a clean working tree") {
+        if detail.contains("Git operation already in progress") {
+            tr!("repositories.busy")
+        } else if detail.contains("requires a clean working tree") {
             tr!("repositories.clean_required")
         } else if detail.contains("requires a remote upstream") {
             tr!("repositories.upstream_required")
@@ -239,9 +242,48 @@ impl Launcher {
             .is_some_and(|snapshot| snapshot.index_of(root).is_some())
     }
 
-    pub(in crate::app) fn repository_busy(&self, root: &Path) -> bool {
+    /// A task may start in a subdirectory. Its ordinary commit/checkout must
+    /// share a lock with review actions on the enclosing checkout, never with
+    /// the first arbitrary child of a plain directory.
+    pub(in crate::app) fn repository_root<'a>(&'a self, path: &'a Path) -> &'a Path {
+        self.visible_branch_snapshot
+            .as_ref()
+            .filter(|(workspace, _)| workspace == path)
+            .map(|(_, snapshot)| snapshot.repository.as_path())
+            .or_else(|| {
+                self.repository_card
+                    .review_checkout(path, None)
+                    .map(|(root, _)| root)
+            })
+            .unwrap_or(path)
+    }
+
+    pub(in crate::app) fn repository_busy(&self, path: &Path) -> bool {
+        let root = self.repository_root(path);
         self.repository_card.operations.contains_key(root)
             || self.pending_commit_repository() == Some(root)
+    }
+
+    pub(in crate::app) fn checkout_pending(&self, path: &Path) -> bool {
+        self.repository_card
+            .operations
+            .get(self.repository_root(path))
+            == Some(&Operation::Checkout)
+    }
+
+    pub(in crate::app) fn reserve_checkout(&mut self, workspace: &Path) -> Option<PathBuf> {
+        if self.repository_busy(workspace) {
+            return None;
+        }
+        let root = self.repository_root(workspace).to_owned();
+        self.repository_card
+            .operations
+            .insert(root.clone(), Operation::Checkout);
+        Some(root)
+    }
+
+    pub(in crate::app) fn release_checkout(&mut self, root: &Path) {
+        self.repository_card.operations.remove(root);
     }
 
     pub(in crate::app) fn file_action_pending(&self, root: &Path, file: &str, stage: bool) -> bool {
@@ -322,8 +364,16 @@ impl Launcher {
                 .await;
             let _ = launcher.update(cx, |this, cx| {
                 this.repository_card.operations.remove(&root);
-                if !matches!(result, Ok(WorkspaceResult::Ack)) {
-                    this.show_toast(if staged {
+                if !matches!(&result, Ok(WorkspaceResult::Ack)) {
+                    let detail = result
+                        .err()
+                        .map(|error| error.to_string())
+                        .unwrap_or_default();
+                    this.show_toast(if detail.contains("Git operation already in progress") {
+                        tr!("repositories.busy")
+                    } else if detail.contains("selected repository") {
+                        tr!("repositories.unavailable")
+                    } else if staged {
                         tr!("diff.stage_failed", repo = label, path = path)
                     } else {
                         tr!("diff.unstage_failed", repo = label, path = path)
@@ -337,6 +387,11 @@ impl Launcher {
 
     fn sync_repository(&mut self, root: &Path, op: RemoteAction, cx: &mut Context<Self>) {
         if self.repository_busy(root) {
+            return;
+        }
+        if op == RemoteAction::Pull && self.repository_has_unsaved_files(root) {
+            self.show_warning_toast(tr!("repositories.save_first"));
+            cx.notify();
             return;
         }
         let Some(workspace) = self

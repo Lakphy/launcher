@@ -302,6 +302,8 @@ repositories.fetch: "Fetch · 获取 %{repo} 的远程更新，保留工作区�
 repositories.pull: "Pull · 仅快进更新 %{repo} 的当前分支"
 repositories.fetched: "%{repo} 已获取远程更新"
 repositories.pulled: "%{repo} 已包含上游的最新提交"
+repositories.busy: "仓库中有其他 Git 操作正在进行，请稍后重试"
+repositories.save_first: "请先保存或放弃未保存的编辑，再拉取更新或切换分支"
 repositories.clean_required: "Pull 需要干净的工作区，请先处理本地变更"
 repositories.upstream_required: "Pull 需要先设置远程跟踪分支"
 repositories.diverged: "分支已分叉，无法快进。未自动合并。"
@@ -808,6 +810,8 @@ environment.agent_cli_thread_id: 智能体 CLI 线程 ID
 commit.staged_only: "仅提交已暂存的更改"
 commit.push_failed: "推送失败，请检查远程仓库和访问权限"
 commit.commit_failed: "提交失败，请检查暂存内容和 Git 配置"
+commit.target_changed: "分支、暂存内容或推送目标已变化，请重新打开弹窗确认"
+commit.changes_changed: "待提交内容已变化，请核对后重新提交"
 commit.stage_first: "请先在审阅页暂存要提交的文件"
 commit.confirm_push: "将当前分支的本地提交推送到远程仓库？"
 commit.push_unavailable: "当前分支没有可推送的提交，或未配置远程仓库"
@@ -866,6 +870,7 @@ background.status.failed: 失败
 background.status.stopped: 已停止
 background.status.lost: 已断开
 background.unavailable: 此后台工作已不可用。
+files.workspace_changed: "工作区已切换，无法保存旧编辑。请先复制内容，再放弃旧编辑。"
 files.unsaved_changes: 有未保存的更改 — 按 %{shortcut} 保存
 files.no_project_open: 尚未打开项目
 files.no_project_open_description: 打开一个项目即可浏览其中的文件

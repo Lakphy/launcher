@@ -6,11 +6,13 @@ import {
   expandCommandTemplate,
   expandedComposerSubmission,
   isFastModeToggleSubmission,
+  isLocalGitSubmission,
   isResumeSubmission,
   mergeComposerCommands,
   parseGoalSubmission,
   replaceComposerTrigger,
   toggledFastServiceTier,
+  webGitCommands,
 } from './composer-autocomplete'
 
 describe('composer autocomplete', () => {
@@ -171,6 +173,50 @@ describe('parseGoalSubmission', () => {
 })
 
 describe('mergeComposerCommands client capability filtering', () => {
+  const gitCatalog: SlashCommand[] = [
+    command('branch', 'Launcher', 'Pick a branch', null),
+    command('commit', 'Launcher', 'Commit changes', null),
+    { ...command('diff', 'Builtin', 'Open diff', null), bridged: true },
+  ]
+
+  test('enables Git suggestions only on clients that support the tools', () => {
+    expect(mergeComposerCommands(gitCatalog, [], 'codex')).toEqual([])
+    const commands = mergeComposerCommands(gitCatalog, [], undefined, webGitCommands)
+    expect(commands).toEqual(gitCatalog)
+    for (const item of commands) {
+      const prompt = `/${item.name}`
+      expect(isLocalGitSubmission(` ${prompt} `, commands)).toBe(true)
+      expect(isLocalGitSubmission(`${prompt} topic`, commands)).toBe(false)
+      expect(isLocalGitSubmission(`please ${prompt}`, commands)).toBe(false)
+      expect(isLocalGitSubmission(prompt, [])).toBe(false)
+    }
+  })
+
+  test('live native Git commands override both Launcher and bridged entries', () => {
+    const reported = gitCatalog.map(({ name }) => ({ name, description: 'Provider command' }))
+    const merged = mergeComposerCommands(gitCatalog, reported, undefined, webGitCommands)
+    expect(merged).toHaveLength(3)
+    for (const item of merged) {
+      expect(item).toMatchObject({ scope: 'Builtin', bridged: false, description: 'Provider command' })
+      expect(isLocalGitSubmission(`/${item.name}`, merged)).toBe(false)
+    }
+    expect(isLocalGitSubmission('/branch', gitCatalog)).toBe(true)
+  })
+
+  test('discovered native Git commands, templates and skills keep their provider behavior', () => {
+    const discovered = [
+      command('branch', 'Builtin', 'Native branch', null),
+      command('commit', 'Project', 'Commit template', 'Commit $ARGUMENTS'),
+      command('diff', 'Skill', 'Diff skill', null),
+    ]
+    const merged = mergeComposerCommands(discovered, [], undefined, webGitCommands)
+    for (const item of discovered) {
+      expect(isLocalGitSubmission(`/${item.name}`, merged)).toBe(false)
+    }
+    expect(expandedComposerSubmission('codex', '/commit staged', merged)).toBe('Commit staged')
+    expect(expandedComposerSubmission('codex', '/diff', merged)).toBe('$diff')
+  })
+
   test('filters desktop-only launcher and bridged commands while preserving native and supported ones', () => {
     const discovered: SlashCommand[] = [
       { name: 'resume', description: 'Resume', scope: 'Launcher', argument_hint: null, template: null },

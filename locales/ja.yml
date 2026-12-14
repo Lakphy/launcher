@@ -316,6 +316,8 @@ repositories.fetch: "Fetch · %{repo} のリモートの更新を取得"
 repositories.pull: "Pull · %{repo} の現在のブランチを早送りで更新"
 repositories.fetched: "%{repo} の更新を取得しました"
 repositories.pulled: "%{repo} は上流の最新のコミットを含んでいます"
+repositories.busy: "このリポジトリで別の Git 操作が実行中です。終了後に再試行してください。"
+repositories.save_first: "プルやブランチの切り替えの前に、未保存の編集を保存または破棄してください"
 repositories.clean_required: "Pull の前にローカルの変更を整理してください"
 repositories.upstream_required: "Pull の前にリモート追跡ブランチを設定してください"
 repositories.diverged: "ブランチが分岐しています。自動マージは行われませんでした。"
@@ -847,6 +849,8 @@ environment.agent_cli_thread_id: エージェント CLI スレッド ID
 commit.staged_only: "ステージ済みの変更のみをコミットします"
 commit.push_failed: "プッシュに失敗しました。リモートとアクセス権を確認してください。"
 commit.commit_failed: "コミットに失敗しました。ステージ済みの変更と Git 設定を確認してください。"
+commit.target_changed: "ブランチ、ステージ内容、またはプッシュ先が変更されました。ダイアログを開き直して確認してください。"
+commit.changes_changed: "コミットする内容が変更されました。確認してからもう一度実行してください。"
 commit.stage_first: "先にレビューでファイルをステージしてください"
 commit.confirm_push: "現在のブランチのローカルコミットをリモートにプッシュしますか？"
 commit.push_unavailable: "プッシュするコミットがないか、リモートが設定されていません"
@@ -907,6 +911,7 @@ background.status.stopped: 停止
 background.status.lost: 切断
 background.unavailable: このバックグラウンド処理は利用できなくなりました。
 
+files.workspace_changed: "ワークスペースが切り替わったため保存できません。編集を破棄する前に内容をコピーしてください。"
 files.unsaved_changes: 未保存の変更があります — %{shortcut} で保存
 files.no_project_open: プロジェクトが開かれていません
 files.no_project_open_description: プロジェクトを開くとファイルを閲覧できます

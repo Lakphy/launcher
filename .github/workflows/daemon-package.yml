@@ -9,9 +9,12 @@ on:
       - ".github/workflows/daemon-package.yml"
       - ".cargo/**"
       - "Cargo.*"
+      - "apps/web/src/lib/daemon-api.ts"
       - "crates/**"
       - "db/**"
       - "locales/**"
+      - "packages/launcher-client/src/client.ts"
+      - "packages/launcher-client/src/service.ts"
       - "packages/launcher-daemon/**"
       - "scripts/*daemon*.ts"
       - "scripts/daemon-release.mjs"
@@ -20,6 +23,7 @@ on:
       - "scripts/sign-daemon-update.mjs"
       - "scripts/test-daemon-update.sh"
       - "scripts/test-daemon-wss.sh"
+      - "scripts/test-web-git.ts"
       - "LICENSE"
       - "NOTICE"
 
@@ -87,6 +91,8 @@ jobs:
           cargo build --locked --release
           -p launcher-daemon --bin launcher-daemon-cli --bin launcher-daemon
           -p launcher-manager --bin launcher-manager
+      - name: Exercise Web Git operations against the release daemon
+        run: bun scripts/test-web-git.ts
       - name: Pack and test local tarballs offline
         run: |
           bun scripts/package-daemon.ts

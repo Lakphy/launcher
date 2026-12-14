@@ -105,7 +105,9 @@ impl Launcher {
         let (root, label) = self.review_checkout()?;
         let theme = Theme::current(cx);
         let generation = self.right_panel_diff_generation;
-        let disabled = self.right_panel_diff_loading || self.repository_busy(root);
+        let disabled = self.right_panel_diff_loading
+            || self.right_panel_diff_error.is_some()
+            || self.repository_busy(root);
         let mut controls = div().flex().items_center().flex_none().gap(px(2.0));
         for (stage, available) in [(true, staging.unstaged), (false, staging.staged)] {
             if !available {
@@ -158,7 +160,10 @@ impl Launcher {
                 })
             })
             .on_activation(cx, move |this, window, cx| {
-                if disabled || !this.current_review_action(generation, &root) {
+                if disabled
+                    || this.right_panel_diff_error.is_some()
+                    || !this.current_review_action(generation, &root)
+                {
                     return;
                 }
                 let Some(file) = this

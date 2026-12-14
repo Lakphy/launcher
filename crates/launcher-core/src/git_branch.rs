@@ -25,7 +25,7 @@ pub use launcher_protocol::git::{BranchEntry, BranchSnapshot};
 /// Inspect local branches and which worktree, if any, currently owns each.
 /// `Ok(None)` means `cwd` is not inside a Git repository.
 pub fn inspect(cwd: &Path) -> anyhow::Result<Option<BranchSnapshot>> {
-    let repository_output = crate::command_env::plain_command("git")
+    let repository_output = crate::repo_sync::plain_git()
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(cwd)
         .output()
@@ -117,7 +117,7 @@ pub fn inspect(cwd: &Path) -> anyhow::Result<Option<BranchSnapshot>> {
 }
 
 fn worktree_line_counts(cwd: &Path) -> (u64, u64) {
-    let tracked = crate::command_env::plain_command("git")
+    let tracked = crate::repo_sync::plain_git()
         .args(["diff", "--numstat", "HEAD", "--"])
         .current_dir(cwd)
         .output()
@@ -152,16 +152,9 @@ fn numstat_line_counts(output: &[u8]) -> (u64, u64) {
 /// lines as additions so the compact status agrees with the Uncommitted review
 /// source that opens when it is clicked. Bounds keep generated trees from
 /// turning a background metadata refresh into unbounded work.
-fn untracked_line_additions(repository: &Path) -> u64 {
-    let Ok(output) = crate::command_env::plain_command("git")
-        .args([
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "--full-name",
-            "-z",
-            "--",
-        ])
+pub(crate) fn untracked_line_additions(repository: &Path) -> u64 {
+    let Ok(output) = crate::repo_sync::plain_git()
+        .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
         .current_dir(repository)
         .output()
     else {
@@ -236,46 +229,46 @@ fn path_from_git_bytes(path: &[u8]) -> PathBuf {
 }
 
 pub fn checkout(cwd: &Path, branch: &str) -> anyhow::Result<BranchSnapshot> {
-    let output = crate::command_env::plain_command("git")
-        .args(["switch", "--"])
-        .arg(branch)
-        .current_dir(cwd)
-        .output()
-        .context("failed to execute git switch")?;
-    if !output.status.success() {
-        bail!("{}", command_error(&output));
-    }
-    inspect(cwd)?.ok_or_else(|| anyhow!("the workspace is no longer a Git repository"))
+    switch(&crate::repo_sync::root(cwd)?, branch, false)
 }
 
 pub fn create_and_checkout(cwd: &Path, branch: &str) -> anyhow::Result<BranchSnapshot> {
+    switch(&crate::repo_sync::root(cwd)?, branch, true)
+}
+
+pub(crate) fn switch(root: &Path, branch: &str, create: bool) -> anyhow::Result<BranchSnapshot> {
+    let checkout = crate::repo_sync::Checkout::open(root)?;
+    let _write = checkout.begin_write()?;
     let branch = branch.trim();
     if branch.is_empty() {
         bail!("enter a branch name");
     }
-    let validation = crate::command_env::plain_command("git")
-        .args(["check-ref-format", "--branch"])
-        .arg(branch)
-        .current_dir(cwd)
-        .output()
-        .context("failed to validate the branch name")?;
-    if !validation.status.success() {
-        bail!("{}", command_error(&validation));
+    if branch.starts_with('-')
+        || !checkout
+            .run(&["check-ref-format", &format!("refs/heads/{branch}")])?
+            .status
+            .success()
+    {
+        bail!("invalid branch name");
     }
-    let output = crate::command_env::plain_command("git")
-        .args(["switch", "-c"])
-        .arg(branch)
-        .current_dir(cwd)
-        .output()
-        .context("failed to execute git switch")?;
+    let output = if create {
+        checkout.run(&["switch", "-c", branch])?
+    } else {
+        checkout.run(&["switch", "--", branch])?
+    };
     if !output.status.success() {
-        bail!("{}", command_error(&output));
+        bail!("Git branch switch failed");
     }
-    inspect(cwd)?.ok_or_else(|| anyhow!("the workspace is no longer a Git repository"))
+    inspect(root)?
+        .filter(|snapshot| {
+            root.canonicalize()
+                .is_ok_and(|path| path == snapshot.repository)
+        })
+        .ok_or_else(|| anyhow!("the workspace is no longer a Git repository"))
 }
 
 fn git_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let output = crate::command_env::plain_command("git")
+    let output = crate::repo_sync::plain_git()
         .args(args)
         .current_dir(cwd)
         .output()
@@ -287,7 +280,7 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
 }
 
 fn optional_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<Option<String>> {
-    let output = crate::command_env::plain_command("git")
+    let output = crate::repo_sync::plain_git()
         .args(args)
         .current_dir(cwd)
         .output()
@@ -318,7 +311,7 @@ mod tests {
     use uuid::Uuid;
 
     fn run_git(cwd: &Path, args: &[&str]) {
-        let output = crate::command_env::plain_command("git")
+        let output = crate::repo_sync::plain_git()
             .args(args)
             .current_dir(cwd)
             .output()

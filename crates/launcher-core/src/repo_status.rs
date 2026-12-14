@@ -14,7 +14,7 @@ use launcher_protocol::git::RepoStatus;
 use crate::command_env;
 
 fn git(root: &Path) -> Command {
-    let mut command = command_env::plain_command("git");
+    let mut command = crate::repo_sync::plain_git();
     command
         .current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")

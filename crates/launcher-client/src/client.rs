@@ -23,6 +23,17 @@ use launcher_protocol::{
 use launcher_transport::{Connection, Event};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+// Commit-message generation allows up to 90 s for the Git snapshot and
+// 180 s for the provider. Keep every other request on the shorter deadline.
+fn request_timeout(command: &Command) -> Duration {
+    match command {
+        Command::Workspace {
+            operation: launcher_protocol::WorkspaceOperation::GenerateCommitMessage { .. },
+        } => Duration::from_secs(300),
+        _ => REQUEST_TIMEOUT,
+    }
+}
+
 const MAX_BUFFERED_EVENTS_PER_RUNTIME: usize = 4096;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 128 * 1024;
@@ -675,6 +686,7 @@ impl DaemonClient {
             bail!("launcher-daemon is disconnected");
         }
         let operation = command.operation_name();
+        let timeout = request_timeout(&command);
         let request_id = Uuid::new_v4();
         let (response, response_rx) = bounded(1);
         let mut pending = self.inner.pending.lock();
@@ -701,7 +713,7 @@ impl DaemonClient {
             self.inner.pending.lock().remove(&request_id);
             bail!("launcher-daemon connection is closed");
         }
-        match response_rx.recv_timeout(REQUEST_TIMEOUT) {
+        match response_rx.recv_timeout(timeout) {
             Ok(Ok(payload)) => Ok(payload),
             Ok(Err(error)) => Err(anyhow!(error.message)),
             Err(error) => {
@@ -1300,6 +1312,25 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::net::TcpListener;
+
+    #[test]
+    fn only_commit_generation_waits_for_the_provider_budget() {
+        let generate = Command::Workspace {
+            operation: launcher_protocol::WorkspaceOperation::GenerateCommitMessage {
+                cwd: "/project".into(),
+                repository: None,
+                include_unstaged: false,
+                invocation: launcher_protocol::git::AgentInvocation {
+                    provider: ProviderKind::Codex,
+                    binary: "codex".into(),
+                    model: None,
+                    reasoning_effort: None,
+                },
+            },
+        };
+        assert_eq!(request_timeout(&generate), Duration::from_secs(300));
+        assert_eq!(request_timeout(&Command::GetSettings), REQUEST_TIMEOUT);
+    }
 
     fn accept_attachment_peer(
         listener: &TcpListener,

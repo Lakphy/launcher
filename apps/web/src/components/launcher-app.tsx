@@ -25,8 +25,10 @@ import {
   useSession,
   useSessionTurnRefs,
   useTaskState,
+  useWorkspaceBranches,
 } from '@/hooks/use-daemon-data'
 import { useCopyFeedback } from '@/hooks/use-copy-feedback'
+import { invalidateGitQueries, useUnsavedFiles } from '@/hooks/use-git-operation'
 import { useDocumentTitle } from '@/hooks/use-document-title'
 import {
   applyComposerDraftChanges,
@@ -43,8 +45,10 @@ import {
   renameSessionRuntime,
   sessionCwd,
   type TaskState,
+  type WorkspaceRepositories,
 } from '@/lib/daemon-api'
 import { useDaemon } from '@/lib/daemon-context'
+import { reviewRepository } from '@/lib/git-review'
 import { backgroundStatusKey, useI18n } from '@/lib/i18n'
 import {
   composerDraftFor,
@@ -386,7 +390,15 @@ export function LauncherApp() {
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [paletteMode, setPaletteMode] = useState<'commands' | 'resume'>('commands')
   const [addProjectOpen, setAddProjectOpen] = useState(false)
-  const [commitDialogOpen, setCommitDialogOpen] = useState(false)
+  const [commitTarget, setCommitTarget] = useState<{
+    address: string
+    cwd: string
+    repository: string | null
+    checkoutRoot: string | null
+    pushOnly: boolean
+    invocation: AgentInvocation | null
+  } | null>(null)
+  const commitDialogOpen = Boolean(commitTarget && commitTarget.address === config?.address)
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
   const [usageOpen, setUsageOpen] = useState(false)
   const [findOpen, setFindOpen] = useState(false)
@@ -398,7 +410,6 @@ export function LauncherApp() {
     Record<string, { text: string; attachments: MessageAttachment[] }>
   >({})
   const draftPersistTimers = useRef<Map<string, number>>(new Map())
-
   useEffect(() => client?.service?.registerSaveGuard(
     () => draftPersistTimers.current.size === 0,
   ), [client])
@@ -476,7 +487,7 @@ export function LauncherApp() {
 
   const activeProject = useMemo(() => {
     if (activeSession) {
-      return projects.find((p) => p.id === activeSession.project_id) ?? projects[0] ?? null
+      return projects.find((p) => p.id === activeSession.project_id) ?? null
     }
     return projects[0] ?? null
   }, [activeSession, projects])
@@ -486,6 +497,9 @@ export function LauncherApp() {
     if (!activeSession) return activeProject.path
     return sessionCwd(activeSession, activeProject)
   }, [activeProject, activeSession])
+
+  const branchSnapshot = useWorkspaceBranches(activeCwd ?? undefined, true).data
+  const hasUnsavedFiles = useUnsavedFiles(client, branchSnapshot?.repository ?? activeCwd)
 
   const turnRefsQuery = useSessionTurnRefs(
     activeCwd ?? undefined,
@@ -623,19 +637,27 @@ export function LauncherApp() {
         const existing = prev[effectiveSessionId] ?? { tabs: [], activeTabId: null }
         const reusable =
           tab.kind === 'files'
-            ? existing.tabs.find((t) => t.kind === 'files')
+            ? existing.tabs.find((item) => item.kind === 'files' && item.selectedPath === tab.selectedPath)
+              ?? existing.tabs.find((item) => item.kind === 'files' && !item.selectedPath)
             : tab.kind === 'diff'
-              ? existing.tabs.find((t) => t.kind === 'diff')
+              ? existing.tabs.find((item) => item.kind === 'diff' && item.id === existing.activeTabId)
+                ?? existing.tabs.find((item) => item.kind === 'diff')
               : tab.kind === 'background'
                 ? existing.tabs.find(
-                    (t) => t.kind === 'background' && t.itemKey === tab.itemKey,
+                    (item) => item.kind === 'background' && item.itemKey === tab.itemKey,
                   )
                 : undefined
         if (reusable) {
           return {
             ...prev,
             [effectiveSessionId]: {
-              tabs: existing.tabs.map((t) => (t.id === reusable.id ? { ...tab, id: reusable.id } : t)),
+              tabs: existing.tabs.map((item) => {
+                if (item.id !== reusable.id) return item
+                if (item.kind === 'diff' && tab.kind === 'diff' && typeof tab.source === 'string') {
+                  return { ...item, source: tab.source }
+                }
+                return { ...tab, id: reusable.id }
+              }),
               activeTabId: reusable.id,
             },
           }
@@ -950,6 +972,36 @@ export function LauncherApp() {
     }
   }, [activeSession, settings, probes.data])
 
+  function openCommit(repository?: string, pushOnly = false) {
+    if (!config || !activeCwd) return
+    const panel = effectiveSessionId ? rightPanelBySession[effectiveSessionId] : undefined
+    const tab = rightPanelOpen ? panel?.tabs.find((item) => item.id === panel.activeTabId) : undefined
+    // Never fall back to a broad workspace commit while a checkout is
+    // loading, gone, or no longer a valid target of the active review.
+    if (tab?.kind === 'diff') {
+      const overview = queryClient.getQueryData<WorkspaceRepositories | null>(
+        daemonKeys.workspaceRepositories(config.address, activeCwd),
+      )
+      const selected = tab.workspace === activeCwd ? tab.repository : undefined
+      if (overview !== null || selected || repository) {
+        const row = reviewRepository(overview?.entries ?? [], activeCwd, selected, tab.source)
+        if (!row?.status || (repository && repository !== row.root)) {
+          toast.error(t(overview === undefined ? 'diff.loading' : 'repositories.unavailable'))
+          return
+        }
+        repository = row.root
+      }
+    }
+    setCommitTarget({
+      address: config.address,
+      cwd: activeCwd,
+      repository: repository ?? null,
+      checkoutRoot: branchSnapshot?.repository ?? null,
+      pushOnly,
+      invocation: activeInvocation,
+    })
+  }
+
   const isRunning = Boolean(
     activeSession &&
       (activeSession.status === 'connecting' ||
@@ -1218,7 +1270,7 @@ export function LauncherApp() {
                       <Button
                         variant="secondary"
                         size="sm"
-                        onClick={() => setCommitDialogOpen(true)}
+                        onClick={() => openCommit()}
                       >
                         <LauncherIcon name="gitCommitHorizontal" size="xs" />
                         <span>{t('commit.action')}</span>
@@ -1419,6 +1471,7 @@ export function LauncherApp() {
                       draftText={activeDraft.text}
                       draftAttachments={activeDraft.attachments}
                       isRunning={isRunning}
+                      hasUnsavedFiles={hasUnsavedFiles}
                       supportsSteer={Boolean(runtime.runtimes[activeSession.id]?.supportsSteer)}
                       permission={runtime.permissions[activeSession.id]}
                       userInput={runtime.userInputs[activeSession.id]}
@@ -1503,10 +1556,6 @@ export function LauncherApp() {
                           handleOpenDiff('uncommitted')
                           return true
                         }
-                        if (name === 'branch') {
-                          handleOpenDiff('branch')
-                          return true
-                        }
                         if (name === 'files') {
                           openRightPanelTab({
                             id: `files-${crypto.randomUUID()}`,
@@ -1524,7 +1573,7 @@ export function LauncherApp() {
                           return true
                         }
                         if (name === 'commit') {
-                          setCommitDialogOpen(true)
+                          openCommit()
                           return true
                         }
                         if (name === 'usage') {
@@ -1607,10 +1656,14 @@ export function LauncherApp() {
               }}
             >
               <RightPanel
+                key={config?.address}
                 width={clampedWidths.rightPanel || rightPanelWidth}
                 cwd={panelCwd}
                 session={targetSession}
                 active={visible}
+                onPublish={(root, pushOnly) => {
+                  if (visible && panelCwd === activeCwd) openCommit(root, pushOnly)
+                }}
                 tabs={panelState.tabs}
                 activeTabId={panelState.activeTabId}
                 backgroundWork={runtime.backgroundWork[sid] ?? []}
@@ -1765,18 +1818,23 @@ export function LauncherApp() {
         onSelect={(path) => void handleAddProjectPath(path)}
       />
 
-      <CommitDialog
-        open={commitDialogOpen}
-        onOpenChange={setCommitDialogOpen}
-        cwd={activeCwd}
-        invocation={activeInvocation}
-        onCompleted={() => {
-          if (!config || !activeCwd) return
-          void queryClient.invalidateQueries({
-            queryKey: ['daemon', config.address, 'workspace-diff', activeCwd],
-          })
-        }}
-      />
+      {commitDialogOpen && commitTarget ? (
+        <CommitDialog
+          open
+          onOpenChange={(open) => { if (!open) setCommitTarget(null) }}
+          cwd={commitTarget.cwd}
+          repository={commitTarget.repository}
+          checkoutRoot={commitTarget.checkoutRoot}
+          pushOnly={commitTarget.pushOnly}
+          invocation={commitTarget.invocation}
+          onCompleted={() => {
+            void invalidateGitQueries(
+              queryClient, commitTarget.address, commitTarget.cwd, false,
+              commitTarget.repository ?? commitTarget.checkoutRoot,
+            )
+          }}
+        />
+      ) : null}
     </div>
   )
 }

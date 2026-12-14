@@ -2,6 +2,7 @@ import * as stylex from '@stylexjs/stylex'
 import type { AgentSession, DaemonSettings, Project, ProviderKind } from '@launcher/client'
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Virtuoso } from 'react-virtuoso'
+import { useWorkspaceBranches } from '@/hooks/use-daemon-data'
 import { useAppearance } from '@/lib/appearance'
 import { displayTitle } from '@/lib/daemon-api'
 import { useI18n } from '@/lib/i18n'
@@ -435,6 +436,28 @@ export interface SidebarProps {
   onRefreshProviders?: () => void
 }
 
+// Observe the composer's cached branch. Sidebar rows never initiate Git
+// requests and never save a possibly stale session just to change a label.
+function WorkspaceDetail({ session, path, fallback }: {
+  session: AgentSession
+  path?: string
+  fallback?: string | null
+}) {
+  const workspace = session.workspace
+  const cwd = workspace?.kind === 'worktree' ? workspace.path : path
+  const { data } = useWorkspaceBranches(cwd, true)
+  let branch = data?.current ?? data?.detached_head
+  if (data === undefined) branch = workspace?.kind === 'worktree' ? workspace.branch : fallback
+  if (workspace?.kind === 'newWorktree') branch = workspace.baseBranch ?? data?.default_branch ?? branch
+  const detail = branch ?? PROVIDERS.find((p) => p.id === session.provider)?.shortName ?? session.provider
+  return (
+    <>
+      {branch ? <LauncherIcon name="gitBranch" size="xs" /> : null}
+      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{detail}</span>
+    </>
+  )
+}
+
 export function Sidebar({
   width,
   mode,
@@ -495,6 +518,7 @@ export function Sidebar({
     }
   }, [renamingId])
 
+  const projectPaths = useMemo(() => new Map(projects.map((p) => [p.id, p.path])), [projects])
   const rows = useMemo<SidebarListRow[]>(() => {
     if (sidebarGrouping === 'project') {
       const groups = groupSessionsByProject(
@@ -959,21 +983,6 @@ export function Sidebar({
                     const isSelected = session.id === selectedSessionId
                     const isRenaming = renamingId === session.id
                     const timeText = sessionTimeLabel(session, nowSeconds, t)
-                    const branchDetail =
-                      session.workspace?.kind === 'worktree'
-                        ? session.workspace.branch
-                        : session.workspace?.kind === 'newWorktree'
-                          ? session.workspace.baseBranch ?? projectBranches?.[session.project_id] ?? null
-                          : projectBranches?.[session.project_id] ?? null
-                    const detail = row.indented
-                      ? branchDetail ?? PROVIDERS.find((p) => p.id === session.provider)?.shortName ?? session.provider
-                      : projectName
-                    const detailIcon: LauncherIconName | null = row.indented
-                      ? branchDetail
-                        ? 'gitBranch'
-                        : null
-                      : 'folder'
-
                     if (isRenaming) {
                       return (
                         <div {...stylex.props(styles.renameWrap)}>
@@ -1044,10 +1053,18 @@ export function Sidebar({
                                 {...stylex.props(styles.sessionDetail)}
                                 style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
                               >
-                                {detailIcon ? <LauncherIcon name={detailIcon} size="xs" /> : null}
-                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                  {detail}
-                                </span>
+                                {row.indented ? (
+                                  <WorkspaceDetail
+                                    session={session}
+                                    path={projectPaths.get(session.project_id)}
+                                    fallback={projectBranches?.[session.project_id]}
+                                  />
+                                ) : (
+                                  <>
+                                    <LauncherIcon name="folder" size="xs" />
+                                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{projectName}</span>
+                                  </>
+                                )}
                               </span>
                               {timeText ? (
                                 <span {...stylex.props(styles.sessionTime)}>{timeText}</span>

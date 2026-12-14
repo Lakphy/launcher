@@ -5,6 +5,7 @@ import {
   LauncherConnectionError,
   LauncherRpcError,
   daemonUrl,
+  defaultRequestTimeoutMs,
   type WebSocketLike,
 } from "./client";
 import { PROTOCOL_VERSION } from "./generated";
@@ -555,6 +556,16 @@ describe("LauncherClient connection failures", () => {
     sockets[1]!.receive({ type: "hello", protocolVersion: PROTOCOL_VERSION, daemonVersion: "test" });
     await again;
     expect(client.connected).toBe(true);
+  });
+
+  test("reserves extra time for commit-message generation only", () => {
+    expect(defaultRequestTimeoutMs({ type: "workspace", operation: {
+      type: "generateCommitMessage", cwd: "/repo", include_unstaged: false,
+      invocation: { provider: "codex", binary: "codex", model: null, reasoning_effort: null },
+    } })).toBe(300_000);
+    expect(defaultRequestTimeoutMs({ type: "workspace", operation: {
+      type: "push", cwd: "/repo",
+    } })).toBe(120_000);
   });
 
   test("lets a request shorten its own timeout", async () => {

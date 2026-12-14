@@ -108,6 +108,11 @@ pub enum WorkspaceOperation {
     CheckoutBranch {
         #[ts(type = "string")]
         cwd: PathBuf,
+        /// Pin the checkout selected by the branch picker. Older clients
+        /// only supplied the workspace, which may be a subdirectory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        repository: Option<PathBuf>,
         branch: String,
         create: bool,
     },
@@ -141,10 +146,16 @@ pub enum WorkspaceOperation {
         message: String,
         include_unstaged: bool,
         push: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_revision: Option<String>,
     },
     Push {
         #[ts(type = "string")]
         cwd: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_revision: Option<String>,
     },
     // Review writes require an explicit checkout. A daemon predating these
     // operations must reject them rather than silently targeting the parent.
@@ -164,12 +175,18 @@ pub enum WorkspaceOperation {
         repository: PathBuf,
         message: String,
         push: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_revision: Option<String>,
     },
     ReviewPush {
         #[ts(type = "string")]
         cwd: PathBuf,
         #[ts(type = "string")]
         repository: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_revision: Option<String>,
     },
     Fetch {
         #[ts(type = "string")]

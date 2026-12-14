@@ -205,6 +205,7 @@ impl Launcher {
         let session_changed = self.state.selected_session != Some(session_id);
         if session_changed {
             self.pending_window_command = None;
+            self.dismiss_commit_dialog();
             self.capture_and_save_current_composer_draft(cx);
             self.store_selected_right_panel_state();
         }

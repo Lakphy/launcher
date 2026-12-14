@@ -618,6 +618,10 @@ repositories.fetched:
   en: "Fetched updates for %{repo}"
 repositories.pulled:
   en: "%{repo} includes the latest upstream commits"
+repositories.busy:
+  en: "Another Git operation is running in this repository. Try again when it finishes."
+repositories.save_first:
+  en: "Save or discard unsaved edits before pulling or switching branches"
 repositories.clean_required:
   en: "Resolve local changes before pulling"
 repositories.upstream_required:
@@ -1653,6 +1657,10 @@ commit.push_failed:
   en: "Push failed. Check the remote and your access."
 commit.commit_failed:
   en: "Commit failed. Check your staged changes and Git configuration."
+commit.target_changed:
+  en: "The branch, staged changes or push destination changed. Reopen the dialog to confirm."
+commit.changes_changed:
+  en: "The changes to commit have changed. Check them before submitting again."
 commit.stage_first:
   en: "Stage files in Review before committing"
 commit.confirm_push:
@@ -1771,6 +1779,8 @@ background.status.lost:
 background.unavailable:
   en: This work is no longer available.
 
+files.workspace_changed:
+  en: "The workspace changed. Copy your edits before discarding them. Saving to the new workspace is disabled."
 files.unsaved_changes:
   en: Unsaved changes — %{shortcut} to save
 files.no_project_open:

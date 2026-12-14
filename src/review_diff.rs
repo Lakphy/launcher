@@ -340,6 +340,30 @@ pub fn parse_collected(
     snapshot.truncated |= !data.complete_context;
     let staged: HashSet<_> = data.staged_paths.iter().collect();
     let unstaged: HashSet<_> = data.unstaged_paths.iter().collect();
+    if source == Source::Uncommitted {
+        // An unstaged edit can cancel its indexed counterpart in the
+        // HEAD-to-worktree patch. Keep both actions available in the tree.
+        let mut known: HashSet<_> = snapshot
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        let additional = data
+            .staged_paths
+            .iter()
+            .chain(&data.unstaged_paths)
+            .filter(|path| known.insert(path.as_str()))
+            .map(|path| File {
+                staging: Staging::default(),
+                path: path.clone(),
+                additions: 0,
+                deletions: 0,
+                status: FileStatus::Modified,
+                diff_line: None,
+            })
+            .collect::<Vec<_>>();
+        snapshot.files.extend(additional);
+    }
     for file in &mut snapshot.files {
         // Git output is decoded lossily for display. Never write through a
         // path that might stand for a different, non-UTF8 filename.
@@ -958,6 +982,30 @@ mod tests {
             assert_eq!(flags(source), [(false, false); 4]);
         }
         assert_eq!(unescape_git_path(r"foo\001\177"), "foo\x01\x7f");
+    }
+
+    #[test]
+    fn cancelled_index_edits_remain_actionable_once_without_a_combined_patch() {
+        let data = launcher_client::workspace::ReviewDiffData {
+            source: wire_source(Source::Uncommitted),
+            numstat: String::new(),
+            patch: String::new(),
+            complete_context: true,
+            staged_paths: vec!["same\tfile".into(), "lossy\u{fffd}".into()],
+            unstaged_paths: vec!["same\tfile".into()],
+        };
+        let snapshot = parse_collected(Source::Uncommitted, &data);
+        assert_eq!(snapshot.files.len(), 2);
+        assert_eq!(snapshot.files[0].path, "same\tfile");
+        assert_eq!(
+            snapshot.files[0].staging,
+            Staging {
+                staged: true,
+                unstaged: true
+            }
+        );
+        assert_eq!(snapshot.files[1].staging, Staging::default());
+        assert!(parse_collected(Source::Branch, &data).files.is_empty());
     }
 
     #[test]

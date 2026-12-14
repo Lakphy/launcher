@@ -13,14 +13,20 @@ import {
   useState,
 } from 'react'
 import { Virtuoso } from 'react-virtuoso'
+import { invalidateGitQueries, useGitOperation, useRegisterEdits, useUnsavedFiles } from '@/hooks/use-git-operation'
 import {
   collectWorkspaceDiff,
   daemonKeys,
+  fetchRepository,
+  inspectWorkspaceRepositories,
+  pullRepository,
+  setReviewFileStaged,
   listWorkspaceTree,
   readWorkspaceTextFile,
   writeWorkspaceTextFile,
 } from '@/lib/daemon-api'
 import { useDaemon } from '@/lib/daemon-context'
+import { containsWorkspace, repositoryLabel, reviewFiles, reviewRepository, syncFailure } from '@/lib/git-review'
 import { backgroundStatusKey, useI18n } from '@/lib/i18n'
 import { useMacLikePlatform } from '@/lib/platform'
 import {
@@ -29,7 +35,6 @@ import {
   sameReviewDiffSource,
 } from '@/lib/review-diff'
 import {
-  mergeReviewDiffFiles,
   tabNavigationIndex,
   treeNavigationAction,
   type TabNavigationKey,
@@ -40,6 +45,7 @@ import { colors, fonts, radii } from '@/styles/tokens.stylex'
 import type { CodeDiffSurfaceHandle, DiffSurfaceFile } from './code-surfaces'
 import { FileTypeIcon, LauncherIcon, type LauncherIconName } from './launcher-icon'
 import { MarkdownView } from './markdown-view'
+import { RepositoryBar } from './repository-bar'
 import { PanelResizeHandle } from './panel-resize-handle'
 import {
   ActionMenu,
@@ -64,7 +70,7 @@ const LazyTerminalSurface = lazy(() =>
 
 export type RightPanelTab =
   | { id: string; kind: 'files'; selectedPath: string | null }
-  | { id: string; kind: 'diff'; source: ReviewDiffSource }
+  | { id: string; kind: 'diff'; source: ReviewDiffSource; repository?: string; workspace?: string }
   | { id: string; kind: 'terminal'; title: string }
   | { id: string; kind: 'background'; itemKey: string }
 
@@ -351,6 +357,13 @@ function stripAnsi(text: string): string {
   return text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
 }
 
+interface FileEdit {
+  cwd: string
+  base: string
+  content: string
+  revision: number
+}
+
 export interface RightPanelProps {
   width: number
   cwd: string
@@ -363,6 +376,7 @@ export interface RightPanelProps {
   onCloseTab: (id: string) => void
   onAddTab: (kind: 'files' | 'diff' | 'terminal' | 'background') => void
   onUpdateTab: (id: string, patch: Partial<RightPanelTab>) => void
+  onPublish: (root: string, pushOnly: boolean) => void
   onOpenFile?: (path: string, currentDirty: boolean) => void
   onStopBackgroundWork: (item: BackgroundWorkItem) => Promise<void>
   onClosePanel: () => void
@@ -380,31 +394,42 @@ export function RightPanel({
   onCloseTab,
   onAddTab,
   onUpdateTab,
+  onPublish,
   onOpenFile,
   onStopBackgroundWork,
   onClosePanel,
 }: RightPanelProps) {
   const { t } = useI18n()
-  const [dirtyPaths, setDirtyPaths] = useState<Set<string>>(() => new Set())
+  // Opening Git review unmounts the editor. Keep only modified buffers, not
+  // hidden editor instances, and never let Pull discard those buffers.
+  const [edits, setEdits] = useState<Map<string, FileEdit>>(() => new Map())
+  const { client } = useDaemon()
+  useRegisterEdits(client, edits)
   const tabRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0] ?? null
   const latestTurnSource = useMemo(() => latestReviewTurnSource(session), [session])
 
-  const setDirty = useCallback((path: string, dirty: boolean) => {
-    setDirtyPaths((prev) => {
-      const has = prev.has(path)
-      if (has === dirty) return prev
-      const next = new Set(prev)
-      if (dirty) next.add(path)
-      else next.delete(path)
+  const updateEdit = useCallback((path: string, edit: FileEdit | null, saved?: FileEdit) => {
+    setEdits((prev) => {
+      const current = prev.get(path)
+      if ((!edit && !current) || (saved && saved.cwd !== current?.cwd)) return prev
+      const next = new Map(prev)
+      if (saved && current && current !== saved && current.content !== saved.content) {
+        // The user continued typing while the daemon was saving.
+        next.set(path, { ...current, base: saved.content })
+      } else if (edit && edit.content !== edit.base) {
+        next.set(path, edit)
+      } else {
+        next.delete(path)
+      }
       return next
     })
   }, [])
 
   function handleTabClose(tab: RightPanelTab) {
-    if (tab.kind === 'files' && tab.selectedPath && dirtyPaths.has(tab.selectedPath)) {
+    if (tab.kind === 'files' && tab.selectedPath && edits.has(tab.selectedPath)) {
       if (!window.confirm(t('files.discard_unsaved'))) return
-      setDirty(tab.selectedPath, false)
+      updateEdit(tab.selectedPath, null)
     }
     onCloseTab(tab.id)
   }
@@ -461,7 +486,7 @@ export function RightPanel({
                     ? tab.title || t('right_panel.terminal')
                     : bgItem?.title || t('right_panel.background')
             const isDirty =
-              tab.kind === 'files' && Boolean(tab.selectedPath && dirtyPaths.has(tab.selectedPath))
+              tab.kind === 'files' && Boolean(tab.selectedPath && edits.has(tab.selectedPath))
             return (
               <div
                 key={tab.id}
@@ -563,7 +588,7 @@ export function RightPanel({
           </div>
         ) : activeTab.kind === 'files' ? (
           <FilesSurface
-            key={activeTab.id}
+            key={JSON.stringify([cwd, activeTab.id])}
             cwd={cwd}
             active={active}
             selectedPath={activeTab.selectedPath}
@@ -574,14 +599,19 @@ export function RightPanel({
                 onUpdateTab(activeTab.id, { selectedPath: path })
               }
             }}
-            onDirtyChange={setDirty}
+            localEdit={activeTab.selectedPath ? edits.get(activeTab.selectedPath) : undefined}
+            updateEdit={updateEdit}
           />
         ) : activeTab.kind === 'diff' ? (
           <DiffSurface
+            key={JSON.stringify([cwd, activeTab.id])}
+            active={active}
             cwd={cwd}
             source={activeTab.source}
+            selected={activeTab.workspace === cwd ? activeTab.repository : undefined}
             latestTurnSource={latestTurnSource}
-            onSourceChange={(source) => onUpdateTab(activeTab.id, { source })}
+            onTargetChange={(source, repository) => onUpdateTab(activeTab.id, { source, repository, workspace: cwd })}
+            onPublish={onPublish}
           />
         ) : activeTab.kind === 'background' ? (
           <BackgroundSurface
@@ -599,7 +629,7 @@ export function RightPanel({
             const isTerminalVisible = active && activeTab?.id === tab.id
             return (
               <div
-                key={tab.id}
+                key={JSON.stringify([cwd, tab.id])}
                 style={{
                   display: activeTab?.id === tab.id ? 'flex' : 'none',
                   flex: 1,
@@ -677,13 +707,15 @@ function FilesSurface({
   active,
   selectedPath,
   onSelectPath,
-  onDirtyChange,
+  localEdit,
+  updateEdit,
 }: {
   cwd: string
   active: boolean
   selectedPath: string | null
   onSelectPath: (path: string, currentDirty: boolean) => void
-  onDirtyChange: (path: string, dirty: boolean) => void
+  localEdit?: FileEdit
+  updateEdit: (path: string, edit: FileEdit | null, saved?: FileEdit) => void
 }) {
   const { t } = useI18n()
   const isMac = useMacLikePlatform()
@@ -694,12 +726,6 @@ function FilesSurface({
   const [treeWidth, setTreeWidth] = useState(184)
   const [treeFocusIndex, setTreeFocusIndex] = useState(0)
   const treeRowRefs = useRef<Map<number, HTMLButtonElement>>(new Map())
-  const [localEdit, setLocalEdit] = useState<{
-    path: string
-    base: string
-    content: string
-    revision: number
-  } | null>(null)
   const [saving, setSaving] = useState(false)
   const [mdMode, setMdModeState] = useState<'source' | 'preview'>(readStoredMdMode)
   const [findOpen, setFindOpen] = useState(false)
@@ -725,6 +751,7 @@ function FilesSurface({
     enabled: Boolean(client && config && cwd),
   })
 
+  const moved = Boolean(localEdit && localEdit.cwd !== cwd)
   const fileQuery = useQuery({
     queryKey: daemonKeys.workspaceFile(
       config?.address ?? 'disconnected',
@@ -732,23 +759,24 @@ function FilesSurface({
       selectedPath ?? '',
     ),
     queryFn: () => readWorkspaceTextFile(client!, cwd, selectedPath!),
-    enabled: Boolean(client && config && cwd && selectedPath),
+    enabled: Boolean(client && config && cwd && selectedPath && !moved),
     retry: false,
   })
 
   const savedContent = fileQuery.data ?? ''
-  const hasLocalEdit =
-    localEdit !== null &&
-    localEdit.path === selectedPath &&
-    localEdit.base === savedContent
-  const content = hasLocalEdit ? localEdit.content : savedContent
-  const revision = hasLocalEdit ? localEdit.revision : 0
+  const content = localEdit?.content ?? savedContent
+  const revision = localEdit?.revision ?? 0
+  const dirty = Boolean(localEdit && (moved || content !== savedContent))
+  const changedOnDisk = Boolean(localEdit && (moved || fileQuery.isError || (dirty && localEdit.base !== savedContent)))
+  function editContent(next: string, nextRevision: number) {
+    if (!selectedPath || moved) return
+    updateEdit(selectedPath, { cwd, base: localEdit?.base ?? savedContent, content: next, revision: nextRevision })
+  }
 
-  const dirty = Boolean(selectedPath && !fileQuery.isError && content !== savedContent)
   const isMarkdown = Boolean(selectedPath && /\.(md|mdx|markdown)$/i.test(selectedPath))
 
   const saveFile = useCallback(async () => {
-    if (!client || !config || !selectedPath || !dirty || saving) return
+    if (!client || !config || !selectedPath || !dirty || saving || changedOnDisk || fileQuery.isError) return
     setSaving(true)
     try {
       await writeWorkspaceTextFile(client, cwd, selectedPath, content)
@@ -756,15 +784,15 @@ function FilesSurface({
         daemonKeys.workspaceFile(config.address, cwd, selectedPath),
         content,
       )
-      setLocalEdit(null)
-      onDirtyChange(selectedPath, false)
+      updateEdit(selectedPath, null, localEdit)
+      void invalidateGitQueries(queryClient, config.address, cwd)
       toast.success(t('files.saved'))
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : String(cause))
     } finally {
       setSaving(false)
     }
-  }, [client, config, cwd, selectedPath, content, dirty, saving, queryClient, onDirtyChange, t])
+  }, [client, config, cwd, selectedPath, content, dirty, saving, changedOnDisk, fileQuery.isError, queryClient, updateEdit, localEdit, t])
 
   useEffect(() => {
     if (!active) return
@@ -808,13 +836,7 @@ function FilesSurface({
       : replaceText
     const next = `${content.slice(0, target.start)}${replaced}${content.slice(target.end)}`
     if (next !== content) {
-      setLocalEdit({
-        path: selectedPath,
-        base: savedContent,
-        content: next,
-        revision: revision + 1,
-      })
-      onDirtyChange(selectedPath, next !== savedContent)
+      editContent(next, revision + 1)
     }
   }
 
@@ -824,13 +846,7 @@ function FilesSurface({
       ? content.replace(searchRegex, replaceText)
       : content.replace(searchRegex, () => replaceText)
     if (next !== content) {
-      setLocalEdit({
-        path: selectedPath,
-        base: savedContent,
-        content: next,
-        revision: revision + 1,
-      })
-      onDirtyChange(selectedPath, next !== savedContent)
+      editContent(next, revision + 1)
     }
   }
 
@@ -870,7 +886,7 @@ function FilesSurface({
               ]}
             />
           ) : null}
-          {selectedPath && !fileQuery.isError ? (
+          {selectedPath && !fileQuery.isError && !changedOnDisk ? (
             <IconButton
               icon="search"
               size="sm"
@@ -879,15 +895,18 @@ function FilesSurface({
               onClick={() => setFindOpen((prev) => !prev)}
             />
           ) : null}
+          {changedOnDisk ? (
+            <span role="alert">{t(moved ? 'files.workspace_changed' : 'files.changed_on_disk')}</span>
+          ) : null}
           {dirty ? (
-            <Button variant="primary" size="sm" disabled={saving} onClick={() => void saveFile()}>
+            <Button variant="primary" size="sm" disabled={saving || changedOnDisk || fileQuery.isError} onClick={() => void saveFile()}>
               {saving ? t('common.saving') : t('actions.save')}
             </Button>
           ) : null}
         </div>
       </div>
 
-      {findOpen && selectedPath && !fileQuery.isError ? (
+      {findOpen && selectedPath && !fileQuery.isError && !changedOnDisk ? (
         <div {...stylex.props(styles.findReplaceBar)}>
           <div {...stylex.props(styles.findRow)}>
             <TextField
@@ -981,6 +1000,13 @@ function FilesSurface({
         <div {...stylex.props(styles.mainPane)}>
           {!selectedPath ? (
             <div {...stylex.props(styles.emptyCenter)}>{t('files.select_file')}</div>
+          ) : changedOnDisk && localEdit ? (
+            <textarea
+              readOnly
+              aria-label={t(moved ? 'files.workspace_changed' : 'files.changed_on_disk')}
+              style={{ flex: 1, padding: 12, fontFamily: 'var(--launcher-mono)', resize: 'none' }}
+              value={localEdit.content}
+            />
           ) : fileQuery.isPending ? (
             <div {...stylex.props(styles.emptyCenter)}>{t('files.loading_file')}</div>
           ) : fileQuery.isError ? (
@@ -994,18 +1020,10 @@ function FilesSurface({
           ) : (
             <Suspense fallback={<div {...stylex.props(styles.emptyCenter)}>{t('files.loading_editor')}</div>}>
               <LazyCodeFileSurface
-                key={`${selectedPath}:${hasLocalEdit ? revision : `disk:${fileQuery.dataUpdatedAt}`}`}
+                key={`${selectedPath}:${localEdit ? revision : `disk:${fileQuery.dataUpdatedAt}`}`}
                 path={selectedPath}
                 contents={content}
-                onChange={(next) => {
-                  setLocalEdit({
-                    path: selectedPath,
-                    base: savedContent,
-                    content: next,
-                    revision,
-                  })
-                  onDirtyChange(selectedPath, next !== savedContent)
-                }}
+                onChange={(next) => editContent(next, revision)}
               />
             </Suspense>
           )}
@@ -1105,36 +1123,96 @@ function parseNumstatTotals(numstat: string): { additions: number; deletions: nu
 }
 
 function DiffSurface({
-  cwd,
-  source,
-  latestTurnSource,
-  onSourceChange,
+  active, cwd, source, selected, latestTurnSource, onTargetChange, onPublish,
 }: {
+  active: boolean
   cwd: string
   source: ReviewDiffSource
+  selected?: string
   latestTurnSource: ReviewDiffSource | null
-  onSourceChange: (source: ReviewDiffSource) => void
+  onTargetChange: (source: ReviewDiffSource, repository?: string) => void
+  onPublish: RightPanelProps['onPublish']
 }) {
   const { t } = useI18n()
-  const { client, config } = useDaemon()
-  const diffRef = useRef<CodeDiffSurfaceHandle>(null)
-  const [parsedFiles, setParsedFiles] = useState<DiffSurfaceFile[]>([])
-  const [selectedFileId, setSelectedFileId] = useState<string | null>(null)
-  const [filter, setFilter] = useState('')
-  const [treeWidth, setTreeWidth] = useState(184)
-
-  const diffQuery = useQuery({
-    queryKey: daemonKeys.workspaceDiff(config?.address ?? 'disconnected', cwd, source),
-    queryFn: () => collectWorkspaceDiff(client!, cwd, source),
-    enabled: Boolean(client && config && cwd),
+  const { client, config, phase } = useDaemon()
+  const address = config?.address ?? 'disconnected'
+  const connected = Boolean(active && client && config && cwd && phase === 'connected')
+  const queryClient = useQueryClient()
+  const repos = useQuery({
+    queryKey: daemonKeys.workspaceRepositories(address, cwd),
+    queryFn: () => inspectWorkspaceRepositories(client!, cwd),
+    enabled: connected,
+    staleTime: 5_000,
+    refetchOnWindowFocus: true,
     retry: false,
   })
+  const current = reviewRepository(repos.data?.entries ?? [], cwd, selected, source)
+  const root = current?.root
+  const checkpoint = typeof source === 'object'
+  const missing = Boolean(selected && !root && !checkpoint)
+  const repository = checkpoint ? undefined : root
+  const { busy, run } = useGitOperation(client, root)
+  const unsaved = useUnsavedFiles(client, root)
+  // Pin even the default checkout. If it disappears a refresh must never
+  // switch the target of a pending action to another checkout.
+  useEffect(() => {
+    if (active && repository && !selected && !repos.isFetching && !repos.isError) {
+      onTargetChange(source, repository)
+    }
+  }, [active, repository, selected, repos.isFetching, repos.isError, onTargetChange, source])
 
+  const diffRef = useRef<CodeDiffSurfaceHandle>(null)
+  const [parsed, setParsed] = useState<{ patch: string; files: DiffSurfaceFile[] } | null>(null)
+  const [selectedFileId, setSelectedFileId] = useState<string | null>(null)
+  const [filter, setFilter] = useState('')
+  const [treeWidth, setTreeWidth] = useState(220)
+  const readable = checkpoint || Boolean(root) || (repos.data === null && !selected)
+  const diffQuery = useQuery({
+    queryKey: daemonKeys.workspaceDiff(address, cwd, source, repository),
+    queryFn: () => collectWorkspaceDiff(client!, cwd, source, repository),
+    enabled: connected && readable,
+    staleTime: 5_000,
+    refetchOnWindowFocus: true,
+    retry: false,
+  })
+  const patch = diffQuery.data?.patch ?? ''
+  const onFiles = useCallback((files: DiffSurfaceFile[]) => setParsed({ patch, files }), [patch])
   const files = useMemo(
-    () => mergeReviewDiffFiles(parsedFiles, diffQuery.data?.numstat ?? ''),
-    [parsedFiles, diffQuery.data?.numstat],
+    () => reviewFiles(parsed?.patch === patch ? parsed.files : [], diffQuery.data),
+    [parsed, patch, diffQuery.data],
   )
+  const disabled = !connected || busy || repos.isFetching || repos.isError || !current?.status
+  const stageDisabled = disabled || diffQuery.isFetching || diffQuery.isError
 
+  async function changeRepository(action: 'fetch' | 'pull' | 'stage' | 'unstage', path?: string) {
+    if (!client || !root || disabled || (action === 'pull' && unsaved)) return
+    const repo = repositoryLabel(cwd, root)
+    try {
+      await run(async () => {
+        try {
+          if (action === 'fetch' || action === 'pull') {
+            if (action === 'pull') await pullRepository(client, root)
+            else await fetchRepository(client, root)
+            toast.success(t(action === 'pull' ? 'repositories.pulled' : 'repositories.fetched', { repo }))
+          } else if (path && !stageDisabled) {
+            await setReviewFileStaged(client, cwd, root, path, action === 'stage')
+          }
+        } finally {
+          await invalidateGitQueries(queryClient, address, cwd, action === 'pull', root)
+        }
+      })
+    } catch (error) {
+      if (syncFailure(error) === 'repositories.busy') {
+        toast.error(t('repositories.busy'))
+      } else if (action === 'stage' || action === 'unstage') {
+        toast.error(t(action === 'stage' ? 'diff.stage_failed' : 'diff.unstage_failed', { path: path ?? '', repo }))
+      } else {
+        toast.error(t(syncFailure(error), { action: action === 'pull' ? 'Pull' : 'Fetch' }))
+      }
+    }
+  }
+
+  const turnSource = !root || containsWorkspace(root, cwd) ? latestTurnSource : null
   const totals = useMemo(
     () => parseNumstatTotals(diffQuery.data?.numstat ?? ''),
     [diffQuery.data?.numstat],
@@ -1148,9 +1226,9 @@ function DiffSurface({
 
   const sourceOptions: ReviewDiffSource[] = useMemo(() => {
     const list: ReviewDiffSource[] = ['uncommitted', 'unstaged', 'staged', 'committed', 'branch']
-    if (latestTurnSource) list.unshift(latestTurnSource)
+    if (turnSource) list.unshift(turnSource)
     return list
-  }, [latestTurnSource])
+  }, [turnSource])
 
   const sourceMenu: ActionMenuSection[] = [
     {
@@ -1158,13 +1236,35 @@ function DiffSurface({
         id: typeof kind === 'string' ? kind : `turn-${kind.lastTurn.turn_count}`,
         label: reviewDiffSourceLabel(kind, latestTurnSource, t),
         selected: sameReviewDiffSource(source, kind),
-        onSelect: () => onSourceChange(kind),
+        onSelect: () => {
+          onTargetChange(kind, typeof kind === 'string' ? selected ?? root : undefined)
+          setSelectedFileId(null)
+        },
       })),
     },
   ]
 
   return (
     <>
+      {repos.data ? (
+        <RepositoryBar
+          cwd={cwd}
+          overview={repos.data}
+          current={current}
+          missing={missing}
+          unsaved={unsaved}
+          disabled={disabled}
+          onSelect={(next) => {
+            const nextSource = checkpoint && !containsWorkspace(next, cwd) ? 'uncommitted' : source
+            onTargetChange(nextSource, typeof nextSource === 'string' ? next : undefined)
+            setSelectedFileId(null)
+            setFilter('')
+          }}
+          onPublish={onPublish}
+          onSync={(pull) => void changeRepository(pull ? 'pull' : 'fetch')}
+        />
+      ) : null}
+      {repos.isError ? <span role="alert">{t('repositories.failed')}</span> : null}
       <div {...stylex.props(styles.subHeader)}>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
           <ActionMenu
@@ -1196,29 +1296,34 @@ function DiffSurface({
         <IconButton
           icon="rotateCw"
           size="sm"
-          spin={diffQuery.isFetching}
+          spin={diffQuery.isFetching || repos.isFetching || busy}
+          disabled={!connected || busy || diffQuery.isFetching || repos.isFetching}
           aria-label={t('actions.refresh')}
-          onClick={() => void diffQuery.refetch()}
+          onClick={() => void invalidateGitQueries(queryClient, address, cwd)}
         />
       </div>
 
       <div {...stylex.props(styles.splitBody)}>
         <div {...stylex.props(styles.mainPane)}>
-          {diffQuery.isPending ? (
+          {!connected ? (
+            <div {...stylex.props(styles.emptyCenter)}>{t('web.daemon_connection_closed')}</div>
+          ) : !readable && !repos.isPending ? (
+            <div {...stylex.props(styles.emptyCenter)}>{t('diff.unavailable')}</div>
+          ) : diffQuery.isPending ? (
             <div {...stylex.props(styles.emptyCenter)}>{t('diff.loading')}</div>
           ) : diffQuery.isError ? (
             <div {...stylex.props(styles.emptyCenter)}>
-              {diffQuery.error instanceof Error ? diffQuery.error.message : String(diffQuery.error)}
+              {t('diff.unavailable')}
             </div>
-          ) : !diffQuery.data?.patch.trim() && files.length === 0 ? (
+          ) : !patch.trim() ? (
             <div {...stylex.props(styles.emptyCenter)}>{t('diff.empty')}</div>
           ) : (
             <Suspense fallback={<div {...stylex.props(styles.emptyCenter)}>{t('diff.loading')}</div>}>
               <LazyCodeDiffSurface
                 ref={diffRef}
-                patch={diffQuery.data?.patch ?? ''}
+                patch={patch}
                 completeContext={diffQuery.data?.completeContext ?? false}
-                onFiles={setParsedFiles}
+                onFiles={onFiles}
               />
             </Suspense>
           )}
@@ -1248,23 +1353,43 @@ function DiffSurface({
               <Virtuoso
                 style={{ flex: 1 }}
                 data={filteredFiles}
+                computeItemKey={(_, file) => file.path}
                 itemContent={(_idx, file) => (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedFileId(file.id)
-                      diffRef.current?.scrollToFile(file.id)
-                    }}
-                    {...stylex.props(
-                      styles.treeRow,
-                      selectedFileId === file.id && styles.treeRowSelected,
-                    )}
-                    style={{ paddingLeft: 8 }}
-                  >
-                    <FileTypeIcon path={file.path} size="xs" />
-                    <span {...stylex.props(styles.treeName)}>{file.path}</span>
-                    <span style={{ fontSize: 10, opacity: 0.65 }}>{file.status}</span>
-                  </button>
+                  <div style={{ display: 'flex', alignItems: 'center', paddingRight: 4 }}>
+                    <button
+                      type="button"
+                      title={file.path}
+                      onClick={() => {
+                        setSelectedFileId(file.id)
+                        diffRef.current?.scrollToFile(file.id)
+                      }}
+                      {...stylex.props(
+                        styles.treeRow,
+                        selectedFileId === file.id && styles.treeRowSelected,
+                      )}
+                      style={{ paddingLeft: 8, minWidth: 0, flex: 1 }}
+                    >
+                      <FileTypeIcon path={file.path} size="xs" />
+                      <span {...stylex.props(styles.treeName)}>{file.path}</span>
+                      <span style={{ fontSize: 10, opacity: 0.65 }}>{file.status}</span>
+                    </button>
+                    {root && (file.canStage || file.canUnstage) ? (
+                      <>
+                        {file.canStage ? (
+                          <Button variant="ghost" size="sm" disabled={stageDisabled}
+                            title={t('diff.stage_file', { path: file.path, repo: root })}
+                            aria-label={t('diff.stage_file', { path: file.path, repo: root })}
+                            onClick={() => void changeRepository('stage', file.path)}>+</Button>
+                        ) : null}
+                        {file.canUnstage ? (
+                          <Button variant="ghost" size="sm" disabled={stageDisabled}
+                            title={t('diff.unstage_file', { path: file.path, repo: root })}
+                            aria-label={t('diff.unstage_file', { path: file.path, repo: root })}
+                            onClick={() => void changeRepository('unstage', file.path)}>−</Button>
+                        ) : null}
+                      </>
+                    ) : null}
+                  </div>
                 )}
               />
             </div>

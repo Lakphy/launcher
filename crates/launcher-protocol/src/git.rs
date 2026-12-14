@@ -65,6 +65,11 @@ pub struct CommitSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub push_destination: Option<String>,
+    /// Opaque identity of the checkout, HEAD, index, and push destination.
+    /// Keep absent when talking to a daemon that predates guarded Git writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]

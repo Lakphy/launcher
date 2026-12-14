@@ -154,6 +154,14 @@ pub(crate) fn run_capture(
     command: &mut Command,
     timeout: Duration,
 ) -> anyhow::Result<CapturedOutput> {
+    run_capture_with_input(command, timeout, None)
+}
+
+pub(crate) fn run_capture_with_input(
+    command: &mut Command,
+    timeout: Duration,
+    input: Option<Vec<u8>>,
+) -> anyhow::Result<CapturedOutput> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -162,10 +170,21 @@ pub(crate) fn run_capture(
         command.process_group(0);
     }
     let command = command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = spawn(command).context("could not start process")?;
+    // A large pathspec can exceed the pipe buffer. Keep draining output
+    // and enforcing the same timeout while the child consumes its input.
+    let writer = input.map(|bytes| {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().expect("piped process input");
+        thread::spawn(move || stdin.write_all(&bytes))
+    });
     let stdout = child.stdout.take().context("process stdout unavailable")?;
     let stderr = child.stderr.take().context("process stderr unavailable")?;
     let stdout_reader = thread::spawn(move || read_bounded(stdout, MAX_STDOUT_BYTES));
@@ -188,6 +207,14 @@ pub(crate) fn run_capture(
         }
         thread::sleep(PROCESS_POLL_INTERVAL);
     };
+    if let Some(writer) = writer {
+        let sent = writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("process input failed"))?;
+        if status.success() {
+            sent?;
+        }
+    }
     Ok(CapturedOutput {
         status,
         stdout: stdout_reader.join().unwrap_or_default(),

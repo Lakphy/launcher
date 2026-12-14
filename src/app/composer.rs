@@ -2545,7 +2545,7 @@ impl Launcher {
                 }
                 let workspace_path = self.selected_session().and_then(|session| {
                     (!session.is_busy()
-                        && !self.branch_operation_pending
+                        && !self.promptless_runtime_starts.contains(&session.id)
                         && self
                             .selected_project()
                             .is_some_and(|project| !project.is_projectless()))
@@ -2554,6 +2554,7 @@ impl Launcher {
                 });
                 let branch_picker_available = workspace_path
                     .as_deref()
+                    .filter(|path| !self.repository_busy(path))
                     .and_then(|path| self.branch_snapshot_for_workspace(path, cx))
                     .is_some();
                 let menus = self.menus.borrow();
@@ -3679,7 +3680,9 @@ impl Launcher {
         let workspace_path = self.workspace_path_for_session(session)?.to_path_buf();
         self.selected_project()
             .filter(|project| !project.is_projectless())?;
-        let branch_enabled = !session.is_busy() && !self.branch_operation_pending;
+        let branch_enabled = !session.is_busy()
+            && !self.promptless_runtime_starts.contains(&session.id)
+            && !self.repository_busy(&workspace_path);
         let planned_worktree = matches!(workspace, SessionWorkspace::NewWorktree { .. });
         let snapshot = self.branch_snapshot_for_workspace(&workspace_path, cx)?;
         let selected_branch = match &workspace {
@@ -3708,6 +3711,7 @@ impl Launcher {
             self.menu_handle_with(BRANCH_PICKER_MENU_ID, cx, move |open, window, cx| {
                 let _ = toggle_weak.update(cx, |this, cx| {
                     if open {
+                        this.branch_picker_target = this.current_branch_picker_target();
                         this.branch_picker_mode = BranchPickerMode::Browse;
                         this.branch_picker_highlight = None;
                         let project_name = this
@@ -3724,6 +3728,7 @@ impl Launcher {
                         reset_create.update(cx, |input, cx| input.clear(cx));
                         this.refresh_selected_branch_snapshot(cx);
                     } else {
+                        this.branch_picker_target = None;
                         this.branch_picker_mode = BranchPickerMode::Browse;
                         let focus = this.composer_focus(cx);
                         window.focus(&focus, cx);
@@ -3741,7 +3746,7 @@ impl Launcher {
 
         let trigger = MenuChip::new("workspace-branch")
             .icon("icons/git-branch.svg", theme.text_tertiary)
-            .label(if self.branch_operation_pending {
+            .label(if self.checkout_pending(&workspace_path) {
                 tr!("branches.switching")
             } else {
                 selected_branch.clone()

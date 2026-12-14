@@ -25,6 +25,13 @@ const MAX_TRANSFER_REQUESTS = 64;
 // the queue (UTF-16 code units), including the in-flight request.
 const MAX_TRANSFER_CHARS = 64 * 1024 * 1024;
 
+/** Allow Git inspection (90s) and the provider (180s) to finish before
+ * dropping a generation response. Explicit client/request deadlines win. */
+export function defaultRequestTimeoutMs(command: Command): number {
+  return command.type === "workspace" && command.operation.type === "generateCommitMessage"
+    ? 300_000 : 120_000;
+}
+
 export type EventListener = (event: SequencedEvent) => void;
 export type LauncherConnectionState = "disconnected" | "connecting" | "connected";
 export type ConnectionStateListener = (state: LauncherConnectionState) => void;
@@ -141,7 +148,7 @@ export class LauncherClient {
   private readonly address: string;
   private token: string;
   private webLogin?: WebLogin;
-  private readonly requestTimeoutMs: number;
+  private readonly requestTimeoutMs?: number;
   private readonly connectTimeoutMs: number;
   private readonly socketFactory: (url: string) => WebSocketLike;
   private readonly randomUUID: () => string;
@@ -172,7 +179,7 @@ export class LauncherClient {
     this.token = options.token;
     this.onRecoveredSession = options.onRecoveredSession;
     this.webLogin = options.webLogin;
-    this.requestTimeoutMs = options.requestTimeoutMs ?? 120_000;
+    this.requestTimeoutMs = options.requestTimeoutMs;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 15_000;
     this.socketFactory =
       options.webSocketFactory ??
@@ -504,7 +511,7 @@ export class LauncherClient {
     };
 
     try {
-      const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
+      const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs ?? defaultRequestTimeoutMs(command);
       const wire = JSON.stringify(message);
       if (this.useTransfer(command)) return this.queueTransfer(requestId, wire, timeoutMs);
       return this.sendRequest(socket, requestId, wire, timeoutMs);

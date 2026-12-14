@@ -1,11 +1,14 @@
 import { describe, expect, test } from 'vitest'
 import type {
+  AgentInvocation,
   ComposerDraftChange,
   DaemonSettings,
   Project,
   ProviderSessionHistory,
   ProviderSessionSummary,
   LauncherClient,
+  WorkspaceOperation,
+  WorkspaceResult,
 } from '@launcher/client'
 import {
   applyComposerDraftChanges,
@@ -13,17 +16,28 @@ import {
   browseDaemonDirectory,
   captureTurnCheckpoint,
   captureTurnStart,
+  collectWorkspaceDiff,
+  commitWorkspace,
   createProject,
   createResumedSession,
   createSession,
+  daemonKeys,
+  fetchRepository,
+  generateWorkspaceCommitMessage,
+  inspectWorkspaceBranches,
+  inspectWorkspaceCommit,
+  inspectWorkspaceRepositories,
   listProviderSessions,
   loadProviderSessionHistory,
   persistProject,
   persistSession,
   probeProvider,
+  pullRepository,
+  pushWorkspace,
   removeSession,
   sameProviderSession,
   selectableProjects,
+  setReviewFileStaged,
   writeWorkspaceTextFile,
   type DaemonDirectory,
 } from './daemon-api'
@@ -44,6 +58,157 @@ describe('applyComposerDraftChanges', () => {
 
     await expect(applyComposerDraftChanges(client, changes)).resolves.toBeUndefined()
     expect(command).toEqual({ type: 'applyComposerDraftChanges', changes })
+  })
+})
+
+function workspaceDaemon(
+  answer: (operation: WorkspaceOperation) => WorkspaceResult = () => ({ type: 'ack' }),
+) {
+  const operations: WorkspaceOperation[] = []
+  const client = {
+    async request(command: { type: string; operation: WorkspaceOperation }) {
+      expect(command.type).toBe('workspace')
+      operations.push(command.operation)
+      return { type: 'workspace', result: answer(command.operation) }
+    },
+  } as unknown as LauncherClient
+  return { client, operations }
+}
+
+describe('daemon Git operations', () => {
+  const cwd = '/srv/work tree'
+  const repository = '/srv/work tree/packages/nested'
+  const invocation: AgentInvocation = {
+    provider: 'codex', binary: 'codex', model: null, reasoning_effort: null,
+  }
+
+  test('requests all checkouts in one RPC and preserves missing status and incomplete discovery', async () => {
+    const repositories = {
+      type: 'repositories' as const, incomplete: true, entries: [{ root: repository, status: null }],
+    }
+    const { client, operations } = workspaceDaemon(() => repositories)
+    expect(await inspectWorkspaceRepositories(client, cwd)).toEqual(repositories)
+    expect(operations).toEqual([{ type: 'inspectBranches', cwd, recursive: true }])
+    expect(daemonKeys.workspaceRepositories('host', cwd)).not.toEqual(daemonKeys.workspace('host', cwd))
+  })
+
+  test('keeps the normal picker available on older daemons that ignore recursive', async () => {
+    const { client, operations } = workspaceDaemon(() => ({ type: 'branches', snapshot: null }))
+    expect(await inspectWorkspaceRepositories(client, cwd)).toBeNull()
+    expect(await inspectWorkspaceBranches(client, cwd)).toBeNull()
+    expect(operations).toEqual([
+      { type: 'inspectBranches', cwd, recursive: true },
+      { type: 'inspectBranches', cwd },
+    ])
+  })
+
+  test('scopes diffs and their cache keys to a checkout except for workspace turn checkpoints', async () => {
+    const { client, operations } = workspaceDaemon((op) => {
+      if (op.type !== 'collectReviewDiff') throw new Error('unexpected operation')
+      return {
+        type: 'reviewDiff',
+        data: {
+          source: op.source, numstat: '', patch: '', completeContext: false,
+          stagedPaths: ['both'], unstagedPaths: ['both'],
+        },
+      }
+    })
+    const source = { lastTurn: { session_id: 's', turn_id: 't', turn_count: 1 } }
+    const result = await collectWorkspaceDiff(client, cwd, 'uncommitted', repository)
+    expect(result).toMatchObject({ stagedPaths: ['both'], unstagedPaths: ['both'] })
+    await collectWorkspaceDiff(client, cwd, source, repository)
+    await collectWorkspaceDiff(client, cwd, 'staged')
+    expect(operations).toEqual([
+      { type: 'collectReviewDiff', cwd, repository, source: 'uncommitted' },
+      { type: 'collectReviewDiff', cwd, source },
+      { type: 'collectReviewDiff', cwd, source: 'staged' },
+    ])
+    const root = daemonKeys.workspaceDiffRoot('host', cwd)
+    const base = daemonKeys.workspaceDiff('host', cwd, 'staged')
+    expect(base).toEqual([...root, JSON.stringify('staged')])
+    expect(daemonKeys.workspaceDiff('host', cwd, 'staged', repository)).toEqual([...base, repository])
+    expect(daemonKeys.workspaceDiff('host', cwd, source, repository))
+      .toEqual(daemonKeys.workspaceDiff('host', cwd, source))
+  })
+
+  test('uses literal checkout-relative filenames and sends fetch/pull to the selected root', async () => {
+    const { client, operations } = workspaceDaemon()
+    const relativePath = 'src/a b[1]*.ts'
+    await setReviewFileStaged(client, cwd, repository, relativePath, true)
+    await setReviewFileStaged(client, cwd, repository, relativePath, false)
+    await fetchRepository(client, repository)
+    await pullRepository(client, repository)
+    expect(operations).toEqual([
+      { type: 'setReviewFileStaged', cwd, repository, relative_path: relativePath, staged: true },
+      { type: 'setReviewFileStaged', cwd, repository, relative_path: relativePath, staged: false },
+      { type: 'fetch', cwd: repository },
+      { type: 'pull', cwd: repository },
+    ])
+  })
+
+  test('pins inspection, message generation, staged commit and push to one checkout', async () => {
+    const { client, operations } = workspaceDaemon((op) => {
+      if (op.type === 'inspectCommit') {
+        return {
+          type: 'commitSnapshot',
+          snapshot: {
+            branch: 'main', additions: 2, deletions: 0, staged_additions: 1, staged_deletions: 0,
+            has_staged: true, has_unstaged: true, can_push: true, push_destination: 'origin/main',
+          },
+        }
+      }
+      if (op.type === 'generateCommitMessage') return { type: 'commitMessage', message: 'review' }
+      return { type: 'ack' }
+    })
+    expect(await inspectWorkspaceCommit(client, cwd, repository)).toMatchObject({ push_destination: 'origin/main' })
+    expect(await generateWorkspaceCommitMessage(client, cwd, true, invocation, repository)).toBe('review')
+    await commitWorkspace(client, cwd, 'review', true, true, repository)
+    await pushWorkspace(client, cwd, repository)
+    expect(operations).toEqual([
+      { type: 'inspectCommit', cwd, repository },
+      { type: 'generateCommitMessage', cwd, repository, include_unstaged: false, invocation },
+      { type: 'reviewCommit', cwd, repository, message: 'review', push: true },
+      { type: 'reviewPush', cwd, repository },
+    ])
+  })
+
+  test('passes the reviewed revision to all four writes without ever replaying stale actions', async () => {
+    const { client, operations } = workspaceDaemon(() => {
+      throw new Error('Git target changed since inspection')
+    })
+    for (const root of [repository, null]) {
+      await expect(commitWorkspace(client, cwd, 'change', false, true, root, 'original'))
+        .rejects.toThrow('target changed')
+      await expect(pushWorkspace(client, cwd, root, 'original')).rejects.toThrow('target changed')
+    }
+    expect(operations).toMatchObject(['reviewCommit', 'reviewPush', 'commit', 'push']
+      .map((type) => ({ type, expected_revision: 'original' })))
+  })
+
+  test('preserves legacy workspace commands and include-unstaged behavior without a target', async () => {
+    const { client, operations } = workspaceDaemon((op) => op.type === 'generateCommitMessage'
+      ? { type: 'commitMessage', message: 'all' }
+      : { type: 'ack' })
+    await generateWorkspaceCommitMessage(client, cwd, true, invocation)
+    await commitWorkspace(client, cwd, 'all', true, false, null)
+    await pushWorkspace(client, cwd)
+    expect(operations).toEqual([
+      { type: 'generateCommitMessage', cwd, include_unstaged: true, invocation },
+      { type: 'commit', cwd, message: 'all', include_unstaged: true, push: false },
+      { type: 'push', cwd },
+    ])
+  })
+
+  test('never retries a failed review write against the workspace or accepts a non-ack', async () => {
+    const { client, operations } = workspaceDaemon((op) => {
+      if (op.type === 'reviewCommit') throw new Error('commit succeeded but push failed')
+      return { type: 'branches', snapshot: null }
+    })
+    await expect(commitWorkspace(client, cwd, 'review', false, true, repository))
+      .rejects.toThrow('commit succeeded but push failed')
+    await expect(pushWorkspace(client, cwd, repository)).rejects.toThrow('unexpected push')
+    await expect(pullRepository(client, repository)).rejects.toThrow('unexpected Git')
+    expect(operations.map((op) => op.type)).toEqual(['reviewCommit', 'reviewPush', 'pull'])
   })
 })
 

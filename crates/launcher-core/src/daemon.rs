@@ -1808,6 +1808,11 @@ impl LauncherBackend {
             .and_then(|index| source.turns.get(index))
             .and_then(|turn| turn.provider_resume_at.clone());
 
+        // Keep other clients from staging, checking out, or committing while
+        // rewind replaces the index and working tree. Hold the permit through
+        // publication and any restoration of the safety snapshot.
+        let root = crate::repo_sync::root(&cwd)?;
+        let _write = crate::repo_sync::Checkout::open(&root)?.begin_write()?;
         let turn_start_ref = crate::checkpoint::turn_start_ref(session_id, turn_count);
         let retained_ref = crate::checkpoint::checkpoint_ref(session_id, retained_turn_count);
         let restore_ref = if crate::checkpoint::has_ref(&cwd, &turn_start_ref) {

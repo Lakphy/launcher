@@ -17,12 +17,14 @@ import {
   detectComposerTrigger,
   expandedComposerSubmission,
   isFastModeToggleSubmission,
+  isLocalGitSubmission,
   mergeComposerCommands,
   parseGoalSubmission,
   replaceComposerTrigger,
   toggledFastServiceTier,
+  webGitCommands,
   type ComposerAutocompleteRow,
-} from '@launcher/client/composer-autocomplete'
+} from '@/lib/composer-autocomplete'
 import {
   displayPlanBalanceLabel,
   displayPlanWindowLabel,
@@ -46,6 +48,7 @@ import {
   useComposerFiles,
   useWorkspaceBranches,
 } from '@/hooks/use-daemon-data'
+import { invalidateGitQueries, useGitOperation } from '@/hooks/use-git-operation'
 import { importDaemonPathAttachment, importFiles } from '@/lib/attachments'
 import {
   checkoutWorkspaceBranch,
@@ -65,7 +68,7 @@ import {
   fetchCachedAttachmentImage,
   getCachedImageUrl,
 } from '@/lib/image-cache'
-import { projectDisplayName } from '@/lib/project-presentation'
+import { isProjectlessProject, projectDisplayName } from '@/lib/project-presentation'
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
 import { DaemonFilePicker } from './daemon-file-picker'
 import { GoalDialog } from './goal-dialog'
@@ -585,6 +588,7 @@ export interface ComposerProps {
   probes: Partial<Record<ProviderKind, ProviderProbeWithVersion>>
   draftText: string
   draftAttachments: MessageAttachment[]
+  hasUnsavedFiles?: boolean
   isRunning: boolean
   supportsSteer: boolean
   permission?: PendingPermission
@@ -628,6 +632,7 @@ export function Composer({
   probes,
   draftText,
   draftAttachments,
+  hasUnsavedFiles = false,
   isRunning,
   supportsSteer,
   permission,
@@ -653,7 +658,8 @@ export function Composer({
   onLocalSlashCommand,
 }: ComposerProps) {
   const { t } = useI18n()
-  const { client } = useDaemon()
+  const { client, config, phase, connectionCount } = useDaemon()
+  const queryClient = useQueryClient()
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [dragOver, setDragOver] = useState(false)
   const [submitting, setSubmitting] = useState(false)
@@ -666,15 +672,26 @@ export function Composer({
   const [historyIndex, setHistoryIndex] = useState<number | null>(null)
   const [projectSearch, setProjectSearch] = useState('')
   const [projectPopoverOpen, setProjectPopoverOpen] = useState(false)
-  const [branchSearch, setBranchSearch] = useState('')
-  const [branchPopoverOpen, setBranchPopoverOpen] = useState(false)
-  const [switchingBranch, setSwitchingBranch] = useState(false)
+  const [branchPicker, setBranchPicker] = useState<{
+    sessionId: string
+    cwd: string
+    connectionCount: number
+    search: string
+  } | null>(null)
 
-  const branchesQuery = useWorkspaceBranches(cwd)
+  const projectless = isProjectlessProject(project, projectlessRoot)
+  const branchesQuery = useWorkspaceBranches(projectless ? undefined : cwd)
+  const branchSnapshot = branchesQuery.data
+  const { busy: gitBusy, run: runGit } = useGitOperation(client, branchSnapshot?.repository ?? cwd)
+  const branchDisabled = phase !== 'connected' || !client || !config || !branchSnapshot ||
+    projectless || gitBusy || isRunning
+  const branchPopoverOpen = branchPicker?.sessionId === session.id && branchPicker.cwd === cwd &&
+    branchPicker.connectionCount === connectionCount
+  const branchSearch = branchPopoverOpen ? branchPicker.search : ''
   const filesQuery = useComposerFiles(draftText.includes('@') ? cwd : undefined)
   const commandsQuery = useComposerCommands(
     session.provider,
-    draftText.startsWith('/') ? cwd : undefined,
+    draftText.trimStart().startsWith('/') ? cwd : undefined,
   )
 
   const userHistory = useMemo(
@@ -715,7 +732,12 @@ export function Composer({
   )
 
   const mergedCommands = useMemo(
-    () => mergeComposerCommands(commandsQuery.data ?? [], session.available_commands ?? []),
+    () => mergeComposerCommands(
+      commandsQuery.data ?? [],
+      session.available_commands ?? [],
+      undefined,
+      webGitCommands,
+    ),
     [commandsQuery.data, session.available_commands],
   )
 
@@ -745,9 +767,52 @@ export function Composer({
   const providerLocked = session.messages.length > 0 || session.turns.length > 0
   const hasDraft = Boolean(draftText.trim() || draftAttachments.length > 0)
 
+  function setBranchPopoverOpen(open: boolean) {
+    if (open && branchDisabled) return
+    if (open && branchesQuery.isStale && !branchesQuery.isFetching) void branchesQuery.refetch()
+    setBranchPicker(open ? { sessionId: session.id, cwd, connectionCount, search: '' } : null)
+  }
+
+  function handleLocalSlashCommand(prompt: string, fromAutocomplete = false): boolean {
+    const split = prompt.trim().match(/^\/(\S+)(?:\s+([\s\S]*))?$/u)
+    if (!split) return false
+    const name = split[1]!.toLowerCase()
+    const args = (split[2] ?? '').trim()
+    if (webGitCommands.has(name)) {
+      if (args || name !== split[1]) return false
+      // Discovery may still be showing a previous branch's project commands.
+      // Never dispatch a stale local alias while a new catalog is pending.
+      const reported = session.available_commands?.some((command) => command.name === name)
+      if (!reported && (!commandsQuery.data || commandsQuery.isFetching || commandsQuery.isError)) {
+        if (phase !== 'connected') {
+          toast(t('web.daemon_connection_closed'))
+        } else {
+          if (commandsQuery.isError && !commandsQuery.isFetching) void commandsQuery.refetch()
+          toast(t('composer.loading_suggestions'))
+        }
+        return true
+      }
+      if (!isLocalGitSubmission(prompt, mergedCommands)) return false
+      if (name === 'branch') {
+        if (branchDisabled) {
+          toast(t(gitBusy ? 'repositories.busy' : 'commands.branch_unavailable'))
+          return true
+        }
+        setBranchPopoverOpen(true)
+      } else if (!onLocalSlashCommand?.(name, args)) {
+        return false
+      }
+    } else if (fromAutocomplete || !onLocalSlashCommand?.(name, args)) {
+      return false
+    }
+    onDraftChange('', draftAttachments)
+    return true
+  }
+
   function applyAutocomplete(item: ComposerAutocompleteRow) {
     if (!acTrigger) return
     const next = replaceComposerTrigger(draftText, acTrigger, item)
+    if (item.kind === 'command' && handleLocalSlashCommand(next.text, true)) return
     onDraftChange(next.text, draftAttachments)
     setCursorPos(next.cursor)
     window.requestAnimationFrame(() => {
@@ -856,13 +921,7 @@ export function Composer({
       return
     }
 
-    if (trimmed.startsWith('/') && onLocalSlashCommand) {
-      const split = trimmed.slice(1).match(/^(\S+)(?:\s+([\s\S]*))?$/u)
-      if (split && onLocalSlashCommand(split[1]!.toLowerCase(), (split[2] ?? '').trim())) {
-        onDraftChange('', draftAttachments)
-        return
-      }
-    }
+    if (trimmed.startsWith('/') && handleLocalSlashCommand(trimmed)) return
 
     const expanded = expandedComposerSubmission(session.provider, trimmed, mergedCommands)
     const providerPromptOverride =
@@ -1044,14 +1103,18 @@ export function Composer({
     return list.filter((p) => p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q))
   }, [projects, project, projectSearch])
 
-  const rawBranches = branchesQuery.data?.branches
+  const rawBranches = branchSnapshot?.branches
   const isPlannedNewWorktree = session.workspace?.kind === 'newWorktree'
-  const currentBranch =
-    session.workspace?.kind === 'worktree'
-      ? session.workspace.branch
-      : session.workspace?.kind === 'newWorktree'
-        ? (session.workspace.baseBranch ?? branchesQuery.data?.current ?? null)
-        : (branchesQuery.data?.current ?? null)
+  const needsSave = hasUnsavedFiles && !isPlannedNewWorktree
+  const checkoutDisabled = branchDisabled || needsSave || branchesQuery.isFetching || branchesQuery.isError
+  const currentBranch = session.workspace?.kind === 'newWorktree'
+    ? session.workspace.baseBranch ?? branchSnapshot?.default_branch ?? branchSnapshot?.current
+    : branchSnapshot?.current
+  const branchLabel = currentBranch ?? (
+    branchSnapshot?.detached_head
+      ? `${t('branches.detached_head')} · ${branchSnapshot.detached_head}`
+      : t('branches.choose')
+  )
 
   const filteredBranches = useMemo(() => {
     const list = rawBranches ?? []
@@ -1064,24 +1127,30 @@ export function Composer({
   const isStopArmed = Boolean(escapeArm && escapeArm.target === session.id)
 
   async function handleCheckoutBranch(name: string, create = false) {
+    if (!client || !config || !branchSnapshot || checkoutDisabled) return
+    if (!create && name === currentBranch && !isPlannedNewWorktree) {
+      setBranchPopoverOpen(false)
+      return
+    }
     if (isPlannedNewWorktree) {
       onUpdateSession({ workspace: { kind: 'newWorktree', baseBranch: name } })
       setBranchPopoverOpen(false)
-      setBranchSearch('')
       return
     }
-    if (!client || switchingBranch || isRunning) return
-    setSwitchingBranch(true)
     try {
-      await checkoutWorkspaceBranch(client, cwd, name, create)
-      await branchesQuery.refetch()
-      setBranchPopoverOpen(false)
-      setBranchSearch('')
-      toast.success(create ? `Created branch ${name}` : `Switched to ${name}`)
+      await runGit(async () => {
+        try {
+          const snapshot = await checkoutWorkspaceBranch(client, cwd, name, create, branchSnapshot.repository)
+          queryClient.setQueryData(daemonKeys.workspace(config.address, cwd), snapshot)
+        } finally {
+          await invalidateGitQueries(queryClient, config.address, cwd, true, branchSnapshot.repository)
+        }
+      })
+      setBranchPicker((picker) => picker === branchPicker ? null : picker)
+      toast.success(t(create ? 'branches.created' : 'branches.switched', { branch: name }))
     } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setSwitchingBranch(false)
+      const busy = cause instanceof Error && cause.message.includes('Git operation already in progress')
+      toast.error(t(busy ? 'repositories.busy' : 'branches.failed'))
     }
   }
 
@@ -1506,7 +1575,7 @@ export function Composer({
               </div>
             </FloatingPopover>
 
-            {!providerLocked ? (
+            {!providerLocked && !isRunning && session.workspace?.kind !== 'worktree' ? (
               <ActionMenu
                 side="top"
                 sections={[
@@ -1524,6 +1593,7 @@ export function Composer({
                         label: t('workspace.new_worktree'),
                         icon: 'gitBranch',
                         selected: session.workspace?.kind === 'newWorktree',
+                        disabled: projectless,
                         onSelect: () => onUpdateSession({ workspace: { kind: 'newWorktree' } }),
                       },
                     ],
@@ -1545,7 +1615,7 @@ export function Composer({
               />
             ) : null}
 
-            {currentBranch ? (
+            {!projectless && branchSnapshot ? (
               <FloatingPopover
                 open={branchPopoverOpen}
                 onOpenChange={setBranchPopoverOpen}
@@ -1553,10 +1623,10 @@ export function Composer({
                 align="start"
                 radius="lg"
                 trigger={
-                  <MenuChip active={branchPopoverOpen} disabled={isRunning && !isPlannedNewWorktree}>
+                  <MenuChip active={branchPopoverOpen} disabled={branchDisabled}>
                     <LauncherIcon name="gitBranch" size="xs" />
                     <span style={{ maxWidth: 140, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      {currentBranch}
+                      {branchLabel}
                     </span>
                   </MenuChip>
                 }
@@ -1567,23 +1637,32 @@ export function Composer({
                       size="compact"
                       leadingIcon="search"
                       value={branchSearch}
-                      onChange={(e) => setBranchSearch(e.target.value)}
+                      disabled={branchDisabled}
+                      onChange={(e) => setBranchPicker({
+                        sessionId: session.id, cwd, connectionCount, search: e.target.value,
+                      })}
                       placeholder={t('branches.search_or_create')}
                     />
                   </div>
+                  {needsSave || branchesQuery.isFetching || branchesQuery.isError ? (
+                    <div role="status" {...stylex.props(styles.popoverSearch)}>
+                      {needsSave ? t('repositories.save_first')
+                        : branchesQuery.isFetching ? t('common.loading') : t('branches.failed')}
+                    </div>
+                  ) : null}
                   <div {...stylex.props(styles.popoverScroll)}>
                     {!isPlannedNewWorktree &&
                     branchSearch.trim() &&
                     !(rawBranches ?? []).some((b) => b.name === branchSearch.trim()) ? (
                       <button
                         type="button"
-                        disabled={switchingBranch}
+                        disabled={checkoutDisabled}
                         onClick={() => void handleCheckoutBranch(branchSearch.trim(), true)}
                         {...stylex.props(styles.popoverRow)}
                       >
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                           <LauncherIcon name="plus" size="xs" />
-                          <span>Create &amp; checkout &ldquo;{branchSearch.trim()}&rdquo;</span>
+                          <span>{t('branches.create_and_checkout')} &ldquo;{branchSearch.trim()}&rdquo;</span>
                         </span>
                       </button>
                     ) : null}
@@ -1593,7 +1672,7 @@ export function Composer({
                         <button
                           key={b.name}
                           type="button"
-                          disabled={switchingBranch || blocked}
+                          disabled={checkoutDisabled || blocked}
                           onClick={() => void handleCheckoutBranch(b.name, false)}
                           {...stylex.props(
                             styles.popoverRow,
@@ -1603,6 +1682,7 @@ export function Composer({
                           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
                             {b.name}
                           </span>
+                          {blocked ? <span>{t('branches.checked_out_elsewhere')}</span> : null}
                           {b.name === currentBranch ? <LauncherIcon name="check" size="xs" /> : null}
                         </button>
                       )

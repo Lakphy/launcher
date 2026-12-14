@@ -4,9 +4,10 @@
 //! background executor. UI surfaces only paint the cached state below.
 
 use gpui::{KeyBinding, actions};
-use launcher_client::WorkspaceOperation;
+use launcher_client::{WorkspaceClient, WorkspaceOperation, WorkspaceResult};
 
 use super::*;
+use crate::git_commit::Snapshot as CommitSnapshot;
 
 actions!(
     launcher_commit_dialog,
@@ -68,8 +69,28 @@ impl CommitTarget {
 
     fn inspect(&self) -> WorkspaceOperation {
         WorkspaceOperation::InspectCommit {
-            cwd: self.root().to_owned(),
+            cwd: self.workspace.clone(),
             repository: self.repository.clone(),
+        }
+    }
+
+    fn generate(
+        &self,
+        include_unstaged: bool,
+        invocation: crate::git_commit::AgentInvocation,
+    ) -> WorkspaceOperation {
+        WorkspaceOperation::GenerateCommitMessage {
+            cwd: self.workspace.clone(),
+            repository: self.repository.clone(),
+            include_unstaged: self.repository.is_none() && include_unstaged,
+            invocation,
+        }
+    }
+
+    fn read_snapshot(&self, client: &WorkspaceClient) -> anyhow::Result<CommitSnapshot> {
+        match client.request(self.inspect())? {
+            WorkspaceResult::CommitSnapshot { snapshot } => Ok(snapshot),
+            _ => anyhow::bail!("the daemon returned an invalid Git response"),
         }
     }
 
@@ -78,6 +99,7 @@ impl CommitTarget {
         action: CommitAction,
         message: String,
         include_unstaged: bool,
+        expected_revision: Option<String>,
     ) -> WorkspaceOperation {
         let cwd = self.workspace.clone();
         let push = action == CommitAction::CommitAndPush;
@@ -85,27 +107,129 @@ impl CommitTarget {
             (Some(repository), CommitAction::Push) => WorkspaceOperation::ReviewPush {
                 cwd,
                 repository: repository.clone(),
+                expected_revision,
             },
             (Some(repository), _) => WorkspaceOperation::ReviewCommit {
                 cwd,
                 repository: repository.clone(),
                 message,
                 push,
+                expected_revision,
             },
-            (None, CommitAction::Push) => WorkspaceOperation::Push { cwd },
+            (None, CommitAction::Push) => WorkspaceOperation::Push {
+                cwd,
+                expected_revision,
+            },
             (None, _) => WorkspaceOperation::Commit {
                 cwd,
                 message,
                 include_unstaged,
                 push,
+                expected_revision,
             },
         }
+    }
+}
+
+fn same_publish_target(original: &CommitSnapshot, current: &CommitSnapshot) -> bool {
+    original.branch == current.branch && original.push_destination == current.push_destination
+}
+
+fn has_push_target(snapshot: &CommitSnapshot, review: bool) -> bool {
+    snapshot.push_destination.is_some() || (!review && snapshot.revision.is_none())
+}
+
+// The daemon's revision covers HEAD, index and push destination. Working
+// tree edits and legacy daemons also need a fresh check before writing.
+fn confirmation_error(
+    original: &CommitSnapshot,
+    current: &CommitSnapshot,
+    action: CommitAction,
+    include_unstaged: bool,
+) -> Option<&'static str> {
+    if !same_publish_target(original, current)
+        || (original.revision.is_some() && original.revision != current.revision)
+    {
+        return Some("Git target changed since inspection");
+    }
+    if action == CommitAction::Push {
+        return (!current.can_push).then_some("Git push unavailable");
+    }
+    let changed = original.has_staged != current.has_staged
+        || original.staged_additions != current.staged_additions
+        || original.staged_deletions != current.staged_deletions
+        || (include_unstaged
+            && (original.has_unstaged != current.has_unstaged
+                || original.additions != current.additions
+                || original.deletions != current.deletions));
+    changed.then_some("Git changes changed since inspection")
+}
+
+struct CommitFailure {
+    message: String,
+    committed: bool,
+    snapshot: CommitSnapshot,
+}
+
+fn commit_failure(
+    action: CommitAction,
+    detail: &str,
+    original: &CommitSnapshot,
+    refreshed: Option<CommitSnapshot>,
+) -> CommitFailure {
+    let committed = action == CommitAction::CommitAndPush
+        && detail.contains("commit succeeded but push failed");
+    let moved = detail.contains("Git target changed since inspection")
+        || refreshed
+            .as_ref()
+            .is_some_and(|snapshot| !same_publish_target(original, snapshot));
+    let changed = detail.contains("Git changes changed since inspection");
+    let message = if moved && committed {
+        format!(
+            "{} {}",
+            tr!("commit.push_failed_after_commit"),
+            tr!("commit.target_changed")
+        )
+    } else if moved {
+        tr!("commit.target_changed")
+    } else if changed {
+        tr!("commit.changes_changed")
+    } else if detail.contains("Git push unavailable") {
+        tr!("commit.push_unavailable")
+    } else if committed {
+        tr!("commit.push_failed_after_commit")
+    } else if detail.contains("Git operation already in progress") {
+        tr!("repositories.busy")
+    } else if detail.contains("there are no staged changes") {
+        tr!("commit.stage_first")
+    } else if detail.contains("selected repository") {
+        tr!("repositories.unavailable")
+    } else if detail.contains("timed out") {
+        tr!("repositories.timeout")
+    } else if action == CommitAction::Push {
+        tr!("commit.push_failed")
+    } else {
+        tr!("commit.commit_failed")
+    };
+    // Never leave buttons enabled from the pre-write snapshot when a refresh
+    // failed, or silently substitute a different checkout for a retry.
+    let snapshot = refreshed
+        .filter(|_| !moved)
+        .unwrap_or_else(|| CommitSnapshot {
+            branch: original.branch.clone(),
+            ..Default::default()
+        });
+    CommitFailure {
+        message,
+        committed,
+        snapshot,
     }
 }
 
 pub(super) struct CommitOperationState {
     id: Uuid,
     target: CommitTarget,
+    lock_root: PathBuf,
     pending: CommitPending,
 }
 
@@ -128,6 +252,8 @@ fn commit_pending_status_label(pending: CommitPending) -> String {
 
 pub(super) struct CommitDialogState {
     id: Uuid,
+    /// Background validation may finish after the user dismisses the dialog.
+    lifetime: Arc<()>,
     target: CommitTarget,
     invocation: Option<crate::git_commit::AgentInvocation>,
     push_only: bool,
@@ -152,13 +278,12 @@ impl CommitDialogState {
 
     fn can_commit_and_push(&self) -> bool {
         // The new commit may be the first one ahead of the remote.
-        self.can_commit()
-            && (self.target.repository.is_none() || self.snapshot.push_destination.is_some())
+        self.can_commit() && has_push_target(&self.snapshot, self.target.repository.is_some())
     }
 
     fn can_push(&self) -> bool {
-        (self.target.repository.is_none()
-            || (self.push_only && self.snapshot.push_destination.is_some()))
+        (self.target.repository.is_none() || self.push_only)
+            && has_push_target(&self.snapshot, self.target.repository.is_some())
             && !self.snapshot_loading
             && self.snapshot.can_push
     }
@@ -185,7 +310,7 @@ impl Launcher {
     pub(super) fn pending_commit_repository(&self) -> Option<&Path> {
         self.commit_operation
             .as_ref()
-            .map(|operation| operation.target.root())
+            .map(|operation| operation.lock_root.as_path())
     }
 
     pub(super) fn open_commit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -194,15 +319,25 @@ impl Launcher {
             cx.notify();
             return;
         };
-        self.open_commit_target(
-            CommitTarget {
-                workspace,
-                repository: None,
-            },
-            false,
-            window,
-            cx,
-        );
+        let repository = self
+            .right_panel_visible
+            .then(|| self.active_review_repository())
+            .flatten();
+        if let Some(root) = repository
+            && self
+                .repository_card
+                .review_checkout(&workspace, Some(root))
+                .is_none()
+        {
+            self.show_warning_toast(tr!("repositories.unavailable"));
+            cx.notify();
+            return;
+        }
+        let target = CommitTarget {
+            workspace,
+            repository: repository.map(Path::to_owned),
+        };
+        self.open_commit_target(target, false, window, cx);
     }
 
     pub(super) fn open_review_commit_dialog(
@@ -279,6 +414,7 @@ impl Launcher {
         let id = Uuid::new_v4();
         self.commit_dialog = Some(CommitDialogState {
             id,
+            lifetime: Arc::new(()),
             target: target.clone(),
             invocation,
             push_only,
@@ -301,19 +437,11 @@ impl Launcher {
         });
         cx.notify();
 
-        let workspace_client = launcher_client::WorkspaceClient::new(self.daemon.client());
+        let workspace_client = WorkspaceClient::new(self.daemon.client());
         cx.spawn(async move |launcher, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    match workspace_client.request(target.inspect()) {
-                        Ok(launcher_client::WorkspaceResult::CommitSnapshot { snapshot }) => {
-                            Ok(snapshot)
-                        }
-                        Ok(_) => Err("the daemon returned an invalid Git response".to_owned()),
-                        Err(error) => Err(error.to_string()),
-                    }
-                })
+                .spawn(async move { target.read_snapshot(&workspace_client) })
                 .await;
             let _ = launcher.update(cx, |launcher, cx| {
                 let Some(dialog) = launcher
@@ -326,13 +454,7 @@ impl Launcher {
                 dialog.snapshot_loading = false;
                 match result {
                     Ok(snapshot) => dialog.snapshot = snapshot,
-                    Err(error) => {
-                        dialog.error = Some(if dialog.target.repository.is_some() {
-                            tr!("repositories.unavailable")
-                        } else {
-                            error
-                        });
-                    }
+                    Err(_) => dialog.error = Some(tr!("repositories.unavailable")),
                 }
                 cx.notify();
             });
@@ -340,8 +462,22 @@ impl Launcher {
         .detach();
     }
 
+    pub(super) fn dismiss_commit_dialog(&mut self) -> bool {
+        let Some(dialog) = self.commit_dialog.take() else {
+            return false;
+        };
+        // Generation is read-only. Closing the dialog withdraws permission to
+        // start the write, but an already-issued Git operation must finish.
+        if self.commit_operation.as_ref().is_some_and(|operation| {
+            operation.id == dialog.id && matches!(operation.pending, CommitPending::Generating(_))
+        }) {
+            self.commit_operation = None;
+        }
+        true
+    }
+
     fn close_commit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.commit_dialog.take().is_none() {
+        if !self.dismiss_commit_dialog() {
             return;
         }
         let focus = self.composer_focus(cx);
@@ -356,7 +492,7 @@ impl Launcher {
         let Some(dialog) = self.commit_dialog.as_mut() else {
             return;
         };
-        if dialog.target.repository.is_some() {
+        if dialog.target.repository.is_some() || dialog.push_only {
             return;
         }
         dialog.include_unstaged = !dialog.include_unstaged;
@@ -390,6 +526,7 @@ impl Launcher {
 
         let id = dialog.id;
         let target = dialog.target.clone();
+        let lock_root = self.repository_root(target.root()).to_owned();
         let include_unstaged = dialog.include_unstaged;
         let invocation = dialog.invocation.clone();
         let message = dialog.message.read(cx).content().trim().to_owned();
@@ -412,6 +549,7 @@ impl Launcher {
             self.commit_operation = Some(CommitOperationState {
                 id,
                 target: target.clone(),
+                lock_root,
                 pending: CommitPending::Generating(action),
             });
             self.spawn_commit_message_generation(
@@ -436,6 +574,7 @@ impl Launcher {
         self.commit_operation = Some(CommitOperationState {
             id,
             target: target.clone(),
+            lock_root,
             pending: CommitPending::Git(action),
         });
         self.spawn_git_action(
@@ -460,25 +599,19 @@ impl Launcher {
         window_handle: gpui::AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
-        let workspace_client = launcher_client::WorkspaceClient::new(self.daemon.client());
+        let workspace_client = WorkspaceClient::new(self.daemon.client());
         cx.spawn(async move |launcher, cx| {
-            let generation_target = target.clone();
+            let operation = target.generate(include_unstaged, invocation);
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    match workspace_client.request(WorkspaceOperation::GenerateCommitMessage {
-                        cwd: generation_target.root().to_owned(),
-                        repository: generation_target.repository,
-                        include_unstaged,
-                        invocation,
-                    }) {
-                        Ok(launcher_client::WorkspaceResult::CommitMessage { message }) => {
-                            Ok(message)
+                    match workspace_client.request(operation) {
+                        Ok(WorkspaceResult::CommitMessage { message })
+                            if !message.trim().is_empty() =>
+                        {
+                            Ok(message.trim().to_owned())
                         }
-                        Ok(_) => {
-                            Err("the daemon returned an invalid commit message response".into())
-                        }
-                        Err(error) => Err(error.to_string()),
+                        _ => Err(tr!("commit.agent_unavailable")),
                     }
                 })
                 .await;
@@ -547,29 +680,56 @@ impl Launcher {
         window_handle: gpui::AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
-        let workspace_client = launcher_client::WorkspaceClient::new(self.daemon.client());
+        let Some(dialog) = self.commit_dialog.as_ref().filter(|dialog| dialog.id == id) else {
+            self.commit_operation = None;
+            return;
+        };
+        let confirmed = dialog.snapshot.clone();
+        let lifetime = Arc::downgrade(&dialog.lifetime);
+        let workspace_client = WorkspaceClient::new(self.daemon.client());
         cx.spawn(async move |launcher, cx| {
-            let operation = target.operation(action, message, include_unstaged);
-            let inspect = target.inspect();
+            let checkout = target.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    if confirmed.revision.is_none()
+                        || (action != CommitAction::Push && include_unstaged)
+                    {
+                        let current = checkout.read_snapshot(&workspace_client).ok();
+                        if lifetime.upgrade().is_none() {
+                            return None;
+                        }
+                        let error = match current.as_ref() {
+                            Some(snapshot) => {
+                                confirmation_error(&confirmed, snapshot, action, include_unstaged)
+                            }
+                            None => Some("selected repository unavailable"),
+                        };
+                        if let Some(detail) = error {
+                            return Some(Err(commit_failure(action, detail, &confirmed, current)));
+                        }
+                    }
+                    let operation = checkout.operation(
+                        action,
+                        message,
+                        include_unstaged,
+                        confirmed.revision.clone(),
+                    );
                     let result = match workspace_client.request(operation) {
-                        Ok(launcher_client::WorkspaceResult::Ack) => Ok(()),
+                        Ok(WorkspaceResult::Ack) => Ok(()),
                         Ok(_) => Err(anyhow::anyhow!(
                             "the daemon returned an invalid Git response"
                         )),
                         Err(error) => Err(error),
                     };
-                    let snapshot = result.as_ref().err().and_then(|_| {
-                        match workspace_client.request(inspect) {
-                            Ok(launcher_client::WorkspaceResult::CommitSnapshot { snapshot }) => {
-                                Some(snapshot)
-                            }
-                            _ => None,
-                        }
-                    });
-                    (result.map_err(|error| error.to_string()), snapshot)
+                    Some(result.map_err(|error| {
+                        commit_failure(
+                            action,
+                            &error.to_string(),
+                            &confirmed,
+                            checkout.read_snapshot(&workspace_client).ok(),
+                        )
+                    }))
                 })
                 .await;
             let focus = launcher.update(cx, |launcher, cx| {
@@ -581,8 +741,11 @@ impl Launcher {
                 if !current {
                     return None;
                 }
-                let (result, refreshed_snapshot) = result;
                 launcher.commit_operation = None;
+                let Some(result) = result else {
+                    cx.notify();
+                    return None;
+                };
                 launcher.refresh_changed_repository(&target.workspace, target.root(), cx);
                 let focus = match result {
                     Ok(()) => {
@@ -604,31 +767,19 @@ impl Launcher {
                         });
                         dialog_was_open.then(|| launcher.composer_focus(cx))
                     }
-                    Err(error) => {
-                        let committed = action == CommitAction::CommitAndPush
-                            && target.repository.is_some()
-                            && error.contains("commit succeeded but push failed");
-                        let error = if target.repository.is_none() {
-                            error
-                        } else if committed {
-                            tr!("commit.push_failed_after_commit")
-                        } else if error.contains("there are no staged changes") {
-                            tr!("commit.stage_first")
-                        } else if action == CommitAction::Push {
-                            tr!("commit.push_failed")
-                        } else {
-                            tr!("commit.commit_failed")
-                        };
+                    Err(CommitFailure {
+                        message: error,
+                        committed,
+                        snapshot,
+                    }) => {
                         if let Some(dialog) = launcher
                             .commit_dialog
                             .as_mut()
                             .filter(|dialog| dialog.id == id)
                         {
                             dialog.error = Some(error);
-                            if let Some(snapshot) = refreshed_snapshot {
-                                dialog.snapshot = snapshot;
-                                dialog.snapshot_loading = false;
-                            }
+                            dialog.snapshot = snapshot;
+                            dialog.snapshot_loading = false;
                             if committed {
                                 // A retry can only push, even if another file
                                 // has been staged since the successful commit.
@@ -677,11 +828,7 @@ impl Launcher {
         let include_enabled = pending.is_none();
         let (additions, deletions) = dialog.displayed_counts();
         let ready = !busy && pending.is_none();
-        let destination = dialog
-            .snapshot
-            .push_destination
-            .as_deref()
-            .filter(|_| review);
+        let destination = dialog.snapshot.push_destination.as_deref();
         let can_commit = ready && dialog.can_commit();
         let can_push = ready && dialog.can_push();
         let pending_status = pending.map(commit_pending_status_label);
@@ -706,7 +853,7 @@ impl Launcher {
         };
         let weak = cx.entity().downgrade();
 
-        let include = (!review).then(|| {
+        let include = (!review && !push_only).then(|| {
             let click_weak = weak.clone();
             let key_weak = weak.clone();
             div()
@@ -1158,19 +1305,30 @@ mod tests {
         assert!(matches!(
             target.inspect(),
             WorkspaceOperation::InspectCommit { cwd, repository: Some(root) }
-                if cwd == repository && root == repository
+                if cwd == workspace && root == repository
+        ));
+        let invocation = crate::git_commit::AgentInvocation {
+            provider: ProviderKind::Codex,
+            binary: "codex".into(),
+            model: None,
+            reasoning_effort: None,
+        };
+        assert!(matches!(
+            target.generate(true, invocation),
+            WorkspaceOperation::GenerateCommitMessage { cwd, repository: Some(root), include_unstaged: false, .. }
+                if cwd == workspace && root == repository
         ));
         for action in [CommitAction::Commit, CommitAction::CommitAndPush] {
             assert!(matches!(
-                target.operation(action, "message".into(), true),
-                WorkspaceOperation::ReviewCommit { cwd, repository: root, push, .. }
-                    if cwd == workspace && root == repository && push == (action == CommitAction::CommitAndPush)
+                target.operation(action, "message".into(), true, Some("seen".into())),
+                WorkspaceOperation::ReviewCommit { cwd, repository: root, push, expected_revision: Some(revision), .. }
+                    if cwd == workspace && root == repository && push == (action == CommitAction::CommitAndPush) && revision == "seen"
             ));
         }
         assert!(matches!(
-            target.operation(CommitAction::Push, String::new(), false),
-            WorkspaceOperation::ReviewPush { cwd, repository: root }
-                if cwd == workspace && root == repository
+            target.operation(CommitAction::Push, String::new(), false, Some("new".into())),
+            WorkspaceOperation::ReviewPush { cwd, repository: root, expected_revision: Some(revision) }
+                if cwd == workspace && root == repository && revision == "new"
         ));
     }
 
@@ -1182,9 +1340,99 @@ mod tests {
             repository: None,
         };
         assert!(matches!(
-            target.operation(CommitAction::Commit, "message".into(), true),
-            WorkspaceOperation::Commit { cwd, include_unstaged: true, push: false, .. } if cwd == workspace
+            target.operation(CommitAction::Commit, "message".into(), true, Some("seen".into())),
+            WorkspaceOperation::Commit { cwd, include_unstaged: true, push: false, expected_revision: Some(revision), .. }
+                if cwd == workspace && revision == "seen"
         ));
+        assert!(matches!(
+            target.operation(CommitAction::Push, String::new(), false, Some("new".into())),
+            WorkspaceOperation::Push { cwd, expected_revision: Some(revision) }
+                if cwd == workspace && revision == "new"
+        ));
+    }
+
+    #[test]
+    fn retry_only_reuses_a_fresh_snapshot_for_the_same_branch_and_destination() {
+        let initial = CommitSnapshot {
+            branch: "topic".into(),
+            push_destination: Some("origin/topic".into()),
+            has_staged: true,
+            revision: Some("before".into()),
+            ..Default::default()
+        };
+        let current = CommitSnapshot {
+            can_push: true,
+            revision: Some("after".into()),
+            ..initial.clone()
+        };
+        let failed = |snapshot| {
+            commit_failure(
+                CommitAction::CommitAndPush,
+                "commit succeeded but push failed",
+                &initial,
+                snapshot,
+            )
+        };
+        let retry = failed(Some(current.clone()));
+        assert!(retry.committed);
+        assert!(retry.snapshot.can_push);
+        assert_eq!(retry.snapshot.revision.as_deref(), Some("after"));
+        for snapshot in [
+            None,
+            Some(CommitSnapshot {
+                branch: "main".into(),
+                ..current.clone()
+            }),
+            Some(CommitSnapshot {
+                push_destination: Some("fork/topic".into()),
+                ..current.clone()
+            }),
+        ] {
+            let failed = failed(snapshot);
+            assert!(failed.committed);
+            assert!(!failed.snapshot.can_push);
+            assert!(!failed.snapshot.has_staged);
+        }
+        let stale = commit_failure(
+            CommitAction::Push,
+            "Git target changed since inspection",
+            &initial,
+            Some(current),
+        );
+        assert!(!stale.snapshot.can_push);
+    }
+
+    #[test]
+    fn legacy_daemons_recheck_the_confirmed_scope_before_writing() {
+        let initial = CommitSnapshot {
+            branch: "topic".into(),
+            has_staged: true,
+            ..Default::default()
+        };
+        let current = CommitSnapshot {
+            additions: 42,
+            ..initial.clone()
+        };
+        assert!(confirmation_error(&initial, &current, CommitAction::Commit, false).is_none());
+        assert!(confirmation_error(&initial, &current, CommitAction::Commit, true).is_some());
+        let moved = CommitSnapshot {
+            branch: "main".into(),
+            can_push: true,
+            ..initial.clone()
+        };
+        assert!(confirmation_error(&initial, &moved, CommitAction::Push, false).is_some());
+    }
+
+    #[test]
+    fn new_daemons_require_an_explicit_push_target_for_ordinary_and_review_commits() {
+        let mut snapshot = CommitSnapshot::default();
+        assert!(has_push_target(&snapshot, false));
+        assert!(!has_push_target(&snapshot, true));
+        snapshot.revision = Some("checked".into());
+        assert!(!has_push_target(&snapshot, false));
+        snapshot.push_destination = Some("origin/main".into());
+        assert!(has_push_target(&snapshot, true));
+        assert!(has_push_target(&snapshot, false));
     }
 
     #[test]

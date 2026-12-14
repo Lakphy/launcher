@@ -37,6 +37,13 @@ import { isProjectlessProject, PROJECTLESS_NAME } from './project-presentation'
 
 export type TaskState = Extract<ResponsePayload, { type: 'taskState' }>
 export type DaemonDirectory = Extract<WorkspaceResult, { type: 'directory' }>
+export type WorkspaceRepositories = Extract<WorkspaceResult, { type: 'repositories' }>
+
+// A turn checkpoint belongs to the original workspace, even if the review
+// panel was showing a nested checkout immediately before it was opened.
+function diffRepository(source: ReviewDiffSource, repository?: string | null) {
+  return typeof source === 'string' ? repository : null
+}
 
 export const daemonKeys = {
   taskState: (address: string) => ['daemon', address, 'task-state'] as const,
@@ -68,6 +75,8 @@ export const daemonKeys = {
     ['daemon', address, 'usage', JSON.stringify(window), projectRootsKey] as const,
   workspace: (address: string, cwd: string) =>
     ['daemon', address, 'workspace', cwd] as const,
+  workspaceRepositories: (address: string, cwd: string) =>
+    ['daemon', address, 'workspace-repositories', cwd] as const,
   sessionTurnRefsRoot: (address: string) =>
     ['daemon', address, 'session-turn-refs'] as const,
   sessionTurnRefs: (address: string, cwd: string, sessionId: string) =>
@@ -75,20 +84,32 @@ export const daemonKeys = {
   composerSources: (address: string) => ['daemon', address, 'composer-sources'] as const,
   composerFiles: (address: string, cwd: string) =>
     [...daemonKeys.composerSources(address), 'files', cwd] as const,
+  workspaceCommands: (address: string, cwd: string) =>
+    [...daemonKeys.composerSources(address), 'commands', cwd] as const,
   slashCommands: (
     address: string,
     provider: ProviderKind,
     cwd: string,
     binaryOverride: string | null,
-  ) => [...daemonKeys.composerSources(address), 'commands', provider, cwd, binaryOverride] as const,
+  ) => [...daemonKeys.workspaceCommands(address, cwd), provider, binaryOverride] as const,
   workspaceTree: (address: string, cwd: string, expanded: string[]) =>
     ['daemon', address, 'workspace-tree', cwd, ...[...expanded].sort()] as const,
   directory: (address: string, path: string | null) =>
     ['daemon', address, 'directory', path] as const,
   workspaceFile: (address: string, cwd: string, path: string) =>
     ['daemon', address, 'workspace-file', cwd, path] as const,
-  workspaceDiff: (address: string, cwd: string, source: ReviewDiffSource = 'uncommitted') =>
-    ['daemon', address, 'workspace-diff', cwd, JSON.stringify(source)] as const,
+  workspaceDiffRoot: (address: string, cwd: string) =>
+    ['daemon', address, 'workspace-diff', cwd] as const,
+  workspaceDiff: (
+    address: string,
+    cwd: string,
+    source: ReviewDiffSource = 'uncommitted',
+    repository?: string | null,
+  ) => {
+    const root = diffRepository(source, repository)
+    const key = [...daemonKeys.workspaceDiffRoot(address, cwd), JSON.stringify(source)] as const
+    return root == null ? key : [...key, root] as const
+  },
 }
 
 export async function loadTaskState(client: LauncherClient): Promise<TaskState> {
@@ -571,6 +592,18 @@ export async function inspectWorkspaceBranches(
   return result.snapshot
 }
 
+export async function inspectWorkspaceRepositories(
+  client: LauncherClient,
+  cwd: string,
+): Promise<WorkspaceRepositories | null> {
+  const result = await workspaceRequest(client, { type: 'inspectBranches', cwd, recursive: true })
+  // Older daemons ignore recursive. Keep their workspace-level picker and
+  // diff usable, without suggesting that the selected checkout is writable.
+  if (result.type === 'branches') return null
+  if (result.type !== 'repositories') throw new Error('The daemon returned an unexpected Git response')
+  return result
+}
+
 export async function listSessionTurnRefs(
   client: LauncherClient,
   cwd: string,
@@ -657,10 +690,12 @@ export async function checkoutWorkspaceBranch(
   cwd: string,
   branch: string,
   create = false,
+  repository?: string,
 ): Promise<BranchSnapshot> {
   const result = await workspaceRequest(client, {
     type: 'checkoutBranch',
     cwd,
+    ...(repository ? { repository } : {}),
     branch,
     create,
   })
@@ -672,21 +707,56 @@ export async function collectWorkspaceDiff(
   client: LauncherClient,
   cwd: string,
   source: ReviewDiffSource = 'uncommitted',
+  repository?: string | null,
 ): Promise<ReviewDiffData> {
+  const root = diffRepository(source, repository)
   const result = await workspaceRequest(client, {
     type: 'collectReviewDiff',
     cwd,
     source,
+    ...(root != null ? { repository: root } : {}),
   })
   if (result.type !== 'reviewDiff') throw new Error('The daemon returned an unexpected diff response')
   return result.data
 }
 
+export async function setReviewFileStaged(
+  client: LauncherClient,
+  cwd: string,
+  repository: string,
+  relativePath: string,
+  staged: boolean,
+): Promise<void> {
+  const result = await workspaceRequest(client, {
+    type: 'setReviewFileStaged',
+    cwd,
+    repository,
+    relative_path: relativePath,
+    staged,
+  })
+  if (result.type !== 'ack') throw new Error('The daemon returned an unexpected Git response')
+}
+
+export async function fetchRepository(client: LauncherClient, repository: string): Promise<void> {
+  const result = await workspaceRequest(client, { type: 'fetch', cwd: repository })
+  if (result.type !== 'ack') throw new Error('The daemon returned an unexpected Git response')
+}
+
+export async function pullRepository(client: LauncherClient, repository: string): Promise<void> {
+  const result = await workspaceRequest(client, { type: 'pull', cwd: repository })
+  if (result.type !== 'ack') throw new Error('The daemon returned an unexpected Git response')
+}
+
 export async function inspectWorkspaceCommit(
   client: LauncherClient,
   cwd: string,
+  repository?: string | null,
 ): Promise<CommitSnapshot> {
-  const result = await workspaceRequest(client, { type: 'inspectCommit', cwd })
+  const result = await workspaceRequest(client, {
+    type: 'inspectCommit',
+    cwd,
+    ...(repository != null ? { repository } : {}),
+  })
   if (result.type !== 'commitSnapshot') {
     throw new Error('The daemon returned an unexpected commit response')
   }
@@ -698,11 +768,13 @@ export async function generateWorkspaceCommitMessage(
   cwd: string,
   includeUnstaged: boolean,
   invocation: AgentInvocation,
+  repository?: string | null,
 ): Promise<string> {
   const result = await workspaceRequest(client, {
     type: 'generateCommitMessage',
     cwd,
-    include_unstaged: includeUnstaged,
+    ...(repository != null ? { repository } : {}),
+    include_unstaged: repository == null && includeUnstaged,
     invocation,
   })
   if (result.type !== 'commitMessage') {
@@ -717,19 +789,28 @@ export async function commitWorkspace(
   message: string,
   includeUnstaged: boolean,
   push: boolean,
+  repository?: string | null,
+  expectedRevision?: string,
 ): Promise<void> {
-  const result = await workspaceRequest(client, {
-    type: 'commit',
-    cwd,
-    message,
-    include_unstaged: includeUnstaged,
-    push,
-  })
+  // Explicit review writes are staged-only and must never fall back to a
+  // plain commit in the parent if the daemon rejects the selected repository.
+  const guard = expectedRevision === undefined ? {} : { expected_revision: expectedRevision }
+  const result = await workspaceRequest(client, repository != null
+    ? { type: 'reviewCommit', cwd, repository, message, push, ...guard }
+    : { type: 'commit', cwd, message, include_unstaged: includeUnstaged, push, ...guard })
   if (result.type !== 'ack') throw new Error('The daemon returned an unexpected commit response')
 }
 
-export async function pushWorkspace(client: LauncherClient, cwd: string): Promise<void> {
-  const result = await workspaceRequest(client, { type: 'push', cwd })
+export async function pushWorkspace(
+  client: LauncherClient,
+  cwd: string,
+  repository?: string | null,
+  expectedRevision?: string,
+): Promise<void> {
+  const guard = expectedRevision === undefined ? {} : { expected_revision: expectedRevision }
+  const result = await workspaceRequest(client, repository != null
+    ? { type: 'reviewPush', cwd, repository, ...guard }
+    : { type: 'push', cwd, ...guard })
   if (result.type !== 'ack') throw new Error('The daemon returned an unexpected push response')
 }
 

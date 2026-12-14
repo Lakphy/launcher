@@ -9,6 +9,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use crate::repo_sync::{self, Checkout};
 use anyhow::{Context as _, anyhow, bail, ensure};
 
 const MAX_HYDRATED_PATCH_BYTES: usize = 32 * 1024 * 1024;
@@ -18,6 +19,17 @@ pub use launcher_protocol::workspace::{
 };
 
 pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult> {
+    // Worktree creation and checkpoint restores can race
+    // a commit just like another client staging a file in this checkout.
+    let _write = match &operation {
+        WorkspaceOperation::CreateWorktree {
+            project_path: cwd, ..
+        }
+        | WorkspaceOperation::RestoreRef { cwd, .. } => {
+            Some(Checkout::open(&repo_sync::root(cwd)?)?.begin_write()?)
+        }
+        _ => None,
+    };
     Ok(match operation {
         WorkspaceOperation::ListTree {
             root,
@@ -96,15 +108,18 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
         },
         WorkspaceOperation::CheckoutBranch {
             cwd,
+            repository,
             branch,
             create,
-        } => WorkspaceResult::BranchChanged {
-            snapshot: if create {
-                crate::git_branch::create_and_checkout(&cwd, &branch)?
-            } else {
-                crate::git_branch::checkout(&cwd, &branch)?
-            },
-        },
+        } => {
+            let root = match repository {
+                Some(repository) => review_repository(&cwd, &repository)?,
+                None => repo_sync::root(&cwd)?,
+            };
+            WorkspaceResult::BranchChanged {
+                snapshot: crate::git_branch::switch(&root, &branch, create)?,
+            }
+        }
         WorkspaceOperation::CreateWorktree {
             project_path,
             project_id,
@@ -134,9 +149,13 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
             include_unstaged,
             invocation,
         } => {
+            // ReviewCommit only consumes the index. Keep the provider prompt
+            // equally scoped even with a stale client preference.
+            let include_unstaged = repository.is_none() && include_unstaged;
             let root = match repository {
                 Some(repository) => review_repository(&cwd, &repository)?,
-                None => cwd,
+                None if include_unstaged => cwd,
+                None => repo_sync::root(&cwd)?,
             };
             WorkspaceResult::CommitMessage {
                 message: crate::git_commit::generate_message(&root, include_unstaged, &invocation)?,
@@ -147,15 +166,25 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
             message,
             include_unstaged,
             push,
+            expected_revision,
         } => {
-            crate::git_commit::commit(&cwd, &message, include_unstaged)?;
-            if push {
-                crate::git_commit::push(&cwd)?;
-            }
+            crate::git_commit::commit_and_push(
+                &repo_sync::root(&cwd)?,
+                &message,
+                include_unstaged.then_some(cwd.as_path()),
+                push,
+                expected_revision.as_deref(),
+            )?;
             WorkspaceResult::Ack
         }
-        WorkspaceOperation::Push { cwd } => {
-            crate::git_commit::push(&cwd)?;
+        WorkspaceOperation::Push {
+            cwd,
+            expected_revision,
+        } => {
+            crate::git_commit::push_checkout(
+                &repo_sync::root(&cwd)?,
+                expected_revision.as_deref(),
+            )?;
             WorkspaceResult::Ack
         }
         WorkspaceOperation::SetReviewFileStaged {
@@ -173,18 +202,25 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
             repository,
             message,
             push,
+            expected_revision,
         } => {
             let root = review_repository(&cwd, &repository)?;
-            crate::git_commit::commit_review(&root, &message)?;
-            if push {
-                crate::git_commit::push_review(&root)
-                    .context("commit succeeded but push failed")?;
-            }
+            crate::git_commit::commit_and_push(
+                &root,
+                &message,
+                None,
+                push,
+                expected_revision.as_deref(),
+            )?;
             WorkspaceResult::Ack
         }
-        WorkspaceOperation::ReviewPush { cwd, repository } => {
+        WorkspaceOperation::ReviewPush {
+            cwd,
+            repository,
+            expected_revision,
+        } => {
             let root = review_repository(&cwd, &repository)?;
-            crate::git_commit::push_review(&root)?;
+            crate::git_commit::push_checkout(&root, expected_revision.as_deref())?;
             WorkspaceResult::Ack
         }
         WorkspaceOperation::Fetch { cwd } => {
@@ -413,16 +449,13 @@ struct DiffRange {
 /// A stored selection can outlive a checkout. In particular, never allow Git
 /// to fall back to its parent when the selected checkout's marker disappears.
 fn review_repository(cwd: &Path, repository: &Path) -> anyhow::Result<PathBuf> {
-    fn root_of(directory: &Path) -> anyhow::Result<PathBuf> {
-        let path = git(directory, ["rev-parse", "--show-toplevel"])?;
-        Ok(fs::canonicalize(path.strip_suffix('\n').unwrap_or(&path))?)
-    }
-
     let workspace = fs::canonicalize(cwd)?;
     let root = fs::canonicalize(repository)?;
     // Discovery never descends through symlinks. If a nested checkout is
     // replaced by a link, do not redirect a stale button to a sibling.
-    if let Ok(relative) = repository.strip_prefix(cwd)
+    if let Ok(relative) = repository
+        .strip_prefix(cwd)
+        .or_else(|_| repository.strip_prefix(&workspace))
         && workspace.join(relative) != root
     {
         bail!("the selected repository is no longer available");
@@ -431,10 +464,10 @@ fn review_repository(cwd: &Path, repository: &Path) -> anyhow::Result<PathBuf> {
         if relative.components().any(|part| part.as_os_str() == ".git") {
             bail!("cannot review Git storage directories");
         }
-    } else if !workspace.starts_with(&root) || root_of(&workspace)? != root {
+    } else if !workspace.starts_with(&root) || repo_sync::root(&workspace)? != root {
         bail!("the selected repository is outside this workspace");
     }
-    if root_of(&root)? != root {
+    if repo_sync::root(&root)? != root {
         bail!("the selected repository is no longer available");
     }
     Ok(root)
@@ -470,7 +503,8 @@ fn set_review_file_staged(root: &Path, relative: &Path, staged: bool) -> anyhow:
     // Even a literal pathspec can match a whole subtree, including a
     // directory that has just been deleted. Check Git's exact NUL-delimited
     // names before writing. Never feed a rendered name back to a shell.
-    let checkout = crate::repo_sync::Checkout::open(root)?;
+    let checkout = Checkout::open(root)?;
+    let _write = checkout.begin_write()?;
     let candidates = if staged {
         checkout.run(&[
             "--literal-pathspecs",
@@ -516,7 +550,7 @@ fn set_review_file_staged(root: &Path, relative: &Path, staged: bool) -> anyhow:
 }
 
 fn changed_names(cwd: &Path, from: &str, to: &str) -> anyhow::Result<Vec<String>> {
-    let output = crate::command_env::plain_command("git")
+    let output = repo_sync::plain_git()
         .current_dir(cwd)
         .args([
             "diff",
@@ -658,7 +692,6 @@ fn local_review_range(
     source: ReviewDiffSource,
     base: String,
 ) -> anyhow::Result<DiffRange> {
-    use std::io::{BufRead as _, Write as _};
     use std::time::{Duration, Instant};
 
     let directory = git(cwd, ["rev-parse", "--absolute-git-dir"])?;
@@ -677,7 +710,7 @@ fn local_review_range(
         let deadline = Instant::now() + Duration::from_secs(30);
         let overrides = crate::repo_status::filter_overrides(cwd, deadline)?;
         let command = || {
-            let mut cmd = crate::command_env::plain_command("git");
+            let mut cmd = repo_sync::plain_git();
             for setting in &overrides {
                 cmd.arg("-c").arg(setting);
             }
@@ -720,54 +753,16 @@ fn local_review_range(
             None
         };
 
-        // A normal add -A would record an independent child checkout as a
-        // gitlink, or fail outright when the child has no commits. Stream
-        // Git's untracked list and retain only the directory records. Tracked
-        // submodules keep their usual gitlink semantics. NUL-delimited literal
-        // exclusions are safe for arbitrary filenames and avoid ARG_MAX.
-        let (exit, paths) = crate::repo_status::run(
-            command().args([
-                "ls-files",
-                "--others",
-                "--exclude-standard",
-                "-z",
-                "--",
-                ".",
-            ]),
-            deadline,
-            |mut input| {
-                let mut paths = b".\0".to_vec();
-                let mut name = Vec::new();
-                while input.read_until(0, &mut name)? != 0 {
-                    if let Some(directory) = name.strip_suffix(b"/\0") {
-                        paths.extend_from_slice(b":(exclude,literal)");
-                        paths.extend_from_slice(directory);
-                        paths.push(0);
-                    }
-                    name.clear();
-                }
-                Ok(paths)
-            },
+        let paths = repo_sync::add_pathspecs(&mut command(), deadline)?;
+        let output = crate::command_env::run_capture_with_input(
+            command().args(repo_sync::ADD_ARGS),
+            deadline.saturating_duration_since(Instant::now()),
+            Some(paths),
         )?;
-        if !exit.success() {
-            bail!("could not list untracked files for review");
-        }
-        let mut child = command()
-            .args(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut input = child.stdin.take().unwrap();
-        let (output, sent) = std::thread::scope(|scope| {
-            let writer = scope.spawn(move || input.write_all(&paths));
-            (child.wait_with_output(), writer.join().unwrap())
-        });
-        let output = output?;
-        if !output.status.success() {
-            bail!("{}", command_error(&output));
-        }
-        sent?;
+        ensure!(
+            output.status.success(),
+            "could not collect workspace changes"
+        );
         Ok(DiffRange {
             from,
             to: write_tree()?,
@@ -780,7 +775,7 @@ fn local_review_range(
 }
 
 fn diff_command(cwd: &Path, range: &DiffRange, mode: &str) -> Command {
-    let mut command = crate::command_env::plain_command("git");
+    let mut command = repo_sync::plain_git();
     command
         .args([
             "-c",
@@ -863,12 +858,12 @@ fn review_patch(cwd: &Path, range: &DiffRange, limit: usize) -> anyhow::Result<(
 }
 
 fn ensure_repository(cwd: &Path) -> anyhow::Result<()> {
-    let output = crate::command_env::plain_command("git")
+    let output = repo_sync::plain_git()
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(cwd)
         .output()
         .context("failed to inspect Git workspace")?;
-    if output.status.success() {
+    if output.status.success() && output.stdout.trim_ascii() == b"true" {
         Ok(())
     } else {
         bail!("the workspace is not a Git repository")
@@ -876,7 +871,7 @@ fn ensure_repository(cwd: &Path) -> anyhow::Result<()> {
 }
 
 fn resolve(cwd: &Path, revision: &str) -> Option<String> {
-    let output = crate::command_env::plain_command("git")
+    let output = repo_sync::plain_git()
         .args(["rev-parse", "--verify", &format!("{revision}^{{commit}}")])
         .current_dir(cwd)
         .output()
@@ -893,7 +888,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let output = crate::command_env::plain_command("git")
+    let output = repo_sync::plain_git()
         .args(args)
         .current_dir(cwd)
         .output()
@@ -922,7 +917,7 @@ mod tests {
     use uuid::Uuid;
 
     fn git_ok(cwd: &Path, args: &[&str]) {
-        let output = crate::command_env::plain_command("git")
+        let output = repo_sync::plain_git()
             .args(args)
             .current_dir(cwd)
             .output()
@@ -950,6 +945,26 @@ mod tests {
             ],
         );
         root
+    }
+
+    #[test]
+    fn commit_then_failed_push_reports_that_only_push_should_be_retried() {
+        let root = repository();
+        git_ok(&root, &["config", "user.name", "Launcher Tests"]);
+        git_ok(&root, &["config", "user.email", "launcher@example.com"]);
+        fs::write(root.join("src/lib.rs"), "fn changed() {}\n").unwrap();
+        let error = execute(WorkspaceOperation::Commit {
+            expected_revision: None,
+            cwd: root.clone(),
+            message: "local change".into(),
+            include_unstaged: true,
+            push: true,
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "commit succeeded but push failed");
+        git_ok(&root, &["rev-parse", "--verify", "HEAD^"]);
+        git_ok(&root, &["diff", "--quiet", "HEAD"]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1295,7 +1310,21 @@ mod tests {
         fs::remove_dir_all(child.join(".git")).unwrap();
         assert!(set_staged(&root, &child, "file", true).is_err());
         assert!(
+            execute(WorkspaceOperation::CheckoutBranch {
+                cwd: child.clone(),
+                repository: Some(child.clone()),
+                branch: "wrong".into(),
+                create: true,
+            })
+            .is_err()
+        );
+        assert_eq!(
+            git(&root, ["branch", "--show-current"]).unwrap().trim(),
+            "main"
+        );
+        assert!(
             execute(WorkspaceOperation::ReviewCommit {
+                expected_revision: None,
                 cwd: root.clone(),
                 repository: child.clone(),
                 message: "must fail".to_owned(),
@@ -1305,6 +1334,7 @@ mod tests {
         );
         assert!(
             execute(WorkspaceOperation::ReviewPush {
+                expected_revision: None,
                 cwd: root.clone(),
                 repository: child,
             })

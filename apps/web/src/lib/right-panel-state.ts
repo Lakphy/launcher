@@ -31,30 +31,43 @@ export interface ReviewDiffFileShape {
   status: 'A' | 'B' | 'D' | 'M'
 }
 
+// Git uses C quoting for tabs, newlines, quotes and backslashes even with
+// core.quotePath=false. Only numstat supplies the path used for mutations.
+function gitPath(path: string) {
+  if (!path.startsWith('"') || !path.endsWith('"')) return path
+  const escapes: Record<string, string> = {
+    a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r', '"': '"', '\\': '\\',
+  }
+  return path.slice(1, -1).replace(/\\(?:[0-7]{3}|.)/g, (match) => {
+    if (match.length === 2) return escapes[match[1]!] ?? '\uFFFD'
+    const code = Number.parseInt(match.slice(1), 8)
+    return code < 128 ? String.fromCharCode(code) : '\uFFFD'
+  })
+}
+
 export function mergeReviewDiffFiles<T extends ReviewDiffFileShape>(
   parsed: readonly T[],
   numstat: string,
 ): ReviewDiffFileShape[] {
-  const numstatFiles = new Map<string, 'B' | 'M'>()
+  const byPath = new Map(parsed.map((file) => [file.path, file]))
+  const files: ReviewDiffFileShape[] = []
   for (const line of numstat.split('\n')) {
     const firstTab = line.indexOf('\t')
     const secondTab = firstTab < 0 ? -1 : line.indexOf('\t', firstTab + 1)
     if (firstTab < 0 || secondTab < 0) continue
     const added = line.slice(0, firstTab)
     const deleted = line.slice(firstTab + 1, secondTab)
-    const path = line.slice(secondTab + 1)
+    const raw = line.slice(secondTab + 1)
+    const path = gitPath(raw)
     if (!path) continue
-    numstatFiles.set(path, added === '-' || deleted === '-' ? 'B' : 'M')
+    const file = byPath.get(path) ?? byPath.get(raw)
+    files.push({
+      path,
+      id: file?.id ?? `numstat:${path}`,
+      status: added === '-' || deleted === '-' ? 'B' : file?.status ?? 'M',
+    })
   }
-
-  const merged: ReviewDiffFileShape[] = parsed.map((file) => (
-    numstatFiles.get(file.path) === 'B' ? { ...file, status: 'B' } : file
-  ))
-  const parsedPaths = new Set(parsed.map((file) => file.path))
-  for (const [path, status] of numstatFiles) {
-    if (!parsedPaths.has(path)) merged.push({ id: `numstat:${path}`, path, status })
-  }
-  return merged
+  return files
 }
 
 export function tabNavigationIndex(

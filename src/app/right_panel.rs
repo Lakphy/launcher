@@ -2022,6 +2022,7 @@ impl Launcher {
 
     pub(super) fn remove_right_panel_session_state(&mut self, session_id: Uuid) {
         let state = if self.state.selected_session == Some(session_id) {
+            self.dismiss_commit_dialog();
             let state = self.take_active_right_panel_state();
             self.replace_active_right_panel_state(RightPanelSessionState::empty(false));
             Some(state)
@@ -2132,6 +2133,25 @@ impl Launcher {
         self.right_panel_file_editors
             .get(relative_path)
             .is_some_and(|editor| editor.dirty)
+    }
+
+    /// A checkout may also be open in another task, or be a nested repository
+    /// in this task. Check editors at activation time, not in each painted row.
+    pub(super) fn repository_has_unsaved_files(&self, root: &Path) -> bool {
+        self.right_panel_file_editors
+            .iter()
+            .chain(
+                self.right_panel_session_states
+                    .values()
+                    .flat_map(|panel| &panel.file_editors),
+            )
+            .any(|(path, editor)| {
+                editor.dirty
+                    && editor.workspace.as_deref().is_some_and(|workspace| {
+                        self.repository_root(workspace) == root
+                            || workspace.join(path).starts_with(root)
+                    })
+            })
     }
 
     fn right_panel_surface_is_dirty(&self, surface: &RightPanelSurface) -> bool {
@@ -3606,6 +3626,7 @@ impl Launcher {
             relative_path.to_owned(),
             RightPanelFileEditor {
                 state: state.clone(),
+                workspace: None,
                 disk_content: String::new(),
                 writable: false,
                 dirty: false,
@@ -3625,15 +3646,24 @@ impl Launcher {
                     return;
                 }
                 let value = state.read(cx).content().to_owned();
+                let mut restored = false;
                 if let Some(editor) = this
                     .right_panel_file_editors
                     .get_mut(subscribed_path.as_str())
+                    .filter(|editor| editor.state == state)
                 {
                     let dirty = editor.writable && value != editor.disk_content;
                     if editor.dirty != dirty {
                         editor.dirty = dirty;
+                        restored = !dirty;
                         cx.notify();
                     }
+                }
+                if restored
+                    && let Some(editor) = this.right_panel_file_editors.get(&subscribed_path)
+                    && editor.workspace.as_deref() != this.selected_workspace_path()
+                {
+                    this.reload_right_panel_file_if_clean(&subscribed_path, cx);
                 }
                 // Any content change — typing, a replace, a reload from disk —
                 // moves the text out from under an open find's match list.
@@ -3684,6 +3714,21 @@ impl Launcher {
         let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) else {
             return;
         };
+        if editor.workspace.as_deref() != Some(&project_path) {
+            if editor.dirty {
+                return;
+            }
+            // Retire reads for the old checkout. Editing remains locked until
+            // the replacement read succeeds, even for identical relative paths.
+            editor.workspace = Some(project_path.clone());
+            editor.reading = false;
+            if editor.writable {
+                editor.writable = false;
+                editor
+                    .state
+                    .update(cx, |state, _| state.set_read_only(true));
+            }
+        }
         // A second asker would only duplicate the read and race to apply it.
         if editor.reading {
             return;
@@ -3709,14 +3754,8 @@ impl Launcher {
                             .selected_workspace_path()
                             .is_none_or(|path| path != project_path)
                     {
-                        // The editor moved into another session's stored state, or
-                        // the project changed. Clear the flag so a later reload can
-                        // ask again, and drop the text.
-                        if let Some(editor) =
-                            launcher.right_panel_file_editors.get_mut(&relative_path)
-                        {
-                            editor.reading = false;
-                        }
+                        // Restoring a session resets its own read flags. A
+                        // same-named editor in the new session is unrelated.
                         return;
                     }
                     let (content, writable) = read;
@@ -4030,6 +4069,11 @@ impl Launcher {
         let Some(editor) = self.right_panel_file_editors.get(&relative_path) else {
             return;
         };
+        if editor.workspace.as_deref() != Some(&project_path) {
+            self.show_warning_toast(tr!("files.workspace_changed"));
+            cx.notify();
+            return;
+        }
         if !editor.writable {
             self.show_toast(if editor.reading {
                 tr!("files.could_not_save_opening", path = relative_path)
@@ -5454,10 +5498,11 @@ impl Launcher {
                         Err(error) => {
                             let message = error.to_string();
                             if launcher.right_panel_diff_snapshot.is_some() {
-                                launcher.show_toast(tr!("diff.refresh_failed", error = message));
-                            } else {
-                                launcher.right_panel_diff_error = Some(message);
+                                launcher.show_toast(tr!("diff.refresh_failed", error = &message));
                             }
+                            // Retain the previous view for reference, but never
+                            // stage files from it until a fresh read succeeds.
+                            launcher.right_panel_diff_error = Some(message);
                         }
                     }
                     cx.notify();

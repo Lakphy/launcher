@@ -43,12 +43,13 @@ export function useComposerDrafts() {
   })
 }
 
-export function useWorkspaceBranches(cwd: string | undefined) {
+export function useWorkspaceBranches(cwd: string | undefined, observeOnly = false) {
   const { client, config, phase } = useDaemon()
   return useQuery({
     queryKey: daemonKeys.workspace(config?.address ?? 'disconnected', cwd ?? 'none'),
     queryFn: () => inspectWorkspaceBranches(requireClient(client), cwd!),
-    enabled: phase === 'connected' && Boolean(client && config && cwd),
+    enabled: !observeOnly && phase === 'connected' && Boolean(client && config && cwd),
+    refetchOnWindowFocus: true,
     staleTime: 5_000,
   })
 }

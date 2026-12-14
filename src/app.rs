@@ -788,6 +788,9 @@ impl Render for LauncherPane {
 
 struct RightPanelFileEditor {
     state: Entity<TextInput>,
+    /// A planned worktree initially displays the original project's files.
+    /// A dirty buffer must never follow the task into a different checkout.
+    workspace: Option<PathBuf>,
     disk_content: String,
     writable: bool,
     dirty: bool,
@@ -1330,7 +1333,9 @@ pub struct Launcher {
     /// Stale-while-revalidate value for the selected path, avoiding label
     /// flicker when app activation invalidates the query.
     visible_branch_snapshot: Option<(PathBuf, BranchSnapshot)>,
-    branch_operation_pending: bool,
+    /// A deferred picker action must still belong to the session and checkout
+    /// that opened the picker (including a draft's planned worktree).
+    branch_picker_target: Option<branches::BranchPickerTarget>,
     /// Window-modal Git commit/push UI. Its repository snapshot is filled
     /// off-thread; frames only read this in-memory value.
     commit_dialog: Option<commit_dialog::CommitDialogState>,
@@ -1348,9 +1353,8 @@ pub struct Launcher {
     /// the wall clock since then while an active goal's turn runs, so elapsed
     /// pursuit time ticks live the way the Codex CLI shows it.
     goal_observed_at: HashMap<Uuid, Instant>,
-    /// Commit-message generation and Git mutation outlive the modal that
-    /// started them. Keeping the operation on the app also lets every
-    /// Environment surface reflect and gate the same in-flight action.
+    /// Issued Git mutations outlive their modal. Dismissing the modal during
+    /// generation prevents a pending read from starting a write.
     commit_operation: Option<commit_dialog::CommitOperationState>,
     /// Slash commands discovered per (provider, project root, CLI override).
     /// Filesystem and CLI probes live off the UI thread; frames read this cache.
@@ -2959,7 +2963,7 @@ impl Launcher {
                 )),
                 branch_snapshots: QueryCache::new(MAX_CACHED_WORKSPACES),
                 visible_branch_snapshot: None,
-                branch_operation_pending: false,
+                branch_picker_target: None,
                 commit_dialog: None,
                 goal_dialog: None,
                 goal_dialog_request: None,
