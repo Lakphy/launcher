@@ -17,12 +17,28 @@ trap 'rm -rf "$sandbox"' EXIT
 unset LAUNCHER_DAEMON_TOKEN LAUNCHER_DAEMON_ADDRESS SSL_CERT_DIR SSL_CERT_FILE
 export HOME="$sandbox" TMPDIR="$sandbox" XDG_DATA_HOME="$sandbox/data" XDG_CONFIG_HOME="$sandbox/config"
 cd "$sandbox"
-openssl req -newkey rsa:2048 -nodes -x509 -subj /CN=Launcher-Test-CA \
-  -keyout ca.key -out ca.pem -days 1 -addext 'basicConstraints=critical,CA:TRUE' 2>openssl.log
-openssl req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout host.key -out host.csr 2>>openssl.log
-printf '%s\n' 'subjectAltName=IP:127.0.0.1' 'basicConstraints=critical,CA:FALSE' 'extendedKeyUsage=serverAuth' > extensions
+# OpenSSL 1.1.1 appends -addext to the system's v3_ca defaults, which can
+# duplicate basicConstraints. Issue each extension once from our own config.
+cat > fixture.cnf <<'CONF'
+[req]
+distinguished_name = dn
+[dn]
+CN = Common Name
+[test_ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+[test_server]
+subjectAltName = IP:127.0.0.1
+basicConstraints = critical,CA:FALSE
+extendedKeyUsage = serverAuth
+CONF
+openssl req -config fixture.cnf -newkey rsa:2048 -nodes -x509 -subj /CN=Launcher-Test-CA \
+  -keyout ca.key -out ca.pem -days 1 -extensions test_ca -sha256 2>openssl.log
+openssl req -config fixture.cnf -newkey rsa:2048 -nodes -subj /CN=localhost \
+  -keyout host.key -out host.csr -sha256 2>>openssl.log
 openssl x509 -req -in host.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
-  -days 1 -extfile extensions -out host.pem 2>>openssl.log
+  -days 1 -extfile fixture.cnf -extensions test_server -sha256 -out host.pem 2>>openssl.log
+openssl verify -CAfile ca.pem -purpose sslserver host.pem
 
 NODE_EXTRA_CA_CERTS="$PWD/ca.pem" node --input-type=module - "$cli" <<'JS'
 import assert from 'node:assert/strict';
