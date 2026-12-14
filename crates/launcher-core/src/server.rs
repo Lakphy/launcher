@@ -1,12 +1,16 @@
+mod dispatch;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use dispatch::RequestDispatcher;
+use launcher_protocol::MAX_HANDSHAKE_MESSAGE_BYTES;
+use launcher_transport::{Connection, Event};
 use parking_lot::Mutex;
 use subtle::ConstantTimeEq as _;
 use tungstenite::handshake::server::{
@@ -14,7 +18,7 @@ use tungstenite::handshake::server::{
 };
 use tungstenite::http::{StatusCode, header::ORIGIN};
 use tungstenite::protocol::WebSocketConfig;
-use tungstenite::{Message, WebSocket, accept_hdr_with_config};
+use tungstenite::{Message, Utf8Bytes, WebSocket, accept_hdr_with_config};
 use uuid::Uuid;
 
 use crate::model::{AgentSession, Project, ProviderKind, SessionStatus};
@@ -24,22 +28,18 @@ use crate::protocol::{
     ResponsePayload, RpcError, SequencedEvent, ServerMessage, WireDriverEvent,
 };
 
-const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
-const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(25);
-/// A socket write that makes no progress for this long means the client is
-/// not reading. Keeping the connection would let its event queue grow without
-/// bound, so it is dropped; clients reconnect and resume from their cursors.
-const SOCKET_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_HANDSHAKE_MESSAGE_BYTES: usize = 64 * 1024;
+// The listener alone observes the external shutdown flag. Connections sleep
+// until socket I/O, an outbound message or closure of their queue wakes them.
+const SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
 const MAX_CONNECTIONS: usize = 64;
-const MAX_REPLAY_EVENTS_PER_SESSION: usize = 2048;
-/// Per-subscriber cap on queued daemon messages. A subscriber that falls this
-/// far behind live events is dropped instead of buffered for, so a stalled
-/// client cannot make the daemon's heap grow at the stream rate forever.
-/// (Max 8 replaying runtimes at `MAX_REPLAY_EVENTS_PER_SESSION` fits; an
-/// overflow during replay or live emission closes the connection and the
-/// client reconnects from its last replayed cursor.)
+// Match the native client's pre-subscription event window. Byte limits apply
+// independently, so a few large payloads cannot exhaust a small host.
+const MAX_REPLAY_EVENTS_PER_RUNTIME: usize = 4096;
+const MAX_REPLAY_BYTES_PER_RUNTIME: usize = 8 * 1024 * 1024;
+const MAX_REPLAY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_QUEUED_MESSAGES_PER_SUBSCRIBER: usize = 16384;
+const MAX_QUEUED_BYTES_PER_SUBSCRIBER: usize = 64 * 1024 * 1024;
 const MAX_CACHED_RESPONSES: usize = 2048;
 /// Responses are cached by request id so a client that missed a reply can
 /// fetch it after reconnecting. Caching is bounded by bytes as well as count:
@@ -51,6 +51,8 @@ const NATIVE_CLIENT_HEADER_VALUE: &str = "native";
 
 #[derive(Clone, Debug, Default)]
 pub struct ServerOptions {
+    /// Only the running executable knows its release and installation mode.
+    pub identity: Option<launcher_protocol::DaemonIdentity>,
     /// Browser WebSocket handshakes carry an Origin header. Most native clients
     /// do not; React Native does and identifies itself with `x-launcher-client`.
     /// An empty set therefore still permits native clients only.
@@ -70,11 +72,29 @@ pub struct ServerOptions {
 /// manual probes, or live driver notifications) can fan out to all clients.
 pub type QuotaNotifier = Arc<dyn Fn(ProviderKind) + Send + Sync>;
 
-struct ConnectionPermit(Arc<AtomicUsize>);
+// The acceptor never owns a live connection. Retain weak references to the
+// sockets used for readiness so shutdown can also interrupt an incomplete
+// handshake or a stalled write, even before a subscription exists.
+#[derive(Default)]
+struct ActiveConnections(Vec<Weak<TcpStream>>);
 
-impl Drop for ConnectionPermit {
+impl ActiveConnections {
+    fn register(&mut self, stream: &TcpStream) -> io::Result<Option<Arc<TcpStream>>> {
+        self.0.retain(|tcp| tcp.strong_count() != 0);
+        if self.0.len() >= MAX_CONNECTIONS {
+            return Ok(None);
+        }
+        let tcp = Arc::new(stream.try_clone()?);
+        self.0.push(Arc::downgrade(&tcp));
+        Ok(Some(tcp))
+    }
+}
+
+impl Drop for ActiveConnections {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        for tcp in self.0.iter().filter_map(Weak::upgrade) {
+            let _ = tcp.shutdown(Shutdown::Both);
+        }
     }
 }
 
@@ -91,20 +111,91 @@ pub trait Backend: Send + Sync + 'static {
     ) {
     }
 
+    /// Called with request admission closed. Only return categories and counts.
+    fn maintenance_blockers(&self) -> Vec<(&'static str, usize)> {
+        Vec::new()
+    }
+
     fn shutdown(&self) {}
 }
 
 #[derive(Clone)]
 pub struct EventSink {
+    observed: Weak<Mutex<QueueObservations>>,
     session_id: Uuid,
     runtime_id: Uuid,
     hub: Arc<Hub>,
 }
 
+/// Track IDs, never text. Losing an observation only makes a legacy edit
+/// more conservative. A background runtime cannot keep a disconnected
+/// subscriber or its observation window alive.
+#[derive(Default)]
+struct QueueObservations {
+    sessions: HashMap<Uuid, Vec<Uuid>>,
+    ids: usize,
+}
+
+impl QueueObservations {
+    fn record(&mut self, session: Uuid, ids: Vec<Uuid>) {
+        const MAX_IDS: usize = 4096;
+        if let Some(old) = self.sessions.remove(&session) {
+            self.ids -= old.len();
+        }
+        if ids.is_empty() || ids.len() > MAX_IDS {
+            return;
+        }
+        if self.ids + ids.len() > MAX_IDS {
+            self.sessions.clear();
+            self.ids = 0;
+        }
+        self.ids += ids.len();
+        self.sessions.insert(session, ids);
+    }
+}
+
 impl EventSink {
+    pub(crate) fn observed_queue(&self, session: Uuid) -> Vec<Uuid> {
+        self.observed
+            .upgrade()
+            .and_then(|window| window.lock().sessions.get(&session).cloned())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn remember_queue(&self, session: Uuid, ids: Vec<Uuid>) {
+        if let Some(window) = self.observed.upgrade() {
+            window.lock().record(session, ids);
+        }
+    }
+
+    pub(crate) fn has_prompt_owner(&self) -> bool {
+        let state = self.hub.state.lock();
+        state
+            .prompt_owners
+            .get(&self.session_id)
+            .is_some_and(|(runtime, owner)| {
+                *runtime == self.runtime_id && state.subscribers.contains_key(owner)
+            })
+    }
+
+    pub(crate) fn next_cursor(&self) -> Option<crate::model::RuntimeEventCursor> {
+        let state = self.hub.state.lock();
+        (state.active_runtimes.get(&self.session_id) == Some(&self.runtime_id)).then(|| {
+            crate::model::RuntimeEventCursor {
+                runtime_id: self.runtime_id,
+                epoch: self.hub.epoch,
+                sequence: state
+                    .next_sequences
+                    .get(&(self.session_id, self.runtime_id))
+                    .copied()
+                    .unwrap_or_default()
+                    .saturating_add(1),
+            }
+        })
+    }
+
     pub fn send(&self, event: WireDriverEvent) -> anyhow::Result<()> {
-        self.hub.emit(self.session_id, self.runtime_id, event, true);
-        Ok(())
+        self.hub.emit(self.session_id, self.runtime_id, event, true)
     }
 
     /// Broadcast a live-only event without retaining it in the replay journal.
@@ -113,24 +204,158 @@ impl EventSink {
     /// also retain an unbounded terminal transcript in daemon memory.
     pub fn send_ephemeral(&self, event: WireDriverEvent) -> anyhow::Result<()> {
         self.hub
-            .emit(self.session_id, self.runtime_id, event, false);
-        Ok(())
+            .emit(self.session_id, self.runtime_id, event, false)
     }
 }
 
-/// One connected client's delivery state.
-struct Subscriber {
-    messages: Sender<ServerMessage>,
-    /// Signalled when the subscriber falls too far behind and is dropped from
-    /// the hub. The connection polls it and closes, letting the client
-    /// reconnect and resume from its last replayed cursor.
-    kicked: Sender<()>,
+// Utf8Bytes shares the encoded payload across live fan-out and replay. The
+// journal and each client's live queue have independent retention budgets.
+#[derive(Clone)]
+struct Outbox {
+    observed: Arc<Mutex<QueueObservations>>,
+    resumable: bool,
+    chunks: bool,
+    messages: smol::channel::Sender<QueuedFrame>,
+    bytes: Arc<AtomicUsize>,
 }
 
-impl Subscriber {
-    fn new(messages: Sender<ServerMessage>) -> (Self, Receiver<()>) {
-        let (kicked, kicked_rx) = unbounded();
-        (Self { messages, kicked }, kicked_rx)
+struct QueuedFrame {
+    chunk: Option<(Uuid, u32, usize)>,
+    text: Utf8Bytes,
+    live_bytes: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for QueuedFrame {
+    fn drop(&mut self) {
+        if let Some(bytes) = &self.live_bytes {
+            bytes.fetch_sub(self.text.len(), Ordering::Relaxed);
+        }
+    }
+}
+
+impl Outbox {
+    fn bounded(capacity: usize) -> (Self, smol::channel::Receiver<QueuedFrame>) {
+        let (messages, rx) = smol::channel::bounded(capacity);
+        (
+            Self {
+                observed: Arc::default(),
+                resumable: false,
+                chunks: false,
+                messages,
+                bytes: Arc::default(),
+            },
+            rx,
+        )
+    }
+
+    fn enqueue(&self, text: Utf8Bytes) -> bool {
+        self.enqueue_frame(text, None)
+    }
+
+    fn enqueue_frame(&self, text: Utf8Bytes, request_id: Option<Uuid>) -> bool {
+        let frame = QueuedFrame {
+            chunk: request_id.map(|id| (id, 0, 0)),
+            text,
+            live_bytes: Some(self.bytes.clone()),
+        };
+        let size = frame.text.len();
+        let prior = self.bytes.fetch_add(size, Ordering::Relaxed);
+        if prior + size > MAX_QUEUED_BYTES_PER_SUBSCRIBER || self.messages.try_send(frame).is_err()
+        {
+            self.messages.close();
+            return false;
+        }
+        true
+    }
+}
+
+type RuntimeKey = (Uuid, Uuid);
+
+struct ReplayEntry {
+    order: u64,
+    sequence: u64,
+    text: Utf8Bytes,
+}
+
+impl ReplayEntry {
+    fn size(&self) -> usize {
+        self.text.len() + size_of::<Self>()
+    }
+}
+
+#[derive(Default)]
+struct RuntimeJournal {
+    entries: VecDeque<ReplayEntry>,
+    bytes: usize,
+    evicted_through: u64,
+}
+
+impl RuntimeJournal {
+    fn evict_oldest(&mut self) -> usize {
+        let entry = self.entries.pop_front().expect("non-empty journal");
+        self.evicted_through = entry.sequence;
+        self.bytes -= entry.size();
+        if self.entries.capacity() > 64 && self.entries.len() < self.entries.capacity() / 4 {
+            self.entries.shrink_to_fit();
+        }
+        entry.size()
+    }
+}
+
+#[derive(Default)]
+struct ReplayJournal {
+    order: u64,
+    bytes: usize,
+    runtimes: HashMap<RuntimeKey, RuntimeJournal>,
+}
+
+impl ReplayJournal {
+    fn remove(&mut self, key: RuntimeKey) {
+        if let Some(runtime) = self.runtimes.remove(&key) {
+            self.bytes -= runtime.bytes;
+        }
+    }
+
+    fn push(&mut self, key: RuntimeKey, sequence: u64, text: Utf8Bytes) {
+        self.order += 1;
+        let entry = ReplayEntry {
+            order: self.order,
+            sequence,
+            text,
+        };
+        let runtime = self.runtimes.entry(key).or_default();
+        runtime.bytes += entry.size();
+        self.bytes += entry.size();
+        runtime.entries.push_back(entry);
+        while runtime.entries.len() > MAX_REPLAY_EVENTS_PER_RUNTIME
+            || runtime.bytes > MAX_REPLAY_BYTES_PER_RUNTIME
+        {
+            self.bytes -= runtime.evict_oldest();
+        }
+        // Keep the most recent data across all active runtimes. A runtime
+        // whose entire journal rolls off still records the missing boundary.
+        while self.bytes > MAX_REPLAY_BYTES {
+            let oldest = self
+                .runtimes
+                .values_mut()
+                .filter(|runtime| !runtime.entries.is_empty())
+                .min_by_key(|runtime| runtime.entries[0].order)
+                .expect("non-zero journal size");
+            self.bytes -= oldest.evict_oldest();
+        }
+    }
+}
+
+struct Subscription<'a> {
+    hub: &'a Hub,
+    id: u64,
+}
+
+impl Drop for Subscription<'_> {
+    fn drop(&mut self) {
+        if let Some(outgoing) = self.hub.state.lock().subscribers.remove(&self.id) {
+            outgoing.messages.close();
+        }
     }
 }
 
@@ -140,11 +365,12 @@ struct HubState {
     task_state_revision: u64,
     settings_revision: u64,
     drafts_revision: u64,
-    subscribers: HashMap<u64, Subscriber>,
+    subscribers: HashMap<u64, Outbox>,
     active_runtimes: HashMap<Uuid, Uuid>,
+    prompt_owners: HashMap<Uuid, (Uuid, u64)>,
     next_sequences: HashMap<(Uuid, Uuid), u64>,
-    journal: HashMap<(Uuid, Uuid), VecDeque<SequencedEvent>>,
-    responses: VecDeque<(Uuid, ResponseOutcome, usize)>,
+    journal: ReplayJournal,
+    responses: VecDeque<(ResponseKey, ResponseOutcome, usize)>,
     cached_response_bytes: usize,
     catalog_projects: HashMap<Uuid, ProjectCatalogEntry>,
     catalog_sessions: HashMap<Uuid, SessionCatalogEntry>,
@@ -226,30 +452,10 @@ impl Default for Hub {
     }
 }
 
-struct DispatchedRequest {
-    request: Request,
-    outgoing: Sender<ServerMessage>,
-    source_subscriber_id: u64,
-}
-
-struct RuntimeMailbox {
-    id: Uuid,
-    sender: Sender<DispatchedRequest>,
-}
-
-struct RequestDispatcher {
-    backend: Arc<dyn Backend>,
-    hub: Arc<Hub>,
-    /// A live provider runtime is an actor owned by the daemon, not by any
-    /// particular WebSocket connection. One mailbox per session preserves
-    /// lifecycle order across desktop and web clients without serializing
-    /// unrelated sessions or read-only requests.
-    runtime_mailboxes: Arc<Mutex<HashMap<Uuid, RuntimeMailbox>>>,
-}
-
 impl Hub {
     fn event_sink(self: &Arc<Self>, session_id: Uuid, runtime_id: Uuid) -> EventSink {
         EventSink {
+            observed: Weak::new(),
             session_id,
             runtime_id,
             hub: self.clone(),
@@ -259,6 +465,7 @@ impl Hub {
     fn begin_runtime(&self, session_id: Uuid, runtime_id: Uuid, provider_source: Option<u64>) {
         let mut state = self.state.lock();
         let previous = state.active_runtimes.insert(session_id, runtime_id);
+        state.prompt_owners.remove(&session_id);
         // Once the generation changes, the old driver's eventual exit is
         // filtered out. Retire its attachment on other clients now so their
         // next prompt cannot go to a dead runtime. Terminals have no driver.
@@ -278,14 +485,14 @@ impl Hub {
                 sequence,
                 event: WireDriverEvent::new("processExited", serde_json::Value::Null),
             });
-            Self::broadcast(&mut state, &exit, Some(source));
+            Self::broadcast(&mut state, exit, Some(source));
         }
         state
             .next_sequences
             .retain(|(candidate, _), _| *candidate != session_id);
-        state
-            .journal
-            .retain(|(candidate, _), _| *candidate != session_id);
+        if let Some(previous) = previous {
+            state.journal.remove((session_id, previous));
+        }
     }
 
     fn end_runtime(&self, session_id: Uuid, runtime_id: Option<Uuid>) {
@@ -295,103 +502,161 @@ impl Hub {
         if !matches_active {
             return;
         }
-        state.active_runtimes.remove(&session_id);
+        let previous = state.active_runtimes.remove(&session_id);
+        state.prompt_owners.remove(&session_id);
         state
             .next_sequences
             .retain(|(candidate, _), _| *candidate != session_id);
-        state
-            .journal
-            .retain(|(candidate, _), _| *candidate != session_id);
+        if let Some(previous) = previous {
+            state.journal.remove((session_id, previous));
+        }
     }
 
-    fn emit(&self, session_id: Uuid, runtime_id: Uuid, event: WireDriverEvent, replayable: bool) {
+    fn emit(
+        &self,
+        session_id: Uuid,
+        runtime_id: Uuid,
+        event: WireDriverEvent,
+        replayable: bool,
+    ) -> anyhow::Result<()> {
         let mut state = self.state.lock();
         if state.active_runtimes.get(&session_id) != Some(&runtime_id) {
-            return;
+            return Ok(());
         }
-        let sequence = state
-            .next_sequences
-            .entry((session_id, runtime_id))
-            .or_default();
+        let key = (session_id, runtime_id);
+        let sequence = state.next_sequences.entry(key).or_default();
         *sequence = sequence.saturating_add(1);
-        let event = SequencedEvent {
+        let sequence = *sequence;
+        if !replayable && state.subscribers.is_empty() {
+            return Ok(());
+        }
+        let message = ServerMessage::Event(SequencedEvent {
             session_id,
             runtime_id,
             epoch: self.epoch,
-            sequence: *sequence,
+            sequence,
             event,
-        };
+        });
+        let text: Utf8Bytes = serde_json::to_string(&message)?.into();
         if replayable {
-            let journal = state.journal.entry((session_id, runtime_id)).or_default();
-            journal.push_back(event.clone());
-            while journal.len() > MAX_REPLAY_EVENTS_PER_SESSION {
-                journal.pop_front();
-            }
+            state.journal.push(key, sequence, text.clone());
         }
-        Self::broadcast(&mut state, &ServerMessage::Event(event), None);
+        Self::broadcast_text(&mut state, text, None);
+        Ok(())
     }
 
-    fn subscribe(&self, resume_from: &[ReplayCursor], subscriber: Subscriber) -> u64 {
+    #[cfg(test)]
+    fn subscribe(
+        &self,
+        cursors: &[ReplayCursor],
+        messages: Outbox,
+    ) -> (u64, VecDeque<QueuedFrame>) {
+        self.subscribe_with_recovery(cursors, messages, false)
+    }
+
+    fn subscribe_with_recovery(
+        &self,
+
+        resume_from: &[ReplayCursor],
+        messages: Outbox,
+        resync: bool,
+    ) -> (u64, VecDeque<QueuedFrame>) {
+        let cursors: HashMap<_, _> = resume_from
+            .iter()
+            .filter(|cursor| cursor.epoch == self.epoch)
+            .map(|cursor| ((cursor.session_id, cursor.runtime_id), cursor.sequence))
+            .collect();
         let mut state = self.state.lock();
         let id = state.next_subscriber_id;
         state.next_subscriber_id = state.next_subscriber_id.saturating_add(1);
-        // The subscriber is registered before replay so an oversized journal
-        // can only truncate the replay, never leave a live connection without
-        // events. Replay runs under the hub lock so no live event can
-        // interleave with the journal catch-up, and pushes into the bounded
-        // queue are non-blocking. Dropping the oldest replayed events matches
-        // the journal's own rollover semantics; clients reconcile any gap
-        // from session state.
-        let messages = subscriber.messages.clone();
-        state.subscribers.insert(id, subscriber);
-        for (&(session_id, runtime_id), events) in &state.journal {
-            let sequence = resume_from
-                .iter()
-                .find(|cursor| {
-                    cursor.session_id == session_id
-                        && cursor.runtime_id == runtime_id
-                        && cursor.epoch == self.epoch
-                })
-                .map(|cursor| cursor.sequence)
-                .unwrap_or_default();
-            for event in events.iter().filter(|event| event.sequence > sequence) {
-                if messages.len() >= MAX_QUEUED_MESSAGES_PER_SUBSCRIBER
-                    || messages
-                        .try_send(ServerMessage::Event(event.clone()))
-                        .is_err()
+        // Register and take a shared snapshot under one lock. Live events
+        // accumulate independently while the connection drains the snapshot.
+        state.subscribers.insert(id, messages);
+        let mut replay = VecDeque::new();
+        let mut gaps = Vec::new();
+        if resync {
+            for cursor in resume_from {
+                let key = (cursor.session_id, cursor.runtime_id);
+                if cursor.epoch != self.epoch
+                    || !state.journal.runtimes.contains_key(&key)
+                    || state
+                        .next_sequences
+                        .get(&key)
+                        .is_some_and(|n| cursor.sequence > *n)
                 {
-                    return id;
+                    gaps.push(key);
                 }
             }
         }
-        id
-    }
-
-    fn unsubscribe(&self, subscriber_id: u64) {
-        self.state.lock().subscribers.remove(&subscriber_id);
-    }
-
-    /// Sends `message` to every subscriber except `skip`, dropping any whose
-    /// bounded queue is full. Buffering a stalled client at the daemon's
-    /// event rate is how resident memory grew without bound; a dropped
-    /// subscriber's connection observes the kick, closes, and reconnects with
-    /// replay cursors, so no event stream is lost permanently.
-    fn broadcast(state: &mut HubState, message: &ServerMessage, skip: Option<u64>) {
-        let mut overwhelmed = Vec::new();
-        for (&subscriber_id, subscriber) in &state.subscribers {
-            if Some(subscriber_id) == skip {
+        let invalid = gaps.iter().map(|k| k.0).collect::<HashSet<_>>();
+        for (&key, runtime) in &state.journal.runtimes {
+            if invalid.contains(&key.0) {
                 continue;
             }
-            if subscriber.messages.len() >= MAX_QUEUED_MESSAGES_PER_SUBSCRIBER
-                || subscriber.messages.try_send(message.clone()).is_err()
-            {
-                overwhelmed.push((subscriber_id, subscriber.kicked.clone()));
+            let after = cursors.get(&key).copied().unwrap_or_default();
+            if after < runtime.evicted_through {
+                gaps.push(key);
+                if resync {
+                    continue;
+                }
             }
+            let start = runtime
+                .entries
+                .partition_point(|entry| entry.sequence <= after);
+            replay.extend(runtime.entries.range(start..).map(|entry| QueuedFrame {
+                text: entry.text.clone(),
+                live_bytes: None,
+                chunk: None,
+            }));
         }
-        for (subscriber_id, kicked) in overwhelmed {
-            state.subscribers.remove(&subscriber_id);
-            let _ = kicked.send(());
+        if !gaps.is_empty() {
+            // v9 understands catalog invalidation. Avoid synthetic driver
+            // events, which would incorrectly advance clients' replay cursors.
+            state.task_state_revision = state.task_state_revision.saturating_add(1);
+            let mut session_ids: Vec<_> = gaps.iter().map(|key| key.0).collect();
+            session_ids.sort_unstable();
+            session_ids.dedup();
+            let invalidate = if resync {
+                ServerMessage::ResyncRequired { session_ids }
+            } else {
+                ServerMessage::TaskStateChanged {
+                    revision: state.task_state_revision,
+                    session_ids,
+                }
+            };
+            replay.push_back(QueuedFrame {
+                text: serde_json::to_string(&invalidate)
+                    .expect("catalog invalidation")
+                    .into(),
+                live_bytes: None,
+                chunk: None,
+            });
         }
+        drop(state);
+        for (session_id, runtime_id) in gaps {
+            launcher_diagnostics::Event::scoped("replay.gap", session_id, runtime_id).emit();
+        }
+        (id, replay)
+    }
+
+    fn disconnect_all(&self) {
+        let subscribers = std::mem::take(&mut self.state.lock().subscribers);
+        for (_, outgoing) in subscribers {
+            outgoing.messages.close();
+        }
+    }
+
+    /// A stalled subscriber must never block live fan-out or runtime workers.
+    /// Closing the queue wakes the connection so it can reconnect and resume.
+    fn broadcast(state: &mut HubState, message: ServerMessage, skip: Option<u64>) {
+        let text = serde_json::to_string(&message).expect("daemon notification");
+        Self::broadcast_text(state, text.into(), skip);
+    }
+
+    fn broadcast_text(state: &mut HubState, text: Utf8Bytes, skip: Option<u64>) {
+        state
+            .subscribers
+            .retain(|id, outgoing| Some(*id) == skip || outgoing.enqueue(text.clone()));
     }
 
     #[cfg(test)]
@@ -425,14 +690,14 @@ impl Hub {
         let message = ServerMessage::SettingsChanged {
             revision: state.settings_revision,
         };
-        Self::broadcast(&mut state, &message, Some(source_subscriber_id));
+        Self::broadcast(&mut state, message, Some(source_subscriber_id));
     }
 
     fn provider_config_changed(&self, source_subscriber_id: u64, provider: ProviderKind) {
         let mut state = self.state.lock();
         Self::broadcast(
             &mut state,
-            &ServerMessage::ProviderConfigChanged { provider },
+            ServerMessage::ProviderConfigChanged { provider },
             Some(source_subscriber_id),
         );
     }
@@ -443,12 +708,12 @@ impl Hub {
         let message = ServerMessage::ComposerDraftsChanged {
             revision: state.drafts_revision,
         };
-        Self::broadcast(&mut state, &message, Some(source_subscriber_id));
+        Self::broadcast(&mut state, message, Some(source_subscriber_id));
     }
 
     fn quota_updated(&self, provider: ProviderKind) {
         let mut state = self.state.lock();
-        Self::broadcast(&mut state, &ServerMessage::QuotaUpdated { provider }, None);
+        Self::broadcast(&mut state, ServerMessage::QuotaUpdated { provider }, None);
     }
 
     fn replace_task_catalog(&self, projects: &[Project], sessions: &[AgentSession]) {
@@ -509,26 +774,28 @@ impl Hub {
             revision: state.task_state_revision,
             session_ids,
         };
-        Self::broadcast(state, &message, Some(source_subscriber_id));
+        Self::broadcast(state, message, Some(source_subscriber_id));
     }
 
-    fn cached_response(&self, request_id: Uuid) -> Option<ResponseOutcome> {
+    fn cached_response(&self, key: ResponseKey) -> Option<ResponseOutcome> {
         self.state
             .lock()
             .responses
             .iter()
             .rev()
-            .find_map(|(cached_id, outcome, _)| (*cached_id == request_id).then(|| outcome.clone()))
+            .find_map(|(cached_id, outcome, _)| (*cached_id == key).then(|| outcome.clone()))
     }
 
-    fn cache_response(&self, request_id: Uuid, outcome: ResponseOutcome) {
+    fn cache_response(&self, key: ResponseKey, outcome: &ResponseOutcome) {
         // Bulk read-only snapshots (file bytes, usage history, quota history)
         // are cheap/idempotent to re-fetch; caching copies would double-serialize
         // large payloads and evict mutation replay entries.
         if matches!(
-            &outcome,
+            outcome,
             ResponseOutcome::Ok {
                 payload: ResponsePayload::BlobData { .. }
+                    | ResponsePayload::TaskState { .. }
+                    | ResponsePayload::Session { .. }
                     | ResponsePayload::UsageHistory { .. }
                     | ResponsePayload::QuotaHistory { .. }
             }
@@ -537,12 +804,16 @@ impl Hub {
         }
         // Outcomes carry serde payloads whose in-memory size tracks their
         // serialized form closely enough for a cache budget.
-        let bytes = serde_json::to_string(&outcome)
+        let bytes = serde_json::to_string(outcome)
             .map(|serialized| serialized.len())
             .unwrap_or(0);
+        if bytes > MAX_CACHED_RESPONSE_BYTES {
+            return;
+        }
+        let outcome = outcome.clone();
         let mut state = self.state.lock();
         state.cached_response_bytes = state.cached_response_bytes.saturating_add(bytes);
-        state.responses.push_back((request_id, outcome, bytes));
+        state.responses.push_back((key, outcome, bytes));
         while state.responses.len() > MAX_CACHED_RESPONSES
             || state.cached_response_bytes > MAX_CACHED_RESPONSE_BYTES
         {
@@ -554,128 +825,6 @@ impl Hub {
     }
 }
 
-impl RequestDispatcher {
-    fn new(backend: Arc<dyn Backend>, hub: Arc<Hub>) -> Self {
-        Self {
-            backend,
-            hub,
-            runtime_mailboxes: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    fn dispatch(
-        &self,
-        request: Request,
-        outgoing: Sender<ServerMessage>,
-        source_subscriber_id: u64,
-    ) {
-        if command_targets_runtime(&request.command) {
-            self.dispatch_runtime(request, outgoing, source_subscriber_id);
-        } else {
-            self.dispatch_independent(request, outgoing, source_subscriber_id);
-        }
-    }
-
-    fn dispatch_independent(
-        &self,
-        request: Request,
-        outgoing: Sender<ServerMessage>,
-        source_subscriber_id: u64,
-    ) {
-        let backend = self.backend.clone();
-        let hub = self.hub.clone();
-        let failed_request_id = request.request_id;
-        let failed_outgoing = outgoing.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("launcher-daemon-request".into())
-            .spawn(move || {
-                handle_request(request, outgoing, source_subscriber_id, backend, hub);
-            })
-        {
-            send_dispatch_error(
-                failed_request_id,
-                failed_outgoing,
-                &self.hub,
-                format!("could not start daemon request worker: {error}"),
-            );
-        }
-    }
-
-    fn dispatch_runtime(
-        &self,
-        request: Request,
-        outgoing: Sender<ServerMessage>,
-        source_subscriber_id: u64,
-    ) {
-        let session_id = request.session_id;
-        let failed_request_id = request.request_id;
-        let failed_outgoing = outgoing.clone();
-        let mut dispatched = DispatchedRequest {
-            request,
-            outgoing,
-            source_subscriber_id,
-        };
-        loop {
-            let mut mailboxes = self.runtime_mailboxes.lock();
-            if let Some(mailbox) = mailboxes.get(&session_id) {
-                match mailbox.sender.send(dispatched) {
-                    Ok(()) => return,
-                    Err(error) => {
-                        dispatched = error.0;
-                        mailboxes.remove(&session_id);
-                        continue;
-                    }
-                }
-            }
-
-            let mailbox_id = Uuid::new_v4();
-            let (sender, requests) = unbounded();
-            sender
-                .send(dispatched)
-                .expect("a new runtime mailbox still has its receiver");
-            mailboxes.insert(
-                session_id,
-                RuntimeMailbox {
-                    id: mailbox_id,
-                    sender,
-                },
-            );
-
-            let backend = self.backend.clone();
-            let hub = self.hub.clone();
-            let mailbox_registry = Arc::downgrade(&self.runtime_mailboxes);
-            let worker = std::thread::Builder::new()
-                .name(format!("launcher-daemon-runtime-{session_id}"))
-                .spawn(move || {
-                    run_runtime_mailbox(
-                        session_id,
-                        mailbox_id,
-                        requests,
-                        mailbox_registry,
-                        backend,
-                        hub,
-                    );
-                });
-            if let Err(error) = worker {
-                if mailboxes
-                    .get(&session_id)
-                    .is_some_and(|mailbox| mailbox.id == mailbox_id)
-                {
-                    mailboxes.remove(&session_id);
-                }
-                drop(mailboxes);
-                send_dispatch_error(
-                    failed_request_id,
-                    failed_outgoing,
-                    &self.hub,
-                    format!("could not start runtime worker: {error}"),
-                );
-            }
-            return;
-        }
-    }
-}
-
 pub fn serve(
     listener: TcpListener,
     token: String,
@@ -683,35 +832,26 @@ pub fn serve(
     shutdown: Arc<AtomicBool>,
     options: ServerOptions,
 ) -> anyhow::Result<()> {
-    listener
-        .set_nonblocking(true)
-        .context("could not configure launcher-daemon listener")?;
+    let listener =
+        smol::Async::new(listener).context("could not configure launcher-daemon listener")?;
     let hub = Arc::new(Hub::default());
-    let notify_hub = hub.clone();
-    let notify_quota: QuotaNotifier = Arc::new(move |provider| {
-        notify_hub.quota_updated(provider);
-    });
-    backend.start_background_tasks(
-        notify_quota,
-        shutdown.clone(),
-        options.enable_background_quota,
-    );
+    let dispatcher = Arc::new(RequestDispatcher::new(backend.clone(), hub.clone())?);
+    let managed = options
+        .identity
+        .as_ref()
+        .is_some_and(|id| id.installation_kind == launcher_protocol::InstallationKind::Managed);
+    if !managed || !options.enable_background_quota {
+        dispatcher.activate(shutdown.clone(), options.enable_background_quota);
+    }
     launcher_diagnostics::Event::new("daemon.serving").emit();
-    let dispatcher = Arc::new(RequestDispatcher::new(backend.clone(), hub.clone()));
     let options = Arc::new(options);
-    let active_connections = Arc::new(AtomicUsize::new(0));
+    let mut active_connections = ActiveConnections::default();
     while !shutdown.load(Ordering::Acquire) {
-        match listener.accept() {
+        match listener.get_ref().accept() {
             Ok((stream, _)) => {
-                if active_connections
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                        (active < MAX_CONNECTIONS).then_some(active + 1)
-                    })
-                    .is_err()
-                {
+                let Some(tcp) = active_connections.register(&stream)? else {
                     continue;
-                }
-                let connection_permit = ConnectionPermit(active_connections.clone());
+                };
                 let token = token.clone();
                 let dispatcher = dispatcher.clone();
                 let hub = hub.clone();
@@ -720,32 +860,41 @@ pub fn serve(
                 std::thread::Builder::new()
                     .name("launcher-daemon-connection".into())
                     .spawn(move || {
-                        let _connection_permit = connection_permit;
-                        if let Err(error) =
-                            handle_connection(stream, &token, dispatcher, hub, shutdown, &options)
+                        if let Err(error) = handle_connection(
+                            stream,
+                            tcp,
+                            &token,
+                            dispatcher,
+                            hub,
+                            shutdown.clone(),
+                            &options,
+                        ) && !shutdown.load(Ordering::Acquire)
                         {
-                            launcher_diagnostics::failed(
-                                "connection.failed",
-                                error.root_cause(),
-                            );
+                            launcher_diagnostics::failed("connection.failed", error.root_cause());
                             eprintln!("launcher-daemon connection ended: {error:#}");
                         }
                     })
                     .context("could not start launcher-daemon connection thread")?;
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(ACCEPT_POLL_INTERVAL);
+                smol::block_on(smol::future::or(listener.readable(), async {
+                    smol::Timer::after(SHUTDOWN_CHECK_INTERVAL).await;
+                    Ok(())
+                }))?;
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error).context("launcher-daemon listener failed"),
         }
     }
+    hub.disconnect_all();
+    drop(active_connections);
     backend.shutdown();
     Ok(())
 }
 
 fn handle_connection(
     stream: TcpStream,
+    tcp: Arc<TcpStream>,
     expected_token: &str,
     dispatcher: Arc<RequestDispatcher>,
     hub: Arc<Hub>,
@@ -753,9 +902,9 @@ fn handle_connection(
     options: &ServerOptions,
 ) -> anyhow::Result<()> {
     // Accepted sockets can inherit the listener's nonblocking flag on some
-    // platforms. The handshake is deliberately blocking; steady-state reads
-    // get their bounded polling behavior from SO_RCVTIMEO below.
+    // platforms. Only the time-limited handshake uses blocking I/O.
     stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_HANDSHAKE_MESSAGE_BYTES))
@@ -777,11 +926,68 @@ fn handle_connection(
         .context("WebSocket handshake failed")?;
         (socket, None)
     };
-    let hello = read_client_message(&mut socket)?;
+    // Only the private loopback worker accepts a maintenance frame. The
+    // manager replaces credentials only for public business Hello frames.
+    let mut gateway_ticket = None;
+    let hello = loop {
+        match socket.read()? {
+            Message::Text(text) => match serde_json::from_str::<ClientMessage>(&text) {
+                Ok(message) => {
+                    if text.contains("gatewayTicket")
+                        && options.identity.as_ref().is_some_and(|id| {
+                            id.installation_kind == launcher_protocol::InstallationKind::Managed
+                        })
+                    {
+                        gateway_ticket =
+                            serde_json::from_str::<serde_json::Value>(&text)?["gatewayTicket"]
+                                .as_str()
+                                .map(str::to_owned);
+                    }
+                    break message;
+                }
+                Err(error) => {
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Control {
+                        maintenance: String,
+                        token: String,
+                    }
+                    let Ok(control) = serde_json::from_str::<Control>(&text) else {
+                        return Err(error.into());
+                    };
+                    if !options.identity.as_ref().is_some_and(|id| {
+                        id.installation_kind == launcher_protocol::InstallationKind::Managed
+                    }) || web_login.is_some()
+                        || !token_matches(expected_token, &control.token)
+                    {
+                        bail!("maintenance rejected");
+                    }
+                    let blockers = if control.maintenance == "activate" {
+                        dispatcher.activate(shutdown.clone(), options.enable_background_quota);
+                        Vec::new()
+                    } else {
+                        dispatcher.maintenance(&control.maintenance)?
+                    };
+                    socket.send(Message::text(serde_json::to_string(&blockers)?))?;
+                    let _ = socket.close(None);
+                    return Ok(());
+                }
+            },
+            Message::Ping(_) => socket.flush()?,
+            Message::Close(_) => return Ok(()),
+            _ => {}
+        }
+    };
     let ClientMessage::Hello {
         protocol_version,
         token,
-        resume_from,
+        mut resume_from,
+        resume_pages,
+        probe_only,
+        expected_instance_id,
+        supports_resync,
+        supports_chunks,
+        transfer_only,
         ..
     } = hello
     else {
@@ -818,91 +1024,180 @@ fn handle_connection(
         )?;
         return Ok(());
     };
+    let identity = options.identity.as_ref();
+    let instance_id = identity.and_then(|info| info.instance_id);
+    if expected_instance_id.is_some() && expected_instance_id != instance_id {
+        write_json(
+            &mut socket,
+            &ServerMessage::Rejected {
+                message: "instance mismatch".into(),
+            },
+        )?;
+        return Ok(());
+    }
+    let transfer = if transfer_only == Some(true) {
+        let permit = if resume_pages.is_some() || probe_only == Some(true) {
+            Err("invalid transfer handshake")
+        } else {
+            dispatcher.transfer()
+        };
+        match permit {
+            Ok(permit) => Some(permit),
+            Err(message) => {
+                write_json(
+                    &mut socket,
+                    &ServerMessage::Rejected {
+                        message: message.into(),
+                    },
+                )?;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+    let version = identity.map(|info| info.release_version.clone());
     write_json(
         &mut socket,
         &ServerMessage::Hello {
+            instance_id,
             protocol_version: PROTOCOL_VERSION,
-            daemon_version: env!("CARGO_PKG_VERSION").into(),
-            remembered_session,
+            daemon_version: version.clone().unwrap_or_else(|| "unknown".into()),
+            release_version: version,
+            build_id: identity.and_then(|info| info.build_id.clone()),
+            epoch: Some(hub.epoch),
+            installation_kind: identity.map(|info| info.installation_kind),
+            capabilities: Some(vec![
+                "daemonInfo".into(),
+                "compactTaskAck".into(),
+                "pagedResume".into(),
+                "sessionHeads".into(),
+                "resyncRequired".into(),
+                "responseChunks".into(),
+                "operationReview".into(),
+                "dedicatedTransfers".into(),
+            ]),
+            remembered_session: remembered_session.or(gateway_ticket),
         },
     )?;
+    if probe_only == Some(true) {
+        // Authenticate exactly as for an interactive connection, but never allocate
+        // its subscriber queue, replay transcripts or dispatch commands.
+        let _ = socket.close(None);
+        return Ok(());
+    }
+    if let Some(pages) = resume_pages {
+        // No journal snapshot is taken until the last cursor is in. Live
+        // delivery and replay are then captured under the same hub lock.
+        if !resume_from.is_empty() || !(1..=launcher_protocol::MAX_RESUME_PAGES).contains(&pages) {
+            bail!("invalid replay cursor page count");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        for _ in 0..pages {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                bail!("timed out receiving replay cursors");
+            }
+            socket.get_mut().set_read_timeout(Some(remaining))?;
+            let ClientMessage::ResumePage { cursors } = read_client_message(&mut socket)? else {
+                bail!("missing replay cursor page");
+            };
+            if cursors.is_empty() || cursors.len() > launcher_protocol::RESUME_PAGE_SIZE {
+                bail!("invalid replay cursor page");
+            }
+            resume_from.extend(cursors);
+        }
+    }
     socket.set_config(|config| {
         config.max_message_size = Some(MAX_WIRE_MESSAGE_BYTES);
         config.max_frame_size = Some(MAX_WIRE_MESSAGE_BYTES);
     });
-    socket
-        .get_mut()
-        .set_read_timeout(Some(SOCKET_POLL_INTERVAL))?;
-    // A client that stops reading must not let its outgoing queue grow at the
-    // daemon's event rate; a write stalled past this timeout drops it.
-    socket
-        .get_mut()
-        .set_write_timeout(Some(SOCKET_WRITE_STALL_TIMEOUT))?;
-
-    let (outgoing, outgoing_rx) = bounded(MAX_QUEUED_MESSAGES_PER_SUBSCRIBER);
-    let (subscriber, kicked) = Subscriber::new(outgoing.clone());
-    let subscriber_id = hub.subscribe(&resume_from, subscriber);
+    let (mut outgoing, outgoing_rx) = Outbox::bounded(MAX_QUEUED_MESSAGES_PER_SUBSCRIBER);
+    outgoing.resumable = supports_resync == Some(true);
+    outgoing.chunks = supports_chunks == Some(true);
+    let mut connection = Connection::new(socket, tcp, outgoing_rx)?;
+    if instance_id.is_some() {
+        connection = connection.with_heartbeat(Duration::from_secs(30));
+    }
+    let subscription = if transfer.is_some() {
+        None
+    } else {
+        let (id, replay) = dispatcher.subscribe(
+            &resume_from,
+            outgoing.clone(),
+            supports_resync == Some(true),
+        )?;
+        connection = connection.with_backlog(replay);
+        Some(Subscription { id, hub: &hub })
+    };
+    // Attachment commands never own runtimes or publish catalog changes.
+    let source_id = subscription.as_ref().map_or(u64::MAX, |s| s.id);
     launcher_diagnostics::Event::new("connection.accepted").emit();
-    // A short SO_RCVTIMEO can be reported as a connection reset on Windows
-    // while the socket is still open. A few of those are ignored; a peer that
-    // is actually gone keeps failing and the connection still ends.
-    let mut reset_streak = 0u8;
-
-    'connection: while !shutdown.load(Ordering::Acquire) {
-        if kicked.try_recv().is_ok() {
+    while !shutdown.load(Ordering::Acquire) {
+        if outgoing.messages.is_closed() {
             launcher_diagnostics::Event::new("connection.subscriber_dropped").emit();
             break;
         }
-        while let Ok(message) = outgoing_rx.try_recv() {
-            if write_json(&mut socket, &message).is_err() {
-                break 'connection;
+        let Some(event) = connection
+            .recv()
+            .context("launcher-daemon WebSocket failed")?
+        else {
+            break;
+        };
+        match event {
+            Event::Outgoing(mut message) => {
+                if message.chunk.is_some() {
+                    connection.send_queued(message.next_chunk()?)?;
+                    if message.chunk.is_some() {
+                        connection.continue_after_read(message);
+                    }
+                } else {
+                    connection.send_queued(message.text.clone())?;
+                }
             }
-        }
-        match socket.read() {
-            Ok(Message::Text(text)) => match serde_json::from_str(text.as_ref()) {
+            Event::Incoming(text) => match serde_json::from_str(text.as_ref()) {
+                incoming
+                    if transfer.is_some()
+                        && !matches!(&incoming,
+                            Ok(ClientMessage::Request(r)) if !r.request_id.is_nil() && transfer_command(&r.command)
+                        ) =>
+                {
+                    connection.send_text(serde_json::to_string(&ServerMessage::Rejected {
+                        message: "expected attachment request".into(),
+                    })?)?;
+                    connection.close();
+                    break;
+                }
                 Ok(ClientMessage::Request(request)) => {
-                    reset_streak = 0;
-                    dispatcher.dispatch(request, outgoing.clone(), subscriber_id);
+                    if let Err(message) =
+                        dispatcher.dispatch(request, outgoing.clone(), source_id, text.len())
+                    {
+                        connection.send_text(serde_json::to_string(&ServerMessage::Rejected {
+                            message: message.into(),
+                        })?)?;
+                        connection.close();
+                        break;
+                    }
                 }
                 Ok(ClientMessage::Shutdown) => {
                     if options.allow_shutdown && web_login.is_none() {
-                        write_json(&mut socket, &ServerMessage::ShuttingDown)?;
                         shutdown.store(true, Ordering::Release);
+                        connection
+                            .send_text(serde_json::to_string(&ServerMessage::ShuttingDown)?)?;
                         break;
                     }
-                    write_json(
-                        &mut socket,
-                        &ServerMessage::Rejected {
-                            message: "daemon shutdown is managed by its service owner".into(),
-                        },
-                    )?;
+                    connection.send_text(serde_json::to_string(&ServerMessage::Rejected {
+                        message: "daemon shutdown is managed by its service owner".into(),
+                    })?)?;
                 }
-                Ok(ClientMessage::Hello { .. }) => {}
+                Ok(ClientMessage::Hello { .. } | ClientMessage::ResumePage { .. }) => {}
                 Err(error) => {
                     launcher_diagnostics::Event::new("connection.invalid_message").emit();
                     eprintln!("launcher-daemon ignored invalid message: {error}");
                 }
             },
-            Ok(Message::Close(_)) => break,
-            Ok(Message::Ping(_)) => {
-                reset_streak = 0;
-                let _ = socket.flush();
-            }
-            Ok(_) => {}
-            Err(tungstenite::Error::Io(error)) if retryable_io(&error) => {}
-            Err(tungstenite::Error::Io(error)) if transient_connection_reset(&error) => {
-                reset_streak = reset_streak.saturating_add(1);
-                if reset_streak >= 4 {
-                    return Err(tungstenite::Error::Io(error))
-                        .context("launcher-daemon WebSocket failed");
-                }
-                std::thread::sleep(SOCKET_POLL_INTERVAL);
-            }
-            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => break,
-            Err(error) => return Err(error).context("launcher-daemon WebSocket failed"),
         }
     }
-    hub.unsubscribe(subscriber_id);
     Ok(())
 }
 
@@ -948,11 +1243,33 @@ fn token_matches(expected: &str, candidate: &str) -> bool {
     expected.as_bytes().ct_eq(candidate.as_bytes()).into()
 }
 
+fn transfer_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::StoreBlob { .. }
+            | Command::ImportAttachment { .. }
+            | Command::ReadBlob { .. }
+            | Command::ReadAttachment { .. }
+    )
+}
+
+// A transfer socket never receives a cached response to an unrelated
+// command, even on overload. A normal socket can still retry a transfer.
+type ResponseKey = (Uuid, Option<std::mem::Discriminant<Command>>);
+fn response_key(request: &Request) -> ResponseKey {
+    (
+        request.request_id,
+        transfer_command(&request.command).then(|| std::mem::discriminant(&request.command)),
+    )
+}
+
 fn command_targets_runtime(command: &Command) -> bool {
     matches!(
         command,
         Command::AttachSession
             | Command::Start { .. }
+            | Command::CommitSession { .. }
+            | Command::ResolveOperation { .. }
             | Command::Prompt { .. }
             | Command::Steer { .. }
             | Command::Goal { .. }
@@ -979,152 +1296,66 @@ fn command_targets_runtime(command: &Command) -> bool {
     )
 }
 
-fn run_runtime_mailbox(
-    session_id: Uuid,
-    mailbox_id: Uuid,
-    requests: Receiver<DispatchedRequest>,
-    mailbox_registry: Weak<Mutex<HashMap<Uuid, RuntimeMailbox>>>,
-    backend: Arc<dyn Backend>,
-    hub: Arc<Hub>,
-) {
-    let mut active_runtime_id = None;
-    let mut pending = None;
-    loop {
-        let dispatched = match pending.take() {
-            Some(request) => request,
-            None => match requests.recv() {
-                Ok(request) => request,
-                Err(_) => return,
-            },
-        };
-        let runtime_id = dispatched.request.runtime_id;
-        let starts_runtime = matches!(
-            &dispatched.request.command,
-            Command::Start { .. } | Command::OpenTerminal { .. }
-        );
-        let closes_runtime = matches!(
-            &dispatched.request.command,
-            Command::CloseSession
-                | Command::CloseTerminal
-                | Command::RemoveSession
-                | Command::RewindSessionToMessage { .. }
-        );
-        let force_closes_any_runtime = matches!(
-            &dispatched.request.command,
-            Command::RemoveSession | Command::RewindSessionToMessage { .. }
-        );
-        let skips_runtime_recovery = matches!(
-            &dispatched.request.command,
-            Command::ForkSessionFromResponse { .. } | Command::RenameSession { .. }
-        );
-        let handled = handle_request(
-            dispatched.request,
-            dispatched.outgoing,
-            dispatched.source_subscriber_id,
-            backend.clone(),
-            hub.clone(),
-        );
-
-        if handled.executed {
-            if starts_runtime {
-                active_runtime_id =
-                    matches!(&handled.outcome, ResponseOutcome::Ok { .. }).then_some(runtime_id);
-            } else if let ResponseOutcome::Ok {
-                payload:
-                    ResponsePayload::SessionRuntime {
-                        runtime_id: Some(attached_runtime_id),
-                        ..
-                    },
-            } = &handled.outcome
-            {
-                // A replacement mailbox can rediscover a provider runtime
-                // that survived its previous actor worker.
-                active_runtime_id = Some(*attached_runtime_id);
-            } else if closes_runtime {
-                if (force_closes_any_runtime || active_runtime_id == Some(runtime_id))
-                    && matches!(&handled.outcome, ResponseOutcome::Ok { .. })
-                {
-                    hub.end_runtime(session_id, (!force_closes_any_runtime).then_some(runtime_id));
-                    active_runtime_id = None;
-                }
-            } else if active_runtime_id.is_none()
-                && !skips_runtime_recovery
-                && !matches!(
-                    &handled.outcome,
-                    ResponseOutcome::Ok {
-                        payload: ResponsePayload::SessionRuntime { .. }
-                    }
-                )
-                && matches!(&handled.outcome, ResponseOutcome::Ok { .. })
-            {
-                // Recover the supervisor state if a previous mailbox worker
-                // exited unexpectedly while the backend runtime stayed alive.
-                active_runtime_id = Some(runtime_id);
-            }
-        }
-
-        if active_runtime_id.is_none() {
-            pending =
-                take_queued_request_or_retire(session_id, mailbox_id, &requests, &mailbox_registry);
-            if pending.is_none() {
-                return;
-            }
-        }
-    }
-}
-
-fn take_queued_request_or_retire(
-    session_id: Uuid,
-    mailbox_id: Uuid,
-    requests: &Receiver<DispatchedRequest>,
-    mailbox_registry: &Weak<Mutex<HashMap<Uuid, RuntimeMailbox>>>,
-) -> Option<DispatchedRequest> {
-    let Some(mailbox_registry) = mailbox_registry.upgrade() else {
-        return requests.try_recv().ok();
-    };
-    // Dispatchers send while holding this same lock. Therefore an empty
-    // receiver followed by removal is atomic with respect to a new command:
-    // it either joins this actor before retirement or creates its successor.
-    let mut mailboxes = mailbox_registry.lock();
-    match requests.try_recv() {
-        Ok(request) => Some(request),
-        Err(crossbeam_channel::TryRecvError::Empty) => {
-            if mailboxes
-                .get(&session_id)
-                .is_some_and(|mailbox| mailbox.id == mailbox_id)
-            {
-                mailboxes.remove(&session_id);
-            }
-            None
-        }
-        Err(crossbeam_channel::TryRecvError::Disconnected) => None,
-    }
-}
-
-struct HandledRequest {
-    outcome: ResponseOutcome,
-    executed: bool,
+enum HandledRequest {
+    Cached,
+    Failed,
+    Succeeded,
 }
 
 enum TaskCatalogAction {
     None,
     Load,
-    Save { projects: Vec<Project> },
+    Save {
+        projects: Vec<Project>,
+        compact_ack: bool,
+    },
     Changed,
+}
+
+// These operations compare request digests in durable storage. A memory
+// cache keyed by id alone must never bypass that comparison.
+fn durable_operation(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::CommitSession { .. }
+            | Command::ResolveOperation { .. }
+            | Command::Prompt { .. }
+            | Command::Cancel
+            | Command::Respond { .. }
+            | Command::RespondUserInput { .. }
+            | Command::Rollback { .. }
+            | Command::Fork { .. }
+            | Command::RewindSessionToMessage { .. }
+            | Command::ForkSessionFromResponse { .. }
+    )
 }
 
 fn handle_request(
     request: Request,
-    outgoing: Sender<ServerMessage>,
+    outgoing: Outbox,
     source_subscriber_id: u64,
     backend: Arc<dyn Backend>,
     hub: Arc<Hub>,
 ) -> HandledRequest {
     let request_id = request.request_id;
+    let key = response_key(&request);
     let notification = request_id.is_nil();
     let session_id = request.session_id;
     let runtime_id = request.runtime_id;
+    let cacheable = !durable_operation(&request.command)
+        && !matches!(
+            request.command,
+            Command::SessionHead | Command::ReviewOperations
+        );
+    let publishes_session = matches!(request.command, Command::CommitSession { .. });
     let task_catalog_action = task_catalog_action(&request.command);
+    // The hub owns the generation across idle mailbox retirement. Close only
+    // the addressed generation unless the operation invalidates the session.
+    let closes_runtime = match request.command {
+        Command::CloseSession | Command::CloseTerminal => Some(Some(runtime_id)),
+        Command::RemoveSession | Command::RewindSessionToMessage { .. } => Some(None),
+        _ => None,
+    };
     let updates_settings = matches!(&request.command, Command::UpdateSettings { .. });
     let provider_config_mutation = match &request.command {
         Command::UpsertProviderSkill { provider, .. }
@@ -1146,13 +1377,15 @@ fn handle_request(
         &request.command,
         Command::Start { .. } | Command::OpenTerminal { .. }
     );
-    let (outcome, executed) = if !notification && let Some(cached) = hub.cached_response(request_id)
+    let (mut outcome, executed) = if !notification
+        && cacheable
+        && let Some(cached) = hub.cached_response(key)
     {
         (cached, false)
     } else {
         if starts_runtime {
-            let provider_source = matches!(&request.command, Command::Start { .. })
-                .then_some(source_subscriber_id);
+            let provider_source =
+                matches!(&request.command, Command::Start { .. }).then_some(source_subscriber_id);
             hub.begin_runtime(session_id, runtime_id, provider_source);
         }
         let operation = request.command.operation_name();
@@ -1189,10 +1422,32 @@ fn handle_request(
                 | Command::CloseSession
         );
         let started = std::time::Instant::now();
-        let result = backend.handle(request, hub.event_sink(session_id, runtime_id));
+        // Reserve ownership before the driver can finish synchronously. Only
+        // the originating connection advances its queue. An unrelated observer
+        // must never strand an offline queue. Commands are serialized by session.
+        let previous_owner = matches!(request.command, Command::Prompt { .. }).then(|| {
+            hub.state
+                .lock()
+                .prompt_owners
+                .insert(session_id, (runtime_id, source_subscriber_id))
+        });
+        let mut sink = hub.event_sink(session_id, runtime_id);
+        sink.observed = Arc::downgrade(&outgoing.observed);
+        let result = backend.handle(request, sink);
+        if result.is_err()
+            && let Some(previous) = previous_owner
+        {
+            let mut state = hub.state.lock();
+            if let Some(owner) = previous {
+                state.prompt_owners.insert(session_id, owner);
+            } else {
+                state.prompt_owners.remove(&session_id);
+            }
+        }
         let elapsed = started.elapsed();
         launcher_diagnostics::request_handled();
-        if result.is_err() || starts_runtime || user_action || elapsed >= Duration::from_millis(250) {
+        if result.is_err() || starts_runtime || user_action || elapsed >= Duration::from_millis(250)
+        {
             let name = if result.is_err() {
                 "rpc.failed"
             } else if starts_runtime {
@@ -1226,15 +1481,17 @@ fn handle_request(
                 error: RpcError::from(error),
             },
         };
-        if !notification {
-            hub.cache_response(request_id, outcome.clone());
-        }
         (outcome, true)
     };
     if executed && starts_runtime && matches!(&outcome, ResponseOutcome::Error { .. }) {
         hub.end_runtime(session_id, Some(runtime_id));
     }
     if executed {
+        if let Some(generation) = closes_runtime
+            && matches!(outcome, ResponseOutcome::Ok { .. })
+        {
+            hub.end_runtime(session_id, generation);
+        }
         match (&task_catalog_action, &outcome) {
             (
                 TaskCatalogAction::Load,
@@ -1246,11 +1503,21 @@ fn handle_request(
                 },
             ) => hub.replace_task_catalog(projects, sessions),
             (
-                TaskCatalogAction::Save { projects },
+                TaskCatalogAction::Save {
+                    projects,
+                    compact_ack,
+                },
                 ResponseOutcome::Ok {
                     payload: ResponsePayload::TaskStateSaved { sessions },
                 },
-            ) => hub.task_state_saved(source_subscriber_id, projects, sessions),
+            ) => {
+                hub.task_state_saved(source_subscriber_id, projects, sessions);
+                if *compact_ack {
+                    outcome = ResponseOutcome::Ok {
+                        payload: ResponsePayload::Ack,
+                    };
+                }
+            }
             (
                 TaskCatalogAction::Changed,
                 ResponseOutcome::Ok {
@@ -1268,6 +1535,13 @@ fn handle_request(
             }
             _ => {}
         }
+        if publishes_session && matches!(outcome, ResponseOutcome::Ok { .. }) {
+            Hub::broadcast_task_state_changed(
+                &mut hub.state.lock(),
+                source_subscriber_id,
+                vec![session_id],
+            );
+        }
         if updates_settings && matches!(&outcome, ResponseOutcome::Ok { .. }) {
             hub.settings_changed(source_subscriber_id);
         }
@@ -1280,84 +1554,86 @@ fn handle_request(
             hub.composer_drafts_changed(source_subscriber_id);
         }
     }
+    let handled = match &outcome {
+        _ if !executed => HandledRequest::Cached,
+        ResponseOutcome::Error { .. } => HandledRequest::Failed,
+        ResponseOutcome::Ok { .. } => HandledRequest::Succeeded,
+    };
     if !notification {
-        let _ = outgoing.send(ServerMessage::Response {
-            request_id,
-            outcome: outcome.clone(),
-        });
+        if executed && cacheable {
+            // Save is a mutation. Cache the exact response negotiated by the
+            // caller, including full echoes for legacy and web clients.
+            hub.cache_response(key, &outcome);
+        }
+        enqueue_response(&outgoing, request_id, outcome);
     }
-    HandledRequest { outcome, executed }
+    handled
+}
+
+// One original allocation stays charged to the connection for the entire
+// response. Encode only one slice at a time, checking for control traffic
+// between slices even when the client's link is slow.
+const RESPONSE_CHUNK_BYTES: usize = 80 * 1024;
+impl QueuedFrame {
+    fn next_chunk(&mut self) -> serde_json::Result<String> {
+        let (request_id, index, offset) = self.chunk.take().expect("chunk cursor");
+        let end = self
+            .text
+            .floor_char_boundary((offset + RESPONSE_CHUNK_BYTES).min(self.text.len()));
+        let last = end == self.text.len();
+        let data = self.text[offset..end].to_owned();
+        if !last {
+            self.chunk = Some((request_id, index + 1, end));
+        }
+        serde_json::to_string(&ServerMessage::ResponseChunk {
+            request_id,
+            index,
+            last,
+            data,
+        })
+    }
+}
+
+fn enqueue_response(outgoing: &Outbox, request_id: Uuid, outcome: ResponseOutcome) {
+    let message = ServerMessage::Response {
+        request_id,
+        outcome,
+    };
+    match serde_json::to_string(&message) {
+        Ok(text)
+            if text.len() > MAX_QUEUED_BYTES_PER_SUBSCRIBER
+                || (!outgoing.chunks && text.len() > MAX_WIRE_MESSAGE_BYTES) =>
+        {
+            enqueue_response(outgoing, request_id, ResponseOutcome::Error { error:RpcError {
+                message:"response exceeds negotiated limit; recover with a compatible client or smaller selection".into()
+            }});
+        }
+        Ok(text) => {
+            let split = outgoing.chunks && text.len() > RESPONSE_CHUNK_BYTES;
+            outgoing.enqueue_frame(text.into(), split.then_some(request_id));
+        }
+        Err(_) => {
+            outgoing.messages.close();
+        }
+    }
 }
 
 fn task_catalog_action(command: &Command) -> TaskCatalogAction {
     match command {
         Command::LoadTaskState => TaskCatalogAction::Load,
-        Command::SaveTaskState { projects, .. } => TaskCatalogAction::Save {
+        Command::SaveTaskState {
+            projects,
+            compact_ack,
+            ..
+        } => TaskCatalogAction::Save {
             projects: projects.clone(),
+            compact_ack: *compact_ack == Some(true),
         },
         Command::RemoveSession
         | Command::ForkSessionFromResponse { .. }
         | Command::RewindSessionToMessage { .. } => TaskCatalogAction::Changed,
         _ => TaskCatalogAction::None,
     }
-}
-
-fn send_dispatch_error(
-    request_id: Uuid,
-    outgoing: Sender<ServerMessage>,
-    hub: &Arc<Hub>,
-    message: String,
-) {
-    if request_id.is_nil() {
-        return;
-    }
-    let outcome = hub
-        .cached_response(request_id)
-        .unwrap_or_else(|| ResponseOutcome::Error {
-            error: RpcError { message },
-        });
-    hub.cache_response(request_id, outcome.clone());
-    let _ = outgoing.send(ServerMessage::Response {
-        request_id,
-        outcome,
-    });
-}
-
-fn retryable_io(error: &io::Error) -> bool {
-    retryable_error(error)
-}
-
-fn transient_connection_reset(error: &io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        matches!(
-            error.kind(),
-            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = error;
-        false
-    }
-}
-
-fn retryable_error(error: &(dyn std::error::Error + 'static)) -> bool {
-    if let Some(error) = error.downcast_ref::<io::Error>() {
-        if matches!(
-            error.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-        ) {
-            return true;
-        }
-        #[cfg(unix)]
-        if error.raw_os_error() == Some(libc::EAGAIN)
-            || error.raw_os_error() == Some(libc::EWOULDBLOCK)
-        {
-            return true;
-        }
-    }
-    error.source().is_some_and(retryable_error)
 }
 
 fn read_client_message(socket: &mut WebSocket<TcpStream>) -> anyhow::Result<ClientMessage> {
@@ -1394,10 +1670,71 @@ mod tests {
     use crate::{DaemonSettings, WireDriverStartOptions};
     #[cfg(unix)]
     use base64::Engine as _;
-    use crossbeam_channel::{RecvTimeoutError, bounded};
+    use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
     use launcher_client::{DaemonClient, DaemonSupervisor};
     use serde_json::json;
     use std::path::PathBuf;
+
+    #[test]
+    fn utf8_chunks_keep_one_byte_reservation_and_preserve_order() {
+        let (mut outgoing, rx) = Outbox::bounded(1);
+        outgoing.chunks = true;
+        let id = Uuid::new_v4();
+        let text = format!("{}你好🚀", "a".repeat(RESPONSE_CHUNK_BYTES - 1));
+        assert!(outgoing.enqueue_frame(text.clone().into(), Some(id)));
+        let mut frame = rx.try_recv().unwrap();
+        let mut assembled = String::new();
+        for expected in 0..2 {
+            let ServerMessage::ResponseChunk {
+                request_id,
+                index,
+                last,
+                data,
+            } = serde_json::from_str(&frame.next_chunk().unwrap()).unwrap()
+            else {
+                panic!("expected chunk")
+            };
+            assert_eq!(request_id, id);
+            assert_eq!(index, expected);
+            assert_eq!(last, expected == 1);
+            assembled.push_str(&data);
+            assert_eq!(outgoing.bytes.load(Ordering::Relaxed), text.len());
+        }
+        assert_eq!(assembled, text);
+        drop(frame);
+        assert_eq!(outgoing.bytes.load(Ordering::Relaxed), 0);
+    }
+
+    struct TestMessages(smol::channel::Receiver<QueuedFrame>);
+
+    fn decode(frame: QueuedFrame) -> ServerMessage {
+        serde_json::from_str(&frame.text).unwrap()
+    }
+
+    fn test_outbox() -> (Outbox, TestMessages) {
+        let (tx, rx) = Outbox::bounded(128);
+        (tx, TestMessages(rx))
+    }
+
+    impl TestMessages {
+        fn recv_timeout(&self, timeout: Duration) -> Result<ServerMessage, ()> {
+            smol::block_on(smol::future::or(
+                async { self.0.recv().await.map(decode).map_err(|_| ()) },
+                async {
+                    smol::Timer::after(timeout).await;
+                    Err(())
+                },
+            ))
+        }
+
+        fn recv(&self) -> Result<ServerMessage, ()> {
+            self.recv_timeout(Duration::from_secs(1))
+        }
+
+        fn try_recv(&self) -> Result<ServerMessage, ()> {
+            self.0.try_recv().map(decode).map_err(|_| ())
+        }
+    }
 
     #[derive(Default)]
     struct TestBackend {
@@ -1536,6 +1873,12 @@ mod tests {
                     token: secret.into(),
                     client_id: Uuid::new_v4(),
                     resume_from: Vec::new(),
+                    resume_pages: None,
+                    probe_only: None,
+                    supports_resync: None,
+                    expected_instance_id: None,
+                    supports_chunks: None,
+                    transfer_only: None,
                 },
             )
             .unwrap();
@@ -1587,10 +1930,10 @@ mod tests {
     #[test]
     fn task_state_revisions_notify_other_clients_only() {
         let hub = Hub::default();
-        let (source_tx, source_rx) = unbounded();
-        let source_id = hub.subscribe(&[], Subscriber::new(source_tx).0);
-        let (observer_tx, observer_rx) = unbounded();
-        hub.subscribe(&[], Subscriber::new(observer_tx).0);
+        let (source_tx, source_rx) = test_outbox();
+        let (source_id, _) = hub.subscribe(&[], source_tx);
+        let (observer_tx, observer_rx) = test_outbox();
+        hub.subscribe(&[], observer_tx);
 
         hub.task_state_changed(source_id, Vec::new());
 
@@ -1604,10 +1947,10 @@ mod tests {
     #[test]
     fn hub_broadcasts_settings_and_quota_updates() {
         let hub = Hub::default();
-        let (source_tx, source_rx) = unbounded();
-        let source_id = hub.subscribe(&[], Subscriber::new(source_tx).0);
-        let (observer_tx, observer_rx) = unbounded();
-        hub.subscribe(&[], Subscriber::new(observer_tx).0);
+        let (source_tx, source_rx) = test_outbox();
+        let (source_id, _) = hub.subscribe(&[], source_tx);
+        let (observer_tx, observer_rx) = test_outbox();
+        hub.subscribe(&[], observer_tx);
 
         hub.settings_changed(source_id);
         assert!(source_rx.try_recv().is_err());
@@ -1644,15 +1987,15 @@ mod tests {
 
         let req_id = Uuid::new_v4();
         hub.cache_response(
-            req_id,
-            ResponseOutcome::Ok {
+            (req_id, None),
+            &ResponseOutcome::Ok {
                 payload: ResponsePayload::QuotaHistory {
                     samples: Vec::new(),
                     providers_with_data: None,
                 },
             },
         );
-        assert!(hub.cached_response(req_id).is_none());
+        assert!(hub.cached_response((req_id, None)).is_none());
     }
 
     #[test]
@@ -1696,6 +2039,7 @@ mod tests {
                     Uuid::nil(),
                     Uuid::nil(),
                     Command::SaveTaskState {
+                        compact_ack: None,
                         projects: Vec::new(),
                         live_session_ids: vec![session_id],
                         sessions: vec![session],
@@ -1723,26 +2067,27 @@ mod tests {
         // catalog. They must not trigger a list reload for every stream save.
         let mut checkpoint = sessions[0].clone();
         checkpoint.updated_at = checkpoint.updated_at.saturating_add(1);
-        source
+        let receipt = source
             .request(
                 Uuid::nil(),
                 Uuid::nil(),
                 Command::SaveTaskState {
+                    compact_ack: Some(true),
                     projects: Vec::new(),
                     live_session_ids: vec![session_id],
                     sessions: vec![checkpoint],
                 },
             )
             .unwrap();
+        assert!(matches!(receipt, ResponsePayload::Ack));
         assert!(
             observer_revisions
                 .recv_timeout(Duration::from_millis(100))
                 .is_err()
         );
 
-        // Desktop persistence uses fire-and-forget notifications, while Web
-        // uses requests. Both directions must wake the other application's
-        // catalog without echoing back to the source connection.
+        // Older desktop clients use fire-and-forget notifications. They must
+        // wake the other application without echoing back to the source.
         let second = AgentSession::new(Uuid::new_v4(), ProviderKind::Claude);
         let second_id = second.id;
         observer
@@ -1750,6 +2095,7 @@ mod tests {
                 Uuid::nil(),
                 Uuid::nil(),
                 Command::SaveTaskState {
+                    compact_ack: None,
                     projects: Vec::new(),
                     live_session_ids: vec![session_id, second_id],
                     sessions: vec![second],
@@ -1878,6 +2224,7 @@ mod tests {
                 Uuid::nil(),
                 Uuid::nil(),
                 Command::SaveTaskState {
+                    compact_ack: None,
                     projects: vec![project.clone()],
                     live_session_ids: vec![session.id],
                     sessions: vec![session.clone()],
@@ -1892,6 +2239,7 @@ mod tests {
                 Uuid::nil(),
                 Uuid::nil(),
                 Command::SaveTaskState {
+                    compact_ack: None,
                     projects: vec![project],
                     live_session_ids: vec![session.id],
                     sessions: vec![session],
@@ -1913,6 +2261,306 @@ mod tests {
         stale_client.shutdown();
         server.join().unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn external_stop_releases_idle_clients_and_incomplete_handshakes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = stop.clone();
+        let (finished, done) = bounded(1);
+        let server = std::thread::spawn(move || {
+            let result = serve(
+                listener,
+                "test-token".into(),
+                Arc::new(TestBackend::default()),
+                shutdown,
+                ServerOptions::default(),
+            );
+            finished.send(result).unwrap();
+        });
+        let clients = [(); 2].map(|_| {
+            let client = DaemonClient::connect(&address, "test-token".into()).unwrap();
+            let events = client.subscribe_task_state();
+            client
+                .request(Uuid::nil(), Uuid::nil(), Command::GetSettings)
+                .unwrap();
+            (client, events)
+        });
+        // Hold another connection open between HTTP upgrade and ClientHello.
+        let timeout = Duration::from_secs(2);
+        let stream = TcpStream::connect(&address).unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        let (mut unauthenticated, _) =
+            tungstenite::client(format!("ws://{address}/v1"), stream).unwrap();
+        stop.store(true, Ordering::Release);
+        done.recv_timeout(timeout).unwrap().unwrap();
+        server.join().unwrap();
+        for (client, events) in clients {
+            assert_eq!(
+                events.recv_timeout(timeout),
+                Err(RecvTimeoutError::Disconnected)
+            );
+            assert!(client.is_disconnected());
+        }
+        let error = unauthenticated.read().unwrap_err();
+        assert!(!matches!(error, tungstenite::Error::Io(ref e)
+            if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)));
+    }
+
+    #[test]
+    fn abrupt_disconnect_unregisters_without_waiting_for_another_event() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let hub = Arc::new(Hub::default());
+        let server_hub = hub.clone();
+        let server = std::thread::spawn(move || {
+            let dispatcher = Arc::new(
+                RequestDispatcher::new(Arc::new(TestBackend::default()), server_hub.clone())
+                    .unwrap(),
+            );
+            let (tcp, _) = listener.accept().unwrap();
+            handle_connection(
+                tcp.try_clone().unwrap(),
+                Arc::new(tcp),
+                "test-token",
+                dispatcher,
+                server_hub,
+                Arc::new(AtomicBool::new(false)),
+                &ServerOptions::default(),
+            )
+        });
+        let (mut ws, _) = tungstenite::connect(format!("ws://{address}/v1")).unwrap();
+        write_json(
+            &mut ws,
+            &ClientMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                token: "test-token".into(),
+                client_id: Uuid::new_v4(),
+                resume_from: vec![],
+                resume_pages: None,
+                probe_only: None,
+                supports_resync: None,
+                expected_instance_id: None,
+                supports_chunks: None,
+                transfer_only: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(ws.read(), Ok(Message::Text(_))));
+        ws.send(Message::Ping(vec![1].into())).unwrap();
+        assert!(matches!(ws.read(), Ok(Message::Pong(_))));
+        assert_eq!(hub.state.lock().subscribers.len(), 1);
+        drop(ws); // No WebSocket close frame.
+        assert!(server.join().unwrap().is_err());
+        assert!(hub.state.lock().subscribers.is_empty());
+    }
+
+    #[test]
+    fn dedicated_transfers_authenticate_skip_replay_and_participate_in_drain() {
+        use launcher_protocol::attachments::AttachmentUpload;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let hub = Arc::new(Hub::default());
+        let dispatcher = Arc::new(
+            RequestDispatcher::new(Arc::new(TestBackend::default()), hub.clone()).unwrap(),
+        );
+        let stopped = Arc::new(AtomicBool::new(false));
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        hub.begin_runtime(session_id, runtime_id, None);
+        let emit = || {
+            hub.emit(
+                session_id,
+                runtime_id,
+                WireDriverEvent::new("textDelta", json!("private")),
+                true,
+            )
+            .unwrap()
+        };
+        emit();
+        let read = |socket: &mut WebSocket<TcpStream>| {
+            serde_json::from_str::<ServerMessage>(socket.read().unwrap().to_text().unwrap())
+                .unwrap()
+        };
+        let open = |token: &str| {
+            let listener = listener.try_clone().unwrap();
+            let hub = hub.clone();
+            let dispatcher = dispatcher.clone();
+            let stopped = stopped.clone();
+            let server = std::thread::spawn(move || {
+                let (tcp, _) = listener.accept().unwrap();
+                handle_connection(
+                    tcp.try_clone().unwrap(),
+                    Arc::new(tcp),
+                    "test-token",
+                    dispatcher,
+                    hub,
+                    stopped,
+                    &ServerOptions {
+                        allow_shutdown: true,
+                        ..Default::default()
+                    },
+                )
+            });
+            let tcp = TcpStream::connect(address).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let (mut socket, _) = tungstenite::client(format!("ws://{address}/v1"), tcp).unwrap();
+            write_json(
+                &mut socket,
+                &json!({
+                    "type":"hello","token":token,"clientId":Uuid::new_v4(),
+                    "protocolVersion":PROTOCOL_VERSION,"transferOnly":true,
+                }),
+            )
+            .unwrap();
+            let hello = read(&mut socket);
+            (server, socket, hello)
+        };
+        let (bad, _, reply) = open("wrong-token");
+        assert!(matches!(reply, ServerMessage::Rejected { .. }));
+        bad.join().unwrap().unwrap();
+        assert!(dispatcher.maintenance("inspect").unwrap().is_empty());
+        let (server, mut socket, hello) = open("test-token");
+        assert!(
+            matches!(hello, ServerMessage::Hello{ capabilities:Some(c),.. }
+            if c.iter().any(|name| name == "dedicatedTransfers"))
+        );
+        assert!(hub.state.lock().subscribers.is_empty());
+        assert_eq!(
+            dispatcher.maintenance("drain").unwrap(),
+            ["connectedClient:1"]
+        );
+        emit();
+        let request_id = Uuid::new_v4();
+        // Reusing an ordinary RPC's id must not return its unrelated data.
+        hub.cache_response(
+            (request_id, None),
+            &ResponseOutcome::Ok {
+                payload: ResponsePayload::Cursor {
+                    cursor: Some(json!("private")),
+                },
+            },
+        );
+        for command in [
+            Command::ReadBlob {
+                reference: "blob".into(),
+            },
+            Command::StoreBlob {
+                mime_type: "text/plain".into(),
+                bytes: vec![1],
+            },
+            Command::ReadAttachment {
+                reference: "attachment".into(),
+                path: "fixture".into(),
+            },
+            Command::ImportAttachment {
+                name: "fixture".into(),
+                upload: AttachmentUpload::File {
+                    data_base64: "AQ==".into(),
+                },
+            },
+        ] {
+            write_json(
+                &mut socket,
+                &ClientMessage::Request(Request {
+                    request_id,
+                    session_id,
+                    runtime_id,
+                    command,
+                }),
+            )
+            .unwrap();
+            assert!(matches!(read(&mut socket),ServerMessage::Response{
+                request_id:id, outcome: ResponseOutcome::Ok{payload:ResponsePayload::Ack}
+            } if id==request_id));
+        }
+        write_json(
+            &mut socket,
+            &ClientMessage::Request(Request {
+                request_id: Uuid::new_v4(),
+                session_id,
+                runtime_id,
+                command: Command::GetSettings,
+            }),
+        )
+        .unwrap();
+        assert!(matches!(read(&mut socket), ServerMessage::Rejected { .. }));
+        drop(socket);
+        server.join().unwrap().unwrap();
+        let (server, mut socket, _) = open("test-token");
+        write_json(&mut socket, &ClientMessage::Shutdown).unwrap();
+        assert!(matches!(read(&mut socket), ServerMessage::Rejected { .. }));
+        drop(socket);
+        server.join().unwrap().unwrap();
+        assert!(!stopped.load(Ordering::Acquire));
+        assert!(dispatcher.maintenance("drain").unwrap().is_empty());
+        let (server, _, reply) = open("test-token");
+        assert!(matches!(reply, ServerMessage::Rejected { .. }));
+        server.join().unwrap().unwrap();
+        dispatcher.maintenance("resume").unwrap();
+        let slots: Vec<_> = (0..MAX_CONNECTIONS / 4)
+            .map(|_| dispatcher.transfer().unwrap())
+            .collect();
+        assert!(dispatcher.transfer().is_err());
+        drop(slots);
+        assert!(dispatcher.maintenance("inspect").unwrap().is_empty());
+    }
+
+    #[test]
+    fn authenticated_probe_reports_the_running_executable_and_epoch() {
+        use launcher_client::ProbeError;
+        use launcher_protocol::{DaemonIdentity, InstallationKind};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = stop.clone();
+        let server = std::thread::spawn(move || {
+            serve(
+                listener,
+                "test-token".into(),
+                Arc::new(TestBackend::default()),
+                done,
+                ServerOptions {
+                    identity: Some(DaemonIdentity {
+                        instance_id: None,
+                        release_version: "1.2.3".into(),
+                        build_id: Some("build-abc".into()),
+                        installation_kind: InstallationKind::Standalone,
+                    }),
+                    ..ServerOptions::default()
+                },
+            )
+            .unwrap();
+        });
+        let probe = |token| DaemonClient::probe(&address, token, Duration::from_secs(3));
+        assert_eq!(probe("bad-token"), Err(ProbeError::Authentication));
+        let info = probe("test-token").unwrap();
+        assert_eq!(info.protocol_version, 9);
+        assert_eq!(info.daemon_version, "1.2.3");
+        assert_eq!(info.release_version.as_deref(), Some("1.2.3"));
+        assert_eq!(info.build_id.as_deref(), Some("build-abc"));
+        assert_eq!(info.installation_kind, Some(InstallationKind::Standalone));
+        assert_eq!(
+            info.capabilities,
+            [
+                "daemonInfo",
+                "compactTaskAck",
+                "pagedResume",
+                "sessionHeads",
+                "resyncRequired",
+                "responseChunks",
+                "operationReview",
+                "dedicatedTransfers"
+            ]
+        );
+        assert!(info.epoch.is_some());
+        let client = DaemonClient::connect(&address, "test-token".into()).unwrap();
+        assert_eq!(client.daemon_info(), &info);
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
     }
 
     #[test]
@@ -2360,7 +3008,7 @@ mod tests {
 
     #[test]
     fn nil_request_ids_execute_without_responses_or_cache_entries() {
-        let (outgoing, responses) = unbounded();
+        let (outgoing, responses) = test_outbox();
         let hub = Arc::new(Hub::default());
         let handled = handle_request(
             Request {
@@ -2375,10 +3023,9 @@ mod tests {
             hub.clone(),
         );
 
-        assert!(handled.executed);
-        assert!(matches!(handled.outcome, ResponseOutcome::Ok { .. }));
+        assert!(matches!(handled, HandledRequest::Succeeded));
         assert!(responses.try_recv().is_err());
-        assert!(hub.cached_response(Uuid::nil()).is_none());
+        assert!(hub.cached_response((Uuid::nil(), None)).is_none());
     }
 
     #[test]
@@ -2448,8 +3095,8 @@ mod tests {
         )
         .unwrap();
         let hub = Arc::new(Hub::default());
-        let (tx, rx) = unbounded();
-        hub.subscribe(&[], Subscriber::new(tx).0);
+        let (tx, rx) = test_outbox();
+        hub.subscribe(&[], tx);
         let session_id = Uuid::new_v4();
         let request = |runtime_id, command| {
             backend
@@ -2507,8 +3154,8 @@ mod tests {
         let session_id = Uuid::new_v4();
         let old_runtime_id = Uuid::new_v4();
         let new_runtime_id = Uuid::new_v4();
-        let (outgoing, events) = unbounded();
-        hub.subscribe(&[], Subscriber::new(outgoing).0);
+        let (outgoing, events) = test_outbox();
+        hub.subscribe(&[], outgoing);
 
         hub.begin_runtime(session_id, old_runtime_id, Some(1));
         let old_sink = hub.event_sink(session_id, old_runtime_id);
@@ -2520,12 +3167,12 @@ mod tests {
             ServerMessage::Event(event) if event.runtime_id == old_runtime_id
         ));
 
-        let (source_tx, source_events) = unbounded();
-        let source = hub.subscribe(&[], Subscriber::new(source_tx).0);
+        let (source_tx, source_events) = test_outbox();
+        let (source, mut replay) = hub.subscribe(&[], source_tx);
         // Drain the source's replay before checking the replacement broadcast.
         assert!(matches!(
-            source_events.try_recv(),
-            Ok(ServerMessage::Event(_))
+            decode(replay.pop_front().unwrap()),
+            ServerMessage::Event(_)
         ));
         hub.begin_runtime(session_id, new_runtime_id, Some(source));
         assert!(matches!(
@@ -2560,22 +3207,98 @@ mod tests {
             .send(WireDriverEvent::new("new-daemon", serde_json::Value::Null))
             .unwrap();
 
-        let (outgoing, events) = unbounded();
-        hub.subscribe(
+        let (outgoing, _events) = test_outbox();
+        let (_, mut replay) = hub.subscribe(
             &[ReplayCursor {
                 session_id,
                 runtime_id,
                 epoch: Uuid::nil(),
                 sequence: u64::MAX,
             }],
-            Subscriber::new(outgoing).0,
+            outgoing,
         );
 
-        let ServerMessage::Event(event) = events.recv().unwrap() else {
+        let ServerMessage::Event(event) = decode(replay.pop_front().unwrap()) else {
             panic!("expected the new daemon event to replay");
         };
         assert_eq!(event.epoch, hub.epoch);
         assert_eq!(event.sequence, 1);
+    }
+
+    #[test]
+    fn replay_gap_invalidates_only_stale_clients_and_preserves_the_live_queue() {
+        let hub = Arc::new(Hub::default());
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        hub.begin_runtime(session_id, runtime_id, None);
+        let sink = hub.event_sink(session_id, runtime_id);
+        for _ in 0..=MAX_REPLAY_EVENTS_PER_RUNTIME {
+            sink.send(WireDriverEvent::new("textDelta", json!("x")))
+                .unwrap();
+        }
+        let (stale, live) = Outbox::bounded(1);
+        let (_, mut replay) = hub.subscribe(&[], stale);
+        assert_eq!(replay.len(), MAX_REPLAY_EVENTS_PER_RUNTIME + 1);
+        assert!(
+            matches!(decode(replay.pop_front().unwrap()), ServerMessage::Event(e) if e.sequence == 2)
+        );
+        assert!(matches!(
+            decode(replay.pop_back().unwrap()),
+            ServerMessage::TaskStateChanged { session_ids, .. } if session_ids == [session_id]
+        ));
+        let (current, _) = test_outbox();
+        let (_, complete) = hub.subscribe(
+            &[ReplayCursor {
+                session_id,
+                runtime_id,
+                epoch: hub.epoch,
+                sequence: 1,
+            }],
+            current,
+        );
+        assert_eq!(complete.len(), MAX_REPLAY_EVENTS_PER_RUNTIME);
+        assert!(live.is_empty());
+        sink.send(WireDriverEvent::new("textDelta", json!("y")))
+            .unwrap();
+        assert!(
+            matches!(decode(live.try_recv().unwrap()), ServerMessage::Event(e)
+            if e.sequence == MAX_REPLAY_EVENTS_PER_RUNTIME as u64 + 2)
+        );
+        hub.end_runtime(session_id, Some(runtime_id));
+        assert_eq!(hub.state.lock().journal.bytes, 0);
+    }
+
+    #[test]
+    fn journal_byte_limits_evict_oldest_data_within_and_across_runtimes() {
+        let mut journal = ReplayJournal::default();
+        let text: Utf8Bytes = "x".repeat(1024 * 1024).into();
+        let first = (Uuid::new_v4(), Uuid::new_v4());
+        for sequence in 1..=10 {
+            journal.push(first, sequence, text.clone());
+        }
+        assert!(journal.bytes <= MAX_REPLAY_BYTES_PER_RUNTIME);
+        assert!(journal.runtimes[&first].evicted_through > 0);
+        for _ in 0..MAX_REPLAY_BYTES / text.len() {
+            journal.push((Uuid::new_v4(), Uuid::new_v4()), 1, text.clone());
+        }
+        assert!(journal.bytes <= MAX_REPLAY_BYTES);
+        assert_eq!(journal.runtimes[&first].evicted_through, 10);
+        assert!(journal.runtimes[&first].entries.is_empty());
+    }
+
+    #[test]
+    fn live_queue_byte_limit_applies_before_message_limit_and_releases_on_drop() {
+        let (outgoing, events) = Outbox::bounded(128);
+        let text: Utf8Bytes = "x".repeat(1024 * 1024).into();
+        for _ in 0..MAX_QUEUED_BYTES_PER_SUBSCRIBER / text.len() {
+            assert!(outgoing.enqueue(text.clone()));
+        }
+        assert!(!outgoing.enqueue(text));
+        assert!(events.is_closed());
+        while let Ok(frame) = events.try_recv() {
+            drop(frame);
+        }
+        assert_eq!(outgoing.bytes.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -2584,9 +3307,9 @@ mod tests {
         let session_id = Uuid::new_v4();
         let runtime_id = Uuid::new_v4();
         // Capacity one and no drainer: the second queued message overflows.
-        let (outgoing, events) = bounded(1);
-        let (subscriber, kicked) = Subscriber::new(outgoing);
-        hub.subscribe(&[], subscriber);
+        let (outgoing, events) = Outbox::bounded(1);
+        let events = TestMessages(events);
+        hub.subscribe(&[], outgoing);
         hub.begin_runtime(session_id, runtime_id, None);
         let sink = hub.event_sink(session_id, runtime_id);
 
@@ -2596,7 +3319,8 @@ mod tests {
         // is dropped from the hub and its connection is told to close.
         sink.send(WireDriverEvent::new("two", serde_json::Value::Null))
             .unwrap();
-        assert!(kicked.try_recv().is_ok());
+        assert!(events.0.is_closed());
+        assert!(hub.state.lock().subscribers.is_empty());
 
         assert!(matches!(
             events.try_recv(),
@@ -2606,6 +3330,56 @@ mod tests {
         sink.send(WireDriverEvent::new("three", serde_json::Value::Null))
             .unwrap();
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn read_snapshots_bypass_the_cache_but_both_save_receipts_are_idempotent() {
+        let hub = Arc::new(Hub::default());
+        let backend = Arc::new(TaskStateBackend::default());
+        for payload in [
+            ResponsePayload::TaskState {
+                projects: Vec::new(),
+                sessions: Vec::new(),
+                default_cwd: PathBuf::new(),
+                projectless_root: None,
+            },
+            ResponsePayload::Session { session: None },
+        ] {
+            let id = Uuid::new_v4();
+            hub.cache_response((id, None), &ResponseOutcome::Ok { payload });
+            assert!(hub.cached_response((id, None)).is_none());
+        }
+        for compact_ack in [None, Some(true)] {
+            let (outgoing, responses) = test_outbox();
+            let request_id = Uuid::new_v4();
+            for replay in [false, true] {
+                let request = Request {
+                    request_id,
+                    session_id: Uuid::nil(),
+                    runtime_id: Uuid::nil(),
+                    command: Command::SaveTaskState {
+                        projects: Vec::new(),
+                        live_session_ids: Vec::new(),
+                        sessions: Vec::new(),
+                        compact_ack,
+                    },
+                };
+                let handled =
+                    handle_request(request, outgoing.clone(), 0, backend.clone(), hub.clone());
+                assert_eq!(matches!(handled, HandledRequest::Cached), replay);
+                let ServerMessage::Response {
+                    outcome: ResponseOutcome::Ok { payload },
+                    ..
+                } = responses.recv().unwrap()
+                else {
+                    panic!("expected a successful save");
+                };
+                match compact_ack {
+                    Some(true) => assert!(matches!(payload, ResponsePayload::Ack)),
+                    _ => assert!(matches!(payload, ResponsePayload::TaskStateSaved { .. })),
+                }
+            }
+        }
     }
 
     #[test]
@@ -2619,21 +3393,21 @@ mod tests {
                 )),
             },
         };
-        hub.cache_response(oversized_id, oversized);
+        hub.cache_response((oversized_id, None), &oversized);
         // A single outcome larger than the whole byte budget is never
         // retained; retrying the request runs it again instead of pinning a
         // >64 MB payload in daemon memory.
-        assert!(hub.cached_response(oversized_id).is_none());
+        assert!(hub.cached_response((oversized_id, None)).is_none());
 
         let kept_id = Uuid::new_v4();
         hub.cache_response(
-            kept_id,
-            ResponseOutcome::Ok {
+            (kept_id, None),
+            &ResponseOutcome::Ok {
                 payload: ResponsePayload::Ack,
             },
         );
-        assert!(hub.cached_response(kept_id).is_some());
-        assert!(hub.cached_response(oversized_id).is_none());
+        assert!(hub.cached_response((kept_id, None)).is_some());
+        assert!(hub.cached_response((oversized_id, None)).is_none());
     }
 
     struct BlockingProbeBackend {
@@ -2652,60 +3426,71 @@ mod tests {
     }
 
     #[test]
-    fn slow_background_command_does_not_block_session_hydration() {
-        let (outgoing, response_rx) = unbounded();
-        let (probe_started, probe_started_rx) = bounded(1);
-        let (release_probe, release_probe_rx) = bounded(1);
-        let backend: Arc<dyn Backend> = Arc::new(BlockingProbeBackend {
-            probe_started,
-            release_probe: release_probe_rx,
-        });
-        let hub = Arc::new(Hub::default());
-        let dispatcher = RequestDispatcher::new(backend, hub);
+    fn idle_workers_do_not_retain_the_backend() {
+        let backend = Arc::new(TestBackend::default());
+        let weak = Arc::downgrade(&backend);
+        let dispatcher = RequestDispatcher::new(backend, Arc::new(Hub::default())).unwrap();
+        drop(dispatcher);
+        assert!(weak.upgrade().is_none());
+    }
 
-        let probe_id = Uuid::new_v4();
-        dispatcher.dispatch(
-            Request {
-                request_id: probe_id,
-                session_id: Uuid::nil(),
-                runtime_id: Uuid::nil(),
-                command: Command::ProbeProvider {
-                    provider: crate::model::ProviderKind::Codex,
-                    binary_override: None,
-                    discover_models: false,
-                    probe_version: false,
+    #[test]
+    fn saturated_probes_do_not_block_settings_or_session_hydration() {
+        let (outgoing, responses) = test_outbox();
+        let (probe_started, started) = unbounded();
+        let (release, release_probe) = unbounded();
+        let dispatcher = RequestDispatcher::new(
+            Arc::new(BlockingProbeBackend {
+                probe_started,
+                release_probe,
+            }),
+            Arc::new(Hub::default()),
+        )
+        .unwrap();
+        let dispatch = |request_id, command, bytes| {
+            dispatcher.dispatch(
+                Request {
+                    request_id,
+                    session_id: Uuid::nil(),
+                    runtime_id: Uuid::nil(),
+                    command,
                 },
+                outgoing.clone(),
+                0,
+                bytes,
+            )
+        };
+        let probe = || Command::ProbeProvider {
+            provider: ProviderKind::Codex,
+            binary_override: None,
+            discover_models: false,
+            probe_version: false,
+        };
+        for _ in 0..dispatch::BACKGROUND_WORKERS {
+            dispatch(Uuid::new_v4(), probe(), 20 * 1024 * 1024).unwrap();
+            started.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        // The bytes of running jobs remain charged, even with an empty queue.
+        let overflow = Uuid::new_v4();
+        dispatch(overflow, probe(), 8 * 1024 * 1024).unwrap();
+        assert!(matches!(responses.recv().unwrap(),
+            ServerMessage::Response { request_id, outcome: ResponseOutcome::Error { .. } } if request_id == overflow));
+        assert!(dispatch(Uuid::nil(), probe(), 8 * 1024 * 1024).is_err());
+        for command in [
+            Command::GetSettings,
+            Command::HydrateSession {
+                session_id: Uuid::new_v4(),
             },
-            outgoing.clone(),
-            0,
-        );
-        probe_started_rx
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap();
-
-        let hydration_id = Uuid::new_v4();
-        dispatcher.dispatch(
-            Request {
-                request_id: hydration_id,
-                session_id: Uuid::nil(),
-                runtime_id: Uuid::nil(),
-                command: Command::HydrateSession {
-                    session_id: Uuid::new_v4(),
-                },
-            },
-            outgoing,
-            0,
-        );
-        assert!(matches!(
-            response_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
-            ServerMessage::Response { request_id, .. } if request_id == hydration_id
-        ));
-
-        release_probe.send(()).unwrap();
-        assert!(matches!(
-            response_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
-            ServerMessage::Response { request_id, .. } if request_id == probe_id
-        ));
+        ] {
+            let id = Uuid::new_v4();
+            dispatch(id, command, 128).unwrap();
+            assert!(matches!(responses.recv().unwrap(),
+                ServerMessage::Response { request_id, outcome: ResponseOutcome::Ok { .. } } if request_id == id));
+        }
+        for _ in 0..dispatch::BACKGROUND_WORKERS {
+            release.send(()).unwrap();
+            responses.recv().unwrap();
+        }
     }
 
     struct RuntimeOrderingBackend {
@@ -2736,6 +3521,123 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_refuses_live_connections_then_excludes_new_work_until_resumed() {
+        let hub = Arc::new(Hub::default());
+        let dispatcher =
+            RequestDispatcher::new(Arc::new(TestBackend::default()), hub.clone()).unwrap();
+        let (messages, _rx) = test_outbox();
+        let (id, _) = dispatcher.subscribe(&[], messages.clone(), false).unwrap();
+        assert_eq!(
+            dispatcher.maintenance("drain").unwrap(),
+            ["connectedClient:1"]
+        );
+        drop(Subscription { id, hub: &hub });
+        assert!(dispatcher.maintenance("drain").unwrap().is_empty());
+        assert!(dispatcher.subscribe(&[], messages.clone(), true).is_err());
+        let request = Request {
+            request_id: Uuid::new_v4(),
+            session_id: Uuid::nil(),
+            runtime_id: Uuid::nil(),
+            command: Command::GetSettings,
+        };
+        assert!(
+            dispatcher
+                .dispatch(request, messages.clone(), id, 1)
+                .is_err()
+        );
+        dispatcher.maintenance("resume").unwrap();
+        assert!(dispatcher.subscribe(&[], messages, true).is_ok());
+    }
+
+    #[test]
+    fn stale_epoch_has_an_explicit_resync_even_when_the_journal_is_empty() {
+        let hub = Hub::default();
+        let (messages, _rx) = test_outbox();
+        let id = Uuid::new_v4();
+        let (_, replay) = hub.subscribe_with_recovery(
+            &[ReplayCursor {
+                session_id: id,
+                runtime_id: Uuid::new_v4(),
+                epoch: Uuid::new_v4(),
+                sequence: 42,
+            }],
+            messages,
+            true,
+        );
+        assert!(matches!(
+            serde_json::from_str::<ServerMessage>(&replay[0].text).unwrap(),
+            ServerMessage::ResyncRequired {session_ids} if session_ids==[id]
+        ));
+    }
+
+    #[test]
+    fn full_session_reserves_close_capacity_and_preserves_generation_order() {
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        let (handled, received) = unbounded();
+        let (release, release_start) = bounded(1);
+        let hub = Arc::new(Hub::default());
+        let dispatcher = RequestDispatcher::new(
+            Arc::new(RuntimeOrderingBackend {
+                blocked_session_id: session_id,
+                handled,
+                release_start,
+            }),
+            hub.clone(),
+        )
+        .unwrap();
+        let (outgoing, responses) = test_outbox();
+        let dispatch = |runtime_id, request_id, command| {
+            dispatcher.dispatch(
+                Request {
+                    session_id,
+                    runtime_id,
+                    request_id,
+                    command,
+                },
+                outgoing.clone(),
+                0,
+                128,
+            )
+        };
+        dispatch(
+            runtime_id,
+            Uuid::new_v4(),
+            Command::Start {
+                options: test_start_options(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (session_id, "start")
+        );
+        for _ in 0..dispatch::MAX_SESSION_WAITING {
+            dispatch(runtime_id, Uuid::nil(), Command::AttachSession).unwrap();
+        }
+        assert!(dispatch(runtime_id, Uuid::nil(), Command::AttachSession).is_err());
+        let overflow = Uuid::new_v4();
+        dispatch(runtime_id, overflow, Command::AttachSession).unwrap();
+        assert!(matches!(responses.recv().unwrap(),
+            ServerMessage::Response { request_id, outcome: ResponseOutcome::Error { .. } } if request_id == overflow));
+        let stale = Uuid::new_v4();
+        dispatch(Uuid::new_v4(), stale, Command::CloseSession).unwrap();
+        release.send(()).unwrap();
+        responses.recv().unwrap();
+        assert!(matches!(responses.recv().unwrap(),
+            ServerMessage::Response { request_id, outcome: ResponseOutcome::Ok { .. } } if request_id == stale));
+        assert_eq!(
+            hub.state.lock().active_runtimes.get(&session_id),
+            Some(&runtime_id)
+        );
+        let close = Uuid::new_v4();
+        dispatch(runtime_id, close, Command::CloseSession).unwrap();
+        assert!(matches!(responses.recv().unwrap(),
+            ServerMessage::Response { request_id, outcome: ResponseOutcome::Ok { .. } } if request_id == close));
+        assert!(!hub.state.lock().active_runtimes.contains_key(&session_id));
+    }
+
+    #[test]
     fn runtime_commands_are_ordered_per_session_without_blocking_other_sessions() {
         let blocked_session_id = Uuid::new_v4();
         let blocked_runtime_id = Uuid::new_v4();
@@ -2750,58 +3652,68 @@ mod tests {
                 release_start: release_start_rx,
             }),
             Arc::new(Hub::default()),
-        );
-        let (start_outgoing, start_responses) = unbounded();
-        let (second_client_outgoing, second_client_responses) = unbounded();
-        let (other_outgoing, other_responses) = unbounded();
+        )
+        .unwrap();
+        let (start_outgoing, start_responses) = test_outbox();
+        let (second_client_outgoing, second_client_responses) = test_outbox();
+        let (other_outgoing, other_responses) = test_outbox();
 
         let blocked_start_id = Uuid::new_v4();
-        dispatcher.dispatch(
-            Request {
-                request_id: blocked_start_id,
-                session_id: blocked_session_id,
-                runtime_id: blocked_runtime_id,
-                command: Command::Start {
-                    options: test_start_options(),
+        dispatcher
+            .dispatch(
+                Request {
+                    request_id: blocked_start_id,
+                    session_id: blocked_session_id,
+                    runtime_id: blocked_runtime_id,
+                    command: Command::Start {
+                        options: test_start_options(),
+                    },
                 },
-            },
-            start_outgoing,
-            0,
-        );
+                start_outgoing,
+                0,
+                1,
+            )
+            .unwrap();
         assert_eq!(
             handled_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             (blocked_session_id, "start")
         );
 
         let prompt_id = Uuid::new_v4();
-        dispatcher.dispatch(
-            Request {
-                request_id: prompt_id,
-                session_id: blocked_session_id,
-                runtime_id: blocked_runtime_id,
-                command: Command::Prompt {
-                    prompt: "after start".into(),
-                    turn_id: None,
-                    message_id: None,
+        dispatcher
+            .dispatch(
+                Request {
+                    request_id: prompt_id,
+                    session_id: blocked_session_id,
+                    runtime_id: blocked_runtime_id,
+                    command: Command::Prompt {
+                        prompt: "after start".into(),
+                        turn_id: None,
+                        message_id: None,
+                    },
                 },
-            },
-            second_client_outgoing,
-            0,
-        );
+                second_client_outgoing,
+                0,
+                1,
+            )
+            .unwrap();
 
         let other_start_id = Uuid::new_v4();
-        dispatcher.dispatch(
-            Request {
-                request_id: other_start_id,
-                session_id: other_session_id,
-                runtime_id: other_runtime_id,
-                command: Command::Start {
-                    options: test_start_options(),
+        dispatcher
+            .dispatch(
+                Request {
+                    request_id: other_start_id,
+                    session_id: other_session_id,
+                    runtime_id: other_runtime_id,
+                    command: Command::Start {
+                        options: test_start_options(),
+                    },
                 },
-            },
-            other_outgoing.clone(),
-            0,
-        );
+                other_outgoing.clone(),
+                0,
+                1,
+            )
+            .unwrap();
         assert_eq!(
             handled_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             (other_session_id, "start")
@@ -2833,27 +3745,33 @@ mod tests {
         ));
 
         let blocked_close_id = Uuid::new_v4();
-        dispatcher.dispatch(
-            Request {
-                request_id: blocked_close_id,
-                session_id: blocked_session_id,
-                runtime_id: blocked_runtime_id,
-                command: Command::CloseSession,
-            },
-            other_outgoing.clone(),
-            0,
-        );
+        dispatcher
+            .dispatch(
+                Request {
+                    request_id: blocked_close_id,
+                    session_id: blocked_session_id,
+                    runtime_id: blocked_runtime_id,
+                    command: Command::CloseSession,
+                },
+                other_outgoing.clone(),
+                0,
+                1,
+            )
+            .unwrap();
         let other_close_id = Uuid::new_v4();
-        dispatcher.dispatch(
-            Request {
-                request_id: other_close_id,
-                session_id: other_session_id,
-                runtime_id: other_runtime_id,
-                command: Command::CloseSession,
-            },
-            other_outgoing,
-            0,
-        );
+        dispatcher
+            .dispatch(
+                Request {
+                    request_id: other_close_id,
+                    session_id: other_session_id,
+                    runtime_id: other_runtime_id,
+                    command: Command::CloseSession,
+                },
+                other_outgoing,
+                0,
+                1,
+            )
+            .unwrap();
         let mut close_responses = [false; 2];
         for _ in 0..2 {
             let ServerMessage::Response { request_id, .. } = other_responses

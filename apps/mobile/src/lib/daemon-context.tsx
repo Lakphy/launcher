@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { LauncherClient, type WebSocketLike } from "@launcher/client";
+import { LauncherClient, loopbackHost, type WebSocketLike } from "@launcher/client";
 import * as Crypto from "expo-crypto";
 import {
   createContext,
@@ -17,7 +17,6 @@ import { hydratePersistentStorage } from "./composer-preferences-store";
 import { DaemonLink, type DaemonOutage } from "./daemon-link";
 import {
   normalizeDaemonProfile,
-  isPrivateDaemonAddress,
   type DaemonProfile,
   type DaemonProfileInput,
 } from "./daemon-profile";
@@ -123,10 +122,15 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
   const unsubscribeSettings = useRef<(() => void) | null>(null);
   const unsubscribeQuota = useRef<(() => void) | null>(null);
 
+  // A slow recency write must never overwrite a subsequently pinned ID or
+  // resurrect a removed profile. Keep snapshots in the order users saw them.
+  const pendingProfiles = useRef(Promise.resolve());
   const commitProfiles = useCallback(async (next: DaemonProfile[]) => {
     profilesRef.current = next;
     setProfiles(next);
-    await writeDaemonProfiles(next);
+    const write = pendingProfiles.current.catch(() => {}).then(() => writeDaemonProfiles(next));
+    pendingProfiles.current = write;
+    await write;
   }, []);
 
   const closeCurrentLink = useCallback((updateReactState = true) => {
@@ -141,6 +145,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
     const current = linkRef.current;
     linkRef.current = null;
     if (updateReactState) setClient(null);
+    current?.client.service.dispose();
     current?.close();
   }, []);
 
@@ -151,9 +156,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
       const updated = profilesRef.current.map((item) =>
         item.id === profileId ? { ...item, lastConnectedAt: connectedAt } : item,
       );
-      profilesRef.current = updated;
-      setProfiles(updated);
-      void writeDaemonProfiles(updated).catch(() => {
+      void commitProfiles(updated).catch(() => {
         // A recency metadata write must not turn a live connection into an error state.
       });
       if (connections > 1) {
@@ -167,7 +170,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
         });
       }
     },
-    [queryClient],
+    [commitProfiles, queryClient],
   );
 
   const activate = useCallback(
@@ -222,6 +225,19 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
       const next = new LauncherClient({
         address: profile.address,
         token,
+        instanceId: profile.instanceId,
+        onRecoveredSession: (session) => {
+          if (generation.current !== attempt) return;
+          const key = daemonKeys.session(profile.id, session.id);
+          void queryClient.cancelQueries({queryKey: key, exact: true}, {silent: true, revert: false});
+          queryClient.setQueryData(key, session);
+        },
+        onInstanceId: (instanceId) => {
+          if (generation.current !== attempt) return;
+          const updated = profilesRef.current.map((item) =>
+            item.id === profile.id && item.address === profile.address ? { ...item, instanceId } : item);
+          void commitProfiles(updated).catch(() => {});
+        },
         randomUUID: Crypto.randomUUID,
         webSocketFactory:
           Platform.OS === "web" ? undefined : createNativeDaemonSocket,
@@ -252,7 +268,15 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
           noteConnected(profile.id, snapshot.connections);
         }
       });
-      unsubscribeTaskState.current = next.subscribeTaskState(() => {
+      next.service.subscribe(() => {
+        if (generation.current !== attempt) return;
+        link.setActive(!next.service.snapshot().paused && inForeground(AppState.currentState));
+      });
+      unsubscribeTaskState.current = next.subscribeTaskState((_revision, sessionIds) => {
+        if (_revision !== 0 && sessionIds?.length) void queryClient.invalidateQueries({
+          queryKey: ["daemon", profile.id, "session"],
+          predicate: (query) => sessionIds.includes(String(query.queryKey[3])),
+        });
         void queryClient.invalidateQueries({
           queryKey: daemonKeys.taskState(profile.id),
         });
@@ -279,7 +303,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
         generation.current === attempt && linkRef.current === link && connected
       );
     },
-    [closeCurrentLink, noteConnected, queryClient],
+    [closeCurrentLink, commitProfiles, noteConnected, queryClient],
   );
 
   const reconnect = useCallback(async (): Promise<boolean> => {
@@ -287,6 +311,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
     if (!id) return false;
     const link = linkRef.current;
     if (!link) return activate(id);
+    if (link.client.service.snapshot().paused) return false;
     switch (link.state.phase) {
       case "connected":
         return true;
@@ -333,7 +358,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
   // returning to it triggers an immediate retry or a liveness probe.
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (state) => {
-      linkRef.current?.setActive(inForeground(state));
+      if (linkRef.current) linkRef.current.setActive(!linkRef.current.client.service.snapshot().paused && inForeground(state));
     });
     return () => subscription.remove();
   }, []);
@@ -363,10 +388,10 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
       );
       if (
         profile.address.startsWith("ws://") &&
-        !isPrivateDaemonAddress(profile.address)
+        !loopbackHost(new URL(profile.address).hostname)
       ) {
         throw new Error(
-          "Use wss:// for a daemon outside your local or private network",
+          "Use wss:// for a remote daemon",
         );
       }
       const duplicate = profilesRef.current.find(
@@ -375,22 +400,44 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
       if (duplicate)
         throw new Error(`${duplicate.name} already uses this daemon address`);
 
+      // A changed destination must not share the old credential slot or
+      // query cache, even if storage fails halfway through the edit.
+      const replacing = existing && existing.address !== profile.address;
+      if (replacing) profile.id = Crypto.randomUUID();
       const token = input.token?.trim();
-      if (!existing && !token) throw new Error("Enter the daemon token");
+      if ((!existing || replacing) && !token) throw new Error("Enter the daemon token");
       if (token) await writeDaemonToken(profile.id, token);
       else if (!(await readDaemonToken(profile.id)))
         throw new Error("Enter the daemon token");
 
+      if (replacing && existing && activeProfileIdRef.current === existing.id) {
+        ++generation.current;
+        closeCurrentLink();
+      }
       const next = existing
         ? profilesRef.current.map((item) =>
-            item.id === profile.id ? profile : item,
+            item.id === existing.id ? profile : item,
           )
         : [profile, ...profilesRef.current];
-      await commitProfiles(next);
+      const previous = profilesRef.current;
+      try {
+        await commitProfiles(next);
+      } catch (cause) {
+        if (profilesRef.current === next) {
+          profilesRef.current = previous;
+          setProfiles(previous);
+        }
+        if (replacing || !existing) await deleteDaemonToken(profile.id);
+        throw cause;
+      }
+      if (replacing && existing) {
+        queryClient.removeQueries({ queryKey: ["daemon", existing.id] });
+        await deleteDaemonToken(existing.id);
+      }
       const connected = await activate(profile.id, next);
       return { profile, connected };
     },
-    [activate, commitProfiles],
+    [activate, closeCurrentLink, commitProfiles, queryClient],
   );
 
   const selectProfile = useCallback((id: string) => activate(id), [activate]);

@@ -12,9 +12,7 @@ use crate::model::{
     ProviderSessionHistory, ProviderSessionSummary, UserInputAnswer,
 };
 use crate::persistence::{ComposerDraftChange, ComposerDrafts, SessionMessageMatch};
-use crate::provider_inspect::{
-    ProviderInspectSnapshot, ProviderMcpConfig, ProviderSkillDocument,
-};
+use crate::provider_inspect::{ProviderInspectSnapshot, ProviderMcpConfig, ProviderSkillDocument};
 use crate::provider_session::{ProviderSessionFork, ProviderSessionForkRequest};
 use crate::settings::DaemonSettings;
 use crate::usage::PlanUsage;
@@ -22,6 +20,11 @@ use crate::usage_history::{UsageHistory, UsageWindow};
 use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 
 pub const PROTOCOL_VERSION: u32 = 9;
+pub const MAX_HANDSHAKE_MESSAGE_BYTES: usize = 64 * 1024;
+/// A full 256-cursor page (including u64::MAX sequences) fits below 64 KiB.
+/// Pages share the handshake limit and are only accepted after authentication.
+pub const RESUME_PAGE_SIZE: usize = 256;
+pub const MAX_RESUME_PAGES: u16 = 32;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 48 * 1024 * 1024;
 pub const DAEMON_TOKEN_ENV: &str = "LAUNCHER_DAEMON_TOKEN";
 pub const DAEMON_ADDRESS_ENV: &str = "LAUNCHER_DAEMON_ADDRESS";
@@ -35,6 +38,42 @@ pub struct DaemonReady {
     pub pid: u32,
 }
 
+/// Build information supplied by the executable, never inferred from a library version.
+#[derive(Clone, Debug)]
+pub struct DaemonIdentity {
+    pub instance_id: Option<Uuid>,
+    pub release_version: String,
+    pub build_id: Option<String>,
+    pub installation_kind: InstallationKind,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum InstallationKind {
+    DesktopBundled,
+    Standalone,
+    Managed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Public, authenticated metadata. This projection deliberately excludes login tickets.
+/// Older v9 servers report a library version in `daemon_version`, not a release.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub instance_id: Option<Uuid>,
+    pub protocol_version: u32,
+    pub daemon_version: String,
+    pub release_version: Option<String>,
+    pub build_id: Option<String>,
+    pub epoch: Option<Uuid>,
+    pub installation_kind: Option<InstallationKind>,
+    pub capabilities: Vec<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(
     tag = "type",
@@ -45,9 +84,34 @@ pub enum ClientMessage {
     Hello {
         protocol_version: u32,
         token: String,
+        /// The previously authenticated managed instance, if pinned.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_instance_id: Option<Uuid>,
         client_id: Uuid,
         #[serde(default)]
         resume_from: Vec<ReplayCursor>,
+        /// Nonempty only when cursors will follow the authenticated Hello.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        resume_pages: Option<u16>,
+        /// A version query needs only the authenticated hello, without journal replay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        probe_only: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        supports_resync: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        supports_chunks: Option<bool>,
+        /// Negotiated attachment socket. It carries no subscription or replay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        transfer_only: Option<bool>,
+    },
+    ResumePage {
+        cursors: Vec<ReplayCursor>,
     },
     Request(Request),
     Shutdown,
@@ -60,6 +124,16 @@ pub struct Request {
     pub session_id: Uuid,
     pub runtime_id: Uuid,
     pub command: Command,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationReview {
+    pub session_id: Uuid,
+    pub operation_id: Uuid,
+    pub kind: String,
+    pub phase: String,
+    pub expected_revision: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
@@ -281,11 +355,25 @@ pub enum Command {
         projects: Vec<Project>,
         live_session_ids: Vec<Uuid>,
         sessions: Vec<AgentSession>,
+        /// State writers that keep their own projection can skip the full echo.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        compact_ack: Option<bool>,
     },
     /// Explicitly remove one daemon-owned task. Ordinary state saves are
     /// merge-only so a stale client snapshot cannot delete tasks another
     /// client just created.
     RemoveSession,
+    SessionHead,
+    ReviewOperations,
+    ResolveOperation {
+        operation_id: Uuid,
+        expected_revision: u64,
+    },
+    CommitSession {
+        expected_revision: u64,
+        session: AgentSession,
+    },
     HydrateSession {
         session_id: Uuid,
     },
@@ -340,12 +428,20 @@ pub enum Command {
     /// daemon host and must move together for remote clients.
     ForkSessionFromResponse {
         turn_count: usize,
+        /// Reject a stale edit if another device has already changed the tail.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_tail_id: Option<Uuid>,
     },
     /// Restore a task and its provider conversation to immediately before a
     /// prior user message. The client can then submit the edited replacement
     /// as an ordinary new turn.
     RewindSessionToMessage {
         turn_count: usize,
+        /// Reject a stale edit if another device has already changed the tail.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_tail_id: Option<Uuid>,
     },
     ForkProviderSession {
         request: ProviderSessionForkRequest,
@@ -457,6 +553,24 @@ pub enum ServerMessage {
         daemon_version: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
+        instance_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        release_version: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        build_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        epoch: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        installation_kind: Option<InstallationKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        capabilities: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
         remembered_session: Option<String>,
     },
     Rejected {
@@ -466,7 +580,19 @@ pub enum ServerMessage {
         request_id: Uuid,
         outcome: ResponseOutcome,
     },
+    /// Concatenate in index order to reconstruct one response. Each chunk is
+    /// UTF-8 text, each connection owns its fragments, and the cap is 64 MiB.
+    ResponseChunk {
+        request_id: Uuid,
+        index: u32,
+        last: bool,
+        data: String,
+    },
     Event(SequencedEvent),
+    /// No tail replay for these sessions. Rehydrate before consuming live events.
+    ResyncRequired {
+        session_ids: Vec<Uuid>,
+    },
     /// The daemon-owned project/task catalog changed through another client.
     /// Clients should invalidate their lightweight task-state snapshot; live
     /// runtime events continue through [`Self::Event`].
@@ -569,6 +695,15 @@ pub enum ResponsePayload {
     },
     TaskStateSaved {
         sessions: Vec<AgentSession>,
+    },
+    ReviewOperations {
+        operations: Vec<OperationReview>,
+    },
+    SessionHead {
+        revision: u64,
+        last_committed_seq: u64,
+        earliest_seq: u64,
+        deleted: bool,
     },
     Session {
         session: Option<AgentSession>,
@@ -679,8 +814,11 @@ mod tests {
 
     #[test]
     fn response_fork_command_uses_stable_camel_case_fields() {
-        let json =
-            serde_json::to_value(Command::ForkSessionFromResponse { turn_count: 7 }).unwrap();
+        let json = serde_json::to_value(Command::ForkSessionFromResponse {
+            turn_count: 7,
+            expected_tail_id: None,
+        })
+        .unwrap();
 
         assert_eq!(json["type"], "forkSessionFromResponse");
         assert_eq!(json["turnCount"], 7);
@@ -689,7 +827,11 @@ mod tests {
 
     #[test]
     fn message_rewind_command_uses_stable_camel_case_fields() {
-        let json = serde_json::to_value(Command::RewindSessionToMessage { turn_count: 4 }).unwrap();
+        let json = serde_json::to_value(Command::RewindSessionToMessage {
+            turn_count: 4,
+            expected_tail_id: None,
+        })
+        .unwrap();
 
         assert_eq!(json["type"], "rewindSessionToMessage");
         assert_eq!(json["turnCount"], 4);
@@ -731,6 +873,12 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             token: "secret".into(),
             client_id: Uuid::from_u128(2),
+            resume_pages: None,
+            probe_only: None,
+            supports_resync: None,
+            expected_instance_id: None,
+            supports_chunks: None,
+            transfer_only: None,
             resume_from: vec![ReplayCursor {
                 session_id,
                 runtime_id,
@@ -742,6 +890,7 @@ mod tests {
 
         assert_eq!(json["type"], "hello");
         assert_eq!(json["protocolVersion"], PROTOCOL_VERSION);
+        assert!(json.get("probeOnly").is_none());
         assert_eq!(json["resumeFrom"][0]["sessionId"], session_id.to_string());
         assert_eq!(json["resumeFrom"][0]["runtimeId"], runtime_id.to_string());
         assert_eq!(
@@ -749,6 +898,46 @@ mod tests {
             Uuid::from_u128(3).to_string()
         );
         assert!(json.get("protocol_version").is_none());
+    }
+
+    #[test]
+    fn hello_extensions_are_optional_in_both_directions() {
+        let hello = serde_json::json!({
+            "type": "hello", "protocolVersion": 9,
+            "token": "secret", "clientId": Uuid::nil(),
+        });
+        assert!(matches!(
+            serde_json::from_value::<ClientMessage>(hello).unwrap(),
+            ClientMessage::Hello {
+                resume_pages: None,
+                probe_only: None,
+                supports_resync: None,
+                expected_instance_id: None,
+                supports_chunks: None,
+                transfer_only: None,
+                ..
+            }
+        ));
+        let old = serde_json::json!({
+            "type": "hello", "protocolVersion": 9, "daemonVersion": "0.1.0"
+        });
+        let message = serde_json::from_value::<ServerMessage>(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(message).unwrap(), old);
+
+        let new = serde_json::json!({
+            "type": "hello", "protocolVersion": 9, "daemonVersion": "1.2.3",
+            "releaseVersion": "1.2.3", "buildId": "example", "epoch": Uuid::nil(),
+            "installationKind": "futureDistribution", "capabilities": ["aFutureCapability"],
+            "futureField": 1,
+        });
+        let message = serde_json::from_value::<ServerMessage>(new).unwrap();
+        assert!(matches!(
+            message,
+            ServerMessage::Hello {
+                installation_kind: Some(InstallationKind::Unknown),
+                release_version: Some(version), ..
+            } if version == "1.2.3"
+        ));
     }
 
     #[test]

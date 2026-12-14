@@ -4,16 +4,14 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, anyhow, bail};
 
-pub fn start_process() -> anyhow::Result<launcher_client::DaemonSupervisor> {
+pub fn start_process(token: Option<String>) -> anyhow::Result<launcher_client::DaemonSupervisor> {
     let address = std::env::var(launcher_client::DAEMON_ADDRESS_ENV)
         .ok()
         .filter(|value| !value.trim().is_empty());
-    let token = std::env::var(launcher_client::DAEMON_TOKEN_ENV)
-        .ok()
-        .filter(|value| !value.is_empty());
+    let token = token.filter(|value| !value.is_empty());
     match (address, token) {
         (Some(address), Some(token)) => {
-            return launcher_client::DaemonSupervisor::connect(address.trim(), token);
+            return launcher_client::DaemonSupervisor::connect_in_background(address.trim(), token);
         }
         (Some(_), None) => bail!(
             "{} is set but {} is missing",

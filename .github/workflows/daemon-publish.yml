@@ -1,0 +1,68 @@
+name: Publish reviewed daemon npm candidates
+on:
+  workflow_dispatch:
+    inputs:
+      approved_sha256:
+        description: SHA-256 of the reviewed four sorted checksum lines
+        required: true
+        type: string
+
+permissions:
+  contents: read
+concurrency:
+  group: publish-daemon-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  validate:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Require a public stable release and matching tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED: ${{ inputs.approved_sha256 }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "$GITHUB_REF_NAME" = "v$version"
+          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease')" = false
+          gh release download "$GITHUB_REF_NAME" --pattern 'lakphy-launcher-daemon-*.tgz' -D dist/daemon
+          node scripts/daemon-release.mjs verify dist/daemon "$APPROVED"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: approved-daemon
+          path: dist/daemon/*.tgz
+          retention-days: 1
+          if-no-files-found: error
+  publish:
+    needs: validate
+    runs-on: ubuntu-24.04
+    environment: daemon-npm-candidate
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: approved-daemon
+          path: dist/daemon
+      - name: Verify again and publish platform packages before the CLI
+        env:
+          APPROVED: ${{ inputs.approved_sha256 }}
+        run: node scripts/daemon-release.mjs candidate dist/daemon "$APPROVED"

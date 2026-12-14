@@ -527,6 +527,7 @@ impl Launcher {
                         .text_color(theme.text_secondary)
                         .child(tr!("daemon.external_description")),
                 )
+                .child(self.service_panel(cx))
                 .into_any_element();
         }
 

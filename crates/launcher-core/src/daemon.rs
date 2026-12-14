@@ -1,6 +1,10 @@
 //! Provider backend and driver-event wire translation for `launcher-daemon`.
 
+mod authority;
 mod discovery;
+mod reducer;
+use crate::persistence::journal::Operation;
+use authority::Authority;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -24,7 +28,7 @@ use crate::computer_use::{ComputerTarget, ComputerUsePhase, ComputerUseState};
 use crate::driver::{self, DriverHandle, DriverStartOptions, SessionOptions};
 use crate::model::{
     ActivityKind, AgentSession, Checkpoint, CheckpointStatus, DriverEvent, PermissionOption,
-    Project, ProviderKind, ProviderResumeCursor, SessionStatus,
+    ProviderKind, ProviderResumeCursor, SessionStatus,
 };
 use crate::persistence::{
     ComposerDraftChange, ComposerDraftStore, ComposerDraftTarget, PersistedState, StateStore,
@@ -49,16 +53,13 @@ fn trim_resident_transcripts(state: &mut PersistedState, pinned: &HashSet<Uuid>)
 }
 
 pub struct LauncherBackend {
-    sessions: Mutex<HashMap<Uuid, (Uuid, DriverHandle)>>,
+    tasks: Arc<Authority>,
     updating_providers: Mutex<HashSet<ProviderKind>>,
     discovery: discovery::Discovery,
     terminals: Mutex<HashMap<Uuid, (Uuid, crate::terminal::DaemonTerminal)>>,
     #[cfg(all(test, unix))]
     terminal_shell: Option<alacritty_terminal::tty::Shell>,
     settings: Arc<DaemonSettingsStore>,
-    task_store: StateStore,
-    task_state: Mutex<PersistedState>,
-    removed_session_ids: Mutex<HashSet<Uuid>>,
     composer_drafts: ComposerDraftStore,
     attachments: AttachmentStore,
     quota_history: Arc<crate::quota_history::QuotaHistoryStore>,
@@ -70,7 +71,6 @@ pub struct LauncherBackend {
             (std::time::Instant, crate::usage_history::UsageHistory),
         >,
     >,
-    checkpoint_capture_locks: Mutex<HashMap<(PathBuf, Uuid, usize), Weak<Mutex<()>>>>,
     usage_rates_dir: std::path::PathBuf,
     default_cwd: std::path::PathBuf,
 }
@@ -80,6 +80,7 @@ impl LauncherBackend {
         let mut task_state = task_store
             .load()
             .context("could not load Launcher task database")?;
+        let removed_session_ids = task_store.removed_session_ids()?;
         migrate_projectless_state(&task_store, &mut task_state)?;
         let composer_drafts = ComposerDraftStore::for_state_path(task_store.path());
         let attachments = AttachmentStore::new(
@@ -103,23 +104,19 @@ impl LauncherBackend {
             Arc::clone(&quota_history),
         ));
         Ok(Self {
-            sessions: Mutex::new(HashMap::new()),
+            tasks: Arc::new(Authority::new(task_store, task_state, removed_session_ids)?),
             updating_providers: Mutex::default(),
             discovery: discovery::Discovery::default(),
             terminals: Mutex::new(HashMap::new()),
             #[cfg(all(test, unix))]
             terminal_shell: None,
             settings,
-            task_store,
-            task_state: Mutex::new(task_state),
-            removed_session_ids: Mutex::new(HashSet::new()),
             composer_drafts,
             attachments,
             quota_history,
             quota,
             usage_scan_cache: Mutex::new(HashMap::new()),
             usage_snapshot_cache: Mutex::new(HashMap::new()),
-            checkpoint_capture_locks: Mutex::new(HashMap::new()),
             usage_rates_dir,
             default_cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
         })
@@ -151,7 +148,9 @@ impl LauncherBackend {
         ensure_shell_environment();
         crate::terminal::DaemonTerminal::open(cwd, cols, rows, events)
     }
+}
 
+impl Authority {
     /// Capture and persist one ending checkpoint exactly once per daemon.
     /// Desktop and Web may observe the same turn completion concurrently; a
     /// per-turn lock prevents both clients from running the expensive Git
@@ -176,6 +175,7 @@ impl LauncherBackend {
         };
         let _capture = capture_lock.lock();
 
+        let mut turn_id = None;
         {
             let mut state = self.task_state.lock();
             if let Some(index) = state
@@ -184,17 +184,19 @@ impl LauncherBackend {
                 .position(|session| session.id == session_id)
             {
                 self.task_store.hydrate(&mut state.sessions[index])?;
-                if let Some(checkpoint) = state.sessions[index]
+                let turn = state.sessions[index]
                     .turns
                     .iter()
-                    .find(|turn| turn.turn_count == turn_count)
-                    .and_then(|turn| turn.checkpoint.as_ref())
-                    .filter(|checkpoint| {
-                        matches!(
-                            checkpoint.status,
-                            CheckpointStatus::Ready | CheckpointStatus::Unavailable
-                        )
-                    })
+                    .find(|turn| turn.turn_count == turn_count);
+                turn_id = turn.map(|turn| turn.id);
+                if let Some(checkpoint) =
+                    turn.and_then(|turn| turn.checkpoint.as_ref())
+                        .filter(|checkpoint| {
+                            matches!(
+                                checkpoint.status,
+                                CheckpointStatus::Ready | CheckpointStatus::Unavailable
+                            )
+                        })
                 {
                     return Ok(checkpoint.clone());
                 }
@@ -202,7 +204,16 @@ impl LauncherBackend {
         }
 
         timer.stage("lock_and_hydrate", None);
-        let checkpoint = crate::checkpoint::capture_turn(&cwd, session_id, turn_count)?;
+        let pending = turn_id.and_then(|id| {
+            self.pending_checkpoints
+                .lock()
+                .get(&(session_id, id))
+                .cloned()
+        });
+        let checkpoint = match pending {
+            Some(checkpoint) => checkpoint,
+            None => crate::checkpoint::capture_turn(&cwd, session_id, turn_count)?,
+        };
         let mut timer = crate::checkpoint::CaptureTimer::new(session_id, turn_count);
         let mut state = self.task_state.lock();
         if let Some(index) = state
@@ -211,14 +222,20 @@ impl LauncherBackend {
             .position(|session| session.id == session_id)
         {
             self.task_store.hydrate(&mut state.sessions[index])?;
-            if let Some(turn) = state.sessions[index]
-                .turns
-                .iter_mut()
-                .find(|turn| turn.turn_count == turn_count)
-            {
-                turn.checkpoint = Some(checkpoint.clone());
-                state.mark_session_dirty(session_id);
-                self.task_store.save(&mut state)?;
+            if let Some(turn_index) = state.sessions[index].turns.iter().position(|turn| {
+                turn.turn_count == turn_count && turn_id.is_none_or(|id| turn.id == id)
+            }) {
+                let key = (session_id, state.sessions[index].turns[turn_index].id);
+                if let Err(error) = self.task_store.save_checkpoint(
+                    &mut state,
+                    index,
+                    turn_index,
+                    checkpoint.clone(),
+                ) {
+                    self.pending_checkpoints.lock().insert(key, checkpoint);
+                    return Err(error).context("could not persist the captured checkpoint");
+                }
+                self.pending_checkpoints.lock().remove(&key);
             }
         }
         timer.stage("persist", Some(checkpoint.files.len()));
@@ -269,7 +286,7 @@ impl LauncherBackend {
         let runtime_id = request.runtime_id;
         match request.command {
             Command::AttachSession => {
-                let sessions = self.sessions.lock();
+                let sessions = self.tasks.sessions.lock();
                 let Some((runtime_id, driver)) = sessions.get(&session_id) else {
                     return Ok(ResponsePayload::SessionRuntime {
                         runtime_id: None,
@@ -535,7 +552,7 @@ impl LauncherBackend {
             } => {
                 const USAGE_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(5);
                 let mut merged_roots: Vec<PathBuf> = {
-                    let state = self.task_state.lock();
+                    let state = self.tasks.task_state.lock();
                     state
                         .projects
                         .iter()
@@ -572,7 +589,7 @@ impl LauncherBackend {
                 Ok(ResponsePayload::UsageHistory { history })
             }
             Command::LoadTaskState => {
-                let state = self.task_state.lock();
+                let state = self.tasks.task_state.lock();
                 Ok(ResponsePayload::TaskState {
                     projects: state.projects.clone(),
                     sessions: state
@@ -584,73 +601,159 @@ impl LauncherBackend {
                     projectless_root: crate::projectless::workspace_root(),
                 })
             }
+            Command::SessionHead => Ok(self.tasks.task_store.session_head(session_id)?.response()),
+            Command::ReviewOperations => Ok(ResponsePayload::ReviewOperations {
+                operations: self.tasks.task_store.review_operations(session_id)?,
+            }),
+            ref command @ Command::ResolveOperation {
+                operation_id,
+                expected_revision,
+            } => {
+                let op = Operation::new(request.request_id, session_id, command)?;
+                if let Some(result) = self.tasks.task_store.replay_operation(&op)? {
+                    return Ok(result);
+                }
+                self.tasks
+                    .task_store
+                    .resolve_operation(&op, operation_id, expected_revision)?;
+                Ok(ResponsePayload::Ack)
+            }
+            command @ Command::CommitSession { .. } => {
+                self.tasks
+                    .commit_snapshot(request.request_id, session_id, command, &events)
+            }
             Command::SaveTaskState {
+                compact_ack,
                 projects,
                 live_session_ids: _,
                 sessions,
             } => {
                 let active_runtimes = self
+                    .tasks
                     .sessions
                     .lock()
                     .iter()
                     .map(|(session_id, (runtime_id, _))| (*session_id, *runtime_id))
                     .collect::<HashMap<_, _>>();
-                let mut state = self.task_state.lock();
-                let removed_session_ids = self.removed_session_ids.lock();
+                let mut state = self.tasks.task_state.lock();
+                let mut merged_projects = state.projects.clone();
                 for project in projects {
-                    if let Some(existing) = state
-                        .projects
-                        .iter_mut()
-                        .find(|existing| existing.id == project.id)
+                    if let Some(existing) = merged_projects.iter_mut().find(|p| p.id == project.id)
                     {
                         *existing = project;
                     } else {
-                        state.projects.push(project);
+                        merged_projects.push(project);
                     }
                 }
-                let sessions = sessions
-                    .into_iter()
-                    .filter(|session| !removed_session_ids.contains(&session.id))
-                    .collect::<Vec<_>>();
-                drop(removed_session_ids);
-                let saved_ids = sessions
-                    .iter()
-                    .map(|session| session.id)
-                    .collect::<Vec<_>>();
-                for mut session in sessions {
-                    if let Some(existing) = state
-                        .sessions
-                        .iter_mut()
-                        .find(|existing| existing.id == session.id)
+                let removed_session_ids = self.tasks.removed_session_ids.lock();
+                let mut confirmed_checkpoints = Vec::new();
+                let mut updates = Vec::with_capacity(sessions.len());
+                let mut saved_ids = Vec::with_capacity(sessions.len());
+                let mut seen = HashSet::with_capacity(sessions.len());
+                let mut submitted_queues = HashMap::<Uuid, HashSet<Uuid>>::new();
+                for mut incoming in sessions {
+                    if removed_session_ids.contains(&incoming.id) {
+                        continue;
+                    }
+                    if !seen.insert(incoming.id) {
+                        bail!("conflicting task updates")
+                    }
+                    let retired = self.tasks.task_store.discard_retired_queue(&mut incoming)?;
+                    if compact_ack == Some(true) && incoming.detail_loaded {
+                        submitted_queues.insert(
+                            incoming.id,
+                            incoming.queued_messages.iter().map(|m| m.id).collect(),
+                        );
+                    }
+                    if let Some(existing) = state.sessions.iter_mut().find(|s| s.id == incoming.id)
                     {
-                        if !session.detail_loaded {
-                            merge_skeleton_metadata(existing, session);
-                        } else if session_projection_precedes(
-                            existing,
-                            &session,
-                            active_runtimes.get(&session.id).copied(),
-                        ) {
-                            merge_stale_session_metadata(existing, session);
+                        let head = self.tasks.task_store.session_head(incoming.id)?;
+                        if !incoming.detail_loaded {
+                            if head.explicit_edit && incoming.updated_at <= existing.updated_at {
+                                saved_ids.push(existing.id);
+                                continue;
+                            }
+                            let mut merged = existing.clone();
+                            merge_skeleton_metadata(&mut merged, incoming);
+                            incoming = merged;
                         } else {
-                            preserve_daemon_checkpoints(existing, &mut session);
-                            *existing = session;
+                            self.tasks.task_store.hydrate(existing)?;
+                            if !existing.queued_messages.is_empty()
+                                || !incoming.queued_messages.is_empty()
+                            {
+                                let observed = events.observed_queue(existing.id);
+                                protect_unobserved_queue(
+                                    existing,
+                                    &mut incoming,
+                                    &observed,
+                                    head.daemon,
+                                );
+                            }
+                            if head.daemon {
+                                // A v9 echo can contain completely different
+                                // assistant UUIDs. Only a real metadata change
+                                // is a write; echoes must not advance revision.
+                                match merge_legacy_projection(existing, incoming, retired, &head) {
+                                    Some(changed) => incoming = changed,
+                                    None if self
+                                        .tasks
+                                        .pending_checkpoints
+                                        .lock()
+                                        .keys()
+                                        .any(|(id, _)| *id == existing.id) =>
+                                    {
+                                        incoming = existing.clone()
+                                    }
+                                    None => {
+                                        saved_ids.push(existing.id);
+                                        continue;
+                                    }
+                                }
+                            } else if retired
+                                || session_projection_precedes(
+                                    existing,
+                                    &incoming,
+                                    active_runtimes.get(&incoming.id).copied(),
+                                )
+                            {
+                                let mut merged = existing.clone();
+                                merge_stale_session_metadata(&mut merged, incoming);
+                                incoming = merged;
+                            } else {
+                                preserve_daemon_checkpoints(existing, &mut incoming);
+                            }
                         }
-                    } else if session.detail_loaded {
-                        state.sessions.push(session);
+                    } else if !incoming.detail_loaded {
+                        continue;
+                    }
+                    if incoming.detail_loaded {
+                        let pending = self.tasks.pending_checkpoints.lock();
+                        if !pending.is_empty() {
+                            for turn in &mut incoming.turns {
+                                let key = (incoming.id, turn.id);
+                                if let Some(checkpoint) = pending.get(&key) {
+                                    turn.checkpoint = Some(checkpoint.clone());
+                                    confirmed_checkpoints.push(key);
+                                }
+                            }
+                        }
+                    }
+                    saved_ids.push(incoming.id);
+                    updates.push(incoming);
+                }
+                drop(removed_session_ids);
+                self.tasks.task_store.update_sessions(
+                    &mut state,
+                    merged_projects,
+                    updates,
+                    None,
+                )?;
+                if !confirmed_checkpoints.is_empty() {
+                    let mut pending = self.tasks.pending_checkpoints.lock();
+                    for key in confirmed_checkpoints {
+                        pending.remove(&key);
                     }
                 }
-                let used_project_ids = state
-                    .sessions
-                    .iter()
-                    .map(|session| session.project_id)
-                    .collect::<std::collections::HashSet<_>>();
-                state.projects.retain(|project| {
-                    !project.is_projectless() || used_project_ids.contains(&project.id)
-                });
-                for session_id in &saved_ids {
-                    state.mark_session_dirty(*session_id);
-                }
-                self.task_store.save(&mut state)?;
                 let sessions = saved_ids
                     .into_iter()
                     .filter_map(|session_id| {
@@ -658,7 +761,37 @@ impl LauncherBackend {
                             .sessions
                             .iter()
                             .find(|session| session.id == session_id)
-                            .cloned()
+                            .map(|session| {
+                                // Publish observations only after SQLite succeeded.
+                                // A compact ACK never reveals another writer's
+                                // pending queue to this connection.
+                                if compact_ack != Some(true) {
+                                    if session.detail_loaded {
+                                        events.remember_queue(session.id, queue_ids(session));
+                                    }
+                                    return session.clone();
+                                }
+                                if let Some(submitted) = submitted_queues.get(&session.id) {
+                                    events.remember_queue(
+                                        session.id,
+                                        acknowledged_queue(session, submitted),
+                                    );
+                                }
+                                // The server builds its SessionCatalogEntry before
+                                // reducing the response to Ack. Keep its metadata,
+                                // but avoid copying the full saved transcript.
+                                let mut summary = session.list_projection();
+                                summary.workspace = session.workspace.clone();
+                                summary.runtime_mode = session.runtime_mode;
+                                summary.reasoning_effort = session.reasoning_effort.clone();
+                                summary.service_tier = session.service_tier.clone();
+                                summary.context_window = session.context_window.clone();
+                                summary.agent_preset = session.agent_preset.clone();
+                                summary.provider_cursor = session.provider_cursor.clone();
+                                summary.thread_goal = session.thread_goal.clone();
+                                summary.queued_messages = session.queued_messages.clone();
+                                summary
+                            })
                     })
                     .collect();
                 // The save above can adopt full transcripts for every session
@@ -669,56 +802,58 @@ impl LauncherBackend {
             }
             Command::RemoveSession => {
                 let session_cwd = {
-                    let mut state = self.task_state.lock();
-                    self.removed_session_ids.lock().insert(session_id);
-                    let removed_meta = state
-                        .sessions
-                        .iter()
-                        .find(|session| session.id == session_id)
-                        .map(|session| {
-                            let cwd = match &session.workspace {
-                                crate::model::SessionWorkspace::Worktree { path, .. } => {
-                                    Some(path.clone())
-                                }
-                                _ => state
-                                    .projects
-                                    .iter()
-                                    .find(|p| p.id == session.project_id)
-                                    .map(|p| p.path.clone()),
-                            };
-                            (session.project_id, cwd)
-                        });
-                    state.sessions.retain(|session| session.id != session_id);
-                    if let Some((project_id, _)) = &removed_meta {
-                        let remove_project = state
-                            .projects
-                            .iter()
-                            .find(|project| project.id == *project_id)
-                            .is_some_and(Project::is_projectless)
-                            && !state
-                                .sessions
+                    let mut state = self.tasks.task_state.lock();
+                    let session = state.sessions.iter().find(|s| s.id == session_id);
+                    let mut hydrated;
+                    let cwd = if let Some(session) = session {
+                        let session = if session.detail_loaded {
+                            session
+                        } else {
+                            hydrated = session.clone();
+                            self.tasks.task_store.hydrate(&mut hydrated)?;
+                            &hydrated
+                        };
+                        session.workspace.path().map(Path::to_owned).or_else(|| {
+                            state
+                                .projects
                                 .iter()
-                                .any(|session| session.project_id == *project_id);
-                        if remove_project {
-                            state.projects.retain(|project| project.id != *project_id);
-                        }
-                    }
-                    self.task_store.save(&mut state)?;
-                    removed_meta.and_then(|(_, cwd)| cwd)
+                                .find(|p| p.id == session.project_id)
+                                .map(|p| p.path.clone())
+                        })
+                    } else {
+                        None
+                    };
+                    let projects = state.projects.clone();
+                    self.tasks.task_store.update_sessions(
+                        &mut state,
+                        projects,
+                        Vec::new(),
+                        Some(session_id),
+                    )?;
+                    self.tasks.removed_session_ids.lock().insert(session_id);
+                    self.tasks
+                        .pending_checkpoints
+                        .lock()
+                        .retain(|(id, _), _| *id != session_id);
+                    cwd
                 };
-                let removed = self.sessions.lock().remove(&session_id);
+                let removed = self.tasks.sessions.lock().remove(&session_id);
+                self.tasks.forget(session_id);
+                events.remember_queue(session_id, Vec::new());
                 drop(removed);
-                let _ = self.composer_drafts.apply_changes(vec![ComposerDraftChange {
-                    target: ComposerDraftTarget::Session { session_id },
-                    draft: None,
-                }]);
+                let _ = self
+                    .composer_drafts
+                    .apply_changes(vec![ComposerDraftChange {
+                        target: ComposerDraftTarget::Session { session_id },
+                        draft: None,
+                    }]);
                 if let Some(cwd) = session_cwd {
                     let _ = crate::workspace::execute(WorkspaceOperation::DeleteSessionRefs {
                         cwd,
                         session_id,
                     });
                 }
-                let sweep = self.task_store.blob_sweep();
+                let sweep = self.tasks.task_store.blob_sweep();
                 let _ = std::thread::Builder::new()
                     .name("launcher-remove-session-sweep".into())
                     .spawn(sweep);
@@ -727,23 +862,27 @@ impl LauncherBackend {
             Command::HydrateSession { session_id } => {
                 // Live runtimes stay resident; everything else is trimmed to
                 // the recency window once the response is built.
-                let pinned = self.sessions.lock().keys().copied().collect();
-                let mut state = self.task_state.lock();
+                let pinned = self.tasks.sessions.lock().keys().copied().collect();
+                let mut state = self.tasks.task_state.lock();
                 let session = if let Some(session) = state
                     .sessions
                     .iter_mut()
                     .find(|session| session.id == session_id)
                 {
-                    self.task_store.hydrate(session)?;
+                    self.tasks.task_store.hydrate(session)?;
                     Some(session.clone())
                 } else {
                     None
                 };
                 trim_resident_transcripts(&mut state, &pinned);
+                events.remember_queue(
+                    session_id,
+                    session.as_ref().map(queue_ids).unwrap_or_default(),
+                );
                 Ok(ResponsePayload::Session { session })
             }
             Command::SearchSessionMessages { query, limit } => {
-                let matches = self.task_store.session_message_search(query, limit)()?;
+                let matches = self.tasks.task_store.session_message_search(query, limit)()?;
                 Ok(ResponsePayload::SessionMessageMatches { matches })
             }
             Command::ListProviderSessions { provider, limit } => {
@@ -803,7 +942,7 @@ impl LauncherBackend {
                         .then_with(|| a.title.cmp(&b.title))
                 });
                 let imported = {
-                    let state = self.task_state.lock();
+                    let state = self.tasks.task_state.lock();
                     state
                         .sessions
                         .iter()
@@ -917,10 +1056,12 @@ impl LauncherBackend {
             }
             Command::StoreBlob { mime_type, bytes } => {
                 let reference = self
+                    .tasks
                     .task_store
                     .blobs()
                     .store_image_bytes(&mime_type, &bytes)?;
                 let path = self
+                    .tasks
                     .task_store
                     .blobs()
                     .path_for(&reference)
@@ -935,6 +1076,7 @@ impl LauncherBackend {
             }),
             Command::ReadBlob { reference } => {
                 let path = self
+                    .tasks
                     .task_store
                     .blobs()
                     .path_for(&reference)
@@ -947,24 +1089,54 @@ impl LauncherBackend {
                 bytes: self.attachments.read_file(&reference, &path)?,
             }),
             Command::SweepBlobs => {
-                self.task_store.blob_sweep()();
+                self.tasks.task_store.blob_sweep()();
                 Ok(ResponsePayload::Ack)
             }
-            Command::ForkSessionFromResponse { turn_count } => {
-                let (session, checkpoint_warning) =
-                    self.fork_session_from_response(session_id, turn_count)?;
-                Ok(ResponsePayload::SessionForked {
-                    session,
-                    checkpoint_warning,
-                })
-            }
-            Command::RewindSessionToMessage { turn_count } => {
-                let (session, cleanup_warning) =
-                    self.rewind_session_to_message(session_id, turn_count)?;
-                Ok(ResponsePayload::SessionRewound {
-                    session,
-                    cleanup_warning,
-                })
+            ref cmd @ (Command::ForkSessionFromResponse { .. }
+            | Command::RewindSessionToMessage { .. }) => {
+                let op = Operation::new(request.request_id, session_id, cmd)?;
+                if let Some(prior) = self.tasks.task_store.replay_operation(&op)? {
+                    return Ok(prior);
+                }
+                let result = match cmd {
+                    Command::ForkSessionFromResponse {
+                        turn_count,
+                        expected_tail_id,
+                    } => self
+                        .fork_session_from_response(session_id, *turn_count, *expected_tail_id, &op)
+                        .map(
+                            |(session, checkpoint_warning)| ResponsePayload::SessionForked {
+                                session,
+                                checkpoint_warning,
+                            },
+                        ),
+                    Command::RewindSessionToMessage {
+                        turn_count,
+                        expected_tail_id,
+                    } => self
+                        .rewind_session_to_message(session_id, *turn_count, *expected_tail_id, &op)
+                        .map(
+                            |(session, cleanup_warning)| ResponsePayload::SessionRewound {
+                                session,
+                                cleanup_warning,
+                            },
+                        ),
+                    _ => unreachable!(),
+                };
+                // Successful results are committed atomically by
+                // publish_session_change. Only post-commit Git cleanup may
+                // produce a further warning. Never retry the provider here.
+                match &result {
+                    Err(_) => self.tasks.task_store.finish_external(&op, None)?,
+                    Ok(
+                        reply @ ResponsePayload::SessionRewound {
+                            cleanup_warning: Some(_),
+                            ..
+                        },
+                    ) => self.tasks.task_store.finish_external(&op, Some(reply))?,
+                    _ => {}
+                }
+                result
             }
             Command::ForkProviderSession { request } => {
                 Ok(ResponsePayload::ProviderSessionForked {
@@ -980,7 +1152,9 @@ impl LauncherBackend {
                     },
             } => Ok(ResponsePayload::Workspace {
                 result: WorkspaceResult::Checkpoint {
-                    checkpoint: self.capture_turn_checkpoint(cwd, session_id, turn_count)?,
+                    checkpoint: self
+                        .tasks
+                        .capture_turn_checkpoint(cwd, session_id, turn_count)?,
                 },
             }),
             Command::Workspace { operation } => Ok(ResponsePayload::Workspace {
@@ -1037,7 +1211,12 @@ impl LauncherBackend {
                 Ok(ResponsePayload::Ack)
             }
             Command::Start { options } => {
-                let previous = self.sessions.lock().remove(&session_id);
+                self.tasks.settle_stalled(session_id, None)?;
+                if self.tasks.sessions.lock().contains_key(&session_id) {
+                    self.tasks.interrupt_active(session_id)?;
+                    self.tasks.forget(session_id);
+                }
+                let previous = self.tasks.sessions.lock().remove(&session_id);
                 drop(previous);
                 let provider = decode_enum(&options.provider)?;
                 let options = DriverStartOptions {
@@ -1057,63 +1236,75 @@ impl LauncherBackend {
                         .context("daemon received an invalid provider cursor")?,
                 };
                 let (wake, _wake_events) = smol::channel::bounded(1);
-                let (event_sender, event_receiver) = driver::event_channel(wake);
+                let (event_sender, event_receiver) = driver::bounded_event_channel(wake, 1024);
+                if self.tasks.removed_session_ids.lock().contains(&session_id) {
+                    bail!("the session was removed")
+                }
+                self.tasks.seed(session_id, provider, &options);
                 let handle = driver::start_local(provider, options, event_sender)?;
                 let supports_steer = handle.supports_steer();
                 let quota = Arc::clone(&self.quota);
+                let tasks = Arc::downgrade(&self.tasks);
                 std::thread::Builder::new()
                     .name(format!("launcher-daemon-events-{session_id}"))
                     .spawn(move || {
-                        let mut timing = ProviderTiming::default();
-                        while let Ok(event) = event_receiver.recv() {
-                            if let Some(record) = timing.observe(&event, provider, session_id, runtime_id)
-                            {
-                                record.emit();
-                            }
-                            let event = match event {
-                                DriverEvent::PlanUsageUpdated(plan) => {
-                                    let Some(merged) = quota.record_live_update(provider, plan)
-                                    else {
-                                        continue;
-                                    };
-                                    DriverEvent::PlanUsageUpdated(merged)
-                                }
-                                other => other,
-                            };
-                            let wire = event_to_wire(event).unwrap_or_else(|error| {
-                                WireDriverEvent::new(
-                                    "error",
-                                    Value::String(format!(
-                                        "could not encode daemon event: {error}"
-                                    )),
-                                )
-                            });
-                            if events.send(wire).is_err() {
-                                break;
-                            }
-                        }
+                        Authority::forward(
+                            tasks,
+                            session_id,
+                            runtime_id,
+                            provider,
+                            event_receiver,
+                            quota,
+                            events,
+                        )
                     })
                     .context("could not start daemon event forwarding thread")?;
-                self.sessions
+                self.tasks
+                    .sessions
                     .lock()
                     .insert(session_id, (runtime_id, handle));
                 Ok(ResponsePayload::Started { supports_steer })
             }
+            ref command @ Command::Prompt { .. } => {
+                self.tasks
+                    .submit(session_id, runtime_id, request.request_id, command, &events)
+            }
+            Command::Cancel
+            | Command::Respond { .. }
+            | Command::RespondUserInput { .. }
+            | Command::Rollback { .. }
+            | Command::Fork { .. } => {
+                self.tasks
+                    .control(session_id, runtime_id, request.request_id, request.command)
+            }
             Command::CloseSession => {
+                self.tasks.settle_stalled(session_id, Some(runtime_id))?;
+                if self
+                    .tasks
+                    .sessions
+                    .lock()
+                    .get(&session_id)
+                    .is_some_and(|(rid, _)| *rid == runtime_id)
+                {
+                    self.tasks.interrupt_active(session_id)?;
+                }
                 let removed = {
-                    let mut sessions = self.sessions.lock();
+                    let mut sessions = self.tasks.sessions.lock();
                     sessions
                         .get(&session_id)
                         .is_some_and(|(active_runtime_id, _)| *active_runtime_id == runtime_id)
                         .then(|| sessions.remove(&session_id))
                         .flatten()
                 };
+                if removed.is_some() {
+                    self.tasks.forget(session_id);
+                }
                 drop(removed);
                 Ok(ResponsePayload::Ack)
             }
             command => {
                 let driver = {
-                    let sessions = self.sessions.lock();
+                    let sessions = self.tasks.sessions.lock();
                     let (active_runtime_id, driver) = sessions
                         .get(&session_id)
                         .ok_or_else(|| anyhow!("daemon session {session_id} is not running"))?;
@@ -1124,25 +1315,6 @@ impl LauncherBackend {
                     }
                     driver.clone()
                 };
-                if let Command::Prompt {
-                    prompt,
-                    turn_id,
-                    message_id,
-                } = &command
-                {
-                    // Publish the submission into the runtime's event stream
-                    // before the provider can start the turn. Every attached
-                    // client mirrors the user message and its turn from this
-                    // event, so the submitting client's own save is no longer
-                    // the only record of the prompt — a follower that only
-                    // knew the provider's `turnStarted` used to persist a
-                    // projection without it, erasing the message for everyone.
-                    events.send(event_to_wire(DriverEvent::PromptSubmitted {
-                        message: prompt.clone(),
-                        turn_id: turn_id.unwrap_or_else(Uuid::new_v4),
-                        message_id: message_id.unwrap_or_else(Uuid::new_v4),
-                    })?)?;
-                }
                 handle_driver_command(&driver, command)
             }
         }
@@ -1151,8 +1323,11 @@ impl LauncherBackend {
 
 impl Backend for LauncherBackend {
     fn handle(&self, request: Request, events: EventSink) -> anyhow::Result<ResponsePayload> {
-        self.discovery
-            .run(request, |request| self.execute_request(request, events))
+        self.discovery.run(request, |request| {
+            let gates = self.tasks.gates_for(&request);
+            let _guards = gates.iter().map(|g| g.lock()).collect::<Vec<_>>();
+            self.execute_request(request, events)
+        })
     }
 
     fn start_background_tasks(
@@ -1167,8 +1342,16 @@ impl Backend for LauncherBackend {
         }
     }
 
+    fn maintenance_blockers(&self) -> Vec<(&'static str, usize)> {
+        let mut counts = self.tasks.blockers();
+        counts.push(("activeTerminals", self.terminals.lock().len()));
+        counts.push(("providerUpdates", self.updating_providers.lock().len()));
+        counts.retain(|(_, count)| *count > 0);
+        counts
+    }
+
     fn shutdown(&self) {
-        let sessions = std::mem::take(&mut *self.sessions.lock());
+        let sessions = std::mem::take(&mut *self.tasks.sessions.lock());
         drop(sessions);
         let terminals = std::mem::take(&mut *self.terminals.lock());
         drop(terminals);
@@ -1202,6 +1385,61 @@ fn session_projection_precedes(
     }
 }
 
+fn queue_ids(session: &AgentSession) -> Vec<Uuid> {
+    session.queued_messages.iter().map(|q| q.id).collect()
+}
+
+fn acknowledged_queue(session: &AgentSession, submitted: &HashSet<Uuid>) -> Vec<Uuid> {
+    session
+        .queued_messages
+        .iter()
+        .filter(|m| submitted.contains(&m.id))
+        .map(|m| m.id)
+        .collect()
+}
+
+/// A v9 snapshot cannot express the difference between "removed" and
+/// "never read". Only the first is a deletion. Existing queue identities
+/// retain their committed content and order. Newly submitted identities are
+/// appended in request order. An authoritative Prompt consumes its own ID
+/// transactionally; legacy projections may carry that submission directly.
+fn protect_unobserved_queue(
+    existing: &AgentSession,
+    incoming: &mut AgentSession,
+    observed: &[Uuid],
+    authoritative: bool,
+) {
+    use crate::model::MessageRole;
+    let known: HashSet<_> = observed.iter().copied().collect();
+    let submitted = std::mem::take(&mut incoming.queued_messages);
+    let requested: HashSet<_> = submitted.iter().map(|q| q.id).collect();
+    let mut included = HashSet::new();
+    let consumed = |id: Uuid| {
+        existing
+            .messages
+            .iter()
+            .any(|m| m.id == id && m.role == MessageRole::User)
+            || (!authoritative
+                && incoming
+                    .messages
+                    .iter()
+                    .any(|m| m.id == id && m.role == MessageRole::User))
+    };
+    for item in &existing.queued_messages {
+        if (requested.contains(&item.id) || !known.contains(&item.id))
+            && included.insert(item.id)
+            && !consumed(item.id)
+        {
+            incoming.queued_messages.push(item.clone());
+        }
+    }
+    for item in submitted {
+        if included.insert(item.id) && !consumed(item.id) {
+            incoming.queued_messages.push(item);
+        }
+    }
+}
+
 fn merge_skeleton_metadata(existing: &mut AgentSession, incoming: AgentSession) {
     if incoming.updated_at >= existing.updated_at {
         existing.title = incoming.title;
@@ -1211,6 +1449,107 @@ fn merge_skeleton_metadata(existing: &mut AgentSession, incoming: AgentSession) 
         existing.project_id = incoming.project_id;
         existing.updated_at = incoming.updated_at;
     }
+}
+
+/// A v9 client can still edit presentation, options and the follow-up queue.
+/// Its local assistant IDs, turn statuses and cursor are never authoritative.
+fn merge_legacy_projection(
+    existing: &AgentSession,
+    incoming: AgentSession,
+    retired: bool,
+    head: &crate::persistence::journal::Head,
+) -> Option<AgentSession> {
+    // Clone on the first accepted change, not on every stream echo.
+    let mut changed = None;
+    let current = match (
+        &existing.runtime_event_cursor,
+        &incoming.runtime_event_cursor,
+    ) {
+        (Some(saved), Some(client)) => {
+            saved.epoch == client.epoch
+                && saved.runtime_id == client.runtime_id
+                && client.sequence >= saved.sequence
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    for message in &incoming.messages {
+        if message.role != crate::model::MessageRole::User
+            || (message.attachments.is_empty() && message.display_content.is_none())
+        {
+            continue;
+        }
+        // User-facing presentation may arrive after an accepted prompt.
+        // A stale writer cannot replace an already installed presentation.
+        if let Some(index) = existing.messages.iter().position(|m| {
+            m.id == message.id
+                && m.role == message.role
+                && m.content == message.content
+                && m.attachments.is_empty()
+                && m.display_content.is_none()
+        }) {
+            let saved = &mut changed.get_or_insert_with(|| existing.clone()).messages[index];
+            saved.attachments.clone_from(&message.attachments);
+            saved.display_content.clone_from(&message.display_content);
+        }
+    }
+    if incoming.updated_at < existing.updated_at {
+        return changed;
+    }
+    // A compare-and-swap edit can share the very same second and delivery
+    // cursor as a client echo. The acknowledged edit wins that tie.
+    if current
+        && !retired
+        && (!head.explicit_edit || incoming.updated_at > existing.updated_at)
+        && (existing.title != incoming.title
+            || existing.project_id != incoming.project_id
+            || existing.workspace != incoming.workspace
+            || existing.model != incoming.model
+            || existing.runtime_mode != incoming.runtime_mode
+            || existing.reasoning_effort != incoming.reasoning_effort
+            || existing.service_tier != incoming.service_tier
+            || existing.context_window != incoming.context_window)
+    {
+        let saved = changed.get_or_insert_with(|| existing.clone());
+        saved.title = incoming.title;
+        saved.project_id = incoming.project_id;
+        saved.workspace = incoming.workspace;
+        saved.model = incoming.model;
+        saved.runtime_mode = incoming.runtime_mode;
+        saved.reasoning_effort = incoming.reasoning_effort;
+        saved.service_tier = incoming.service_tier;
+        saved.context_window = incoming.context_window;
+        saved.updated_at = incoming.updated_at;
+    }
+    if existing.queued_messages.is_empty() && incoming.queued_messages.is_empty() {
+        return changed;
+    }
+    let mut queue = incoming.queued_messages;
+    queue.retain(|q| !existing.messages.iter().any(|m| m.id == q.id));
+    if current && !retired && (!head.explicit_queue || incoming.updated_at > existing.updated_at) {
+        let same = existing.queued_messages.len() == queue.len()
+            && existing.queued_messages.iter().zip(&queue).all(|(a, b)| {
+                a.id == b.id
+                    && a.content == b.content
+                    && a.display_content == b.display_content
+                    && a.attachments == b.attachments
+                    && a.created_at == b.created_at
+            });
+        if !same {
+            let saved = changed.get_or_insert_with(|| existing.clone());
+            saved.queued_messages = queue;
+            saved.updated_at = incoming.updated_at;
+        }
+    } else {
+        for queued in queue {
+            if !existing.queued_messages.iter().any(|m| m.id == queued.id) {
+                let saved = changed.get_or_insert_with(|| existing.clone());
+                saved.queued_messages.push(queued);
+                saved.updated_at = incoming.updated_at;
+            }
+        }
+    }
+    changed
 }
 
 fn merge_stale_session_metadata(existing: &mut AgentSession, incoming: AgentSession) {
@@ -1274,15 +1613,18 @@ impl LauncherBackend {
         &self,
         session_id: Uuid,
         turn_count: usize,
+        expected_tail_id: Option<Uuid>,
+        operation: &Operation,
     ) -> anyhow::Result<(AgentSession, Option<String>)> {
         let (source, cwd, fork_title) = {
-            let mut state = self.task_state.lock();
+            let mut state = self.tasks.task_state.lock();
             let source_index = state
                 .sessions
                 .iter()
                 .position(|session| session.id == session_id)
                 .ok_or_else(|| anyhow!("the source task is unavailable"))?;
-            self.task_store
+            self.tasks
+                .task_store
                 .hydrate(&mut state.sessions[source_index])
                 .context("could not load the source task")?;
             let source = state.sessions[source_index].clone();
@@ -1303,6 +1645,7 @@ impl LauncherBackend {
             (source, cwd, fork_title)
         };
 
+        validate_history_tail(&source, expected_tail_id)?;
         validate_response_fork(&source, turn_count)?;
         let provider_turn_count = source
             .turns
@@ -1311,6 +1654,7 @@ impl LauncherBackend {
             .filter(|turn| turn.provider_turn_started)
             .count();
         let turns_to_remove = source.provider_turns_after(turn_count);
+        self.tasks.task_store.begin_external(operation, None)?;
         let (provider_cursor, message_ids) = self.fork_provider_response(
             &source,
             &cwd,
@@ -1344,16 +1688,74 @@ impl LauncherBackend {
                 .err()
                 .map(|error| error.to_string());
 
-        let pinned = self.sessions.lock().keys().copied().collect();
-        let mut state = self.task_state.lock();
-        state.push_session(forked.clone());
-        if let Err(error) = self.task_store.save(&mut state) {
-            state.sessions.retain(|session| session.id != fork_id);
-            let _ = crate::checkpoint::delete_all_session_refs(&cwd, fork_id);
-            return Err(error).context("could not save the forked task");
-        }
-        trim_resident_transcripts(&mut state, &pinned);
+        // Provider state can already exist. Retain its copied refs on a
+        // failed commit and do not replay the provider fork automatically.
+        self.publish_session_change(&source, &mut forked, operation, checkpoint_warning.as_deref()).with_context(|| format!(
+            "could not persist fork {fork_id}; check the provider fork and retained Git refs before trying again"
+        ))?;
         Ok((forked, checkpoint_warning))
+    }
+
+    fn publish_session_change(
+        &self,
+        source: &AgentSession,
+        changed: &mut AgentSession,
+        operation: &Operation,
+        checkpoint_warning: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let pinned = self.tasks.sessions.lock().keys().copied().collect();
+        let mut state = self.tasks.task_state.lock();
+        let current = state
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == source.id)
+            .context("the source task was removed during the operation")?;
+        if changed.id == source.id {
+            self.tasks.task_store.hydrate(current)?;
+            // Provider operations run without the catalog lock. A second
+            // client may have submitted a new turn or edited the queue.
+            if current.updated_at != source.updated_at
+                || current.status != source.status
+                || current.runtime_event_cursor != source.runtime_event_cursor
+                || current.provider_cursor != source.provider_cursor
+                || current.title != source.title
+                || current
+                    .turns
+                    .iter()
+                    .map(|t| t.id)
+                    .ne(source.turns.iter().map(|t| t.id))
+                || current
+                    .queued_messages
+                    .iter()
+                    .map(|m| m.id)
+                    .ne(source.queued_messages.iter().map(|m| m.id))
+            {
+                bail!("the source task changed while it was being rewound");
+            }
+            preserve_daemon_checkpoints(current, changed);
+        }
+        let projects = state.projects.clone();
+        let warning = serde_json::to_string(&checkpoint_warning)?;
+        self.tasks.task_store.update_with_change(
+            &mut state,
+            projects,
+            vec![changed.clone()],
+            None,
+            Some(&crate::persistence::journal::Change {
+                session_id: changed.id,
+                expected: None,
+                payload: &warning,
+                kind: if changed.id == source.id {
+                    "rewind"
+                } else {
+                    "fork"
+                },
+                operation: Some(operation),
+                terminal: false,
+            }),
+        )?;
+        trim_resident_transcripts(&mut state, &pinned);
+        Ok(())
     }
 
     /// Restore the daemon-host worktree, provider conversation, and stored
@@ -1362,15 +1764,18 @@ impl LauncherBackend {
         &self,
         session_id: Uuid,
         turn_count: usize,
+        expected_tail_id: Option<Uuid>,
+        operation: &Operation,
     ) -> anyhow::Result<(AgentSession, Option<String>)> {
         let (source, cwd) = {
-            let mut state = self.task_state.lock();
+            let mut state = self.tasks.task_state.lock();
             let source_index = state
                 .sessions
                 .iter()
                 .position(|session| session.id == session_id)
                 .ok_or_else(|| anyhow!("the task is unavailable"))?;
-            self.task_store
+            self.tasks
+                .task_store
                 .hydrate(&mut state.sessions[source_index])
                 .context("could not load the task")?;
             let source = state.sessions[source_index].clone();
@@ -1382,6 +1787,7 @@ impl LauncherBackend {
             let cwd = source.workspace.path().unwrap_or(&project.path).to_owned();
             (source, cwd)
         };
+        validate_history_tail(&source, expected_tail_id)?;
         validate_message_rewind(&source, turn_count)?;
 
         // Resolve the executable before touching the worktree. Even native
@@ -1390,7 +1796,6 @@ impl LauncherBackend {
         // user at a provider state the UI cannot continue.
         let binary = self.provider_binary(source.provider)?;
         let retained_turn_count = turn_count.saturating_sub(1);
-        let previous_turn_count = source.turns.len();
         let rollback_turns = source.provider_turns_after(retained_turn_count);
         let provider_turn_count = source
             .turns
@@ -1418,6 +1823,9 @@ impl LauncherBackend {
             "refs/launcher/revert-backup-{session_id}-{}",
             Uuid::new_v4()
         );
+        self.tasks
+            .task_store
+            .begin_external(operation, Some(&safety_ref))?;
         crate::checkpoint::capture_ref(&cwd, &safety_ref)
             .context("could not create a rewind safety snapshot")?;
         if let Err(error) = crate::checkpoint::restore_ref(&cwd, &restore_ref) {
@@ -1450,20 +1858,11 @@ impl LauncherBackend {
             }
         };
 
-        let _ = crate::checkpoint::delete_ref(&cwd, &safety_ref);
-        let cleanup_warning = crate::checkpoint::delete_turn_refs_after(
-            &cwd,
-            session_id,
-            retained_turn_count,
-            previous_turn_count,
-        )
-        .err()
-        .map(|error| error.to_string());
-
         // Every provider resumes from the newly stored cursor on the next
         // prompt. Dropping a resident source driver also prevents its late
         // events from racing the rewound transcript.
-        let removed = self.sessions.lock().remove(&session_id);
+        let removed = self.tasks.sessions.lock().remove(&session_id);
+        self.tasks.forget(session_id);
         drop(removed);
 
         let mut rewound = source.clone();
@@ -1486,20 +1885,32 @@ impl LauncherBackend {
         }
         rewound.truncate_after_turn(retained_turn_count);
         rewound.status = SessionStatus::Idle;
+        self.publish_rewind(&source, rewound, &cwd, &safety_ref, operation)
+    }
 
-        let pinned = self.sessions.lock().keys().copied().collect();
-        let mut state = self.task_state.lock();
-        let existing = state
-            .sessions
-            .iter_mut()
-            .find(|session| session.id == session_id)
-            .ok_or_else(|| anyhow!("the task was removed while it was being rewound"))?;
-        *existing = rewound.clone();
-        state.mark_session_dirty(session_id);
-        self.task_store
-            .save(&mut state)
-            .context("could not save the rewound task")?;
-        trim_resident_transcripts(&mut state, &pinned);
+    fn publish_rewind(
+        &self,
+        source: &AgentSession,
+        mut rewound: AgentSession,
+        cwd: &Path,
+        safety_ref: &str,
+        operation: &Operation,
+    ) -> anyhow::Result<(AgentSession, Option<String>)> {
+        // The provider and working tree have changed already. A failed
+        // database commit must preserve both the previous projection and
+        // every ref needed for reconciliation. Never repeat provider rollback.
+        self.publish_session_change(source, &mut rewound, operation, None).with_context(|| format!(
+            "could not persist rewind; check provider and worktree before retrying, safety snapshot retained at {safety_ref}"
+        ))?;
+        let cleanup_warning = crate::checkpoint::delete_turn_refs_after(
+            cwd,
+            source.id,
+            rewound.turns.len(),
+            source.turns.len(),
+        )
+        .and_then(|()| crate::checkpoint::delete_ref(cwd, safety_ref))
+        .err()
+        .map(|error| format!("{error}; safety snapshot retained at {safety_ref}"));
         Ok((rewound, cleanup_warning))
     }
 
@@ -1609,18 +2020,23 @@ impl LauncherBackend {
         }
     }
 
+    // A provider may take seconds to answer. Release the global sessions
+    // map before any wait, retaining only the selected driver's handle.
+    fn history_driver(&self, id: Uuid) -> Option<driver::DriverHandle> {
+        self.tasks
+            .sessions
+            .lock()
+            .get(&id)
+            .map(|(_, driver)| driver.clone())
+    }
+
     fn fork_response_with_driver(
         &self,
         source: &AgentSession,
         cwd: &Path,
         turns_to_remove: usize,
     ) -> anyhow::Result<ProviderResumeCursor> {
-        if let Some(driver) = self
-            .sessions
-            .lock()
-            .get(&source.id)
-            .map(|(_, driver)| driver.clone())
-        {
+        if let Some(driver) = self.history_driver(source.id) {
             return driver.fork(turns_to_remove);
         }
 
@@ -1666,8 +2082,7 @@ impl LauncherBackend {
             _ => {}
         }
 
-        let (wake, _wake_events) = smol::channel::bounded(1);
-        let (event_sender, _event_receiver) = driver::event_channel(wake);
+        let event_sender = driver::detached_events();
         let driver = driver::start_local(
             source.provider,
             DriverStartOptions {
@@ -1729,12 +2144,7 @@ impl LauncherBackend {
                 Ok((Some(fork.cursor), fork.message_ids, false))
             }
             ProviderKind::OpenCode => {
-                let cursor = if let Some(driver) = self
-                    .sessions
-                    .lock()
-                    .get(&source.id)
-                    .map(|(_, driver)| driver.clone())
-                {
+                let cursor = if let Some(driver) = self.history_driver(source.id) {
                     driver
                         .rollback(rollback_turns)?
                         .ok_or_else(|| anyhow!("OpenCode returned no rewound-session cursor"))?
@@ -1828,17 +2238,11 @@ impl LauncherBackend {
         binary: &Path,
         rollback_turns: usize,
     ) -> anyhow::Result<Option<ProviderResumeCursor>> {
-        if let Some(driver) = self
-            .sessions
-            .lock()
-            .get(&source.id)
-            .map(|(_, driver)| driver.clone())
-        {
+        if let Some(driver) = self.history_driver(source.id) {
             return driver.rollback(rollback_turns);
         }
 
-        let (wake, _wake_events) = smol::channel::bounded(1);
-        let (event_sender, _event_receiver) = driver::event_channel(wake);
+        let event_sender = driver::detached_events();
         let driver = driver::start_local(
             source.provider,
             DriverStartOptions {
@@ -1871,6 +2275,15 @@ impl LauncherBackend {
     }
 }
 
+fn validate_history_tail(source: &AgentSession, expected: Option<Uuid>) -> anyhow::Result<()> {
+    if let Some(expected) = expected
+        && source.turns.last().map(|t| t.id) != Some(expected)
+    {
+        bail!("session history changed on another client; refresh before editing");
+    }
+    Ok(())
+}
+
 fn validate_message_rewind(source: &AgentSession, turn_count: usize) -> anyhow::Result<()> {
     if !matches!(source.status, SessionStatus::Idle | SessionStatus::Failed) {
         bail!("stop the task before editing a prior message");
@@ -1901,10 +2314,9 @@ fn restore_rewind_safety(
     error: anyhow::Error,
 ) -> anyhow::Error {
     match crate::checkpoint::restore_ref(cwd, safety_ref) {
-        Ok(()) => {
-            let _ = crate::checkpoint::delete_ref(cwd, safety_ref);
-            anyhow!("{context}: {error}; the original worktree was restored")
-        }
+        Ok(()) => anyhow!(
+            "{context}: {error}; the original worktree was restored, safety snapshot retained at {safety_ref}"
+        ),
         Err(restore_error) => anyhow!(
             "{context}: {error}; restoring the safety snapshot also failed: {restore_error}; snapshot: {safety_ref}"
         ),
@@ -2134,6 +2546,10 @@ fn handle_driver_command(
         | Command::LoadUsageHistory { .. }
         | Command::LoadTaskState
         | Command::SaveTaskState { .. }
+        | Command::SessionHead
+        | Command::ReviewOperations
+        | Command::ResolveOperation { .. }
+        | Command::CommitSession { .. }
         | Command::RemoveSession
         | Command::HydrateSession { .. }
         | Command::SearchSessionMessages { .. }
@@ -2532,6 +2948,230 @@ mod tests {
     use super::*;
 
     #[test]
+    fn partial_queue_observations_protect_missed_ids_and_bound_compact_acks() {
+        use crate::model::QueuedMessage;
+        let missed = QueuedMessage::new("same text");
+        let cancelled = QueuedMessage::new("same text");
+        let retained = QueuedMessage::new("kept");
+        let appended = QueuedMessage::new("new");
+        let mut stored = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        stored.queued_messages = vec![missed.clone(), cancelled.clone(), retained.clone()];
+        for authoritative in [false, true] {
+            let mut writer = stored.clone();
+            writer.queued_messages = vec![appended.clone(), retained.clone(), appended.clone()];
+            let sent = queue_ids(&writer).into_iter().collect();
+            protect_unobserved_queue(
+                &stored,
+                &mut writer,
+                &[cancelled.id, retained.id],
+                authoritative,
+            );
+            assert_eq!(queue_ids(&writer), [missed.id, retained.id, appended.id]);
+            let compact = acknowledged_queue(&writer, &sent);
+            assert_eq!(compact, [retained.id, appended.id]);
+            let mut empty = writer.clone();
+            empty.queued_messages.clear();
+            protect_unobserved_queue(&writer, &mut empty, &compact, authoritative);
+            assert_eq!(queue_ids(&empty), [missed.id]);
+            empty.queued_messages.clear();
+            protect_unobserved_queue(&writer, &mut empty, &queue_ids(&writer), authoritative);
+            assert!(empty.queued_messages.is_empty());
+        }
+    }
+
+    #[test]
+    fn queued_prompt_is_consumed_once_by_the_authoritative_writer() {
+        let item = crate::model::QueuedMessage::new("queued prompt");
+        let mut stored = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        stored.queued_messages.push(item.clone());
+        let mut legacy = stored.clone();
+        legacy.queued_messages.clear();
+        let turn_id = legacy.begin_turn(item.content.clone());
+        legacy.messages[0].id = item.id;
+        protect_unobserved_queue(&stored, &mut legacy, &[], false);
+        assert!(legacy.queued_messages.is_empty());
+        let mut daemon = legacy;
+        protect_unobserved_queue(&stored, &mut daemon, &[], true);
+        assert_eq!(queue_ids(&daemon), [item.id]);
+        reducer::apply(
+            &mut daemon,
+            &DriverEvent::PromptSubmitted {
+                message: item.content,
+                turn_id,
+                message_id: item.id,
+            },
+        )
+        .unwrap();
+        assert!(daemon.queued_messages.is_empty());
+        let mut stale = stored;
+        protect_unobserved_queue(&daemon, &mut stale, &[], true);
+        assert!(stale.queued_messages.is_empty());
+    }
+
+    #[test]
+    fn failed_publication_retains_checkpoint_and_rewind_safety_until_commit() {
+        use crate::checkpoint::{capture_ref, checkpoint_ref, has_ref};
+        use crate::model::TurnStatus;
+        let dir = std::env::temp_dir().join(format!("launcher-publish-{}", Uuid::new_v4()));
+        let cwd = dir.join("synthetic-repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&cwd)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let file = cwd.join("file");
+        std::fs::write(&file, "original").unwrap();
+        let mut state = PersistedState::fresh(cwd.clone());
+        let source = &mut state.sessions[0];
+        let id = source.id;
+        source.begin_turn("first");
+        source.finish_active_turn(TurnStatus::Completed);
+        source.begin_turn("second");
+        source.finish_active_turn(TurnStatus::Completed);
+        let turn_id = source.turns[1].id;
+        let db = dir.join("app.db");
+        StateStore::daemon(db.clone()).save(&mut state).unwrap();
+        let backend = LauncherBackend::new(
+            DaemonSettingsStore::open(dir.join("settings.json")).unwrap(),
+            StateStore::daemon(db.clone()),
+        )
+        .unwrap();
+        let sql = rusqlite::Connection::open(&db).unwrap();
+        let fail = "CREATE TRIGGER reject_insert BEFORE INSERT ON session_details
+                    BEGIN SELECT RAISE(ABORT, 'disk error'); END;";
+        sql.execute_batch(fail).unwrap();
+        assert!(
+            backend
+                .tasks
+                .capture_turn_checkpoint(cwd.clone(), id, 2)
+                .is_err()
+        );
+        assert!(
+            backend.tasks.task_state.lock().sessions[0].turns[1]
+                .checkpoint
+                .is_none()
+        );
+        let pending = backend.tasks.pending_checkpoints.lock()[&(id, turn_id)].clone();
+        assert!(has_ref(&cwd, &pending.git_ref));
+        std::fs::write(&file, "later work").unwrap();
+        sql.execute_batch("DROP TRIGGER reject_insert").unwrap();
+        let checkpoint = backend
+            .tasks
+            .capture_turn_checkpoint(cwd.clone(), id, 2)
+            .unwrap();
+        assert_eq!(checkpoint, pending);
+        let saved = std::process::Command::new("git")
+            .current_dir(&cwd)
+            .args(["show", &format!("{}:file", checkpoint.git_ref)])
+            .output()
+            .unwrap();
+        assert_eq!(saved.stdout, b"original");
+
+        let source = backend.tasks.task_state.lock().sessions[0].clone();
+        let mut fork = source
+            .fork_through_turn(
+                1,
+                ProviderResumeCursor::Codex {
+                    thread_id: "synthetic".into(),
+                },
+                "fork",
+            )
+            .unwrap();
+        let safety = "refs/launcher/revert-backup-test";
+        capture_ref(&cwd, safety).unwrap();
+        let mut rewound = source.clone();
+        rewound.truncate_after_turn(1);
+        let fork_op = Operation::new(
+            Uuid::new_v4(),
+            id,
+            &Command::ForkSessionFromResponse {
+                turn_count: 1,
+                expected_tail_id: None,
+            },
+        )
+        .unwrap();
+        let rewind_op = Operation::new(
+            Uuid::new_v4(),
+            id,
+            &Command::RewindSessionToMessage {
+                turn_count: 2,
+                expected_tail_id: None,
+            },
+        )
+        .unwrap();
+        backend
+            .tasks
+            .task_store
+            .begin_external(&fork_op, None)
+            .unwrap();
+        backend
+            .tasks
+            .task_store
+            .begin_external(&rewind_op, Some(safety))
+            .unwrap();
+        sql.execute_batch(fail).unwrap();
+        assert!(
+            backend
+                .publish_session_change(&source, &mut fork, &fork_op, None)
+                .is_err()
+        );
+        assert_eq!(backend.tasks.task_state.lock().sessions.len(), 1);
+        let error = backend
+            .publish_rewind(&source, rewound.clone(), &cwd, safety, &rewind_op)
+            .unwrap_err();
+        assert!(error.to_string().contains(safety));
+        assert!(has_ref(&cwd, safety));
+        assert!(has_ref(&cwd, &checkpoint_ref(id, 2)));
+        assert_eq!(backend.tasks.task_state.lock().sessions[0].turns.len(), 2);
+        sql.execute_batch("DROP TRIGGER reject_insert").unwrap();
+        // A failed operation-result write must roll back the already
+        // staged message rows and history head, and preserve the safety ref.
+        sql.execute_batch(
+            "CREATE TRIGGER reject_result BEFORE UPDATE OF phase ON operations
+            WHEN NEW.phase='completed' BEGIN SELECT RAISE(ABORT, 'disk error'); END;",
+        )
+        .unwrap();
+        let before = backend.tasks.task_store.session_head(id).unwrap().revision;
+        assert!(
+            backend
+                .publish_rewind(&source, rewound.clone(), &cwd, safety, &rewind_op)
+                .is_err()
+        );
+        assert!(has_ref(&cwd, safety));
+        assert!(has_ref(&cwd, &checkpoint_ref(id, 2)));
+        assert_eq!(
+            backend.tasks.task_store.session_head(id).unwrap().revision,
+            before
+        );
+        assert_eq!(backend.tasks.task_state.lock().sessions[0].turns.len(), 2);
+        sql.execute_batch("DROP TRIGGER reject_result").unwrap();
+        // Retry only the database publication, never the provider or worktree.
+        let (_, warning) = backend
+            .publish_rewind(&source, rewound, &cwd, safety, &rewind_op)
+            .unwrap();
+        assert!(warning.is_none());
+        assert!(!has_ref(&cwd, safety));
+        assert!(!has_ref(&cwd, &checkpoint_ref(id, 2)));
+        drop(sql);
+        drop(backend);
+        let reopened = StateStore::daemon(db);
+        let mut restored = reopened.load().unwrap();
+        reopened.hydrate(&mut restored.sessions[0]).unwrap();
+        assert_eq!(restored.sessions.len(), 1);
+        assert_eq!(restored.sessions[0].turns.len(), 1);
+        assert!(reopened.session_head(id).unwrap().daemon);
+        assert!(
+            matches!(reopened.replay_operation(&rewind_op).unwrap(),Some(ResponsePayload::SessionRewound{session,..}) if session.turns.len()==1)
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn diagnostics_reports_first_delta_once_and_preserves_provider_payloads() {
         let mut timing = ProviderTiming::default();
         let session = Uuid::new_v4();
@@ -2562,7 +3202,8 @@ mod tests {
         let end = record(DriverEvent::TurnFinished {
             success: true,
             summary: None,
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(end.output_bytes, Some(24));
         assert_eq!(end.session, Some(session));
         assert_eq!(end.runtime, Some(runtime));
@@ -2656,6 +3297,9 @@ mod tests {
         });
         session.finish_active_turn(crate::model::TurnStatus::Completed);
 
+        assert!(validate_history_tail(&session, None).is_ok());
+        assert!(validate_history_tail(&session, Some(session.turns[0].id)).is_ok());
+        assert!(validate_history_tail(&session, Some(Uuid::new_v4())).is_err());
         assert!(validate_message_rewind(&session, 1).is_ok());
 
         let mut busy = session.clone();

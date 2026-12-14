@@ -1,0 +1,108 @@
+name: Daemon package tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - ".github/workflows/daemon-package.yml"
+      - ".cargo/**"
+      - "Cargo.*"
+      - "crates/**"
+      - "db/**"
+      - "locales/**"
+      - "packages/launcher-daemon/**"
+      - "scripts/*daemon*.ts"
+      - "scripts/daemon-release.mjs"
+      - "scripts/test-daemon-registry.mjs"
+      - "scripts/daemon-network.mjs"
+      - "scripts/sign-daemon-update.mjs"
+      - "scripts/test-daemon-update.sh"
+      - "scripts/test-daemon-wss.sh"
+      - "LICENSE"
+      - "NOTICE"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: Install and run on ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Keep the glibc baseline aligned with the desktop release jobs.
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@v2
+      - name: Verify native toolchain
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup default 1.96.0
+          rustc -vV | grep -Fx 'host: ${{ matrix.target }}'
+          node --version
+          npm --version
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release
+          key: daemon-${{ matrix.runner }}-rust-1.96.0-${{ hashFiles('Cargo.lock') }}
+      - name: Build and isolate a test predecessor
+        env:
+          LAUNCHER_BUILD_ID: test-${{ github.sha }}-${{ matrix.target }}-${{ github.run_id }}
+          LAUNCHER_TEST_PREDECESSOR: "1"
+        run: |
+          cargo build --locked --release \
+            -p launcher-daemon --bin launcher-daemon-cli --bin launcher-daemon \
+            -p launcher-manager --bin launcher-manager
+          mkdir "$RUNNER_TEMP/predecessor"
+          cp target/release/launcher-daemon-cli target/release/launcher-daemon \
+            target/release/launcher-manager "$RUNNER_TEMP/predecessor/"
+      - name: Build the CLI, manager and worker
+        env:
+          LAUNCHER_BUILD_ID: ci-${{ github.sha }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: >-
+          cargo build --locked --release
+          -p launcher-daemon --bin launcher-daemon-cli --bin launcher-daemon
+          -p launcher-manager --bin launcher-manager
+      - name: Pack and test local tarballs offline
+        run: |
+          bun scripts/package-daemon.ts
+          bun scripts/test-daemon-package.ts
+          node scripts/daemon-release.mjs inspect-local dist/daemon
+          node scripts/test-daemon-registry.mjs
+      - name: Test authenticated WSS and worker recovery
+        run: bash scripts/test-daemon-wss.sh
+      - name: Test locally signed updates and recovery on two native builds
+        run: |
+          bash scripts/test-daemon-update.sh "$RUNNER_TEMP/predecessor/launcher-daemon-cli" \
+            "$PWD"/dist/daemon/lakphy-launcher-daemon-*-*.tgz
+      - name: Check headless transport, storage, CLI and manager on this architecture
+        run: |
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="$(rustup show home)"
+          export HOME="$(mktemp -d "$RUNNER_TEMP/daemon-tests.XXXXXXXX")"
+          export XDG_DATA_HOME="$HOME/data" XDG_CONFIG_HOME="$HOME/config" XDG_CACHE_HOME="$HOME/cache"
+          cargo test --locked --no-fail-fast -p launcher-core -p launcher-client \
+            -p launcher-transport -p launcher-manager -p launcher-daemon

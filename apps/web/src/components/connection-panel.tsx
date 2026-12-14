@@ -1,11 +1,15 @@
 import * as stylex from '@stylexjs/stylex'
-import { useState, type FormEvent } from 'react'
+import { lazy, Suspense, useState, type FormEvent } from 'react'
 import appIconUrl from '../../../../resources/app-icon.png'
 import { useDaemon, bundledWebUI } from '@/lib/daemon-context'
 import { useI18n } from '@/lib/i18n'
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
 import { LauncherIcon } from './launcher-icon'
 import { Button, CheckBox, IconButton, TextField } from './primitives'
+
+const OfflineServicePanel = lazy(() =>
+  import('./settings-view').then(({ ServicePanel }) => ({ default: ServicePanel })),
+)
 
 const cardEnter = stylex.keyframes({
   '0%': { opacity: 0, transform: 'scale(0.97) translateY(6px)' },
@@ -120,7 +124,7 @@ const styles = stylex.create({
 })
 
 export function ConnectionPanel() {
-  const { config, phase, error, connect } = useDaemon()
+  const { config, phase, error, connect, client, forget } = useDaemon()
   const { t } = useI18n()
   const [address, setAddress] = useState(config?.address ?? 'ws://127.0.0.1:34123')
   const [token, setToken] = useState(bundledWebUI ? '' : (config?.token ?? ''))
@@ -128,12 +132,16 @@ export function ConnectionPanel() {
   const [showSecret, setShowSecret] = useState(false)
   const [localError, setLocalError] = useState<string | null>(null)
 
+  const [showService, setShowService] = useState(false)
+  const [edited, setEdited] = useState(false)
   const connecting = phase === 'connecting'
   const activeError = localError ?? error
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault()
     setLocalError(null)
+    setEdited(false)
+    setShowService(false)
     try {
       await connect({
         address: bundledWebUI ? '' : address.trim(),
@@ -170,7 +178,11 @@ export function ConnectionPanel() {
                 mono
                 leadingIcon="server"
                 value={address}
-                onChange={(e) => setAddress(e.target.value)}
+                onChange={(e) => {
+                  if (config?.token === token) setToken('')
+                  setEdited(true)
+                  setAddress(e.target.value)
+                }}
                 placeholder="wss://daemon.example.com"
                 autoComplete="url"
                 disabled={connecting}
@@ -189,7 +201,10 @@ export function ConnectionPanel() {
               leadingIcon="lock"
               type={showSecret ? 'text' : 'password'}
               value={token}
-              onChange={(e) => setToken(e.target.value)}
+              onChange={(e) => {
+                setEdited(true)
+                setToken(e.target.value)
+              }}
               placeholder={
                 bundledWebUI ? t('web.password_placeholder') : t('web.token_placeholder')
               }
@@ -238,6 +253,27 @@ export function ConnectionPanel() {
             <span>{connecting ? t('web.connecting') : t('web.connect_action')}</span>
           </Button>
         </form>
+
+        {client && !edited && phase === 'error' && (
+          <>
+            {showService ? (
+              <Suspense fallback={null}>
+                <OfflineServicePanel service={client.service} />
+              </Suspense>
+            ) : (
+              <Button variant="secondary" size="sm" onClick={() => setShowService(true)}>
+                {t('daemon.service_refresh')}
+              </Button>
+            )}
+            <Button variant="secondary" size="sm" onClick={() => {
+              forget()
+              setToken('')
+              setLocalError(null)
+            }}>
+              {t('actions.disconnect')}
+            </Button>
+          </>
+        )}
 
         <p {...stylex.props(styles.note)}>
           {bundledWebUI ? t('web.bundled_notice') : t('web.remote_notice')}

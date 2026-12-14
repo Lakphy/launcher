@@ -116,6 +116,22 @@ daemon.reveal_token: 显示令牌
 daemon.hide_token: 隐藏令牌
 daemon.regenerate_token: 重新生成
 daemon.security_warning: 此令牌可完全访问本机上的任务、文件、Git、附件和编程智能体。在私有网络之外请通过受信任的 TLS 代理使用 WSS。
+daemon.service_refresh: 刷新状态
+daemon.service_check: 检查更新
+daemon.service_apply: 立即升级服务
+daemon.service_schedule: 空闲时升级
+daemon.service_cancel: 取消预约
+daemon.service_retry: 重新连接
+daemon.service_paused: 为升级服务已暂时断开业务连接。
+daemon.service_busy: 请等当前任务和保存操作完成。
+daemon.service_current: 服务已是最新版本。
+daemon.service_source: 服务未配置更新源，或当前无法访问更新源。
+daemon.service_last_seen: "上次响应时间 %{time}"
+daemon.service_unreachable: 暂时无法连接服务，当前状态待确认。
+daemon.service_last_healthy: "上次探活成功时的 daemon 版本为 %{version}"
+daemon.service_confirm: "更新将重启 daemon、管理器和主机 CLI。提交前校验失败时，系统会在确认数据安全后回退。"
+daemon.service_unknown: "请求 %{id} 的结果待确认，请刷新状态。"
+daemon.service_loading: 正在联系服务…
 daemon.external_title: 外部守护进程
 daemon.external_description: 此桌面应用连接到由 Launcher 之外管理的守护进程。请在对应主机上配置监听地址、浏览器来源和令牌。
 daemon.web_external_description: Launcher Web 连接到由浏览器之外管理的守护进程。请在对应主机上配置监听地址、浏览器来源和令牌。
@@ -730,6 +746,7 @@ errors.answer_provider_permission: "无法响应 %{provider} 的权限请求：%
 errors.answer_provider_question: "无法回答 %{provider} 的问题：%{error}"
 errors.initialize_codex_app_server: 无法初始化 Codex app-server
 errors.register_computer_use_skill: 无法向 Codex 注册 Launcher 电脑操作技能
+errors.opencode_history_gap: "重连后未能恢复 OpenCode 的完整回复。请先核对原始会话，再决定是否重试。"
 errors.codex_thread_open_incomplete: Codex 未能完成线程打开操作
 errors.codex_goals_unsupported: 此版本的 Codex 不支持线程目标
 errors.provider_receive_prompt: "%{provider} 未能接收消息"

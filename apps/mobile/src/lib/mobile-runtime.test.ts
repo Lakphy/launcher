@@ -15,6 +15,15 @@ import {
 } from './mobile-runtime';
 
 describe('mobile runtime projection', () => {
+  test('drains a queued message under its original id in the same snapshot', () => {
+    let id = 0;
+    const clock = { nowSeconds: () => 42, randomUUID: () => String(++id) };
+    const queued = queueSubmission(queueSubmission(session(), 'first', clock), 'next', clock);
+    const started = beginTurn(queued, 'first', clock, [], undefined, '1');
+    expect(started.messages.at(-1)?.id).toBe('1');
+    expect(started.queued_messages?.map((message) => message.id)).toEqual(['2']);
+    expect(queued.queued_messages).toHaveLength(2);
+  });
   test('imports provider history with the native resume cursor and project context', () => {
     const existing = session();
     const resumed = createResumedSession('project', {

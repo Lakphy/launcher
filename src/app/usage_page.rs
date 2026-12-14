@@ -60,6 +60,9 @@ impl Launcher {
             self.provider_page.reset_transient_state();
         }
         self.active_page = Some(page);
+        if page == AppPage::Daemon && self.daemon.is_remote() {
+            self.service_query(super::service::ServiceJob::Refresh, cx);
+        }
         // Each page starts at its own top; a scroll position carried over
         // from the previous page would land mid-content.
         self.settings_scroll.set_offset(gpui::Point::default());

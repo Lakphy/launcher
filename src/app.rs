@@ -14,8 +14,8 @@ use gpui::{
     ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, NavigationDirection, ObjectFit, PathPromptOptions, Pixels, Render, ScrollHandle,
     SharedString, Stateful, StyleRefinement, TextRun, WeakEntity, Window, WindowBounds, canvas,
-    div, ease_out_quint, fill, img, linear_color_stop, linear_gradient, list, point,
-    prelude::*, pulsating_between, px, rgb,
+    div, ease_out_quint, fill, img, linear_color_stop, linear_gradient, list, point, prelude::*,
+    pulsating_between, px, rgb,
 };
 use uuid::Uuid;
 
@@ -394,6 +394,7 @@ enum RemoteImageState {
 /// mentions out of the user bubble.
 #[derive(Clone, Debug)]
 struct ComposerSubmission {
+    queued_message_id: Option<Uuid>,
     prompt: String,
     display_content: Option<String>,
     attachments: Vec<MessageAttachment>,
@@ -402,6 +403,7 @@ struct ComposerSubmission {
 impl ComposerSubmission {
     fn plain(prompt: String) -> Self {
         Self {
+            queued_message_id: None,
             prompt,
             display_content: None,
             attachments: Vec::new(),
@@ -409,11 +411,14 @@ impl ComposerSubmission {
     }
 
     fn into_queued_message(self) -> QueuedMessage {
+        // Re-queuing a rejected steer creates a fresh intent. Only direct
+        // submission of a queued message reuses its original ID.
         QueuedMessage::with_presentation(self.prompt, self.display_content, self.attachments)
     }
 
     fn from_queued_message(message: QueuedMessage) -> Self {
         Self {
+            queued_message_id: Some(message.id),
             prompt: message.content,
             display_content: message.display_content,
             attachments: message.attachments,
@@ -638,6 +643,11 @@ struct PreparedDriver {
 }
 
 struct RemoteTaskStateSnapshot {
+    resync: HashSet<Uuid>,
+    source: Option<launcher_client::DaemonClient>,
+    drafts: Option<ComposerDrafts>,
+    started: Instant,
+    reconnected: bool,
     projects: Vec<Project>,
     sessions: Vec<AgentSession>,
 }
@@ -1150,6 +1160,7 @@ pub struct Launcher {
     daemon_origins_input: Entity<TextInput>,
     daemon_web_password_input: Entity<TextInput>,
     daemon_reconfigure_pending: bool,
+    service: service::ServiceState,
     daemon_token_revealed: bool,
     page_focus: FocusHandle,
     onboarding_add_project_focus: FocusHandle,
@@ -1733,6 +1744,7 @@ mod render;
 mod repository_card;
 mod right_panel;
 mod runtime;
+mod service;
 mod sessions;
 mod settings;
 mod sidebar;
@@ -1755,8 +1767,8 @@ pub use commit_dialog::init as init_commit_dialog_keys;
 use components::*;
 pub use goal_dialog::init as init_goal_dialog_keys;
 pub use image_preview::init as init_image_preview_keys;
-pub use provider_editors::init as init_provider_editor_keys;
 use project_picker::ProjectPickerSite;
+pub use provider_editors::init as init_provider_editor_keys;
 pub use sidebar::init as init_sidebar_keys;
 use sidebar::{SidebarGroup, SidebarRow};
 use streaming::*;
@@ -2061,14 +2073,24 @@ impl Launcher {
         daemon: launcher_client::DaemonSupervisor,
     ) -> Entity<Self> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let store = StateStore::remote(daemon.clone());
+        let (event_wake_tx, event_wake_events) = smol::channel::bounded(1);
+        let mut store = StateStore::remote(daemon.clone());
+        store.set_save_wake(event_wake_tx.clone());
         let daemon_hostname = crate::daemon::local_hostname().unwrap_or_else(|| "this-mac".into());
         let composer_draft_store = ComposerDraftStore::remote(daemon.clone());
-        let composer_drafts = composer_draft_store.load().unwrap_or_default();
-        let mut state = store.load_or_fresh(cwd);
+        let (composer_drafts, mut state) = if daemon.is_remote() {
+            (ComposerDrafts::default(), store.external_startup())
+        } else {
+            (
+                composer_draft_store.load().unwrap_or_default(),
+                store.load_or_fresh(cwd),
+            )
+        };
         let home_directory = crate::projectless::home_directory();
         state.apply_daemon_settings(daemon.settings());
-        if let Err(error) = daemon.update_settings(state.daemon_settings()) {
+        if !daemon.is_remote()
+            && let Err(error) = daemon.update_settings(state.daemon_settings())
+        {
             eprintln!("could not normalize daemon settings after migration: {error:#}");
         }
         crate::i18n::set_language(state.language);
@@ -2148,7 +2170,7 @@ impl Launcher {
         let (projectless_migrated, projectless_migration_error) =
             migrate_legacy_projectless_projects(&mut state, &workspace_client);
         let projectless_save_error = projectless_migrated
-            .then(|| store.save(&mut state).err())
+            .then(|| store.save(&state).err())
             .flatten();
         let startup_toast = projectless_migration_error
             .map(|error| tr!("errors.move_projectless_task", error = error))
@@ -2297,7 +2319,6 @@ impl Launcher {
         let (provider_detection_tx, provider_detection_events) = unbounded();
         let (computer_permission_tx, computer_permission_events) = unbounded();
         let (plan_usage_tx, plan_usage_events) = unbounded();
-        let (event_wake_tx, event_wake_events) = smol::channel::bounded(1);
         let (task_state_sync_tx, task_state_sync_events) = unbounded();
         let (daemon_settings_sync_tx, daemon_settings_sync_events) = unbounded();
         let (daemon_provider_config_tx, daemon_provider_config_events) = unbounded();
@@ -2586,8 +2607,13 @@ impl Launcher {
             // Window-frame changes are only mirrored in memory; the quit save
             // is what lands the final position and size on disk.
             cx.on_app_quit(|this, _| {
-                this.save();
-                async {}
+                let _ = this.daemon.update_settings(this.state.daemon_settings());
+                let flush = this.store.flush_on_quit(&this.state);
+                async move {
+                    if let Err(error) = flush.await {
+                        launcher_diagnostics::failed("state.save_failed", &error);
+                    }
+                }
             })
             .detach();
 
@@ -2842,6 +2868,7 @@ impl Launcher {
                 daemon_origins_input,
                 daemon_web_password_input,
                 daemon_reconfigure_pending: false,
+                service: service::ServiceState::default(),
                 daemon_token_revealed: false,
                 page_focus,
                 onboarding_add_project_focus,
@@ -3153,6 +3180,21 @@ impl Launcher {
         // first frame.
         entity.update(cx, |this, cx| {
             this.restart_task_state_sync();
+            let errors = this.daemon.command_errors();
+            cx.spawn(async move |launcher, cx| {
+                while let Ok((_session, message)) = errors.recv().await {
+                    if launcher
+                        .update(cx, |this, cx| {
+                            this.show_warning_toast(message);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
             for session_id in startup_live_session_ids {
                 this.start_runtime_attachment(session_id, cx);
             }

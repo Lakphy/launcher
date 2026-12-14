@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use launcher_protocol::{
-    ClientMessage, DaemonReady, MAX_WIRE_MESSAGE_BYTES, PROTOCOL_VERSION, ServerMessage,
+    ClientMessage, DaemonInfo, DaemonReady, MAX_WIRE_MESSAGE_BYTES, PROTOCOL_VERSION, ServerMessage,
 };
 use ts_rs::{Config, TS};
 
@@ -35,6 +35,7 @@ fn export_to(output: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::new().with_out_dir(output).with_large_int("number");
     ClientMessage::export_all(&config)?;
     ServerMessage::export_all(&config)?;
+    DaemonInfo::export_all(&config)?;
     DaemonReady::export_all(&config)?;
     strip_trailing_whitespace(output)?;
     fs::write(

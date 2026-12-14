@@ -2,4 +2,20 @@
 import type { ReplayCursor } from "./ReplayCursor";
 import type { Request } from "./Request";
 
-export type ClientMessage = { "type": "hello", protocolVersion: number, token: string, clientId: string, resumeFrom: Array<ReplayCursor>, } | { "type": "request" } & Request | { "type": "shutdown" };
+export type ClientMessage = { "type": "hello", protocolVersion: number, token: string,
+/**
+ * The previously authenticated managed instance, if pinned.
+ */
+expectedInstanceId?: string, clientId: string, resumeFrom: Array<ReplayCursor>,
+/**
+ * Nonempty only when cursors will follow the authenticated Hello.
+ */
+resumePages?: number,
+/**
+ * A version query needs only the authenticated hello, without journal replay.
+ */
+probeOnly?: boolean, supportsResync?: boolean, supportsChunks?: boolean,
+/**
+ * Negotiated attachment socket. It carries no subscription or replay.
+ */
+transferOnly?: boolean, } | { "type": "resumePage", cursors: Array<ReplayCursor>, } | { "type": "request" } & Request | { "type": "shutdown" };

@@ -1,9 +1,9 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::TcpStream;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
@@ -16,22 +16,97 @@ use uuid::Uuid;
 use launcher_protocol::MAX_WIRE_MESSAGE_BYTES;
 use launcher_protocol::model::ProviderKind;
 use launcher_protocol::{
-    ClientMessage, Command, PROTOCOL_VERSION, ReplayCursor, Request, ResponseOutcome,
+    ClientMessage, Command, DaemonInfo, PROTOCOL_VERSION, ReplayCursor, Request, ResponseOutcome,
     ResponsePayload, RpcError, SequencedEvent, ServerMessage,
 };
 
-const READ_POLL_INTERVAL: Duration = Duration::from_millis(25);
+use launcher_transport::{Connection, Event};
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_BUFFERED_EVENTS_PER_RUNTIME: usize = 4096;
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CHUNK_BYTES: usize = 128 * 1024;
 
-enum Outgoing {
-    Message(ClientMessage),
-    Shutdown,
+// Fragments live and expire with the outstanding request. No cross-connection
+// cache and no allocations for unknown, cancelled or timed-out request IDs.
+enum ReplySink {
+    Request(Sender<Result<ResponsePayload, RpcError>>),
+    Control(smol::channel::Sender<Result<ResponsePayload, RpcError>>),
+}
+
+impl ReplySink {
+    fn send(self, result: Result<ResponsePayload, RpcError>) {
+        match self {
+            Self::Request(tx) => {
+                let _ = tx.try_send(result);
+            }
+            Self::Control(tx) => {
+                let _ = tx.try_send(result);
+            }
+        }
+    }
+}
+
+struct PendingResponse {
+    sender: ReplySink,
+    parts: Vec<String>,
+    bytes: usize,
+}
+
+fn finish_response(pending: PendingResponse, outcome: Option<ResponseOutcome>) {
+    let result = match outcome {
+        Some(ResponseOutcome::Ok { payload }) => Ok(payload),
+        Some(ResponseOutcome::Error { error }) => Err(error),
+        None => Err(RpcError {
+            message: "invalid launcher-daemon response chunks".into(),
+        }),
+    };
+    pending.sender.send(result);
+}
+
+fn receive_chunk(inner: &ClientInner, id: Uuid, index: u32, last: bool, data: String) {
+    let mut requests = inner.pending.lock();
+    if !requests.contains_key(&id) {
+        return;
+    }
+    // Limit all simultaneous incomplete replies as well as each individual
+    // message. The normal case interleaves many small, unchunked replies.
+    let total = requests.values().map(|req| req.bytes).sum::<usize>();
+    let req = requests.get_mut(&id).unwrap();
+    let valid = !data.is_empty()
+        && data.len() <= MAX_CHUNK_BYTES
+        && index as usize == req.parts.len()
+        && index < 1024
+        && req.bytes + data.len() <= MAX_RESPONSE_BYTES
+        && total + data.len() <= 2 * MAX_RESPONSE_BYTES;
+    if valid {
+        req.bytes += data.len();
+        req.parts.push(data);
+        if !last {
+            return;
+        }
+    }
+    let mut pending = requests.remove(&id).unwrap();
+    drop(requests);
+    let outcome = if valid {
+        let body = std::mem::take(&mut pending.parts).concat();
+        match serde_json::from_str::<ServerMessage>(&body) {
+            Ok(ServerMessage::Response {
+                request_id,
+                outcome,
+            }) if request_id == id => Some(outcome),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    finish_response(pending, outcome);
 }
 
 struct ClientInner {
-    outgoing: Sender<Outgoing>,
-    pending: Mutex<HashMap<Uuid, Sender<Result<ResponsePayload, RpcError>>>>,
+    info: DaemonInfo,
+    transfers: Transfers,
+    pending: Mutex<HashMap<Uuid, PendingResponse>>,
     sessions: Mutex<HashMap<(Uuid, Uuid), Sender<SequencedEvent>>>,
     pending_events: Mutex<HashMap<(Uuid, Uuid), VecDeque<SequencedEvent>>>,
     task_state_subscribers: Mutex<Vec<Sender<u64>>>,
@@ -40,6 +115,24 @@ struct ClientInner {
     quota_subscribers: Mutex<Vec<Sender<ProviderKind>>>,
     last_sequences: Mutex<HashMap<(Uuid, Uuid), LastSequence>>,
     disconnected: AtomicBool,
+    resync: Mutex<HashSet<Uuid>>,
+    awaiting_snapshot: Mutex<HashSet<Uuid>>,
+    active_turns: Mutex<HashSet<(Uuid, Uuid)>>,
+}
+
+// A partially written WebSocket frame cannot yield to a cancel or approval.
+// Share a second, authenticated socket only while file requests overlap.
+// The primary retains no live transfer socket after the last reply.
+enum Transfers {
+    Inline,
+    Primary {
+        url: url::Url,
+        token: String,
+        desktop_child: bool,
+        epoch: Uuid,
+        active: Mutex<Weak<DaemonClient>>,
+    },
+    Dedicated(TcpStream),
 }
 
 #[derive(Clone, Copy)]
@@ -51,9 +144,82 @@ struct LastSequence {
 #[derive(Clone)]
 pub struct DaemonClient {
     inner: Arc<ClientInner>,
+    // Only client handles own senders. Dropping the last one wakes the
+    // socket thread and closes this connection without stopping the daemon.
+    outgoing: smol::channel::Sender<ClientMessage>,
 }
 
+/// A one-shot query must never print credentials, an untrusted rejection message
+/// or the contents of an unexpected response on the CLI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProbeError {
+    InvalidAddress,
+    Authentication,
+    Protocol,
+    Timeout,
+    Connection,
+    InvalidResponse,
+    NotManaged,
+    InstanceMismatch,
+}
+
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidAddress => "expected a wss:// service address or a loopback ws:// address",
+            Self::Authentication => "launcher-daemon authentication failed",
+            Self::Protocol => "launcher-daemon protocol is incompatible with this client",
+            Self::Timeout => "launcher-daemon version query timed out",
+            Self::Connection => "could not establish a connection to launcher-daemon",
+            Self::NotManaged => "management endpoint unavailable",
+            Self::InstanceMismatch => "remote instance identity has changed",
+            Self::InvalidResponse => "launcher-daemon sent an invalid handshake response",
+        })
+    }
+}
+
+impl std::error::Error for ProbeError {}
+
 impl DaemonClient {
+    /// Validate an endpoint without reading credentials or touching the network.
+    pub fn validate_address(address: &str) -> Result<(), ProbeError> {
+        probe_url(address).map(|_| ())
+    }
+
+    /// Query only the authenticated hello. No supervisor, settings reads,
+    /// subscriptions, retry loop or shutdown command are involved.
+    pub fn probe(address: &str, token: &str, timeout: Duration) -> Result<DaemonInfo, ProbeError> {
+        let url = probe_url(address)?;
+        if token.is_empty() {
+            return Err(ProbeError::Authentication);
+        }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(ProbeError::Timeout)?;
+        let mut socket = connect_probe(url, deadline)?;
+        let hello = ClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            token: token.into(),
+            client_id: Uuid::new_v4(),
+            resume_from: Vec::new(),
+            resume_pages: None,
+            supports_resync: None,
+            expected_instance_id: None,
+            supports_chunks: None,
+            transfer_only: None,
+            probe_only: Some(true),
+        };
+        write_json(&mut socket, &hello).map_err(|error| probe_failure(&error))?;
+        let reply = read_server_message(&mut socket).map_err(|error| probe_failure(&error));
+        let _ = socket.close(None);
+        daemon_info(reply?)
+    }
+
+    /// The identity of this exact authenticated connection.
+    pub fn daemon_info(&self) -> &DaemonInfo {
+        &self.inner.info
+    }
+
     pub fn connect(address: &str, token: String) -> anyhow::Result<Self> {
         Self::connect_with_resume(address, token, Vec::new())
     }
@@ -63,7 +229,56 @@ impl DaemonClient {
         token: String,
         resume_from: Vec<ReplayCursor>,
     ) -> anyhow::Result<Self> {
-        let last_sequences = resume_from
+        Self::connect_pinned(address, token, resume_from, None)
+    }
+
+    pub fn connect_pinned(
+        address: &str,
+        token: String,
+        resume_from: Vec<ReplayCursor>,
+        expected_instance_id: Option<Uuid>,
+    ) -> anyhow::Result<Self> {
+        Self::connect_endpoint(
+            probe_url(address)?,
+            token,
+            resume_from,
+            false,
+            expected_instance_id,
+            None,
+        )
+    }
+
+    /// Only the address read from the local child process is allowed to use
+    /// plaintext on a specifically selected LAN interface.
+    pub(crate) fn connect_desktop_child(
+        address: std::net::SocketAddr,
+        token: String,
+    ) -> anyhow::Result<Self> {
+        Self::connect_endpoint(
+            url::Url::parse(&format!("ws://{address}/v1"))?,
+            token,
+            vec![],
+            true,
+            None,
+            None,
+        )
+    }
+
+    fn connect_endpoint(
+        url: url::Url,
+        token: String,
+        mut resume_from: Vec<ReplayCursor>,
+        desktop_child: bool,
+        expected_instance_id: Option<Uuid>,
+        transfer_epoch: Option<Uuid>,
+    ) -> anyhow::Result<Self> {
+        use launcher_protocol::{MAX_RESUME_PAGES, RESUME_PAGE_SIZE};
+        let mut resync = HashSet::new();
+        if resume_from.len() > MAX_RESUME_PAGES as usize * RESUME_PAGE_SIZE {
+            resync.extend(resume_from.drain(..).map(|cursor| cursor.session_id));
+        }
+        let pages = resume_from.len().div_ceil(RESUME_PAGE_SIZE);
+        let mut last_sequences: HashMap<_, _> = resume_from
             .iter()
             .map(|cursor| {
                 (
@@ -75,41 +290,139 @@ impl DaemonClient {
                 )
             })
             .collect();
-        let url = daemon_url(address)?;
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_WIRE_MESSAGE_BYTES))
-            .max_frame_size(Some(MAX_WIRE_MESSAGE_BYTES));
-        let (mut socket, _) =
-            tungstenite::client::connect_with_config(url.as_str(), Some(config), 3)
-                .context("could not connect to launcher-daemon")?;
-        set_client_read_timeout(&mut socket, Some(Duration::from_secs(5)))?;
-        write_json(
-            &mut socket,
-            &ClientMessage::Hello {
-                protocol_version: PROTOCOL_VERSION,
-                token,
-                client_id: Uuid::new_v4(),
-                resume_from,
-            },
+        // TCP, TLS, HTTP upgrade and the daemon handshake share the same
+        // deadline. A silent proxy must not strand the reconnect supervisor.
+        let mut socket = connect_socket(
+            url.clone(),
+            Instant::now() + Duration::from_secs(10),
+            desktop_child,
+            MAX_WIRE_MESSAGE_BYTES,
         )?;
-        let hello = read_server_message(&mut socket)?;
-        match hello {
-            ServerMessage::Hello {
-                protocol_version, ..
-            } if protocol_version == PROTOCOL_VERSION => {}
-            ServerMessage::Hello {
-                protocol_version, ..
-            } => bail!(
-                "daemon protocol {protocol_version} does not match desktop protocol {PROTOCOL_VERSION}"
-            ),
-            ServerMessage::Rejected { message } => bail!("daemon rejected connection: {message}"),
-            other => bail!("daemon sent an invalid handshake response: {other:?}"),
+        // Keep the legacy v9 layout for every set that still fits the wire
+        // limit. A page size is conservative and not the handshake limit.
+        let client_id = Uuid::new_v4();
+        let encode = |cursors, resume_pages| {
+            serde_json::to_string(&ClientMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                token: token.clone(),
+                client_id,
+                resume_from: cursors,
+                resume_pages,
+                supports_resync: Some(true),
+                expected_instance_id,
+                supports_chunks: Some(true),
+                transfer_only: transfer_epoch.map(|_| true),
+                probe_only: None,
+            })
+        };
+        let inline = if pages <= 2 {
+            Some(encode(resume_from.clone(), None)?)
+                .filter(|wire| wire.len() <= launcher_protocol::MAX_HANDSHAKE_MESSAGE_BYTES)
+        } else {
+            None
+        };
+        let paged = inline.is_none();
+        let hello = match inline {
+            Some(hello) => hello,
+            None if pages > 0 => encode(Vec::new(), Some(pages as u16))?,
+            None => bail!("daemon handshake exceeds the message limit"),
+        };
+        if hello.len() > launcher_protocol::MAX_HANDSHAKE_MESSAGE_BYTES {
+            bail!("daemon handshake exceeds the message limit");
         }
-        set_client_read_timeout(&mut socket, Some(READ_POLL_INTERVAL))?;
+        socket.send(Message::Text(hello.into()))?;
+        let info = daemon_info(read_server_message(&mut socket)?)?;
+        let dedicated = info.capabilities.iter().any(|c| c == "dedicatedTransfers");
+        if transfer_epoch.is_some()
+            && (!dedicated
+                || info.epoch != transfer_epoch
+                || info.instance_id != expected_instance_id)
+        {
+            bail!("launcher-daemon changed before attachment transfer");
+        }
+        if let Some(expected) = expected_instance_id
+            && (info.installation_kind != Some(launcher_protocol::InstallationKind::Managed)
+                || info.instance_id.is_some_and(|actual| actual != expected))
+        {
+            return Err(ProbeError::InstanceMismatch.into());
+        }
+        if let Some(epoch) = info.epoch {
+            last_sequences.retain(|&(session_id, _), cursor| {
+                if cursor.epoch != epoch {
+                    resync.insert(session_id);
+                }
+                cursor.epoch == epoch
+            });
+        }
+        if paged && !info.capabilities.iter().any(|c| c == "pagedResume") {
+            // A legacy server has already accepted the empty inline cursor set.
+            // Reconcile from its snapshot instead of repeating an oversized hello.
+            resync.extend(
+                last_sequences
+                    .drain()
+                    .map(|((session_id, _), _)| session_id),
+            );
+        } else if paged {
+            for chunk in resume_from.chunks(RESUME_PAGE_SIZE) {
+                write_json(
+                    &mut socket,
+                    &ClientMessage::ResumePage {
+                        cursors: chunk.to_vec(),
+                    },
+                )?;
+            }
+        }
+        let stream = match socket.get_mut() {
+            MaybeTlsStream::Plain(stream) => stream,
+            MaybeTlsStream::Rustls(stream) => &mut stream.sock,
+            _ => bail!("unsupported launcher-daemon transport"),
+        };
+        // The long-lived transport now owns nonblocking I/O and clears both
+        // socket timeouts before polling. No timeout syscalls on this path.
+        stream.deadline = None;
+        let tcp = stream.tcp.try_clone()?;
+        let transfers = if transfer_epoch.is_some() {
+            Transfers::Dedicated(tcp.try_clone()?)
+        } else if dedicated && let Some(epoch) = info.epoch {
+            Transfers::Primary {
+                url,
+                token,
+                desktop_child,
+                epoch,
+                active: Mutex::default(),
+            }
+        } else {
+            Transfers::Inline
+        };
+        let (outgoing, outgoing_rx) = smol::channel::bounded(256);
+        let mut connection =
+            Connection::new(socket, tcp, outgoing_rx)?.with_write_progress(|socket| match socket {
+                MaybeTlsStream::Plain(stream) => stream.written,
+                MaybeTlsStream::Rustls(stream) => stream.sock.written,
+                _ => 0,
+            });
+        if !desktop_child {
+            connection = connection.with_heartbeat(Duration::from_secs(20));
+        }
+        let inner = Self::inner(info, last_sequences, resync, false, transfers);
+        let thread_inner = inner.clone();
+        std::thread::Builder::new()
+            .name("launcher-daemon-client".into())
+            .spawn(move || run_client(connection, thread_inner))
+            .context("could not start launcher-daemon client thread")?;
+        Ok(Self { inner, outgoing })
+    }
 
-        let (outgoing, outgoing_rx) = unbounded();
-        let inner = Arc::new(ClientInner {
-            outgoing,
+    fn inner(
+        info: DaemonInfo,
+        last_sequences: HashMap<(Uuid, Uuid), LastSequence>,
+        resync: HashSet<Uuid>,
+        disconnected: bool,
+        transfers: Transfers,
+    ) -> Arc<ClientInner> {
+        Arc::new(ClientInner {
+            info,
+            transfers,
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             pending_events: Mutex::new(HashMap::new()),
@@ -118,25 +431,128 @@ impl DaemonClient {
             provider_config_subscribers: Mutex::new(Vec::new()),
             quota_subscribers: Mutex::new(Vec::new()),
             last_sequences: Mutex::new(last_sequences),
-            disconnected: AtomicBool::new(false),
+            disconnected: AtomicBool::new(disconnected),
+            awaiting_snapshot: Mutex::new(resync.clone()),
+            resync: Mutex::new(resync),
+            active_turns: Mutex::default(),
+        })
+    }
+
+    /// A pending external connection can be rendered before the host is up.
+    /// All requests fail locally and no shutdown command can reach a server.
+    pub(crate) fn offline() -> Self {
+        let (outgoing, _) = smol::channel::unbounded();
+        Self {
+            outgoing,
+            inner: Self::inner(
+                DaemonInfo {
+                    instance_id: None,
+                    protocol_version: 0,
+                    daemon_version: String::new(),
+                    release_version: None,
+                    build_id: None,
+                    epoch: None,
+                    installation_kind: None,
+                    capabilities: Vec::new(),
+                },
+                HashMap::new(),
+                HashSet::new(),
+                true,
+                Transfers::Inline,
+            ),
+        }
+    }
+
+    pub(crate) fn pause_if_idle(&self) -> bool {
+        // Never wait for a handshake on the caller's thread. Hold the guard
+        // until admission is closed so a concurrent transfer cannot slip in.
+        let _admission = match &self.inner.transfers {
+            Transfers::Primary { active, .. } => match active.try_lock() {
+                Some(guard) if guard.strong_count() == 0 => Some(guard),
+                _ => return false,
+            },
+            _ => None,
+        };
+        let pending = self.inner.pending.lock();
+        if !pending.is_empty()
+            || !self.outgoing.is_empty()
+            || !self.inner.active_turns.lock().is_empty()
+        {
+            return false;
+        }
+        self.outgoing.close();
+        true
+    }
+
+    pub fn take_resync_sessions(&self) -> HashSet<Uuid> {
+        std::mem::take(&mut *self.inner.resync.lock())
+    }
+
+    pub fn restore_resync_sessions(&self, ids: HashSet<Uuid>) {
+        self.inner
+            .awaiting_snapshot
+            .lock()
+            .extend(ids.iter().copied());
+        self.inner.resync.lock().extend(ids);
+    }
+
+    pub(crate) fn interrupted_snapshots(&self) -> HashSet<Uuid> {
+        self.inner.awaiting_snapshot.lock().clone()
+    }
+
+    /// Resume only after the desktop has installed the authoritative snapshot.
+    /// A newer gap supersedes the result of an earlier in-flight hydration.
+    pub fn finish_snapshot(
+        &self,
+        session: Uuid,
+        cursor: Option<launcher_protocol::model::RuntimeEventCursor>,
+    ) {
+        let sessions = self.inner.sessions.lock();
+        let mut awaiting = self.inner.awaiting_snapshot.lock();
+        if self.inner.resync.lock().contains(&session) || !awaiting.remove(&session) {
+            return;
+        }
+        self.inner.pending_events.lock().retain(|key, events| {
+            if key.0 != session {
+                return true;
+            }
+            if let Some(cursor) = cursor {
+                events.retain(|e| {
+                    e.runtime_id != cursor.runtime_id
+                        || e.epoch != cursor.epoch
+                        || e.sequence > cursor.sequence
+                });
+            }
+            if let Some(tx) = sessions.get(key) {
+                for event in events.drain(..) {
+                    let _ = tx.send(event);
+                }
+            }
+            !events.is_empty()
         });
-        let thread_inner = inner.clone();
-        std::thread::Builder::new()
-            .name("launcher-daemon-client".into())
-            .spawn(move || run_client(socket, outgoing_rx, thread_inner))
-            .context("could not start launcher-daemon client thread")?;
-        Ok(Self { inner })
+    }
+
+    pub fn retry_snapshots(&self, ids: HashSet<Uuid>) {
+        self.restore_resync_sessions(ids);
+        self.inner
+            .task_state_subscribers
+            .lock()
+            .retain(|tx| tx.send(0).is_ok());
     }
 
     pub fn subscribe(&self, session_id: Uuid, runtime_id: Uuid) -> Receiver<SequencedEvent> {
         let (events, receiver) = unbounded();
         let key = (session_id, runtime_id);
         let mut sessions = self.inner.sessions.lock();
-        sessions.insert(key, events.clone());
+        if !self.is_disconnected() {
+            sessions.insert(key, events.clone());
+        }
         // Keep the subscription lock while draining the pre-subscription
         // replay queue. The socket thread takes these locks in the same order,
         // so a new live event cannot overtake older replayed events here.
-        if let Some(buffered) = self.inner.pending_events.lock().remove(&key) {
+        if !self.inner.awaiting_snapshot.lock().contains(&session_id)
+            && let Some(buffered) = self.inner.pending_events.lock().remove(&key)
+        {
             for event in buffered {
                 let _ = events.send(event);
             }
@@ -158,7 +574,16 @@ impl DaemonClient {
     }
 
     pub fn unsubscribe(&self, session_id: Uuid, runtime_id: Uuid) {
-        self.inner.sessions.lock().remove(&(session_id, runtime_id));
+        let key = (session_id, runtime_id);
+        self.inner.sessions.lock().remove(&key);
+        self.inner.pending_events.lock().remove(&key);
+        // The runtime forwarder also releases its subscription when the
+        // transport dies. The supervisor still needs that socket's cursor
+        // to resume this runtime on the replacement connection.
+        if !self.is_disconnected() {
+            self.inner.last_sequences.lock().remove(&key);
+        }
+        self.inner.active_turns.lock().remove(&key);
     }
 
     pub fn subscribe_task_state(&self) -> Receiver<u64> {
@@ -191,25 +616,88 @@ impl DaemonClient {
         runtime_id: Uuid,
         command: Command,
     ) -> anyhow::Result<ResponsePayload> {
+        if matches!(
+            command,
+            Command::StoreBlob { .. }
+                | Command::ImportAttachment { .. }
+                | Command::ReadBlob { .. }
+                | Command::ReadAttachment { .. }
+        ) && let Transfers::Primary {
+            url,
+            token,
+            desktop_child,
+            epoch,
+            active,
+        } = &self.inner.transfers
+        {
+            let client = {
+                let mut transfer = active.lock();
+                if self.is_disconnected() || self.outgoing.is_closed() {
+                    bail!("launcher-daemon is disconnected");
+                }
+                if let Some(client) = transfer.upgrade() {
+                    client
+                } else {
+                    let client = Arc::new(Self::connect_endpoint(
+                        url.clone(),
+                        token.clone(),
+                        Vec::new(),
+                        *desktop_child,
+                        self.inner.info.instance_id,
+                        Some(*epoch),
+                    )?);
+                    *transfer = Arc::downgrade(&client);
+                    client
+                }
+            };
+            if self.is_disconnected() {
+                client.interrupt_transfer();
+                bail!("launcher-daemon disconnected during attachment transfer");
+            }
+            return client.request_on_socket(session_id, runtime_id, command);
+        }
+        self.request_on_socket(session_id, runtime_id, command)
+    }
+
+    fn interrupt_transfer(&self) {
+        if let Transfers::Dedicated(stream) = &self.inner.transfers {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn request_on_socket(
+        &self,
+        session_id: Uuid,
+        runtime_id: Uuid,
+        command: Command,
+    ) -> anyhow::Result<ResponsePayload> {
         if self.inner.disconnected.load(Ordering::Acquire) {
             bail!("launcher-daemon is disconnected");
         }
         let operation = command.operation_name();
         let request_id = Uuid::new_v4();
         let (response, response_rx) = bounded(1);
-        self.inner.pending.lock().insert(request_id, response);
+        let mut pending = self.inner.pending.lock();
+        if self.is_disconnected() || pending.len() >= 112 {
+            // Reserve sixteen of the 128 pending slots for controls.
+            bail!("launcher-daemon is disconnected or busy");
+        }
+        pending.insert(
+            request_id,
+            PendingResponse {
+                sender: ReplySink::Request(response),
+                parts: Vec::new(),
+                bytes: 0,
+            },
+        );
+        drop(pending);
         let message = ClientMessage::Request(Request {
             request_id,
             session_id,
             runtime_id,
             command,
         });
-        if self
-            .inner
-            .outgoing
-            .send(Outgoing::Message(message))
-            .is_err()
-        {
+        if self.outgoing.try_send(message).is_err() {
             self.inner.pending.lock().remove(&request_id);
             bail!("launcher-daemon connection is closed");
         }
@@ -233,6 +721,64 @@ impl DaemonClient {
         }
     }
 
+    /// Queue the request synchronously in WebSocket order. The caller can
+    /// await the bounded reply elsewhere without stalling event delivery.
+    pub fn request_control(
+        &self,
+        session_id: Uuid,
+        runtime_id: Uuid,
+        command: Command,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + Send + use<>> {
+        let request_id = Uuid::new_v4();
+        let (tx, rx) = smol::channel::bounded(1);
+        let inner = self.inner.clone();
+        {
+            let mut pending = inner.pending.lock();
+            if self.is_disconnected() || pending.len() >= 128 {
+                bail!("launcher-daemon is disconnected or busy");
+            }
+            pending.insert(
+                request_id,
+                PendingResponse {
+                    sender: ReplySink::Control(tx),
+                    parts: Vec::new(),
+                    bytes: 0,
+                },
+            );
+        }
+        if self
+            .outgoing
+            .try_send(ClientMessage::Request(Request {
+                request_id,
+                session_id,
+                runtime_id,
+                command,
+            }))
+            .is_err()
+        {
+            inner.pending.lock().remove(&request_id);
+            bail!("launcher-daemon connection is closed");
+        }
+        Ok(async move {
+            smol::future::race(
+                async {
+                    match rx.recv().await {
+                        Ok(Ok(ResponsePayload::Ack)) => Ok(()),
+                        Ok(Ok(_)) => Err(anyhow!("invalid launcher-daemon acknowledgement")),
+                        Ok(Err(error)) => Err(anyhow!(error.message)),
+                        Err(_) => Err(anyhow!("launcher-daemon disconnected")),
+                    }
+                },
+                async {
+                    smol::Timer::after(REQUEST_TIMEOUT).await;
+                    inner.pending.lock().remove(&request_id);
+                    Err(anyhow!("launcher-daemon did not acknowledge the request"))
+                },
+            )
+            .await
+        })
+    }
+
     pub fn notify(
         &self,
         session_id: Uuid,
@@ -242,9 +788,8 @@ impl DaemonClient {
         if self.inner.disconnected.load(Ordering::Acquire) {
             bail!("launcher-daemon is disconnected");
         }
-        self.inner
-            .outgoing
-            .send(Outgoing::Message(ClientMessage::Request(Request {
+        self.outgoing
+            .try_send(ClientMessage::Request(Request {
                 // The nil request id is reserved for fire-and-forget controls;
                 // the daemon executes them in the runtime mailbox but does
                 // not allocate or send a response.
@@ -252,7 +797,7 @@ impl DaemonClient {
                 session_id,
                 runtime_id,
                 command,
-            })))
+            }))
             .map_err(|_| anyhow!("launcher-daemon connection is closed"))
     }
 
@@ -271,53 +816,243 @@ impl DaemonClient {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.inner.outgoing.send(Outgoing::Shutdown);
+        let _ = self.outgoing.try_send(ClientMessage::Shutdown);
     }
 }
 
-fn daemon_url(address: &str) -> anyhow::Result<String> {
-    let normalized = if address.starts_with("ws://") || address.starts_with("wss://") {
+fn daemon_info(reply: ServerMessage) -> Result<DaemonInfo, ProbeError> {
+    match reply {
+        ServerMessage::Hello {
+            protocol_version, ..
+        } if protocol_version != PROTOCOL_VERSION => Err(ProbeError::Protocol),
+        ServerMessage::Hello {
+            protocol_version,
+            daemon_version,
+            instance_id,
+            release_version,
+            build_id,
+            epoch,
+            installation_kind,
+            capabilities,
+            ..
+        } => Ok(DaemonInfo {
+            instance_id,
+            protocol_version,
+            daemon_version,
+            release_version: release_version.filter(|version| !version.trim().is_empty()),
+            build_id: build_id.filter(|id| !id.trim().is_empty()),
+            epoch,
+            installation_kind,
+            capabilities: capabilities.unwrap_or_default(),
+        }),
+        // v9 rejects an incompatible protocol before authenticating.
+        ServerMessage::Rejected { message } if message.starts_with("protocol ") => {
+            Err(ProbeError::Protocol)
+        }
+        // A managed upgrade briefly rejects business connections. This is a
+        // retryable outage, not a reason to discard credentials or stop retries.
+        ServerMessage::Rejected { message } if message == "maintenance in progress" => {
+            Err(ProbeError::Connection)
+        }
+        ServerMessage::Rejected { message } if message == "instance mismatch" => {
+            Err(ProbeError::InstanceMismatch)
+        }
+        ServerMessage::Rejected { .. } => Err(ProbeError::Authentication),
+        _ => Err(ProbeError::InvalidResponse),
+    }
+}
+
+pub(super) fn probe_url(address: &str) -> Result<url::Url, ProbeError> {
+    let address = address.trim();
+    let authority = address.split_once("://").map_or(address, |(_, tail)| tail);
+    let (host, path) = authority.split_once('/').unwrap_or((authority, ""));
+    if host.is_empty()
+        || host.ends_with(':')
+        || !matches!(path, "" | "v1")
+        || address.contains(['@', '?', '#', '\\'])
+        || address.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ProbeError::InvalidAddress);
+    }
+    let mut url = url::Url::parse(&if address.contains("://") {
         address.to_owned()
     } else {
         format!("ws://{address}")
+    })
+    .map_err(|_| ProbeError::InvalidAddress)?;
+    let loopback = match url.host().ok_or(ProbeError::InvalidAddress)? {
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+        url::Host::Domain(name) => name == "localhost",
     };
-    let mut url = url::Url::parse(&normalized).context("launcher-daemon address is invalid")?;
+    if !matches!(url.port_or_known_default(), Some(1..))
+        || !(url.scheme() == "wss" || url.scheme() == "ws" && loopback)
+    {
+        return Err(ProbeError::InvalidAddress);
+    }
     url.set_path("/v1");
-    url.set_query(None);
-    url.set_fragment(None);
-    Ok(url.into())
+    Ok(url)
+}
+
+pub(super) fn time_left(deadline: Instant) -> Result<Duration, ProbeError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or(ProbeError::Timeout)
+}
+
+// Recompute the remaining deadline on every I/O, including TLS and HTTP
+// handshakes. A stream of pings or partial frames must not reset the timeout.
+pub(super) struct ProbeStream {
+    tcp: TcpStream,
+    deadline: Option<Instant>,
+    written: u64,
+}
+
+impl io::Read for ProbeStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            self.tcp.set_read_timeout(Some(
+                time_left(deadline).map_err(|_| io::ErrorKind::TimedOut)?,
+            ))?;
+        }
+        self.tcp.read(buf)
+    }
+}
+
+impl io::Write for ProbeStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            self.tcp.set_write_timeout(Some(
+                time_left(deadline).map_err(|_| io::ErrorKind::TimedOut)?,
+            ))?;
+        }
+        let n = self.tcp.write(buf)?;
+        self.written = self.written.wrapping_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+pub(super) fn probe_failure(error: &anyhow::Error) -> ProbeError {
+    if retryable_error(error.as_ref()) {
+        ProbeError::Timeout
+    } else if error.is::<serde_json::Error>() {
+        ProbeError::InvalidResponse
+    } else {
+        ProbeError::Connection
+    }
+}
+
+pub(super) fn connect_probe(
+    url: url::Url,
+    deadline: Instant,
+) -> Result<WebSocket<MaybeTlsStream<ProbeStream>>, ProbeError> {
+    connect_socket(url, deadline, false, 64 * 1024)
+}
+
+fn connect_socket(
+    url: url::Url,
+    deadline: Instant,
+    desktop_child: bool,
+    max_bytes: usize,
+) -> Result<WebSocket<MaybeTlsStream<ProbeStream>>, ProbeError> {
+    // DNS and system certificate loading can block independently of socket
+    // timeouts. Bound the caller's wait, and keep credentials off this worker.
+    let (tx, rx) = bounded(1);
+    std::thread::Builder::new()
+        .name("launcher-daemon-probe".into())
+        .spawn(move || {
+            let _ = tx.send(open_probe_socket(url, deadline, desktop_child, max_bytes));
+        })
+        .map_err(|_| ProbeError::Connection)?;
+    let socket = rx.recv_timeout(time_left(deadline)?).map_err(|error| {
+        if error.is_timeout() {
+            ProbeError::Timeout
+        } else {
+            ProbeError::Connection
+        }
+    })??;
+    Ok(socket)
+}
+
+fn open_probe_socket(
+    url: url::Url,
+    deadline: Instant,
+    desktop_child: bool,
+    max_bytes: usize,
+) -> Result<WebSocket<MaybeTlsStream<ProbeStream>>, ProbeError> {
+    let addrs = url
+        .socket_addrs(|| None)
+        .map_err(|_| ProbeError::Connection)?;
+    for addr in addrs {
+        // Even a local name must resolve to loopback for a plaintext probe.
+        if !desktop_child && url.scheme() == "ws" && !addr.ip().is_loopback() {
+            continue;
+        }
+        let tcp = match TcpStream::connect_timeout(&addr, time_left(deadline)?) {
+            Ok(tcp) => tcp,
+            Err(error) if retryable_io(&error) => return Err(ProbeError::Timeout),
+            Err(_) => continue,
+        };
+        let config = WebSocketConfig::default()
+            .max_frame_size(Some(max_bytes))
+            .max_message_size(Some(max_bytes));
+        // One HTTP upgrade to exactly this endpoint. In particular, do not
+        // follow a redirect to a different host before sending the token.
+        return tungstenite::client_tls_with_config(
+            url.as_str(),
+            ProbeStream {
+                tcp,
+                deadline: Some(deadline),
+                written: 0,
+            },
+            Some(config),
+            None,
+        )
+        .map(|(socket, _)| socket)
+        .map_err(|error| match error {
+            tungstenite::HandshakeError::Interrupted(_) => ProbeError::Timeout,
+            tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response))
+                if url.path() == "/manage/v1"
+                    && response.status() == tungstenite::http::StatusCode::NOT_FOUND =>
+            {
+                ProbeError::NotManaged
+            }
+            tungstenite::HandshakeError::Failure(error) if retryable_error(&error) => {
+                ProbeError::Timeout
+            }
+            _ => ProbeError::Connection,
+        });
+    }
+    Err(ProbeError::Connection)
 }
 
 fn run_client(
-    mut socket: WebSocket<MaybeTlsStream<TcpStream>>,
-    outgoing: Receiver<Outgoing>,
+    mut connection: Connection<MaybeTlsStream<ProbeStream>, ClientMessage>,
     inner: Arc<ClientInner>,
 ) {
-    // A short SO_RCVTIMEO can be reported as a connection reset on Windows
-    // while the socket is still open. A few of those are ignored; a peer that
-    // is actually gone keeps failing and the client still disconnects.
-    let mut reset_streak = 0u8;
     let mut payload_window = std::time::Instant::now();
     let mut largest_payload = 0;
-    'connection: loop {
-        while let Ok(message) = outgoing.try_recv() {
-            match message {
-                Outgoing::Message(message) => {
-                    if write_json(&mut socket, &message).is_err() {
-                        break 'connection;
-                    }
+    while let Ok(Some(event)) = connection.recv() {
+        match event {
+            Event::Outgoing(message) => {
+                let Ok(text) = serde_json::to_string(&message) else {
+                    break;
+                };
+                if matches!(message, ClientMessage::Shutdown) {
+                    let _ = connection.send_text(text);
+                    connection.close();
+                    break;
                 }
-                Outgoing::Shutdown => {
-                    let _ = write_json(&mut socket, &ClientMessage::Shutdown);
-                    let _ = socket.flush();
-                    break 'connection;
+                if connection.send_queued(text).is_err() {
+                    break;
                 }
             }
-        }
-
-        match socket.read() {
-            Ok(Message::Text(text)) => {
-                reset_streak = 0;
+            Event::Incoming(text) => {
                 let Ok(message) = serde_json::from_str::<ServerMessage>(text.as_ref()) else {
                     launcher_diagnostics::Event::new("connection.invalid_response").emit();
                     continue;
@@ -336,16 +1071,22 @@ fn run_client(
                 }
                 drop(text);
                 match message {
+                    ServerMessage::ResponseChunk {
+                        request_id,
+                        index,
+                        last,
+                        data,
+                    } => {
+                        receive_chunk(&inner, request_id, index, last, data);
+                    }
                     ServerMessage::Response {
                         request_id,
                         outcome,
                     } => {
-                        if let Some(pending) = inner.pending.lock().remove(&request_id) {
-                            let result = match outcome {
-                                ResponseOutcome::Ok { payload } => Ok(payload),
-                                ResponseOutcome::Error { error } => Err(error),
-                            };
-                            let _ = pending.send(result);
+                        let pending = inner.pending.lock().remove(&request_id);
+                        if let Some(pending) = pending {
+                            let complete = pending.parts.is_empty();
+                            finish_response(pending, complete.then_some(outcome));
                         }
                     }
                     ServerMessage::Event(event) => {
@@ -368,18 +1109,58 @@ fn run_client(
                         };
                         if should_deliver {
                             let key = (event.session_id, event.runtime_id);
+                            match event.event.kind.as_str() {
+                                "turnStarted" => {
+                                    inner.active_turns.lock().insert(key);
+                                }
+                                "turnFinished" | "processExited" => {
+                                    inner.active_turns.lock().remove(&key);
+                                    if event.event.kind == "processExited" {
+                                        inner.last_sequences.lock().remove(&key);
+                                    }
+                                }
+                                _ => {}
+                            }
                             let sessions = inner.sessions.lock();
-                            if let Some(events) = sessions.get(&key) {
+                            if let Some(events) = sessions.get(&key)
+                                && !inner.awaiting_snapshot.lock().contains(&key.0)
+                            {
                                 let _ = events.send(event);
                             } else {
                                 let mut pending = inner.pending_events.lock();
                                 let buffered = pending.entry(key).or_default();
                                 buffered.push_back(event);
-                                while buffered.len() > MAX_BUFFERED_EVENTS_PER_RUNTIME {
-                                    buffered.pop_front();
+                                if buffered.len() > MAX_BUFFERED_EVENTS_PER_RUNTIME {
+                                    buffered.clear();
+                                    inner.awaiting_snapshot.lock().insert(key.0);
+                                    inner.last_sequences.lock().remove(&key);
+                                    if inner.resync.lock().insert(key.0) {
+                                        inner
+                                            .task_state_subscribers
+                                            .lock()
+                                            .retain(|tx| tx.send(0).is_ok());
+                                    }
                                 }
                             }
                         }
+                    }
+                    ServerMessage::ResyncRequired { session_ids } => {
+                        let ids: HashSet<_> = session_ids.into_iter().collect();
+                        let _sessions = inner.sessions.lock();
+                        inner.awaiting_snapshot.lock().extend(ids.iter().copied());
+                        inner
+                            .last_sequences
+                            .lock()
+                            .retain(|(id, _), _| !ids.contains(id));
+                        inner
+                            .pending_events
+                            .lock()
+                            .retain(|(id, _), _| !ids.contains(id));
+                        inner.resync.lock().extend(ids);
+                        inner
+                            .task_state_subscribers
+                            .lock()
+                            .retain(|tx| tx.send(0).is_ok());
                     }
                     ServerMessage::TaskStateChanged { revision, .. } => {
                         inner
@@ -410,30 +1191,15 @@ fn run_client(
                     ServerMessage::Hello { .. } | ServerMessage::Rejected { .. } => {}
                 }
             }
-            Ok(Message::Close(_)) => break,
-            Ok(Message::Ping(_)) => {
-                reset_streak = 0;
-                let _ = socket.flush();
-            }
-            Ok(_) => {}
-            Err(tungstenite::Error::Io(error)) if retryable_io(&error) => {}
-            Err(tungstenite::Error::Io(error)) if transient_connection_reset(&error) => {
-                reset_streak = reset_streak.saturating_add(1);
-                if reset_streak >= 4 {
-                    break;
-                }
-                std::thread::sleep(READ_POLL_INTERVAL);
-            }
-            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => break,
-            Err(_) => break,
         }
     }
+    drop(connection);
 
     launcher_diagnostics::Event::new("connection.closed").emit();
     inner.disconnected.store(true, Ordering::Release);
     let pending = std::mem::take(&mut *inner.pending.lock());
     for (_, response) in pending {
-        let _ = response.send(Err(RpcError {
+        response.sender.send(Err(RpcError {
             message: "launcher-daemon disconnected".into(),
         }));
     }
@@ -447,6 +1213,13 @@ fn run_client(
     inner.settings_subscribers.lock().clear();
     inner.provider_config_subscribers.lock().clear();
     inner.quota_subscribers.lock().clear();
+    // Notify primary subscribers first. A concurrent attachment handshake
+    // may still hold its slot until the bounded connect deadline.
+    if let Transfers::Primary { active, .. } = &inner.transfers
+        && let Some(client) = active.lock().upgrade()
+    {
+        client.interrupt_transfer();
+    }
 }
 
 fn record_large_message(message: &ServerMessage, bytes: usize, pending: usize) {
@@ -478,35 +1251,8 @@ fn record_large_message(message: &ServerMessage, bytes: usize, pending: usize) {
     event.emit();
 }
 
-fn set_client_read_timeout(
-    socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
-    timeout: Option<Duration>,
-) -> io::Result<()> {
-    match socket.get_mut() {
-        MaybeTlsStream::Plain(stream) => stream.set_read_timeout(timeout),
-        MaybeTlsStream::Rustls(stream) => stream.sock.set_read_timeout(timeout),
-        #[allow(unreachable_patterns)]
-        _ => Ok(()),
-    }
-}
-
 fn retryable_io(error: &io::Error) -> bool {
     retryable_error(error)
-}
-
-fn transient_connection_reset(error: &io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        matches!(
-            error.kind(),
-            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = error;
-        false
-    }
 }
 
 fn retryable_error(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -536,8 +1282,8 @@ fn write_json<S: io::Read + io::Write, T: serde::Serialize>(
     Ok(())
 }
 
-fn read_server_message(
-    socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+fn read_server_message<S: io::Read + io::Write>(
+    socket: &mut WebSocket<S>,
 ) -> anyhow::Result<ServerMessage> {
     loop {
         match socket.read()? {
@@ -552,16 +1298,495 @@ fn read_server_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::net::TcpListener;
+
+    fn accept_attachment_peer(
+        listener: &TcpListener,
+        epoch: Uuid,
+        dedicated: bool,
+    ) -> WebSocket<TcpStream> {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut ws = tungstenite::accept(tcp).unwrap();
+        let hello: serde_json::Value =
+            serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(hello["transferOnly"].as_bool(), dedicated.then_some(true));
+        assert_eq!(hello["resumeFrom"], json!([]));
+        write_json(
+            &mut ws,
+            &json!({"type":"hello","protocolVersion":PROTOCOL_VERSION,"daemonVersion":"test",
+                "epoch":epoch,"capabilities":["dedicatedTransfers"]}),
+        )
+        .unwrap();
+        ws
+    }
 
     #[test]
-    fn daemon_endpoint_accepts_addresses_and_secure_urls() {
-        assert_eq!(
-            daemon_url("127.0.0.1:4312").unwrap(),
-            "ws://127.0.0.1:4312/v1"
+    fn pending_attachment_does_not_block_cancel_and_is_aborted_with_its_parent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (ready, started) = bounded(1);
+        let peer = std::thread::spawn(move || {
+            let epoch = Uuid::new_v4();
+            let mut primary = accept_attachment_peer(&listener, epoch, false);
+            let mut transfer = accept_attachment_peer(&listener, epoch, true);
+            // Withhold reads until the other connection has delivered Cancel.
+            ready.send(()).unwrap();
+            let req: serde_json::Value =
+                serde_json::from_str(primary.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(req["command"]["type"], "cancel");
+            write_json(
+                &mut primary,
+                &json!({"type":"response","requestId":req["requestId"],
+                "outcome":{"status":"ok","payload":{"type":"ack"}}}),
+            )
+            .unwrap();
+            let upload: ClientMessage =
+                serde_json::from_str(transfer.read().unwrap().to_text().unwrap()).unwrap();
+            assert!(matches!(
+                upload,
+                ClientMessage::Request(Request {
+                    command: Command::StoreBlob { .. },
+                    ..
+                })
+            ));
+            primary.close(None).unwrap();
+            assert!(!matches!(transfer.read(), Ok(Message::Text(_))));
+        });
+        let client = DaemonClient::connect(&addr, "test".into()).unwrap();
+        let sender = client.clone();
+        let upload = std::thread::spawn(move || {
+            sender.request(
+                Uuid::nil(),
+                Uuid::nil(),
+                Command::StoreBlob {
+                    mime_type: "application/octet-stream".into(),
+                    bytes: vec![5; 1024 * 1024],
+                },
+            )
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!client.pause_if_idle());
+        let cancel = client
+            .request_control(Uuid::nil(), Uuid::nil(), Command::Cancel)
+            .unwrap();
+        smol::block_on(cancel).unwrap();
+        assert!(upload.join().unwrap().is_err());
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn attachment_does_not_follow_a_restarted_worker_or_retry_inline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let peer = std::thread::spawn(move || {
+            let _primary = accept_attachment_peer(&listener, Uuid::new_v4(), false);
+            let mut transfer = accept_attachment_peer(&listener, Uuid::new_v4(), true);
+            assert!(!matches!(transfer.read(), Ok(Message::Text(_))));
+        });
+        let client = DaemonClient::connect(&addr, "test".into()).unwrap();
+        let result = client.request(
+            Uuid::nil(),
+            Uuid::nil(),
+            Command::ReadBlob {
+                reference: "local".into(),
+            },
         );
-        assert_eq!(
-            daemon_url("wss://launcher.example.test/old?ignored=1").unwrap(),
-            "wss://launcher.example.test/v1"
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("changed before attachment")
         );
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn remote_connections_reject_plaintext_networks_before_dialing() {
+        for url in [
+            "ws://192.0.2.10:34123",
+            "example.test:34123",
+            "wss://example.test/manage/v1",
+        ] {
+            let err = DaemonClient::connect(url, "never-sent".into())
+                .err()
+                .unwrap();
+            assert!(matches!(
+                err.downcast_ref::<ProbeError>(),
+                Some(ProbeError::InvalidAddress)
+            ));
+        }
+    }
+
+    #[test]
+    fn acknowledged_controls_stay_ordered_and_return_rejection_without_turn_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            ws.read().unwrap();
+            write_json(
+                &mut ws,
+                &json!({"type":"hello","protocolVersion":9,"daemonVersion":"test"}),
+            )
+            .unwrap();
+            let mut ids = Vec::new();
+            for kind in ["prompt", "cancel"] {
+                let req: serde_json::Value =
+                    serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(req["command"]["type"], kind);
+                assert_ne!(req["requestId"], Uuid::nil().to_string());
+                ids.push(req["requestId"].clone());
+            }
+            write_json(
+                &mut ws,
+                &json!({"type":"response","requestId":ids[1],
+                "outcome":{"status":"ok","payload":{"type":"ack"}}}),
+            )
+            .unwrap();
+            write_json(
+                &mut ws,
+                &json!({"type":"response","requestId":ids[0],
+                "outcome":{"status":"error","error":{"message":"busy"}}}),
+            )
+            .unwrap();
+        });
+        let client = DaemonClient::connect(&address, "test-token".into()).unwrap();
+        let id = Uuid::new_v4();
+        let prompt = client
+            .request_control(
+                id,
+                id,
+                Command::Prompt {
+                    prompt: "hello".into(),
+                    turn_id: Some(id),
+                    message_id: Some(id),
+                },
+            )
+            .unwrap();
+        let cancel = client.request_control(id, id, Command::Cancel).unwrap();
+        server.join().unwrap();
+        smol::block_on(cancel).unwrap();
+        assert_eq!(smol::block_on(prompt).unwrap_err().to_string(), "busy");
+        assert!(client.inner.pending.lock().is_empty());
+    }
+
+    #[test]
+    fn snapshot_holds_live_events_and_drops_already_committed_deltas() {
+        let client = DaemonClient::offline();
+        let id = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        client.restore_resync_sessions(HashSet::from([id]));
+        client.take_resync_sessions();
+        client.inner.pending_events.lock().insert(
+            (id, id),
+            (1..=3)
+                .map(|sequence| SequencedEvent {
+                    session_id: id,
+                    runtime_id: id,
+                    epoch,
+                    sequence,
+                    event: launcher_protocol::WireDriverEvent::new("textDelta", json!("fragment")),
+                })
+                .collect(),
+        );
+        assert!(client.subscribe(id, id).try_recv().is_err());
+        client.finish_snapshot(
+            id,
+            Some(launcher_protocol::model::RuntimeEventCursor {
+                runtime_id: id,
+                epoch,
+                sequence: 2,
+            }),
+        );
+        let rx = client.subscribe(id, id);
+        assert_eq!(rx.try_recv().unwrap().sequence, 3);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn reassembles_only_ordered_requested_response_chunks_on_one_connection() {
+        let client = DaemonClient::offline();
+        let inner = &client.inner;
+        let id = Uuid::new_v4();
+        let (sender, rx) = bounded(1);
+        let begin = || {
+            inner.pending.lock().insert(
+                id,
+                PendingResponse {
+                    sender: ReplySink::Request(sender.clone()),
+                    parts: Vec::new(),
+                    bytes: 0,
+                },
+            );
+        };
+        let body = json!({"type":"response","requestId":id,"outcome":{"status":"ok","payload":{"type":"ack"}}}).to_string();
+        receive_chunk(inner, id, 0, false, body.clone());
+        assert!(inner.pending.lock().is_empty());
+        begin();
+        receive_chunk(inner, id, 0, false, body[..40].into());
+        assert!(rx.try_recv().is_err());
+        receive_chunk(inner, id, 1, true, body[40..].into());
+        assert!(matches!(rx.try_recv(), Ok(Ok(ResponsePayload::Ack))));
+        for (index, data) in [
+            (1, body.clone()),
+            (0, body.replace(&id.to_string(), &Uuid::nil().to_string())),
+            (0, json!({"type":"shuttingDown"}).to_string()),
+            (0, "x".repeat(MAX_CHUNK_BYTES + 1)),
+        ] {
+            begin();
+            receive_chunk(inner, id, index, true, data);
+            assert!(matches!(rx.try_recv(), Ok(Err(_))));
+            assert!(inner.pending.lock().is_empty());
+        }
+    }
+
+    #[test]
+    fn resync_forgets_only_the_affected_cursor_and_buffered_events() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let session = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let runtime = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            let hello = ws.read().unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
+            assert_eq!(parsed["supportsResync"], true);
+            assert_eq!(parsed["supportsChunks"], true);
+            write_json(
+                &mut ws,
+                &json!({"type":"hello","protocolVersion":9,"daemonVersion":"test","epoch":epoch}),
+            )
+            .unwrap();
+            for id in [session, other] {
+                write_json(
+                    &mut ws,
+                    &json!({"type":"event","sessionId":id,"runtimeId":runtime,
+                    "epoch":epoch,"sequence":9,"event":{"kind":"textDelta","payload":"delta"}}),
+                )
+                .unwrap();
+            }
+            write_json(
+                &mut ws,
+                &json!({"type":"resyncRequired","sessionIds":[session]}),
+            )
+            .unwrap();
+            write_json(&mut ws, &json!({"type":"shuttingDown"})).unwrap();
+        });
+        let client = DaemonClient::connect(&address, "test-token".into()).unwrap();
+        server.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !client.is_disconnected() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(client.is_disconnected());
+        assert_eq!(client.take_resync_sessions(), HashSet::from([session]));
+        assert!(client.subscribe(session, runtime).try_recv().is_err());
+        assert_eq!(
+            client
+                .subscribe(other, runtime)
+                .try_recv()
+                .unwrap()
+                .sequence,
+            9
+        );
+        client.unsubscribe(other, runtime);
+        let remaining = client.last_sequences();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].session_id, other);
+    }
+
+    #[test]
+    fn last_handle_drains_queued_notifications_then_closes_only_its_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            assert!(matches!(ws.read(), Ok(Message::Text(_))));
+            write_json(
+                &mut ws,
+                &json!({"type": "hello", "protocolVersion": 9, "daemonVersion": "0.1.0"}),
+            )
+            .unwrap();
+            let notification = ws.read().unwrap();
+            assert!(matches!(
+                serde_json::from_str::<ClientMessage>(notification.to_text().unwrap()),
+                Ok(ClientMessage::Request(Request { request_id, .. })) if request_id.is_nil()
+            ));
+            assert!(matches!(ws.read(), Ok(Message::Close(_))));
+        });
+        let first = DaemonClient::connect(&address, "test-token".into()).unwrap();
+        let last = first.clone();
+        drop(first);
+        last.notify(Uuid::nil(), Uuid::nil(), Command::GetSettings)
+            .unwrap();
+        drop(last);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn probe_checks_the_destination_before_reading_a_token() {
+        for (address, expected) in [
+            ("127.0.0.1:3001", "ws://127.0.0.1:3001/v1"),
+            ("[::1]:34123", "ws://[::1]:34123/v1"),
+            ("ws://localhost:123/v1", "ws://localhost:123/v1"),
+            ("wss://server.example/", "wss://server.example/v1"),
+            ("wss://server.example:443/v1", "wss://server.example/v1"),
+        ] {
+            assert_eq!(probe_url(address).unwrap().as_str(), expected);
+        }
+        for address in [
+            "",
+            "http://localhost",
+            "https://server.example",
+            "server.example:123",
+            "ws://192.168.1.2:123",
+            "ws://0.0.0.0:123",
+            "ws://localhost.example:123",
+            "ws://localhost:0",
+            "ws://localhost:",
+            "wss://server.example/manage/v1",
+            "wss://server.example/?secret",
+            "wss://user:secret@server.example",
+            "wss://server.example/#secret",
+            "wss://server.example\\path",
+            "wss://",
+        ] {
+            assert_eq!(
+                DaemonClient::validate_address(address),
+                Err(ProbeError::InvalidAddress)
+            );
+        }
+    }
+
+    fn probe_reply(reply: serde_json::Value) -> Result<DaemonInfo, ProbeError> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            let message = ws.read().unwrap();
+            let hello: serde_json::Value =
+                serde_json::from_str(message.to_text().unwrap()).unwrap();
+            assert_eq!(hello["type"], "hello");
+            assert_eq!(hello["probeOnly"], true);
+            assert_eq!(hello["protocolVersion"], 9);
+            assert_eq!(hello["token"], "test-token");
+            assert_eq!(hello["resumeFrom"], json!([]));
+            write_json(&mut ws, &reply).unwrap();
+            assert!(matches!(ws.read(), Ok(Message::Close(_))));
+        });
+        let result = DaemonClient::probe(&address, "test-token", Duration::from_secs(3));
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn probe_only_reads_hello_and_never_infers_a_release_from_legacy_version() {
+        let info = probe_reply(json!({
+            "type": "hello", "protocolVersion": 9, "daemonVersion": "0.1.0",
+            "rememberedSession": "private-ticket", "futureField": {"ok": true}
+        }))
+        .unwrap();
+        assert_eq!(info.daemon_version, "0.1.0");
+        assert_eq!(info.release_version, None);
+        assert!(
+            info.epoch.is_none() && info.build_id.is_none() && info.installation_kind.is_none()
+        );
+        assert!(info.capabilities.is_empty());
+        assert!(
+            !serde_json::to_string(&info)
+                .unwrap()
+                .contains("private-ticket")
+        );
+    }
+
+    #[test]
+    fn probe_reports_failures_without_copying_remote_text() {
+        for (reply, error) in [
+            (
+                json!({"type": "rejected", "message": "authentication failed: test-token"}),
+                ProbeError::Authentication,
+            ),
+            (
+                json!({"type": "rejected", "message": "protocol 9 is unsupported; expected 10"}),
+                ProbeError::Protocol,
+            ),
+            (
+                json!({"type": "hello", "protocolVersion": 10, "daemonVersion": "v10"}),
+                ProbeError::Protocol,
+            ),
+            (
+                json!({"type": "hello", "protocolVersion": 9}),
+                ProbeError::InvalidResponse,
+            ),
+            (json!({"type": "shuttingDown"}), ProbeError::InvalidResponse),
+        ] {
+            assert_eq!(probe_reply(reply), Err(error));
+            assert!(!error.to_string().contains("test-token"));
+        }
+    }
+
+    #[test]
+    fn missing_service_endpoint_is_not_a_management_status() {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut buf = [0u8; 1024];
+            assert!(tcp.read(&mut buf).unwrap() > 0);
+            tcp.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        assert_eq!(
+            DaemonClient::probe(&address, "test-token", Duration::from_secs(3)),
+            Err(ProbeError::Connection)
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn probe_times_out_during_the_websocket_upgrade() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let started = Instant::now();
+        let result = DaemonClient::probe(&address, "test-token", Duration::from_millis(100));
+        assert_eq!(result, Err(ProbeError::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn probe_does_not_send_a_token_to_a_plaintext_server_over_wss() {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("wss://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut bytes = [0; 4096];
+            let n = tcp.read(&mut bytes).unwrap();
+            if n > 0 {
+                assert_eq!(bytes[0], 0x16, "expected a TLS handshake");
+                assert!(!String::from_utf8_lossy(&bytes[..n]).contains("test-token"));
+                let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            }
+        });
+        assert_eq!(
+            DaemonClient::probe(&url, "test-token", Duration::from_secs(5)),
+            Err(ProbeError::Connection)
+        );
+        server.join().unwrap();
     }
 }

@@ -1,15 +1,69 @@
 use std::io::Write as _;
 use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
-use launcher_protocol::{DAEMON_TOKEN_ENV, DaemonReady, PROTOCOL_VERSION};
+use launcher_protocol::{
+    DAEMON_TOKEN_ENV, DaemonIdentity, DaemonReady, InstallationKind, PROTOCOL_VERSION,
+};
+
+const VERSION: &str = env!("LAUNCHER_RELEASE_VERSION");
+const BUILD_ID: &str = env!("LAUNCHER_BUILD_ID");
 
 fn main() -> anyhow::Result<()> {
-    launcher_diagnostics::start("daemon", env!("CARGO_PKG_VERSION"));
-    let outcome = run();
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|s| s == "run") {
+        args.next();
+    }
+    // Called once by init, before the staging directory is published. Normal
+    // managed startup has no create permission in the SQLite open flags.
+    if args.peek().is_some_and(|s| s == "--initialize-database") {
+        args.next();
+        let data = PathBuf::from(args.next().context("missing instance data directory")?);
+        if args.next().is_some() || !data.is_absolute() || !data.symlink_metadata()?.is_dir() {
+            bail!("invalid instance data directory");
+        }
+        let db = data.join("app.db");
+        std::fs::File::create_new(&db)?;
+        launcher_core::persistence::StateStore::managed(db).load()?;
+        return Ok(());
+    }
+    let arguments = Arguments::parse(args)?;
+    if arguments.version {
+        if arguments.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "schema": 1, "releaseVersion": VERSION, "buildId": BUILD_ID,
+                    "protocolVersion": PROTOCOL_VERSION
+                })
+            );
+        } else {
+            println!("launcher-daemon {VERSION} ({BUILD_ID})");
+        }
+        return Ok(());
+    }
+    let token = std::env::var(DAEMON_TOKEN_ENV)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .context("launcher-daemon authentication token is missing")?;
+    let verifier = launcher_protocol::web_password::WEB_PASSWORD_ENV;
+    let password = std::env::var_os(verifier);
+    // SAFETY: still single-threaded. Strip secrets before diagnostics starts
+    // its writer, and before any provider or workspace process can inherit them.
+    unsafe {
+        std::env::remove_var(DAEMON_TOKEN_ENV);
+        std::env::remove_var(verifier);
+    }
+    launcher_diagnostics::start_in(
+        "daemon",
+        VERSION,
+        arguments.data_dir.as_ref().map(|d| d.join("logs")),
+    );
+    let outcome = run(arguments, token, password);
     if let Err(error) = &outcome {
         launcher_diagnostics::failed("daemon.failed", error.root_cause());
     }
@@ -17,17 +71,13 @@ fn main() -> anyhow::Result<()> {
     outcome
 }
 
-fn run() -> anyhow::Result<()> {
-    let arguments = Arguments::parse(std::env::args().skip(1))?;
-    let token = std::env::var(DAEMON_TOKEN_ENV)
-        .context("launcher-daemon authentication token is missing")?;
-    // The bearer capability belongs only to this server process. Remove it
-    // before any provider or workspace subprocess can inherit the daemon's
-    // environment.
-    unsafe { std::env::remove_var(DAEMON_TOKEN_ENV) };
-    let web_ui = match std::env::var_os(launcher_protocol::web_password::WEB_PASSWORD_ENV) {
+fn run(
+    arguments: Arguments,
+    token: String,
+    password: Option<std::ffi::OsString>,
+) -> anyhow::Result<()> {
+    let web_ui = match password {
         Some(value) => {
-            unsafe { std::env::remove_var(launcher_protocol::web_password::WEB_PASSWORD_ENV) };
             let password =
                 serde_json::from_str(value.to_str().context("invalid Web UI verifier")?)?;
             let app = std::env::var_os(launcher_protocol::APP_EXECUTABLE_ENV)
@@ -50,15 +100,25 @@ fn run() -> anyhow::Result<()> {
         .with_context(|| format!("could not bind launcher-daemon to {}", arguments.bind))?;
     let address = listener.local_addr()?;
     ensure_bind_allowed(address, arguments.allow_non_loopback)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        signal_hook::flag::register(signal, shutdown.clone())?;
+    }
     let ready = DaemonReady {
         address: address.to_string(),
         protocol_version: PROTOCOL_VERSION,
         pid: std::process::id(),
     };
-    println!("{}", serde_json::to_string(&ready)?);
-    std::io::stdout().flush()?;
+    let announce = || -> anyhow::Result<()> {
+        println!("{}", serde_json::to_string(&ready)?);
+        std::io::stdout().flush()?;
+        Ok(())
+    };
+    if !arguments.managed {
+        announce()?;
+    }
 
-    let shutdown = Arc::new(AtomicBool::new(false));
     if let Some(parent_pid) = arguments.parent_pid {
         let monitor_shutdown = shutdown.clone();
         std::thread::Builder::new()
@@ -74,7 +134,16 @@ fn run() -> anyhow::Result<()> {
             })?;
     }
 
-    let task_path = launcher_core::persistence::StateStore::default_path();
+    let (task_path, settings_path) = if let Some(data) = &arguments.data_dir {
+        launcher_core::projectless::set_workspace_root(Some(data.join("projects")));
+        launcher_core::model_catalog::set_cache_directory(data.join("model-cache"))?;
+        (data.join("app.db"), data.join("settings.json"))
+    } else {
+        (
+            launcher_core::persistence::StateStore::default_path(),
+            launcher_core::DaemonSettings::default_path(),
+        )
+    };
     let app_settings_path = task_path.with_file_name("app.json");
     let client_settings_path = task_path.with_file_name("settings.json");
     let daemon_language = [&app_settings_path, &client_settings_path]
@@ -90,23 +159,55 @@ fn run() -> anyhow::Result<()> {
         })
         .unwrap_or_default();
     launcher_core::i18n::set_language(daemon_language);
-    let settings = launcher_core::DaemonSettingsStore::open_with_legacy(
-        launcher_core::DaemonSettings::default_path(),
-        [client_settings_path],
-    )
-    .context("could not load daemon settings")?;
-    let task_store = launcher_core::persistence::StateStore::daemon(task_path);
+    let settings =
+        launcher_core::DaemonSettingsStore::open_with_legacy(settings_path, [client_settings_path])
+            .context("could not load daemon settings")?;
+    let instance_id = if arguments.managed {
+        let root = arguments
+            .data_dir
+            .as_deref()
+            .and_then(|p| p.parent())
+            .context("missing managed instance directory")?;
+        Some(launcher_manager::Config::load(root)?.instance_id)
+    } else {
+        None
+    };
+    let task_store = if arguments.managed {
+        launcher_core::persistence::StateStore::managed_existing(task_path)
+    } else {
+        launcher_core::persistence::StateStore::daemon(task_path)
+    };
+    let backend = Arc::new(launcher_core::daemon::LauncherBackend::new(
+        settings, task_store,
+    )?);
+    if arguments.managed {
+        // Let the manager budget a slow database open or schema migration
+        // separately from the short, authenticated network probe.
+        announce()?;
+    }
     launcher_core::serve(
         listener,
         token,
-        Arc::new(launcher_core::daemon::LauncherBackend::new(
-            settings, task_store,
-        )?),
+        backend,
         shutdown,
         launcher_core::ServerOptions {
+            identity: Some(DaemonIdentity {
+                instance_id,
+                release_version: VERSION.into(),
+                build_id: Some(BUILD_ID.into()),
+                installation_kind: if arguments.managed {
+                    InstallationKind::Managed
+                } else if arguments.parent_pid.is_some()
+                    && std::env::var_os(launcher_protocol::APP_EXECUTABLE_ENV).is_some()
+                {
+                    InstallationKind::DesktopBundled
+                } else {
+                    InstallationKind::Standalone
+                },
+            }),
             allowed_origins: arguments.allowed_origins.into_iter().collect(),
-            allow_shutdown: arguments.parent_pid.is_some(),
-            enable_background_quota: true,
+            allow_shutdown: !arguments.managed && arguments.parent_pid.is_some(),
+            enable_background_quota: !arguments.no_background_quota,
             web_ui,
         },
     )
@@ -121,7 +222,13 @@ fn ensure_bind_allowed(address: SocketAddr, allow_non_loopback: bool) -> anyhow:
     )
 }
 
+#[derive(Default)]
 struct Arguments {
+    managed: bool,
+    data_dir: Option<PathBuf>,
+    no_background_quota: bool,
+    version: bool,
+    json: bool,
     bind: String,
     parent_pid: Option<u32>,
     allowed_origins: Vec<String>,
@@ -130,20 +237,34 @@ struct Arguments {
 
 impl Arguments {
     fn parse(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<Self> {
-        let mut bind = "127.0.0.1:0".to_owned();
-        let mut parent_pid = None;
-        let mut allowed_origins = Vec::new();
-        let mut allow_non_loopback = false;
+        let mut parsed = Self {
+            bind: "127.0.0.1:0".to_owned(),
+            ..Self::default()
+        };
         let mut arguments = arguments.into_iter();
         while let Some(argument) = arguments.next() {
             match argument.as_str() {
+                "--version" | "-V" => parsed.version = true,
+                "--json" => parsed.json = true,
+                "--managed" => parsed.managed = true,
+                "--no-background-quota" => parsed.no_background_quota = true,
+                "--data-dir" => {
+                    let path = arguments
+                        .next()
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute())
+                        .context("--data-dir requires an absolute path")?;
+                    if parsed.data_dir.replace(path).is_some() {
+                        bail!("duplicate --data-dir");
+                    }
+                }
                 "--bind" => {
-                    bind = arguments
+                    parsed.bind = arguments
                         .next()
                         .ok_or_else(|| anyhow!("--bind requires an address"))?;
                 }
                 "--parent-pid" => {
-                    parent_pid = Some(
+                    parsed.parent_pid = Some(
                         arguments
                             .next()
                             .ok_or_else(|| anyhow!("--parent-pid requires a process id"))?
@@ -156,14 +277,14 @@ impl Arguments {
                         .next()
                         .filter(|origin| !origin.trim().is_empty())
                         .ok_or_else(|| anyhow!("--allow-origin requires an origin"))?;
-                    allowed_origins.push(origin);
+                    parsed.allowed_origins.push(origin);
                 }
                 "--allow-non-loopback" => {
-                    allow_non_loopback = true;
+                    parsed.allow_non_loopback = true;
                 }
                 "--help" | "-h" => {
                     println!(
-                        "usage: {} [--bind ADDRESS] [--allow-non-loopback] [--parent-pid PID] [--allow-origin ORIGIN]...",
+                        "usage: {} [--version [--json]] | [run] [--bind ADDRESS] [--data-dir ABSOLUTE_PATH] [--no-background-quota] [--allow-non-loopback] [--parent-pid PID] [--allow-origin ORIGIN]...",
                         env!("CARGO_BIN_NAME")
                     );
                     std::process::exit(0);
@@ -171,12 +292,17 @@ impl Arguments {
                 unknown => bail!("unknown argument {unknown:?}"),
             }
         }
-        Ok(Self {
-            bind,
-            parent_pid,
-            allowed_origins,
-            allow_non_loopback,
-        })
+        if parsed.managed
+            && (parsed.data_dir.is_none()
+                || parsed.parent_pid.is_none()
+                || parsed.allow_non_loopback)
+        {
+            bail!("managed workers require a private directory, supervisor and loopback listener");
+        }
+        if parsed.json && !parsed.version {
+            bail!("--json requires --version");
+        }
+        Ok(parsed)
     }
 }
 

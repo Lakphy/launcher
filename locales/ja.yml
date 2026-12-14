@@ -120,6 +120,22 @@ daemon.reveal_token: トークンを表示
 daemon.hide_token: トークンを隠す
 daemon.regenerate_token: 再生成
 daemon.security_warning: このトークンは、このマシン上のタスク、ファイル、Git、添付ファイル、コーディングエージェントへの完全なアクセス権を持ちます。プライベートネットワーク外では信頼できる TLS プロキシ経由で WSS を使用してください。
+daemon.service_refresh: 状態を更新
+daemon.service_check: 更新を確認
+daemon.service_apply: 今すぐ更新
+daemon.service_schedule: 待機時に更新
+daemon.service_cancel: 更新予約を取り消す
+daemon.service_retry: 再接続
+daemon.service_paused: サービス更新のため一時的に切断しました。
+daemon.service_busy: 処理と保存が完了するまでお待ちください。
+daemon.service_current: サービスは最新の状態です。
+daemon.service_source: 更新元が設定されていないか、アクセスできません。
+daemon.service_last_seen: "最終応答 %{time}"
+daemon.service_unreachable: サービスに接続できません。現在の状態は未確認です。
+daemon.service_last_healthy: "最後に正常だった daemon のバージョンは %{version} です。"
+daemon.service_confirm: "更新すると daemon、マネージャー、ホスト CLI が再起動します。確定前の検証に失敗した場合、安全を確認してから元に戻します。"
+daemon.service_unknown: "リクエスト %{id} の結果は未確認です。状態を更新してください。"
+daemon.service_loading: サービスに接続中…
 daemon.external_title: 外部デーモン
 daemon.external_description: このデスクトップは Launcher の外部で管理されているデーモンに接続しています。リスナー、ブラウザオリジン、トークンは接続先ホストで設定してください。
 daemon.web_external_description: Launcher Web はブラウザの外部で管理されているデーモンに接続します。リスナー、ブラウザオリジン、トークンは接続先ホストで設定してください。
@@ -764,6 +780,7 @@ errors.answer_provider_permission: "%{provider} の権限リクエストに回�
 errors.answer_provider_question: "%{provider} の質問に回答できませんでした：%{error}"
 errors.initialize_codex_app_server: Codex app-server を初期化できませんでした
 errors.register_computer_use_skill: Launcher のコンピュータ操作スキルを Codex に登録できませんでした
+errors.opencode_history_gap: "再接続後に OpenCode の応答を完全に復元できませんでした。再試行する前に元のセッションを確認してください。"
 errors.codex_thread_open_incomplete: Codex はスレッドを開く処理を完了しませんでした
 errors.codex_goals_unsupported: このバージョンの Codex はスレッドゴールに対応していません
 errors.provider_receive_prompt: "%{provider} はプロンプトを受信できませんでした"

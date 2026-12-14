@@ -76,9 +76,13 @@ jobs:
         if: runner.os == 'Linux'
         run: bun install --frozen-lockfile
 
-      - name: Check generated protocol and browser client
+      - name: Check generated protocol, SDK, Web and mobile clients
         if: runner.os == 'Linux'
         run: |
           bun run protocol:check
           bun run --filter @launcher/client check
           bun run --filter @launcher/client test
+          bun run --filter @launcher/web typecheck
+          bun run --filter @launcher/web test
+          bun run --filter @launcher/mobile typecheck
+          bun run --filter @launcher/mobile test

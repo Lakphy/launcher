@@ -1,6 +1,6 @@
 import * as stylex from '@stylexjs/stylex'
-import type { DaemonSettings, Project } from '@launcher/client'
-import { useState } from 'react'
+import { activeUpdate, type DaemonSettings, type Project, type ServiceController } from '@launcher/client'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import { useCopyFeedback } from '@/hooks/use-copy-feedback'
 import { FONT_SIZE_OPTIONS, useAppearance, type ThemeChoice } from '@/lib/appearance'
 import { bundledWebUI, useDaemon } from '@/lib/daemon-context'
@@ -124,7 +124,7 @@ export function SettingsView({
     setCodeFontSize,
     setRenderMath,
   } = useAppearance()
-  const { config, disconnect, forget, reconnect } = useDaemon()
+  const { client, config, disconnect, forget, reconnect } = useDaemon()
   const urlCopy = useCopyFeedback()
   const tokenCopy = useCopyFeedback()
   const [revealTokenPage, setRevealTokenPage] = useState<SettingsPageId | null>(null)
@@ -272,6 +272,7 @@ export function SettingsView({
     return (
       <div {...stylex.props(styles.scroll)}>
         <div {...stylex.props(styles.inner)}>
+          {client ? <ServicePanel service={client.service} /> : null}
           <div {...stylex.props(styles.card)}>
             <div {...stylex.props(styles.row, styles.rowFirst)}>
               <div {...stylex.props(styles.rowLeft)}>
@@ -361,6 +362,70 @@ export function SettingsView({
               aria-label={t('settings.render_math')}
             />
           </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+
+export function ServicePanel({ service }: { service: ServiceController }) {
+  const { t } = useI18n()
+  const { status, update, error, busy, paused, lastSeenAt } = useSyncExternalStore(service.subscribe, service.snapshot)
+  useEffect(() => { void service.refresh() }, [service])
+  function confirmUpdate(mode: 'now' | 'whenIdle') {
+    if (!update || !status?.instanceId) return
+    const title = mode === 'now' ? t('daemon.service_apply') : t('daemon.service_schedule')
+    if (window.confirm([
+      title, service.address, status.instanceId,
+      `Daemon / Manager / CLI · ${status.runningVersion ?? '—'} → ${update.latestEligible}`,
+      update.targetDigest,
+    ].join('\n'))) void service.apply(mode, update)
+  }
+  return (
+    <div {...stylex.props(styles.card)}>
+      <div {...stylex.props(styles.row, styles.rowFirst)}>
+        <div {...stylex.props(styles.rowLeft)} aria-live="polite">
+          <span {...stylex.props(styles.rowTitle)}>{t('daemon.external_title')}</span>
+          <span {...stylex.props(styles.rowDesc)}>
+            Daemon {status?.runningVersion ?? '—'} · Manager {status?.managerVersion ?? '—'} · CLI {status?.serverCliVersion ?? '—'}
+          </span>
+          {!status?.runningVersion && status?.lastHealthy && (
+            <span {...stylex.props(styles.rowDesc)}>
+              Daemon {status.lastHealthy.runningVersion} · {t('daemon.service_last_seen', { time: new Date(status.lastHealthy.checkedAt * 1000).toLocaleString() })}
+            </span>
+          )}
+          {!status?.runningVersion && status?.daemonVersion && (
+            <span {...stylex.props(styles.monoValue)}>daemonVersion {status.daemonVersion}</span>
+          )}
+          <span {...stylex.props(styles.monoValue)}>{status?.instanceId} {status?.buildId}</span>
+          <span {...stylex.props(styles.rowDesc)}>
+            {update?.updateAvailable === false && t('daemon.service_current')}
+            {update?.latestEligible ?? update?.targetVersion} {update?.state} {update?.error}
+            {update?.blockers?.map((entry) => ' · ' + entry.kind + ' × ' + (entry.count ?? 1))}
+          </span>
+          {lastSeenAt && <span {...stylex.props(styles.rowDesc)}>{t('daemon.service_last_seen', { time: new Date(lastSeenAt).toLocaleString() })}</span>}
+          {paused && <span>{t('daemon.service_paused')}</span>}
+          {error && <span role="alert">{error === 'clientBusy' ? t('daemon.service_busy')
+            : error === 'updateSourceUnavailable' ? t('daemon.service_source')
+            : error === 'connectionFailed' || error === 'timeout' ? t('daemon.service_unreachable') : error}</span>}
+        </div>
+      </div>
+      <div {...stylex.props(styles.row)}>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <Button variant="secondary" size="sm" disabled={busy} onClick={service.refresh}>{t('daemon.service_refresh')}</Button>
+          {status?.instanceId && !activeUpdate(update) && (
+            <Button variant="secondary" size="sm" disabled={busy} onClick={service.check}>{t('daemon.service_check')}</Button>
+          )}
+          {update?.latestEligible && update.planId && update.canApplyNow && (
+            <Button variant="secondary" size="sm" disabled={busy} onClick={() => confirmUpdate('now')}>{t('daemon.service_apply')}</Button>
+          )}
+          {update?.latestEligible && update.planId && update.canSchedule && (
+            <Button variant="secondary" size="sm" disabled={busy} onClick={() => confirmUpdate('whenIdle')}>{t('daemon.service_schedule')}</Button>
+          )}
+          {activeUpdate(update) && update?.canCancel !== false && (
+            <Button variant="secondary" size="sm" disabled={busy} onClick={() => void service.cancel(update?.operationId)}>{t('daemon.service_cancel')}</Button>
+          )}
         </div>
       </div>
     </div>

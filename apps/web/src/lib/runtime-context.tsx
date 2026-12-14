@@ -150,6 +150,7 @@ interface RuntimeContextValue {
     prompt: string,
     attachments?: MessageAttachment[],
     providerPromptOverride?: string,
+    queuedMessageId?: string,
   ) => Promise<void>
   steerPrompt: (
     session: AgentSession,
@@ -455,17 +456,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           ) ?? saved
           const nextQueued = latest.queued_messages?.[0]
           if (!nextQueued) return
-          const dequeued = {
-            ...latest,
-            queued_messages: latest.queued_messages?.slice(1),
-          }
-          cacheSession(dequeued)
-          const persisted = await persistOrdered(dequeued)
+          // Persist the queue removal and the submitted message together.
           await sendPromptRef.current?.(
-            persisted,
+            latest,
             nextQueued.display_content ?? nextQueued.content,
             nextQueued.attachments ?? [],
             nextQueued.content,
+            nextQueued.id,
           )
         })
         .catch((error) => toast.error(errorMessage(error)))
@@ -475,7 +472,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           }
         })
     },
-    [config, queryClient, cacheSession, persistOrdered, finalizeSettledTurn],
+    [config, queryClient, finalizeSettledTurn],
   )
 
   const subscribe = useCallback(
@@ -892,6 +889,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       rawPrompt: string,
       attachments: MessageAttachment[] = [],
       providerPromptOverride?: string,
+      queuedMessageId?: string,
     ) => {
       if (!client || !config || phase !== 'connected') {
         throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
@@ -909,6 +907,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       const currentSession = queryClient.getQueryData<AgentSession>(
         daemonKeys.session(config.address, inputSession.id),
       ) ?? inputSession
+      if (queuedMessageId && (currentSession.status !== 'idle' ||
+        currentSession.queued_messages?.[0]?.id !== queuedMessageId ||
+        checkpointCaptures.current.has(currentSession.id))) return
       if (currentSession.status === 'background' && steerPromptRef.current) {
         await steerPromptRef.current(currentSession, prompt, attachments, providerPrompt)
         return
@@ -929,7 +930,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         await attachSession(currentSession)
       }
 
-      let session = beginTurn(currentSession, prompt, attachments)
+      let session = beginTurn(currentSession, prompt, attachments, queuedMessageId)
       cacheSession(session)
       // The ids ride along with the prompt so every other client attached to
       // the runtime mirrors this turn and its user message under the same rows.
@@ -1020,6 +1021,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           runtime.runtimeId,
         )
       } catch (error) {
+        if (!client.connected || client.daemonInfo?.capabilities.includes('sessionHeads')) {
+          client.reconcileSession(session.id)
+          throw error
+        }
         removeRuntime(session.id)
         const failed = reduceRuntimeEvent(
           session,
@@ -1417,7 +1422,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       try {
         const runtime = entries.current.get(session.id)
         const response = await client.request(
-          { type: 'forkSessionFromResponse', turnCount },
+          { type: 'forkSessionFromResponse', turnCount, expectedTailId: session.turns.at(-1)?.id },
           session.id,
           runtime?.runtimeId,
         )
@@ -1463,7 +1468,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         if (pendingPersistence) await pendingPersistence
         const runtime = entries.current.get(session.id)
         const response = await client.request(
-          { type: 'rewindSessionToMessage', turnCount },
+          { type: 'rewindSessionToMessage', turnCount, expectedTailId: session.turns.at(-1)?.id },
           session.id,
           runtime?.runtimeId,
         )
@@ -1535,6 +1540,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     }, 5_000)
     return () => window.clearInterval(timer)
   }, [client, phase, hasLiveBackgroundWork, backgroundWork, refreshBackgroundWork])
+
+  useEffect(() => client?.service?.registerSaveGuard(() =>
+    !persistenceTails.current.size && !checkpointCaptures.current.size &&
+    !projectionPersistTimers.current.size && !responseForksInFlight.current.size &&
+    !messageRewindsInFlight.current.size && !restartRequests.current.size &&
+    ![...pendingSteers.current.values()].some((steers) => steers.length > 0)
+  ), [client])
 
   // If the daemon restarted (epoch changed) across a reconnect, drop stale
   // local runtime entries so the next attach/send starts fresh.

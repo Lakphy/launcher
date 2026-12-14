@@ -99,6 +99,7 @@ fn connect_remote(
         .name(format!("launcher-daemon-session-{session_id}"))
         .spawn(move || {
             let mut client = thread_initial_client;
+            let mut replay_cursor = replay_cursor;
             let mut remote_events = client.subscribe(session_id, runtime_id);
             loop {
                 let disconnected = loop {
@@ -134,6 +135,7 @@ fn connect_remote(
                             {
                                 return;
                             }
+                            replay_cursor = Some(cursor);
                             if process_exited {
                                 break false;
                             }
@@ -202,6 +204,7 @@ fn connect_remote(
         return Err(error.into());
     }
     Ok(DriverHandle::from_control(Arc::new(RemoteDriverControl {
+        daemon,
         client: active_client,
         session_id,
         runtime_id,
@@ -213,6 +216,7 @@ fn connect_remote(
 }
 
 struct RemoteDriverControl {
+    daemon: launcher_client::DaemonSupervisor,
     client: Arc<Mutex<launcher_client::DaemonClient>>,
     session_id: uuid::Uuid,
     runtime_id: uuid::Uuid,
@@ -223,26 +227,32 @@ struct RemoteDriverControl {
 }
 
 impl RemoteDriverControl {
-    fn notify(&self, command: launcher_client::Command) {
+    fn request(&self, command: launcher_client::Command) {
         let client = self.client.lock().clone();
-        if let Err(error) = client.notify(self.session_id, self.runtime_id, command) {
-            let mut event = launcher_diagnostics::Event::scoped(
-                "rpc.notify_failed",
-                self.session_id,
-                self.runtime_id,
-            );
-            event.describe_error(error.as_ref());
-            event.emit();
-            let _ = self.events.send(DriverEvent::Error(format!(
-                "launcher-daemon command failed: {error}"
-            )));
-        }
+        let session = self.session_id;
+        let operation = command.operation_name();
+        // Enqueue before spawning: a fast Cancel cannot overtake its Prompt.
+        let reply = client.request_control(session, self.runtime_id, command);
+        let daemon = self.daemon.clone();
+        smol::spawn(async move {
+            let result = match reply {
+                Ok(reply) => reply.await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                // A concurrent client may already own the turn. Report the
+                // command failure separately, then rehydrate authoritative
+                // state. Never synthesize a provider error or turn end.
+                daemon.report_command_error(session, format!("{operation}: {error}"));
+            }
+        })
+        .detach();
     }
 }
 
 impl DriverControl for RemoteDriverControl {
     fn prompt(&self, prompt: String, turn_id: Option<uuid::Uuid>, message_id: Option<uuid::Uuid>) {
-        self.notify(launcher_client::Command::Prompt {
+        self.request(launcher_client::Command::Prompt {
             prompt,
             turn_id,
             message_id,
@@ -254,25 +264,25 @@ impl DriverControl for RemoteDriverControl {
     }
 
     fn steer(&self, prompt: String) {
-        self.notify(launcher_client::Command::Steer { prompt });
+        self.request(launcher_client::Command::Steer { prompt });
     }
 
     fn cancel(&self) {
-        self.notify(launcher_client::Command::Cancel);
+        self.request(launcher_client::Command::Cancel);
     }
 
     fn cancel_computer_use(&self) {
-        self.notify(launcher_client::Command::CancelComputerUse);
+        self.request(launcher_client::Command::CancelComputerUse);
     }
 
     fn refresh_background_work(&self) {
-        self.notify(launcher_client::Command::RefreshBackgroundWork);
+        self.request(launcher_client::Command::RefreshBackgroundWork);
     }
 
     fn stop_background_work(&self, key: BackgroundWorkKey, control_id: String) {
         match serde_json::to_value(key) {
             Ok(key) => {
-                self.notify(launcher_client::Command::StopBackgroundWork { key, control_id })
+                self.request(launcher_client::Command::StopBackgroundWork { key, control_id })
             }
             Err(error) => {
                 let _ = self.events.send(DriverEvent::Error(format!(
@@ -283,7 +293,7 @@ impl DriverControl for RemoteDriverControl {
     }
 
     fn respond(&self, request_id: String, option_id: String) {
-        self.notify(launcher_client::Command::Respond {
+        self.request(launcher_client::Command::Respond {
             request_id,
             option_id,
         });
@@ -294,22 +304,22 @@ impl DriverControl for RemoteDriverControl {
         request_id: String,
         answers: Vec<launcher_protocol::model::UserInputAnswer>,
     ) {
-        self.notify(launcher_client::Command::RespondUserInput {
+        self.request(launcher_client::Command::RespondUserInput {
             request_id,
             answers,
         });
     }
 
     fn goal(&self, operation: launcher_protocol::model::GoalOperation) {
-        self.notify(launcher_client::Command::Goal { operation });
+        self.request(launcher_client::Command::Goal { operation });
     }
 
     fn rename(&self, title: String) {
-        self.notify(launcher_client::Command::RenameSession { title });
+        self.request(launcher_client::Command::RenameSession { title });
     }
 
     fn run_computer_tool(&self, request: ComputerToolRequest) {
-        self.notify(launcher_client::Command::RunComputerTool {
+        self.request(launcher_client::Command::RunComputerTool {
             request: launcher_client::WireComputerToolRequest {
                 call_id: request.call_id,
                 tool: request.tool,
@@ -319,7 +329,7 @@ impl DriverControl for RemoteDriverControl {
     }
 
     fn reject_computer_tool(&self, request: ComputerToolRequest, reason: String) {
-        self.notify(launcher_client::Command::RejectComputerTool {
+        self.request(launcher_client::Command::RejectComputerTool {
             request: launcher_client::WireComputerToolRequest {
                 call_id: request.call_id,
                 tool: request.tool,
@@ -383,7 +393,7 @@ impl DriverControl for RemoteDriverControl {
     }
 
     fn close(&self) {
-        self.notify(launcher_client::Command::CloseSession);
+        self.request(launcher_client::Command::CloseSession);
     }
 }
 

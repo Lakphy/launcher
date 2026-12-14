@@ -30,6 +30,7 @@ export function beginTurn(
   clock: MobileRuntimeClock,
   attachments: MessageAttachment[] = [],
   providerPromptOverride?: string,
+  queuedMessageId?: string,
 ): AgentSession {
   const now = clock.nowSeconds();
   const turnId = clock.randomUUID();
@@ -39,6 +40,9 @@ export function beginTurn(
     : providerPromptOverride.trim();
   return {
     ...session,
+    ...(queuedMessageId ? {
+      queued_messages: session.queued_messages?.filter((row) => row.id !== queuedMessageId),
+    } : {}),
     auto_title:
       session.messages.length === 0 && session.title === 'New task' && !session.auto_title
         ? promptTitle(visiblePrompt || attachments[0]?.name || '')
@@ -49,7 +53,7 @@ export function beginTurn(
     messages: [
       ...session.messages,
       {
-        id: clock.randomUUID(),
+        id: queuedMessageId ?? clock.randomUUID(),
         turn_id: turnId,
         role: 'user',
         content: providerPrompt,

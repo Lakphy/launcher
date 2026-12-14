@@ -1,3 +1,4 @@
+import { loopbackHost } from "@launcher/client";
 import * as Haptics from "expo-haptics";
 import type { SymbolViewProps } from "expo-symbols";
 import { router, Stack, useLocalSearchParams } from "expo-router";
@@ -21,10 +22,7 @@ import { AppSymbol } from "@/components/app-symbol";
 import { Radius } from "@/constants/theme";
 import { useTheme } from "@/hooks/use-theme";
 import { useDaemon } from "@/lib/daemon-context";
-import {
-  isPrivateDaemonAddress,
-  normalizeDaemonAddress,
-} from "@/lib/daemon-profile";
+import { normalizeDaemonAddress } from "@/lib/daemon-profile";
 
 export default function DaemonEditorScreen() {
   const colors = useNativeFormColors();
@@ -47,14 +45,16 @@ export default function DaemonEditorScreen() {
     try {
       const normalized = normalizeDaemonAddress(address);
       if (normalized.startsWith("wss://")) return "secure";
-      return isPrivateDaemonAddress(normalized) ? "private" : "insecure";
+      return loopbackHost(new URL(normalized).hostname) ? "private" : "insecure";
     } catch {
       return "invalid";
     }
   }, [address]);
+  const keepToken = Boolean(profile && security && security !== "invalid" &&
+    normalizeDaemonAddress(address) === profile.address);
   const canSave = Boolean(
     address.trim() &&
-    (profile || token.trim()) &&
+    (keepToken || token.trim()) &&
     security !== "invalid" &&
     security !== "insecure" &&
     !saving &&
@@ -250,7 +250,7 @@ export default function DaemonEditorScreen() {
                 setToken(value);
                 setLocalError(null);
               }}
-              placeholder={profile ? "Unchanged" : "Required"}
+              placeholder={keepToken ? "Unchanged" : "Required"}
               placeholderTextColor={colors.placeholder}
               returnKeyType="done"
               secureTextEntry={!revealed}
@@ -292,7 +292,7 @@ export default function DaemonEditorScreen() {
           </View>
         </View>
 
-        <ConnectionFootnote profile={Boolean(profile)} security={security} />
+        <ConnectionFootnote profile={keepToken} security={security} />
 
         {localError && (
           <View accessibilityLiveRegion="polite" style={styles.messageRow}>
@@ -391,11 +391,11 @@ function ConnectionFootnote({
       web: "warning",
     };
     text =
-      "Public plaintext connections are blocked. Use wss:// for this host.";
+      "Remote connections require wss://.";
   } else if (security === "private") {
     color = colors.warning;
     icon = { ios: "wifi", android: "wifi", web: "wifi" };
-    text = "Unencrypted connection. Use it only on a LAN or tailnet you trust.";
+    text = "Local loopback connection.";
   } else if (security === "secure") {
     color = colors.success;
     icon = { ios: "lock.fill", android: "lock", web: "lock" };

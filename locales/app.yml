@@ -236,6 +236,38 @@ daemon.regenerate_token:
   en: Regenerate
 daemon.security_warning:
   en: The token grants full access to tasks, files, Git, attachments, and coding agents on this machine. Use WSS through a trusted TLS proxy outside a private network.
+daemon.service_refresh:
+  en: Refresh status
+daemon.service_check:
+  en: Check for updates
+daemon.service_apply:
+  en: Update service now
+daemon.service_schedule:
+  en: Update when idle
+daemon.service_cancel:
+  en: Cancel scheduled update
+daemon.service_retry:
+  en: Retry connection
+daemon.service_paused:
+  en: Temporarily disconnected for the service update.
+daemon.service_busy:
+  en: Wait for active work and pending saves to finish.
+daemon.service_current:
+  en: This service is up to date.
+daemon.service_source:
+  en: The service has no configured update source or cannot reach it.
+daemon.service_last_seen:
+  en: "Last response at %{time}"
+daemon.service_unreachable:
+  en: The service is unreachable. Its current status is unknown.
+daemon.service_last_healthy:
+  en: "Last healthy daemon version %{version}"
+daemon.service_confirm:
+  en: "Updating restarts the daemon, manager and host CLI. Failed pre-commit checks trigger rollback when safe."
+daemon.service_unknown:
+  en: "Result pending for request %{id}. Refresh to check its status."
+daemon.service_loading:
+  en: Contacting the service…
 daemon.external_title:
   en: External daemon
 daemon.external_description:
@@ -1492,6 +1524,8 @@ errors.initialize_codex_app_server:
   en: Failed to initialize Codex app-server
 errors.register_computer_use_skill:
   en: Failed to register Launcher Computer Use skill with Codex
+errors.opencode_history_gap:
+  en: "OpenCode could not recover the full reply after reconnecting. Check the original session before retrying."
 errors.codex_thread_open_incomplete:
   en: Codex did not finish opening its thread
 errors.codex_goals_unsupported:

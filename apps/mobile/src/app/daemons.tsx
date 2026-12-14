@@ -1,8 +1,10 @@
 import * as Haptics from 'expo-haptics';
 import { router, Stack } from 'expo-router';
 import { navigateBack } from '@/components/screen-header';
-import { useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import { activeUpdate, type ServiceController } from '@launcher/client';
 import {
+  Alert,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -81,6 +83,7 @@ export default function DaemonsScreen() {
               }}
               onSelect={(profile) => void select(profile)}
             />
+            {daemon.client ? <ServicePanel service={daemon.client.service} /> : null}
             <View style={styles.footer}>
               <AppSymbol
                 name={{ ios: 'key.horizontal', android: 'key', web: 'key' }}
@@ -129,3 +132,55 @@ const styles = StyleSheet.create({
   emptyTitle: { fontSize: 18, fontWeight: '700' },
   emptyBody: { fontSize: 14, lineHeight: 20, marginTop: 8, maxWidth: 320, textAlign: 'center' },
 });
+
+function ServicePanel({service}: {service: ServiceController}) {
+  const theme = useTheme();
+  const {status, update, error, paused, busy, lastSeenAt} = useSyncExternalStore(service.subscribe,service.snapshot);
+  useEffect(() => {void service.refresh();},[service]);
+  function confirmUpdate(mode: 'now' | 'whenIdle') {
+    if (!update || !status?.instanceId) return;
+    const title = mode === 'now' ? 'Update now' : 'Update when idle';
+    Alert.alert(title, [
+      service.address, status.instanceId,
+      `Daemon / Manager / CLI · ${status.runningVersion ?? '—'} → ${update.latestEligible}`,
+      update.targetDigest,
+    ].join('\n'), [
+      {text: 'Cancel', style: 'cancel'},
+      {text: title, onPress: () => void service.apply(mode, update)},
+    ]);
+  }
+  const button = (label:string, action:()=>Promise<void> | void) => (
+    <Pressable accessibilityRole="button" accessibilityState={{disabled:busy}} disabled={busy}
+      onPress={() => void action()} style={{minHeight:44,justifyContent:'center',paddingHorizontal:10}}>
+      <Text style={{color:busy?theme.textSecondary:NativeTint}}>{label}</Text>
+    </Pressable>
+  );
+  return <View style={{marginTop:20,gap:6}}>
+    <Text style={[styles.sectionTitle,{color:theme.textTertiary}]}>Service updates</Text>
+    <Text style={{color:theme.text}}>Daemon {status?.runningVersion ?? '—'} · Manager {status?.managerVersion ?? '—'} · CLI {status?.serverCliVersion ?? '—'}</Text>
+    {!status?.runningVersion && status?.lastHealthy && (
+      <Text style={{color:theme.textSecondary}}>Last healthy daemon {status.lastHealthy.runningVersion} at {new Date(status.lastHealthy.checkedAt * 1000).toLocaleString()}</Text>
+    )}
+    {!status?.runningVersion && status?.daemonVersion && (
+      <Text style={{color:theme.textSecondary}}>daemonVersion {status.daemonVersion}</Text>
+    )}
+    <Text selectable style={{color:theme.textSecondary}}>{status?.instanceId} {status?.buildId}</Text>
+    <Text accessibilityLiveRegion="polite" style={{color:theme.textSecondary}}>
+      {update?.updateAvailable === false ? 'This service is up to date.' : ''}
+      {update?.latestEligible ?? update?.targetVersion} {update?.state} {update?.error}
+      {update?.blockers?.map((entry) => ' · '+entry.kind+' × '+(entry.count ?? 1))}
+      {paused ? ' · Disconnected temporarily for the update.' : ''}
+      {error === 'clientBusy' ? 'Wait for active work and pending saves to finish.'
+        : error === 'updateSourceUnavailable' ? 'The service has no configured update source or cannot reach it.'
+        : error === 'connectionFailed' || error === 'timeout' ? 'The service is unreachable. Its current status is unknown.' : error}
+    </Text>
+    {lastSeenAt && <Text style={{color:theme.textSecondary}}>Last response at {new Date(lastSeenAt).toLocaleString()}</Text>}
+    <View style={{flexDirection:'row',flexWrap:'wrap'}}>
+      {button('Refresh status', service.refresh)}
+      {status?.instanceId && !activeUpdate(update) && button('Check for updates',service.check)}
+      {update?.latestEligible && update.planId && update.canApplyNow && button('Update now',()=>confirmUpdate('now'))}
+      {update?.latestEligible && update.planId && update.canSchedule && button('Update when idle',()=>confirmUpdate('whenIdle'))}
+      {activeUpdate(update) && update?.canCancel !== false && button('Cancel scheduled update', () => service.cancel(update?.operationId))}
+    </View>
+  </View>;
+}

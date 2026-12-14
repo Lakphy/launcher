@@ -37,6 +37,7 @@ mod frontmatter;
 pub mod git_branch;
 pub mod git_commit;
 pub mod grok_session;
+pub mod host_health;
 mod http_wire;
 pub mod i18n;
 pub mod identity;

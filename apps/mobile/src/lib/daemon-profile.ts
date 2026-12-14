@@ -1,3 +1,5 @@
+import { loopbackHost } from '@launcher/client';
+
 export interface DaemonProfile {
   id: string;
   name: string;
@@ -5,6 +7,7 @@ export interface DaemonProfile {
   createdAt: number;
   updatedAt: number;
   lastConnectedAt: number | null;
+  instanceId?: string;
 }
 
 export interface DaemonProfileInput {
@@ -17,7 +20,8 @@ export function normalizeDaemonAddress(value: string): string {
   let address = value.trim();
   if (!address) throw new Error('Enter the daemon address');
 
-  if (!/^[a-z][a-z\d+.-]*:\/\//i.test(address)) address = `ws://${address}`;
+  const bare = !/^[a-z][a-z\d+.-]*:\/\//i.test(address);
+  if (bare) address = `wss://${address}`;
   if (/^http:\/\//i.test(address)) address = `ws://${address.slice(7)}`;
   if (/^https:\/\//i.test(address)) address = `wss://${address.slice(8)}`;
 
@@ -34,6 +38,7 @@ export function normalizeDaemonAddress(value: string): string {
     throw new Error('The daemon address must contain a host and no credentials');
   }
 
+  if (bare && loopbackHost(url.hostname)) url = new URL('ws://' + value.trim());
   url.pathname = '';
   url.search = '';
   url.hash = '';
@@ -47,6 +52,8 @@ export function normalizeDaemonProfile(
   now = Date.now(),
 ): DaemonProfile {
   const address = normalizeDaemonAddress(input.address);
+  const changed = existing && existing.address !== address;
+  if (changed && !input.token?.trim()) throw new Error('Enter the token for the new daemon address');
   const name = input.name.trim() || displayHost(address);
   return {
     id,
@@ -54,7 +61,8 @@ export function normalizeDaemonProfile(
     address,
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
-    lastConnectedAt: existing?.lastConnectedAt ?? null,
+    lastConnectedAt: changed ? null : existing?.lastConnectedAt ?? null,
+    ...(existing?.address === address && existing.instanceId ? { instanceId: existing.instanceId } : {}),
   };
 }
 
@@ -105,6 +113,7 @@ export function parseDaemonProfiles(value: unknown): DaemonProfile[] {
     if (
       typeof record.id !== 'string' || !record.id || seen.has(record.id) ||
       typeof record.name !== 'string' || typeof record.address !== 'string' ||
+      (record.instanceId !== undefined && (typeof record.instanceId !== 'string' || !record.instanceId.trim())) ||
       typeof record.createdAt !== 'number' || !Number.isFinite(record.createdAt) ||
       typeof record.updatedAt !== 'number' || !Number.isFinite(record.updatedAt) ||
       (record.lastConnectedAt !== null && (
@@ -118,6 +127,7 @@ export function parseDaemonProfiles(value: unknown): DaemonProfile[] {
         id: record.id,
         name: record.name.trim() || displayHost(record.address),
         address: normalizeDaemonAddress(record.address),
+        ...(typeof record.instanceId === 'string' ? { instanceId: record.instanceId } : {}),
         createdAt: record.createdAt,
         updatedAt: record.updatedAt,
         lastConnectedAt: record.lastConnectedAt as number | null,

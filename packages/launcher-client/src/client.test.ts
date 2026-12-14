@@ -86,6 +86,58 @@ async function connect(client: LauncherClient, sockets: FakeSocket[]): Promise<F
 }
 
 describe("LauncherClient", () => {
+  test("exposes authenticated release information and resets it on a legacy connection", async () => {
+    const { client, sockets } = fixture();
+    expect(client.daemonInfo).toBeNull();
+    const connected = client.connect();
+    const socket = sockets[0]!;
+    socket.open();
+    const metadata = {
+      protocolVersion: PROTOCOL_VERSION,
+      daemonVersion: "1.2.3",
+      releaseVersion: "1.2.3",
+      buildId: "linux-arm64-abc",
+      epoch: "00000000-0000-4000-8000-000000000001",
+      installationKind: "standalone" as const,
+      capabilities: ["daemonInfo", "futureCapability"],
+    };
+    socket.receive({
+      type: "hello", ...metadata, futureField: true, rememberedSession: "private-ticket",
+    });
+    await connected;
+    expect(client.daemonInfo).toEqual(metadata);
+    expect(client.serverEpoch).toBe(metadata.epoch);
+    client.disconnect();
+    expect(client.daemonInfo).toBeNull();
+    expect(client.serverEpoch).toBeNull();
+
+    const reconnected = client.connect();
+    sockets[1]!.open();
+    sockets[1]!.receive({ type: "hello", protocolVersion: 9, daemonVersion: "0.1.0" });
+    await reconnected;
+    expect(client.daemonInfo).toEqual({
+      protocolVersion: 9, daemonVersion: "0.1.0", releaseVersion: null, buildId: null,
+      epoch: null, installationKind: null, capabilities: [],
+    });
+    expect(sockets[1]!.sent).toHaveLength(1);
+    client.disconnect();
+  });
+
+  test("unknown distribution kinds do not grant update capabilities", async () => {
+    const { client, sockets } = fixture();
+    const connected = client.connect();
+    sockets[0]!.open();
+    sockets[0]!.receive({
+      type: "hello", protocolVersion: 9, daemonVersion: "2.0.0",
+      installationKind: "futureDistribution", releaseVersion: " ",
+    });
+    await connected;
+    expect(client.daemonInfo?.installationKind).toBe("unknown");
+    expect(client.daemonInfo?.releaseVersion).toBeNull();
+    expect(client.daemonInfo?.capabilities).toEqual([]);
+    client.disconnect();
+  });
+
   test("reconnects a remembered web login using its ticket", async () => {
     const sockets: FakeSocket[] = [];
     const urls: string[] = [];
@@ -108,6 +160,32 @@ describe("LauncherClient", () => {
     await connect(client, sockets);
     expect(JSON.parse(sockets[1]!.sent[0]!).token).toBe("signed ticket");
     expect(urls).toEqual(["ws://localhost:34123/web/v1?remember", "ws://localhost:34123/web/v1?resume"]);
+    const refresh = client.service.refresh();
+    const management = sockets.at(-1)!;
+    management.open();
+    expect(JSON.parse(management.sent[0]!).token).toBe("signed ticket");
+    expect(urls.at(-1)).toBe("ws://localhost:34123/manage/v1");
+    management.receive({type:"status",result:{instanceId:"identity", managementProtocol:1, update:{state:"idle"}}});
+    await refresh;
+    expect(JSON.stringify(client.service.snapshot())).not.toContain("signed ticket");
+    client.disconnect();
+    const verify = async () => {
+      const service = sockets.at(-1)!;
+      service.open();
+      expect(JSON.parse(service.sent[0]!)).toMatchObject({instanceId:"identity",token:"signed ticket"});
+      service.receive({type:"status",result:{instanceId:"identity",managementProtocol:1}});
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      sockets.at(-1)!.open();
+      expect(JSON.parse(sockets.at(-1)!.sent[0]!).token).toBe("signed ticket");
+    };
+    const maintenance = client.connect();
+    await verify();
+    sockets.at(-1)!.receive({type:"rejected",message:"maintenance in progress"});
+    await expect(maintenance).rejects.toMatchObject({kind:"unreachable",retryable:true});
+    const resumed = client.connect();
+    await verify();
+    sockets.at(-1)!.receive({type:"hello",protocolVersion:9,daemonVersion:"test"});
+    await resumed;
     client.disconnect();
   });
 
@@ -139,6 +217,8 @@ describe("LauncherClient", () => {
       token: "secret",
       clientId: "00000000-0000-4000-8000-000000000001",
       resumeFrom: [],
+      supportsResync: true,
+      supportsChunks: true,
     });
     socket.receive({ type: "hello", protocolVersion: PROTOCOL_VERSION, daemonVersion: "test" });
     await connected;
@@ -170,6 +250,60 @@ describe("LauncherClient", () => {
       outcome: { status: "error", error: { message: "nope" } },
     });
     await expect(response).rejects.toBeInstanceOf(LauncherRpcError);
+  });
+
+  test("keeps v9 inline resume when more than a page still fits", async () => {
+    const { client, sockets } = fixture();
+    const first = await connect(client, sockets);
+    for (let i = 0; i < 300; i++) {
+      first.receive({
+        type: "event", sessionId: crypto.randomUUID(), runtimeId: crypto.randomUUID(),
+        epoch: crypto.randomUUID(), sequence: 1, event: { kind: "textDelta", payload: "x" },
+      });
+    }
+    client.disconnect();
+    const resumed = client.connect();
+    const second = sockets[1]!;
+    second.open();
+    expect(JSON.parse(second.sent[0]!).resumeFrom).toHaveLength(300);
+    second.receive({ type: "hello", protocolVersion: PROTOCOL_VERSION, daemonVersion: "test" });
+    await resumed;
+    expect(second.sent).toHaveLength(1);
+    client.disconnect();
+  });
+
+  test("sends large sets of cursors in bounded pages only after capability negotiation", async () => {
+    const { client, sockets } = fixture();
+    const first = await connect(client, sockets);
+    for (let i = 0; i < 400; i++) {
+      first.receive({
+        type: "event", sessionId: crypto.randomUUID(), runtimeId: crypto.randomUUID(),
+        epoch: crypto.randomUUID(), sequence: 1, event: { kind: "textDelta", payload: "x" },
+      });
+    }
+    const original = client.replayCursors();
+    expect(original).toHaveLength(400);
+    client.disconnect();
+    const resumed = client.connect();
+    const second = sockets[1]!;
+    second.open();
+    expect(second.sent).toHaveLength(1);
+    expect(JSON.parse(second.sent[0]!)).toMatchObject({ resumePages: 2, resumeFrom: [] });
+    second.receive({ type: "hello", protocolVersion: PROTOCOL_VERSION, daemonVersion: "test", capabilities: ["pagedResume"] });
+    await resumed;
+    const pages = second.sent.slice(1).map((frame) => JSON.parse(frame));
+    expect(pages.map((page) => page.type)).toEqual(["resumePage", "resumePage"]);
+    expect(pages.flatMap((page) => page.cursors)).toEqual(original);
+    expect(second.sent.every((frame) => frame.length < 65536)).toBe(true);
+
+    client.disconnect();
+    const legacy = client.connect();
+    const old = sockets[2]!;
+    old.open();
+    old.receive({ type: "hello", protocolVersion: PROTOCOL_VERSION, daemonVersion: "old" });
+    await legacy;
+    expect(client.replayCursors()).toEqual([]);
+    expect(old.sent).toHaveLength(1);
   });
 
   test("deduplicates events and resumes from the last sequence", async () => {
@@ -485,5 +619,595 @@ describe("LauncherClient connection failures", () => {
     now = 43;
     sockets[0]!.receive({ type: "taskStateChanged", revision: 1 });
     expect(client.lastMessageAt).toBe(43);
+  });
+});
+
+describe("management and replay recovery", () => {
+  test("waits for the authoritative snapshot before applying newer live deltas", async () => {
+    const sockets: FakeSocket[] = [];
+    const delivered: number[] = [];
+    const client = new LauncherClient({
+      address: "127.0.0.1:4312", token: "test",
+      webSocketFactory: () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      onRecoveredSession: (session) => delivered.push(session.runtime_event_cursor!.sequence),
+    });
+    const socket = await connect(client, sockets);
+    client.subscribe("s", "r", (event) => delivered.push(event.sequence));
+    socket.receive({type:"resyncRequired",sessionIds:["s"]});
+    const request = JSON.parse(socket.sent.at(-1)!);
+    expect(request.command).toEqual({type:"hydrateSession",sessionId:"s"});
+    for (const sequence of [7,8,9]) {
+      socket.receive({type:"event", sessionId:"s",runtimeId:"r",epoch:"e",sequence,
+        event:{kind:"textDelta",payload:"x"}});
+    }
+    expect(delivered).toEqual([]);
+    socket.receive({type:"response",requestId:request.requestId,outcome:{status:"ok",
+      payload:{type:"session",session:{id:"s",runtime_event_cursor:{runtime_id:"r",epoch:"e",sequence:8}}}}});
+    await Promise.resolve();
+    expect(delivered).toEqual([8,9]);
+    client.disconnect();
+  });
+
+  const instanceId = "00000000-0000-4000-8000-000000000003";
+  const status = {
+    instanceId, managementProtocol: 1, runningVersion: "1.2.3",
+    update: { state: "idle", terminal: true },
+  };
+  const plan = {
+    instanceId, latestEligible: "2.0.0", planId: "plan-1", targetDigest: "digest-1",
+    expectedBuildId: "build-1", canSchedule: true, canApplyNow: false,
+    blockers: [{ kind: "connectedClient", count: 1 }],
+  };
+
+  function reply(sockets: FakeSocket[], result: object, type = "result") {
+    const socket = sockets.at(-1)!;
+    socket.open();
+    const request = JSON.parse(socket.sent[0]!);
+    socket.receive({ type, result });
+    expect(socket.readyState).toBe(3);
+    return request;
+  }
+
+  test("remote addresses never negotiate plaintext", () => {
+    expect(daemonUrl("host.example:80")).toBe("wss://host.example:80/v1");
+    expect(daemonUrl("127.0.0.1:443")).toBe("ws://127.0.0.1:443/v1");
+    expect(() => daemonUrl("ws://192.168.1.3:4312")).toThrow("secureAddressRequired");
+    expect(() => daemonUrl("wss://user:pass@example.com")).toThrow("secureAddressRequired");
+  });
+
+  test("a busy gateway is retryable but an identity change between preflight and hello is not", async () => {
+    const {client, sockets} = fixture();
+    const refresh = client.service.refresh();
+    reply(sockets, status, "status");
+    await refresh;
+    const busy = client.connect();
+    reply(sockets, {schema:1,error:{code:"busy"}});
+    await expect(busy).rejects.toMatchObject({kind:"unreachable",retryable:true});
+    const dial = client.connect();
+    reply(sockets, status, "status");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const business = sockets.at(-1)!;
+    business.open();
+    expect(JSON.parse(business.sent[0]!)).toMatchObject({type:"hello",expectedInstanceId:instanceId});
+    business.receive({type:"hello",protocolVersion:9,daemonVersion:"2",instanceId:"different"});
+    await expect(dial).rejects.toMatchObject({kind:"handshake",retryable:false});
+    expect(client.daemonInfo).toBeNull();
+    expect(client.service.snapshot().status).toBeUndefined();
+  });
+
+  test("stale plan confirmations cannot upgrade a changed target or disposed profile", async () => {
+    const {client, sockets} = fixture();
+    const refresh = client.service.refresh();
+    reply(sockets, status, "status");
+    await refresh;
+    const check = client.service.check();
+    reply(sockets, plan);
+    await check;
+    const stale = client.service.snapshot().update!;
+    const again = client.service.check();
+    reply(sockets, {...plan,planId:"plan-2",latestEligible:"3.0.0"});
+    await again;
+    const count = sockets.length;
+    await client.service.apply("whenIdle", stale);
+    expect(client.service.snapshot().error).toBe("checkRequired");
+    client.service.dispose();
+    await client.service.check();
+    expect(sockets).toHaveLength(count);
+  });
+
+  test("accepts a coalesced request only for the same mode, digest, build and version", async () => {
+    for (const changed of [false, true]) {
+      const {client, sockets} = fixture();
+      const refresh = client.service.refresh();
+      reply(sockets, status, "status");
+      await refresh;
+      const check = client.service.check();
+      reply(sockets, plan);
+      await check;
+      const schedule = client.service.apply("whenIdle");
+      reply(sockets, {
+        instanceId, requestId:"original", operationId:"op", state:"waitingForIdle",
+        targetDigest:changed ? "other" : plan.targetDigest, targetVersion:plan.latestEligible,
+        mode:"whenIdle", expectedBuildId:plan.expectedBuildId,
+      });
+      await schedule;
+      expect(client.service.snapshot().error).toBe(changed ? "operationMismatch" : undefined);
+      expect(client.service.snapshot().update?.operationId).toBe(changed ? undefined : "op");
+      client.service.dispose();
+    }
+  });
+
+  test("observes an existing reservation returned inside checkUpdate instead of applying a second one", async () => {
+    const {client, sockets} = fixture();
+    const refresh = client.service.refresh();
+    reply(sockets, status, "status");
+    await refresh;
+    const check = client.service.check();
+    reply(sockets, {...plan, update:{instanceId, operationId:"existing",state:"waitingForIdle"}});
+    await check;
+    expect(client.service.snapshot().update?.operationId).toBe("existing");
+    expect(client.service.snapshot().update?.latestEligible).toBeUndefined();
+    client.service.dispose();
+  });
+
+  test("recovers a sequence gap and keeps an exit buffered until snapshot delivery", async () => {
+    const sockets: FakeSocket[] = [];
+    const delivered: number[] = [];
+    const client = new LauncherClient({
+      address:"localhost",token:"test",webSocketFactory: () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      onRecoveredSession: (session) => delivered.push(session.runtime_event_cursor!.sequence),
+    });
+    const socket = await connect(client, sockets);
+    client.subscribe("s","r",(event) => delivered.push(event.sequence));
+    const event = (sequence: number, kind = "textDelta") =>
+      socket.receive({type:"event",sessionId:"s",runtimeId:"r",epoch:"e",sequence,event:{kind,payload:"x"}});
+    const snapshot = (sequence: number) => socket.receive({type:"response",
+      requestId:JSON.parse(socket.sent.at(-1)!).requestId,outcome:{status:"ok",
+      payload:{type:"session",session:{id:"s",runtime_event_cursor:{runtime_id:"r",epoch:"e",sequence}}}}});
+    event(2);
+    event(4);
+    expect(client.replayCursors()).toEqual([]);
+    snapshot(6);
+    await Promise.resolve();
+    event(5);
+    expect(delivered).toEqual([2,6]);
+    expect(client.replayCursors()[0]?.sequence).toBe(6);
+    client.reconcileSession("s");
+    event(7);
+    event(8, "processExited");
+    snapshot(6);
+    await Promise.resolve();
+    expect(delivered).toEqual([2,6,6,7,8]);
+    expect(client.replayCursors()).toEqual([]);
+    client.disconnect();
+  });
+
+  test("pins a managed service and schedules and cancels via independent authenticated sockets", async () => {
+    const { client, sockets } = fixture();
+    const business = await connect(client, sockets);
+    const refresh = client.service.refresh();
+    expect(reply(sockets, status, "status")).toEqual({
+      type: "getStatus", token: "secret", managementProtocol: 1,
+    });
+    await refresh;
+    const check = client.service.check();
+    expect(reply(sockets, plan)).toMatchObject({ type: "checkUpdate", instanceId });
+    await check;
+    const schedule = client.service.apply("whenIdle");
+    const operation = { instanceId, operationId: "op", state: "waitingForIdle", canCancel: true };
+    const request = reply(sockets, operation);
+    expect(request).toMatchObject({
+      type: "applyUpdate", mode: "whenIdle", instanceId, planId: plan.planId,
+      targetVersion: plan.latestEligible, targetDigest: plan.targetDigest, expectedBuildId: plan.expectedBuildId,
+    });
+    expect(request.requestId).toBeTruthy();
+    await schedule;
+    expect(business.readyState).toBe(1);
+    const cancel = client.service.cancel();
+    const cancellation = reply(sockets, { ...operation, state: "cancelled", terminal: true });
+    expect(cancellation).toMatchObject({ type: "cancelUpdate", operationId: "op", instanceId });
+    expect(cancellation.requestId).not.toBe(request.requestId);
+    await cancel;
+    expect(client.service.snapshot().update?.state).toBe("cancelled");
+    expect(client.service.snapshot().paused).toBe(false);
+    client.disconnect();
+  });
+
+  test("does not interrupt active turns or other connected clients for a scheduled operation", async () => {
+    const { client, sockets } = fixture();
+    const business = await connect(client, sockets);
+    const refresh = client.service.refresh();
+    reply(sockets, status, "status");
+    await refresh;
+    const check = client.service.check();
+    reply(sockets, { ...plan, canApplyNow: true, blockers: [] });
+    await check;
+    const event = { type: "event", sessionId: "s", runtimeId: "r", epoch: "e" };
+    business.receive({ ...event, sequence: 1, event: { kind: "turnStarted" } });
+    const release = client.service.registerSaveGuard(() => false);
+    await client.service.apply("whenIdle");
+    expect(client.service.snapshot().error).toBe("clientBusy");
+    release();
+    await client.service.apply("now");
+    expect(client.service.snapshot().error).toBe("clientBusy");
+    expect(business.readyState).toBe(1);
+    const schedule = client.service.apply("whenIdle");
+    const waiting = { instanceId, operationId: "op", state: "waitingForIdle", blockers: plan.blockers };
+    reply(sockets, waiting);
+    await schedule;
+    const poll = client.service.progress();
+    reply(sockets, waiting);
+    await poll;
+    expect(business.readyState).toBe(1);
+    business.receive({ ...event, sequence: 2, event: { kind: "turnFinished" } });
+    const idle = client.service.progress();
+    reply(sockets, waiting);
+    await idle;
+    expect(client.service.snapshot().paused).toBe(false);
+    expect(business.readyState).toBe(1);
+    const completion = client.service.progress();
+    reply(sockets, { ...waiting, state: "failed", terminal: true, error: "busy" });
+    await completion;
+    expect(client.service.snapshot().paused).toBe(false);
+    expect(client.service.snapshot().update?.error).toBe("busy");
+    expect(client.service.snapshot().error).toBeUndefined();
+  });
+
+  test("rejects switched identities even when the service claims success", async () => {
+    const { client, sockets } = fixture();
+    const refresh = client.service.refresh();
+    reply(sockets, status, "status");
+    await refresh;
+    const replacement = client.service.refresh();
+    const request = reply(sockets, { ...status, instanceId: "other" }, "status");
+    await replacement;
+    expect(request.instanceId).toBe(instanceId);
+    expect(client.service.snapshot().error).toBe("instanceMismatch");
+    expect(client.service.snapshot().status).toBeUndefined();
+    const dial = client.connect();
+    const count = sockets.length;
+    reply(sockets, { ...status, instanceId: "other" }, "status");
+    await expect(dial).rejects.toMatchObject({kind: "handshake", retryable: false});
+    expect(sockets).toHaveLength(count);
+  });
+
+  test("distinguishes an unavailable update source from an up-to-date service", async () => {
+    const { client, sockets } = fixture();
+    const refresh = client.service.refresh();
+    reply(sockets, status, "status");
+    await refresh;
+    const check = client.service.check();
+    reply(sockets, { instanceId, error: { code: "updateSourceUnavailable" } });
+    await check;
+    expect(client.service.snapshot().error).toBe("updateSourceUnavailable");
+    expect(client.service.snapshot().update).toBeUndefined();
+    const retry = client.service.check();
+    reply(sockets, { instanceId, updateAvailable: false, latestEligible: null });
+    await retry;
+    expect(client.service.snapshot().error).toBeUndefined();
+    expect(client.service.snapshot().update?.latestEligible).toBeNull();
+  });
+
+  test("drops affected buffered deltas and cursors before invalidating snapshots", async () => {
+    const { client, sockets } = fixture();
+    const business = await connect(client, sockets);
+    for (const sessionId of ["s", "other"]) {
+      business.receive({ type: "event", sessionId, runtimeId: "r", epoch: "e", sequence: 8,
+        event: { kind: "textDelta", payload: "delta" } });
+    }
+    business.receive({ type: "resyncRequired", sessionIds: ["s"] });
+    const invalidated: string[] = [];
+    client.subscribeTaskState((_rev, sessions) => invalidated.push(...sessions ?? []));
+    const delivered: number[] = [];
+    client.subscribe("s", "r", (e) => delivered.push(e.sequence));
+    expect(delivered).toEqual([]);
+    expect(invalidated).toEqual(["s"]);
+    expect(client.replayCursors()).toEqual([{sessionId: "other", runtimeId: "r", epoch: "e", sequence: 8}]);
+    client.disconnect();
+  });
+});
+
+describe("chunked daemon responses", () => {
+  test("assembles ordered UTF-8 fragments while routing other requests", async () => {
+    const {client, sockets} = fixture();
+    const socket = await connect(client, sockets);
+    const one = client.request({type:"getSettings"});
+    const two = client.request({type:"getSettings"});
+    const requestId = JSON.parse(socket.sent[1]!).requestId;
+    const response = {type:"response", requestId, outcome:{status:"ok", payload:{type:"ack"}}};
+    const body = JSON.stringify(response);
+    socket.receive({type:"responseChunk",requestId,index:0,last:false,data:body.slice(0,15)});
+    socket.receive({ ...response, requestId: JSON.parse(socket.sent[2]!).requestId });
+    await expect(two).resolves.toEqual({type:"ack"});
+    socket.receive({type:"responseChunk",requestId,index:1,last:true,data:body.slice(15)});
+    await expect(one).resolves.toEqual({type:"ack"});
+    client.disconnect();
+  });
+
+  test("rejects gaps, oversized UTF-8 fragments and mismatched response envelopes", async () => {
+    const {client, sockets} = fixture();
+    const socket = await connect(client, sockets);
+    const response = {type:"response",requestId:"other",outcome:{status:"ok",payload:{type:"ack"}}};
+    for (const [index,data] of [[1,"x"],[0,JSON.stringify(response)],[0,JSON.stringify({type:"shuttingDown"})],
+        [0,"字".repeat(50_000)]]) {
+      const pending = client.request({type:"getSettings"});
+      const requestId = JSON.parse(socket.sent.at(-1)!).requestId;
+      socket.receive({type:"responseChunk",requestId,index,last:true,data});
+      await expect(pending).rejects.toThrow("response chunks");
+      expect(client.connected).toBe(true);
+    }
+    client.disconnect();
+  });
+
+  test("drops partial responses on disconnect and ignores stale ids", async () => {
+    const {client,sockets} = fixture();
+    const first = await connect(client,sockets);
+    const pending = client.request({type:"getSettings"});
+    const requestId = JSON.parse(first.sent[1]!).requestId;
+    first.receive({type:"responseChunk",requestId,index:0,last:false,data:'{"type":'});
+    client.disconnect();
+    await expect(pending).rejects.toThrow("disconnected");
+    const second = await connect(client,sockets);
+    second.receive({type:"responseChunk",requestId,index:1,last:true,data:'"shuttingDown"}'});
+    expect(client.connected).toBe(true);
+    client.disconnect();
+  });
+});
+
+describe("dedicated attachment transport", () => {
+  const hello = {
+    type: "hello", protocolVersion: PROTOCOL_VERSION, daemonVersion: "test",
+    epoch: "worker-epoch", instanceId: "service-id", capabilities: ["dedicatedTransfers"],
+  };
+  const upload = { type: "storeBlob", mimeType: "image/png", bytes: "YQ==" } as const;
+  const download = { type: "readBlob", reference: "blob" } as const;
+
+  async function setup() {
+    const { client, sockets } = fixture();
+    const ready = client.connect();
+    const primary = sockets[0]!;
+    primary.open();
+    primary.receive(hello);
+    await ready;
+    return { client, sockets, primary };
+  }
+
+  async function openTransfer(socket: FakeSocket) {
+    socket.open();
+    expect(JSON.parse(socket.sent[0]!)).toMatchObject({
+      type: "hello", transferOnly: true, supportsChunks: true,
+      expectedInstanceId: hello.instanceId, resumeFrom: [],
+    });
+    expect(socket.sent.length).toBe(1);
+    socket.receive(hello);
+    await Promise.resolve();
+  }
+
+  function ack(socket: FakeSocket, frame = socket.sent.at(-1)!) {
+    const { requestId } = JSON.parse(frame);
+    socket.receive({ type: "response", requestId, outcome: { status: "ok", payload: { type: "ack" } } });
+  }
+
+  test("uses a single attachment socket without delaying ordered controls or replaying events", async () => {
+    const { client, sockets, primary } = await setup();
+    const events: number[] = [];
+    client.subscribe("s", "r", (event) => events.push(event.sequence));
+    const live = { type: "event", sessionId: "s", runtimeId: "r", epoch: hello.epoch,
+      event: { kind: "turnStarted" }, sequence: 1 };
+    primary.receive(live);
+    const uploads = [
+      client.request(upload),
+      client.request({ type: "importAttachment", name: "test", upload: { kind: "file", data_base64: "Yg==" } }),
+      client.request(download),
+      client.request({ type: "readAttachment", reference: "folder", path: "test" }),
+    ];
+    const transfer = sockets[1]!;
+    expect(sockets).toHaveLength(2);
+    await openTransfer(transfer);
+    expect(transfer.sent).toHaveLength(2);
+    transfer.receive({ ...live, sequence: 2 });
+    expect(events).toEqual([1]);
+    expect(client.replayCursors()[0]?.sequence).toBe(1);
+    const controls = [
+      client.request({ type: "prompt", prompt: "local" }, "s", "r"),
+      client.request({ type: "respond", requestId: "p", optionId: "decline" }, "s", "r"),
+      client.request({ type: "cancel" }, "s", "r"),
+    ];
+    const frames = primary.sent.slice(1);
+    expect(frames.map((frame) => JSON.parse(frame).command.type)).toEqual(["prompt", "respond", "cancel"]);
+    for (const frame of frames) ack(primary, frame);
+    await Promise.all(controls);
+    expect(transfer.sent).toHaveLength(2);
+    for (const [index, type] of ["storeBlob", "importAttachment", "readBlob", "readAttachment"].entries()) {
+      const { command, requestId } = JSON.parse(transfer.sent.at(-1)!);
+      expect(command.type).toBe(type);
+      if (type === "readBlob") {
+        const body = JSON.stringify({ type: "response", requestId,
+          outcome: { status: "ok", payload: { type: "blobData", bytes: "YQ==" } } });
+        transfer.receive({ type: "responseChunk", requestId, index: 0, last: false, data: body.slice(0, 15) });
+        transfer.receive({ type: "responseChunk", requestId, index: 1, last: true, data: body.slice(15) });
+        expect(await uploads[index]).toEqual({ type: "blobData", bytes: "YQ==" });
+      } else {
+        ack(transfer);
+        await uploads[index];
+      }
+    }
+    expect(sockets).toHaveLength(2);
+    client.disconnect();
+    expect(transfer.readyState).toBe(3);
+  });
+
+  test("keeps the existing socket for older workers", async () => {
+    const { client, sockets } = fixture();
+    const primary = await connect(client, sockets);
+    const result = client.request(upload);
+    expect(JSON.parse(primary.sent[1]!).command).toEqual(upload);
+    ack(primary);
+    await result;
+    expect(sockets).toHaveLength(1);
+    client.disconnect();
+  });
+
+  test("authenticates the transfer with the issued web ticket, never the original password", async () => {
+    const urls: string[] = [];
+    const sockets: FakeSocket[] = [];
+    const client = new LauncherClient({
+      address: "wss://host.example", webLogin: "remember", token: "initial",
+      webSocketFactory: (url) => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        urls.push(url);
+        return socket;
+      },
+    });
+    const ready = client.connect();
+    sockets[0]!.open();
+    sockets[0]!.receive({ ...hello, rememberedSession: "ticket" });
+    await ready;
+    const pending = client.request(download);
+    const transfer = sockets[1]!;
+    expect(urls).toEqual(["wss://host.example/web/v1?remember", "wss://host.example/web/v1?resume"]);
+    await openTransfer(transfer);
+    expect(JSON.parse(transfer.sent[0]!).token).toBe("ticket");
+    ack(transfer);
+    await pending;
+    expect(sockets).toHaveLength(2);
+    client.disconnect();
+  });
+
+  test("refuses to send bytes across instance, epoch or capability changes", async () => {
+    const { client, sockets, primary } = await setup();
+    for (const changed of [{ instanceId: "replacement" }, { instanceId: undefined },
+      { epoch: "restarted" }, { epoch: undefined }, { capabilities: [] }]) {
+      const response = client.request(upload);
+      const transfer = sockets.at(-1)!;
+      transfer.open();
+      transfer.receive({ ...hello, ...changed });
+      await expect(response).rejects.toMatchObject({ kind: "handshake" });
+      expect(transfer.sent).toHaveLength(1);
+      expect(transfer.readyState).toBe(3);
+      expect(client.connected).toBe(true);
+    }
+    expect(primary.sent).toHaveLength(1);
+    client.disconnect();
+  });
+
+  test("never repeats an interrupted upload and rejects queued work on either socket closing", async () => {
+    for (const dropPrimary of [false, true]) {
+      const { client, sockets, primary } = await setup();
+      const results = Promise.allSettled([client.request(upload), client.request(download)]);
+      const transfer = sockets[1]!;
+      await openTransfer(transfer);
+      (dropPrimary ? primary : transfer).emitClose();
+      expect((await results).map((r) => r.status)).toEqual(["rejected", "rejected"]);
+      expect(transfer.readyState).toBe(3);
+      expect(transfer.sent).toHaveLength(2);
+      expect(sockets).toHaveLength(2);
+      expect(client.connected).toBe(!dropPrimary);
+      client.disconnect();
+    }
+  });
+
+  test("tracks the transfer during negotiation, rejects immediate updates and aborts a pending handshake", async () => {
+    const { client, sockets } = await setup();
+    const check = client.service.check();
+    const service = sockets.at(-1)!;
+    service.open();
+    service.receive({ type: "result", result: { instanceId: hello.instanceId, latestEligible: "next",
+      planId: "p", expectedBuildId: "build", targetDigest: "digest", canApplyNow: true } });
+    await check;
+    const result = client.request(upload);
+    const transfer = sockets.at(-1)!;
+    await client.service.apply("now");
+    expect(client.service.snapshot().error).toBe("clientBusy");
+    client.disconnect();
+    await expect(result).rejects.toMatchObject({ kind: "aborted" });
+    transfer.open();
+    transfer.receive(hello);
+    expect(transfer.sent).toHaveLength(0);
+  });
+
+  test("closes an idle transfer after a short burst while keeping the primary socket open", async () => {
+    const { client, sockets, primary } = await setup();
+    const first = client.request(upload);
+    const transfer = sockets[1]!;
+    await openTransfer(transfer);
+    ack(transfer);
+    await first;
+    const second = client.request(download);
+    expect(sockets).toHaveLength(2);
+    ack(transfer);
+    await second;
+    await new Promise((resolve) => setTimeout(resolve, 225));
+    expect(transfer.readyState).toBe(3);
+    expect(primary.readyState).toBe(1);
+    expect(client.connected).toBe(true);
+    client.disconnect();
+  });
+
+  test("times out an in-flight transfer, drops its queued work and ignores stale replies", async () => {
+    const { client, sockets } = await setup();
+    const first = client.request(upload, undefined, undefined, { timeoutMs: 10 });
+    const queued = client.request(download);
+    const results = Promise.allSettled([first, queued]);
+    const old = sockets[1]!;
+    await openTransfer(old);
+    expect((await results).map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(old.readyState).toBe(3);
+    expect(old.sent).toHaveLength(2);
+    const next = client.request(download);
+    const fresh = sockets[2]!;
+    await openTransfer(fresh);
+    ack(old, fresh.sent[1]!);
+    const { requestId } = JSON.parse(fresh.sent[1]!);
+    fresh.receive({ type: "response", requestId, outcome: { status: "ok", payload: { type: "blobData", bytes: "Yg==" } } });
+    expect(await next).toEqual({ type: "blobData", bytes: "Yg==" });
+    expect(client.connected).toBe(true);
+    client.disconnect();
+  });
+
+  test("reuses the transfer after an ordinary RPC error on an unmanaged worker", async () => {
+    const { client, sockets } = fixture();
+    const ready = client.connect();
+    const standalone = { ...hello, instanceId: undefined };
+    sockets[0]!.open();
+    sockets[0]!.receive(standalone);
+    await ready;
+    const missing = client.request(download);
+    const transfer = sockets[1]!;
+    transfer.open();
+    transfer.receive(standalone);
+    await Promise.resolve();
+    const { requestId } = JSON.parse(transfer.sent[1]!);
+    transfer.receive({ type: "response", requestId, outcome: { status: "error", error: { message: "not found" } } });
+    await expect(missing).rejects.toThrow("not found");
+    const next = client.request(upload);
+    ack(transfer);
+    await next;
+    expect(sockets).toHaveLength(2);
+    client.disconnect();
+  });
+
+  test("bounds the queue and includes queue time in request deadlines", async () => {
+    const { client, sockets } = await setup();
+    const active = client.request(download);
+    const expired = client.request(upload, undefined, undefined, { timeoutMs: 2 });
+    await expect(expired).rejects.toMatchObject({ kind: "timeout" });
+    const transfer = sockets[1]!;
+    await openTransfer(transfer);
+    const jobs = Array.from({ length: 63 }, () => client.request(download));
+    await expect(client.request(upload)).rejects.toThrow("Transfer queue is full");
+    const results = Promise.allSettled([active, ...jobs]);
+    client.disconnect();
+    expect((await results).filter((job) => job.status === "rejected")).toHaveLength(64);
+    expect(transfer.sent).toHaveLength(2);
   });
 });

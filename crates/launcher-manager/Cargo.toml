@@ -1,0 +1,31 @@
+[package]
+name = "launcher-manager"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Headless Launcher service supervisor and authenticated WSS entry point"
+build = "../launcher-daemon/build.rs"
+
+[build-dependencies]
+toml = "0.8"
+
+[dependencies]
+anyhow = "1"
+ring = "0.17"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+semver = "1"
+url = "2"
+launcher-client = { path = "../launcher-client" }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+uuid = { version = "1.18", features = ["v4", "serde"] }
+subtle = "2"
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "signal", "macros", "process"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring","tls12"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", features = ["sink"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

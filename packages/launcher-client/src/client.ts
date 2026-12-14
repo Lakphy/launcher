@@ -1,7 +1,11 @@
+import { ServiceController, serviceEndpoint } from "./service";
 import {
+  MAX_WIRE_MESSAGE_BYTES,
   PROTOCOL_VERSION,
+  type AgentSession,
   type ClientMessage,
   type Command,
+  type DaemonInfo,
   type ProviderKind,
   type ReplayCursor,
   type ResponsePayload,
@@ -12,6 +16,14 @@ import {
 const NIL_UUID = "00000000-0000-0000-0000-000000000000";
 const OPEN = 1;
 const MAX_BUFFERED_EVENTS_PER_RUNTIME = 4096;
+const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+const MAX_CHUNK_BYTES = 128 * 1024;
+// Coalesce back-to-back selections without retaining a maintenance blocker.
+const TRANSFER_IDLE_MS = 150;
+const MAX_TRANSFER_REQUESTS = 64;
+// Uploads are mostly ASCII base64. Bound the serialized strings retained by
+// the queue (UTF-16 code units), including the in-flight request.
+const MAX_TRANSFER_CHARS = 64 * 1024 * 1024;
 
 export type EventListener = (event: SequencedEvent) => void;
 export type LauncherConnectionState = "disconnected" | "connecting" | "connected";
@@ -36,6 +48,9 @@ export interface LauncherClientOptions {
   /** Only set by the same-origin, bundled Web UI. */
   webLogin?: WebLogin;
   clientId?: string;
+  instanceId?: string;
+  onInstanceId?: (id: string) => void;
+  onRecoveredSession?: (session: AgentSession) => void;
   requestTimeoutMs?: number;
   /** How long a handshake may take before the attempt fails as `timeout`. */
   connectTimeoutMs?: number;
@@ -91,7 +106,20 @@ export class LauncherConnectionError extends Error {
 interface PendingRequest {
   resolve: (payload: ResponsePayload) => void;
   reject: (error: Error) => void;
-  timeout: ReturnType<typeof setTimeout>;
+  timeout?: ReturnType<typeof setTimeout>;
+  chunks?: { parts: string[]; bytes: number };
+}
+
+interface TransferRequest extends PendingRequest {
+  requestId: string;
+  wire: string;
+}
+
+interface TransferLane {
+  client: LauncherClient;
+  queue: TransferRequest[];
+  chars: number;
+  idle?: ReturnType<typeof setTimeout>;
 }
 
 interface LastSequence {
@@ -102,6 +130,13 @@ interface LastSequence {
 /** Browser-safe client for Launcher's versioned JSON-over-WebSocket protocol. */
 export class LauncherClient {
   readonly clientId: string;
+  readonly service: ServiceController;
+  private activeTurns = new Set<string>();
+  private resync = new Set<string>();
+  private awaitingSnapshot = new Set<string>();
+  private recoverQueue = new Set<string>();
+  private recovering = false;
+  private onRecoveredSession?: (session: AgentSession) => void;
 
   private readonly address: string;
   private token: string;
@@ -114,6 +149,8 @@ export class LauncherClient {
   private socket?: WebSocketLike;
   private state: LauncherConnectionState = "disconnected";
   private pending = new Map<string, PendingRequest>();
+  private transfers?: TransferLane;
+  private transferTarget?: { epoch: string; instanceId?: string };
   private subscriptions = new Map<string, Set<EventListener>>();
   private pendingEvents = new Map<string, SequencedEvent[]>();
   private taskStateListeners = new Set<(revision: number, sessionIds?: string[]) => void>();
@@ -128,10 +165,12 @@ export class LauncherClient {
   private receivedAt = 0;
   private disconnectReason: string | null = null;
   private epoch: string | null = null;
+  private info: DaemonInfo | null = null;
 
   constructor(options: LauncherClientOptions) {
     this.address = options.address;
     this.token = options.token;
+    this.onRecoveredSession = options.onRecoveredSession;
     this.webLogin = options.webLogin;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 120_000;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 15_000;
@@ -153,6 +192,16 @@ export class LauncherClient {
       });
     this.now = options.now ?? Date.now;
     this.clientId = options.clientId ?? this.randomUUID();
+    this.service = new ServiceController({
+      address: this.address, token: () => this.token, socket: this.socketFactory, uuid: this.randomUUID,
+      expected: options.instanceId, onPin: options.onInstanceId,
+      idle: () => !this.activeTurns.size,
+      settled: () => !this.pending.size && !this.transfers?.queue.length &&
+        !this.awaitingSnapshot.size && this.state !== "connecting",
+      pause: () => this.disconnect(),
+      legacy: () => this.info && ({instanceId: null, runningVersion: this.info.releaseVersion,
+        buildId: this.info.buildId, daemonVersion: this.info.daemonVersion, epoch: this.info.epoch}) || undefined,
+    });
   }
 
   get rememberedSession(): string | null {
@@ -182,6 +231,11 @@ export class LauncherClient {
     return this.epoch;
   }
 
+  /** Authenticated metadata for the current connection, without login tickets. */
+  get daemonInfo(): Readonly<DaemonInfo> | null {
+    return this.info;
+  }
+
   /** Closes any active/pending socket and establishes a fresh WebSocket connection. */
   forceReconnect(): Promise<void> {
     if (this.state !== "disconnected") {
@@ -192,6 +246,8 @@ export class LauncherClient {
 
   /** Connects, or reconnects while replaying events after the last seen sequence. */
   connect(): Promise<void> {
+    if (this.service.snapshot().paused)
+      return Promise.reject(new LauncherConnectionError("aborted", "Service update in progress"));
     if (this.state === "connected") return Promise.resolve();
     if (this.state === "connecting") {
       return Promise.reject(new Error("Launcher client is already connecting"));
@@ -199,6 +255,31 @@ export class LauncherClient {
 
     this.setConnectionState("connecting");
     const generation = ++this.connectionGeneration;
+    if (!this.transferTarget && this.service.pinned) return this.connectPinned(generation);
+    return this.connectSocket(generation);
+  }
+
+  private async connectPinned(generation: number): Promise<void> {
+    let expectedEpoch: string | null | undefined;
+    try {
+      expectedEpoch = (await this.service.verifyIdentity())?.epoch;
+    } catch (cause) {
+      if (generation !== this.connectionGeneration)
+        throw new LauncherConnectionError("aborted", "Launcher client disconnected");
+      this.setConnectionState("disconnected");
+      const reason = asError(cause).message;
+      if (reason === "authenticationFailed")
+        throw new LauncherConnectionError("rejected", "Service authentication failed");
+      if (reason === "connectionFailed" || reason === "timeout" || reason === "serviceBusy")
+        throw new LauncherConnectionError("unreachable", "Could not verify the service identity");
+      throw new LauncherConnectionError("handshake", "The remote service identity could not be verified");
+    }
+    if (generation !== this.connectionGeneration)
+      throw new LauncherConnectionError("aborted", "Launcher client disconnected");
+    return this.connectSocket(generation, expectedEpoch);
+  }
+
+  private connectSocket(generation: number, expectedEpoch?: string | null): Promise<void> {
     let socket: WebSocketLike;
     try {
       socket = this.socketFactory(daemonUrl(this.address, this.webLogin));
@@ -234,19 +315,45 @@ export class LauncherClient {
         socket.close(1000, "connect timeout");
       }, this.connectTimeoutMs);
 
+      // Sized to keep every resume message below the server's 64 KiB limit.
+      const pageSize = 256;
+      let resume: ReplayCursor[] = [];
       socket.addEventListener("open", () => {
         if (generation !== this.connectionGeneration) return;
+        resume = this.replayCursors();
+        if (resume.length > 32 * pageSize) {
+          this.invalidateSessions(resume.map((cursor) => cursor.sessionId));
+          resume = [];
+        }
+        const pages = Math.ceil(resume.length / pageSize);
         const hello: ClientMessage = {
           type: "hello",
           protocolVersion: PROTOCOL_VERSION,
           token: this.token,
           clientId: this.clientId,
-          resumeFrom: this.replayCursors(),
+          resumeFrom: resume,
+          supportsResync: true,
+          supportsChunks: true,
+          expectedInstanceId: this.service.expectedInstanceId,
+          transferOnly: this.transferTarget ? true : undefined,
         };
-        socket.send(JSON.stringify(hello));
+        // Preserve the v9 handshake whenever it fits, even above one page.
+        const inline = pages <= 2 ? JSON.stringify(hello) : undefined;
+        if (inline && new TextEncoder().encode(inline).length <= 65536) {
+          resume = [];
+          socket.send(inline);
+          return;
+        }
+        const paged = JSON.stringify({ ...hello, resumePages: pages, resumeFrom: [] });
+        if (pages === 0 || new TextEncoder().encode(paged).length > 65536) {
+          failHandshake(new LauncherConnectionError("handshake", "Daemon handshake is too large"));
+          socket.close(4002, "handshake too large");
+          return;
+        }
+        socket.send(paged);
       });
       socket.addEventListener("message", (event) => {
-        if (generation !== this.connectionGeneration) return;
+        if (generation !== this.connectionGeneration || this.socket !== socket || handshakeSettled && !established) return;
         this.receivedAt = this.now();
         let message: ServerMessage;
         try {
@@ -270,6 +377,31 @@ export class LauncherClient {
               socket.close(4002, "protocol version mismatch");
               return;
             }
+            if (typeof message.daemonVersion !== "string") {
+              failHandshake(new LauncherConnectionError("handshake", "Missing daemon version"));
+              socket.close(4002, "invalid handshake");
+              return;
+            }
+            const instance = message.instanceId;
+            if (this.transferTarget && (instance !== this.transferTarget.instanceId ||
+                message.epoch !== this.transferTarget.epoch || !Array.isArray(message.capabilities) ||
+                !message.capabilities.includes("dedicatedTransfers"))) {
+              failHandshake(new LauncherConnectionError("handshake", "Transfer endpoint changed"));
+              socket.close(4002, "transfer endpoint changed");
+              return;
+            }
+            if (instance != null && (typeof instance !== "string" || !this.service.acceptIdentity(instance))) {
+              failHandshake(new LauncherConnectionError("handshake", "The remote service identity has changed"));
+              socket.close(4002, "instance mismatch");
+              return;
+            }
+            if (!instance && expectedEpoch && message.epoch && expectedEpoch !== message.epoch) {
+              // Older managers do not echo the identity. A restart between
+              // preflight and hello requires a fresh authenticated check.
+              failHandshake(new LauncherConnectionError("unreachable", "Service restarted during authentication"));
+              socket.close(4002, "stale epoch");
+              return;
+            }
             if (this.webLogin === "remember") {
               if (!message.rememberedSession) {
                 failHandshake(new LauncherConnectionError("handshake", "Daemon did not issue a remembered session"));
@@ -279,11 +411,31 @@ export class LauncherClient {
               this.token = message.rememberedSession;
               this.webLogin = "resume";
             }
+            const info = daemonInfo(message);
+            if (info.epoch) {
+              this.invalidateSessions(this.replayCursors().filter((cursor) => cursor.epoch !== info.epoch)
+                .map((cursor) => cursor.sessionId));
+            }
+            if (resume.length > 0 && !info.capabilities.includes("pagedResume")) {
+              this.invalidateSessions(resume.map((cursor) => cursor.sessionId));
+            } else if (resume.length > 0) {
+              for (let i = 0; i < resume.length; i += pageSize) {
+                const page: ClientMessage = { type: "resumePage", cursors: resume.slice(i, i + pageSize) };
+                socket.send(JSON.stringify(page));
+              }
+            }
+            resume = [];
+            this.info = info;
+            this.epoch = this.info.epoch;
             handshakeSettled = true;
             established = true;
             clearTimeout(connectTimer);
             if (this.rejectConnect === failHandshake) this.rejectConnect = undefined;
             this.setConnectionState("connected");
+            for (const id of this.awaitingSnapshot) this.recoverQueue.add(id);
+            void this.recoverSessions();
+            if (!this.transferTarget && this.info?.installationKind === "managed" && !this.service.snapshot().status)
+              void this.service.refresh();
             resolve();
             return;
           }
@@ -301,6 +453,8 @@ export class LauncherClient {
           socket.close(4002, "invalid handshake");
           return;
         }
+        if (this.transferTarget && message.type !== "response" && message.type !== "responseChunk" &&
+            message.type !== "shuttingDown") return;
         this.handleMessage(message);
       });
       socket.addEventListener("error", () => {
@@ -309,7 +463,7 @@ export class LauncherClient {
         socketErrored = true;
       });
       socket.addEventListener("close", (event) => {
-        if (generation !== this.connectionGeneration) return;
+        if (generation !== this.connectionGeneration || this.socket !== socket) return;
         const reason = event.reason?.trim();
         if (established) this.disconnectReason = reason || null;
         failHandshake(
@@ -349,14 +503,26 @@ export class LauncherClient {
       command,
     };
 
+    try {
+      const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
+      const wire = JSON.stringify(message);
+      if (this.useTransfer(command)) return this.queueTransfer(requestId, wire, timeoutMs);
+      return this.sendRequest(socket, requestId, wire, timeoutMs);
+    } catch (error) {
+      return Promise.reject(asError(error));
+    }
+  }
+
+  private sendRequest(socket: WebSocketLike, requestId: string, wire: string, timeoutMs?: number): Promise<ResponsePayload> {
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
+      // A transfer has one deadline spanning queueing, handshake and I/O.
+      const timeout = timeoutMs === undefined ? undefined : setTimeout(() => {
         this.pending.delete(requestId);
         reject(new Error("timed out waiting for launcher-daemon"));
-      }, options.timeoutMs ?? this.requestTimeoutMs);
+      }, timeoutMs);
       this.pending.set(requestId, { resolve, reject, timeout });
       try {
-        socket.send(JSON.stringify(message));
+        socket.send(wire);
       } catch (error) {
         clearTimeout(timeout);
         this.pending.delete(requestId);
@@ -365,11 +531,110 @@ export class LauncherClient {
     });
   }
 
+  private useTransfer(command: Command): boolean {
+    return !this.transferTarget && (command.type === "storeBlob" || command.type === "importAttachment" ||
+      command.type === "readBlob" || command.type === "readAttachment") &&
+      this.info?.capabilities.includes("dedicatedTransfers") === true;
+  }
+
+  /** Keep large frames off the socket that carries approvals and cancellation.
+   * Only an authenticated hello matching the primary worker may receive data.
+   * A fresh child reuses the regular handshake and chunk parser but has no
+   * subscriptions, replay state, management queries or reconnect loop. */
+  private queueTransfer(requestId: string, wire: string, timeoutMs: number): Promise<ResponsePayload> {
+    const info = this.info;
+    if (!info?.epoch || info.instanceId !== this.service.expectedInstanceId ||
+        (info.installationKind === "managed" && !info.instanceId))
+      throw new LauncherConnectionError("handshake", "Missing transfer endpoint identity");
+    if (wire.length > MAX_WIRE_MESSAGE_BYTES)
+      throw new LauncherRpcError("Attachment request exceeds the message limit");
+    if ((this.transfers?.queue.length ?? 0) >= MAX_TRANSFER_REQUESTS ||
+        (this.transfers?.chars ?? 0) + wire.length > MAX_TRANSFER_CHARS)
+      throw new LauncherRpcError("Transfer queue is full");
+    if (this.transfers && !this.transfers.queue.length && !this.transfers.client.connected)
+      this.closeTransfers();
+    if (!this.transfers) {
+      const client = new LauncherClient({
+        address: this.address, token: this.token, webLogin: this.webLogin,
+        clientId: this.clientId, instanceId: info.instanceId,
+        connectTimeoutMs: this.connectTimeoutMs, webSocketFactory: this.socketFactory,
+        randomUUID: this.randomUUID, now: this.now,
+      });
+      client.transferTarget = { instanceId: info.instanceId, epoch: info.epoch };
+      this.transfers = { client, queue: [], chars: 0 };
+    }
+    const lane = this.transfers;
+    clearTimeout(lane.idle);
+    return new Promise((resolve, reject) => {
+      const job: TransferRequest = { requestId, wire, resolve, reject };
+      job.timeout = setTimeout(() => {
+        if (this.transfers !== lane) return;
+        const index = lane.queue.indexOf(job);
+        if (index < 0) return;
+        const reason = new LauncherConnectionError("timeout", "Transfer timed out");
+        if (index === 0) return this.closeTransfers(reason);
+        lane.queue.splice(index, 1);
+        lane.chars -= wire.length;
+        reject(reason);
+      }, timeoutMs);
+      lane.queue.push(job);
+      lane.chars += wire.length;
+      if (lane.queue.length === 1) void this.drainTransfers(lane);
+    });
+  }
+
+  private async drainTransfers(lane: TransferLane) {
+    try {
+      if (!lane.client.connected) await lane.client.connect();
+      while (this.transfers === lane && lane.queue.length) {
+        const job = lane.queue[0]!;
+        try {
+          const payload = await lane.client.sendRequest(
+            lane.client.requireSocket(), job.requestId, job.wire,
+          );
+          if (this.transfers !== lane) return;
+          job.resolve(payload);
+        } catch (error) {
+          if (!(error instanceof LauncherRpcError)) throw error;
+          job.reject(error);
+        }
+        if (this.transfers !== lane) return;
+        clearTimeout(job.timeout);
+        lane.queue.shift();
+        lane.chars -= job.wire.length;
+      }
+      if (this.transfers === lane) {
+        lane.idle = setTimeout(() => {
+          if (this.transfers === lane && !lane.queue.length) this.closeTransfers();
+        }, TRANSFER_IDLE_MS);
+      }
+    } catch (error) {
+      if (this.transfers === lane) this.closeTransfers(asError(error));
+    }
+  }
+
+  private closeTransfers(reason: Error = new LauncherConnectionError("aborted", "Transfer connection closed")) {
+    const lane = this.transfers;
+    if (!lane) return;
+    this.transfers = undefined;
+    clearTimeout(lane.idle);
+    for (const job of lane.queue.splice(0)) {
+      clearTimeout(job.timeout);
+      job.reject(reason);
+    }
+    lane.client.disconnect();
+    lane.client.service.dispose();
+  }
+
   async notify(
     command: Command,
     sessionId = NIL_UUID,
     runtimeId = NIL_UUID,
   ): Promise<void> {
+    if (this.useTransfer(command)) {
+      await this.request(command, sessionId, runtimeId);
+      return;
+    }
     const message: ClientMessage = {
       type: "request",
       // The nil request id is the protocol's fire-and-forget marker. Runtime
@@ -392,7 +657,7 @@ export class LauncherClient {
     }
     listeners.add(listener);
     const buffered = this.pendingEvents.get(key);
-    if (buffered) {
+    if (buffered && !this.awaitingSnapshot.has(sessionId)) {
       this.pendingEvents.delete(key);
       for (const event of buffered) listener(event);
     }
@@ -404,6 +669,10 @@ export class LauncherClient {
 
   subscribeTaskState(listener: (revision: number, sessionIds?: string[]) => void): () => void {
     this.taskStateListeners.add(listener);
+    if (this.resync.size > 0) {
+      listener(0, [...this.resync]);
+      this.resync.clear();
+    }
     return () => this.taskStateListeners.delete(listener);
   }
 
@@ -435,7 +704,7 @@ export class LauncherClient {
   }
 
   replayCursors(): ReplayCursor[] {
-    return [...this.sequences].map(([key, cursor]) => {
+    return [...this.sequences].filter(([key]) => !this.awaitingSnapshot.has(key.split(":")[0]!)).map(([key, cursor]) => {
       const [sessionId, runtimeId] = key.split(":", 2) as [string, string];
       return { sessionId, runtimeId, ...cursor };
     });
@@ -465,17 +734,111 @@ export class LauncherClient {
     return this.socket;
   }
 
+  /** A rejected or unacknowledged mutation must not invent a runtime event.
+   * Reconcile even if the next opportunity is after a reconnect. */
+  reconcileSession(id: string) {
+    this.invalidateSessions([id]);
+  }
+
+  private invalidateSessions(ids: string[]) {
+    const affected = new Set(ids);
+    if (!affected.size) return;
+    for (const key of this.sequences.keys()) {
+      if (affected.has(key.split(":")[0]!)) {
+        this.sequences.delete(key);
+        this.pendingEvents.delete(key);
+        this.activeTurns.delete(key);
+      }
+    }
+    if (!this.taskStateListeners.size) for (const id of affected) this.resync.add(id);
+    if (this.onRecoveredSession) {
+      for (const id of affected) {
+        this.awaitingSnapshot.add(id);
+        this.recoverQueue.add(id);
+      }
+      void this.recoverSessions();
+    }
+    for (const listener of this.taskStateListeners) listener(0, [...affected]);
+  }
+
+  /** One full snapshot at a time. Live events stay in the normal bounded
+   * queue until the cache write lands, and are deduplicated by its watermark. */
+  private async recoverSessions() {
+    if (this.recovering || !this.onRecoveredSession || !this.connected) return;
+    this.recovering = true;
+    try {
+      while (this.connected && this.recoverQueue.size) {
+        const id = this.recoverQueue.values().next().value!;
+        const generation = this.connectionGeneration;
+        this.recoverQueue.delete(id);
+        try {
+          const response = await this.request({type:"hydrateSession", sessionId:id});
+          if (!this.connected || generation !== this.connectionGeneration || this.recoverQueue.has(id)) continue;
+          if (response.type !== "session" || response.session && response.session.id !== id)
+            throw new Error("invalid session recovery");
+          const snapshot = response.session;
+          if (snapshot) this.onRecoveredSession(snapshot);
+          const cursor = snapshot?.runtime_event_cursor;
+          if (cursor && (!this.info?.epoch || this.info.epoch === cursor.epoch)) {
+            const key = subscriptionKey(id, cursor.runtime_id);
+            const latest = this.sequences.get(key);
+            if (!latest || latest.epoch !== cursor.epoch || latest.sequence < cursor.sequence)
+              this.sequences.set(key, {epoch: cursor.epoch, sequence: cursor.sequence});
+          }
+          this.awaitingSnapshot.delete(id);
+          for (const [key, buffered] of this.pendingEvents) {
+            if (key.split(":")[0] !== id) continue;
+            const live = buffered.filter((event) => !cursor || cursor.runtime_id !== event.runtimeId ||
+              cursor.epoch !== event.epoch || event.sequence > cursor.sequence);
+            const listeners = this.subscriptions.get(key);
+            this.pendingEvents.delete(key);
+            if (listeners?.size) {
+              for (const event of live) for (const listener of listeners) listener(event);
+            } else if (live.length && buffered.at(-1)?.event.kind !== "processExited") {
+              this.pendingEvents.set(key, live);
+            }
+            if (buffered.at(-1)?.event.kind === "processExited") this.sequences.delete(key);
+          }
+        } catch {
+          if (this.connected && generation === this.connectionGeneration) {
+            setTimeout(() => {
+              if (this.connected && generation === this.connectionGeneration && this.awaitingSnapshot.has(id)) {
+                this.recoverQueue.add(id);
+                void this.recoverSessions();
+              }
+            }, 3000);
+          }
+        }
+      }
+    } finally {
+      this.recovering = false;
+    }
+  }
+
   private handleMessage(message: ServerMessage): void {
+    if (message.type === "responseChunk") {
+      this.receiveChunk(message);
+      return;
+    }
+    if (message.type === "resyncRequired") {
+      this.invalidateSessions(message.sessionIds);
+      return;
+    }
     if (message.type === "response") {
       const pending = this.pending.get(message.requestId);
       if (!pending) return;
       this.pending.delete(message.requestId);
       clearTimeout(pending.timeout);
+      if (pending.chunks) {
+        pending.reject(new LauncherRpcError("Invalid launcher-daemon response chunks"));
+        return;
+      }
       if (message.outcome.status === "ok") pending.resolve(message.outcome.payload);
       else pending.reject(new LauncherRpcError(message.outcome.error.message));
       return;
     }
     if (message.type === "event") {
+      if (this.info?.epoch && message.epoch !== this.info.epoch) return;
       if (message.epoch) {
         this.epoch = message.epoch;
       }
@@ -487,22 +850,29 @@ export class LauncherClient {
       ) {
         return;
       }
+      if (this.onRecoveredSession && previous?.epoch === message.epoch &&
+          message.sequence > previous.sequence + 1 && !this.awaitingSnapshot.has(message.sessionId))
+        this.invalidateSessions([message.sessionId]);
+      if (message.event.kind === "turnStarted") this.activeTurns.add(key);
+      if (message.event.kind === "turnFinished" || message.event.kind === "processExited")
+        this.activeTurns.delete(key);
       this.sequences.set(key, {
         epoch: message.epoch,
         sequence: message.sequence,
       });
       const listeners = this.subscriptions.get(key);
-      if (listeners?.size) {
+      if (listeners?.size && !this.awaitingSnapshot.has(message.sessionId)) {
         for (const listener of listeners) listener(message);
       } else {
         const buffered = this.pendingEvents.get(key) ?? [];
         buffered.push(message);
         if (buffered.length > MAX_BUFFERED_EVENTS_PER_RUNTIME) {
-          buffered.splice(0, buffered.length - MAX_BUFFERED_EVENTS_PER_RUNTIME);
+          this.invalidateSessions([message.sessionId]);
+          return;
         }
         this.pendingEvents.set(key, buffered);
       }
-      if (message.event.kind === "processExited") {
+      if (message.event.kind === "processExited" && !this.awaitingSnapshot.has(message.sessionId)) {
         this.pendingEvents.delete(key);
         this.sequences.delete(key);
       }
@@ -535,10 +905,47 @@ export class LauncherClient {
     }
   }
 
+  /** Fragments expire with the pending request on timeout or disconnect. */
+  private receiveChunk(message: Extract<ServerMessage, { type: "responseChunk" }>): void {
+    const { requestId, index, data, last } = message;
+    const pending = this.pending.get(requestId);
+    if (!pending) return;
+    const invalid = () => {
+      this.pending.delete(requestId);
+      clearTimeout(pending.timeout);
+      pending.reject(new LauncherRpcError("Invalid launcher-daemon response chunks"));
+    };
+    const chunks = pending.chunks ??= { parts: [], bytes: 0 };
+    if (index !== chunks.parts.length || index >= 1024 || typeof last !== "boolean" ||
+        typeof data !== "string" || !data.length || data.length > MAX_CHUNK_BYTES) return invalid();
+    const bytes = new TextEncoder().encode(data).length;
+    if (bytes > MAX_CHUNK_BYTES || chunks.bytes + bytes > MAX_RESPONSE_BYTES) return invalid();
+    let total = bytes;
+    for (const entry of this.pending.values()) total += entry.chunks?.bytes ?? 0;
+    if (total > MAX_RESPONSE_BYTES * 2) return invalid();
+    chunks.parts.push(data);
+    chunks.bytes += bytes;
+    if (!last) return;
+    try {
+      const response = JSON.parse(chunks.parts.join(""));
+      if (response?.type !== "response" || response.requestId !== requestId ||
+          !(response.outcome?.status === "ok" && response.outcome.payload?.type ||
+            response.outcome?.status === "error" && typeof response.outcome.error?.message === "string"))
+        return invalid();
+      delete pending.chunks;
+      this.handleMessage(response);
+    } catch {
+      invalid();
+    }
+  }
+
   /** Drops the socket and settles its requests before telling listeners, so a
    * listener that reconnects on the spot works against a consistent client. */
   private markDisconnected(error: Error): void {
     this.socket = undefined;
+    this.info = null;
+    this.epoch = null;
+    this.closeTransfers(error);
     const pending = [...this.pending.values()];
     this.pending.clear();
     for (const request of pending) {
@@ -555,9 +962,28 @@ export class LauncherClient {
   }
 }
 
+function daemonInfo(hello: Extract<ServerMessage, { type: "hello" }>): DaemonInfo {
+  const { installationKind: kind } = hello;
+  const text = (value: unknown) => typeof value === "string" && value.trim() ? value : null;
+  // Copy only the public fields. In particular, never retain rememberedSession
+  // or interpret a legacy daemonVersion (the library version) as a release.
+  return {
+    protocolVersion: hello.protocolVersion,
+    ...("instanceId" in hello && typeof hello.instanceId === "string" ? {instanceId: hello.instanceId} : {}),
+    daemonVersion: hello.daemonVersion,
+    releaseVersion: text(hello.releaseVersion),
+    buildId: text(hello.buildId),
+    epoch: text(hello.epoch),
+    installationKind: kind === "desktopBundled" || kind === "standalone" || kind === "managed"
+      ? kind : kind == null ? null : "unknown",
+    capabilities: Array.isArray(hello.capabilities)
+      ? hello.capabilities.filter((capability) => typeof capability === "string")
+      : [],
+  };
+}
+
 export function daemonUrl(address: string, webLogin?: WebLogin): string {
-  const normalized = /^(?:ws|wss):\/\//.test(address) ? address : `ws://${address}`;
-  const url = new URL(normalized);
+  const url = serviceEndpoint(address);
   url.pathname = webLogin ? "/web/v1" : "/v1";
   url.search = webLogin && webLogin !== "password" ? webLogin : "";
   url.hash = "";
@@ -571,6 +997,10 @@ function subscriptionKey(sessionId: string, runtimeId: string): string {
 /** The daemon rejects an unsupported protocol before it can say hello, so a
  * version mismatch arrives as a rejection rather than a mismatched hello. */
 function rejectionError(message: string): LauncherConnectionError {
+  if (message === "instance mismatch")
+    return new LauncherConnectionError("handshake", "The remote service identity has changed");
+  if (message === "maintenance in progress")
+    return new LauncherConnectionError("unreachable", "Service update in progress");
   const kind = /^protocol \d+ is unsupported/.test(message) ? "protocol" : "rejected";
   return new LauncherConnectionError(kind, `daemon rejected connection: ${message}`);
 }

@@ -103,6 +103,10 @@
       "name": "@launcher/client",
       "version": "0.1.0",
     },
+    "packages/launcher-daemon": {
+      "name": "@lakphy/launcher-daemon",
+      "version": "0.0.0",
+    },
   },
   "trustedDependencies": [
     "expo-libghostty",
@@ -403,6 +407,8 @@
     "@jridgewell/sourcemap-codec": ["@jridgewell/sourcemap-codec@1.5.5", "https://registry.npmmirror.com/@jridgewell/sourcemap-codec/-/sourcemap-codec-1.5.5.tgz", {}, "sha512-cYQ9310grqxueWbl+WuIUIaiUaDcj7WOq5fVhEljNVgRfOUhY9fy2zTvfoqWsnebh8Sl70VScFbICvJnLKB0Og=="],
 
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "https://registry.npmmirror.com/@jridgewell/trace-mapping/-/trace-mapping-0.3.31.tgz", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
+
+    "@lakphy/launcher-daemon": ["@lakphy/launcher-daemon@workspace:packages/launcher-daemon"],
 
     "@launcher/client": ["@launcher/client@workspace:packages/launcher-client"],
 

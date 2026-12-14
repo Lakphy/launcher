@@ -398,6 +398,10 @@ export function LauncherApp() {
     Record<string, { text: string; attachments: MessageAttachment[] }>
   >({})
   const draftPersistTimers = useRef<Map<string, number>>(new Map())
+
+  useEffect(() => client?.service?.registerSaveGuard(
+    () => draftPersistTimers.current.size === 0,
+  ), [client])
   const [draftSession, setDraftSession] = useState<AgentSession | null>(null)
   const composerRef = useRef<HTMLTextAreaElement>(null)
 

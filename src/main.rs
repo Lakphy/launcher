@@ -11,5 +11,10 @@
 )]
 
 fn main() {
-    launcher::run();
+    // Read once before diagnostics or GPUI starts any threads. The desktop
+    // keeps the token for reconnects without exporting it to child processes.
+    let token = std::env::var(launcher_client::DAEMON_TOKEN_ENV).ok();
+    // SAFETY: this is the single-threaded process entry point.
+    unsafe { std::env::remove_var(launcher_client::DAEMON_TOKEN_ENV) };
+    launcher::run_with_daemon_token(token);
 }

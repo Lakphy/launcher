@@ -167,6 +167,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       prompt: string,
       attachments?: MessageAttachment[],
       providerPromptOverride?: string,
+      queuedMessageId?: string,
     ) => Promise<AgentSession>) | null
   >(null);
 
@@ -292,24 +293,20 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     if (!next) return;
     drainingQueues.current.add(sessionId);
     try {
-      const dequeued = {
-        ...latest,
-        queued_messages: latest.queued_messages?.slice(1),
-      };
-      cacheSession(dequeued);
-      const persisted = await persistOrdered(dequeued);
+      // Persist the queue removal and the submitted message together.
       await sendPromptRef.current?.(
-        persisted,
+        latest,
         next.display_content ?? next.content,
         next.attachments ?? [],
         next.content,
+        next.id,
       );
     } catch (cause) {
       setErrors((values) => ({ ...values, [sessionId]: errorMessage(cause) }));
     } finally {
       drainingQueues.current.delete(sessionId);
     }
-  }, [cacheSession, daemon.activeProfile?.id, persistOrdered, queryClient]);
+  }, [daemon.activeProfile?.id, queryClient]);
 
   const subscribe = useCallback((
     session: AgentSession,
@@ -537,6 +534,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     rawPrompt: string,
     attachments: MessageAttachment[] = [],
     providerPromptOverride?: string,
+    queuedMessageId?: string,
   ): Promise<AgentSession> => {
     const client = daemon.client;
     const profileId = daemon.activeProfile?.id;
@@ -552,6 +550,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     // still in flight; building the turn on that would persist a transcript
     // with only the new messages. Always start from the full session.
     let current = await loadFullSession(inputSession.id);
+    if (queuedMessageId && (sessionBusy(current) || current.queued_messages?.[0]?.id !== queuedMessageId)) {
+      return current;
+    }
     if (sessionBusy(current)) {
       const queued = queueSubmission(current, prompt, clock, attachments, providerPrompt);
       cacheSession(queued);
@@ -592,7 +593,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       startup = { binary: probe.path, cwd: sessionCwd(current, project) };
     }
 
-    current = beginTurn(current, prompt, clock, attachments, providerPrompt);
+    current = beginTurn(current, prompt, clock, attachments, providerPrompt, queuedMessageId);
     // The ids beginTurn gave the turn and its user message ride along with
     // the prompt, so every other client attached to the runtime mirrors the
     // same rows instead of minting its own.
@@ -640,6 +641,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       return current;
     } catch (cause) {
       if (runtime?.starting) removeRuntime(current.id);
+      if (!client.connected || client.daemonInfo?.capabilities.includes('sessionHeads')) {
+        client.reconcileSession(current.id);
+        throw cause;
+      }
       const latest = queryClient.getQueryData<AgentSession>(
         daemonKeys.session(profileId, current.id),
       ) ?? current;
@@ -959,6 +964,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     removeRuntime,
     subscribe,
   ]);
+
+  useEffect(() => daemon.client?.service?.registerSaveGuard(() =>
+    !persistTails.current.size && !persistTimers.current.size && !drainingQueues.current.size &&
+    ![...pendingSteers.current.values()].some((entries) => entries.length > 0)
+  ), [daemon.client]);
 
   // Another client (the desktop, the web app) persisting a session announces
   // itself through taskStateChanged. Refetch any hydrated session we are not

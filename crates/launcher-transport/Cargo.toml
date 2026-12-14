@@ -1,0 +1,10 @@
+[package]
+name = "launcher-transport"
+version = "0.1.0"
+edition = "2024"
+description = "Shared WebSocket I/O for Launcher clients and daemon"
+license = "GPL-3.0-only"
+
+[dependencies]
+smol = "2"
+tungstenite = { version = "0.30", default-features = false }

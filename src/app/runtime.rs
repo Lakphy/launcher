@@ -76,7 +76,9 @@ fn attach_driver(
 
 fn load_remote_task_state(
     client: &launcher_client::DaemonClient,
+    reconnected: bool,
 ) -> anyhow::Result<RemoteTaskStateSnapshot> {
+    let started = Instant::now();
     let response = client.request(
         Uuid::nil(),
         Uuid::nil(),
@@ -85,15 +87,44 @@ fn load_remote_task_state(
     let launcher_client::ResponsePayload::TaskState {
         projects,
         mut sessions,
+        projectless_root,
         ..
     } = response
     else {
         anyhow::bail!("launcher-daemon returned an invalid task-state response");
     };
+    launcher_client::projectless::set_workspace_root(projectless_root);
+    let resync = client.take_resync_sessions();
     for session in &mut sessions {
         session.detail_loaded = false;
+        if resync.contains(&session.id) {
+            let fetched = client.request(
+                Uuid::nil(),
+                Uuid::nil(),
+                launcher_client::Command::HydrateSession {
+                    session_id: session.id,
+                },
+            );
+            match fetched {
+                Ok(launcher_client::ResponsePayload::Session {
+                    session: Some(mut full),
+                }) => {
+                    full.detail_loaded = true;
+                    *session = full;
+                }
+                _ => {}
+            }
+        }
     }
-    Ok(RemoteTaskStateSnapshot { projects, sessions })
+    Ok(RemoteTaskStateSnapshot {
+        resync,
+        source: Some(client.clone()),
+        drafts: None,
+        started,
+        reconnected,
+        projects,
+        sessions,
+    })
 }
 
 /// The running turn and the user message that opened it — the identity other
@@ -136,6 +167,39 @@ fn provider_restart_targets(
         }
     }
     Some(targets)
+}
+
+/// Replace only the affected list entries. A removed session has no local
+/// entry, so a stale catalog cannot recreate it while the delete is in flight.
+fn protect_local_catalog(
+    state: &PersistedState,
+    snapshot: &mut RemoteTaskStateSnapshot,
+    protected: &HashSet<Uuid>,
+) {
+    snapshot
+        .sessions
+        .retain(|session| !protected.contains(&session.id));
+    let mut missing_projects = HashSet::new();
+    for session in &state.sessions {
+        if protected.contains(&session.id) {
+            if session.has_started() {
+                snapshot.sessions.push(session.list_projection());
+            }
+            missing_projects.insert(session.project_id);
+        } else if !session.has_started() {
+            missing_projects.insert(session.project_id);
+        }
+    }
+    for project in &snapshot.projects {
+        missing_projects.remove(&project.id);
+    }
+    snapshot.projects.extend(
+        state
+            .projects
+            .iter()
+            .filter(|p| missing_projects.contains(&p.id))
+            .cloned(),
+    );
 }
 
 /// Merge the daemon's list-only session projection into the desktop catalog.
@@ -282,6 +346,7 @@ struct MessageRewindRequest {
 }
 
 struct PreparedMessageRewind {
+    authoritative: Option<AgentSession>,
     provider_rewind_cursor: Option<ProviderResumeCursor>,
     claude_fork: Option<launcher_client::provider_session::ProviderSessionFork>,
     prepared_driver: Option<PreparedDriver>,
@@ -417,6 +482,7 @@ fn perform_message_rewind(
     .map(|error| error.to_string());
 
     Ok(PreparedMessageRewind {
+        authoritative: None,
         provider_rewind_cursor,
         claude_fork,
         prepared_driver,
@@ -692,6 +758,7 @@ fn next_response_fork_title<'a>(
 }
 
 struct PreparedResponseFork {
+    committed: bool,
     forked: AgentSession,
     prepared_driver: Option<PreparedDriver>,
     checkpoint_warning: Option<String>,
@@ -983,6 +1050,7 @@ fn perform_response_fork(mut request: ResponseForkRequest) -> Result<PreparedRes
     .map(|error| error.to_string());
 
     Ok(PreparedResponseFork {
+        committed: false,
         forked,
         prepared_driver,
         checkpoint_warning,
@@ -992,6 +1060,7 @@ fn perform_response_fork(mut request: ResponseForkRequest) -> Result<PreparedRes
 impl Launcher {
     pub(super) fn restart_task_state_sync(&self) {
         let clients = self.daemon.subscribe_clients();
+        let external = self.daemon.is_remote();
         let results = self.task_state_sync_tx.clone();
         let settings_tx = self.daemon_settings_sync_tx.clone();
         let provider_config_tx = self.daemon_provider_config_tx.clone();
@@ -1011,7 +1080,29 @@ impl Launcher {
                     let settings_revisions = client.subscribe_settings_changes();
                     let provider_config_changes = client.subscribe_provider_config_changes();
                     let quota_updates = client.subscribe_quota_updates();
-                    let result = load_remote_task_state(&client).map_err(|error| error.to_string());
+                    let mut result =
+                        load_remote_task_state(&client, true).map_err(|error| error.to_string());
+                    if external && !client.is_disconnected() {
+                        if let Ok(launcher_client::ResponsePayload::Settings { settings }) = client
+                            .request(
+                                Uuid::nil(),
+                                Uuid::nil(),
+                                launcher_client::Command::GetSettings,
+                            )
+                        {
+                            let _ = settings_tx.send(settings);
+                        }
+                        if let Ok(snapshot) = &mut result
+                            && let Ok(launcher_client::ResponsePayload::ComposerDrafts { drafts }) =
+                                client.request(
+                                    Uuid::nil(),
+                                    Uuid::nil(),
+                                    launcher_client::Command::LoadComposerDrafts,
+                                )
+                        {
+                            snapshot.drafts = Some(drafts);
+                        }
+                    }
                     if results.send(result).is_err() {
                         return;
                     }
@@ -1039,7 +1130,7 @@ impl Launcher {
                                     break replacement;
                                 }
                                 while revisions.try_recv().is_ok() {}
-                                let result = load_remote_task_state(&client)
+                                let result = load_remote_task_state(&client, false)
                                     .map_err(|error| error.to_string());
                                 if results.send(result).is_err() {
                                     return;
@@ -1106,6 +1197,11 @@ impl Launcher {
         let Some(settings) = latest else {
             return false;
         };
+        if self.daemon.is_remote() && self.daemon.has_pending_settings() {
+            // A reconnect may read the server immediately before the queued
+            // settings writer receives its ACK. Keep the local edit until then.
+            return false;
+        }
         let providers_changed = self.state.disabled_providers != settings.disabled_providers
             || self.state.provider_binary_overrides != settings.provider_binary_overrides;
         self.daemon.sync_observed_settings(settings.clone());
@@ -1174,8 +1270,13 @@ impl Launcher {
     }
 
     fn drain_task_state_sync_events(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut latest = None;
+        let mut latest: Option<Result<RemoteTaskStateSnapshot, String>> = None;
         while let Ok(result) = self.task_state_sync_events.try_recv() {
+            if let Some(Ok(previous)) = latest.take()
+                && (previous.reconnected || !previous.resync.is_empty())
+            {
+                self.apply_remote_task_state(previous, cx);
+            }
             latest = Some(result);
         }
         let Some(result) = latest else {
@@ -1195,9 +1296,85 @@ impl Launcher {
 
     fn apply_remote_task_state(
         &mut self,
-        snapshot: RemoteTaskStateSnapshot,
+        mut snapshot: RemoteTaskStateSnapshot,
         cx: &mut Context<Self>,
     ) {
+        if snapshot
+            .source
+            .as_ref()
+            .is_some_and(|client| !client.same_connection(&self.daemon.client()))
+        {
+            return;
+        }
+        let initial = self.daemon.is_remote() && self.state.sessions.is_empty();
+        if initial
+            && self.composer_draft_save_generation == 0
+            && let Some(drafts) = snapshot.drafts.take()
+            && self.composer_draft_store.adopt_initial_drafts(&drafts)
+        {
+            self.composer_drafts = drafts;
+        }
+        let protected =
+            self.store
+                .protect_catalog(&self.state, snapshot.started, snapshot.reconnected);
+        // Hold new live events until this projection is installed. If an
+        // earlier local save is still pending, retake the snapshot after ACK.
+        if !snapshot.resync.is_empty()
+            && let Some(client) = snapshot.source.clone()
+        {
+            let mut retry = HashSet::new();
+            let mut ready = Vec::new();
+            for id in &snapshot.resync {
+                let row = snapshot.sessions.iter().find(|s| s.id == *id);
+                if protected.contains(id) || row.is_some_and(|s| !s.detail_loaded) {
+                    retry.insert(*id);
+                } else {
+                    ready.push((*id, row.and_then(|s| s.runtime_event_cursor)));
+                }
+            }
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .spawn(async move {
+                        for (id, cursor) in ready {
+                            client.finish_snapshot(id, cursor);
+                        }
+                        if !retry.is_empty() {
+                            smol::Timer::after(Duration::from_secs(1)).await;
+                            client.retry_snapshots(retry);
+                        }
+                    })
+                    .await;
+            })
+            .detach();
+        }
+        // The daemon excludes the writer from catalog notifications. A read
+        // already in flight can still predate a local creation, edit or delete.
+        protect_local_catalog(&self.state, &mut snapshot, &protected);
+        // A gap requires a full snapshot. Never roll back an already newer
+        // local projection or a session with an unacknowledged save.
+        let mut selected_refreshed = false;
+        for full in snapshot
+            .sessions
+            .iter()
+            .filter(|s| s.detail_loaded && !protected.contains(&s.id))
+        {
+            if let Some(local) = self.state.sessions.iter_mut().find(|s| s.id == full.id) {
+                if let (Some(old), Some(new)) =
+                    (local.runtime_event_cursor, full.runtime_event_cursor)
+                    && old.epoch == new.epoch
+                    && old.runtime_id == new.runtime_id
+                    && old.sequence > new.sequence
+                {
+                    continue;
+                }
+                *local = full.clone();
+                selected_refreshed |= self.state.selected_session == Some(full.id);
+            }
+        }
+        if selected_refreshed {
+            self.reset_visible_state();
+            self.reset_transcript_rows(self.transcript_row_count());
+        }
         let runtime_ids = self
             .runtimes
             .keys()
@@ -1218,6 +1395,24 @@ impl Launcher {
             self.task_switcher.remove(*session_id);
         }
         self.state.projects = snapshot.projects;
+        if initial {
+            let requested = self.state.selected_session.take();
+            if let Some(id) = requested
+                .filter(|id| self.state.sessions.iter().any(|s| s.id == *id))
+                .or_else(|| {
+                    self.state
+                        .sessions
+                        .iter()
+                        .max_by_key(|s| s.updated_at)
+                        .map(|s| s.id)
+                })
+            {
+                self.select_session(id, cx);
+            } else if let Some(id) = self.state.projects.first().map(|project| project.id) {
+                self.state.selected_project = Some(id);
+                self.create_session_for(id, self.state.last_provider, cx);
+            }
+        }
 
         let attach = self
             .state
@@ -1286,13 +1481,14 @@ impl Launcher {
         }
         let daemon = self.daemon.clone();
         let event_wake = self.event_wake_tx.clone();
+        let started = Instant::now();
         cx.spawn(async move |launcher, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { attach_driver(daemon, session_id, event_wake) })
                 .await;
             let _ = launcher.update(cx, move |launcher, cx| {
-                launcher.finish_runtime_attachment(session_id, result, cx);
+                launcher.finish_runtime_attachment(session_id, started, result, cx);
             });
         })
         .detach();
@@ -1301,6 +1497,7 @@ impl Launcher {
     fn finish_runtime_attachment(
         &mut self,
         session_id: Uuid,
+        started: Instant,
         result: anyhow::Result<Option<(AgentSession, PreparedDriver)>>,
         cx: &mut Context<Self>,
     ) {
@@ -1319,7 +1516,12 @@ impl Launcher {
                     return;
                 };
                 if !self.runtimes.contains_key(&session_id) {
-                    self.state.sessions[index] = session;
+                    if self
+                        .store
+                        .may_replace_session(&self.state, session_id, started)
+                    {
+                        self.state.sessions[index] = session;
+                    }
                     self.install_prepared_driver(session_id, prepared);
                     if self.state.selected_session == Some(session_id) {
                         self.reset_visible_state();
@@ -2062,7 +2264,7 @@ impl Launcher {
             .map(|error| error.to_string());
         let app_error = self
             .store
-            .save(&mut self.state)
+            .save(&self.state)
             .err()
             .map(|error| error.to_string());
         if let Some(error) = &daemon_error {
@@ -2265,6 +2467,18 @@ impl Launcher {
         }
     }
 
+    // A daemon which owns the transcript must own its provider and
+    // checkpoint changes as one operation. Keep the local path for older v9.
+    fn history_authority(&self) -> Option<launcher_client::DaemonClient> {
+        let client = self.daemon.client();
+        client
+            .daemon_info()
+            .capabilities
+            .iter()
+            .any(|s| s == "sessionHeads")
+            .then_some(client)
+    }
+
     pub(super) fn fork_session_from_response(
         &mut self,
         session_id: Uuid,
@@ -2302,6 +2516,47 @@ impl Launcher {
             cx.notify();
             return;
         }
+        if let Some(client) = self.history_authority() {
+            let provider = source.provider;
+            let expected_tail_id = source.turns.last().map(|t| t.id);
+            self.response_fork_preparations
+                .insert(session_id, turn_count);
+            self.hide_toast();
+            cx.notify();
+            cx.spawn(async move |launcher, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        match client.request(
+                            session_id,
+                            Uuid::nil(),
+                            launcher_client::Command::ForkSessionFromResponse {
+                                turn_count,
+                                expected_tail_id,
+                            },
+                        ) {
+                            Ok(launcher_client::ResponsePayload::SessionForked {
+                                session,
+                                checkpoint_warning,
+                            }) if session.id != session_id => Ok(PreparedResponseFork {
+                                committed: true,
+                                forked: session,
+                                prepared_driver: None,
+                                checkpoint_warning,
+                            }),
+                            Ok(_) => Err(tr!("session.response_unavailable")),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    })
+                    .await;
+                let _ = launcher.update(cx, move |launcher, cx| {
+                    launcher.finish_response_fork(session_id, turn_count, provider, result, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+
         let Some(source_workspace_path) = self
             .workspace_path_for_session(&source)
             .map(std::path::Path::to_path_buf)
@@ -2414,6 +2669,7 @@ impl Launcher {
         self.response_fork_preparations.remove(&session_id);
 
         let PreparedResponseFork {
+            committed,
             forked,
             prepared_driver,
             checkpoint_warning,
@@ -2443,13 +2699,23 @@ impl Launcher {
         self.invalidate_checkpoint_refs();
 
         let fork_id = forked.id;
-        self.state.push_session(forked);
+        if committed {
+            // A catalog refresh may already have installed this daemon ID.
+            if let Some(old) = self.state.sessions.iter_mut().find(|s| s.id == fork_id) {
+                if !old.detail_loaded {
+                    *old = forked;
+                }
+            } else {
+                self.state.sessions.push(forked);
+            }
+        } else {
+            self.state.push_session(forked);
+        }
         self.select_session(fork_id, cx);
         self.drain_queued_message(session_id, cx);
         match checkpoint_warning {
-            Some(error) => {
-                self.show_warning_toast(tr!("session.forked_with_checkpoint_warning", error = error))
-            }
+            Some(error) => self
+                .show_warning_toast(tr!("session.forked_with_checkpoint_warning", error = error)),
             None => self.show_success_toast(tr!("session.forked_from_response")),
         }
         cx.notify();
@@ -2629,6 +2895,7 @@ impl Launcher {
         self.start_message_rewind(
             edit.clone(),
             ComposerSubmission {
+                queued_message_id: None,
                 prompt: provider_prompt,
                 display_content,
                 attachments: edit.attachments,
@@ -2693,6 +2960,8 @@ impl Launcher {
             cx.notify();
             return;
         };
+        let authority = self.history_authority();
+        let expected_tail_id = source.turns.last().map(|turn| turn.id);
         let provider_turn_count = source
             .turns
             .iter()
@@ -2707,7 +2976,8 @@ impl Launcher {
             .runtimes
             .get(&session_id)
             .map(|runtime| runtime.driver.clone());
-        let needs_binary = rollback_turns > 0
+        let needs_binary = authority.is_none()
+            && rollback_turns > 0
             && (matches!(source.provider, ProviderKind::Amp)
                 || (source.provider == ProviderKind::OpenCode && driver.is_none())
                 || (source.provider == ProviderKind::Grok && retained_turn_count > 0));
@@ -2727,7 +2997,8 @@ impl Launcher {
             cx.notify();
             return;
         }
-        let driver_start = if rollback_turns > 0
+        let driver_start = if authority.is_none()
+            && rollback_turns > 0
             && matches!(
                 source.provider,
                 ProviderKind::Codex
@@ -2823,7 +3094,34 @@ impl Launcher {
         cx.spawn(async move |launcher, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { perform_message_rewind(request) })
+                .spawn(async move {
+                    if let Some(client) = authority {
+                        match client.request(
+                            session_id,
+                            Uuid::nil(),
+                            launcher_client::Command::RewindSessionToMessage {
+                                turn_count,
+                                expected_tail_id,
+                            },
+                        ) {
+                            Ok(launcher_client::ResponsePayload::SessionRewound {
+                                session,
+                                cleanup_warning,
+                            }) if session.id == session_id => Ok(PreparedMessageRewind {
+                                authoritative: Some(session),
+                                prepared_driver: None,
+                                provider_rewind_cursor: None,
+                                claude_fork: None,
+                                reset_native_session: false,
+                                cleanup_error: cleanup_warning,
+                            }),
+                            Ok(_) => Err(tr!("session.message_unavailable")),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    } else {
+                        perform_message_rewind(request)
+                    }
+                })
                 .await;
             let _ = launcher.update(cx, move |launcher, cx| {
                 launcher.finish_message_rewind(
@@ -2890,6 +3188,7 @@ impl Launcher {
             }
         };
         let PreparedMessageRewind {
+            authoritative,
             provider_rewind_cursor,
             claude_fork,
             mut prepared_driver,
@@ -2914,7 +3213,14 @@ impl Launcher {
         } else {
             Vec::new()
         };
-        if let Some(session) = self.state.session_mut(session_id) {
+        let remote_rewind = authoritative.is_some();
+        if let Some(restored) = authoritative {
+            // The server has already truncated and persisted the projection.
+            // Re-running the legacy edit would erase remapped provider cursors.
+            if let Some(session) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                *session = restored;
+            }
+        } else if let Some(session) = self.state.session_mut(session_id) {
             if let Some(fork) = &claude_fork {
                 for turn in session.turns.iter_mut().take(retained_turn_count) {
                     if let Some(remapped) = turn
@@ -2945,7 +3251,8 @@ impl Launcher {
         if let Some(prepared) = prepared_driver {
             self.install_prepared_driver(session_id, prepared);
         }
-        if claude_fork.is_some()
+        if remote_rewind
+            || claude_fork.is_some()
             || reset_native_session
             || (matches!(
                 provider,
@@ -3521,6 +3828,7 @@ impl Launcher {
             session
                 .queued_messages
                 .retain(|message| message.id != message_id);
+            session.updated_at = unix_time();
         }
         self.save();
         cx.notify();
@@ -3540,6 +3848,7 @@ impl Launcher {
                 .queued_messages
                 .iter()
                 .position(|message| message.id == message_id)?;
+            session.updated_at = unix_time();
             Some(session.queued_messages.remove(index))
         }) else {
             return;
@@ -3566,6 +3875,7 @@ impl Launcher {
                 .queued_messages
                 .iter()
                 .position(|message| message.id == message_id)?;
+            session.updated_at = unix_time();
             Some(session.queued_messages.remove(index))
         }) else {
             return;
@@ -3709,6 +4019,13 @@ impl Launcher {
                 submission.display_content.clone(),
                 submission.attachments.clone(),
             );
+            // Concurrent clients may observe the same settled turn. Carry
+            // the queue identity through the prompt for daemon deduplication.
+            if let Some(id) = submission.queued_message_id
+                && let Some(message) = session.messages.last_mut()
+            {
+                message.id = id;
+            }
             session.status = SessionStatus::Connecting;
             session.updated_at = unix_time();
             selected.then_some(TranscriptAnchor {
@@ -3968,7 +4285,15 @@ impl Launcher {
             | self.drain_daemon_provider_config_events(cx)
             | self.drain_daemon_settings_sync_events(cx);
         timer.stage("settings_and_quota");
-        if changed | self.drain_task_state_sync_events(cx) {
+        let catalog_changed = self.drain_task_state_sync_events(cx);
+        let save_failed = if let Err(error) = self.store.poll_saves(&mut self.state) {
+            launcher_diagnostics::failed("state.save_failed", &error);
+            self.show_toast(tr!("errors.save_local_state", error = error));
+            true
+        } else {
+            false
+        };
+        if changed || catalog_changed || save_failed {
             cx.notify();
         }
         timer.stage("task_sync");
@@ -3991,7 +4316,16 @@ impl Launcher {
                 || runtime.stream_remeasure_pending
         }) {
             EventPumpSchedule::StreamFrame
-        } else if let Some(delay) = self.background_output_refresh_delay() {
+        } else if let Some(delay) = self
+            .background_output_refresh_delay()
+            .into_iter()
+            .chain(self.store.save_retry_delay())
+            .chain(
+                self.stream_state_dirty
+                    .then(|| STREAM_SAVE_INTERVAL.saturating_sub(self.last_stream_save.elapsed())),
+            )
+            .min()
+        {
             EventPumpSchedule::BackgroundOutput(delay)
         } else {
             EventPumpSchedule::Idle
@@ -4171,7 +4505,7 @@ impl Launcher {
 
     fn save_task_projection(&mut self) {
         self.last_stream_save = Instant::now();
-        match self.store.save_tasks(&mut self.state) {
+        match self.store.save_tasks(&self.state) {
             Ok(()) => self.stream_state_dirty = false,
             Err(error) => {
                 self.stream_state_dirty = true;
@@ -4376,5 +4710,56 @@ mod version_tests {
             parse_cli_version("cursor-agent 2025.09.12-4f8d8e2"),
             Some("2025.09.12-4f8d8e2".to_owned())
         );
+    }
+}
+
+#[cfg(test)]
+mod save_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_keeps_new_and_modified_tasks_and_hides_pending_removals() {
+        let mut state = PersistedState::fresh(PathBuf::from("/synthetic/project"));
+        let project = state.projects[0].id;
+        state.sessions[0].begin_turn("existing");
+        let existing = state.sessions[0].id;
+        let mut old = state.sessions[0].list_projection();
+        old.title = "old".into();
+        state.session_mut(existing).unwrap().title = "pending edit".into();
+        let mut started = state.new_session(project, ProviderKind::Codex);
+        started.begin_turn("unconfirmed creation");
+        let created = started.id;
+        state.push_session(started);
+        let deleted = state
+            .new_session(project, ProviderKind::Codex)
+            .list_projection();
+        let remote = state
+            .new_session(project, ProviderKind::Codex)
+            .list_projection();
+        let remote_id = remote.id;
+        let protected = HashSet::from([existing, created, deleted.id]);
+        let mut snapshot = RemoteTaskStateSnapshot {
+            resync: HashSet::new(),
+            source: None,
+            drafts: None,
+            started: Instant::now(),
+            reconnected: true,
+            projects: Vec::new(),
+            sessions: vec![old, deleted, remote],
+        };
+        protect_local_catalog(&state, &mut snapshot, &protected);
+        assert_eq!(snapshot.projects[0].id, project);
+        assert!(
+            merge_remote_session_catalog(&mut state.sessions, snapshot.sessions, |_| false)
+                .is_empty()
+        );
+        assert_eq!(state.sessions.len(), 3);
+        assert_eq!(state.sessions[0].title, "pending edit");
+        assert_eq!(state.sessions[1].id, created);
+        assert_eq!(
+            state.sessions[1].messages[0].content,
+            "unconfirmed creation"
+        );
+        assert_eq!(state.sessions[2].id, remote_id);
     }
 }

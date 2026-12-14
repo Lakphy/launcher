@@ -10,7 +10,7 @@ import {
 
 describe('daemon profiles', () => {
   test('normalizes host, HTTP aliases, and protocol paths', () => {
-    expect(normalizeDaemonAddress('launcher.local:34123')).toBe('ws://launcher.local:34123');
+    expect(normalizeDaemonAddress('launcher.local:34123')).toBe('wss://launcher.local:34123');
     expect(normalizeDaemonAddress('https://launcher.example.com/v1?old=1')).toBe(
       'wss://launcher.example.com',
     );
@@ -48,6 +48,20 @@ describe('daemon profiles', () => {
     expect(isPrivateDaemonAddress('wss://launcher.example.com')).toBe(false);
   });
 
+  test('preserves instance identity on reload and refuses silent credential reuse', () => {
+    const profile = {
+      id: 'one', name: 'Home', address: 'wss://home.local', instanceId: 'instance-one',
+      createdAt: 1, updatedAt: 2, lastConnectedAt: 3,
+    };
+    expect(parseDaemonProfiles([profile])).toEqual([profile]);
+    expect(parseDaemonProfiles([{...profile, instanceId: ' ' }])).toEqual([]);
+    const changed = {name:'Work',address:'work.local'};
+    expect(() => normalizeDaemonProfile(changed, profile, 'one')).toThrow('token');
+    const replacement = normalizeDaemonProfile({...changed,token:'new'}, profile, 'two');
+    expect(replacement.instanceId).toBeUndefined();
+    expect(replacement.lastConnectedAt).toBeNull();
+  });
+
   test('recovers valid profiles from a partially corrupt registry', () => {
     expect(parseDaemonProfiles([
       {
@@ -63,7 +77,7 @@ describe('daemon profiles', () => {
       {
         id: 'one',
         name: 'Home',
-        address: 'ws://home.local:34123',
+        address: 'wss://home.local:34123',
         createdAt: 1,
         updatedAt: 2,
         lastConnectedAt: null,

@@ -1,3 +1,5 @@
+import { loopbackHost } from '@launcher/client'
+
 export interface ConnectionConfig {
   address: string
   token: string
@@ -31,7 +33,8 @@ export function normalizeDaemonAddress(
   let address = value.trim()
   if (!address) throw new Error(t?.('web.error_daemon_url_required') ?? 'Enter the daemon URL')
 
-  if (!/^[a-z][a-z\d+.-]*:\/\//i.test(address)) address = `ws://${address}`
+  const bare = !/^[a-z][a-z\d+.-]*:\/\//i.test(address)
+  if (bare) address = `wss://${address}`
   if (/^http:\/\//i.test(address)) address = `ws://${address.slice(7)}`
   if (/^https:\/\//i.test(address)) address = `wss://${address.slice(8)}`
 
@@ -47,12 +50,10 @@ export function normalizeDaemonAddress(
   if (!url.hostname || url.username || url.password) {
     throw new Error(t?.('web.error_daemon_url_host') ?? 'The daemon URL must contain a host and no credentials')
   }
-  if (
-    typeof window !== 'undefined' &&
-    window.location.protocol === 'https:' &&
-    url.protocol !== 'wss:'
-  ) {
-    throw new Error(t?.('web.error_secure_websocket_required') ?? 'A secure Launcher Web page can only connect through wss://')
+  const local = loopbackHost(url.hostname)
+  if (bare && local) url = new URL('ws://' + value.trim())
+  if (url.protocol !== 'wss:' && (!local || typeof window !== 'undefined' && window.location.protocol === 'https:')) {
+    throw new Error(t?.('web.error_secure_websocket_required') ?? 'Remote connections require wss://')
   }
 
   url.pathname = ''

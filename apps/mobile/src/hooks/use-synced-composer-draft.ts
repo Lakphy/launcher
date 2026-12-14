@@ -57,6 +57,9 @@ export function useSyncedComposerDraft({
   const trackerRef = useRef<ComposerDraftSaveTracker | null>(null);
   if (!trackerRef.current) trackerRef.current = new ComposerDraftSaveTracker();
   const tracker = trackerRef.current;
+  useEffect(() => daemon.client?.service?.registerSaveGuard(
+    () => !tracker.dirty && timer.current === null,
+  ), [daemon.client, tracker]);
   const queueRef = useRef<ComposerDraftWriteQueue | null>(null);
   if (!queueRef.current) queueRef.current = new ComposerDraftWriteQueue();
   const queue = queueRef.current;

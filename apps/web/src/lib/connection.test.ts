@@ -4,14 +4,19 @@ import { normalizeDaemonAddress, validateConnectionConfig } from './connection'
 describe('normalizeDaemonAddress', () => {
   test('normalizes host, HTTP, and daemon paths', () => {
     expect(normalizeDaemonAddress('host.example:34123')).toBe(
-      'ws://host.example:34123',
+      'wss://host.example:34123',
     )
     expect(normalizeDaemonAddress('https://launcher.example/v1?token=nope')).toBe(
       'wss://launcher.example',
     )
-    expect(normalizeDaemonAddress('HTTP://LAUNCHER.EXAMPLE/v1')).toBe(
-      'ws://launcher.example',
-    )
+    expect(() => normalizeDaemonAddress('HTTP://LAUNCHER.EXAMPLE/v1')).toThrow('wss://')
+    expect(normalizeDaemonAddress('127.0.0.1:34123')).toBe('ws://127.0.0.1:34123')
+  })
+
+  test('retains ports across secure defaults and refuses LAN plaintext', () => {
+    expect(normalizeDaemonAddress('localhost:443')).toBe('ws://localhost:443')
+    expect(normalizeDaemonAddress('remote.example:80')).toBe('wss://remote.example:80')
+    expect(() => normalizeDaemonAddress('ws://192.168.1.8:34123')).toThrow('wss://')
   })
 
   test('rejects unsupported schemes and credentials', () => {
@@ -26,7 +31,7 @@ describe('normalizeDaemonAddress', () => {
     expect(
       validateConnectionConfig({ address: 'launcher.example', token: 'secret' }),
     ).toEqual({
-      address: 'ws://launcher.example',
+      address: 'wss://launcher.example',
       token: 'secret',
       remember: false,
     })

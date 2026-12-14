@@ -22,6 +22,20 @@
       "when": 1786435875650,
       "tag": "0002_cute_miracleman",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1797188727040,
+      "tag": "0003_session_recovery",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797191261001,
+      "tag": "0004_session_authority",
+      "breakpoints": true
     }
   ]
 }

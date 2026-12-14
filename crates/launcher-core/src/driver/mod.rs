@@ -28,18 +28,19 @@ use crate::model::{
 
 /// Provider events remain synchronous to send from reader threads, while the
 /// bounded wake channel lets the UI sleep until at least one event is ready.
-/// Multiple provider writes coalesce into one wake without ever blocking the
-/// provider or dropping the events themselves.
+/// Multiple writes coalesce into one wake. Daemon reader threads apply back
+/// pressure if SQLite falls behind, preserving ordering and terminal events.
 #[derive(Clone)]
 pub struct DriverEventSender {
-    events: Sender<DriverEvent>,
-    wake: smol::channel::Sender<()>,
+    target: Option<(Sender<DriverEvent>, smol::channel::Sender<()>)>,
 }
 
 impl DriverEventSender {
     pub fn send(&self, event: DriverEvent) -> Result<(), SendError<DriverEvent>> {
-        self.events.send(event)?;
-        let _ = self.wake.try_send(());
+        if let Some((events, wake)) = &self.target {
+            events.send(event)?;
+            let _ = wake.try_send(());
+        }
         Ok(())
     }
 }
@@ -61,11 +62,37 @@ impl DriverEventSink for Sender<DriverEvent> {
     }
 }
 
+/// Cold fork and rollback obtain their result through the synchronous driver
+/// RPC. No transcript subscriber exists to drain a startup event stream.
+pub(crate) fn detached_events() -> DriverEventSender {
+    DriverEventSender { target: None }
+}
+
 pub fn event_channel(
     wake: smol::channel::Sender<()>,
 ) -> (DriverEventSender, Receiver<DriverEvent>) {
     let (events, receiver) = unbounded();
-    (DriverEventSender { events, wake }, receiver)
+    (
+        DriverEventSender {
+            target: Some((events, wake)),
+        },
+        receiver,
+    )
+}
+
+/// Bound the daemon's uncommitted event queue. Reader threads block on
+/// saturation. Closing the receiver releases them even on storage failure.
+pub(crate) fn bounded_event_channel(
+    wake: smol::channel::Sender<()>,
+    capacity: usize,
+) -> (DriverEventSender, Receiver<DriverEvent>) {
+    let (events, receiver) = crossbeam_channel::bounded(capacity);
+    (
+        DriverEventSender {
+            target: Some((events, wake)),
+        },
+        receiver,
+    )
 }
 
 #[cfg(test)]
@@ -258,6 +285,41 @@ pub(crate) fn start_local(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_provider_operations_need_no_event_reader() {
+        let events = detached_events();
+        for _ in 0..2048 {
+            events.send(DriverEvent::TextDelta("ready".into())).unwrap();
+        }
+    }
+
+    #[test]
+    fn daemon_backpressure_preserves_delta_order_and_terminal() {
+        let (wake, _wakes) = smol::channel::bounded(1);
+        let (events, received) = bounded_event_channel(wake, 8);
+        let producer = std::thread::spawn(move || {
+            for i in 0..32768 {
+                events.send(DriverEvent::TextDelta(i.to_string())).unwrap()
+            }
+            events
+                .send(DriverEvent::TurnFinished {
+                    success: true,
+                    summary: None,
+                })
+                .unwrap();
+        });
+        assert_eq!(received.capacity(), Some(8));
+        for i in 0..32768 {
+            assert!(matches!(received.recv(),Ok(DriverEvent::TextDelta(s)) if s==i.to_string()));
+        }
+        assert!(matches!(
+            received.recv(),
+            Ok(DriverEvent::TurnFinished { success: true, .. })
+        ));
+        producer.join().unwrap();
+        assert!(received.recv().is_err());
+    }
 
     #[test]
     fn provider_events_coalesce_wakes_without_dropping_payloads() {

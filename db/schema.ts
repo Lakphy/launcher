@@ -12,7 +12,7 @@
  * fetched only when a session is opened.
  */
 
-import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const projects = sqliteTable("projects", {
   id: text("id").primaryKey(),
@@ -89,3 +89,75 @@ export const sessionDetails = sqliteTable("session_details", {
   sessionId: text("session_id").primaryKey(),
   data: text("data").notNull(),
 });
+
+/** Explicit deletions outlive the process and late saves from offline clients. */
+export const sessionTombstones = sqliteTable("session_tombstones", {
+  sessionId: text("session_id").primaryKey(),
+  deletedAt: integer("deleted_at").notNull(),
+});
+
+/**
+ * Immutable recovery snapshots for legacy sessions with multiple messages at
+ * one position. Preserve raw column values, including the original attachment
+ * and detail JSON, before allowing subsequent snapshots to replace any rows.
+ */
+export const sessionConflicts = sqliteTable("session_conflicts", {
+  sessionId: text("session_id").primaryKey(),
+  archivedAt: integer("archived_at").notNull(),
+  session: text("session"),
+  detail: text("detail"),
+  messages: text("messages").notNull(),
+});
+
+/** Persistent identity of this database, independent of the transport epoch. */
+export const sessionAuthorityMetadata = sqliteTable("session_authority_metadata", {
+  singleton: integer("singleton").primaryKey(),
+  instanceId: text("instance_id").notNull(),
+});
+
+export const sessionHeads = sqliteTable("session_heads", {
+  sessionId: text("session_id").primaryKey(),
+  revision: integer("revision").notNull(),
+  lastCommittedSeq: integer("last_committed_seq").notNull(),
+  earliestSeq: integer("earliest_seq").notNull(),
+  writeMode: text("write_mode").notNull(),
+  activeTurnId: text("active_turn_id"),
+  deletedRevision: integer("deleted_revision"),
+  queueLength: integer("queue_length").notNull(),
+});
+
+export const sessionEvents = sqliteTable(
+  "session_events",
+  {
+    sessionId: text("session_id").notNull(),
+    seq: integer("seq").notNull(),
+    kind: text("kind").notNull(),
+    turnId: text("turn_id"),
+    messageId: text("message_id"),
+    payload: text("payload").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.sessionId, table.seq] })],
+);
+
+export const operations = sqliteTable(
+  "operations",
+  {
+    instanceId: text("instance_id").notNull(),
+    operationId: text("operation_id").notNull(),
+    sessionId: text("session_id").notNull(),
+    turnId: text("turn_id"),
+    requestDigest: text("request_digest").notNull(),
+    expectedRevision: integer("expected_revision").notNull(),
+    kind: text("kind").notNull(),
+    phase: text("phase").notNull(),
+    result: text("result"),
+    committedRevision: integer("committed_revision"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.instanceId, table.operationId] }),
+    index("operations_by_turn").on(table.sessionId, table.turnId),
+    index("operations_by_phase").on(table.phase, table.sessionId),
+  ],
+);

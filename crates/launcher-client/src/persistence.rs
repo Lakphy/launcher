@@ -1,5 +1,7 @@
 //! Desktop-owned preferences and RPC proxies for daemon-owned task state.
 
+mod saves;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
@@ -121,6 +123,23 @@ impl ComposerDraftStore {
             daemon,
             save_state: Arc::new(Mutex::new(ComposerDraftSaveState::default())),
         }
+    }
+
+    pub fn saved_through(&self, generation: u64) -> bool {
+        self.save_state
+            .try_lock()
+            .is_some_and(|state| state.latest_generation >= generation)
+    }
+
+    pub fn adopt_initial_drafts(&self, drafts: &ComposerDrafts) -> bool {
+        let Some(mut state) = self.save_state.try_lock() else {
+            return false;
+        };
+        if state.latest_generation != 0 {
+            return false;
+        }
+        state.snapshot = drafts.clone();
+        true
     }
 
     pub fn load(&self) -> io::Result<ComposerDrafts> {
@@ -404,7 +423,7 @@ pub struct PersistedState {
     #[serde(skip)]
     daemon_settings_extra: BTreeMap<String, serde_json::Value>,
     #[serde(skip)]
-    dirty_sessions: HashSet<Uuid>,
+    dirty_sessions: saves::DirtySessions,
 }
 
 impl PersistedState {
@@ -459,7 +478,7 @@ impl PersistedState {
             disabled_providers: Vec::new(),
             provider_binary_overrides: HashMap::new(),
             daemon_settings_extra: BTreeMap::new(),
-            dirty_sessions: HashSet::new(),
+            dirty_sessions: saves::DirtySessions::default(),
         }
     }
 
@@ -742,6 +761,42 @@ fn default_app_state_path() -> PathBuf {
     StateStore::default_path().with_file_name("state.json")
 }
 
+/// Address bindings contain only canonical service URLs and public UUIDs.
+/// Keep them outside app.json so ordinary preference saves cannot overwrite
+/// a concurrently established identity. Called only by background workers.
+pub(crate) fn service_binding(
+    address: &str,
+    observed: Option<Uuid>,
+) -> Result<Option<Uuid>, crate::ProbeError> {
+    static ACCESS: Mutex<()> = Mutex::new(());
+    let url = crate::client::probe_url(address)?;
+    let path = default_app_settings_path().with_file_name("remote-instances.json");
+    let _guard = ACCESS.lock();
+    service_binding_at(&path, url.as_str(), observed)
+}
+
+fn service_binding_at(
+    path: &Path,
+    address: &str,
+    observed: Option<Uuid>,
+) -> Result<Option<Uuid>, crate::ProbeError> {
+    use crate::ProbeError;
+    let mut bindings: BTreeMap<String, Uuid> = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| ProbeError::InvalidResponse)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(_) => return Err(ProbeError::InvalidResponse),
+    };
+    match (bindings.get(address).copied(), observed) {
+        (Some(saved), Some(id)) if saved != id => Err(ProbeError::InstanceMismatch),
+        (None, Some(id)) => {
+            bindings.insert(address.to_owned(), id);
+            write_json_atomically(path, &bindings).map_err(|_| ProbeError::InvalidResponse)?;
+            Ok(Some(id))
+        }
+        (saved, _) => Ok(saved),
+    }
+}
+
 fn read_app_state_file(path: &Path) -> Option<AppState> {
     let bytes = fs::read(path).ok()?;
     let app_state = serde_json::from_slice::<AppState>(&bytes).ok()?;
@@ -824,6 +879,7 @@ pub struct StateStore {
     /// after a transient RPC failure must never turn the next ordinary save
     /// into a destructive replacement of the daemon database.
     task_state_loaded: AtomicBool,
+    saves: saves::SaveQueue,
 }
 
 impl StateStore {
@@ -849,6 +905,7 @@ impl StateStore {
             app_settings_path: default_app_settings_path(),
             legacy_settings_paths: default_legacy_settings_paths(),
             path: Self::default_path(),
+            saves: saves::SaveQueue::new(daemon.clone()),
             daemon,
             remote_default_cwd: Mutex::new(None),
             task_state_loaded: AtomicBool::new(false),
@@ -919,6 +976,19 @@ impl StateStore {
                 "launcher-daemon returned an invalid provider-session history response",
             )),
         }
+    }
+
+    /// Preserve local chrome and selection while the external host is offline.
+    /// A placeholder must never create a project using the desktop's cwd.
+    pub fn external_startup(&self) -> PersistedState {
+        let mut state = PersistedState::empty();
+        if let Ok(Some(settings)) = self.read_app_settings() {
+            state.apply_app_settings(settings);
+        }
+        if let Some(selection) = read_app_state_file(&self.app_state_path) {
+            state.apply_app_state(selection);
+        }
+        state
     }
 
     pub fn load_or_fresh(&self, cwd: PathBuf) -> PersistedState {
@@ -1017,51 +1087,6 @@ impl StateStore {
                 Ok(())
             }
         }
-    }
-
-    pub fn save(&self, state: &mut PersistedState) -> io::Result<()> {
-        self.write_app_settings(&state.app_settings())?;
-        self.write_app_state(&state.app_state())?;
-        self.save_tasks(state)
-    }
-
-    /// Provider events change the session projection only. Keep the ordered
-    /// daemon notification, without rewriting and syncing desktop preferences.
-    pub fn save_tasks(&self, state: &mut PersistedState) -> io::Result<()> {
-        if !self.task_state_loaded.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "task state was not loaded; refusing to overwrite daemon data",
-            ));
-        }
-        let sessions = state
-            .sessions
-            .iter()
-            .filter(|session| state.dirty_sessions.contains(&session.id))
-            .cloned()
-            .collect();
-        let live_session_ids = state.sessions.iter().map(|session| session.id).collect();
-        self.daemon
-            .client()
-            .notify(
-                Uuid::nil(),
-                Uuid::nil(),
-                Command::SaveTaskState {
-                    projects: state.projects.clone(),
-                    live_session_ids,
-                    sessions,
-                },
-            )
-            .map_err(to_io_error)?;
-        state.dirty_sessions.clear();
-        Ok(())
-    }
-
-    pub fn remove_session(&self, session_id: Uuid) -> io::Result<()> {
-        self.daemon
-            .client()
-            .notify(session_id, Uuid::nil(), Command::RemoveSession)
-            .map_err(to_io_error)
     }
 
     pub fn blob_sweep(&self) -> impl FnOnce() + Send + 'static {
@@ -1164,6 +1189,24 @@ mod tests {
         let mut restored = PersistedState::empty();
         restored.apply_app_settings(serde_json::from_value(settings).unwrap());
         assert!(!restored.render_math);
+    }
+
+    #[test]
+    fn instance_binding_survives_restart_and_rejects_a_different_host() {
+        let path = std::env::temp_dir().join(format!("launcher-bindings-{}.json", Uuid::new_v4()));
+        let address = "wss://launcher.example/v1";
+        let first = Uuid::new_v4();
+        assert_eq!(service_binding_at(&path, address, None), Ok(None));
+        assert_eq!(
+            service_binding_at(&path, address, Some(first)),
+            Ok(Some(first))
+        );
+        assert_eq!(
+            service_binding_at(&path, address, Some(Uuid::new_v4())),
+            Err(crate::ProbeError::InstanceMismatch)
+        );
+        assert_eq!(service_binding_at(&path, address, None), Ok(Some(first)));
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

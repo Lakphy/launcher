@@ -7,14 +7,16 @@ license = "GPL-3.0-only"
 repository = "https://github.com/Lakphy/launcher"
 
 [workspace]
-members = ["crates/launcher-diagnostics", "crates/launcher-client", "crates/launcher-core", "crates/launcher-daemon", "crates/launcher-protocol", "crates/launcher-computer-use"]
+members = ["crates/launcher-diagnostics", "crates/launcher-client", "crates/launcher-core", "crates/launcher-daemon", "crates/launcher-manager", "crates/launcher-protocol", "crates/launcher-computer-use", "crates/launcher-transport"]
 default-members = [
   "crates/launcher-diagnostics",
   ".",
   "crates/launcher-client",
   "crates/launcher-core",
   "crates/launcher-daemon",
+  "crates/launcher-manager",
   "crates/launcher-protocol",
+  "crates/launcher-transport",
   "crates/launcher-computer-use",
 ]
 resolver = "2"

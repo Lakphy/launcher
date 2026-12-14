@@ -170,11 +170,22 @@ pub(crate) fn discover_live_catalog(
     (models, presets)
 }
 
+static INSTANCE_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Set once at daemon startup, before any discovery work is dispatched.
+pub fn set_cache_directory(directory: PathBuf) -> std::io::Result<()> {
+    INSTANCE_CACHE
+        .set(directory)
+        .map_err(|_| std::io::Error::other("model cache already configured"))
+}
+
 /// Where a provider's last discovered catalog is cached. Debug builds keep it
 /// in the checkout's gitignored `temp/` beside the debug database, so
 /// development never touches the installed app's cache.
 fn model_cache_path(provider: ProviderKind) -> PathBuf {
-    let directory = if cfg!(debug_assertions) {
+    let directory = if let Some(directory) = INSTANCE_CACHE.get() {
+        directory.clone()
+    } else if cfg!(debug_assertions) {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join("temp")

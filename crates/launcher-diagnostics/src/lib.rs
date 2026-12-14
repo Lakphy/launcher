@@ -293,13 +293,19 @@ fn now_ms() -> u64 {
 }
 
 pub fn start(role: &'static str, version: &'static str) {
+    start_in(role, version, None)
+}
+
+/// Instance-scoped daemons must never share retention or diagnostics with
+/// the desktop. Resolve the default directory on the writer thread as before.
+pub fn start_in(role: &'static str, version: &'static str, logs: Option<std::path::PathBuf>) {
     let (tx, rx) = bounded(512);
     if QUEUE.set(tx).is_err() {
         return;
     }
     if std::thread::Builder::new()
         .name("launcher-diagnostics".into())
-        .spawn(move || run(role, version, rx))
+        .spawn(move || run(role, version, logs, rx))
         .is_err()
     {
         return;
@@ -408,8 +414,13 @@ fn resident_bytes() -> Option<u64> {
     }
 }
 
-fn run(role: &'static str, version: &'static str, rx: Receiver<Message>) {
-    let Some(dir) = storage::directory() else {
+fn run(
+    role: &'static str,
+    version: &'static str,
+    logs: Option<std::path::PathBuf>,
+    rx: Receiver<Message>,
+) {
+    let Some(dir) = logs.or_else(storage::directory) else {
         return;
     };
     let mut files = storage::Files::new(dir.join(role));

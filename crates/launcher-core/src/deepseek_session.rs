@@ -581,6 +581,12 @@ impl DeepSeekServer {
         rpc_result_value(method, &response)
     }
 
+    pub(crate) fn execute_command(&self, session_id: &str, line: &str) -> anyhow::Result<Value> {
+        execute_text_command(session_id, line, |payload| {
+            self.rpc("commands/execute", payload)
+        })
+    }
+
     pub(crate) fn respond(&self, rpc_id: &str, value: Value) -> anyhow::Result<()> {
         let body = json!({
             "type": "client-response",
@@ -646,6 +652,23 @@ impl DeepSeekServer {
 impl Drop for DeepSeekServer {
     fn drop(&mut self) {
         self.shutdown(Duration::from_secs(5));
+    }
+}
+
+/// Harness 0.1.1 requires an image list even for text commands. Only retry
+/// when the old descriptor rejected that field before executing the command.
+fn execute_text_command(
+    session_id: &str,
+    line: &str,
+    mut send: impl FnMut(Value) -> anyhow::Result<Value>,
+) -> anyhow::Result<Value> {
+    const LEGACY_IMAGES: &str = r#"args fields do not match the descriptor: unexpected "images""#;
+    let payload = json!({"args": {"agentId": session_id, "line": line, "images": []}});
+    match send(payload) {
+        Err(error) if error.to_string().contains(LEGACY_IMAGES) => {
+            send(json!({"args": {"agentId": session_id, "line": line}}))
+        }
+        result => result,
     }
 }
 
@@ -954,6 +977,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn command_retries_only_the_legacy_image_descriptor_rejection() {
+        for (error, calls) in [
+            (None, 1),
+            (
+                Some(r#"args fields do not match the descriptor: unexpected "images""#),
+                2,
+            ),
+            (Some("timeout after sending command"), 1),
+            (
+                Some("args fields do not match the descriptor: missing images"),
+                1,
+            ),
+        ] {
+            let mut requests = Vec::new();
+            let result = execute_text_command("session", "/plan off", |payload| {
+                requests.push(payload);
+                if requests.len() == 1
+                    && let Some(message) = error
+                {
+                    bail!("{message}");
+                }
+                Ok(json!({"result":{"kind":"success"}}))
+            });
+            assert_eq!(requests.len(), calls);
+            assert_eq!(
+                requests[0],
+                json!({"args":{"agentId":"session","line":"/plan off","images":[]}})
+            );
+            if calls == 2 {
+                assert_eq!(
+                    requests[1],
+                    json!({"args":{"agentId":"session","line":"/plan off"}})
+                );
+            }
+            assert_eq!(result.is_ok(), error.is_none() || calls == 2);
+        }
+    }
+
+    #[test]
     fn ready_line_accepts_only_the_private_loopback_url() {
         assert_eq!(
             parse_ready_port("dsh web: http://127.0.0.1:59258"),
@@ -1121,10 +1183,7 @@ mod tests {
             }));
             for command in ["/permission workspace-write", "/plan off"] {
                 let response = server
-                    .rpc(
-                        "commands/execute",
-                        json!({"args": {"agentId": session_id, "line": command, "images": []}}),
-                    )
+                    .execute_command(&session_id, command)
                     .expect("native configuration command should succeed");
                 assert_eq!(
                     response.pointer("/result/kind").and_then(Value::as_str),

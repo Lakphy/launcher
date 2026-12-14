@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::DaemonClient;
+use crate::{DaemonClient, ProbeError, management};
 use launcher_protocol::{
     APP_EXECUTABLE_ENV, Command, DAEMON_TOKEN_ENV, DaemonReady, DaemonSettings, PROTOCOL_VERSION,
     ResponsePayload,
@@ -238,7 +238,7 @@ impl DaemonProcess {
                 return Err(error);
             }
         };
-        let client = match DaemonClient::connect(&client_address, token) {
+        let client = match DaemonClient::connect_desktop_child(client_address, token) {
             Ok(client) => client,
             Err(error) => {
                 let _ = child.kill();
@@ -278,7 +278,7 @@ impl Drop for DaemonProcess {
     }
 }
 
-fn desktop_client_address(address: &str) -> anyhow::Result<String> {
+fn desktop_client_address(address: &str) -> anyhow::Result<std::net::SocketAddr> {
     let address = address
         .parse::<std::net::SocketAddr>()
         .with_context(|| format!("launcher-daemon returned an invalid address {address:?}"))?;
@@ -291,7 +291,7 @@ fn desktop_client_address(address: &str) -> anyhow::Result<String> {
     } else {
         address.ip()
     };
-    Ok(std::net::SocketAddr::new(ip, address.port()).to_string())
+    Ok(std::net::SocketAddr::new(ip, address.port()))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -321,6 +321,14 @@ struct SupervisorInner {
     settings_updates: Sender<DaemonSettings>,
     client_updates: Mutex<Vec<Sender<DaemonClient>>>,
     running: AtomicBool,
+    paused: AtomicBool,
+    retry: Mutex<Option<std::thread::Thread>>,
+    instance: Mutex<Option<Uuid>>,
+    failure: Mutex<Option<ProbeError>>,
+    command_errors: (
+        smol::channel::Sender<(Uuid, String)>,
+        smol::channel::Receiver<(Uuid, String)>,
+    ),
 }
 
 enum DaemonTarget {
@@ -385,8 +393,32 @@ impl DaemonSupervisor {
     /// Connect to a daemon managed on another host (or by an external local
     /// service manager). Dropping the desktop never shuts this daemon down.
     pub fn connect(address: &str, token: String) -> anyhow::Result<Self> {
-        let client = DaemonClient::connect(address, token.clone())?;
+        let (client, _) = connect_remote(address, &token, None, Vec::new())?;
         let settings = read_settings(&client)?;
+        Self::external(address, token, client, settings)
+    }
+
+    /// Desktop startup must remain usable when the remote service is down.
+    /// Only actual authenticated clients are published to subscribers.
+    pub fn connect_in_background(address: &str, token: String) -> anyhow::Result<Self> {
+        DaemonClient::validate_address(address)?;
+        if token.is_empty() {
+            bail!("empty daemon token");
+        }
+        Self::external(
+            address,
+            token,
+            DaemonClient::offline(),
+            DaemonSettings::default(),
+        )
+    }
+
+    fn external(
+        address: &str,
+        token: String,
+        client: DaemonClient,
+        settings: DaemonSettings,
+    ) -> anyhow::Result<Self> {
         let supervisor = Self::from_target(
             DaemonTarget::Remote {
                 client,
@@ -400,7 +432,7 @@ impl DaemonSupervisor {
         let weak_inner = Arc::downgrade(&supervisor.inner);
         std::thread::Builder::new()
             .name("launcher-remote-daemon-supervisor".into())
-            .spawn(move || monitor_daemon(weak_inner, None, false))
+            .spawn(move || monitor_external(weak_inner))
             .context("could not start remote launcher-daemon supervisor")?;
         Ok(supervisor)
     }
@@ -424,6 +456,11 @@ impl DaemonSupervisor {
             settings_updates,
             client_updates: Mutex::new(Vec::new()),
             running: AtomicBool::new(true),
+            paused: AtomicBool::new(false),
+            retry: Mutex::default(),
+            instance: Mutex::default(),
+            failure: Mutex::default(),
+            command_errors: smol::channel::bounded(32),
         });
         let weak_inner = Arc::downgrade(&inner);
         std::thread::Builder::new()
@@ -446,12 +483,92 @@ impl DaemonSupervisor {
         // client followed by the new one, or the new client directly.
         let target = self.inner.target.lock();
         self.inner.client_updates.lock().push(updates.clone());
-        let _ = updates.send(target.client());
+        let client = target.client();
+        if !client.is_disconnected() {
+            let _ = updates.send(client);
+        }
         receiver
     }
 
     pub fn is_remote(&self) -> bool {
         self.inner.executable.is_none()
+    }
+
+    fn remote_credentials(&self) -> Result<(String, String), ProbeError> {
+        match &*self.inner.target.lock() {
+            DaemonTarget::Remote { address, token, .. } => Ok((address.clone(), token.clone())),
+            _ => Err(ProbeError::NotManaged),
+        }
+    }
+
+    /// Background callers only. Authentication remains inside the supervisor.
+    pub fn service_status(&self) -> Result<management::Status, ProbeError> {
+        let (address, token) = self.remote_credentials()?;
+        let expected = *self.inner.instance.lock();
+        let expected = expected.or(crate::persistence::service_binding(&address, None)?);
+        let status = management::status(&address, &token, expected, Duration::from_secs(8))?;
+        if let Some(id) = status.instance_id {
+            crate::persistence::service_binding(&address, Some(id))?;
+            let mut pin = self.inner.instance.lock();
+            if pin.is_some_and(|previous| previous != id) {
+                return Err(ProbeError::InstanceMismatch);
+            }
+            *pin = Some(id);
+        }
+        Ok(status)
+    }
+
+    pub fn service_action(
+        &self,
+        action: serde_json::Value,
+    ) -> Result<serde_json::Value, ProbeError> {
+        let (address, token) = self.remote_credentials()?;
+        let id = self.inner.instance.lock().ok_or(ProbeError::NotManaged)?;
+        management::action(&address, &token, id, action, Duration::from_secs(30))
+    }
+
+    pub fn has_pending_settings(&self) -> bool {
+        let Some(desired) = self.inner.settings.try_lock() else {
+            return true;
+        };
+        let Some(saved) = self.inner.persisted_settings.try_lock() else {
+            return true;
+        };
+        saved.as_ref().is_some_and(|value| *value != *desired)
+    }
+
+    pub fn pause_for_update(&self) -> bool {
+        if !self.is_remote() {
+            return false;
+        }
+        let target = self.inner.target.lock();
+        self.inner.paused.store(true, Ordering::Release);
+        if !target.client().pause_if_idle() {
+            self.inner.paused.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    pub fn resume_connection(&self) {
+        self.inner.paused.store(false, Ordering::Release);
+        *self.inner.failure.lock() = None;
+        if let Some(thread) = self.inner.retry.lock().as_ref() {
+            thread.unpark();
+        }
+    }
+
+    pub fn command_errors(&self) -> smol::channel::Receiver<(Uuid, String)> {
+        self.inner.command_errors.1.clone()
+    }
+
+    pub fn report_command_error(&self, session: Uuid, error: String) {
+        let _ = self.inner.command_errors.0.try_send((session, error));
+        self.client().retry_snapshots(HashSet::from([session]));
+    }
+
+    pub fn connection_error(&self) -> Option<ProbeError> {
+        *self.inner.failure.lock()
     }
 
     pub fn settings(&self) -> DaemonSettings {
@@ -498,6 +615,9 @@ impl DaemonSupervisor {
 
     /// Queue a daemon settings update without blocking the desktop UI thread.
     pub fn update_settings(&self, settings: DaemonSettings) -> anyhow::Result<()> {
+        if self.is_remote() && self.client().is_disconnected() {
+            bail!("external daemon is offline");
+        }
         let mut desired = self.inner.settings.lock();
         // An earlier toggle may still be in flight, even if this new value
         // happens to match the last acknowledged document.
@@ -529,6 +649,145 @@ impl Drop for DaemonSupervisor {
     }
 }
 
+fn remote_backoff(failures: u32, jitter: u8) -> Duration {
+    let base = (500u64 << failures.min(6)).min(24_000);
+    Duration::from_millis(base + base * u64::from(jitter) / 1020)
+}
+
+// Do not publish a socket, read settings, or persist a first-use binding
+// until the business and management endpoints agree. Older v9 gateways
+// lack instanceId in Hello, so also match the authenticated worker epoch.
+fn connect_remote(
+    address: &str,
+    token: &str,
+    pinned: Option<Uuid>,
+    cursors: Vec<crate::ReplayCursor>,
+) -> anyhow::Result<(DaemonClient, Option<Uuid>)> {
+    let pinned = match pinned {
+        Some(id) => Some(id),
+        None => crate::persistence::service_binding(address, None)?,
+    };
+    let prior = pinned
+        .map(|id| management::status(address, token, Some(id), Duration::from_secs(8)))
+        .transpose()?;
+    let client = DaemonClient::connect_pinned(address, token.to_owned(), cursors, pinned)?;
+    if client.daemon_info().installation_kind != Some(crate::InstallationKind::Managed) {
+        return Ok((client, None));
+    }
+    let status = match prior {
+        Some(s) => s,
+        None => management::status(address, token, None, Duration::from_secs(8))?,
+    };
+    let id = matching_instance(client.daemon_info(), &status)?;
+    crate::persistence::service_binding(address, Some(id))?;
+    Ok((client, Some(id)))
+}
+
+fn matching_instance(
+    info: &crate::DaemonInfo,
+    status: &management::Status,
+) -> Result<Uuid, ProbeError> {
+    let id = status.instance_id.ok_or(ProbeError::InstanceMismatch)?;
+    if id.is_nil() || info.instance_id.is_some_and(|observed| observed != id) {
+        return Err(ProbeError::InstanceMismatch);
+    }
+    // A worker can legitimately restart between the two handshakes.
+    if info.epoch.is_none() || info.epoch != status.epoch {
+        return Err(ProbeError::Connection);
+    }
+    Ok(id)
+}
+
+fn monitor_external(weak: std::sync::Weak<SupervisorInner>) {
+    let mut failures = 0;
+    let mut delay = Duration::ZERO;
+    loop {
+        if !delay.is_zero() {
+            std::thread::park_timeout(delay);
+        }
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        *inner.retry.lock() = Some(std::thread::current());
+        if !inner.running.load(Ordering::Acquire) {
+            return;
+        }
+        delay = REBUILD_POLL_INTERVAL;
+        if inner.paused.load(Ordering::Acquire) || inner.failure.lock().is_some() {
+            delay = Duration::from_secs(30);
+            continue;
+        }
+        let (previous, address, token) = match &*inner.target.lock() {
+            DaemonTarget::Remote {
+                client,
+                address,
+                token,
+            } if client.is_disconnected() => (client.clone(), address.clone(), token.clone()),
+            _ => continue,
+        };
+        let instance = *inner.instance.lock();
+        drop(inner);
+        let attempt = (|| -> anyhow::Result<_> {
+            let (client, instance) =
+                connect_remote(&address, &token, instance, previous.last_sequences())?;
+            client.restore_resync_sessions(previous.interrupted_snapshots());
+            let settings = read_settings(&client)?;
+            Ok((client, settings, instance))
+        })();
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        match attempt {
+            Ok((client, settings, instance)) => {
+                let mut target = inner.target.lock();
+                if inner.paused.load(Ordering::Acquire)
+                    || !target.client().same_connection(&previous)
+                {
+                    continue;
+                }
+                failures = 0;
+                if let Some(id) = instance {
+                    *inner.instance.lock() = Some(id);
+                }
+                {
+                    let mut desired = inner.settings.lock();
+                    let mut persisted = inner.persisted_settings.lock();
+                    if persisted.as_ref().is_none_or(|saved| saved == &*desired) {
+                        *desired = settings.clone();
+                    }
+                    *persisted = Some(settings);
+                }
+                *target = DaemonTarget::Remote {
+                    client: client.clone(),
+                    address,
+                    token,
+                };
+                inner
+                    .client_updates
+                    .lock()
+                    .retain(|subscriber| subscriber.send(client.clone()).is_ok());
+            }
+            Err(error) => {
+                if let Some(
+                    problem @ (ProbeError::Authentication
+                    | ProbeError::Protocol
+                    | ProbeError::InvalidAddress
+                    | ProbeError::InvalidResponse
+                    | ProbeError::InstanceMismatch
+                    | ProbeError::NotManaged),
+                ) = error.downcast_ref::<ProbeError>()
+                {
+                    *inner.failure.lock() = Some(*problem);
+                    launcher_diagnostics::Event::new("connection.retry_stopped").emit();
+                } else {
+                    delay = remote_backoff(failures, Uuid::new_v4().as_bytes()[0]);
+                    failures = failures.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
 fn monitor_daemon(
     weak_inner: std::sync::Weak<SupervisorInner>,
     mut active_stamp: Option<ExecutableStamp>,
@@ -541,48 +800,6 @@ fn monitor_daemon(
         };
         if !inner.running.load(Ordering::Acquire) {
             return;
-        }
-        let remote_reconnect = {
-            let target = inner.target.lock();
-            match &*target {
-                DaemonTarget::Remote {
-                    client,
-                    address,
-                    token,
-                } if client.is_disconnected() => Some((
-                    client.clone(),
-                    address.clone(),
-                    token.clone(),
-                    client.last_sequences(),
-                )),
-                _ => None,
-            }
-        };
-        if let Some((disconnected, address, token, resume_from)) = remote_reconnect {
-            let _restart = inner.restart.lock();
-            let still_current = matches!(
-                &*inner.target.lock(),
-                DaemonTarget::Remote { client, .. }
-                    if client.same_connection(&disconnected) && client.is_disconnected()
-            );
-            if !still_current {
-                continue;
-            }
-            let Ok(replacement) =
-                DaemonClient::connect_with_resume(&address, token.clone(), resume_from)
-            else {
-                continue;
-            };
-            *inner.target.lock() = DaemonTarget::Remote {
-                client: replacement.clone(),
-                address,
-                token,
-            };
-            inner
-                .client_updates
-                .lock()
-                .retain(|subscriber| subscriber.send(replacement.clone()).is_ok());
-            continue;
         }
         let process_exited = match &mut *inner.target.lock() {
             DaemonTarget::Local(process) => process.has_exited(),
@@ -717,6 +934,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn offline_start_waits_for_authenticated_settings_and_manual_retry() {
+        use serde_json::{Value, json};
+        use tungstenite::Message;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let daemon = DaemonSupervisor::connect_in_background(&address, "test".into()).unwrap();
+        let updates = daemon.subscribe_clients();
+        assert!(updates.try_recv().is_err());
+        let accept = || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            let _hello = ws.read().unwrap();
+            ws
+        };
+        let mut ws = accept();
+        ws.send(Message::Text(
+            json!({"type":"rejected","message":"authentication failed"})
+                .to_string()
+                .into(),
+        ))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while daemon.connection_error().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(daemon.connection_error(), Some(ProbeError::Authentication));
+        assert!(daemon.client().is_disconnected());
+        assert!(updates.try_recv().is_err());
+        daemon.resume_connection();
+        let mut ws = accept();
+        ws.send(Message::Text(
+            json!({"type":"hello","protocolVersion":9,"daemonVersion":"test"})
+                .to_string()
+                .into(),
+        ))
+        .unwrap();
+        let request: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(request["command"]["type"], "getSettings");
+        assert!(updates.try_recv().is_err());
+        ws.send(Message::Text(json!({"type":"response","requestId":request["requestId"],
+            "outcome":{"status":"ok","payload":{"type":"settings","settings":DaemonSettings::default()}}}).to_string().into())).unwrap();
+        assert!(
+            updates
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .same_connection(&daemon.client())
+        );
+        assert_eq!(daemon.connection_error(), None);
+    }
+
+    #[test]
+    fn business_and_management_must_describe_the_same_instance_and_worker() {
+        let mut info = DaemonClient::offline().daemon_info().clone();
+        let id = Uuid::new_v4();
+        info.epoch = Some(Uuid::new_v4());
+        let mut status = management::Status::from_daemon(Some(info.clone()));
+        status.instance_id = Some(id);
+        // Older managed v9 instances authenticate only through the epoch.
+        assert_eq!(matching_instance(&info, &status), Ok(id));
+        info.instance_id = Some(Uuid::new_v4());
+        assert_eq!(
+            matching_instance(&info, &status),
+            Err(ProbeError::InstanceMismatch)
+        );
+        info.instance_id = Some(id);
+        assert_eq!(matching_instance(&info, &status), Ok(id));
+        status.epoch = Some(Uuid::new_v4());
+        assert_eq!(
+            matching_instance(&info, &status),
+            Err(ProbeError::Connection)
+        );
+        info.epoch = None;
+        status.epoch = None;
+        assert_eq!(
+            matching_instance(&info, &status),
+            Err(ProbeError::Connection)
+        );
+    }
+
+    #[test]
+    fn remote_reconnect_backoff_is_jittered_and_capped() {
+        assert_eq!(remote_backoff(0, 0), Duration::from_millis(500));
+        assert!(remote_backoff(2, 100) > remote_backoff(2, 0));
+        assert_eq!(remote_backoff(u32::MAX, 255), Duration::from_secs(30));
+    }
+
+    #[test]
     fn browser_origins_are_exact_and_deduplicated() {
         assert_eq!(
             parse_allowed_origins(
@@ -732,9 +1037,12 @@ mod tests {
     #[test]
     fn desktop_uses_loopback_to_reach_an_unspecified_listener() {
         assert_eq!(
-            desktop_client_address("0.0.0.0:34123").unwrap(),
+            desktop_client_address("0.0.0.0:34123").unwrap().to_string(),
             "127.0.0.1:34123"
         );
-        assert_eq!(desktop_client_address("[::]:34123").unwrap(), "[::1]:34123");
+        assert_eq!(
+            desktop_client_address("[::]:34123").unwrap().to_string(),
+            "[::1]:34123"
+        );
     }
 }

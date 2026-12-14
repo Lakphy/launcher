@@ -234,6 +234,9 @@ struct StreamState {
     session_id: String,
     mode: RuntimeMode,
     parts: HashMap<(String, u64), PartKind>,
+    /// The reader opens SSE before publishing Resync. Frames for steps
+    /// already recovered in full may therefore still be queued behind it.
+    recovered_steps: HashSet<String>,
     tools: HashMap<(String, String), ToolSlot>,
     /// Stable placement per assistant message, so a reconnect repairs tool
     /// rows in the order they were opened rather than hash order.
@@ -278,6 +281,7 @@ impl StreamState {
             session_id,
             mode,
             parts: HashMap::new(),
+            recovered_steps: HashSet::new(),
             tools: HashMap::new(),
             tool_order: HashMap::new(),
             step: None,
@@ -306,6 +310,7 @@ impl StreamState {
         if matches!(self.turn, TurnState::Running { .. }) {
             return;
         }
+        self.recovered_steps.clear();
         self.turn = TurnState::Running { outcome: None };
         let _ = events.send(DriverEvent::TurnStarted);
     }
@@ -1230,21 +1235,22 @@ fn reconcile(worker: &Worker, state: &mut StreamState, generation: u64) {
         .map(|active| active.contains(&worker.session_id))
         .unwrap_or(false);
     // Before any settle: the app drops output for a turn it has ended.
-    gap_fill(&endpoint, &worker.session_id, events, state);
+    // A second read could observe an idle marker written after the body
+    // snapshot, closing the turn before its buffered text can be delivered.
+    let recovered = gap_fill(&endpoint, &worker.session_id, events, state);
+    let settled = || recovered.unwrap_or_else(|| latest_run_settled(&endpoint, &worker.session_id));
     state.end_reconnecting(events);
     if state.stop_pending {
         if draining {
             // Resumed by the boot that brought the service back. Success
             // lands as the run's own interrupted outcome, which clears this.
             let _ = opencode_api::interrupt(&endpoint, &worker.session_id);
-        } else if latest_run_settled(&endpoint, &worker.session_id) {
+        } else if settled() {
             state.stop_pending = false;
         }
     } else if draining || blocked {
         state.begin_turn(events);
-    } else if matches!(state.turn, TurnState::Running { .. })
-        && !latest_run_settled(&endpoint, &worker.session_id)
-    {
+    } else if matches!(state.turn, TurnState::Running { .. }) && !settled() {
         // Suspended by a shutdown. The boot that brought the service back
         // resumes the run, which can trail this reconnect by a moment.
         state.resume_deadline = Some(Instant::now() + RESUME_GRACE);
@@ -1253,6 +1259,7 @@ fn reconcile(worker: &Worker, state: &mut StreamState, generation: u64) {
             .as_ref()
             .and_then(|session| session.outcome)
             .is_some_and(|outcome| outcome == SessionOutcome::Failed);
+        state.drop_turn_scratch();
         state.settle(
             events,
             Some(TurnOutcome {
@@ -1328,10 +1335,11 @@ fn resume_overdue(state: &mut StreamState, events: &impl DriverEventSink) {
 /// The service exposes no "suspended" state: a run its shutdown interrupted
 /// is neither active nor ended until the next boot resumes it. What tells the
 /// two apart is OpenCode's own turn delimiter, the `idle` marker every ending
-/// writes. An unreadable transcript counts as ended, which settles the turn.
+/// writes. A failed read cannot prove completion. Leave time for the resumed
+/// stream to arrive before the regular recovery deadline ends the turn.
 fn latest_run_settled(endpoint: &Endpoint, session_id: &str) -> bool {
     opencode_api::list_messages(endpoint, session_id, Order::Desc, Some(20), None)
-        .map_or(true, |(messages, _)| run_settled(&messages))
+        .is_ok_and(|(messages, _)| run_settled(&messages))
 }
 
 /// Whether an `idle` marker follows the newest prompt and step, newest first.
@@ -1348,42 +1356,96 @@ fn run_settled(newest_first: &[MessageInfo]) -> bool {
         .unwrap_or(true)
 }
 
-/// Appends whatever the in-flight assistant message gained while the stream
-/// was down, keyed by `(assistantMessageID, ordinal)`.
+/// A restart can finish several steps before SSE returns. Walk forward
+/// from the interrupted step through the first idle marker, never replaying
+/// an unanchored transcript or borrowing a later turn's answer. The return
+/// value is that same snapshot's settle decision.
 fn gap_fill(
     endpoint: &Endpoint,
     session_id: &str,
     events: &impl DriverEventSink,
     state: &mut StreamState,
-) {
-    let Some(step) = state.step.clone() else {
-        return;
-    };
-    // The newest STEP, not the newest message: a turn that settled while the
-    // stream was down ends with its `idle` marker.
-    let Ok((messages, _)) =
-        opencode_api::list_messages(endpoint, session_id, Order::Desc, Some(4), None)
-    else {
-        return;
-    };
-    let Some((id, content)) = messages.into_iter().find_map(|message| match message {
-        MessageInfo::Assistant { id, content, .. } => Some((id, content)),
-        _ => None,
-    }) else {
-        return;
-    };
-    if id != step.message_id {
-        return;
+) -> Option<bool> {
+    if !matches!(state.turn, TurnState::Running { .. }) {
+        return None;
     }
+    let anchor = &state.step.as_ref()?.message_id;
+    // Keep the recovery read bounded even if the step was deleted or the
+    // service returns a stale cursor. Older history belongs to cold import.
+    let mut messages = Vec::new();
+    let mut cursor = None;
+    let mut found = false;
+    for _ in 0..4 {
+        let Ok((mut page, next)) = opencode_api::list_messages(
+            endpoint,
+            session_id,
+            Order::Desc,
+            Some(20),
+            cursor.as_deref(),
+        ) else {
+            // Preserve a running provider, but do not let a later idle marker
+            // or success notification certify an unverified transcript.
+            state.arm(false, Some(tr!("errors.opencode_history_gap")));
+            return Some(false);
+        };
+        if let Some(index) = page.iter().position(
+            |message| matches!(message, MessageInfo::Assistant { id, .. } if id == anchor),
+        ) {
+            page.truncate(index + 1);
+            found = true;
+        }
+        messages.extend(page);
+        if found || next.is_none() || cursor == next {
+            break;
+        }
+        cursor = next;
+    }
+    if !found {
+        state.arm(false, Some(tr!("errors.opencode_history_gap")));
+        return Some(run_settled(&messages));
+    }
+    for message in messages.into_iter().rev() {
+        match message {
+            MessageInfo::Idle { .. } => return Some(true),
+            MessageInfo::Assistant {
+                id,
+                content,
+                model,
+                agent,
+                time,
+                ..
+            } => {
+                repair_step(&id, &content, state, events);
+                if time.completed.is_some() {
+                    state.recovered_steps.insert(id.clone());
+                }
+                state.step = Some(StepState {
+                    message_id: id,
+                    agent: Some(agent),
+                    model: Some(model),
+                });
+            }
+            _ => {}
+        }
+    }
+    Some(false)
+}
+
+fn repair_step(
+    id: &str,
+    content: &[AssistantContent],
+    state: &mut StreamState,
+    events: &impl DriverEventSink,
+) {
     // The content array's own order is the ordinal namespace the events use.
     for (ordinal, part) in content.iter().enumerate() {
         let ordinal = ordinal as u64;
         match part {
             AssistantContent::Text { text, .. } => {
-                append_suffix(state, events, &id, ordinal, text, false);
+                append_suffix(state, events, id, ordinal, text, false);
             }
             AssistantContent::Reasoning { text, .. } => {
-                append_suffix(state, events, &id, ordinal, text, true);
+                append_suffix(state, events, id, ordinal, text, true);
             }
             AssistantContent::Tool {
                 id: call_id,
@@ -1391,7 +1453,7 @@ fn gap_fill(
                 state: tool_state,
                 ..
             } => {
-                repair_tool(state, events, &id, call_id, name, tool_state);
+                repair_tool(state, events, id, call_id, name, tool_state);
             }
             AssistantContent::Unknown => {}
         }
@@ -1490,6 +1552,16 @@ fn handle_event(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let data = envelope.get("data").unwrap_or(&Value::Null);
+
+    if !state.recovered_steps.is_empty()
+        && data
+            .get("assistantMessageID")
+            .and_then(Value::as_str)
+            .is_some_and(|id| state.recovered_steps.contains(id))
+        && (kind.starts_with("session.text.") || kind.starts_with("session.reasoning."))
+    {
+        return;
+    }
 
     match kind {
         // Turn lifecycle. The execution outcome IS the terminal event: the
@@ -2563,7 +2635,10 @@ mod tests {
             ]}),
         )]);
 
-        gap_fill(&endpoint, "ses_1", &harness.events, &mut harness.state);
+        assert_eq!(
+            gap_fill(&endpoint, "ses_1", &harness.events, &mut harness.state),
+            Some(true)
+        );
 
         assert_eq!(server.join().unwrap(), 1);
         let seen = harness.drain();
@@ -2571,6 +2646,112 @@ mod tests {
             matches!(seen.as_slice(), [DriverEvent::TextDelta(text)] if text == ", world."),
             "{seen:?}"
         );
+    }
+
+    /// OpenCode 2.0.22 persists an interrupted step, a synthetic restart
+    /// notice, a new assistant ID and an idle marker. A fast completion can
+    /// all be on disk before the SSE subscription is back.
+    #[test]
+    fn reconnect_follows_the_interrupted_turn_across_steps_and_pages_once() {
+        let mut harness = Harness::new(RuntimeMode::FullAccess);
+        harness.feed(json!({"type":"session.execution.started","data":{}}));
+        harness.feed(step_started("msg_old"));
+        harness.feed(json!({"type":"session.text.delta","data":{"assistantMessageID":"msg_old","ordinal":0,"delta":"hel"}}));
+        harness.drain();
+        let assistant = |id: &str, text: &str| {
+            json!({
+                "id": id, "type": "assistant", "time": {"created": 1, "completed": 2},
+                "agent": "build", "model": {"id": "offline", "providerID": "local"},
+                "content": [{"type": "text", "text": text}]
+            })
+        };
+        let (endpoint, server) = canned_service(vec![
+            (
+                200,
+                json!({"data": [
+                assistant("msg_later_turn", "do not replay"),
+                {"id":"msg_end", "type":"idle", "outcome":"succeeded"},
+                assistant("msg_resumed", "DONE"),
+            ], "cursor": {"next":"older"}}),
+            ),
+            (
+                200,
+                json!({"data": [
+                    {"id":"msg_restart", "type":"synthetic", "text":"Continuing after restart", "time":{"created":2}},
+                    assistant("msg_old", "hello"),
+                    assistant("msg_older", "do not replay"),
+                ]}),
+            ),
+        ]);
+        assert_eq!(
+            gap_fill(&endpoint, "ses_1", &harness.events, &mut harness.state),
+            Some(true)
+        );
+        assert_eq!(server.join().unwrap(), 2);
+        // These events may have accumulated while /message was in flight.
+        harness.feed(json!({"type":"session.text.started","data":{"assistantMessageID":"msg_resumed","ordinal":0}}));
+        harness.feed(json!({"type":"session.text.delta","data":{"assistantMessageID":"msg_resumed","ordinal":0,"delta":"DONE"}}));
+        harness.feed(json!({"type":"session.execution.succeeded","data":{}}));
+        let seen = harness.drain();
+        assert!(
+            matches!(seen.as_slice(), [
+            DriverEvent::TextDelta(tail),
+            DriverEvent::TextDelta(reply),
+            DriverEvent::TurnFinished { success:true, .. }
+        ] if tail=="lo" && reply=="DONE"),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn reconnect_cannot_import_an_unrelated_step_after_the_anchor_disappears() {
+        let mut harness = Harness::new(RuntimeMode::FullAccess);
+        harness.feed(json!({"type":"session.execution.started","data":{}}));
+        harness.feed(step_started("msg_missing"));
+        harness.drain();
+        let (endpoint, server) = canned_service(vec![(
+            200,
+            json!({"data": [
+                {"id":"msg_other","type":"assistant","time":{"created":1},"agent":"build",
+                 "model":{"id":"offline","providerID":"local"},"content":[{"type":"text","text":"unrelated"}]}
+            ]}),
+        )]);
+        assert_eq!(
+            gap_fill(&endpoint, "ses_1", &harness.events, &mut harness.state),
+            Some(false)
+        );
+        assert_eq!(server.join().unwrap(), 1);
+        assert!(harness.drain().is_empty());
+        harness.feed(json!({"type":"session.execution.succeeded","data":{}}));
+        assert!(matches!(
+            harness.drain().as_slice(),
+            [DriverEvent::TurnFinished {
+                success: false,
+                summary: Some(_)
+            }]
+        ));
+    }
+
+    #[test]
+    fn unreadable_reconnect_history_cannot_certify_a_successful_turn() {
+        let mut harness = Harness::new(RuntimeMode::FullAccess);
+        harness.feed(json!({"type":"session.execution.started","data":{}}));
+        harness.feed(step_started("msg_unreadable"));
+        harness.drain();
+        let (endpoint, server) = canned_service(vec![(503, json!({}))]);
+        assert_eq!(
+            gap_fill(&endpoint, "ses_1", &harness.events, &mut harness.state),
+            Some(false)
+        );
+        assert_eq!(server.join().unwrap(), 1);
+        resume_overdue(&mut harness.state, &harness.events);
+        assert!(matches!(
+            harness.drain().as_slice(),
+            [DriverEvent::TurnFinished {
+                success: false,
+                summary: Some(_)
+            }]
+        ));
     }
 
     fn step_started(message_id: &str) -> Value {

@@ -48,6 +48,16 @@ describe('applyComposerDraftChanges', () => {
 })
 
 describe('beginTurn', () => {
+  test('preserves the original queued message id while dequeuing', () => {
+    const queued = createSession('project', 'codex', false)
+    queued.queued_messages = ['first', 'next'].map((id) => ({
+      id, content: id, display_content: null, attachments: [], created_at: 42,
+    }))
+    const started = beginTurn(queued, 'first', [], 'first')
+    expect(started.messages.at(-1)?.id).toBe('first')
+    expect(started.queued_messages?.map((message) => message.id)).toEqual(['next'])
+    expect(queued.queued_messages).toHaveLength(2)
+  })
   test('puts the submitted prompt in the transcript before runtime startup', () => {
     const draft = createSession('project', 'codex', false)
     const active = beginTurn(draft, 'Build the feature')

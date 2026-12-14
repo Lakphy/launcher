@@ -195,9 +195,13 @@ impl LauncherApplicationExt for Application {
 }
 
 pub fn run() {
+    run_with_daemon_token(std::env::var(launcher_client::DAEMON_TOKEN_ENV).ok());
+}
+
+pub fn run_with_daemon_token(token: Option<String>) {
     launcher_diagnostics::start("desktop", env!("CARGO_PKG_VERSION"));
     let started = std::time::Instant::now();
-    let daemon = crate::daemon::start_process().unwrap_or_else(|error| {
+    let daemon = crate::daemon::start_process(token).unwrap_or_else(|error| {
         launcher_diagnostics::failed("daemon.start_failed", error.root_cause());
         panic!("failed to start launcher-daemon: {error:#}")
     });

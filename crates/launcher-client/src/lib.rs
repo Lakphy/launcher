@@ -9,11 +9,12 @@ pub mod command_env;
 pub mod composer_complete;
 pub mod computer_use;
 pub mod driver;
+pub mod management;
 pub mod persistence;
 mod process;
 mod workspace_client;
 
-pub use client::DaemonClient;
+pub use client::{DaemonClient, ProbeError};
 pub use launcher_protocol::*;
 pub use process::{
     DEFAULT_EXPOSED_DAEMON_PORT, DaemonExposureSettings, DaemonProcess, DaemonSupervisor,

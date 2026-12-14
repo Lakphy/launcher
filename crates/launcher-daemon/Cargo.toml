@@ -20,16 +20,32 @@ required-features = ["dev-binary"]
 
 [dependencies]
 launcher-diagnostics = { path = "../launcher-diagnostics" }
+launcher-client = { path = "../launcher-client" }
+launcher-manager = { path = "../launcher-manager" }
+dirs = "6.0"
+serde = { version = "1.0", features = ["derive"] }
+uuid = { version = "1.18", features = ["v4", "serde"] }
 anyhow = "1.0"
 serde_json = "1.0"
 launcher-core = { path = "../launcher-core" }
 launcher-protocol = { path = "../launcher-protocol" }
 
+[build-dependencies]
+toml = "0.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+signal-hook = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
 ] }
+
+[[bin]]
+name = "launcher-daemon-cli"
+path = "src/cli/main.rs"

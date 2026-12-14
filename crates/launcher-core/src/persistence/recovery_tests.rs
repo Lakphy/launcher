@@ -1,0 +1,1164 @@
+//! Each case owns a fresh directory, including settings and attachment paths.
+use super::*;
+use crate::model::{ReportedCommand, RuntimeEventCursor, ThreadGoal, ThreadGoalStatus, TurnStatus};
+use crate::{
+    Command, DaemonSettingsStore, ResponsePayload, ServerOptions, daemon::LauncherBackend,
+};
+use launcher_client::DaemonClient;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("launcher-recovery-{}", Uuid::new_v4()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn store(&self) -> StateStore {
+        StateStore::daemon(self.0.join("app.db"))
+    }
+
+    fn state(&self) -> PersistedState {
+        let mut state = PersistedState::fresh(self.0.clone());
+        let session = &mut state.sessions[0];
+        session.begin_turn("question");
+        session.mark_active_turn_provider_started();
+        session.push_message(MessageRole::Assistant, "answer");
+        session.finish_active_turn(TurnStatus::Completed);
+        session.runtime_event_cursor = Some(RuntimeEventCursor {
+            runtime_id: Uuid::new_v4(),
+            epoch: Uuid::new_v4(),
+            sequence: 5,
+        });
+        state
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn managed_worker_cannot_bootstrap_a_missing_empty_or_foreign_database() {
+    let tmp = Scratch::new();
+    let path = tmp.0.join("data/app.db");
+    let worker = || StateStore::managed_existing(path.clone());
+    assert!(worker().load().is_err());
+    assert!(!path.parent().unwrap().exists());
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    assert!(worker().load().is_err());
+    worker().blob_sweep()();
+    assert!(!path.exists());
+    fs::write(&path, []).unwrap();
+    assert!(worker().load().is_err());
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    let foreign = Connection::open(&path).unwrap();
+    foreign
+        .execute_batch("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    assert!(worker().load().is_err());
+    assert_eq!(
+        foreign
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'migrations'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    drop(foreign);
+    fs::remove_file(&path).unwrap();
+
+    let mut state = tmp.state();
+    StateStore::managed(path.clone()).save(&mut state).unwrap();
+    let store = worker();
+    assert_eq!(store.load().unwrap().sessions[0].id, state.sessions[0].id);
+    assert_eq!(
+        worker().load().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_worker_rejects_symlinked_database_and_writer_lock() {
+    let tmp = Scratch::new();
+    let path = tmp.0.join("app.db");
+    tmp.store().load().unwrap();
+    let alias = tmp.0.join("alias.db");
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    assert!(StateStore::managed_existing(alias).load().is_err());
+    let lock = path.with_added_extension("writer.lock");
+    fs::remove_file(&lock).unwrap();
+    std::os::unix::fs::symlink(&path, &lock).unwrap();
+    assert!(StateStore::managed_existing(path.clone()).load().is_err());
+    fs::remove_file(lock).unwrap();
+    StateStore::managed_existing(path).load().unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn inherited_descriptor_does_not_extend_or_release_the_next_writer_lease() {
+    let tmp = Scratch::new();
+    let owner = tmp.store();
+    owner.load().unwrap();
+    // dup shares the exact open file description a concurrent fork inherits.
+    // Hold it across teardown deterministically, without forking the harness.
+    let inherited = owner
+        .writer
+        .lock()
+        .as_ref()
+        .unwrap()
+        .file
+        .try_clone()
+        .unwrap();
+    let successor = tmp.store();
+    assert_eq!(
+        successor.load().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(owner);
+    successor.load().unwrap();
+    drop(inherited);
+    assert_eq!(
+        tmp.store().load().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn managed_writer_excludes_second_daemon_until_drop() {
+    let tmp = Scratch::new();
+    let writer = StateStore::managed(tmp.0.join("app.db"));
+    writer.load().unwrap();
+    writer.load().unwrap();
+    let sync: i64 = writer
+        .storage
+        .lock()
+        .as_ref()
+        .unwrap()
+        .connection
+        .query_row("PRAGMA synchronous", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(sync, 2);
+    let second = tmp.store();
+    assert_eq!(second.load().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    drop(writer);
+    second.load().unwrap();
+}
+
+#[test]
+fn damaged_catalog_is_not_published_as_a_partial_snapshot() {
+    let tmp = Scratch::new();
+    let mut state = tmp.state();
+    tmp.store().save(&mut state).unwrap();
+    let connection = Connection::open(tmp.0.join("app.db")).unwrap();
+    for (damage, restore) in [
+        (
+            "UPDATE projects SET name = x'FF'",
+            "UPDATE projects SET name = 'restored'",
+        ),
+        (
+            "UPDATE sessions SET status = 'unknown'",
+            "UPDATE sessions SET status = 'idle'",
+        ),
+    ] {
+        connection.execute(damage, []).unwrap();
+        let store = tmp.store();
+        assert!(store.load().is_err());
+        assert!(store.storage.lock().is_none());
+        connection.execute(restore, []).unwrap();
+        assert_eq!(store.load().unwrap().sessions.len(), 1);
+    }
+}
+
+#[test]
+fn wal_snapshot_restores_in_isolation_without_overwriting_later_commits() {
+    let live = Scratch::new();
+    let restore = Scratch::new();
+    let mut state = live.state();
+    let id = state.sessions[0].id;
+    let before = serde_json::to_value(&state.sessions[0]).unwrap();
+    let store = StateStore::managed(live.0.join("app.db"));
+    store.save(&mut state).unwrap();
+    // Exercise a SQLite-level consistent snapshot while the writer remains
+    // open. A filesystem copy of app.db alone can miss committed WAL frames.
+    let source = Connection::open(live.0.join("app.db")).unwrap();
+    source
+        .execute(
+            "VACUUM INTO ?1",
+            [restore.0.join("app.db").to_string_lossy()],
+        )
+        .unwrap();
+    drop(source);
+    state
+        .session_mut(id)
+        .unwrap()
+        .push_message(MessageRole::System, "new commit");
+    store.save(&mut state).unwrap();
+    let after = serde_json::to_value(&state.sessions[0]).unwrap();
+    assert_ne!(before, after);
+    drop(store);
+
+    for (directory, expected) in [(&restore, before), (&live, after)] {
+        let store = directory.store();
+        let mut state = store.load().unwrap();
+        assert_eq!(state.sessions.len(), 1);
+        store.hydrate(&mut state.sessions[0]).unwrap();
+        assert_eq!(serde_json::to_value(&state.sessions[0]).unwrap(), expected);
+    }
+}
+
+#[test]
+fn full_detail_survives_cold_hydration_skeleton_rename_and_eviction() {
+    let tmp = Scratch::new();
+    let mut state = tmp.state();
+    let session = &mut state.sessions[0];
+    session.agent_preset = Some("research".into());
+    session.available_commands.push(ReportedCommand {
+        name: "compact".into(),
+        description: "Summarize".into(),
+    });
+    session.thread_goal = Some(ThreadGoal {
+        objective: "round trip".into(),
+        status: ThreadGoalStatus::Paused,
+        token_budget: Some(3000),
+        tokens_used: 123,
+        time_used_seconds: 2,
+    });
+    let mut expected = session.clone();
+    expected.title = "renamed while cold".into();
+    tmp.store().save(&mut state).unwrap();
+    let store = tmp.store();
+    let mut cold = store.load().unwrap();
+    cold.session_mut(expected.id)
+        .unwrap()
+        .title
+        .clone_from(&expected.title);
+    store.save(&mut cold).unwrap();
+    for _ in 0..2 {
+        store.hydrate(&mut cold.sessions[0]).unwrap();
+        assert_eq!(
+            serde_json::to_value(&cold.sessions[0]).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+        assert_eq!(cold.trim_idle_transcripts(&HashSet::new(), 0), 1);
+    }
+}
+
+#[test]
+fn replace_reorder_and_truncate_match_snapshot_on_warm_and_cold_connections() {
+    for cold in [false, true] {
+        let tmp = Scratch::new();
+        let mut store = tmp.store();
+        let mut state = tmp.state();
+        let id = state.sessions[0].id;
+        state.sessions[0].push_message(MessageRole::System, "middle");
+        state.sessions[0].push_message(MessageRole::System, "obsolete");
+        store.save(&mut state).unwrap();
+        if cold {
+            drop(store);
+            store = tmp.store();
+            store.load().unwrap();
+        }
+        let messages = &mut state.session_mut(id).unwrap().messages;
+        messages[1].id = Uuid::new_v4();
+        messages.swap(1, 2);
+        messages.pop();
+        let expected = serde_json::to_value(messages).unwrap();
+        store.save(&mut state).unwrap();
+        drop(store);
+
+        let reopened = tmp.store();
+        let mut restored = reopened.load().unwrap();
+        reopened.hydrate(&mut restored.sessions[0]).unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored.sessions[0].messages).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn cross_session_and_duplicate_message_ids_are_rejected_without_overwrite() {
+    let tmp = Scratch::new();
+    let store = tmp.store();
+    let mut state = tmp.state();
+    store.save(&mut state).unwrap();
+    let original = state.sessions[0].clone();
+    let mut other = original.clone();
+    other.id = Uuid::new_v4();
+    let mut duplicate = original.clone();
+    duplicate.messages[1].id = duplicate.messages[0].id;
+    for bad in [other, duplicate] {
+        let projects = state.projects.clone();
+        let result = store.update_sessions(&mut state, projects, vec![bad], None);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(state.sessions.len(), 1);
+        assert!(state.dirty_sessions.is_empty());
+        assert_eq!(
+            serde_json::to_value(&state.sessions[0]).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
+    }
+}
+
+#[test]
+fn rejected_commit_restores_catalog_fingerprints_and_dirty_set_then_retries() {
+    let tmp = Scratch::new();
+    let store = tmp.store();
+    let mut state = tmp.state();
+    let deleted = state.sessions[0].id;
+    let old = state.projects[0].name.clone();
+    let mut edit = AgentSession::new(state.projects[0].id, ProviderKind::Codex);
+    edit.begin_turn("old prompt");
+    state.push_session(edit.clone());
+    store.save(&mut state).unwrap();
+    state.mark_session_dirty(deleted);
+
+    // This trigger succeeds. Only COMMIT checks the deferred foreign key.
+    let execute = |sql: &str| {
+        store
+            .storage
+            .lock()
+            .as_ref()
+            .unwrap()
+            .connection
+            .execute_batch(sql)
+            .unwrap();
+    };
+    execute(
+        "PRAGMA foreign_keys = ON;
+        CREATE TABLE missing (id INTEGER PRIMARY KEY);
+        CREATE TABLE commit_fault (v INTEGER REFERENCES missing(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER fail_commit AFTER DELETE ON sessions
+        BEGIN INSERT INTO commit_fault VALUES (1); END;",
+    );
+    let mut projects = state.projects.clone();
+    projects[0].name = "after retry".into();
+    edit.messages[0].content = "new prompt".into();
+    let mut inserted = AgentSession::new(projects[0].id, ProviderKind::Codex);
+    inserted.begin_turn("new session");
+    let updates = vec![edit.clone(), inserted.clone()];
+    let failed =
+        store.update_sessions(&mut state, projects.clone(), updates.clone(), Some(deleted));
+    assert!(failed.unwrap_err().to_string().contains("FOREIGN KEY"));
+    assert_eq!(state.projects[0].name, old);
+    assert_eq!(state.sessions.len(), 2);
+    assert_eq!(state.sessions[0].id, deleted);
+    assert_eq!(state.sessions[1].messages[0].content, "old prompt");
+    assert_eq!(state.dirty_sessions, HashSet::from([deleted]));
+    assert!(store.removed_session_ids().unwrap().is_empty());
+    {
+        let guard = store.storage.lock();
+        let cache = guard.as_ref().unwrap();
+        assert_eq!(cache.persisted_sessions, HashSet::from([deleted, edit.id]));
+        assert!(cache.written_messages.contains_key(&deleted));
+        assert!(!cache.written_messages.contains_key(&inserted.id));
+    }
+    execute("DROP TRIGGER fail_commit");
+    store
+        .update_sessions(&mut state, projects, updates, Some(deleted))
+        .unwrap();
+    drop(store);
+    let reopened = tmp.store();
+    let mut restored = reopened.load().unwrap();
+    assert_eq!(
+        reopened.removed_session_ids().unwrap(),
+        HashSet::from([deleted])
+    );
+    assert_eq!(restored.projects[0].name, "after retry");
+    assert_eq!(restored.sessions.len(), 2);
+    assert!(restored.sessions.iter().all(|s| s.id != deleted));
+    let saved = restored
+        .sessions
+        .iter_mut()
+        .find(|s| s.id == edit.id)
+        .unwrap();
+    reopened.hydrate(saved).unwrap();
+    assert_eq!(saved.messages[0].content, "new prompt");
+}
+
+#[test]
+fn migration_preserves_each_conflicting_row_and_pins_its_assets() {
+    let tmp = Scratch::new();
+    let db = tmp.0.join("app.db");
+    let connection = Connection::open(&db).unwrap();
+    connection.execute_batch(MIGRATIONS_TABLE).unwrap();
+    for (tag, sql) in &MIGRATIONS[..3] {
+        connection.execute_batch(sql).unwrap();
+        connection
+            .execute("INSERT INTO migrations VALUES(?1, 0)", params![tag])
+            .unwrap();
+    }
+    let state = tmp.state();
+    let session = &state.sessions[0];
+    let id = session.id.to_string();
+    connection
+        .execute(
+            UPSERT_SESSION,
+            rusqlite::params_from_iter(session_params(session)),
+        )
+        .unwrap();
+    let blob = format!("{}123456.png", crate::blob_store::BLOB_SCHEME);
+    let detail = format!(r#"{{ "snapshot": "{blob}" }}"#);
+    let attachment = format!("{}asset", crate::attachments::ATTACHMENT_SCHEME);
+    let raw = format!(r#"[ {{ "blob_reference": "{attachment}" }} ]"#);
+    connection
+        .execute(UPSERT_SESSION_DETAIL, params![id, detail])
+        .unwrap();
+    for (pos, body) in [(0, "question"), (1, "partial"), (1, "complete")] {
+        connection
+            .execute(
+                UPSERT_MESSAGE,
+                params![
+                    Uuid::new_v4().to_string(),
+                    id,
+                    None::<String>,
+                    pos,
+                    "assistant",
+                    body,
+                    "display",
+                    raw,
+                    12,
+                    0
+                ],
+            )
+            .unwrap();
+    }
+    apply_migrations(&connection).unwrap();
+    assert_eq!(apply_migrations(&connection).unwrap(), 0);
+    // An audit can be exported before any repair, with both conflicting
+    // candidates and the rest of the transcript still present.
+    let store = tmp.store();
+    let mut archive = Vec::new();
+    assert_eq!(store.export_session_conflicts(&mut archive).unwrap(), 1);
+    let audit: serde_json::Value = serde_json::from_slice(&archive).unwrap();
+    assert_eq!(audit["session"]["id"], id);
+    assert_eq!(audit["detail"], detail);
+    assert_eq!(audit["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(audit["messages"][1]["content"], "partial");
+    assert_eq!(audit["messages"][2]["content"], "complete");
+    assert_eq!(audit["messages"][2]["attachments"], raw);
+    assert_eq!(audit["messages"][2]["display_content"], "display");
+    assert_ne!(audit["messages"][1]["id"], audit["messages"][2]["id"]);
+    assert_eq!(
+        connection
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    // Simulate a later reviewed replacement. Its original attachments and
+    // detail must remain recoverable even with no live session references.
+    connection
+        .execute_batch("DELETE FROM messages; DELETE FROM session_details;")
+        .unwrap();
+    assert!(
+        live_attachment_references(&connection)
+            .unwrap()
+            .contains(&attachment)
+    );
+    assert!(live_blob_references(&connection).unwrap().contains(&blob));
+    let mut reexported = Vec::new();
+    store.export_session_conflicts(&mut reexported).unwrap();
+    assert_eq!(archive, reexported);
+}
+
+/// Run through real, authenticated client sockets. Wait for all connection
+/// workers to drop the database lease before reopening the same directory.
+fn with_clients(tmp: &Scratch, test: impl FnOnce(DaemonClient, DaemonClient)) {
+    let backend = Arc::new(
+        LauncherBackend::new(
+            DaemonSettingsStore::open(tmp.0.join("settings.json")).unwrap(),
+            tmp.store(),
+        )
+        .unwrap(),
+    );
+    // Hold the final Arc here. A Weak count reaching zero would only tell
+    // us that destruction has begun, not that SQLite and the lease closed.
+    let serving_backend = Arc::clone(&backend);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let token = Uuid::new_v4().to_string();
+    let secret = token.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = stop.clone();
+    let server = std::thread::spawn(move || {
+        crate::serve(
+            listener,
+            secret,
+            serving_backend,
+            done,
+            ServerOptions::default(),
+        )
+        .unwrap()
+    });
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        test(
+            DaemonClient::connect(&address, token.clone()).unwrap(),
+            DaemonClient::connect(&address, token).unwrap(),
+        );
+    }));
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while Arc::strong_count(&backend) > 1 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let Ok(backend) = Arc::try_unwrap(backend) else {
+        panic!("server workers still own the task database after shutdown");
+    };
+    drop(backend);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[test]
+fn two_clients_replace_assistant_at_same_sequence_and_old_snapshot_cannot_undelete_after_restart() {
+    let tmp = Scratch::new();
+    let state = tmp.state();
+    let original = state.sessions[0].clone();
+    let session_id = original.id;
+    let mut replacement = original.clone();
+    let new_id = Uuid::new_v4();
+    replacement.messages[1].id = new_id;
+    let save = |client: &DaemonClient, snapshot: &AgentSession| {
+        let response = client
+            .request(
+                Uuid::nil(),
+                Uuid::nil(),
+                Command::SaveTaskState {
+                    compact_ack: None,
+                    projects: state.projects.clone(),
+                    live_session_ids: vec![session_id],
+                    sessions: vec![snapshot.clone()],
+                },
+            )
+            .unwrap();
+        let ResponsePayload::TaskStateSaved { sessions } = response else {
+            panic!("save failed")
+        };
+        sessions
+    };
+    let read = |client: &DaemonClient| {
+        let ResponsePayload::Session { session } = client
+            .request(
+                Uuid::nil(),
+                Uuid::nil(),
+                Command::HydrateSession { session_id },
+            )
+            .unwrap()
+        else {
+            panic!("hydrate failed")
+        };
+        session
+    };
+    with_clients(&tmp, |a, b| {
+        assert_eq!(save(&a, &original).len(), 1);
+        assert_eq!(save(&b, &replacement)[0].messages[1].id, new_id);
+        let online = read(&a).unwrap();
+        assert_eq!(online.messages.len(), 2);
+        assert_eq!(online.messages[1].id, new_id);
+    });
+    with_clients(&tmp, |a, b| {
+        let restored = read(&a).unwrap();
+        assert_eq!(restored.messages.len(), 2);
+        assert_eq!(restored.messages[1].id, new_id);
+        b.request(session_id, Uuid::nil(), Command::RemoveSession)
+            .unwrap();
+        assert!(read(&a).is_none());
+    });
+    with_clients(&tmp, |a, b| {
+        assert!(save(&a, &original).is_empty());
+        assert!(read(&b).is_none());
+    });
+}
+
+#[test]
+fn crashed_submission_is_interrupted_and_requires_explicit_review_without_redelivery() {
+    let tmp = Scratch::new();
+    let mut state = tmp.state();
+    let mut session = state.sessions[0].clone();
+    let id = session.id;
+    let turn = session.begin_turn("do not repeat");
+    let op = journal::Operation::new(
+        Uuid::new_v4(),
+        id,
+        &Command::Prompt {
+            prompt: "do not repeat".into(),
+            turn_id: Some(turn),
+            message_id: Some(session.messages.last().unwrap().id),
+        },
+    )
+    .unwrap();
+    {
+        let store = tmp.store();
+        let projects = state.projects.clone();
+        store
+            .update_with_change(
+                &mut state,
+                projects,
+                vec![session],
+                None,
+                Some(&journal::Change {
+                    session_id: id,
+                    expected: Some(0),
+                    payload: "{}",
+                    kind: "prompt",
+                    operation: Some(&op),
+                    terminal: false,
+                }),
+            )
+            .unwrap();
+        assert!(matches!(
+            store.replay_operation(&op).unwrap(),
+            Some(ResponsePayload::Ack)
+        ));
+        // No terminal event, equivalent to process death after dispatch.
+    }
+    with_clients(&tmp, |a, b| {
+        let ResponsePayload::ReviewOperations { operations } = a
+            .request(Uuid::nil(), Uuid::nil(), Command::ReviewOperations)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0].phase, "needsReview");
+        assert_eq!(operations[0].operation_id, op.id);
+        let ResponsePayload::Session {
+            session: Some(saved),
+        } = b
+            .request(id, Uuid::nil(), Command::HydrateSession { session_id: id })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(saved.turns.last().unwrap().status, TurnStatus::Interrupted);
+        assert!(saved.active_turn_id().is_none());
+        let ResponsePayload::SessionHead { revision, .. } =
+            b.request(id, Uuid::nil(), Command::SessionHead).unwrap()
+        else {
+            panic!()
+        };
+        let review = |expected_revision| Command::ResolveOperation {
+            operation_id: op.id,
+            expected_revision,
+        };
+        assert!(a.request(id, Uuid::nil(), review(revision - 1)).is_err());
+        b.request(id, Uuid::nil(), review(revision)).unwrap();
+        assert!(
+            matches!(a.request(id,Uuid::nil(),Command::ReviewOperations).unwrap(),ResponsePayload::ReviewOperations{operations} if operations.is_empty())
+        );
+    });
+    let store = tmp.store();
+    store.load().unwrap();
+    assert!(store.replay_operation(&op).is_err());
+    assert_eq!(store.operation_blockers().unwrap(), (0, 0));
+}
+
+#[test]
+fn failed_event_write_does_not_advance_projection_operation_or_revision() {
+    let tmp = Scratch::new();
+    let store = tmp.store();
+    let mut state = tmp.state();
+    store.save(&mut state).unwrap();
+    let mut session = state.sessions[0].clone();
+    let id = session.id;
+    let revision = store.session_head(id).unwrap().revision;
+    let old_title = session.title.clone();
+    session.title = "rejected".into();
+    let op = journal::Operation::new(
+        Uuid::new_v4(),
+        id,
+        &Command::CommitSession {
+            expected_revision: revision,
+            session: session.clone(),
+        },
+    )
+    .unwrap();
+    let db = Connection::open(store.path()).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_op BEFORE INSERT ON operations BEGIN SELECT RAISE(ABORT,'injected write error'); END;").unwrap();
+    let projects = state.projects.clone();
+    assert!(
+        store
+            .update_with_change(
+                &mut state,
+                projects,
+                vec![session],
+                None,
+                Some(&journal::Change {
+                    session_id: id,
+                    expected: Some(revision),
+                    payload: "{}",
+                    kind: "snapshot",
+                    operation: Some(&op),
+                    terminal: false
+                })
+            )
+            .is_err()
+    );
+    assert_eq!(state.sessions[0].title, old_title);
+    assert_eq!(store.session_head(id).unwrap().revision, revision);
+    assert!(store.replay_operation(&op).unwrap().is_none());
+    assert_eq!(
+        db.query_row(
+            "SELECT title FROM sessions WHERE id=?1",
+            [id.to_string()],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        old_title
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM session_events WHERE session_id=?1",
+            [id.to_string()],
+            |r| r.get::<_, u64>(0)
+        )
+        .unwrap(),
+        revision
+    );
+}
+
+#[test]
+fn event_replay_retention_preserves_tombstone_and_rejects_old_writes() {
+    let tmp = Scratch::new();
+    let store = tmp.store();
+    let mut state = tmp.state();
+    store.save(&mut state).unwrap();
+    let session = &state.sessions[0];
+    let id = session.id;
+    let mut db = Connection::open(store.path()).unwrap();
+    let transaction = db.transaction().unwrap();
+    for _ in 0..280 {
+        journal::record(&transaction, id, Some(session), None).unwrap();
+    }
+    transaction.commit().unwrap();
+    let head = store.session_head(id).unwrap();
+    assert_eq!(head.sequence - head.earliest + 1, 256);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM session_events WHERE session_id=?1",
+            [id.to_string()],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        256
+    );
+    journal::record(&db, id, None, None).unwrap();
+    assert!(journal::record(&db, id, Some(session), None).is_err());
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM session_events WHERE session_id=?1",
+            [id.to_string()],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn streaming_over_48_mib_keeps_old_message_allocations_and_rolls_back_on_failure() {
+    let tmp = Scratch::new();
+    let store = tmp.store();
+    let mut state = tmp.state();
+    let session = &mut state.sessions[0];
+    let id = session.id;
+    session.messages[0].content = "x".repeat(48 * 1024 * 1024);
+    session.begin_turn("next question");
+    session.push_message(MessageRole::Assistant, "a");
+    store.save(&mut state).unwrap();
+    let before = state.sessions[0].messages[0].content.as_ptr();
+    let change = journal::Change {
+        session_id: id,
+        expected: None,
+        payload: "{}",
+        kind: "provider",
+        operation: None,
+        terminal: false,
+    };
+    let start = std::time::Instant::now();
+    for _ in 0..10 {
+        store
+            .apply_runtime(&mut state, 0, &change, |s| {
+                s.messages.last_mut().unwrap().content.push('b');
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(before, state.sessions[0].messages[0].content.as_ptr());
+    }
+    eprintln!(
+        "48 MiB history, ten incremental commits: {:?}",
+        start.elapsed()
+    );
+    let db = Connection::open(store.path()).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_write BEFORE INSERT ON session_events BEGIN SELECT RAISE(ABORT,'injected write error'); END;").unwrap();
+    assert!(
+        store
+            .apply_runtime(&mut state, 0, &change, |s| {
+                s.messages.last_mut().unwrap().content.push('c');
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(!state.sessions[0].detail_loaded);
+    store.hydrate(&mut state.sessions[0]).unwrap();
+    assert_eq!(
+        state.sessions[0].messages[0].content.len(),
+        48 * 1024 * 1024
+    );
+    assert_eq!(
+        state.sessions[0].messages.last().unwrap().content,
+        "abbbbbbbbbb"
+    );
+}
+
+#[test]
+fn cancelled_queue_ids_stay_retired_across_same_second_saves_and_restart() {
+    use crate::model::QueuedMessage;
+    let tmp = Scratch::new();
+    let mut state = tmp.state();
+    let cancelled = QueuedMessage::new("same text");
+    let first = QueuedMessage::new("same text");
+    let second = QueuedMessage::new("another");
+    let third = QueuedMessage::new("behind cursor");
+    state.sessions[0].queued_messages = vec![cancelled.clone()];
+    let original = state.sessions[0].clone();
+    let sid = original.id;
+    let expected = {
+        let store = tmp.store();
+        store.save(&mut state).unwrap();
+        store.session_head(sid).unwrap().revision
+    };
+    let save = |client: &DaemonClient, snapshot: AgentSession| {
+        let result = client
+            .request(
+                Uuid::nil(),
+                Uuid::nil(),
+                Command::SaveTaskState {
+                    compact_ack: None,
+                    projects: vec![],
+                    live_session_ids: vec![],
+                    sessions: vec![snapshot],
+                },
+            )
+            .unwrap();
+        let ResponsePayload::TaskStateSaved { sessions } = result else {
+            panic!("save failed")
+        };
+        sessions.into_iter().next().unwrap()
+    };
+    let ids = |s: &AgentSession| s.queued_messages.iter().map(|m| m.id).collect::<Vec<_>>();
+    with_clients(&tmp, |a, b| {
+        a.request(
+            sid,
+            Uuid::nil(),
+            Command::CommitSession {
+                expected_revision: expected,
+                session: original.clone(),
+            },
+        )
+        .unwrap();
+        let mut cleared = original.clone();
+        cleared.queued_messages.clear();
+        assert!(save(&a, cleared.clone()).queued_messages.is_empty());
+        cleared.queued_messages.push(first.clone());
+        assert_eq!(ids(&save(&a, cleared.clone())), [first.id]);
+        // Same cursor and timestamp, stale client also added new work.
+        let mut stale = original.clone();
+        stale.queued_messages.push(second.clone());
+        assert_eq!(ids(&save(&b, stale)), [first.id, second.id]);
+        let mut behind = original.clone();
+        behind.runtime_event_cursor.as_mut().unwrap().sequence -= 1;
+        behind.queued_messages.push(third.clone());
+        let accepted = save(&b, behind);
+        assert_eq!(ids(&accepted), [first.id, second.id, third.id]);
+        let mut old = original.clone();
+        old.updated_at -= 1;
+        old.queued_messages = vec![QueuedMessage::new("obsolete")];
+        old.title = "obsolete title".into();
+        let saved = save(&a, old);
+        assert_eq!(ids(&saved), ids(&accepted));
+        assert_eq!(saved.title, accepted.title);
+    });
+    with_clients(&tmp, |_, b| {
+        let saved = save(&b, original.clone());
+        assert_eq!(ids(&saved), [first.id, second.id, third.id]);
+        let ResponsePayload::SessionHead { revision, .. } =
+            b.request(sid, Uuid::nil(), Command::SessionHead).unwrap()
+        else {
+            panic!()
+        };
+        assert!(
+            b.request(
+                sid,
+                Uuid::nil(),
+                Command::CommitSession {
+                    expected_revision: revision,
+                    session: original.clone()
+                }
+            )
+            .is_err()
+        );
+    });
+}
+
+#[test]
+fn a_failed_queue_removal_does_not_retire_live_entries() {
+    let tmp = Scratch::new();
+    let store = tmp.store();
+    let mut state = tmp.state();
+    let mut original = state.sessions[0].clone();
+    original
+        .queued_messages
+        .push(crate::model::QueuedMessage::new("preserve me"));
+    state.sessions[0] = original.clone();
+    store.save(&mut state).unwrap();
+    let db = Connection::open(store.path()).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_queue BEFORE INSERT ON session_events BEGIN SELECT RAISE(ABORT,'injected write error'); END;").unwrap();
+    let projects = state.projects.clone();
+    let mut cleared = original.clone();
+    cleared.queued_messages.clear();
+    assert!(
+        store
+            .update_sessions(&mut state, projects.clone(), vec![cleared.clone()], None)
+            .is_err()
+    );
+    assert_eq!(state.sessions[0].queued_messages.len(), 1);
+    assert!(!store.discard_retired_queue(&mut original).unwrap());
+    db.execute_batch("DROP TRIGGER fail_queue").unwrap();
+    store
+        .update_sessions(&mut state, projects, vec![cleared], None)
+        .unwrap();
+    assert!(store.discard_retired_queue(&mut original).unwrap());
+    assert!(original.queued_messages.is_empty());
+}
+
+#[test]
+fn first_turn_rewind_stays_empty_after_reopen_and_stale_v9_save() {
+    let tmp = Scratch::new();
+    let mut state = tmp.state();
+    let stale = state.sessions[0].clone();
+    let id = stale.id;
+    let command = Command::RewindSessionToMessage {
+        turn_count: 1,
+        expected_tail_id: stale.turns.last().map(|t| t.id),
+    };
+    let op = journal::Operation::new(Uuid::new_v4(), id, &command).unwrap();
+    {
+        let store = tmp.store();
+        store.save(&mut state).unwrap();
+        let mut empty = stale.clone();
+        empty.truncate_after_turn(0);
+        empty.provider_cursor = None;
+        assert!(!empty.has_started());
+        let projects = state.projects.clone();
+        store
+            .begin_external(&op, Some("refs/launcher/test-safety"))
+            .unwrap();
+        let repeated = journal::Operation::new(Uuid::new_v4(), id, &command).unwrap();
+        assert!(store.begin_external(&repeated, None).is_err());
+        store
+            .update_with_change(
+                &mut state,
+                projects,
+                vec![empty],
+                None,
+                Some(&journal::Change {
+                    session_id: id,
+                    expected: None,
+                    payload: "null",
+                    kind: "rewind",
+                    operation: Some(&op),
+                    terminal: false,
+                }),
+            )
+            .unwrap();
+        assert!(store.session_head(id).unwrap().daemon);
+        store.save(&mut state).unwrap();
+    }
+    with_clients(&tmp, |a, b| {
+        let response = a
+            .request(
+                Uuid::nil(),
+                Uuid::nil(),
+                Command::SaveTaskState {
+                    projects: vec![],
+                    live_session_ids: vec![id],
+                    sessions: vec![stale.clone()],
+                    compact_ack: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(response,ResponsePayload::TaskStateSaved{sessions} if sessions.len()==1 && sessions[0].messages.is_empty())
+        );
+        let fresh = b
+            .request(id, Uuid::nil(), Command::HydrateSession { session_id: id })
+            .unwrap();
+        assert!(
+            matches!(fresh,ResponsePayload::Session{session:Some(s)} if s.turns.is_empty()&&s.messages.is_empty())
+        );
+    });
+    let store = tmp.store();
+    let mut state = store.load().unwrap();
+    assert_eq!(state.sessions.len(), 1);
+    store.hydrate(&mut state.sessions[0]).unwrap();
+    assert!(state.sessions[0].messages.is_empty());
+    assert!(
+        matches!(store.replay_operation(&op).unwrap(), Some(ResponsePayload::SessionRewound{session,..}) if session.messages.is_empty())
+    );
+}
+
+#[test]
+fn deleting_a_fork_retires_its_response_without_repeating_the_provider_call() {
+    let tmp = Scratch::new();
+    let mut state = tmp.state();
+    let store = tmp.store();
+    store.save(&mut state).unwrap();
+    let source = &state.sessions[0];
+    let child = source
+        .fork_through_turn(
+            1,
+            crate::model::ProviderResumeCursor::Codex {
+                thread_id: "fixture".into(),
+            },
+            "fork",
+        )
+        .unwrap();
+    let id = child.id;
+    let command = Command::ForkSessionFromResponse {
+        turn_count: 1,
+        expected_tail_id: None,
+    };
+    let op = journal::Operation::new(Uuid::new_v4(), source.id, &command).unwrap();
+    store.begin_external(&op, None).unwrap();
+    let projects = state.projects.clone();
+    store
+        .update_with_change(
+            &mut state,
+            projects.clone(),
+            vec![child],
+            None,
+            Some(&journal::Change {
+                session_id: id,
+                expected: None,
+                payload: r#""checkpoint warning""#,
+                kind: "fork",
+                operation: Some(&op),
+                terminal: false,
+            }),
+        )
+        .unwrap();
+    assert!(store.session_head(id).unwrap().daemon);
+    assert!(
+        matches!(store.replay_operation(&op).unwrap(),Some(ResponsePayload::SessionForked{session,checkpoint_warning:Some(warning)}) if session.id==id && warning=="checkpoint warning")
+    );
+    store
+        .update_sessions(&mut state, projects, vec![], Some(id))
+        .unwrap();
+    assert!(store.replay_operation(&op).is_err());
+}
+
+#[test]
+fn managed_worker_rejects_unknown_or_gapped_migrations_before_modifying_database() {
+    for unknown in [false, true] {
+        let tmp = Scratch::new();
+        let path = tmp.0.join("app.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(MIGRATIONS_TABLE).unwrap();
+        assert_eq!(check_migration_history(&db).unwrap(), 0);
+        for &(tag, sql) in &MIGRATIONS[..2] {
+            db.execute_batch(sql).unwrap();
+            db.execute("INSERT INTO migrations VALUES(?1,0)", [tag])
+                .unwrap();
+        }
+        assert_eq!(check_migration_history(&db).unwrap(), 2);
+        let invalid = if unknown {
+            "9999_future"
+        } else {
+            MIGRATIONS[3].0
+        };
+        db.execute("INSERT INTO migrations VALUES(?1,0)", [invalid])
+            .unwrap();
+        drop(db);
+        let before = fs::read(&path).unwrap();
+        let reader = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(
+            check_migration_history(&reader).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        drop(reader);
+        let worker = StateStore::managed_existing(path.clone());
+        assert_eq!(
+            worker.load().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        drop(worker);
+        assert_eq!(before, fs::read(&path).unwrap());
+        let db = Connection::open(&path).unwrap();
+        db.execute("DELETE FROM migrations WHERE tag=?1", [invalid])
+            .unwrap();
+        drop(db);
+        StateStore::managed_existing(path.clone()).load().unwrap();
+        let reader = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(check_migration_history(&reader).unwrap(), MIGRATIONS.len());
+    }
+}
+
+#[test]
+fn equal_cursor_legacy_echo_cannot_reverse_committed_metadata_or_bump_revision() {
+    let tmp = Scratch::new();
+    let mut state = tmp.state();
+    let stale = state.sessions[0].clone();
+    let id = stale.id;
+    let expected = {
+        let store = tmp.store();
+        store.save(&mut state).unwrap();
+        store.session_head(id).unwrap().revision
+    };
+    let mut edited = stale.clone();
+    edited.title = "acknowledged edit".into();
+    edited
+        .queued_messages
+        .push(crate::model::QueuedMessage::new("keep"));
+    with_clients(&tmp, |a, b| {
+        a.request(
+            id,
+            Uuid::nil(),
+            Command::CommitSession {
+                expected_revision: expected,
+                session: edited,
+            },
+        )
+        .unwrap();
+        for echo in [stale.list_projection(), stale] {
+            let response = b
+                .request(
+                    Uuid::nil(),
+                    Uuid::nil(),
+                    Command::SaveTaskState {
+                        projects: vec![],
+                        live_session_ids: vec![],
+                        compact_ack: None,
+                        sessions: vec![echo],
+                    },
+                )
+                .unwrap();
+            assert!(
+                matches!(response,ResponsePayload::TaskStateSaved{sessions} if sessions[0].title=="acknowledged edit" && sessions[0].queued_messages.len()==1)
+            );
+        }
+        assert!(
+            matches!(a.request(id,Uuid::nil(),Command::SessionHead).unwrap(),ResponsePayload::SessionHead{revision,..} if revision==expected+1)
+        );
+    });
+}

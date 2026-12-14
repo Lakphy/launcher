@@ -932,6 +932,7 @@ export function beginTurn(
   session: AgentSession,
   prompt: string,
   attachments: MessageAttachment[] = [],
+  queuedMessageId?: string,
 ): AgentSession {
   const now = unixTime()
   const turnId = crypto.randomUUID()
@@ -944,6 +945,9 @@ export function beginTurn(
       : session.auto_title
   return {
     ...session,
+    ...(queuedMessageId ? {
+      queued_messages: session.queued_messages?.filter((row) => row.id !== queuedMessageId),
+    } : {}),
     auto_title: autoTitle,
     status: 'connecting',
     updated_at: now,
@@ -951,7 +955,7 @@ export function beginTurn(
     messages: [
       ...session.messages,
       {
-        id: crypto.randomUUID(),
+        id: queuedMessageId ?? crypto.randomUUID(),
         turn_id: turnId,
         role: 'user',
         content: providerPrompt,
