@@ -1515,27 +1515,15 @@ fi
     #[cfg(unix)]
     #[test]
     fn captures_environment_from_a_shell_process() {
-        let id = SHELL_ENV_CAPTURE_ID.fetch_add(1, Ordering::Relaxed);
-        let directory = std::env::temp_dir().join(format!(
-            "launcher-command-env-test-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir(&directory).expect("create shell fixture directory");
-        let shell = directory.join("fake-shell");
-        fs::write(
-            &shell,
-            "#!/bin/sh\n/usr/bin/printf 'PATH=/Users/example/.fnm/current/bin:/usr/bin\\000LAUNCHER_TEST_TOKEN=from-shell\\000' > \"$LAUNCHER_SHELL_ENV_CAPTURE_FILE\"\n",
+        // A concurrent fork can inherit a newly written script's open writer
+        // and cause ETXTBSY on Linux. Run the fixture with an existing shell.
+        let fixture = r#"/usr/bin/printf 'PATH=/Users/example/.fnm/current/bin:/usr/bin\000LAUNCHER_TEST_TOKEN=from-shell\000' > "$LAUNCHER_SHELL_ENV_CAPTURE_FILE""#;
+        let environment = capture_shell_environment(
+            Path::new("/bin/sh"),
+            &["-c", fixture],
+            LOGIN_SHELL_ENV_TIMEOUT,
         )
-        .expect("write shell fixture");
-        let mut permissions = fs::metadata(&shell)
-            .expect("read shell fixture")
-            .permissions();
-        permissions.set_mode(0o700);
-        fs::set_permissions(&shell, permissions).expect("make shell fixture executable");
-
-        let environment =
-            capture_shell_environment(&shell, &["-i", "-l", "-c"], LOGIN_SHELL_ENV_TIMEOUT)
-                .expect("capture shell environment");
+        .expect("capture shell environment");
 
         assert_eq!(
             environment,
@@ -1550,7 +1538,5 @@ fi
                 ),
             ]
         );
-        let _ = fs::remove_file(shell);
-        let _ = fs::remove_dir(directory);
     }
 }
