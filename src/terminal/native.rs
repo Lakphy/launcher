@@ -32,8 +32,10 @@ pub(crate) struct TerminalView {
     host: Option<Rc<GhosttyHost>>,
     connection: Option<Connection>,
     focus: FocusHandle,
+    clear_focus: FocusHandle,
     control_focus: FocusHandle,
     terminate_focus: FocusHandle,
+    restart_focus: FocusHandle,
     subscriptions: Vec<Subscription>,
     visible: bool,
     mounting: bool,
@@ -41,6 +43,7 @@ pub(crate) struct TerminalView {
     title: String,
     gap: bool,
     error: Option<String>,
+    last_size: Option<(u16, u16)>,
 }
 
 impl TerminalView {
@@ -59,8 +62,10 @@ impl TerminalView {
             host: None,
             connection: None,
             focus: cx.focus_handle(),
+            clear_focus: cx.focus_handle(),
             control_focus: cx.focus_handle(),
             terminate_focus: cx.focus_handle(),
+            restart_focus: cx.focus_handle(),
             subscriptions: Vec::new(),
             visible: false,
             mounting: false,
@@ -68,11 +73,16 @@ impl TerminalView {
             title: String::new(),
             gap: false,
             error: None,
+            last_size: None,
         }
     }
 
     pub fn working_directory(&self) -> &Path {
         &self.cwd
+    }
+
+    pub fn daemon_terminal_id(&self) -> Uuid {
+        self.terminal_id
     }
 
     pub fn refresh_localized_text(&mut self, cx: &mut Context<Self>) {
@@ -83,6 +93,28 @@ impl TerminalView {
         matches!(
             self.status,
             Status::Connected { managed: true, .. } | Status::Reconnecting
+        )
+    }
+
+    pub fn custom_title(&self) -> Option<&str> {
+        (!self.title.is_empty()).then_some(self.title.as_str())
+    }
+
+    pub fn is_exited(&self) -> bool {
+        matches!(self.status, Status::Exited(_))
+    }
+
+    pub fn is_reconnecting(&self) -> bool {
+        matches!(self.status, Status::Reconnecting)
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        matches!(
+            self.status,
+            Status::Connected {
+                writable: false,
+                ..
+            }
         )
     }
 
@@ -169,54 +201,91 @@ impl TerminalView {
         cx.notify();
     }
 
+    fn start_connection(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = &self.host else { return };
+        let (updates, mut state) = mpsc::unbounded();
+        match Connection::start(
+            self.daemon.clone(),
+            self.terminal_id,
+            self.existing,
+            self.cwd.clone(),
+            (cols, rows),
+            host.writer(),
+            updates,
+        ) {
+            Ok(connection) => self.connection = Some(connection),
+            Err(error) => {
+                self.error = Some(error.to_string());
+                self.status = Status::Failed;
+                cx.notify();
+                return;
+            }
+        }
+        if self.visible && self.focus.is_focused(window) {
+            host.focus();
+        }
+        let terminal_id = self.terminal_id;
+        cx.spawn(async move |weak, cx| {
+            while let Some(update) = state.next().await {
+                if weak
+                    .update(cx, |this, cx| {
+                        // Ignore stale updates from an older connection after a restart.
+                        if this.terminal_id != terminal_id {
+                            return;
+                        }
+                        match update {
+                            Update::State(status) => this.status = status,
+                            Update::Gap => this.gap = true,
+                            Update::Failed(error) => {
+                                this.error = Some(error);
+                                this.status = Status::Failed;
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.connection = None;
+        self.terminal_id = Uuid::new_v4();
+        self.existing = None;
+        self.status = Status::Connecting;
+        self.error = None;
+        self.gap = false;
+        self.title.clear();
+        if let Some(host) = &self.host {
+            host.clear_screen();
+        }
+        let (cols, rows) = self.last_size.unwrap_or((80, 24));
+        self.start_connection(cols, rows, window, cx);
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
     fn native_event(&mut self, event: GhosttyEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             GhosttyEvent::Ready { cols, rows } if self.connection.is_none() => {
-                let Some(host) = &self.host else { return };
-                let (updates, mut state) = mpsc::unbounded();
-                match Connection::start(
-                    self.daemon.clone(),
-                    self.terminal_id,
-                    self.existing,
-                    self.cwd.clone(),
-                    (cols, rows),
-                    host.writer(),
-                    updates,
-                ) {
-                    Ok(connection) => self.connection = Some(connection),
-                    Err(error) => {
-                        self.error = Some(error.to_string());
-                        cx.notify();
-                        return;
-                    }
+                if cols > 0 && rows > 0 {
+                    self.last_size = Some((cols, rows));
                 }
-                if self.visible && self.focus.is_focused(window) {
-                    host.focus();
-                }
-                cx.spawn(async move |weak, cx| {
-                    while let Some(update) = state.next().await {
-                        if weak
-                            .update(cx, |this, cx| {
-                                match update {
-                                    Update::State(status) => this.status = status,
-                                    Update::Gap => this.gap = true,
-                                    Update::Failed(error) => {
-                                        this.error = Some(error);
-                                        this.status = Status::Failed;
-                                    }
-                                }
-                                cx.notify();
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                })
-                .detach();
+                self.start_connection(cols, rows, window, cx);
             }
             GhosttyEvent::Ready { cols, rows } | GhosttyEvent::Resize { cols, rows } => {
                 if cols > 0 && rows > 0 {
+                    self.last_size = Some((cols, rows));
                     self.send(Action::Resize(cols, rows), cx);
                 }
             }
@@ -320,6 +389,49 @@ impl Render for TerminalView {
                     .text_color(theme.text_secondary)
                     .child(label),
             );
+        if matches!(self.status, Status::Connected { writable: true, .. }) {
+            toolbar = toolbar.child(
+                button(
+                    "terminal-clear",
+                    ButtonVariant::Ghost,
+                    ButtonSize::Sm,
+                    false,
+                    &theme,
+                )
+                .track_focus(&self.clear_focus)
+                .tab_stop(true)
+                .tooltip(Tooltip::text(format!(
+                    "{} ({})",
+                    tr!("terminal.clear"),
+                    crate::platform::primary_shortcut("⌘K", "Ctrl+K")
+                )))
+                .child(tr!("terminal.clear"))
+                .on_activation(cx, |this, window, cx| {
+                    if let Some(host) = &this.host {
+                        host.clear_screen();
+                    }
+                    window.focus(&this.focus, cx);
+                }),
+            );
+        }
+        if matches!(self.status, Status::Exited(_) | Status::Failed) {
+            toolbar = toolbar.child(
+                button(
+                    "terminal-restart",
+                    ButtonVariant::Ghost,
+                    ButtonSize::Sm,
+                    false,
+                    &theme,
+                )
+                .track_focus(&self.restart_focus)
+                .tab_stop(true)
+                .child(icon("icons/rotate-cw.svg", 12., theme.text_secondary))
+                .child(tr!("terminal.restart"))
+                .on_activation(cx, |this, window, cx| {
+                    this.restart(window, cx);
+                }),
+            );
+        }
         if let Status::Connected {
             writable,
             keep_alive,
@@ -424,6 +536,26 @@ impl Render for TerminalView {
             .on_action(cx.listener(|this, _: &crate::TerminalSelectAll, _, _| {
                 if let Some(host) = &this.host {
                     host.select_all();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::TerminalClear, _, _| {
+                if let Some(host) = &this.host {
+                    host.clear_screen();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::TerminalZoomIn, _, _| {
+                if let Some(host) = &this.host {
+                    host.zoom_in();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::TerminalZoomOut, _, _| {
+                if let Some(host) = &this.host {
+                    host.zoom_out();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::TerminalZoomReset, _, _| {
+                if let Some(host) = &this.host {
+                    host.zoom_reset();
                 }
             }))
             .size_full()

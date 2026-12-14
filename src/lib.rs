@@ -106,6 +106,22 @@ actions!(
         TerminalCopy,
         TerminalPaste,
         TerminalSelectAll,
+        TerminalClear,
+        TerminalZoomIn,
+        TerminalZoomOut,
+        TerminalZoomReset,
+        TerminalNewTab,
+        TerminalNextTab,
+        TerminalPrevTab,
+        TerminalSelectTab1,
+        TerminalSelectTab2,
+        TerminalSelectTab3,
+        TerminalSelectTab4,
+        TerminalSelectTab5,
+        TerminalSelectTab6,
+        TerminalSelectTab7,
+        TerminalSelectTab8,
+        TerminalSelectTab9,
         WebviewCopy,
         WebviewCut,
         WebviewPaste,
@@ -328,6 +344,27 @@ pub fn run_with_daemon_token(token: Option<String>) {
                 KeyBinding::new("secondary-v", TerminalPaste, Some("Terminal")),
                 #[cfg(launcher_ghostty)]
                 KeyBinding::new("secondary-a", TerminalSelectAll, Some("Terminal")),
+                KeyBinding::new("secondary-k", TerminalClear, Some("Terminal")),
+                #[cfg(launcher_ghostty)]
+                KeyBinding::new("secondary-=", TerminalZoomIn, Some("Terminal")),
+                #[cfg(launcher_ghostty)]
+                KeyBinding::new("secondary-+", TerminalZoomIn, Some("Terminal")),
+                #[cfg(launcher_ghostty)]
+                KeyBinding::new("secondary--", TerminalZoomOut, Some("Terminal")),
+                #[cfg(launcher_ghostty)]
+                KeyBinding::new("secondary-0", TerminalZoomReset, Some("Terminal")),
+                KeyBinding::new("secondary-t", TerminalNewTab, Some("TerminalPage")),
+                KeyBinding::new("secondary-shift-[", TerminalPrevTab, Some("TerminalPage")),
+                KeyBinding::new("secondary-shift-]", TerminalNextTab, Some("TerminalPage")),
+                KeyBinding::new("secondary-1", TerminalSelectTab1, Some("TerminalPage")),
+                KeyBinding::new("secondary-2", TerminalSelectTab2, Some("TerminalPage")),
+                KeyBinding::new("secondary-3", TerminalSelectTab3, Some("TerminalPage")),
+                KeyBinding::new("secondary-4", TerminalSelectTab4, Some("TerminalPage")),
+                KeyBinding::new("secondary-5", TerminalSelectTab5, Some("TerminalPage")),
+                KeyBinding::new("secondary-6", TerminalSelectTab6, Some("TerminalPage")),
+                KeyBinding::new("secondary-7", TerminalSelectTab7, Some("TerminalPage")),
+                KeyBinding::new("secondary-8", TerminalSelectTab8, Some("TerminalPage")),
+                KeyBinding::new("secondary-9", TerminalSelectTab9, Some("TerminalPage")),
             ]);
 
             cx.on_action(|_: &Quit, cx| cx.quit());

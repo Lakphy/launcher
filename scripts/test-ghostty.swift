@@ -100,6 +100,10 @@ private func release(_ context: UnsafeRawPointer) {
         awaitEvent("shortcut \(code)") { a.output == target }
     }
     hostEdit(ha, 2) // Select all
+    hostEdit(ha, 3) // Clear screen
+    hostEdit(ha, 4) // Zoom in
+    hostEdit(ha, 5) // Zoom out
+    hostEdit(ha, 6) // Reset zoom
     hostDark(ha, false)
     awaitEvent("theme") { v.controller?.effectiveColorScheme == .light }
     hostVisible(ha, false)

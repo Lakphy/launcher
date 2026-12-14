@@ -999,6 +999,15 @@ diff.rows_hidden: "还有 %{count} 行 · 打开审阅查看完整更改"
 terminal.transport_failed: 终端传输失败
 terminal.no_workspace_description: 请先选择一个任务，再打开终端。
 terminal.process_exited: 进程已退出
+terminal.page_keywords: 终端 命令行 控制台 shell zsh bash ghostty pty terminal
+terminal.new_tab: 新建终端
+terminal.new_tab_in: 在指定目录新建终端…
+terminal.home_directory: 主目录
+terminal.clear: 清屏
+terminal.restart: 重新启动
+terminal.empty_title: 暂无打开的终端
+terminal.empty_description: 启动一个由 Launcher daemon 托管的 Shell 会话。
+terminal.running_sessions: 查找运行中的终端
 browser.back: 后退（%{shortcut}）
 browser.forward: 前进（%{shortcut}）
 browser.stop_loading: 停止加载（Esc）

@@ -46,7 +46,11 @@ impl Launcher {
         if self.active_page != Some(page) {
             self.open_page(page, cx);
         }
-        window.focus(&self.page_focus, cx);
+        if page == AppPage::Terminal {
+            self.focus_active_terminal_page_tab(window, cx);
+        } else {
+            window.focus(&self.page_focus, cx);
+        }
     }
 
     /// Show a page and start any background reads its content needs.
@@ -72,6 +76,9 @@ impl Launcher {
         if page == AppPage::Quota {
             self.open_quota_history(cx);
             self.maybe_refresh_plan_usage(cx);
+        }
+        if page == AppPage::Terminal {
+            self.ensure_terminal_page_open(cx);
         }
         if let AppPage::Provider(kind) = page
             && previous_page != Some(page)

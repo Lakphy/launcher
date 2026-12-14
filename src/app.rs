@@ -74,9 +74,12 @@ use crate::{
     CancelTaskSwitch, CancelTurn, CloseFind, CloseWindow, ConfirmTaskSwitch, CopySelection,
     FindNext, FindPrevious, FocusComposer, NavigateBack, NavigateForward, NewProject, NewSession,
     OpenFind, OpenFindReplace, OpenResumePicker, OpenSettings, ReplaceAllMatches, SaveFile,
-    SelectFirstTask, SelectLastTask, SwitchTaskBackward, SwitchTaskForward, ToggleCommandPalette,
-    ToggleFindCaseSensitive, ToggleFindRegex, ToggleFindWholeWord, ToggleFpsCounter,
-    ToggleModelPicker, ToggleRightPanel, ToggleSidebar, ToggleUsagePanel,
+    SelectFirstTask, SelectLastTask, SwitchTaskBackward, SwitchTaskForward, TerminalNewTab,
+    TerminalNextTab, TerminalPrevTab, TerminalSelectTab1, TerminalSelectTab2, TerminalSelectTab3,
+    TerminalSelectTab4, TerminalSelectTab5, TerminalSelectTab6, TerminalSelectTab7,
+    TerminalSelectTab8, TerminalSelectTab9, ToggleCommandPalette, ToggleFindCaseSensitive,
+    ToggleFindRegex, ToggleFindWholeWord, ToggleFpsCounter, ToggleModelPicker, ToggleRightPanel,
+    ToggleSidebar, ToggleUsagePanel,
 };
 
 #[cfg(target_os = "macos")]
@@ -250,6 +253,7 @@ enum AppPage {
     Provider(ProviderKind),
     Usage,
     Quota,
+    Terminal,
     Daemon,
     ComputerUse,
     Appearance,
@@ -263,7 +267,7 @@ struct DashboardLink {
     icon: &'static str,
 }
 
-const DASHBOARD_LINKS: [DashboardLink; 2] = [
+const DASHBOARD_LINKS: [DashboardLink; 3] = [
     DashboardLink {
         page: AppPage::Usage,
         label_key: "settings.usage",
@@ -276,11 +280,17 @@ const DASHBOARD_LINKS: [DashboardLink; 2] = [
         keywords_key: "settings.quota_keywords",
         icon: "icons/chart-quota.svg",
     },
+    DashboardLink {
+        page: AppPage::Terminal,
+        label_key: "right_panel.terminal",
+        keywords_key: "terminal.page_keywords",
+        icon: "icons/terminal.svg",
+    },
 ];
 
 impl AppPage {
     fn is_dashboard(self) -> bool {
-        matches!(self, Self::Usage | Self::Quota)
+        matches!(self, Self::Usage | Self::Quota | Self::Terminal)
     }
 
     fn is_settings(self) -> bool {
@@ -293,6 +303,7 @@ impl AppPage {
             Self::General => "settings-tab-general",
             Self::Usage => "sidebar-nav-usage",
             Self::Quota => "sidebar-nav-quota",
+            Self::Terminal => "sidebar-nav-terminal",
             Self::Daemon => "settings-tab-daemon",
             Self::ComputerUse => "settings-tab-computer-use",
             Self::Appearance => "settings-tab-appearance",
@@ -1557,6 +1568,7 @@ pub struct Launcher {
     /// since the event handler has no `Context` to refresh them itself.
     workspace_queries_stale: bool,
     right_panel_terminals: HashMap<Uuid, Entity<TerminalView>>,
+    terminal_page: terminal_page::TerminalPageState,
     #[cfg(launcher_ghostty)]
     terminal_directory: QueryCache<PathBuf, Result<Vec<launcher_client::TerminalInfo>, String>>,
     #[cfg(launcher_ghostty)]
@@ -1782,6 +1794,7 @@ mod settings;
 mod sidebar;
 mod streaming;
 mod task_switcher;
+mod terminal_page;
 mod titlebar;
 mod transcript;
 mod transcript_search;
@@ -3109,6 +3122,7 @@ impl Launcher {
                 working_trees: QueryCache::new(MAX_CACHED_WORKSPACES),
                 workspace_queries_stale: false,
                 right_panel_terminals: HashMap::new(),
+                terminal_page: terminal_page::TerminalPageState::new(),
                 #[cfg(launcher_ghostty)]
                 terminal_directory: QueryCache::new(1),
                 #[cfg(launcher_ghostty)]

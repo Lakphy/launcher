@@ -1041,6 +1041,15 @@ diff.rows_hidden: "残り %{count} 行 · レビューを開くと変更全体�
 terminal.transport_failed: ターミナル転送に失敗しました
 terminal.no_workspace_description: ターミナルを開く前にタスクを選択してください。
 terminal.process_exited: プロセスが終了しました
+terminal.page_keywords: ターミナル シェル コマンドライン コンソール zsh bash ghostty pty terminal
+terminal.new_tab: 新しいターミナル
+terminal.new_tab_in: ディレクトリを指定して開く…
+terminal.home_directory: ホームディレクトリ
+terminal.clear: クリア
+terminal.restart: 再起動
+terminal.empty_title: 開いているターミナルはありません
+terminal.empty_description: Launcher daemon が管理するシェルセッションを開始します。
+terminal.running_sessions: 実行中のターミナルを検索
 
 browser.back: 戻る（%{shortcut}）
 browser.forward: 進む（%{shortcut}）

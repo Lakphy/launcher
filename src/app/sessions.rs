@@ -829,7 +829,12 @@ impl Launcher {
             self.cancel_task_switcher(window, cx);
             return;
         }
-        if self.active_page.take().is_some() {
+        if let Some(page) = self.active_page {
+            if page == AppPage::Terminal {
+                self.focus_active_terminal_page_tab(window, cx);
+                return;
+            }
+            self.active_page = None;
             let focus_handle = self.composer_focus(cx);
             window.focus(&focus_handle, cx);
             cx.notify();

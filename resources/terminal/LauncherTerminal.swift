@@ -64,6 +64,10 @@ private final class Callbacks: @unchecked Sendable {
         if capturingMouse { super.rightMouseUp(with: event) }
     }
 
+    @IBAction func clearScreen(_: Any?) {
+        _ = performBindingAction("clear_screen")
+    }
+
     override func selectionContextMenu() -> NSMenu {
         let menu = NSMenu()
         for (title, action, key) in [
@@ -76,6 +80,11 @@ private final class Callbacks: @unchecked Sendable {
             item.target = self
             menu.addItem(item)
         }
+        menu.addItem(.separator())
+        let clearLabel = Bundle(for: NSApplication.self).localizedString(forKey: "Clear", value: "Clear", table: nil)
+        let clearItem = NSMenuItem(title: clearLabel, action: #selector(clearScreen(_:)), keyEquivalent: "k")
+        clearItem.target = self
+        menu.addItem(clearItem)
         return menu
     }
 }
@@ -108,9 +117,12 @@ private final class Callbacks: @unchecked Sendable {
             // previous terminal's line editing and clipboard equivalents.
             for binding in [
                 "clear", "super+c=copy_to_clipboard", "super+v=paste_from_clipboard",
-                "super+a=select_all", "super+left=text:\\x01", "super+right=text:\\x05",
-                "super+backspace=text:\\x15", "shift+page_up=scroll_page_up",
-                "shift+page_down=scroll_page_down",
+                "super+a=select_all", "super+k=clear_screen",
+                "super+left=text:\\x01", "super+right=text:\\x05",
+                "super+backspace=text:\\x15",
+                "super+up=scroll_to_top", "super+down=scroll_to_bottom",
+                "super+home=scroll_to_top", "super+end=scroll_to_bottom",
+                "shift+page_up=scroll_page_up", "shift+page_down=scroll_page_down",
             ] {
                 config.withCustom("keybind", binding)
             }
@@ -240,6 +252,10 @@ private final class Callbacks: @unchecked Sendable {
     case 0: view.copy(nil)
     case 1: view.paste(nil)
     case 2: view.selectAll(nil)
+    case 3: _ = view.performBindingAction("clear_screen")
+    case 4: _ = view.performBindingAction("increase_font_size:1")
+    case 5: _ = view.performBindingAction("decrease_font_size:1")
+    case 6: _ = view.performBindingAction("reset_font_size")
     default: break
     }
 }

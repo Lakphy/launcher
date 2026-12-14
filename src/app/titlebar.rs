@@ -6,6 +6,7 @@ pub(super) fn page_title(page: AppPage) -> String {
         AppPage::Provider(kind) => kind.display_name().to_owned(),
         AppPage::Usage => tr!("settings.usage"),
         AppPage::Quota => tr!("settings.quota"),
+        AppPage::Terminal => tr!("right_panel.terminal"),
         AppPage::Daemon => tr!("settings.daemon"),
         AppPage::ComputerUse => tr!("settings.computer_use"),
         AppPage::Appearance => tr!("settings.appearance"),
@@ -53,7 +54,7 @@ impl Launcher {
             }))
     }
 
-    fn render_fps_counter(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_fps_counter(&self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
         let fps = self.fps_value;
         let dot = if fps == 0 {
@@ -160,7 +161,11 @@ impl Launcher {
     /// sidebar titlebar and the main titlebar (when the sidebar is collapsed),
     /// so every button stays locked to the exact same coordinates across
     /// sidebar toggles and route changes.
-    fn render_titlebar_nav_cluster(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_titlebar_nav_cluster(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         div()
             .h_full()
             .flex_none()
@@ -241,6 +246,9 @@ impl Launcher {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        if page == Some(AppPage::Terminal) {
+            return self.render_terminal_page_titlebar(window, cx);
+        }
         let theme = Theme::current(cx);
         let on_chat = page.is_none();
         let (title, agent_preset_label) = match page {

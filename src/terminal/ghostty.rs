@@ -209,6 +209,22 @@ impl GhosttyHost {
         unsafe { launcher_ghostty_edit(self.host.as_ptr(), 2) };
     }
 
+    pub(super) fn clear_screen(&self) {
+        unsafe { launcher_ghostty_edit(self.host.as_ptr(), 3) };
+    }
+
+    pub(super) fn zoom_in(&self) {
+        unsafe { launcher_ghostty_edit(self.host.as_ptr(), 4) };
+    }
+
+    pub(super) fn zoom_out(&self) {
+        unsafe { launcher_ghostty_edit(self.host.as_ptr(), 5) };
+    }
+
+    pub(super) fn zoom_reset(&self) {
+        unsafe { launcher_ghostty_edit(self.host.as_ptr(), 6) };
+    }
+
     pub(super) fn native_focus_within(&self) -> bool {
         let view = self.view();
         view.window()

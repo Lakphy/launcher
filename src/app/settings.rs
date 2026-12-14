@@ -326,6 +326,7 @@ impl Launcher {
                 AppPage::Provider(_) => div().into_any_element(),
                 AppPage::Usage => self.render_usage_settings(cx),
                 AppPage::Quota => self.render_quota_settings(window, cx),
+                AppPage::Terminal => div().into_any_element(),
                 AppPage::Daemon => self.render_daemon_settings(cx),
                 AppPage::ComputerUse => self.render_computer_use_settings(cx),
                 AppPage::Appearance => self.render_appearance_settings(cx),
@@ -2074,6 +2075,10 @@ impl Launcher {
         }
         for terminal in self.right_panel_terminals.values() {
             terminal.update(cx, |terminal, cx| terminal.refresh_localized_text(cx));
+        }
+        for tab in &self.terminal_page.tabs {
+            tab.view
+                .update(cx, |terminal, cx| terminal.refresh_localized_text(cx));
         }
         for probe in &mut self.probes {
             probe.models = crate::model_catalog::fallback_models(probe.provider);

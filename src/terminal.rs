@@ -724,6 +724,50 @@ impl TerminalView {
         }
     }
 
+    pub fn custom_title(&self) -> Option<&str> {
+        let trimmed = self.title.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    pub fn tab_label(&self) -> String {
+        self.custom_title()
+            .map(str::to_owned)
+            .unwrap_or_else(|| tr!("right_panel.terminal"))
+    }
+
+    pub fn is_exited(&self) -> bool {
+        self.exited
+    }
+
+    pub fn is_reconnecting(&self) -> bool {
+        false
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        false
+    }
+
+    pub fn detaches_on_close(&self) -> bool {
+        false
+    }
+
+    fn clear_screen(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        {
+            let mut term = session.term.lock();
+            term.grid_mut().clear_history();
+            alacritty_terminal::vte::ansi::Handler::clear_screen(
+                &mut *term,
+                alacritty_terminal::vte::ansi::ClearMode::All,
+            );
+        }
+        session.write(b"\x0c".as_slice());
+        session.dirty.store(true, Ordering::Release);
+        cx.notify();
+    }
+
     fn poll(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(session) = &self.session else {
             return false;
@@ -1307,6 +1351,9 @@ impl Render for TerminalView {
         div()
             .id("alacritty-terminal")
             .key_context("Terminal")
+            .on_action(cx.listener(|this, _: &crate::TerminalClear, _, cx| {
+                this.clear_screen(cx);
+            }))
             .track_focus(&self.focus_handle)
             .size_full()
             .min_h_0()

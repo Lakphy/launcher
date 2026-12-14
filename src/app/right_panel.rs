@@ -2378,7 +2378,13 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_page.is_none() && self.right_panel_visible {
+        if self.active_page == Some(AppPage::Terminal) {
+            if let Some(active) = self.terminal_page.active_tab {
+                self.close_terminal_page_tab(active, window, cx);
+            } else {
+                crate::platform::hide_window(window);
+            }
+        } else if self.active_page.is_none() && self.right_panel_visible {
             if let Some(active) = self.right_panel_active_surface {
                 self.close_right_panel_surface(active, cx);
             } else {
@@ -2627,7 +2633,10 @@ impl Launcher {
     /// settings page and overlay menus all funnel through here, so a webview
     /// can never linger over unrelated UI.
     pub(super) fn sync_native_surfaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.right_panel_browsers.is_empty() && self.right_panel_terminals.is_empty() {
+        if self.right_panel_browsers.is_empty()
+            && self.right_panel_terminals.is_empty()
+            && self.terminal_page.tabs.is_empty()
+        {
             return;
         }
         // A webview composites above the GPUI scene, so the panel's clip does
@@ -2677,7 +2686,8 @@ impl Launcher {
             .filter(|browser| browser.read(cx).has_live_webview())
             .count();
         #[cfg(launcher_ghostty)]
-        let has_terminal = !self.right_panel_terminals.is_empty();
+        let has_terminal =
+            !self.right_panel_terminals.is_empty() || !self.terminal_page.tabs.is_empty();
         #[cfg(not(launcher_ghostty))]
         let has_terminal = false;
         if !self.scene_overlay_attempted && (live_count > 0 || has_terminal) {

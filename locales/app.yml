@@ -2040,6 +2040,24 @@ terminal.no_workspace_description:
   en: Select a task before opening a terminal.
 terminal.process_exited:
   en: Process exited
+terminal.page_keywords:
+  en: terminal shell console command line bash zsh ghostty pty cli
+terminal.new_tab:
+  en: New terminal
+terminal.new_tab_in:
+  en: New terminal in…
+terminal.home_directory:
+  en: Home directory
+terminal.clear:
+  en: Clear
+terminal.restart:
+  en: Restart
+terminal.empty_title:
+  en: No open terminals
+terminal.empty_description:
+  en: Start a shell session managed by the Launcher daemon.
+terminal.running_sessions:
+  en: Find running terminals
 
 browser.back:
   en: Back (%{shortcut})

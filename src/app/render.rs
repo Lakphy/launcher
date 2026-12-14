@@ -205,15 +205,19 @@ impl Launcher {
         &mut self,
         panels: PanelFrame,
         toast: Option<AnyElement>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
+        let on_terminal_page = self.active_page == Some(AppPage::Terminal);
         let left_inset = (tokens::size::WINDOW_EDGE_INSET - panels.sidebar).max(0.0);
         let header = self.render_main_titlebar(self.active_page, window, cx);
         let content_surface: AnyElement = match self.active_page {
             Some(AppPage::Provider(kind)) => self
                 .render_provider_two_card_body(kind, window, cx)
+                .into_any_element(),
+            Some(AppPage::Terminal) => self
+                .render_terminal_page_surface(window, cx)
                 .into_any_element(),
             other => {
                 let body = if let Some(page) = other {
@@ -246,6 +250,39 @@ impl Launcher {
             .flex()
             .flex_col()
             .relative()
+            .when(on_terminal_page, |slot| {
+                slot.key_context("TerminalPage")
+                    .on_action(cx.listener(Self::terminal_new_tab_action))
+                    .on_action(cx.listener(Self::terminal_prev_tab_action))
+                    .on_action(cx.listener(Self::terminal_next_tab_action))
+                    .on_action(cx.listener(|this, _: &TerminalSelectTab1, window, cx| {
+                        this.terminal_select_tab_slot(1, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &TerminalSelectTab2, window, cx| {
+                        this.terminal_select_tab_slot(2, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &TerminalSelectTab3, window, cx| {
+                        this.terminal_select_tab_slot(3, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &TerminalSelectTab4, window, cx| {
+                        this.terminal_select_tab_slot(4, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &TerminalSelectTab5, window, cx| {
+                        this.terminal_select_tab_slot(5, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &TerminalSelectTab6, window, cx| {
+                        this.terminal_select_tab_slot(6, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &TerminalSelectTab7, window, cx| {
+                        this.terminal_select_tab_slot(7, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &TerminalSelectTab8, window, cx| {
+                        this.terminal_select_tab_slot(8, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &TerminalSelectTab9, window, cx| {
+                        this.terminal_select_tab_slot(9, window, cx);
+                    }))
+            })
             .child(header)
             .child(
                 div()
@@ -337,7 +374,7 @@ impl Launcher {
     /// Width left for the chat column once the panels and floating card insets
     /// take theirs — the widths they are painted at this frame, so a transcript
     /// measured mid-slide matches the column it is laid out in.
-    fn chat_viewport_width(&self, window: &Window) -> f32 {
+    pub(super) fn chat_viewport_width(&self, window: &Window) -> f32 {
         (f32::from(window.viewport_size().width)
             - self.sidebar_rendered_width
             - self.right_panel_rendered_width

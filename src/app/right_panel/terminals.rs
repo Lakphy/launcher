@@ -9,10 +9,13 @@ impl Launcher {
         covered: bool,
         cx: &mut Context<Self>,
     ) {
-        let active = if self.active_page.is_none()
+        let active = if covered {
+            None
+        } else if self.active_page == Some(AppPage::Terminal) {
+            self.terminal_page.active_tab_id()
+        } else if self.active_page.is_none()
             && self.right_panel_visible
             && self.right_panel_slide.is_none()
-            && !covered
         {
             self.active_right_panel_surface()
                 .and_then(RightPanelSurface::terminal_id)
@@ -21,13 +24,13 @@ impl Launcher {
         };
         if active != self.visible_terminal
             && let Some(old) = self.visible_terminal
-            && let Some(view) = self.right_panel_terminals.get(&old)
+            && let Some(view) = self.terminal_view_by_id(old).cloned()
         {
             view.update(cx, |view, cx| view.set_visible(false, window, cx));
         }
         self.visible_terminal = active;
         if let Some(id) = active
-            && let Some(view) = self.right_panel_terminals.get(&id)
+            && let Some(view) = self.terminal_view_by_id(id).cloned()
         {
             view.update(cx, |view, cx| view.set_visible(true, window, cx));
         }
@@ -90,7 +93,7 @@ impl Launcher {
         }
         // A runtime has one subscription per daemon connection. Do not
         // open the same shell in two tasks on the same desktop.
-        if self.right_panel_terminals.contains_key(&id) {
+        if self.has_open_daemon_terminal(id, cx) {
             self.show_toast(tr!("right_panel.terminal_open_elsewhere"));
             return;
         }

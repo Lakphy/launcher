@@ -1936,7 +1936,7 @@ fn settings_navigation_lists_visible_pages_in_order() {
     assert!(AppPage::Provider(ProviderKind::Codex).is_visible_in_navigation());
     assert_eq!(
         super::DASHBOARD_LINKS.map(|link| link.page),
-        [AppPage::Usage, AppPage::Quota]
+        [AppPage::Usage, AppPage::Quota, AppPage::Terminal]
     );
 }
 
