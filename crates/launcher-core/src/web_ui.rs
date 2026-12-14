@@ -2,7 +2,7 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -115,6 +115,9 @@ impl WebUi {
         };
         if !request.headers().contains_key(UPGRADE) {
             self.serve_asset(&mut stream, request.uri().path())?;
+            // Signal the end of a Connection: close response before dropping
+            // both socket handles. The client may already have closed its end.
+            let _ = stream.shutdown(Shutdown::Write);
             return Ok(None);
         }
         let response = create_response(&request)?;

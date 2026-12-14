@@ -1810,7 +1810,7 @@ mod tests {
     #[test]
     fn bundled_web_ui_serves_routes_and_isolates_password_login() {
         use launcher_protocol::web_password::WebPassword;
-        use std::io::{Read, Write};
+        use std::io::{BufRead, BufReader, Read, Write};
         use tungstenite::client::IntoClientRequest;
 
         let directory = std::env::temp_dir().join(format!("launcher-web-ui-{}", Uuid::new_v4()));
@@ -1839,18 +1839,42 @@ mod tests {
             .unwrap()
         });
 
-        let get = |path: &str| {
+        let check_get = |path: &str, status: &str, expected: &str| {
             let mut stream = TcpStream::connect(address).unwrap();
-            write!(stream, "GET {path} HTTP/1.1\r\nHost: {address}\r\n\r\n").unwrap();
-            let mut response = String::new();
-            stream.read_to_string(&mut response).unwrap();
-            response
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
+            stream.write_all(request.as_bytes()).unwrap();
+
+            // The body ends at Content-Length. A later read for TCP EOF can
+            // report WSAECONNRESET even after a complete response on Windows.
+            let mut reader = BufReader::new(stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                let n = reader
+                    .read_line(&mut headers)
+                    .unwrap_or_else(|e| panic!("GET {path}: {e}"));
+                assert_ne!(n, 0, "truncated headers for GET {path}");
+            }
+            assert_eq!(headers.lines().next(), Some(status), "GET {path}");
+            let length = format!("Content-Length: {}", expected.len());
+            assert!(
+                headers.lines().any(|line| line == length),
+                "GET {path}: {headers}"
+            );
+            let mut body = vec![0; expected.len()];
+            reader
+                .read_exact(&mut body)
+                .unwrap_or_else(|e| panic!("GET {path}: {e}"));
+            assert_eq!(body, expected.as_bytes(), "GET {path}");
         };
-        assert!(get("/").ends_with("web shell"));
-        assert!(get("/settings/general").ends_with("web shell"));
-        assert!(get("/assets/main.js").ends_with("web asset"));
-        assert!(get("/assets/../index.html").starts_with("HTTP/1.1 404"));
-        assert!(get("/missing").starts_with("HTTP/1.1 404"));
+        check_get("/", "HTTP/1.1 200 OK", "web shell");
+        check_get("/settings/general", "HTTP/1.1 200 OK", "web shell");
+        check_get("/assets/main.js", "HTTP/1.1 200 OK", "web asset");
+        check_get("/assets/../index.html", "HTTP/1.1 404 Not Found", "");
+        check_get("/missing", "HTTP/1.1 404 Not Found", "");
 
         let open = |path: &str, origin: &str| {
             let mut request = format!("ws://{address}{path}")
