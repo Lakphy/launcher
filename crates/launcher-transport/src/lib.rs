@@ -340,6 +340,17 @@ mod tests {
     struct PartialWrite {
         tcp: TcpStream,
         writes: usize,
+        hold: bool,
+    }
+
+    impl PartialWrite {
+        fn new(tcp: &TcpStream) -> Self {
+            Self {
+                tcp: tcp.try_clone().unwrap(),
+                writes: 0,
+                hold: false,
+            }
+        }
     }
 
     impl io::Read for PartialWrite {
@@ -353,7 +364,7 @@ mod tests {
             self.writes += 1;
             match self.writes {
                 1 => self.tcp.write(&bytes[..2]),
-                2 => Err(io::ErrorKind::WouldBlock.into()),
+                n if n == 2 || self.hold => Err(io::ErrorKind::WouldBlock.into()),
                 _ => self.tcp.write(bytes),
             }
         }
@@ -368,33 +379,30 @@ mod tests {
         let (tcp, mut remote) = pair();
         let (tx, rx) = smol::channel::bounded(1);
         tx.try_send(1).unwrap();
-        let ws = WebSocket::from_raw_socket(tcp.try_clone().unwrap(), Role::Server, None);
+        // Loopback buffer sizes vary by OS. Stop the response after its
+        // header and keep it blocked while the real socket delivers cancel.
+        let mut stream = PartialWrite::new(&tcp);
+        stream.hold = true;
+        let ws = WebSocket::from_raw_socket(stream, Role::Server, None);
         let mut connection = Connection::new(ws, tcp, rx).unwrap();
-        let payload = "x".repeat(12 * 1024 * 1024);
-        connection.send_queued(payload.clone()).unwrap();
-        assert!(
-            connection.flush_deadline.is_some(),
-            "test needs a full TCP window"
-        );
+        connection.send_queued("response").unwrap();
+        assert!(connection.flush_deadline.is_some());
         remote.send(Message::text("cancel")).unwrap();
-        assert!(matches!(connection.recv(),Ok(Some(Event::Incoming(text))) if text=="cancel"));
-        let reader = std::thread::spawn(move || {
-            assert_eq!(remote.read().unwrap(), Message::text(payload));
-            remote
-        });
+        assert!(matches!(connection.recv(), Ok(Some(Event::Incoming(text))) if text == "cancel"));
+        assert!(connection.flush_deadline.is_some());
+        connection.socket.get_mut().hold = false;
         assert!(matches!(connection.recv(), Ok(Some(Event::Outgoing(1)))));
         assert!(connection.flush_deadline.is_none());
-        let _ = reader.join().unwrap();
+        connection.send_queued("next").unwrap();
+        assert_eq!(remote.read().unwrap(), Message::text("response"));
+        assert_eq!(remote.read().unwrap(), Message::text("next"));
     }
 
     #[test]
     fn stalled_frame_finishes_once_before_the_next_message() {
         let (tcp, mut remote) = pair();
         let (_, rx) = smol::channel::unbounded::<()>();
-        let stream = PartialWrite {
-            tcp: tcp.try_clone().unwrap(),
-            writes: 0,
-        };
+        let stream = PartialWrite::new(&tcp);
         let ws = WebSocket::from_raw_socket(stream, Role::Server, None);
         let mut connection = Connection::new(ws, tcp, rx).unwrap();
         connection.send_text("one").unwrap();
@@ -407,10 +415,7 @@ mod tests {
     fn only_write_progress_renews_the_stall_deadline() {
         let (tcp, _remote) = pair();
         let (_, rx) = smol::channel::unbounded::<()>();
-        let stream = PartialWrite {
-            tcp: tcp.try_clone().unwrap(),
-            writes: 0,
-        };
+        let stream = PartialWrite::new(&tcp);
         let ws = WebSocket::from_raw_socket(stream, Role::Client, None);
         let mut connection = Connection::new(ws, tcp, rx)
             .unwrap()
