@@ -23,6 +23,7 @@ import type {
   ReviewDiffData,
   ReviewDiffSource,
   ResponsePayload,
+  RequestOptions,
   RuntimeMode,
   SessionMessageMatch,
   SlashCommand,
@@ -270,16 +271,17 @@ export async function updateProviderClient(
   client: LauncherClient,
   provider: ProviderKind,
   expectedPath: string,
-): Promise<ProviderProbe & { version: string | null }> {
-  const response = expectResponse(
-    await client.request({
-      type: 'updateProviderClient',
-      provider,
-      expectedPath,
-    }),
-    'providerProbe',
+  onUpdateProgress: RequestOptions['onUpdateProgress'],
+) {
+  const result = await client.request(
+    { type: 'updateProviderClient', provider, expectedPath, reportProgress: true },
+    undefined, undefined, { onUpdateProgress },
   )
-  return { ...response.probe, version: response.version }
+  const response = result.type === 'providerUpdateFailed' ? result : expectResponse(result, 'providerProbe')
+  return {
+    fresh: { ...response.probe, version: response.version },
+    failure: response.type === 'providerUpdateFailed' ? response.failure : null,
+  }
 }
 
 export async function readProviderSkill(
@@ -625,13 +627,16 @@ export async function captureTurnStart(
   cwd: string,
   sessionId: string,
   turnCount: number,
-): Promise<void> {
+): Promise<boolean | undefined> {
   const result = await workspaceRequest(client, {
     type: 'captureTurnStart',
     cwd,
     session_id: sessionId,
     turn_count: turnCount,
+    report_available: true,
   })
+  if (result.type === 'bool') return result.value
+  // A legacy Ack does not tell us whether a ref was created.
   if (result.type !== 'ack') {
     throw new Error('The daemon returned an unexpected checkpoint response')
   }

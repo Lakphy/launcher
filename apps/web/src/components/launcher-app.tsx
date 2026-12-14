@@ -2,6 +2,8 @@ import * as stylex from '@stylexjs/stylex'
 import type {
   AgentInvocation,
   AgentSession,
+  ComposerDrafts,
+  ComposerDraftTarget,
   MessageAttachment,
   Project,
   ProviderKind,
@@ -54,7 +56,10 @@ import { backgroundStatusKey, useI18n } from '@/lib/i18n'
 import {
   composerDraftFor,
   composerDraftId,
+  queueDraftWrite,
+  restorePausedDraft,
   setComposerDraft,
+  type DraftInput,
 } from '@/lib/composer-drafts'
 import {
   browserNavigationStorage,
@@ -415,12 +420,14 @@ export function LauncherApp() {
   const [switcherIndex, setSwitcherIndex] = useState(0)
   const globalEscapeArmRef = useRef<EscapeStopArm | null>(null)
 
-  const [draftOverrides, setDraftOverrides] = useState<
-    Record<string, { text: string; attachments: MessageAttachment[] }>
-  >({})
+  const [draftOverrides, setDraftOverrides] = useState<Record<string, DraftInput>>({})
+  // A preflight response closes over the editor at submission time. Read
+  // newer edits by that original key, even after switching tasks.
+  const latestDrafts = useRef(draftOverrides)
   const draftPersistTimers = useRef<Map<string, number>>(new Map())
+  const draftWrites = useRef(new Map<string, Promise<void>>())
   useEffect(() => client?.service?.registerSaveGuard(
-    () => draftPersistTimers.current.size === 0,
+    () => draftPersistTimers.current.size === 0 && draftWrites.current.size === 0,
   ), [client])
   const [draftSession, setDraftSession] = useState<AgentSession | null>(null)
   const composerRef = useRef<HTMLTextAreaElement>(null)
@@ -941,36 +948,47 @@ export function LauncherApp() {
     return { text: fromDaemon.text ?? '', attachments: fromDaemon.attachments ?? [] }
   }, [activeDraftTarget, activeDraftKey, draftOverrides, composerDraftsQuery.data])
 
-  const updateActiveDraft = useCallback(
-    (text: string, attachments: MessageAttachment[]) => {
-      if (!activeDraftTarget || !activeDraftKey) return
-      setDraftOverrides((prev) => ({
-        ...prev,
-        [activeDraftKey]: { text, attachments },
-      }))
+  const updateDraft = useCallback(
+    (target: ComposerDraftTarget, draft: DraftInput) => {
+      const key = composerDraftId(target)
+      latestDrafts.current = { ...latestDrafts.current, [key]: draft }
+      setDraftOverrides(latestDrafts.current)
       if (!client || !config) return
-      const existingTimer = draftPersistTimers.current.get(activeDraftKey)
+      const existingTimer = draftPersistTimers.current.get(key)
       if (existingTimer !== undefined) window.clearTimeout(existingTimer)
-      const target = activeDraftTarget
       const timer = window.setTimeout(() => {
-        draftPersistTimers.current.delete(activeDraftKey)
-        const base = structuredClone(
-          queryClient.getQueryData<{
-            sessions?: Record<string, { text?: string; attachments?: MessageAttachment[] }>
-            new_sessions?: Record<string, { text?: string; attachments?: MessageAttachment[] }>
-          }>(daemonKeys.composerDrafts(config.address)) ?? { sessions: {}, new_sessions: {} },
-        )
-        const change = setComposerDraft(base, target, { text, attachments })
-        if (!change) return
-        void applyComposerDraftChanges(client, [change])
-          .then(() => {
-            queryClient.setQueryData(daemonKeys.composerDrafts(config.address), base)
+        draftPersistTimers.current.delete(key)
+        void queueDraftWrite(draftWrites.current, key, async () => {
+          if (latestDrafts.current[key] !== draft) return
+          const cacheKey = daemonKeys.composerDrafts(config.address)
+          const base = structuredClone(queryClient.getQueryData<ComposerDrafts>(cacheKey) ?? {})
+          const change = setComposerDraft(base, target, draft)
+          if (!change) return
+          await applyComposerDraftChanges(client, [change])
+          queryClient.setQueryData<ComposerDrafts>(cacheKey, (current) => {
+            const next = structuredClone(current ?? base)
+            setComposerDraft(next, target, draft)
+            return next
           })
-          .catch(() => {})
+        })
       }, 250)
-      draftPersistTimers.current.set(activeDraftKey, timer)
+      draftPersistTimers.current.set(key, timer)
     },
-    [activeDraftTarget, activeDraftKey, client, config, queryClient],
+    [client, config, queryClient],
+  )
+
+  const updateActiveDraft = useCallback(
+    (text: string, attachments: MessageAttachment[], pausedSessionId?: string) => {
+      if (!activeDraftTarget) return
+      const draft = { text, attachments }
+      if (!pausedSessionId) return updateDraft(activeDraftTarget, draft)
+      const restored = restorePausedDraft(latestDrafts.current, activeDraftTarget, pausedSessionId, draft)
+      if (activeDraftTarget.type === 'newSession') {
+        updateDraft({ type: 'session', sessionId: pausedSessionId }, { text: '', attachments: [] })
+      }
+      updateDraft(activeDraftTarget, restored)
+    },
+    [activeDraftTarget, updateDraft],
   )
 
   const activeInvocation = useMemo<AgentInvocation | null>(() => {
@@ -1508,6 +1526,8 @@ export function LauncherApp() {
                           prompt,
                           attachments,
                           providerPromptOverride,
+                          undefined,
+                          branchSnapshot === null ? activeCwd : undefined,
                         )
                       }}
                       onSteer={async (prompt, attachments, providerPromptOverride) => {

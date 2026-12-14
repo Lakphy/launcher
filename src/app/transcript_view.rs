@@ -2004,7 +2004,7 @@ impl Launcher {
             .into_any_element()
     }
 
-    /// The live turn's closing row: pulsing dots and "Working for Ns". It is
+    /// The live turn's closing row shows its latest stage and total duration. It is
     /// on screen from the moment the prompt lands — before the provider has
     /// produced a single chunk — and stays below whatever streams in until
     /// the turn settles into its "Worked for N" fold.
@@ -2018,6 +2018,15 @@ impl Launcher {
         // A parked turn is waiting on detached work, not working.
         let label = if session.is_some_and(|session| session.status == SessionStatus::Background) {
             tr!("transcript.waiting_background")
+        } else if let Some(stage) = session.and_then(|session| {
+            turn_progress_stage(
+                session,
+                self.submission_preparations.contains(&session.id),
+                self.selected_runtime()
+                    .and_then(|runtime| runtime.stream_phase),
+            )
+        }) {
+            format!("{stage} · {}", format_working_elapsed(elapsed))
         } else {
             tr!(
                 "transcript.working_for",
@@ -2884,6 +2893,41 @@ impl Launcher {
     }
 }
 
+/// A connection or a turn-start event alone does not imply model output.
+/// Only inspect the live tail here, even if a long turn has thousands of tools.
+fn turn_progress_stage(
+    session: &AgentSession,
+    preparing: bool,
+    phase: Option<StreamPhase>,
+) -> Option<String> {
+    match session.status {
+        SessionStatus::Connecting if preparing => Some(tr!("composer.preparing_task")),
+        SessionStatus::Connecting => Some(tr!("daemon.phase_connecting")),
+        SessionStatus::Waiting => Some(tr!("transcript.waiting_input")),
+        SessionStatus::Working => match phase {
+            None => Some(tr!("transcript.waiting_response")),
+            Some(StreamPhase::Text) => None,
+            Some(StreamPhase::Reasoning | StreamPhase::Activity) => {
+                let turn = session.active_turn_id()?;
+                let block = session.transcript_blocks.last()?;
+                if block.turn_id != Some(turn) || block.after_message != session.messages.len() {
+                    return None;
+                }
+                let activity = block.activities.last()?;
+                if activity.complete || activity.failed || activity.kind == ActivityKind::Plan {
+                    return Some(tr!("transcript.waiting_response"));
+                }
+                if activity.kind == ActivityKind::Reasoning {
+                    Some(tr!("transcript.thinking"))
+                } else {
+                    Some(tr!("transcript.waiting_tool"))
+                }
+            }
+        },
+        _ => None,
+    }
+}
+
 /// The separator between two hunks of the same file.
 fn activity_diff_break_row(label: Option<String>, theme: &Theme) -> AnyElement {
     div()
@@ -3094,6 +3138,63 @@ fn decode_activity_image(image_url: &str) -> Option<std::sync::Arc<gpui::Image>>
         .decode(encoded)
         .ok()?;
     (!bytes.is_empty()).then(|| std::sync::Arc::new(gpui::Image::from_bytes(format, bytes)))
+}
+
+#[cfg(test)]
+mod turn_progress_tests {
+    use super::*;
+
+    #[test]
+    fn silent_turns_and_completed_activities_do_not_claim_live_tool_or_model_work() {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Antigravity);
+        let turn_id = session.begin_turn("hello");
+        session.status = SessionStatus::Connecting;
+        assert_eq!(
+            turn_progress_stage(&session, true, None),
+            Some(tr!("composer.preparing_task"))
+        );
+        assert_eq!(
+            turn_progress_stage(&session, false, None),
+            Some(tr!("daemon.phase_connecting"))
+        );
+        session.status = SessionStatus::Working;
+        session.mark_active_turn_provider_started();
+        let waiting = Some(tr!("transcript.waiting_response"));
+        assert_eq!(turn_progress_stage(&session, false, None), waiting);
+        let activity = Some(StreamPhase::Activity);
+        let tool = ActivityItem::new(None, ActivityKind::Command, "test", None, false);
+        session.transcript_blocks.push(TranscriptBlock {
+            turn_id: Some(turn_id),
+            after_message: session.messages.len(),
+            activities: vec![tool],
+        });
+        assert_eq!(
+            turn_progress_stage(&session, false, activity),
+            Some(tr!("transcript.waiting_tool"))
+        );
+        session.status = SessionStatus::Waiting;
+        assert_eq!(
+            turn_progress_stage(&session, false, activity),
+            Some(tr!("transcript.waiting_input"))
+        );
+        session.status = SessionStatus::Working;
+        session.transcript_blocks[0].activities[0].complete = true;
+        assert_eq!(turn_progress_stage(&session, false, activity), waiting);
+        session.transcript_blocks[0].activities[0].complete = false;
+        session.transcript_blocks[0].activities[0].kind = ActivityKind::Plan;
+        assert_eq!(turn_progress_stage(&session, false, activity), waiting);
+        session.transcript_blocks[0].activities[0].kind = ActivityKind::Reasoning;
+        assert_eq!(
+            turn_progress_stage(&session, false, Some(StreamPhase::Reasoning)),
+            Some(tr!("transcript.thinking"))
+        );
+        session.transcript_blocks[0].turn_id = Some(Uuid::new_v4());
+        assert_eq!(turn_progress_stage(&session, false, activity), None);
+        assert_eq!(
+            turn_progress_stage(&session, false, Some(StreamPhase::Text)),
+            None
+        );
+    }
 }
 
 #[cfg(test)]

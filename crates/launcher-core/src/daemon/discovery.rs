@@ -132,12 +132,13 @@ impl Discovery {
                 });
             }
             Key::Commands(_, provider, _) => event.provider = Some(provider.id()),
-            Key::Files(_, cap) => event.count = Some(*cap),
-            Key::Branches(_) | Key::Repositories(_) => {}
+            Key::Files(_, cap) => event.cap = Some(*cap),
+            Key::Branches(_) => event.recursive = Some(false),
+            Key::Repositories(_) => event.recursive = Some(true),
         }
         let started = Instant::now();
         let mut leader = false;
-        scan.result.get_or_init(|| {
+        let result = scan.result.get_or_init(|| {
             leader = true;
             execute(request).map_err(|error| error.to_string())
         });
@@ -152,6 +153,9 @@ impl Discovery {
         }
         let elapsed = started.elapsed();
         if !leader || Arc::strong_count(&scan) > 1 || elapsed.as_millis() >= 250 {
+            // The requested budget does not tell us how many entries the
+            // index contains. Retain it separately even when a scan fails.
+            event.count = file_count(result);
             event.elapsed_ms = Some(elapsed.as_millis() as u64);
             event.source = Some(if leader { "direct" } else { "joined" });
             event.emit();
@@ -161,6 +165,15 @@ impl Discovery {
             Err(scan) => scan.result.get().expect("scan completed").clone(),
         };
         result.map_err(|message| anyhow!(message))
+    }
+}
+
+fn file_count(result: &Result<ResponsePayload, String>) -> Option<usize> {
+    match result {
+        Ok(ResponsePayload::Workspace {
+            result: WorkspaceResult::ProjectFiles { entries },
+        }) => Some(entries.len()),
+        _ => None,
     }
 }
 
@@ -180,6 +193,41 @@ mod tests {
                 },
             },
         }
+    }
+
+    #[test]
+    fn branch_picker_and_recursive_overview_are_distinct_scans() {
+        let key = |cwd: &str, recursive| {
+            Key::for_command(&Command::Workspace {
+                operation: WorkspaceOperation::InspectBranches {
+                    cwd: cwd.into(),
+                    recursive,
+                },
+            })
+            .unwrap()
+        };
+        let picker = key("/repo", None);
+        assert_eq!(picker, key("/repo", Some(false)));
+        assert_ne!(picker, key("/repo", Some(true)));
+        assert_ne!(picker, key("/other", None));
+    }
+
+    #[test]
+    fn file_counts_distinguish_empty_results_from_failed_scans() {
+        let mut entries = Vec::new();
+        let count = |entries| {
+            file_count(&Ok(ResponsePayload::Workspace {
+                result: WorkspaceResult::ProjectFiles { entries },
+            }))
+        };
+        assert_eq!(count(entries.clone()), Some(0));
+        entries.push(launcher_protocol::composer::FileEntry {
+            path: "README.md".into(),
+            is_dir: false,
+        });
+        assert_eq!(count(entries), Some(1));
+        assert_eq!(file_count(&Err("failed".into())), None);
+        assert_eq!(file_count(&Ok(ResponsePayload::Ack)), None);
     }
 
     #[test]

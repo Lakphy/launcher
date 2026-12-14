@@ -7,6 +7,7 @@ import {
   type Command,
   type DaemonInfo,
   type ProviderKind,
+  type ProviderUpdateStage,
   type ReplayCursor,
   type ResponsePayload,
   type SequencedEvent,
@@ -28,6 +29,8 @@ const MAX_TRANSFER_CHARS = 64 * 1024 * 1024;
 /** Allow Git inspection (90s) and the provider (180s) to finish before
  * dropping a generation response. Explicit client/request deadlines win. */
 export function defaultRequestTimeoutMs(command: Command): number {
+  // Include the daemon queue and final version probe in the wait for an installer.
+  if (command.type === "updateProviderClient") return 300_000;
   return command.type === "workspace" && command.operation.type === "generateCommitMessage"
     ? 300_000 : 120_000;
 }
@@ -69,6 +72,7 @@ export interface LauncherClientOptions {
 export interface RequestOptions {
   /** Overrides the client-wide request timeout for this request. */
   timeoutMs?: number;
+  onUpdateProgress?: (requestId: string, stage: ProviderUpdateStage) => void;
 }
 
 export class LauncherRpcError extends Error {
@@ -111,6 +115,7 @@ export class LauncherConnectionError extends Error {
 }
 
 interface PendingRequest {
+  onUpdateProgress?: RequestOptions["onUpdateProgress"];
   resolve: (payload: ResponsePayload) => void;
   reject: (error: Error) => void;
   timeout?: ReturnType<typeof setTimeout>;
@@ -514,20 +519,23 @@ export class LauncherClient {
       const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs ?? defaultRequestTimeoutMs(command);
       const wire = JSON.stringify(message);
       if (this.useTransfer(command)) return this.queueTransfer(requestId, wire, timeoutMs);
-      return this.sendRequest(socket, requestId, wire, timeoutMs);
+      return this.sendRequest(socket, requestId, wire, timeoutMs, options.onUpdateProgress);
     } catch (error) {
       return Promise.reject(asError(error));
     }
   }
 
-  private sendRequest(socket: WebSocketLike, requestId: string, wire: string, timeoutMs?: number): Promise<ResponsePayload> {
+  private sendRequest(
+    socket: WebSocketLike, requestId: string, wire: string, timeoutMs?: number,
+    onUpdateProgress?: RequestOptions["onUpdateProgress"],
+  ): Promise<ResponsePayload> {
     return new Promise((resolve, reject) => {
       // A transfer has one deadline spanning queueing, handshake and I/O.
       const timeout = timeoutMs === undefined ? undefined : setTimeout(() => {
         this.pending.delete(requestId);
         reject(new Error("timed out waiting for launcher-daemon"));
       }, timeoutMs);
-      this.pending.set(requestId, { resolve, reject, timeout });
+      this.pending.set(requestId, { resolve, reject, timeout, onUpdateProgress });
       try {
         socket.send(wire);
       } catch (error) {
@@ -829,6 +837,10 @@ export class LauncherClient {
     }
     if (message.type === "resyncRequired") {
       this.invalidateSessions(message.sessionIds);
+      return;
+    }
+    if (message.type === "providerUpdateProgress") {
+      this.pending.get(message.requestId)?.onUpdateProgress?.(message.requestId, message.stage);
       return;
     }
     if (message.type === "response") {

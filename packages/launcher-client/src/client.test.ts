@@ -559,7 +559,39 @@ describe("LauncherClient connection failures", () => {
     expect(client.connected).toBe(true);
   });
 
-  test("reserves extra time for commit-message generation only", () => {
+  test("routes installer progress only to its pending request, including after cancellation", async () => {
+    const { client, sockets } = fixture();
+    const socket = await connect(client, sockets);
+    const stages: string[] = [];
+    const result = client.request(
+      { type: "updateProviderClient", provider: "pi", expectedPath: "/pi", reportProgress: true },
+      undefined, undefined, { onUpdateProgress: (id, stage) => stages.push(id + ":" + stage) },
+    );
+    const { requestId } = JSON.parse(socket.sent.at(-1)!);
+    const progress = (id: string, stage: string) =>
+      socket.receive({ type: "providerUpdateProgress", requestId: id, stage });
+    progress("other", "installing");
+    progress(requestId, "installingNpm");
+    const cancel = client.request({ type: "cancelProviderUpdate", provider: "pi", updateRequestId: requestId });
+    const control = JSON.parse(socket.sent.at(-1)!);
+    expect(control.command.updateRequestId).toBe(requestId);
+    socket.receive({ type: "response", requestId: control.requestId, outcome: { status: "ok", payload: { type: "ack" } } });
+    await cancel;
+    progress(requestId, "verifying");
+    socket.receive({ type: "response", requestId, outcome: { status: "ok", payload: {
+      type: "providerUpdateFailed", failure: { type: "cancelled" }, version: "2.0.0",
+      probe: { provider: "pi", path: "/pi", installed: true, models: [], agent_presets: [] },
+    } } });
+    expect(await result).toMatchObject({ failure: { type: "cancelled" }, version: "2.0.0" });
+    progress(requestId, "installing");
+    expect(stages).toEqual([requestId + ":installingNpm", requestId + ":verifying"]);
+    client.disconnect();
+  });
+
+  test("reserves extra time for commit generation and client updates", () => {
+    expect(defaultRequestTimeoutMs({
+      type: "updateProviderClient", provider: "pi", expectedPath: "/pi",
+    })).toBe(300_000);
     expect(defaultRequestTimeoutMs({ type: "workspace", operation: {
       type: "generateCommitMessage", cwd: "/repo", include_unstaged: false,
       invocation: { provider: "codex", binary: "codex", model: null, reasoning_effort: null },

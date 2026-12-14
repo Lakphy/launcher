@@ -34,6 +34,13 @@ use super::*;
 const AUTOCOMPLETE_CONTEXT: &str = "ComposerAutocomplete > TextInput";
 const AUTOCOMPLETE_LOADING_CONTEXT: &str = "ComposerAutocompleteLoading > TextInput";
 
+/// Prefetch for a mention anywhere in the draft. Moving the caret into an
+/// earlier token need not produce another edit, and email addresses are common.
+fn has_file_mention(text: &str) -> bool {
+    text.match_indices('@')
+        .any(|(index, _)| index == 0 || text[..index].ends_with(char::is_whitespace))
+}
+
 /// Bind the popup's keys. Must run after [`crate::input::init`]: `enter` and
 /// the arrows tie with the field's own bindings at the `ComposerInput` depth,
 /// and the tie goes to whichever was registered last.
@@ -214,6 +221,35 @@ impl Launcher {
             }
         }
 
+        // Slash commands also participate in submission. The file index is
+        // only for suggestions, so an invalidation with no @ in the draft
+        // needn't rescan or transfer up to 50,000 paths on every turn.
+        if self.mention_files.peek(&project_path).is_none()
+            && !self.mention_files.is_loading(&project_path)
+            && !has_file_mention(self.composer.read(cx).content(cx))
+        {
+            if self.mention_file_index_path.take().is_some() {
+                self.mention_file_index = Arc::new(Vec::new());
+                self.mention_file_index_generation =
+                    self.mention_file_index_generation.wrapping_add(1);
+            }
+            self.mention_file_index_loading = false;
+            return;
+        }
+        self.refresh_mention_files(project_path, cx);
+    }
+
+    pub(super) fn prepare_file_mentions(&mut self, cx: &mut Context<Self>) {
+        if self.mention_file_index_path.is_none()
+            && !self.mention_file_index_loading
+            && has_file_mention(self.composer.read(cx).content(cx))
+            && let Some(path) = self.selected_workspace_path().map(Path::to_owned)
+        {
+            self.refresh_mention_files(path, cx);
+        }
+    }
+
+    fn refresh_mention_files(&mut self, project_path: PathBuf, cx: &mut Context<Self>) {
         match self.mention_files.read(&project_path) {
             Query::Ready(files) => {
                 if !Arc::ptr_eq(&self.mention_file_index, &files) {
@@ -256,27 +292,35 @@ impl Launcher {
                                 Ok(launcher_client::WorkspaceResult::ProjectFiles { entries }) => {
                                     Ok(entries)
                                 }
-                                Ok(_) => Err("unexpected daemon response for project files".to_owned()),
+                                Ok(_) => {
+                                    Err("unexpected daemon response for project files".to_owned())
+                                }
                                 Err(error) => Err(error.to_string()),
                             }
                         })
                         .await;
                     launcher
-                        .update(cx, |launcher, cx| {
-                            match result {
-                                Ok(files) => {
-                                    if launcher.mention_files.fulfill(token, files) {
-                                        launcher.refresh_composer_sources(cx);
-                                        cx.notify();
-                                    }
+                        .update(cx, |launcher, cx| match result {
+                            Ok(files) => {
+                                if launcher.mention_files.fulfill(token, files)
+                                    && launcher.selected_workspace_path()
+                                        == Some(project_path.as_path())
+                                {
+                                    launcher.refresh_mention_files(project_path, cx);
+                                    cx.notify();
                                 }
-                                Err(error) => {
-                                    let mut event = launcher_diagnostics::Event::new(
-                                        "autocomplete.list_files_failed",
-                                    );
-                                    event.describe(&error);
-                                    event.emit();
-                                    launcher.mention_files.abandon(token);
+                            }
+                            Err(error) => {
+                                let mut event = launcher_diagnostics::Event::new(
+                                    "autocomplete.list_files_failed",
+                                );
+                                event.describe(&error);
+                                event.emit();
+                                launcher.mention_files.abandon(token);
+                                if launcher.selected_workspace_path()
+                                    == Some(project_path.as_path())
+                                    && !launcher.mention_files.is_loading(&project_path)
+                                {
                                     launcher.mention_file_index_loading = false;
                                     cx.notify();
                                 }
@@ -289,7 +333,7 @@ impl Launcher {
         }
     }
 
-    /// Invalidate and re-request both indexes for the selected workspace.
+    /// Invalidate both indexes and re-request those the current draft needs.
     pub(super) fn invalidate_composer_sources(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self
             .selected_workspace_path()
@@ -456,7 +500,10 @@ impl Launcher {
             TriggerKind::Command => self.slash_command_index_loading,
             TriggerKind::File => self.mention_file_index_loading,
         };
-        if rows.is_empty() && !loading {
+        let at_limit = trigger.kind == TriggerKind::File
+            && !loading
+            && self.mention_file_index.len() >= FILE_INDEX_CAP;
+        if rows.is_empty() && !loading && !at_limit {
             return None;
         }
         // The probe records during paint, so the first frame a composer ever
@@ -476,7 +523,7 @@ impl Launcher {
             .overflow_y_scroll()
             .track_scroll(&self.composer_autocomplete.scroll)
             .p(px(4.0));
-        if rows.is_empty() {
+        if rows.is_empty() && loading {
             list = list.child(
                 div()
                     .h(px(30.0))
@@ -520,7 +567,21 @@ impl Launcher {
                             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                 this.dismiss_autocomplete(cx);
                             }))
-                            .child(list),
+                            .when(!rows.is_empty() || loading, |popup| popup.child(list))
+                            .when(at_limit, |popup| {
+                                popup.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .text_size(tokens::font::subhead())
+                                        .text_color(theme.text_secondary)
+                                        .child(tr!(
+                                            "composer.file_index_limit",
+                                            count = FILE_INDEX_CAP
+                                        )),
+                                )
+                            }),
                     ),
             )
             .with_priority(1)
@@ -698,6 +759,21 @@ pub(super) fn composer_card_bounds_probe(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_mention_tokens_need_a_file_scan() {
+        for draft in ["", "explain this", "/help", "email me@example.com"] {
+            assert!(!super::has_file_mention(draft));
+        }
+        for draft in [
+            "@",
+            "see @src/lib.rs later",
+            "文档\n@中文",
+            "a\u{3000}@file",
+        ] {
+            assert!(super::has_file_mention(draft));
+        }
+    }
+
     /// The popup renders on every keystroke frame; discovery walks the
     /// filesystem and forks subprocesses. The two must never meet: everything
     /// the render path shows comes from the prefetched indexes.

@@ -533,6 +533,12 @@ models.restart_changed: "重启期间会话设置已更改，请重试。"
 models.restart_failed: "重启 %{provider} 失败。%{error}"
 models.update_client: "更新客户端"
 models.updating_client: "正在更新…"
+models.verifying_client: "正在核对版本…"
+models.cancelling_update: "正在取消…"
+models.cancel_npm_install: "取消 npm 安装"
+models.cancel_install: "取消安装"
+models.update_cancelled: "已取消 %{provider} 更新。当前版本为 %{version}。"
+models.update_timeout: "%{provider} 安装超时。当前版本为 %{version}。"
 models.refresh: "刷新模型"
 models.refreshing: "正在刷新…"
 models.version_unknown: "版本未知"
@@ -659,6 +665,7 @@ composer.steer_current: 引导当前回合
 composer.starting_agent: 正在启动智能体…
 composer.suggestions: 输入建议
 composer.loading_suggestions: 正在加载建议…
+composer.file_index_limit: "索引已达到 %{count} 条路径的上限，部分文件可能不会出现在建议中。"
 composer.remove_attachment: 移除 %{name}
 composer.queued_message_actions: 后续消息操作
 branches.detached_head: 游离 HEAD
@@ -674,6 +681,8 @@ branches.checked_out_elsewhere: 已在另一个工作树中检出
 workspace.work_in: 工作位置
 workspace.local: 本地
 workspace.new_worktree: 新建工作树
+workspace.no_rollback: 未检测到 Git 工作区，Launcher 无法回滚本轮文件改动。发送前请将重要文件备份到此目录之外。
+workspace.rollback_retry: 消息尚未发送。请先备份重要文件，再次发送即可在无法回滚的情况下继续。
 workspace.workspace: 工作区
 workspace.worktree: 工作树
 terminal.starting: 正在启动终端…
@@ -1025,6 +1034,9 @@ transcript.worked: 已完成
 transcript.worked_for: 用时 %{duration}
 transcript.you_stopped_after: 你在工作 %{duration} 后停止了
 transcript.working_for: 工作中 · %{duration}
+transcript.waiting_response: 等待模型回复
+transcript.waiting_tool: 等待工具返回结果
+transcript.waiting_input: 等待你的操作
 transcript.thinking: 正在思考
 transcript.thought_for: 思考用时 %{duration}
 transcript.changed_file: 更改了 %{count} 个文件

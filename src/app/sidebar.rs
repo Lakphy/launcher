@@ -1764,7 +1764,7 @@ impl Launcher {
                     .line_height(tokens::font::body_line())
                     .child(title)
                     .when(working, |element| {
-                        element.child(motion::spin_slow(icon(
+                        element.child(motion::spin_task(icon(
                             "icons/loader-circle.svg",
                             12.0,
                             status_color(&theme, session.status),

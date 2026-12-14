@@ -24,10 +24,12 @@ use launcher_transport::{Connection, Event};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 // Commit-message generation allows up to 90 s for the Git snapshot and
-// 180 s for the provider. Keep every other request on the shorter deadline.
+// 180 s for the provider. A client update needs room for the background
+// queue, shell discovery, a 95 s installer and a final 8 s version probe.
 fn request_timeout(command: &Command) -> Duration {
     match command {
-        Command::Workspace {
+        Command::UpdateProviderClient { .. }
+        | Command::Workspace {
             operation: launcher_protocol::WorkspaceOperation::GenerateCommitMessage { .. },
         } => Duration::from_secs(300),
         _ => REQUEST_TIMEOUT,
@@ -58,7 +60,10 @@ impl ReplySink {
     }
 }
 
+type UpdateProgress = smol::channel::Sender<(Uuid, launcher_protocol::ProviderUpdateStage)>;
+
 struct PendingResponse {
+    progress: Option<UpdateProgress>,
     sender: ReplySink,
     parts: Vec<String>,
     bytes: usize,
@@ -714,9 +719,27 @@ impl DaemonClient {
                 client.interrupt_transfer();
                 bail!("launcher-daemon disconnected during attachment transfer");
             }
-            return client.request_on_socket(session_id, runtime_id, command);
+            return client.request_on_socket(session_id, runtime_id, command, None);
         }
-        self.request_on_socket(session_id, runtime_id, command)
+        self.request_on_socket(session_id, runtime_id, command, None)
+    }
+
+    pub fn update_provider_client(
+        &self,
+        provider: ProviderKind,
+        expected_path: std::path::PathBuf,
+        progress: UpdateProgress,
+    ) -> anyhow::Result<ResponsePayload> {
+        self.request_on_socket(
+            Uuid::nil(),
+            Uuid::nil(),
+            Command::UpdateProviderClient {
+                provider,
+                expected_path,
+                report_progress: Some(true),
+            },
+            Some(progress),
+        )
     }
 
     fn interrupt_transfer(&self) {
@@ -730,6 +753,7 @@ impl DaemonClient {
         session_id: Uuid,
         runtime_id: Uuid,
         command: Command,
+        progress: Option<UpdateProgress>,
     ) -> anyhow::Result<ResponsePayload> {
         if self.inner.disconnected.load(Ordering::Acquire) {
             bail!("launcher-daemon is disconnected");
@@ -746,6 +770,7 @@ impl DaemonClient {
         pending.insert(
             request_id,
             PendingResponse {
+                progress,
                 sender: ReplySink::Request(response),
                 parts: Vec::new(),
                 bytes: 0,
@@ -801,6 +826,7 @@ impl DaemonClient {
             pending.insert(
                 request_id,
                 PendingResponse {
+                    progress: None,
                     sender: ReplySink::Control(tx),
                     parts: Vec::new(),
                     bytes: 0,
@@ -1140,6 +1166,16 @@ fn run_client(
                     } => {
                         receive_chunk(&inner, request_id, index, last, data);
                     }
+                    ServerMessage::ProviderUpdateProgress { request_id, stage } => {
+                        if let Some(tx) = inner
+                            .pending
+                            .lock()
+                            .get(&request_id)
+                            .and_then(|p| p.progress.as_ref())
+                        {
+                            let _ = tx.try_send((request_id, stage));
+                        }
+                    }
                     ServerMessage::Response {
                         request_id,
                         outcome,
@@ -1373,7 +1409,7 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    fn only_commit_generation_waits_for_the_provider_budget() {
+    fn updates_and_commit_generation_allow_for_the_provider_budget() {
         let generate = Command::Workspace {
             operation: launcher_protocol::WorkspaceOperation::GenerateCommitMessage {
                 cwd: "/project".into(),
@@ -1388,6 +1424,14 @@ mod tests {
             },
         };
         assert_eq!(request_timeout(&generate), Duration::from_secs(300));
+        assert_eq!(
+            request_timeout(&Command::UpdateProviderClient {
+                provider: ProviderKind::Pi,
+                expected_path: "/bin/pi".into(),
+                report_progress: Some(true),
+            }),
+            Duration::from_secs(300)
+        );
         assert_eq!(request_timeout(&Command::GetSettings), REQUEST_TIMEOUT);
     }
 
@@ -1662,6 +1706,7 @@ mod tests {
             inner.pending.lock().insert(
                 id,
                 PendingResponse {
+                    progress: None,
                     sender: ReplySink::Request(sender.clone()),
                     parts: Vec::new(),
                     bytes: 0,

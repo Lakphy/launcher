@@ -195,16 +195,19 @@ impl<K: Clone + Eq + Hash, V> QueryCache<K, V> {
     }
 
     fn evict_over_capacity(&mut self) {
-        while self.entries.len() > self.capacity {
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(_, cached)| matches!(cached.slot, Slot::Ready(_)))
-                .min_by_key(|(_, cached)| cached.last_used)
-                .map(|(key, _)| key.clone());
-            // Only in-flight entries are left; evicting one would strand its
-            // token, so let the cache run over until they resolve.
-            let Some(victim) = victim else { break };
+        if self.entries.len() <= self.capacity {
+            return;
+        }
+        // Only one value becomes ready per fulfillment. Pending entries
+        // must not force that newly arrived value out of an otherwise empty cache.
+        let ready = self
+            .entries
+            .iter()
+            .filter(|(_, cached)| matches!(cached.slot, Slot::Ready(_)));
+        if ready.clone().count() > self.capacity
+            && let Some((key, _)) = ready.min_by_key(|(_, cached)| cached.last_used)
+        {
+            let victim = key.clone();
             self.entries.remove(&victim);
         }
     }
@@ -325,9 +328,12 @@ mod tests {
         };
         cache.fulfill(quick, "done".into());
 
-        // Over capacity, but evicting the in-flight key would strand its token.
+        // A pending request does not consume a resolved value's capacity.
+        // An immediate re-read by the index loader must not trigger a new scan.
+        assert_eq!(*cache.peek(&"quick").unwrap(), "done");
         assert!(matches!(cache.read(&"slow"), Query::Pending));
         assert!(cache.fulfill(pending, "arrived".into()));
         assert_eq!(*cache.peek(&"slow").unwrap(), "arrived");
+        assert_eq!(cache.len(), 1);
     }
 }

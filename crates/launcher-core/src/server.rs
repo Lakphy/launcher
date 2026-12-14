@@ -160,6 +160,24 @@ impl QueueObservations {
 }
 
 impl EventSink {
+    pub(crate) fn update_progress(
+        &self,
+        request_id: Uuid,
+        stage: launcher_protocol::ProviderUpdateStage,
+    ) {
+        // Never broadcast transient request state to older clients or journal
+        // it in the chat stream.
+        let Some(id) = self.subscriber_id else { return };
+        let message = ServerMessage::ProviderUpdateProgress { request_id, stage };
+        if let Some(outgoing) = self.hub.state.lock().subscribers.get(&id) {
+            outgoing.enqueue(
+                serde_json::to_string(&message)
+                    .expect("provider update progress")
+                    .into(),
+            );
+        }
+    }
+
     pub(crate) fn observed_queue(&self, session: Uuid) -> Vec<Uuid> {
         self.observed
             .upgrade()
@@ -1478,6 +1496,9 @@ fn handle_request(
         let operation = request.command.operation_name();
         let provider = match &request.command {
             Command::ProbeProvider { provider, .. }
+            | Command::UpdateProviderClient { provider, .. }
+            | Command::CancelProviderUpdate { provider, .. }
+            | Command::RefreshProviderModels { provider, .. }
             | Command::InspectProvider { provider, .. }
             | Command::ReadProviderSkill { provider, .. }
             | Command::UpsertProviderSkill { provider, .. }
@@ -1534,9 +1555,20 @@ fn handle_request(
         }
         let elapsed = started.elapsed();
         launcher_diagnostics::request_handled();
-        if result.is_err() || starts_runtime || user_action || elapsed >= Duration::from_millis(250)
-        {
-            let name = if result.is_err() {
+        let update_failure = match &result {
+            Ok(ResponsePayload::ProviderUpdateFailed { failure, .. }) => {
+                use launcher_protocol::ProviderUpdateFailure::*;
+                Some(match failure {
+                    TimedOut => "timeout",
+                    Cancelled => "cancelled",
+                    Failed { .. } => "installer_failed",
+                })
+            }
+            _ => None,
+        };
+        let failed = result.is_err() || update_failure.is_some();
+        if failed || starts_runtime || user_action || elapsed >= Duration::from_millis(250) {
+            let name = if failed {
                 "rpc.failed"
             } else if starts_runtime {
                 "rpc.runtime_started"
@@ -1547,6 +1579,7 @@ fn handle_request(
             };
             let mut event = launcher_diagnostics::Event::scoped(name, session_id, runtime_id);
             event.provider = provider;
+            event.cause = update_failure;
             event.turn = turn;
             event.operation = Some(operation);
             event.request = (!notification).then_some(request_id);
@@ -2227,6 +2260,82 @@ mod tests {
 
         source.shutdown();
         server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_is_request_scoped_and_progress_is_private_to_the_updater() {
+        use launcher_protocol::{ProviderUpdateFailure, ProviderUpdateStage::*};
+        let root = std::env::temp_dir().join(format!("launcher-cancel-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let binary = root.join("test-client");
+        crate::provider_maintenance::link_update_fixture(&binary);
+        std::fs::write(binary.with_extension("wait"), "").unwrap();
+        let provider = ProviderKind::Pi;
+        let store = DaemonSettingsStore::open(root.join("settings.json")).unwrap();
+        let mut settings = store.get();
+        settings
+            .provider_binary_overrides
+            .insert(provider, binary.to_str().unwrap().into());
+        store.replace(settings).unwrap();
+        let backend = LauncherBackend::new(store, StateStore::daemon(root.join("app.db"))).unwrap();
+        let hub = Arc::new(Hub::default());
+        let (source, progress) = test_outbox();
+        let (observer, other) = test_outbox();
+        let (id, _) = hub.subscribe(&[], source);
+        hub.subscribe(&[], observer);
+        let submit = |request_id, command| {
+            let mut sink = hub.event_sink(Uuid::nil(), Uuid::nil());
+            sink.subscriber_id = Some(id);
+            backend.handle(
+                Request {
+                    request_id,
+                    session_id: Uuid::nil(),
+                    runtime_id: Uuid::nil(),
+                    command,
+                },
+                sink,
+            )
+        };
+        let request = Uuid::new_v4();
+        let command = Command::UpdateProviderClient {
+            provider,
+            expected_path: binary.clone(),
+            report_progress: Some(true),
+        };
+        std::thread::scope(|scope| {
+            let install = scope.spawn(|| submit(request, command.clone()));
+            assert!(
+                matches!(progress.recv_timeout(Duration::from_secs(30)).unwrap(),
+                ServerMessage::ProviderUpdateProgress { request_id, stage: Installing } if request_id == request)
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            while !binary.with_extension("started").exists() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(submit(Uuid::new_v4(), command.clone()).is_err());
+            submit(
+                Uuid::new_v4(),
+                Command::CancelProviderUpdate {
+                    provider,
+                    update_request_id: request,
+                },
+            )
+            .unwrap();
+            assert!(
+                matches!(progress.recv_timeout(Duration::from_secs(3)).unwrap(),
+                ServerMessage::ProviderUpdateProgress { request_id, stage: Verifying } if request_id == request)
+            );
+            assert!(matches!(install.join().unwrap().unwrap(),
+                ResponsePayload::ProviderUpdateFailed {
+                    failure: ProviderUpdateFailure::Cancelled, version: Some(v), ..
+                } if v == "1.2.3"));
+        });
+        assert!(other.try_recv().is_err());
+        assert!(progress.try_recv().is_err());
+        drop(backend);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -3896,6 +4005,10 @@ mod tests {
         assert!(dispatch(Uuid::nil(), probe(), 8 * 1024 * 1024).is_err());
         for command in [
             Command::GetSettings,
+            Command::CancelProviderUpdate {
+                provider: ProviderKind::Codex,
+                update_request_id: Uuid::new_v4(),
+            },
             Command::HydrateSession {
                 session_id: Uuid::new_v4(),
             },

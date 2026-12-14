@@ -1088,6 +1088,18 @@ models.update_client:
   en: "Update client"
 models.updating_client:
   en: "Updating…"
+models.verifying_client:
+  en: "Checking version…"
+models.cancelling_update:
+  en: "Cancelling…"
+models.cancel_npm_install:
+  en: "Cancel npm install"
+models.cancel_install:
+  en: "Cancel install"
+models.update_cancelled:
+  en: "%{provider} update cancelled. Detected version is %{version}."
+models.update_timeout:
+  en: "%{provider} installer timed out. Detected version is %{version}."
 models.refresh:
   en: "Refresh models"
 models.refreshing:
@@ -1346,6 +1358,8 @@ composer.suggestions:
   en: Composer suggestions
 composer.loading_suggestions:
   en: Loading suggestions…
+composer.file_index_limit:
+  en: "Suggestions cover up to %{count} paths. Other files may be missing."
 composer.remove_attachment:
   en: Remove %{name}
 
@@ -1376,6 +1390,10 @@ workspace.local:
   en: Local
 workspace.new_worktree:
   en: New worktree
+workspace.no_rollback:
+  en: No Git working tree found. Launcher can’t undo file changes here. Copy important files outside this folder before sending.
+workspace.rollback_retry:
+  en: Message not sent. Back up any files you need, then send again to continue without rollback.
 workspace.workspace:
   en: workspace
 workspace.worktree:
@@ -2100,6 +2118,12 @@ transcript.you_stopped_after:
   en: You stopped after %{duration}
 transcript.working_for:
   en: Working for %{duration}
+transcript.waiting_response:
+  en: Waiting for a response
+transcript.waiting_tool:
+  en: Waiting for a tool result
+transcript.waiting_input:
+  en: Waiting for your input
 transcript.thinking:
   en: Thinking
 transcript.thought_for:

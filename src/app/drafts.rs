@@ -1,4 +1,5 @@
 use super::*;
+use crate::persistence::{ComposerDraft, ComposerDraftAttachment, ComposerDraftKey};
 
 const COMPOSER_DRAFT_SAVE_DELAY: Duration = Duration::from_millis(250);
 
@@ -54,6 +55,43 @@ impl From<MessageAttachment> for ComposerAttachment {
             blob_reference: attachment.blob_reference,
         }
     }
+}
+
+fn restore_paused_draft(
+    drafts: &mut ComposerDrafts,
+    session_id: Uuid,
+    destination: ComposerDraftKey,
+    mut submitted: ComposerDraft,
+    editor: Option<(Uuid, ComposerDraft)>,
+) {
+    let pending = ComposerDraftKey::Session(session_id);
+    // While the first turn was pending, edits on that task belonged to the
+    // session. A second new task in the same project uses the shared blank
+    // draft. In either case the live editor supersedes its debounced copy.
+    if let Some((owner, current)) = editor {
+        drafts.set(
+            if owner == session_id {
+                pending
+            } else {
+                destination
+            },
+            current,
+        );
+    }
+    let keys = std::iter::once(pending).chain((pending != destination).then_some(destination));
+    for key in keys {
+        if let Some(later) = drafts.get(key) {
+            if !submitted.text.is_empty() && !later.text.is_empty() {
+                submitted.text.push_str("\n\n");
+            }
+            submitted.text.push_str(&later.text);
+            submitted.attachments.extend_from_slice(&later.attachments);
+        }
+    }
+    if pending != destination {
+        drafts.remove(pending);
+    }
+    drafts.set(destination, submitted);
 }
 
 impl Launcher {
@@ -169,6 +207,47 @@ impl Launcher {
         cx.notify();
     }
 
+    /// A preflight warning can arrive after typing resumed or the user
+    /// selected another task. Restore to the original draft, not the new UI.
+    pub(super) fn restore_paused_submission(
+        &mut self,
+        session_id: Uuid,
+        submission: ComposerSubmission,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.state.sessions.iter().find(|s| s.id == session_id) else {
+            return;
+        };
+        // Unwinding a first turn changes its key back to the project draft.
+        let key = ComposerDraftKey::for_session(session);
+        let editing = self.selected_composer_draft_key() == Some(key);
+        let editor = self
+            .state
+            .selected_session
+            .filter(|_| editing)
+            .map(|owner| (owner, self.current_composer_draft(cx)));
+        let submitted = ComposerDraft {
+            text: submission.display_content.unwrap_or(submission.prompt),
+            attachments: submission
+                .attachments
+                .into_iter()
+                .map(ComposerAttachment::from)
+                .map(|item| ComposerDraftAttachment::from(&item))
+                .collect(),
+        };
+        restore_paused_draft(
+            &mut self.composer_drafts,
+            session_id,
+            key,
+            submitted,
+            editor,
+        );
+        if editing {
+            self.restore_selected_composer_draft(cx);
+        }
+        self.schedule_composer_draft_save(cx);
+    }
+
     /// Debounce disk traffic while keeping serialization and filesystem I/O on
     /// the background executor. Generation checks also make detached timers
     /// and out-of-order writes harmless.
@@ -207,5 +286,69 @@ impl Launcher {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod paused_draft_tests {
+    use super::*;
+
+    fn draft(text: &str) -> ComposerDraft {
+        ComposerDraft {
+            text: text.into(),
+            attachments: vec![ComposerDraftAttachment {
+                path: text.into(),
+                mention: text.into(),
+                name: text.into(),
+                is_dir: false,
+                is_image: false,
+                blob_reference: Some(text.into()),
+            }],
+        }
+    }
+
+    #[test]
+    fn paused_first_turn_keeps_the_follow_up_and_another_new_task_in_the_same_project() {
+        let mut drafts = ComposerDrafts::default();
+        let original = Uuid::new_v4();
+        let pending = ComposerDraftKey::Session(original);
+        let blank = ComposerDraftKey::NewSession(Uuid::new_v4());
+        drafts.set(pending, draft("follow-up"));
+        drafts.set(blank, draft("old copy"));
+        restore_paused_draft(
+            &mut drafts,
+            original,
+            blank,
+            draft("unsent"),
+            Some((Uuid::new_v4(), draft("new task"))),
+        );
+        assert!(drafts.get(pending).is_none());
+        let restored = drafts.get(blank).unwrap();
+        assert_eq!(restored.text, "unsent\n\nfollow-up\n\nnew task");
+        assert_eq!(
+            restored
+                .attachments
+                .iter()
+                .filter_map(|item| item.blob_reference.as_deref())
+                .collect::<Vec<_>>(),
+            ["unsent", "follow-up", "new task"],
+        );
+    }
+
+    #[test]
+    fn paused_existing_task_reads_the_current_editor_only_once() {
+        let mut drafts = ComposerDrafts::default();
+        let original = Uuid::new_v4();
+        let key = ComposerDraftKey::Session(original);
+        drafts.set(key, draft("old copy"));
+        restore_paused_draft(
+            &mut drafts,
+            original,
+            key,
+            draft("unsent"),
+            Some((original, draft("new"))),
+        );
+        assert_eq!(drafts.get(key).unwrap().text, "unsent\n\nnew");
+        assert_eq!(drafts.get(key).unwrap().attachments.len(), 2);
     }
 }

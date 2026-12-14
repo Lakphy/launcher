@@ -1637,6 +1637,12 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let pending = self.provider_actions.get(&kind) == Some(&action);
+        let update = self
+            .provider_update_progress
+            .get(&kind)
+            .copied()
+            .filter(|_| action == ProviderAction::UpdateClient);
+        let cancel = update.is_some_and(ProviderUpdateProgress::can_cancel);
         let (id, glyph, label, shortcut) = match action {
             ProviderAction::Restart => (
                 "model-picker-restart-provider",
@@ -1654,8 +1660,14 @@ impl Launcher {
             ),
             ProviderAction::UpdateClient => (
                 "model-picker-update-client",
-                "icons/download.svg",
-                if pending {
+                if cancel {
+                    "icons/x.svg"
+                } else {
+                    "icons/download.svg"
+                },
+                if let Some(update) = update {
+                    update.label()
+                } else if pending {
                     tr!("models.updating_client")
                 } else {
                     tr!("models.update_client")
@@ -1681,17 +1693,25 @@ impl Launcher {
                 },
             ),
         };
-        let disabled = !self.provider_action_available(kind, action);
+        let disabled = !cancel && !self.provider_action_available(kind, action);
         let focus = self.transcript_control_focus(id, cx);
         button(id, ButtonVariant::Ghost, ButtonSize::Sm, disabled, theme)
             .track_focus(&focus)
             .tab_stop(!disabled)
-            .tooltip(Tooltip::text(format!("{label} ({shortcut})")))
+            .tooltip(Tooltip::text(if update.is_some() {
+                label.clone()
+            } else {
+                format!("{label} ({shortcut})")
+            }))
             .child(icon(glyph, 12.0, theme.text_secondary))
             .child(label)
             .when(!disabled, |button| {
                 button.on_activation(cx, move |this, _, cx| {
-                    this.run_provider_action(kind, action, cx);
+                    if cancel {
+                        this.cancel_provider_update(kind, cx);
+                    } else {
+                        this.run_provider_action(kind, action, cx);
+                    }
                 })
             })
     }
@@ -3418,6 +3438,20 @@ impl Launcher {
         )
     }
 
+    /// Only a resolved negative answer from this exact workspace counts.
+    /// In particular, a loading branch picker is not evidence of missing Git.
+    pub(super) fn show_rollback_notice(&self) -> bool {
+        let Some(project) = self.selected_project() else {
+            return false;
+        };
+        let path = match self.selected_session().map(|s| &s.workspace) {
+            Some(SessionWorkspace::Local) if !project.is_projectless() => &project.path,
+            Some(SessionWorkspace::Worktree { path, .. }) => path,
+            _ => return false,
+        };
+        matches!(self.branch_snapshots.peek(path).as_deref(), Some(Ok(None)))
+    }
+
     pub(super) fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
         let session = self.selected_session();
@@ -3523,6 +3557,30 @@ impl Launcher {
                         }))
                 })
                 .children(autocomplete)
+                .when(self.show_rollback_notice(), |card| {
+                    card.child(
+                        div()
+                            .px(px(14.0))
+                            .pb(tokens::space::sm())
+                            .flex()
+                            .items_center()
+                            .gap(tokens::space::sm())
+                            .child(icon(
+                                "icons/alert.svg",
+                                tokens::size::ICON_MD,
+                                theme.warning,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(tokens::font::subhead())
+                                    .line_height(tokens::font::subhead_line())
+                                    .text_color(theme.text_secondary)
+                                    .child(tr!("workspace.no_rollback")),
+                            ),
+                    )
+                })
                 .when(!self.composer_attachments.is_empty(), |card| {
                     card.child(self.render_composer_attachments(cx))
                 })

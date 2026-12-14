@@ -3,12 +3,51 @@ import type {
   ComposerDraftChange,
   ComposerDrafts,
   ComposerDraftTarget,
+  MessageAttachment,
 } from '@launcher/client'
+
+export class MissingRollbackNotice extends Error {}
+
+export type DraftInput = { text: string; attachments: MessageAttachment[] }
+
+/** The first optimistic turn briefly moves edits from a project's blank
+ * draft to a session key. Restore both slots in chronological order. */
+export function restorePausedDraft(
+  latest: Record<string, DraftInput>,
+  target: ComposerDraftTarget,
+  sessionId: string,
+  submitted: DraftInput,
+): DraftInput {
+  const pending = target.type === 'newSession'
+    ? latest[composerDraftId({ type: 'session', sessionId })]
+    : undefined
+  const drafts = [submitted, pending, latest[composerDraftId(target)]]
+  return {
+    text: drafts.map((draft) => draft?.text).filter(Boolean).join('\n\n'),
+    attachments: drafts.flatMap((draft) => draft?.attachments ?? []),
+  }
+}
 
 export function composerDraftId(target: ComposerDraftTarget): string {
   return target.type === 'newSession'
     ? `new:${target.projectId}`
     : `session:${target.sessionId}`
+}
+
+// A slow clear may still be in flight when the original text is restored.
+// Compare against the cache after that write, or deduplication can drop the
+// restore and the clear can become the final persisted state.
+export function queueDraftWrite(
+  writes: Map<string, Promise<void>>,
+  key: string,
+  save: () => Promise<void>,
+) {
+  const previous = writes.get(key) ?? Promise.resolve()
+  const write = previous.then(save).catch(() => {})
+  writes.set(key, write)
+  return write.then(() => {
+    if (writes.get(key) === write) writes.delete(key)
+  })
 }
 
 export function composerDraftFor(

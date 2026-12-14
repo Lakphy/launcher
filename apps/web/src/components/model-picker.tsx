@@ -7,8 +7,8 @@ import { Virtuoso } from 'react-virtuoso'
 import {
   daemonKeys,
   refreshProviderModels,
-  updateProviderClient,
 } from '@/lib/daemon-api'
+import { useProviderUpdate } from '@/hooks/use-provider-update'
 import { useDaemon } from '@/lib/daemon-context'
 import { useRuntime } from '@/lib/runtime-context'
 import {
@@ -202,7 +202,6 @@ export function ModelPicker({
   const [highlightedIdx, setHighlightedIdx] = useState<number | null>(null)
   const favorites = useFavoriteModels()
   const [refreshing, setRefreshing] = useState(false)
-  const [updating, setUpdating] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
 
   const handleOpenChange = (nextOpen: boolean) => {
@@ -291,6 +290,8 @@ export function ModelPicker({
 
   const activeProvider: ProviderKind = tab === 'favorites' ? provider : tab
   const activeProbe = probes[activeProvider]
+  const update = useProviderUpdate(activeProvider, activeProbe, settings?.provider_binary_overrides?.[activeProvider] ?? null)
+  const updating = update.busy
   const restarting = restartingProviders.has(activeProvider)
   const currentModelLabel = useMemo(() => {
     const probe = probes[provider]
@@ -327,31 +328,6 @@ export function ModelPicker({
       toast.error(cause instanceof Error ? cause.message : String(cause))
     } finally {
       setRefreshing(false)
-    }
-  }
-
-  async function handleUpdateCli() {
-    if (!client || !config || !activeProbe?.path || updating) return
-    setUpdating(true)
-    try {
-      const fresh = await updateProviderClient(client, activeProvider, activeProbe.path)
-      const binaryOverride = settings?.provider_binary_overrides?.[activeProvider] ?? null
-      queryClient.setQueryData(
-        daemonKeys.provider(config.address, activeProvider, binaryOverride),
-        fresh,
-      )
-      writeProviderProbeCache(
-        browserProviderProbeStorage(),
-        config.address,
-        activeProvider,
-        binaryOverride,
-        fresh,
-      )
-      toast.success(t('providers.updated'))
-    } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setUpdating(false)
     }
   }
 
@@ -554,15 +530,15 @@ export function ModelPicker({
               {t(restarting ? 'models.restarting' : 'models.restart')}
             </Button>
           ) : null}
-          {activeProbe?.path ? (
+          {activeProbe?.path || updating ? (
             <Button
               variant="ghost"
               size="sm"
-              disabled={updating || refreshing || restarting}
-              onClick={() => void handleUpdateCli()}
+              disabled={!update.canCancel && (updating || refreshing || restarting)}
+              onClick={() => void update.activate()}
             >
-              {updating ? <LauncherIcon name="loaderCircle" size="xs" spin /> : null}
-              <span>{t('providers.update_cli')}</span>
+              {updating && !update.canCancel ? <LauncherIcon name="loaderCircle" size="xs" spin /> : null}
+              <span>{update.label}</span>
             </Button>
           ) : null}
         </div>

@@ -31,10 +31,10 @@ import {
   refreshProviderModels,
   setProviderMcpEnabled,
   updateDaemonSettings,
-  updateProviderClient,
   upsertProviderMcp,
   upsertProviderSkill,
 } from '@/lib/daemon-api'
+import { useProviderUpdate } from '@/hooks/use-provider-update'
 import { useDaemon } from '@/lib/daemon-context'
 import { useRuntime } from '@/lib/runtime-context'
 import { useI18n } from '@/lib/i18n'
@@ -520,7 +520,6 @@ export function ProviderSettingsPage({
 
   const [actionPending, setBusyAction] = useState(false)
   const restarting = restartingProviders.has(provider)
-  const busyAction = actionPending || restarting
   const [searchFilter, setSearchFilter] = useState('')
   const [confirmDeleteSkill, setConfirmDeleteSkill] = useState<string | null>(null)
   const [confirmDeleteMcp, setConfirmDeleteMcp] = useState<string | null>(null)
@@ -570,6 +569,8 @@ export function ProviderSettingsPage({
   const probeQuery = useProviderProbe(provider)
   const snapshot = inspectQuery.data
   const probe = probeQuery.data
+  const update = useProviderUpdate(provider, probe, savedBinary || null, () => void inspectQuery.refetch())
+  const busyAction = actionPending || restarting || update.busy
   const installed = probe?.installed === true
   const enabled = installed && !(settings?.disabled_providers ?? []).includes(provider)
   const isDirtyBinary = binaryDraft.trim() !== savedBinary.trim()
@@ -702,29 +703,6 @@ export function ProviderSettingsPage({
         fresh,
       )
       toast.success(t('providers.models_refreshed'))
-    } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setBusyAction(false)
-    }
-  }
-
-  async function handleUpdateCli() {
-    if (!client || !config || !probe?.path) return
-    setBusyAction(true)
-    try {
-      const override = settings?.provider_binary_overrides?.[provider] ?? null
-      const fresh = await updateProviderClient(client, provider, probe.path)
-      queryClient.setQueryData(daemonKeys.provider(config.address, provider, override), fresh)
-      writeProviderProbeCache(
-        browserProviderProbeStorage(),
-        config.address,
-        provider,
-        override,
-        fresh,
-      )
-      await inspectQuery.refetch()
-      toast.success(t('providers.updated'))
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -1084,14 +1062,14 @@ export function ProviderSettingsPage({
                           {t(restarting ? 'models.restarting' : 'models.restart')}
                         </Button>
                       ) : null}
-                      {probe?.path ? (
+                      {probe?.path || update.busy ? (
                         <Button
                           variant="secondary"
                           size="sm"
-                          disabled={busyAction}
-                          onClick={() => void handleUpdateCli()}
+                          disabled={busyAction && !update.canCancel}
+                          onClick={() => void update.activate()}
                         >
-                          {t('providers.update_cli')}
+                          {update.label}
                         </Button>
                       ) : null}
                     </div>

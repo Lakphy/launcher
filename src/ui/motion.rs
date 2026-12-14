@@ -27,6 +27,10 @@ const PULSE_STRIDE: u32 = 2;
 /// its view drops off, letting the clock park.
 const PULSE_LEASE: Duration = Duration::from_millis(300);
 
+/// One cycle of the slowest task indicator (the unread dot). The elapsed
+/// label has its own one-second wake even while a tool stays silent.
+const TASK_PULSE_GRACE: Duration = Duration::from_millis(2400);
+
 /// The rotating `loader-circle` spinners' period.
 const SPINNER_PERIOD: Duration = Duration::from_millis(900);
 
@@ -40,6 +44,7 @@ struct Lease {
 
 struct PulseClock {
     epoch: Instant,
+    task_motion_until: Option<Instant>,
     leases: HashMap<EntityId, Lease>,
     ticks: u64,
     running: bool,
@@ -51,11 +56,58 @@ impl Default for PulseClock {
     fn default() -> Self {
         Self {
             epoch: Instant::now(),
+            task_motion_until: None,
             leases: HashMap::new(),
             ticks: 0,
             running: false,
         }
     }
+}
+
+impl PulseClock {
+    fn note_task_progress(&mut self, now: Instant) {
+        self.task_motion_until = Some(now + TASK_PULSE_GRACE);
+    }
+
+    fn animate(&self, pulse: &Pulse, active: bool, reduce_motion: bool, now: Instant) -> bool {
+        active
+            && !reduce_motion
+            && (!pulse.task || self.task_motion_until.is_some_and(|until| now < until))
+    }
+
+    fn lease(&mut self, view: EntityId, stride: u32, now: Instant) {
+        let until = now + PULSE_LEASE;
+        // A view hosting both a full-rate and a strided loader keeps full rate.
+        self.leases
+            .entry(view)
+            .and_modify(|lease| {
+                lease.until = until;
+                lease.stride = lease.stride.min(stride);
+            })
+            .or_insert(Lease { until, stride });
+    }
+
+    fn tick(&mut self, now: Instant) -> Vec<EntityId> {
+        self.ticks += 1;
+        self.leases.retain(|_, lease| lease.until > now);
+        self.leases
+            .iter_mut()
+            .filter(|(_, lease)| self.ticks % lease.stride.max(1) as u64 == 0)
+            .map(|(view, lease)| {
+                // Re-establish the stride on the next paint. An unpainted
+                // view (e.g. an occluded window) gets no repeat wakeups.
+                lease.stride = u32::MAX;
+                *view
+            })
+            .collect()
+    }
+}
+
+/// The submission or driver update already notifies the view. Do not start
+/// the clock here: only an indicator that actually paints needs it.
+pub fn note_task_progress(cx: &mut App) {
+    cx.default_global::<PulseClock>()
+        .note_task_progress(Instant::now());
 }
 
 /// Keep `view` re-rendering at ~30 fps until the lease lapses. A caller
@@ -75,16 +127,7 @@ pub fn pulse_lease_slow(view: EntityId, cx: &mut App) {
 
 fn pulse_lease_with_stride(view: EntityId, stride: u32, cx: &mut App) {
     let clock = cx.default_global::<PulseClock>();
-    let until = Instant::now() + PULSE_LEASE;
-    // A view hosting both a full-rate and a strided loader keeps full rate.
-    clock
-        .leases
-        .entry(view)
-        .and_modify(|lease| {
-            lease.until = until;
-            lease.stride = lease.stride.min(stride);
-        })
-        .or_insert(Lease { until, stride });
+    clock.lease(view, stride, Instant::now());
     if clock.running {
         return;
     }
@@ -94,26 +137,14 @@ fn pulse_lease_with_stride(view: EntityId, stride: u32, cx: &mut App) {
             cx.background_executor().timer(PULSE_TICK).await;
             let parked = cx.update(|cx| {
                 let clock = cx.default_global::<PulseClock>();
-                let now = Instant::now();
-                clock.ticks += 1;
-                let ticks = clock.ticks;
-                clock.leases.retain(|_, lease| lease.until > now);
+                let due = clock.tick(Instant::now());
                 if clock.leases.is_empty() {
                     clock.running = false;
                     return true;
                 }
-                let due = clock
-                    .leases
-                    .iter_mut()
-                    .filter(|(_, lease)| ticks % lease.stride.max(1) as u64 == 0)
-                    .map(|(view, lease)| {
-                        // Strides re-establish on the render this notify
-                        // triggers; without the reset, one full-rate lease
-                        // would drag its view's cadence down permanently.
-                        lease.stride = u32::MAX;
-                        *view
-                    })
-                    .collect::<Vec<_>>();
+                if !due.is_empty() {
+                    launcher_diagnostics::pulse_wake();
+                }
                 for view in due {
                     cx.notify(view);
                 }
@@ -127,17 +158,19 @@ fn pulse_lease_with_stride(view: EntityId, stride: u32, cx: &mut App) {
     .detach();
 }
 
-/// Phase `[0,1)` of a repeating cycle of `period`, plus a lease keeping `view`
-/// re-rendering while its loader stays mounted. Under reduce-motion this is a
-/// constant 0 — the cycle's first frame, matching what a repeating
-/// `with_animation` held — and nothing is scheduled.
-fn pulse_phase(period: Duration, stride: u32, view: EntityId, cx: &mut App) -> f32 {
-    if cx.reduce_motion() {
+/// Phase in `[0,1)` plus a lease for the owning view. Paused loaders hold
+/// the cycle's first frame, matching the system reduce-motion behavior.
+fn pulse_phase(pulse: &Pulse, window: &Window, cx: &mut App) -> f32 {
+    let reduce_motion = cx.reduce_motion();
+    let clock = cx.default_global::<PulseClock>();
+    let now = Instant::now();
+    // GPUI refreshes the window on activation. Inactive but still visible
+    // windows keep their static indicators and the normal content updates.
+    if !clock.animate(pulse, window.is_window_active(), reduce_motion, now) {
         return 0.0;
     }
-    let clock = cx.default_global::<PulseClock>();
-    let phase = (clock.epoch.elapsed().as_secs_f32() / period.as_secs_f32()).fract();
-    pulse_lease_with_stride(view, stride, cx);
+    let phase = ((now - clock.epoch).as_secs_f32() / pulse.period.as_secs_f32()).fract();
+    pulse_lease_with_stride(window.current_view(), pulse.stride, cx);
     phase
 }
 
@@ -148,40 +181,51 @@ pub fn pulse(period: Duration, render: impl FnOnce(f32) -> AnyElement + 'static)
     Pulse {
         period,
         stride: PULSE_STRIDE,
+        task: false,
         render: Box::new(render),
     }
 }
 
 /// A rotating loader icon riding the shared clock at up to 60 fps.
 pub fn spin(icon: Svg) -> AnyElement {
-    spin_with_stride(icon, 1)
+    let mut pulse = spinner(icon);
+    pulse.stride = 1;
+    pulse.into_any_element()
 }
 
 /// A rotating loader at every second tick (~30 fps).
-/// For loaders on expensive surfaces: the
-/// sidebar rebuilds its whole subtree per notify, and a session row's working
-/// spinner is not worth pricing that at full rate.
 pub fn spin_slow(icon: Svg) -> AnyElement {
-    spin_with_stride(icon, 2)
+    spinner(icon).into_any_element()
 }
 
-fn spin_with_stride(icon: Svg, stride: u32) -> AnyElement {
-    let mut pulse = pulse(SPINNER_PERIOD, move |phase| {
+/// A session or background-work spinner that rests between task updates.
+pub fn spin_task(icon: Svg) -> AnyElement {
+    spinner(icon).task_indicator().into_any_element()
+}
+
+fn spinner(icon: Svg) -> Pulse {
+    pulse(SPINNER_PERIOD, move |phase| {
         icon.with_transformation(Transformation::rotate(percentage(phase)))
             .into_any_element()
-    });
-    pulse.stride = stride;
-    pulse.into_any_element()
+    })
 }
 
 #[derive(IntoElement)]
 pub struct Pulse {
     period: Duration,
     stride: u32,
+    task: bool,
     render: Box<dyn FnOnce(f32) -> AnyElement>,
 }
 
 impl Pulse {
+    /// Keep the indicator visible, but only animate it briefly after task
+    /// progress. Repaints from timers and input never extend this interval.
+    pub fn task_indicator(mut self) -> Self {
+        self.task = true;
+        self
+    }
+
     /// Tick every `stride`-th ~30 fps pulse instead of every one. A view's whole
     /// subtree rebuilds per notify — the pane ticks at the fastest of its
     /// lessees — so a loader mounted for a whole turn on an expensive
@@ -194,7 +238,7 @@ impl Pulse {
 
 impl RenderOnce for Pulse {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let phase = pulse_phase(self.period, self.stride, window.current_view(), cx);
+        let phase = pulse_phase(&self, window, cx);
         (self.render)(phase)
     }
 }
@@ -246,6 +290,82 @@ fn width_at(from: f32, target: f32, elapsed: Duration) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_tool_wait_parks_task_indicators_until_new_progress() {
+        // Replay the 150 s interval from #7 at a perfect 60 Hz. The working
+        // spinner and unread dot share one sidebar, the dots another pane.
+        let replay = |task: bool| {
+            let mut clock = PulseClock::default();
+            let start = clock.epoch;
+            clock.note_task_progress(start);
+            let sidebar = EntityId::from(1);
+            let transcript = EntityId::from(2);
+            let indicators = [
+                (sidebar, spinner(gpui::svg())),
+                (
+                    sidebar,
+                    pulse(TASK_PULSE_GRACE, |_| unreachable!()).every(3),
+                ),
+                (
+                    transcript,
+                    pulse(Duration::from_millis(1400), |_| unreachable!()).every(2),
+                ),
+            ]
+            .map(|(view, pulse)| (view, if task { pulse.task_indicator() } else { pulse }));
+            let mut wakes = 0;
+            for frame in 0..=9000 {
+                let now = start + PULSE_TICK * frame;
+                let due = if clock.leases.is_empty() {
+                    Vec::new()
+                } else {
+                    clock.tick(now)
+                };
+                wakes += usize::from(!due.is_empty());
+                for (view, pulse) in &indicators {
+                    // Repaint time labels independently every second.
+                    if (frame % 60 == 0 || due.contains(view))
+                        && clock.animate(pulse, true, false, now)
+                    {
+                        clock.lease(*view, pulse.stride, now);
+                    }
+                }
+            }
+            if task {
+                assert!(clock.leases.is_empty());
+                let resumed = start + Duration::from_secs(150);
+                clock.note_task_progress(resumed);
+                assert!(clock.animate(&indicators[0].1, true, false, resumed));
+            }
+            wakes
+        };
+        assert_eq!(replay(false), 4500);
+        assert_eq!(replay(true), 72);
+    }
+
+    #[test]
+    fn inactive_and_reduced_motion_windows_do_not_renew_repeating_loaders() {
+        let mut clock = PulseClock::default();
+        let now = clock.epoch;
+        let loader = spinner(gpui::svg());
+        let task = spinner(gpui::svg()).task_indicator();
+        assert!(clock.animate(&loader, true, false, now));
+        assert!(!clock.animate(&task, true, false, now));
+        clock.note_task_progress(now);
+        for pulse in [&loader, &task] {
+            assert!(!clock.animate(pulse, false, false, now));
+            assert!(!clock.animate(pulse, true, true, now));
+            assert!(clock.animate(pulse, true, false, now));
+        }
+        // An occluded window stops receiving display-link paints. A lease
+        // already issued when visible may wake once, then must expire.
+        let view = EntityId::from(1);
+        clock.lease(view, 1, now);
+        assert_eq!(clock.tick(now + PULSE_TICK), vec![view]);
+        assert!(clock.tick(now + PULSE_TICK * 2).is_empty());
+        assert!(clock.tick(now + PULSE_LEASE).is_empty());
+        assert!(clock.leases.is_empty());
+    }
 
     #[test]
     fn a_slide_eases_out_and_then_retires() {

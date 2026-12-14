@@ -147,8 +147,9 @@ export function useProviderProbe(provider: ProviderKind | undefined) {
       provider ?? 'codex',
       binaryOverride,
     ),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const data = await probeProvider(requireClient(client), provider!, settings.data!)
+      if (signal.aborted) return data
       writeProviderProbeCache(
         browserProviderProbeStorage(),
         address,
@@ -182,8 +183,9 @@ export function useProviderProbes(enabled = true) {
       const initial = cached?.binaryOverride === binaryOverride ? cached : undefined
       return {
         queryKey: daemonKeys.provider(address, id, binaryOverride),
-        queryFn: async () => {
+        queryFn: async ({ signal }: { signal: AbortSignal }) => {
           const data = await probeProvider(requireClient(client), id, settings.data!)
+          if (signal.aborted) return data
           writeProviderProbeCache(storage, address, id, binaryOverride, data)
           return data
         },

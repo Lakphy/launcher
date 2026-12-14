@@ -1,6 +1,6 @@
 //! Process environment capture and provider-safe command spawning.
 
-use anyhow::{Context as _, bail};
+use anyhow::Context as _;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use std::thread;
 
 use std::fs::{self, OpenOptions};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -162,6 +162,20 @@ pub(crate) fn run_capture_with_input(
     timeout: Duration,
     input: Option<Vec<u8>>,
 ) -> anyhow::Result<CapturedOutput> {
+    run_capture_cancellable(command, timeout, input, None)
+}
+
+pub(crate) fn run_capture_cancellable(
+    command: &mut Command,
+    timeout: Duration,
+    input: Option<Vec<u8>>,
+    cancelled: Option<&AtomicBool>,
+) -> anyhow::Result<CapturedOutput> {
+    let is_cancelled = || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire));
+    let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "process cancelled");
+    if is_cancelled() {
+        return Err(interrupted().into());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -191,19 +205,35 @@ pub(crate) fn run_capture_with_input(
     let stderr_reader = thread::spawn(move || read_bounded(stderr, MAX_STDERR_BYTES));
     let deadline = Instant::now() + timeout;
     let status = loop {
-        if let Some(status) = child.try_wait().context("could not wait for process")? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
+        // A wrapper can exit while its installer still owns a pipe. Keep
+        // the group leader unreaped until EOF so the deadline and cancellation
+        // still cover those descendants, without signalling a recycled PID.
+        if stdout_reader.is_finished()
+            && stderr_reader.is_finished()
+            && writer.as_ref().is_none_or(|w| w.is_finished())
+        {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(error) => {
+                    terminate_capture(&mut child);
+                    return Err(error).context("could not wait for process");
+                }
             }
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
-            bail!("process timed out after {} seconds", timeout.as_secs());
+        }
+        let cancelled = is_cancelled();
+        if cancelled || Instant::now() >= deadline {
+            terminate_capture(&mut child);
+            // Never join a pipe held by an escaped descendant on this path.
+            return Err(if cancelled {
+                interrupted()
+            } else {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("process timed out after {} seconds", timeout.as_secs()),
+                )
+            }
+            .into());
         }
         thread::sleep(PROCESS_POLL_INTERVAL);
     };
@@ -951,21 +981,21 @@ fn wait_for_child(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus
                 std::thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
-                terminate_shell_capture(child);
+                terminate_capture(child);
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("child process did not exit within {timeout:?}"),
                 ));
             }
             Err(error) => {
-                terminate_shell_capture(child);
+                terminate_capture(child);
                 return Err(error);
             }
         }
     }
 }
 
-fn terminate_shell_capture(child: &mut Child) {
+fn terminate_capture(child: &mut Child) {
     #[cfg(unix)]
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);

@@ -278,6 +278,15 @@ impl Launcher {
     /// expire on a timer, they are dropped at the moments the answer plausibly
     /// moved — coming back to the window, or a turn finishing.
     pub(super) fn invalidate_workspace_queries(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_branch_scan_fingerprint.set(None);
+        self.sidebar_branch_scan_generation
+            .set(self.sidebar_branch_scan_generation.get().wrapping_add(1));
+        self.invalidate_selected_workspace_queries(cx);
+    }
+
+    /// A turn can change the selected checkout. Its footer refresh also
+    /// publishes the sidebar label, so leave unrelated projects alone.
+    pub(super) fn invalidate_selected_workspace_queries(&mut self, cx: &mut Context<Self>) {
         let Some(workspace_path) = self
             .selected_workspace_path()
             .map(std::path::Path::to_path_buf)
@@ -286,9 +295,6 @@ impl Launcher {
         };
         self.branch_snapshots.invalidate(&workspace_path);
         self.repository_card.invalidate(&workspace_path);
-        self.sidebar_branch_scan_fingerprint.set(None);
-        self.sidebar_branch_scan_generation
-            .set(self.sidebar_branch_scan_generation.get().wrapping_add(1));
         self.refresh_workspace_surfaces(cx);
         self.invalidate_composer_sources(cx);
         if self.right_panel_visible || render::should_render_empty_state(self.selected_session()) {

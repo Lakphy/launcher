@@ -50,6 +50,7 @@ import {
 } from '@/hooks/use-daemon-data'
 import { invalidateGitQueries, useGitOperation } from '@/hooks/use-git-operation'
 import { importDaemonPathAttachment, importFiles } from '@/lib/attachments'
+import { MissingRollbackNotice } from '@/lib/composer-drafts'
 import {
   checkoutWorkspaceBranch,
   daemonKeys,
@@ -303,6 +304,15 @@ const styles = stylex.create({
   },
   cardDragOver: {
     borderColor: colors.accent,
+  },
+  rollbackNotice: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    paddingInline: 14,
+    paddingBottom: 8,
+    color: colors.textSecondary,
+    fontSize: fonts.subhead,
   },
   attachmentsStrip: {
     paddingInline: 12,
@@ -596,7 +606,7 @@ export interface ComposerProps {
   modelPickerOpen: boolean
   usageOpen: boolean
   textareaRef: RefObject<HTMLTextAreaElement | null>
-  onDraftChange: (text: string, attachments: MessageAttachment[]) => void
+  onDraftChange: (text: string, attachments: MessageAttachment[], pausedSessionId?: string) => void
   onModelPickerOpenChange: (open: boolean) => void
   onUsageOpenChange: (open: boolean) => void
   onSubmit: (
@@ -945,7 +955,11 @@ export function Composer({
         await onSubmit(draftText, attachmentsToSend, providerPromptOverride)
       }
     } catch (cause) {
-      onDraftChange(draftText, attachmentsToSend)
+      if (cause instanceof MissingRollbackNotice) {
+        onDraftChange(draftText, attachmentsToSend, session.id)
+      } else {
+        onDraftChange(draftText, attachmentsToSend)
+      }
       toast.error(cause instanceof Error ? cause.message : String(cause))
     } finally {
       setSubmitting(false)
@@ -1286,6 +1300,12 @@ export function Composer({
           onDragLeave={() => setDragOver(false)}
           onDrop={handleDrop}
         >
+          {!projectless && session.workspace?.kind !== 'newWorktree' && branchSnapshot === null ? (
+            <div role="status" {...stylex.props(styles.rollbackNotice)}>
+              <LauncherIcon name="alert" size="sm" />
+              <span>{t('workspace.no_rollback')}</span>
+            </div>
+          ) : null}
           {draftAttachments.length > 0 ? (
             <div {...stylex.props(styles.attachmentsStrip)}>
               {draftAttachments.map((att, idx) => (

@@ -77,11 +77,25 @@ display frame. A view's whole subtree rebuilds per tick, so cadence is priced
 per *view*, not per animation: spinners use the full 60 Hz rate, while
 `spin_slow` uses every second tick (≈ 30 Hz). Non-spinning pulses and
 `pulse_lease` retain ≈ 30 Hz; `pulse_lease_slow` and `Pulse::every(2)` use
-≈ 15 Hz for loaders mounted on expensive surfaces — the working dots set the
-transcript pane's tick floor for the entire turn. Strides re-establish on
+≈ 15 Hz for loaders mounted on expensive surfaces. Strides re-establish on
 every tick (a lease's stride resets after it fires); an earlier version kept
 the minimum stride forever, so one full-rate lease permanently dragged its
 pane back to 30 Hz.
+
+Task indicators (working spinners, activity dots, unread marks) only renew
+leases for 2.4 s after a submission or driver change. This covers one cycle
+of the slowest indicator. Acknowledgements, elapsed-label ticks and background
+polls do not extend the interval. During a quiet tool wait the indicators
+hold their reduce-motion pose while the elapsed label advances independently.
+Inactive windows also pause repeating loaders. GPUI refreshes on activation,
+and its macOS display link stops when the window is occluded. Transient fades
+and content updates do not depend on task animation leases.
+
+In each 30 s `performance.window` sample, `pulse_wakes` counts clock ticks
+that requested redraws across one or more panes. GPUI can coalesce requests.
+`inactive_renders` counts the subset of `renders` with the window unfocused.
+Focus alone cannot distinguish a covered window from a visible one. Test
+foreground, fully covered and minimized waits separately, with FPS disabled.
 
 The veil dissolve is a pulse-clock client like everything else: the message
 veil at ≈ 30 Hz, the reasoning veil at ≈ 15 Hz, both leasing

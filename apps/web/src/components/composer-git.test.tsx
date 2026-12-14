@@ -4,9 +4,14 @@ import { act, createRef, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, test, vi } from 'vitest'
 import { createSession, daemonKeys } from '@/lib/daemon-api'
+import { MissingRollbackNotice } from '@/lib/composer-drafts'
+import { RuntimeProvider, useRuntime } from '@/lib/runtime-context'
 import { Composer, type ComposerProps } from './composer'
 
-const client = vi.hoisted(() => ({ request: vi.fn(), phase: 'connected' }))
+const client = vi.hoisted(() => ({
+  request: vi.fn(), phase: 'connected', connected: true,
+  notify: async () => {}, subscribe: () => () => {},
+}))
 vi.mock('@/lib/daemon-context', () => ({
   useDaemon: () => ({ client, config: { address: 'host' }, phase: client.phase }),
 }))
@@ -62,13 +67,14 @@ async function submitGitCommand(
   overrides: Partial<ComposerProps> = {},
   acceptSuggestion = false,
   staleCatalog = false,
+  branches: typeof snapshot | null = snapshot,
 ) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const host = document.createElement('div')
   const root = createRoot(host)
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   cache.setQueryData(daemonKeys.settings('host'), {})
-  cache.setQueryData(daemonKeys.workspace('host', cwd), snapshot)
+  cache.setQueryData(daemonKeys.workspace('host', cwd), branches)
   cache.setQueryData(daemonKeys.slashCommands('host', 'codex', cwd, null), [
     { name: 'branch', scope: 'Launcher', template: null, description: 'Branches' },
     { name: 'commit', scope: 'Launcher', template: null, description: 'Commit' },
@@ -134,6 +140,73 @@ async function submitGitCommand(
     },
   }
 }
+
+test('a non-Git project shows backup guidance and does not interrupt an informed send', async ({ onTestFinished }) => {
+  const { props, host, cleanup } = await submitGitCommand({ draftText: 'fix file' }, false, false, null)
+  onTestFinished(cleanup)
+  expect(host.querySelector('[role="status"]')?.textContent).toContain('No Git working tree')
+  expect(host.textContent).toContain('Copy important files outside this folder')
+  expect(props.onSubmit).toHaveBeenCalledExactlyOnceWith('fix file', [], undefined)
+  expect(client.request).not.toHaveBeenCalled()
+})
+
+test('a paused submission requests draft recovery for the original session', async ({ onTestFinished }) => {
+  const { props, cleanup } = await submitGitCommand({
+    draftText: 'edit file',
+    onSubmit: vi.fn().mockRejectedValue(new MissingRollbackNotice('Not sent')),
+  })
+  onTestFinished(cleanup)
+  expect(props.onDraftChange).toHaveBeenLastCalledWith('edit file', [], props.session.id)
+})
+
+test('an unseen missing checkpoint restores a blank task and respects edits before retry', async ({ onTestFinished }) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const root = createRoot(document.createElement('div'))
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const session = createSession('project', 'codex', false)
+  const project = { id: 'project', path: cwd, name: 'Example', created_at: 1 }
+  cache.setQueryData(daemonKeys.taskState('host'), { type: 'taskState', projects: [project], sessions: [] })
+  cache.setQueryData(daemonKeys.workspace('host', cwd), snapshot)
+  client.request.mockImplementation(async (command) => {
+    switch (command.type) {
+      case 'attachSession': return { type: 'sessionRuntime', runtimeId: 'runtime', supportsSteer: true }
+      case 'loadTaskState': return { type: 'taskState', projects: [project], sessions: [] }
+      case 'workspace':
+        expect(command.operation).toMatchObject({ type: 'captureTurnStart', cwd, report_available: true })
+        return { type: 'workspace', result: { type: 'bool', value: false } }
+      case 'saveTaskState': return { type: 'taskStateSaved', sessions: command.sessions }
+      case 'prompt': return { type: 'ack' }
+      default: throw new Error(command.type)
+    }
+  })
+  let runtime!: ReturnType<typeof useRuntime>
+  function Probe() {
+    runtime = useRuntime()
+    return null
+  }
+  onTestFinished(() => {
+    act(() => root.unmount())
+    cache.clear()
+  })
+  await act(async () => root.render(
+    <QueryClientProvider client={cache}>
+      <RuntimeProvider><Probe /></RuntimeProvider>
+    </QueryClientProvider>,
+  ))
+  await act(async () => {
+    await expect(runtime.sendPrompt(session, 'edit file')).rejects.toThrow('Message not sent')
+  })
+  expect(cache.getQueryData(daemonKeys.workspace('host', cwd))).toBeNull()
+  expect(cache.getQueryData(daemonKeys.session('host', session.id))).toBeUndefined()
+  expect(cache.getQueryData(daemonKeys.taskState('host'))).toMatchObject({ sessions: [] })
+  const writes = () => client.request.mock.calls.map(([cmd]) => cmd.type)
+    .filter((name) => ['saveTaskState', 'start', 'prompt'].includes(name))
+  expect(writes()).toEqual([])
+  const retry = { ...session, model: 'changed-model' }
+  await act(async () => runtime.sendPrompt(retry, 'edit file', [], undefined, undefined, cwd))
+  expect(writes()).toEqual(['saveTaskState', 'prompt'])
+  expect(cache.getQueryData(daemonKeys.session('host', session.id))).toMatchObject({ model: retry.model })
+})
 
 test('/branch checks out via the daemon and refreshes branch, diff and file state', async ({ onTestFinished }) => {
   const { props, cache, button, cleanup } = await submitGitCommand()

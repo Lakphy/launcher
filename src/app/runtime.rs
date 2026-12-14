@@ -252,6 +252,39 @@ pub(super) fn merge_remote_session_catalog(
     removed
 }
 
+/// A prompt raced discovery, or the checkout disappeared after inspection.
+/// Return the draft before starting a provider so the user can back up files.
+#[derive(Debug)]
+struct MissingRollbackNotice(PathBuf);
+
+impl std::fmt::Display for MissingRollbackNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&tr!("workspace.rollback_retry"))
+    }
+}
+
+fn pre_turn_checkpoint_warning(
+    response: anyhow::Result<launcher_client::WorkspaceResult>,
+    path: &Path,
+    needs_notice: bool,
+) -> anyhow::Result<Option<String>> {
+    use launcher_client::WorkspaceResult;
+    let error = match response {
+        Ok(WorkspaceResult::Bool { value: false }) if needs_notice => {
+            anyhow::bail!(MissingRollbackNotice(path.to_owned()));
+        }
+        // Ack is the only response older daemons can send. The composer's
+        // branch query still warns before submission in that case.
+        Ok(WorkspaceResult::Bool { .. } | WorkspaceResult::Ack) => return Ok(None),
+        Ok(_) => anyhow::anyhow!("the daemon returned an invalid checkpoint response"),
+        Err(error) => error,
+    };
+    Ok(Some(tr!(
+        "errors.capture_pre_turn_checkpoint",
+        error = error
+    )))
+}
+
 /// Perform every blocking operation between accepting a submission and
 /// starting its provider. This function is called only from the background
 /// executor; the UI thread owns applying the returned workspace afterward.
@@ -263,6 +296,7 @@ fn prepare_submission(
     session_id: Uuid,
     prompt: &str,
     turn_count: usize,
+    needs_rollback_notice: bool,
 ) -> anyhow::Result<PreparedSubmission> {
     let workspace = match workspace {
         SessionWorkspace::NewWorktree { base_branch } => {
@@ -293,16 +327,16 @@ fn prepare_submission(
     // Every turn gets its own immutable starting snapshot. Reusing the prior
     // response's ending ref would attribute branch switches or terminal edits
     // made between turns to the next response.
-    let checkpoint_warning = workspace_ack(
-        &workspace_client,
-        launcher_client::WorkspaceOperation::CaptureTurnStart {
+    let checkpoint_warning = pre_turn_checkpoint_warning(
+        workspace_client.request(launcher_client::WorkspaceOperation::CaptureTurnStart {
             cwd: project_path.to_path_buf(),
             session_id,
             turn_count,
-        },
-    )
-    .err()
-    .map(|error| tr!("errors.capture_pre_turn_checkpoint", error = error));
+            report_available: Some(true),
+        }),
+        project_path,
+        needs_rollback_notice,
+    )?;
 
     // Process startup can synchronously resolve executables, bind sockets,
     // and spawn children. It belongs behind the same animated preparation
@@ -1772,6 +1806,51 @@ impl Launcher {
             }
     }
 
+    pub(super) fn cancel_provider_update(
+        &mut self,
+        provider: ProviderKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(progress) = self.provider_update_progress.get_mut(&provider) else {
+            return;
+        };
+        if !progress.can_cancel() {
+            return;
+        }
+        progress.cancelling = true;
+        let request = progress.request;
+        let client = self.daemon.client();
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                client
+                    .request_control(
+                        Uuid::nil(),
+                        Uuid::nil(),
+                        launcher_client::Command::CancelProviderUpdate {
+                            provider,
+                            update_request_id: request,
+                        },
+                    )?
+                    .await
+            }
+            .await;
+            if let Err(error) = result {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(current) = this.provider_update_progress.get_mut(&provider)
+                        && current.request == request
+                        && current.cancelling
+                    {
+                        current.cancelling = false;
+                        this.show_toast(error.to_string());
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn run_provider_action(
         &mut self,
         provider: ProviderKind,
@@ -1788,38 +1867,68 @@ impl Launcher {
             return;
         };
         let binary_override = self.state.provider_binary_overrides.get(&provider).cloned();
-        let command = match action {
-            ProviderAction::Restart => launcher_client::Command::ProbeProvider {
-                provider,
-                binary_override: binary_override.clone(),
-                discover_models: false,
-                probe_version: true,
-            },
-            ProviderAction::UpdateClient => launcher_client::Command::UpdateProviderClient {
-                provider,
-                expected_path: path.clone(),
-            },
-            ProviderAction::RefreshModels => launcher_client::Command::RefreshProviderModels {
-                provider,
-                binary_override: binary_override.clone(),
-            },
-        };
         self.provider_actions.insert(provider, action);
         let daemon = self.daemon.client();
+        let (progress_tx, progress_rx) = smol::channel::bounded(2);
+        let progress_task = (action == ProviderAction::UpdateClient).then(|| {
+            cx.spawn(async move |this, cx| {
+                while let Ok((request, stage)) = progress_rx.recv().await {
+                    if this
+                        .update(cx, |this, cx| {
+                            this.provider_update_progress.insert(
+                                provider,
+                                ProviderUpdateProgress {
+                                    request,
+                                    stage,
+                                    cancelling: false,
+                                },
+                            );
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
+        let expected_path = path.clone();
+        let selected_binary = binary_override.clone();
         cx.spawn(async move |this, cx| {
+            use launcher_client::{Command, ResponsePayload};
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    match daemon.request(Uuid::nil(), Uuid::nil(), command)? {
-                        launcher_client::ResponsePayload::ProviderProbe { probe, version } => {
-                            Ok((probe, version))
+                    match action {
+                        ProviderAction::Restart => daemon.request(
+                            Uuid::nil(),
+                            Uuid::nil(),
+                            Command::ProbeProvider {
+                                provider,
+                                binary_override: selected_binary,
+                                discover_models: false,
+                                probe_version: true,
+                            },
+                        ),
+                        ProviderAction::UpdateClient => {
+                            daemon.update_provider_client(provider, expected_path, progress_tx)
                         }
-                        _ => anyhow::bail!("Unexpected provider response"),
+                        ProviderAction::RefreshModels => daemon.request(
+                            Uuid::nil(),
+                            Uuid::nil(),
+                            Command::RefreshProviderModels {
+                                provider,
+                                binary_override: selected_binary,
+                            },
+                        ),
                     }
                 })
                 .await;
+            // A late progress frame cannot overwrite this result or a retry.
+            drop(progress_task);
             let _ = this.update(cx, |this, cx| {
                 this.provider_actions.remove(&provider);
+                this.provider_update_progress.remove(&provider);
                 cx.notify();
                 if this.state.provider_binary_overrides.get(&provider) != binary_override.as_ref()
                     || this
@@ -1831,6 +1940,20 @@ impl Launcher {
                     return;
                 }
                 let name = provider.display_name();
+                let (result, failure) = match result {
+                    Ok(ResponsePayload::ProviderProbe { probe, version }) => {
+                        (Ok((probe, version)), None)
+                    }
+                    Ok(ResponsePayload::ProviderUpdateFailed {
+                        probe,
+                        version,
+                        failure,
+                    }) if action == ProviderAction::UpdateClient => {
+                        (Ok((probe, version)), Some(failure))
+                    }
+                    Ok(_) => (Err(anyhow::anyhow!("Unexpected provider response")), None),
+                    Err(error) => (Err(error), None),
+                };
                 match (action, result) {
                     (ProviderAction::Restart, Ok((probe, version))) => {
                         if probe.path.as_ref() != Some(&path) {
@@ -1854,8 +1977,30 @@ impl Launcher {
                             existing.path = probe.path;
                             existing.installed = probe.installed;
                         }
-                        this.show_success_toast(tr!("models.client_updated", provider = name));
-                        this.refresh_provider_model_discovery(provider);
+                        if let Some(failure) = failure {
+                            use launcher_client::ProviderUpdateFailure::*;
+                            let version = this.provider_versions[&provider]
+                                .as_ref()
+                                .map(|v| format!("v{v}"))
+                                .unwrap_or_else(|| tr!("models.version_unknown"));
+                            let message = match failure {
+                                Cancelled => tr!(
+                                    "models.update_cancelled",
+                                    provider = name,
+                                    version = version
+                                ),
+                                TimedOut => {
+                                    tr!("models.update_timeout", provider = name, version = version)
+                                }
+                                Failed { message } => {
+                                    tr!("models.update_failed", provider = name, error = message)
+                                }
+                            };
+                            this.show_warning_toast(message);
+                        } else {
+                            this.show_success_toast(tr!("models.client_updated", provider = name));
+                            this.refresh_provider_model_discovery(provider);
+                        }
                     }
                     (ProviderAction::RefreshModels, Ok((probe, _))) => {
                         let count = probe.models.len();
@@ -2085,10 +2230,18 @@ impl Launcher {
         if self.provider_detection_remaining > 0 {
             return;
         }
-        let providers = match scope {
+        let mut providers = match scope {
             Some(provider) => vec![provider],
             None => ProviderKind::ALL.to_vec(),
         };
+        // An installer can briefly unlink its executable. Only its final
+        // verification should publish that path while it holds the update.
+        providers.retain(|provider| {
+            self.provider_actions.get(provider) != Some(&ProviderAction::UpdateClient)
+        });
+        if providers.is_empty() {
+            return;
+        }
         self.provider_detection_remaining = providers.len();
         let overrides = self.state.provider_binary_overrides.clone();
         let provider_detection_tx = self.provider_detection_tx.clone();
@@ -3586,6 +3739,7 @@ impl Launcher {
                         session_id,
                         &naming_prompt,
                         next_turn_count,
+                        false,
                     )
                 })
                 .await;
@@ -3995,6 +4149,13 @@ impl Launcher {
             cx.notify();
             return;
         };
+        // Keep the normal send path when the user already had the warning
+        // in view. Queued work and private projectless chats run unattended.
+        let needs_rollback_notice = selected
+            && submission.queued_message_id.is_none()
+            && !project.is_projectless()
+            && !matches!(workspace, SessionWorkspace::NewWorktree { .. })
+            && !self.show_rollback_notice();
         // Busy is visible before any Git work begins. The separate transient
         // set keeps this non-cancellable phase visually distinct from a
         // connecting provider, whose runtime already has a working Stop path.
@@ -4037,6 +4198,7 @@ impl Launcher {
         };
         self.clear_session_unread(session_id);
         self.submission_preparations.insert(session_id);
+        motion::note_task_progress(cx);
         if selected {
             self.activities_expanded.clear();
             self.clear_expanded_activities();
@@ -4078,6 +4240,7 @@ impl Launcher {
                         session_id,
                         &preparation_prompt,
                         next_turn_count,
+                        needs_rollback_notice,
                     )
                 })
                 .await;
@@ -4122,6 +4285,15 @@ impl Launcher {
                     }
                     session.status = SessionStatus::Idle;
                 }
+                let notice = error.downcast_ref::<MissingRollbackNotice>();
+                if let Some(MissingRollbackNotice(path)) = notice {
+                    // Capture supersedes an older or still-pending branch
+                    // query. Publish the notice without another scan.
+                    self.branch_snapshots.invalidate(path);
+                    if let Query::Missing(token) = self.branch_snapshots.read(path) {
+                        self.branch_snapshots.fulfill(token, Ok(None));
+                    }
+                }
                 if selected {
                     if self
                         .transcript_anchor
@@ -4132,6 +4304,11 @@ impl Launcher {
                         self.transcript_anchor_following.set(false);
                     }
                     self.splice_transcript_rows_after_visibility_change(&previous_kinds);
+                }
+                if notice.is_some() {
+                    self.restore_paused_submission(session_id, submission, cx);
+                    self.show_warning_toast(error.to_string());
+                } else if selected {
                     self.restore_composer_submission(submission, cx);
                     self.show_toast(tr!("errors.create_worktree", error = error));
                 }
@@ -4298,7 +4475,7 @@ impl Launcher {
         }
         timer.stage("task_sync");
         if std::mem::take(&mut self.workspace_queries_stale) {
-            self.invalidate_workspace_queries(cx);
+            self.invalidate_selected_workspace_queries(cx);
         }
         if std::mem::take(&mut self.composer_sources_stale) {
             self.refresh_composer_sources(cx);
@@ -4467,6 +4644,11 @@ impl Launcher {
             }
             changed |= runtime_changed || background_changed;
             persisted_state_changed |= runtime_changed;
+            // Acknowledgements, periodic background snapshots and follow-up
+            // measurements must not keep the task animations running.
+            if runtime_changed {
+                motion::note_task_progress(cx);
+            }
             if self.state.selected_session == Some(session_id)
                 && (runtime_changed || follow_up_remeasure)
             {
@@ -4585,6 +4767,42 @@ impl DrainTimer {
             event.handler_ms = Some(self.handler.1.as_millis() as u64);
         }
         event.emit();
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_notice_tests {
+    use super::*;
+    use launcher_client::WorkspaceResult;
+
+    #[test]
+    fn only_unannounced_missing_rollback_pauses_submission() {
+        let path = Path::new("/remote/project");
+        let missing = || Ok(WorkspaceResult::Bool { value: false });
+        let pause = pre_turn_checkpoint_warning(missing(), path, true).unwrap_err();
+        assert_eq!(
+            pause.downcast_ref::<MissingRollbackNotice>().unwrap().0,
+            path
+        );
+        assert!(
+            pre_turn_checkpoint_warning(missing(), path, false)
+                .unwrap()
+                .is_none()
+        );
+        for result in [WorkspaceResult::Bool { value: true }, WorkspaceResult::Ack] {
+            assert!(
+                pre_turn_checkpoint_warning(Ok(result), path, true)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let error = anyhow::anyhow!("snapshot failed");
+        assert!(
+            pre_turn_checkpoint_warning(Err(error), path, true)
+                .unwrap()
+                .unwrap()
+                .contains("snapshot failed")
+        );
     }
 }
 

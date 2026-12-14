@@ -13,7 +13,9 @@ use uuid::Uuid;
 const PERIOD: Duration = Duration::from_secs(30);
 static QUEUE: OnceLock<Sender<Message>> = OnceLock::new();
 static DROPPED: AtomicU64 = AtomicU64::new(0);
-static RENDERS: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_RENDERS: AtomicU64 = AtomicU64::new(0);
+static INACTIVE_RENDERS: AtomicU64 = AtomicU64::new(0);
+static PULSE_WAKES: AtomicU64 = AtomicU64::new(0);
 static DRAINS: AtomicU64 = AtomicU64::new(0);
 static MAX_DRAIN_US: AtomicU64 = AtomicU64::new(0);
 static MAX_PENDING: AtomicU64 = AtomicU64::new(0);
@@ -55,6 +57,10 @@ pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub cap: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recursive: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fetch_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<&'static str>,
@@ -64,6 +70,8 @@ pub struct Event {
     pub wait_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cli_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handler_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -94,11 +102,14 @@ impl Event {
             elapsed_ms: None,
             turn_count: None,
             count: None,
+            cap: None,
+            recursive: None,
             fetch_id: None,
             source: None,
             fetch_ms: None,
             wait_ms: None,
             stage_ms: None,
+            cli_version: None,
             handler_ms: None,
             resident_bytes: None,
             line: None,
@@ -111,6 +122,19 @@ impl Event {
         event.session = (!session.is_nil()).then_some(session);
         event.runtime = (!runtime.is_nil()).then_some(runtime);
         event
+    }
+
+    /// Never record raw subprocess output, build tags or arbitrary suffixes.
+    pub fn set_cli_version(&mut self, version: Option<&str>) {
+        self.cli_version = version.and_then(|text| {
+            let core = text.split(['-', '+']).next()?;
+            (core.len() <= 32
+                && core.contains('.')
+                && core
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+            .then(|| core.to_owned())
+        });
     }
 
     pub fn describe(&mut self, text: &str) {
@@ -256,8 +280,18 @@ pub fn failure(name: &'static str, message: &str) {
     event.emit();
 }
 
-pub fn rendered() {
-    RENDERS.fetch_add(1, Relaxed);
+pub fn rendered(active: bool) {
+    if active {
+        ACTIVE_RENDERS.fetch_add(1, Relaxed);
+    } else {
+        INACTIVE_RENDERS.fetch_add(1, Relaxed);
+    }
+}
+
+/// A clock tick notifying one or more views, counted once even when panes
+/// share a frame. This counts redraw requests, not actual presentations.
+pub fn pulse_wake() {
+    PULSE_WAKES.fetch_add(1, Relaxed);
 }
 
 pub fn drained(elapsed: Duration) {
@@ -355,6 +389,8 @@ struct Sample {
     name: &'static str,
     window_ms: u64,
     renders: u64,
+    inactive_renders: u64,
+    pulse_wakes: u64,
     pump_drains: u64,
     max_drain_us: u64,
     max_pending_events: u64,
@@ -449,10 +485,13 @@ fn run(
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
         }
         if last.elapsed() >= PERIOD {
+            let inactive_renders = INACTIVE_RENDERS.swap(0, Relaxed);
             let sample = Sample {
                 name: "performance.window",
                 window_ms: last.elapsed().as_millis() as u64,
-                renders: RENDERS.swap(0, Relaxed),
+                renders: ACTIVE_RENDERS.swap(0, Relaxed) + inactive_renders,
+                inactive_renders,
+                pulse_wakes: PULSE_WAKES.swap(0, Relaxed),
                 pump_drains: DRAINS.swap(0, Relaxed),
                 max_drain_us: MAX_DRAIN_US.swap(0, Relaxed),
                 max_pending_events: MAX_PENDING.swap(0, Relaxed),
@@ -478,6 +517,17 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_versions_never_record_freeform_install_output() {
+        let mut event = Event::new("provider.update_finished");
+        event.set_cli_version(Some("1.2.3-private-build"));
+        assert_eq!(event.cli_version.as_deref(), Some("1.2.3"));
+        for invalid in ["1.3:private", "3.4/username", "5..2", "1.2 secret"] {
+            event.set_cli_version(Some(invalid));
+            assert!(event.cli_version.is_none());
+        }
+    }
 
     #[test]
     fn saturation_drops_without_a_reader() {

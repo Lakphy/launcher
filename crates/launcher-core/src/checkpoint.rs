@@ -70,10 +70,11 @@ pub fn turn_diff_base_ref(session_id: Uuid, turn_count: usize) -> String {
 /// Capture the exact workspace state accepted for a turn before its provider
 /// starts. This is intentionally distinct from the preceding turn's ending
 /// checkpoint: a branch switch or terminal edit between turns must not be
-/// attributed to either response.
-pub fn capture_turn_start(cwd: &Path, session_id: Uuid, turn_count: usize) -> anyhow::Result<()> {
+/// attributed to either response. Returns false when no Git working tree
+/// is available, so the client can warn before dispatching the prompt.
+pub fn capture_turn_start(cwd: &Path, session_id: Uuid, turn_count: usize) -> anyhow::Result<bool> {
     if !is_git_repository(cwd) {
-        return Ok(());
+        return Ok(false);
     }
 
     let mut timer = CaptureTimer::new(session_id, turn_count);
@@ -113,7 +114,7 @@ pub fn capture_turn_start(cwd: &Path, session_id: Uuid, turn_count: usize) -> an
     }
     let result = update_refs(cwd, commands);
     timer.stage("start_publish", None);
-    result
+    result.map(|()| true)
 }
 
 pub fn capture_turn(cwd: &Path, session_id: Uuid, turn_count: usize) -> anyhow::Result<Checkpoint> {
@@ -694,7 +695,8 @@ fn is_git_repository(cwd: &Path) -> bool {
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(cwd)
         .output()
-        .is_ok_and(|output| output.status.success())
+        // In a bare repo or inside .git, rev-parse succeeds but prints false.
+        .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"true")
 }
 
 fn symbolic_head(cwd: &Path) -> Option<String> {

@@ -235,9 +235,14 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
             cwd,
             session_id,
             turn_count,
+            report_available,
         } => {
-            crate::checkpoint::capture_turn_start(&cwd, session_id, turn_count)?;
-            WorkspaceResult::Ack
+            let available = crate::checkpoint::capture_turn_start(&cwd, session_id, turn_count)?;
+            if report_available == Some(true) {
+                WorkspaceResult::Bool { value: available }
+            } else {
+                WorkspaceResult::Ack
+            }
         }
         WorkspaceOperation::CaptureTurn {
             cwd,
@@ -945,6 +950,58 @@ mod tests {
             ],
         );
         root
+    }
+
+    #[test]
+    fn turn_start_reports_missing_worktree_before_edits_and_keeps_legacy_ack() {
+        use crate::checkpoint::{capture_turn, has_ref, turn_start_ref};
+        use crate::model::CheckpointStatus;
+        let root = std::env::temp_dir().join(format!("launcher-no-git-{}", Uuid::new_v4()));
+        let cwd = root.join("project");
+        fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("existing.txt");
+        fs::write(&file, "original").unwrap();
+        let session_id = Uuid::new_v4();
+        let capture = |cwd: &Path| {
+            execute(WorkspaceOperation::CaptureTurnStart {
+                cwd: cwd.to_owned(),
+                session_id,
+                turn_count: 1,
+                report_available: Some(true),
+            })
+            .unwrap()
+        };
+        let legacy = serde_json::from_value(serde_json::json!({
+            "type": "captureTurnStart", "cwd": cwd, "session_id": session_id, "turn_count": 1,
+        }))
+        .unwrap();
+        assert!(matches!(execute(legacy).unwrap(), WorkspaceResult::Ack));
+        assert!(matches!(
+            capture(&cwd),
+            WorkspaceResult::Bool { value: false }
+        ));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+        assert!(!cwd.join(".git").exists());
+        fs::write(&file, "edited").unwrap();
+        assert_eq!(
+            capture_turn(&cwd, session_id, 1).unwrap().status,
+            CheckpointStatus::Unavailable
+        );
+
+        // A subdirectory of an unborn checkout is valid, its Git metadata
+        // directory is not, even though rev-parse exits successfully there.
+        git_ok(&root, &["init", "-b", "main"]);
+        assert!(matches!(
+            capture(&root.join(".git")),
+            WorkspaceResult::Bool { value: false }
+        ));
+        assert!(matches!(
+            capture(&cwd),
+            WorkspaceResult::Bool { value: true }
+        ));
+        assert!(has_ref(&cwd, &turn_start_ref(session_id, 1)));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "edited");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

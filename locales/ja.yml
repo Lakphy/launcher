@@ -558,6 +558,12 @@ models.restart_changed: "再起動中にセッション設定が変更されま�
 models.restart_failed: "%{provider} を再起動できませんでした。%{error}"
 models.update_client: "クライアントを更新"
 models.updating_client: "更新中…"
+models.verifying_client: "バージョンを確認中…"
+models.cancelling_update: "キャンセル中…"
+models.cancel_npm_install: "npm インストールを中止"
+models.cancel_install: "インストールを中止"
+models.update_cancelled: "%{provider} の更新を中止しました。現在のバージョンは %{version} です。"
+models.update_timeout: "%{provider} のインストールがタイムアウトしました。現在のバージョンは %{version} です。"
 models.refresh: "モデルを再取得"
 models.refreshing: "取得中…"
 models.version_unknown: "バージョン不明"
@@ -687,6 +693,7 @@ composer.steer_current: 現在のターンに指示を追加
 composer.starting_agent: エージェントを起動中…
 composer.suggestions: 入力候補
 composer.loading_suggestions: 入力候補を読み込み中…
+composer.file_index_limit: "パスの登録上限 %{count} 件に達しました。一部のファイルは候補に表示されない場合があります。"
 composer.remove_attachment: "%{name} を削除"
 composer.queued_message_actions: フォローアップの操作
 
@@ -704,6 +711,8 @@ branches.checked_out_elsewhere: 別のワークツリーでチェックアウト
 workspace.work_in: 作業場所
 workspace.local: ローカル
 workspace.new_worktree: 新しいワークツリー
+workspace.no_rollback: Git 作業ツリーが見つかりません。このターンのファイル変更は Launcher で元に戻せません。送信前に重要なファイルをこのフォルダの外にコピーしてください。
+workspace.rollback_retry: メッセージは未送信です。必要なファイルをバックアップし、元に戻せないことを確認して再送してください。
 workspace.workspace: ワークスペース
 workspace.worktree: ワークツリー
 
@@ -1073,6 +1082,9 @@ transcript.worked: 完了
 transcript.worked_for: 作業時間 %{duration}
 transcript.you_stopped_after: "%{duration} 後にタスクを停止しました"
 transcript.working_for: 作業中 · %{duration}
+transcript.waiting_response: モデルの応答を待機中
+transcript.waiting_tool: ツールの結果を待機中
+transcript.waiting_input: 入力を待っています
 transcript.thinking: 思考中
 transcript.thought_for: 思考時間 %{duration}
 transcript.changed_file: "%{count} 個のファイルを変更"

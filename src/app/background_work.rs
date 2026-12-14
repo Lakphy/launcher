@@ -464,8 +464,7 @@ fn rendered_work_status_icon(status: BackgroundWorkStatus, size: f32, color: Hsl
             | BackgroundWorkStatus::Running
             | BackgroundWorkStatus::Monitoring
     ) {
-        // Background work runs for minutes; don't price its pane at full rate.
-        motion::spin_slow(icon)
+        motion::spin_task(icon)
     } else {
         icon.into_any_element()
     }

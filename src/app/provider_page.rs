@@ -1148,7 +1148,10 @@ impl Launcher {
         let version_pending = self.provider_version_probes_pending.contains(&provider);
         let checking = self.provider_detection_remaining > 0;
         let updating = self.provider_actions.get(&provider) == Some(&ProviderAction::UpdateClient);
-        let can_update = self.provider_action_available(provider, ProviderAction::UpdateClient);
+        let progress = self.provider_update_progress.get(&provider).copied();
+        let cancel = progress.is_some_and(ProviderUpdateProgress::can_cancel);
+        let can_update =
+            cancel || self.provider_action_available(provider, ProviderAction::UpdateClient);
         let checked_label = self
             .provider_detection_checked_at
             .filter(|_| !checking)
@@ -1174,7 +1177,7 @@ impl Launcher {
             SharedString::from(format!("provider-recheck-{}", provider.id())),
             ButtonVariant::Secondary,
             ButtonSize::Md,
-            checking,
+            checking || updating,
             theme,
         )
         .child(if checking {
@@ -1196,7 +1199,7 @@ impl Launcher {
         } else {
             tr!("provider_page.redetect")
         })
-        .when(!checking, |el| {
+        .when(!checking && !updating, |el| {
             el.on_activation(cx, move |this, _, cx| {
                 this.refresh_provider_detection(Some(provider));
                 this.ensure_provider_inspection(provider, true, cx);
@@ -1241,14 +1244,19 @@ impl Launcher {
             })
         });
 
+        let update_id = format!("provider-update-{}", provider.id());
         let update_btn = button(
-            SharedString::from(format!("provider-update-{}", provider.id())),
+            SharedString::from(update_id.clone()),
             ButtonVariant::Secondary,
             ButtonSize::Md,
             !can_update,
             theme,
         )
-        .child(if updating {
+        .track_focus(&self.transcript_control_focus(update_id, cx))
+        .tab_stop(can_update)
+        .child(if cancel {
+            icon("icons/x.svg", tokens::size::ICON_SM, theme.text_secondary).into_any_element()
+        } else if updating {
             motion::spin_slow(icon(
                 "icons/loader-circle.svg",
                 tokens::size::ICON_SM,
@@ -1262,14 +1270,20 @@ impl Launcher {
             )
             .into_any_element()
         })
-        .child(if updating {
+        .child(if let Some(progress) = progress {
+            progress.label()
+        } else if updating {
             tr!("models.updating_client")
         } else {
             tr!("provider_page.update_cli")
         })
         .when(can_update, |el| {
             el.on_activation(cx, move |this, _, cx| {
-                this.run_provider_action(provider, ProviderAction::UpdateClient, cx);
+                if cancel {
+                    this.cancel_provider_update(provider, cx);
+                } else {
+                    this.run_provider_action(provider, ProviderAction::UpdateClient, cx);
+                }
             })
         });
 

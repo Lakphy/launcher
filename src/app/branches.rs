@@ -172,25 +172,30 @@ impl Launcher {
         }
     }
 
-    /// The footer follows each completed activity. The recursive overview
-    /// only refreshes for an open panel, once per burst of commands or edits.
+    /// Batch the footer and the open panel's recursive overview together.
+    /// Each footer read also counts changed lines and walks untracked files.
+    /// An explicit refresh or turn completion cancels the delayed refresh.
     pub(super) fn refresh_after_workspace_activity(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.invalidate_selected_branch(cx) else {
-            return;
-        };
-        if !self.right_panel_visible
-            || self.repository_card.activity_refresh.is_some()
+        if self.repository_card.activity_refresh.is_some()
             || self.selected_project().is_none_or(Project::is_projectless)
         {
             return;
         }
+        let Some(path) = self.selected_workspace_path().map(Path::to_owned) else {
+            return;
+        };
         self.repository_card.activity_refresh = Some(cx.spawn(async move |launcher, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 // Let a slow scan publish before requesting a follow-up. A
                 // steady stream of commands must not starve the first result.
                 if !launcher
-                    .read_with(cx, |this, _| this.repository_card.is_loading(&path))
+                    .read_with(cx, |this, _| {
+                        this.selected_workspace_path() == Some(path.as_path())
+                            && (this.branch_snapshots.is_loading(&path)
+                                || (this.right_panel_visible
+                                    && this.repository_card.is_loading(&path)))
+                    })
                     .unwrap_or(false)
                 {
                     break;
@@ -202,11 +207,11 @@ impl Launcher {
                 if let Some(task) = this.repository_card.activity_refresh.take() {
                     task.detach();
                 }
-                if this.right_panel_visible
-                    && this.selected_workspace_path() == Some(path.as_path())
-                {
-                    this.repository_card.invalidate(&path);
-                    cx.notify();
+                if this.selected_workspace_path() == Some(path.as_path()) {
+                    this.invalidate_selected_branch(cx);
+                    if this.right_panel_visible {
+                        this.repository_card.invalidate(&path);
+                    }
                 }
             });
         }));

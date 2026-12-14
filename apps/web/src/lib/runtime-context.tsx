@@ -25,6 +25,8 @@ import {
 import { toast } from '@ui-sdk/react/toast'
 import { useDaemon } from './daemon-context'
 import { translate, useI18n } from './i18n'
+import { isProjectlessProject } from './project-presentation'
+import { MissingRollbackNotice } from './composer-drafts'
 import {
   attachSession as attachDaemonSession,
   beginTurn,
@@ -151,6 +153,7 @@ interface RuntimeContextValue {
     attachments?: MessageAttachment[],
     providerPromptOverride?: string,
     queuedMessageId?: string,
+    rollbackNoticeCwd?: string,
   ) => Promise<void>
   steerPrompt: (
     session: AgentSession,
@@ -893,6 +896,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       attachments: MessageAttachment[] = [],
       providerPromptOverride?: string,
       queuedMessageId?: string,
+      rollbackNoticeCwd?: string,
     ) => {
       if (!client || !config || phase !== 'connected') {
         throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
@@ -933,6 +937,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         await attachSession(currentSession)
       }
 
+      const catalogKey = daemonKeys.taskState(config.address)
+      const listed = queryClient.getQueryData<TaskState>(catalogKey)?.sessions
+        .some((item) => item.id === currentSession.id)
       let session = beginTurn(currentSession, prompt, attachments, queuedMessageId)
       cacheSession(session)
       // The ids ride along with the prompt so every other client attached to
@@ -989,23 +996,48 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         )
         const turnCount = session.turns.at(-1)?.turn_count
         if (turnCount !== undefined) {
+          const cwd = sessionCwd(session, project)
+          let available: boolean | undefined
           try {
-            await captureTurnStart(
-              client,
-              sessionCwd(session, project),
-              session.id,
-              turnCount,
-            )
+            available = await captureTurnStart(client, cwd, session.id, turnCount)
           } catch (error) {
             toast.error(translate(localeRef.current, 'errors.capture_pre_turn_checkpoint', {
               error: errorMessage(error),
             }))
           }
+          if (
+            available === false && !queuedMessageId &&
+            currentSession.workspace?.kind !== 'newWorktree' &&
+            !isProjectlessProject(project, state.projectlessRoot) &&
+            rollbackNoticeCwd !== cwd
+          ) {
+            // Discovery lost the race or the checkout vanished. Return the
+            // unsent draft and let the user make a backup before retrying.
+            const key = daemonKeys.workspace(config.address, cwd)
+            await queryClient.cancelQueries({ queryKey: key, exact: true })
+            queryClient.setQueryData(key, null)
+            throw new MissingRollbackNotice(translate(localeRef.current, 'workspace.rollback_retry'))
+          }
         }
         session = await persistOrdered(session)
         cacheSession(session)
       } catch (error) {
-        cacheSession(currentSession)
+        if (error instanceof MissingRollbackNotice && listed === false) {
+          // Restore the project-scoped composer. Keeping an optimistic row
+          // here would leave the editor pointing at a non-existent session.
+          // Blank tasks keep their project and model in the editor. A stale
+          // cache entry would override changes made before retrying.
+          queryClient.removeQueries({
+            queryKey: daemonKeys.session(config.address, currentSession.id),
+            exact: true,
+          })
+          queryClient.setQueryData<TaskState>(catalogKey, (state) => state && ({
+            ...state,
+            sessions: state.sessions.filter((item) => item.id !== currentSession.id),
+          }))
+        } else {
+          cacheSession(currentSession)
+        }
         throw error
       }
 

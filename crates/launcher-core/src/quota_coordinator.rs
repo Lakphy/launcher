@@ -27,6 +27,48 @@ const SCHEDULER_UNINSTALLED_RECHECK: Duration = Duration::from_secs(60);
 const SCHEDULER_INITIAL_DELAY: Duration = Duration::from_secs(4);
 const SCHEDULER_STAGGER_STEP: Duration = Duration::from_secs(3);
 
+enum NextPoll {
+    At(Instant),
+    // Manual retries and live driver events can change this deadline while
+    // the scheduler sleeps. Read the latest cached outcome until recovery.
+    Retry,
+}
+
+impl NextPoll {
+    fn after(interval: Duration) -> Self {
+        Self::At(Instant::now() + interval)
+    }
+
+    fn due(
+        &mut self,
+        coordinator: &QuotaCoordinator,
+        provider: ProviderKind,
+        now: Instant,
+    ) -> bool {
+        if let Self::At(deadline) = self {
+            return now >= *deadline;
+        }
+        let revision = coordinator.settings.quota_revision(provider);
+        let state = coordinator.provider_state(provider);
+        let slot = state.slot.lock();
+        let Some(last) = slot
+            .last_settled
+            .as_ref()
+            .filter(|last| Some(last.revision) == revision)
+        else {
+            // A settings change invalidated the failure. The caller rechecks
+            // disabled providers before starting a worker.
+            return true;
+        };
+        if last.failures > 0 {
+            return now >= last.at + last.ttl();
+        }
+        let deadline = last.at + crate::usage::quota_poll_interval(provider);
+        *self = Self::At(deadline);
+        now >= deadline
+    }
+}
+
 #[derive(Clone)]
 struct SettledQuota {
     at: Instant,
@@ -376,22 +418,21 @@ impl QuotaCoordinator {
     fn run_scheduler(self: Arc<Self>, shutdown: Arc<AtomicBool>) {
         const MAX_CONCURRENT_PROBES: usize = 4;
         let start = Instant::now();
-        let mut next_due: HashMap<ProviderKind, Instant> = ProviderKind::ALL
+        let mut next_due: HashMap<ProviderKind, NextPoll> = ProviderKind::ALL
             .into_iter()
             .enumerate()
             .map(|(index, provider)| {
-                let offset =
-                    SCHEDULER_INITIAL_DELAY + SCHEDULER_STAGGER_STEP * index as u32;
-                (provider, start + offset)
+                let offset = SCHEDULER_INITIAL_DELAY + SCHEDULER_STAGGER_STEP * index as u32;
+                (provider, NextPoll::At(start + offset))
             })
             .collect();
         let mut in_flight: HashSet<ProviderKind> = HashSet::new();
-        let (done_tx, done_rx) = unbounded::<(ProviderKind, Duration)>();
+        let (done_tx, done_rx) = unbounded::<(ProviderKind, NextPoll)>();
 
         while !shutdown.load(Ordering::Acquire) {
-            while let Ok((provider, interval)) = done_rx.try_recv() {
+            while let Ok((provider, next)) = done_rx.try_recv() {
                 in_flight.remove(&provider);
-                next_due.insert(provider, Instant::now() + interval);
+                next_due.insert(provider, next);
             }
 
             let now = Instant::now();
@@ -404,11 +445,14 @@ impl QuotaCoordinator {
                     if in_flight.contains(&provider) {
                         continue;
                     }
-                    if !next_due.get(&provider).is_some_and(|due| now >= *due) {
+                    if !next_due
+                        .get_mut(&provider)
+                        .is_some_and(|next| next.due(&self, provider, now))
+                    {
                         continue;
                     }
                     if self.settings.quota_revision(provider).is_none() {
-                        next_due.insert(provider, now + SCHEDULER_DISABLED_RECHECK);
+                        next_due.insert(provider, NextPoll::after(SCHEDULER_DISABLED_RECHECK));
                         continue;
                     }
 
@@ -432,39 +476,38 @@ impl QuotaCoordinator {
                                 binary_override.as_deref(),
                             );
                             if !probe.installed {
-                                let _ = worker_tx.send((provider, SCHEDULER_UNINSTALLED_RECHECK));
+                                let _ = worker_tx.send((
+                                    provider,
+                                    NextPoll::after(SCHEDULER_UNINSTALLED_RECHECK),
+                                ));
                                 return;
                             }
                             if worker_shutdown.load(Ordering::Acquire) {
-                                let _ = worker_tx.send((provider, SCHEDULER_RETRY_INTERVAL));
+                                let _ = worker_tx
+                                    .send((provider, NextPoll::after(SCHEDULER_RETRY_INTERVAL)));
                                 return;
                             }
                             let outcome = coordinator.fetch(provider, None, None, false);
-                            let interval = match outcome {
-                                Ok(_) => crate::usage::quota_poll_interval(provider),
-                                Err(_) => coordinator
-                                    .provider_state(provider)
-                                    .slot
-                                    .lock()
-                                    .last_settled
-                                    .as_ref()
-                                    .and_then(|last| last.ttl().checked_sub(last.at.elapsed()))
-                                    .unwrap_or(SCHEDULER_RETRY_INTERVAL),
+                            let next = match outcome {
+                                Ok(_) => {
+                                    NextPoll::after(crate::usage::quota_poll_interval(provider))
+                                }
+                                Err(_) => NextPoll::Retry,
                             };
-                            let _ = worker_tx.send((provider, interval));
+                            let _ = worker_tx.send((provider, next));
                         });
                     if spawn_result.is_err() {
                         in_flight.remove(&provider);
-                        next_due.insert(provider, now + SCHEDULER_RETRY_INTERVAL);
+                        next_due.insert(provider, NextPoll::after(SCHEDULER_RETRY_INTERVAL));
                     }
                 }
             }
 
             if !launched {
                 match done_rx.recv_timeout(SCHEDULER_TICK) {
-                    Ok((provider, interval)) => {
+                    Ok((provider, next)) => {
                         in_flight.remove(&provider);
-                        next_due.insert(provider, Instant::now() + interval);
+                        next_due.insert(provider, next);
                     }
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
@@ -617,6 +660,7 @@ mod tests {
         // Check expiry by looking forward. A fresh Windows runner's monotonic
         // clock may not have 30 minutes of representable history.
         let mut expires = state.slot.lock().last_settled.as_ref().unwrap().at + CACHE_TTL_OK;
+        let mut next = NextPoll::Retry;
         for failures in 1..=7 {
             assert!(
                 coordinator
@@ -636,6 +680,8 @@ mod tests {
             assert!(ttl <= MAX_RETRY);
             prior = ttl;
             expires = settled.at + ttl;
+            assert!(!next.due(&coordinator, provider, expires - Duration::from_millis(1)));
+            assert!(next.due(&coordinator, provider, expires));
             assert!(
                 coordinator
                     .fetch_with_cache_clock(
@@ -659,10 +705,15 @@ mod tests {
         coordinator
             .fetch_with(provider, None, true, || Ok(Some(reading)))
             .unwrap();
-        assert_eq!(
-            state.slot.lock().last_settled.as_ref().unwrap().ttl(),
-            CACHE_TTL_OK
-        );
+        let recovered = state.slot.lock().last_settled.clone().unwrap();
+        assert_eq!(recovered.ttl(), CACHE_TTL_OK);
+        // A force refresh succeeded during the long backoff. The scheduler
+        // must resume at the normal interval, without waiting 30 minutes or
+        // treating expiration of the 30-second reader cache as a new poll.
+        let normal = recovered.at + crate::usage::quota_poll_interval(provider);
+        assert!(normal < expires);
+        assert!(!next.due(&coordinator, provider, normal - Duration::from_millis(1)));
+        assert!(next.due(&coordinator, provider, normal));
         drop(coordinator);
         std::fs::remove_dir_all(root).unwrap();
     }

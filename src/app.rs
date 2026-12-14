@@ -201,6 +201,29 @@ enum ModelPickerTab {
     Provider(ProviderKind),
 }
 
+#[derive(Clone, Copy)]
+struct ProviderUpdateProgress {
+    request: Uuid,
+    stage: launcher_client::ProviderUpdateStage,
+    cancelling: bool,
+}
+
+impl ProviderUpdateProgress {
+    fn can_cancel(self) -> bool {
+        !self.cancelling && self.stage != launcher_client::ProviderUpdateStage::Verifying
+    }
+
+    fn label(self) -> String {
+        use launcher_client::ProviderUpdateStage::*;
+        match self.stage {
+            Verifying => tr!("models.verifying_client"),
+            _ if self.cancelling => tr!("models.cancelling_update"),
+            InstallingNpm => tr!("models.cancel_npm_install"),
+            Installing => tr!("models.cancel_install"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProviderAction {
     Restart,
@@ -1186,6 +1209,7 @@ pub struct Launcher {
     provider_probe_tx: Sender<(u64, ProviderProbe)>,
     provider_probe_events: Receiver<(u64, ProviderProbe)>,
     provider_actions: HashMap<ProviderKind, ProviderAction>,
+    provider_update_progress: HashMap<ProviderKind, ProviderUpdateProgress>,
     provider_model_discoveries: HashSet<ProviderKind>,
     provider_model_discoveries_pending: HashMap<ProviderKind, u64>,
     provider_catalog_generation: u64,
@@ -2547,6 +2571,7 @@ impl Launcher {
                         }
                     }
                     ComposerEvent::Edited => {
+                        this.prepare_file_mentions(cx);
                         this.schedule_composer_draft_save(cx);
                         cx.notify();
                     }
@@ -2899,6 +2924,7 @@ impl Launcher {
                 provider_probe_tx,
                 provider_probe_events,
                 provider_actions: HashMap::new(),
+                provider_update_progress: HashMap::new(),
                 provider_model_discoveries: HashSet::new(),
                 provider_model_discoveries_pending: HashMap::new(),
                 provider_catalog_generation: 0,

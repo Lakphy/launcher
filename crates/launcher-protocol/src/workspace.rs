@@ -201,6 +201,11 @@ pub enum WorkspaceOperation {
         cwd: PathBuf,
         session_id: Uuid,
         turn_count: usize,
+        /// Request Bool indicating whether a rollback point was created.
+        /// Older daemons ignore this flag and only return Ack.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        report_available: Option<bool>,
     },
     CaptureTurn {
         #[ts(type = "string")]

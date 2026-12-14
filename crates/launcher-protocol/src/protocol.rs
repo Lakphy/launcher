@@ -146,6 +146,23 @@ pub struct ReplayCursor {
     pub sequence: u64,
 }
 
+/// Only sent to the connection which opted into progress for this request.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderUpdateStage {
+    Installing,
+    InstallingNpm,
+    Verifying,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ProviderUpdateFailure {
+    TimedOut,
+    Cancelled,
+    Failed { message: String },
+}
+
 /// Live terminal directory. The request envelope uses terminal_id as
 /// session_id and a different, per-shell runtime_id. A terminal is never an
 /// agent session, and its output cursor is independent of the chat journal.
@@ -255,6 +272,14 @@ pub enum Command {
     UpdateProviderClient {
         provider: ProviderKind,
         expected_path: PathBuf,
+        /// Older v9 clients only understand ProviderProbe or an RPC error.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        report_progress: Option<bool>,
+    },
+    CancelProviderUpdate {
+        provider: ProviderKind,
+        update_request_id: Uuid,
     },
     RefreshProviderModels {
         provider: ProviderKind,
@@ -621,6 +646,10 @@ pub enum ServerMessage {
         request_id: Uuid,
         outcome: ResponseOutcome,
     },
+    ProviderUpdateProgress {
+        request_id: Uuid,
+        stage: ProviderUpdateStage,
+    },
     /// Concatenate in index order to reconstruct one response. Each chunk is
     /// UTF-8 text, each connection owns its fragments, and the cap is 64 MiB.
     ResponseChunk {
@@ -706,6 +735,12 @@ pub enum ResponsePayload {
     ProviderProbe {
         probe: ProviderProbe,
         version: Option<String>,
+    },
+    /// The installer failed, but it may already have replaced the executable.
+    ProviderUpdateFailed {
+        probe: ProviderProbe,
+        version: Option<String>,
+        failure: ProviderUpdateFailure,
     },
     ProviderInspection {
         snapshot: ProviderInspectSnapshot,

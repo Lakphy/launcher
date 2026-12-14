@@ -54,7 +54,7 @@ fn trim_resident_transcripts(state: &mut PersistedState, pinned: &HashSet<Uuid>)
 
 pub struct LauncherBackend {
     tasks: Arc<Authority>,
-    updating_providers: Mutex<HashSet<ProviderKind>>,
+    updating_providers: crate::provider_maintenance::Updates,
     discovery: discovery::Discovery,
     terminals: crate::terminal::Registry,
     #[cfg(all(test, unix))]
@@ -105,7 +105,7 @@ impl LauncherBackend {
         ));
         Ok(Self {
             tasks: Arc::new(Authority::new(task_store, task_state, removed_session_ids)?),
-            updating_providers: Mutex::default(),
+            updating_providers: Default::default(),
             discovery: discovery::Discovery::default(),
             terminals: crate::terminal::Registry::new()?,
             #[cfg(all(test, unix))]
@@ -337,10 +337,25 @@ impl LauncherBackend {
                     .remember_cli_version(provider, version.as_deref());
                 Ok(ResponsePayload::ProviderProbe { probe, version })
             }
+            Command::CancelProviderUpdate {
+                provider,
+                update_request_id,
+            } => {
+                anyhow::ensure!(
+                    cfg!(unix),
+                    "Installer cancellation requires process group support"
+                );
+                self.updating_providers.cancel(provider, update_request_id);
+                Ok(ResponsePayload::Ack)
+            }
             Command::UpdateProviderClient {
                 provider,
                 expected_path,
+                report_progress,
             } => {
+                let update = self
+                    .updating_providers
+                    .begin(provider, request.request_id)?;
                 ensure_shell_environment();
                 let settings = self.settings.get();
                 let binary_override = settings
@@ -354,20 +369,37 @@ impl LauncherBackend {
                         provider.display_name()
                     );
                 }
-                if !self.updating_providers.lock().insert(provider) {
-                    bail!("{} is already updating", provider.display_name());
+                let progress = report_progress == Some(true) && !request.request_id.is_nil();
+                let result = update.run(
+                    probe,
+                    crate::provider_maintenance::UPDATE_TIMEOUT,
+                    |stage| {
+                        // Only offer cancellation when the installer and its helpers
+                        // share a process group that we can terminate together.
+                        if progress
+                            && (cfg!(unix)
+                                || stage == launcher_protocol::ProviderUpdateStage::Verifying)
+                        {
+                            events.update_progress(request.request_id, stage);
+                        }
+                    },
+                )?;
+                if let ResponsePayload::ProviderProbe { version, .. }
+                | ResponsePayload::ProviderUpdateFailed { version, .. } = &result
+                {
+                    self.quota
+                        .remember_cli_version(provider, version.as_deref());
                 }
-                let updated = crate::provider_maintenance::update_client(provider, &expected_path);
-                self.updating_providers.lock().remove(&provider);
-                updated?;
-                let probe = crate::model::provider_probe(provider, binary_override);
-                let version = probe
-                    .path
-                    .as_deref()
-                    .and_then(crate::model::probe_provider_version);
-                self.quota
-                    .remember_cli_version(provider, version.as_deref());
-                Ok(ResponsePayload::ProviderProbe { probe, version })
+                if !progress && let ResponsePayload::ProviderUpdateFailed { failure, .. } = &result
+                {
+                    use launcher_protocol::ProviderUpdateFailure::*;
+                    match failure {
+                        TimedOut => bail!("Client update timed out"),
+                        Cancelled => bail!("Client update cancelled"),
+                        Failed { message } => bail!("{message}"),
+                    }
+                }
+                Ok(result)
             }
             Command::RefreshProviderModels {
                 provider,
@@ -1310,7 +1342,7 @@ impl Backend for LauncherBackend {
     fn maintenance_blockers(&self) -> Vec<(&'static str, usize)> {
         let mut counts = self.tasks.blockers();
         counts.push(("activeTerminals", self.terminals.active()));
-        counts.push(("providerUpdates", self.updating_providers.lock().len()));
+        counts.push(("providerUpdates", self.updating_providers.len()));
         counts.retain(|(_, count)| *count > 0);
         counts
     }
@@ -2499,6 +2531,7 @@ fn handle_driver_command(
         | Command::UpdateSettings { .. }
         | Command::SetLocale { .. }
         | Command::UpdateProviderClient { .. }
+        | Command::CancelProviderUpdate { .. }
         | Command::RefreshProviderModels { .. }
         | Command::InspectProvider { .. }
         | Command::ReadProviderSkill { .. }

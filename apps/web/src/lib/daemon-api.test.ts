@@ -290,7 +290,14 @@ describe('browseDaemonDirectory', () => {
 })
 
 describe('turn checkpoints', () => {
-  test('captures the immutable starting ref on the daemon host', async () => {
+  test('distinguishes an unavailable starting ref from a captured one', async () => {
+    for (const value of [false, true]) {
+      const { client } = workspaceDaemon(() => ({ type: 'bool', value }))
+      await expect(captureTurnStart(client, '/srv/launcher', 'session', 1)).resolves.toBe(value)
+    }
+  })
+
+  test('accepts legacy starting checkpoint acknowledgements without assuming success', async () => {
     let command: unknown
     const client = {
       request: async (next: unknown) => {
@@ -307,6 +314,7 @@ describe('turn checkpoints', () => {
         cwd: '/srv/launcher',
         session_id: 'session',
         turn_count: 2,
+        report_available: true,
       },
     })
   })

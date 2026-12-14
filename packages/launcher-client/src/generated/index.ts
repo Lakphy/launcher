@@ -69,6 +69,8 @@ export type { ProviderSessionSummary } from "./ProviderSessionSummary";
 export type { ProviderSkillDocument } from "./ProviderSkillDocument";
 export type { ProviderSkillInfo } from "./ProviderSkillInfo";
 export type { ProviderSlice } from "./ProviderSlice";
+export type { ProviderUpdateFailure } from "./ProviderUpdateFailure";
+export type { ProviderUpdateStage } from "./ProviderUpdateStage";
 export type { QueuedMessage } from "./QueuedMessage";
 export type { QuotaSample } from "./QuotaSample";
 export type { ReasoningBlock } from "./ReasoningBlock";

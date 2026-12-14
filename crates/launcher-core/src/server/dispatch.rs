@@ -160,7 +160,9 @@ impl RequestDispatcher {
             &self.runtime
         } else if matches!(
             request.command,
-            Command::GetSettings
+            // A stuck installer can occupy every background worker.
+            Command::CancelProviderUpdate { .. }
+                | Command::GetSettings
                 | Command::HydrateSession { .. }
                 | Command::LoadTaskState
                 | Command::LoadComposerDrafts
