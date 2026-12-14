@@ -40,6 +40,10 @@ const MAX_REPLAY_BYTES_PER_RUNTIME: usize = 8 * 1024 * 1024;
 const MAX_REPLAY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_QUEUED_MESSAGES_PER_SUBSCRIBER: usize = 16384;
 const MAX_QUEUED_BYTES_PER_SUBSCRIBER: usize = 64 * 1024 * 1024;
+// Keep the rest of the RPC socket usable during a large PTY burst. Charging
+// for each frame also bounds the queue to fewer than 1024 tiny terminal reads.
+const TERMINAL_QUEUE_BUDGET: usize = 2 * 1024 * 1024;
+const TERMINAL_FRAME_CHARGE: usize = 2048;
 const MAX_CACHED_RESPONSES: usize = 2048;
 /// Responses are cached by request id so a client that missed a reply can
 /// fetch it after reconnecting. Caching is bounded by bytes as well as count:
@@ -122,6 +126,7 @@ pub trait Backend: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct EventSink {
     observed: Weak<Mutex<QueueObservations>>,
+    subscriber_id: Option<u64>,
     session_id: Uuid,
     runtime_id: Uuid,
     hub: Arc<Hub>,
@@ -195,16 +200,74 @@ impl EventSink {
     }
 
     pub fn send(&self, event: WireDriverEvent) -> anyhow::Result<()> {
-        self.hub.emit(self.session_id, self.runtime_id, event, true)
+        self.hub.emit(self.session_id, self.runtime_id, event)
     }
 
-    /// Broadcast a live-only event without retaining it in the replay journal.
-    /// High-volume PTY output is meaningful only to a terminal emulator that
-    /// is currently attached; replaying raw chunks into a fresh emulator would
-    /// also retain an unbounded terminal transcript in daemon memory.
-    pub fn send_ephemeral(&self, event: WireDriverEvent) -> anyhow::Result<()> {
-        self.hub
-            .emit(self.session_id, self.runtime_id, event, false)
+    /// A terminal attachment belongs to an authenticated connection, never
+    /// to a client-supplied id. Do not route it through the chat journal.
+    pub(crate) fn terminal_peer(&self) -> anyhow::Result<TerminalPeer> {
+        let id = self
+            .subscriber_id
+            .context("terminal requires a connection")?;
+        let outgoing = self
+            .hub
+            .state
+            .lock()
+            .subscribers
+            .get(&id)
+            .cloned()
+            .context("terminal connection is closed")?;
+        Ok(TerminalPeer {
+            id,
+            epoch: self.hub.epoch,
+            outgoing,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TerminalPeer {
+    pub id: u64,
+    epoch: Uuid,
+    outgoing: Outbox,
+}
+
+impl TerminalPeer {
+    pub fn connected(&self) -> bool {
+        !self.outgoing.messages.is_closed()
+    }
+
+    pub fn encode(
+        &self,
+        session_id: Uuid,
+        runtime_id: Uuid,
+        sequence: u64,
+        event: WireDriverEvent,
+    ) -> Utf8Bytes {
+        serde_json::to_string(&ServerMessage::Event(SequencedEvent {
+            session_id,
+            runtime_id,
+            sequence,
+            event,
+            epoch: self.epoch,
+        }))
+        .expect("terminal event")
+        .into()
+    }
+
+    pub fn enqueue(&self, text: Utf8Bytes) -> bool {
+        self.outgoing.enqueue(text)
+    }
+
+    pub fn enqueue_output(&self, text: Utf8Bytes) -> bool {
+        let charge = text.len() + TERMINAL_FRAME_CHARGE;
+        let counter = &self.outgoing.terminal_bytes;
+        if counter.fetch_add(charge, Ordering::Relaxed) + charge > TERMINAL_QUEUE_BUDGET {
+            counter.fetch_sub(charge, Ordering::Relaxed);
+            return false;
+        }
+        self.outgoing
+            .enqueue_reserved(text, None, Some(counter.clone()))
     }
 }
 
@@ -217,18 +280,23 @@ struct Outbox {
     chunks: bool,
     messages: smol::channel::Sender<QueuedFrame>,
     bytes: Arc<AtomicUsize>,
+    terminal_bytes: Arc<AtomicUsize>,
 }
 
 struct QueuedFrame {
     chunk: Option<(Uuid, u32, usize)>,
     text: Utf8Bytes,
     live_bytes: Option<Arc<AtomicUsize>>,
+    terminal_bytes: Option<Arc<AtomicUsize>>,
 }
 
 impl Drop for QueuedFrame {
     fn drop(&mut self) {
         if let Some(bytes) = &self.live_bytes {
             bytes.fetch_sub(self.text.len(), Ordering::Relaxed);
+        }
+        if let Some(bytes) = &self.terminal_bytes {
+            bytes.fetch_sub(self.text.len() + TERMINAL_FRAME_CHARGE, Ordering::Relaxed);
         }
     }
 }
@@ -243,6 +311,7 @@ impl Outbox {
                 chunks: false,
                 messages,
                 bytes: Arc::default(),
+                terminal_bytes: Arc::default(),
             },
             rx,
         )
@@ -253,10 +322,20 @@ impl Outbox {
     }
 
     fn enqueue_frame(&self, text: Utf8Bytes, request_id: Option<Uuid>) -> bool {
+        self.enqueue_reserved(text, request_id, None)
+    }
+
+    fn enqueue_reserved(
+        &self,
+        text: Utf8Bytes,
+        request_id: Option<Uuid>,
+        terminal_bytes: Option<Arc<AtomicUsize>>,
+    ) -> bool {
         let frame = QueuedFrame {
             chunk: request_id.map(|id| (id, 0, 0)),
             text,
             live_bytes: Some(self.bytes.clone()),
+            terminal_bytes,
         };
         let size = frame.text.len();
         let prior = self.bytes.fetch_add(size, Ordering::Relaxed);
@@ -456,6 +535,7 @@ impl Hub {
     fn event_sink(self: &Arc<Self>, session_id: Uuid, runtime_id: Uuid) -> EventSink {
         EventSink {
             observed: Weak::new(),
+            subscriber_id: None,
             session_id,
             runtime_id,
             hub: self.clone(),
@@ -517,7 +597,6 @@ impl Hub {
         session_id: Uuid,
         runtime_id: Uuid,
         event: WireDriverEvent,
-        replayable: bool,
     ) -> anyhow::Result<()> {
         let mut state = self.state.lock();
         if state.active_runtimes.get(&session_id) != Some(&runtime_id) {
@@ -527,9 +606,6 @@ impl Hub {
         let sequence = state.next_sequences.entry(key).or_default();
         *sequence = sequence.saturating_add(1);
         let sequence = *sequence;
-        if !replayable && state.subscribers.is_empty() {
-            return Ok(());
-        }
         let message = ServerMessage::Event(SequencedEvent {
             session_id,
             runtime_id,
@@ -538,9 +614,7 @@ impl Hub {
             event,
         });
         let text: Utf8Bytes = serde_json::to_string(&message)?.into();
-        if replayable {
-            state.journal.push(key, sequence, text.clone());
-        }
+        state.journal.push(key, sequence, text.clone());
         Self::broadcast_text(&mut state, text, None);
         Ok(())
     }
@@ -606,6 +680,7 @@ impl Hub {
             replay.extend(runtime.entries.range(start..).map(|entry| QueuedFrame {
                 text: entry.text.clone(),
                 live_bytes: None,
+                terminal_bytes: None,
                 chunk: None,
             }));
         }
@@ -629,6 +704,7 @@ impl Hub {
                     .expect("catalog invalidation")
                     .into(),
                 live_bytes: None,
+                terminal_bytes: None,
                 chunk: None,
             });
         }
@@ -1076,6 +1152,8 @@ fn handle_connection(
                 "responseChunks".into(),
                 "operationReview".into(),
                 "dedicatedTransfers".into(),
+                #[cfg(unix)]
+                "terminalV2".into(),
             ]),
             remembered_session: remembered_session.or(gateway_ticket),
         },
@@ -1287,12 +1365,25 @@ fn command_targets_runtime(command: &Command) -> bool {
             | Command::Fork { .. }
             | Command::ForkSessionFromResponse { .. }
             | Command::RewindSessionToMessage { .. }
-            | Command::OpenTerminal { .. }
+            | Command::CloseSession
+            | Command::RemoveSession
+    ) || terminal_command(command)
+}
+
+// A cached ACK cannot restore a connection-bound subscription or authorize
+// the current writer. Terminal operations always consult the live registry.
+fn terminal_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::OpenTerminal { .. }
+            | Command::CreateTerminal { .. }
+            | Command::ListTerminals { .. }
+            | Command::AttachTerminal { .. }
+            | Command::DetachTerminal
+            | Command::SetTerminalKeepAlive { .. }
             | Command::WriteTerminal { .. }
             | Command::ResizeTerminal { .. }
             | Command::CloseTerminal
-            | Command::CloseSession
-            | Command::RemoveSession
     )
 }
 
@@ -1343,6 +1434,7 @@ fn handle_request(
     let session_id = request.session_id;
     let runtime_id = request.runtime_id;
     let cacheable = !durable_operation(&request.command)
+        && !terminal_command(&request.command)
         && !matches!(
             request.command,
             Command::SessionHead | Command::ReviewOperations
@@ -1352,7 +1444,7 @@ fn handle_request(
     // The hub owns the generation across idle mailbox retirement. Close only
     // the addressed generation unless the operation invalidates the session.
     let closes_runtime = match request.command {
-        Command::CloseSession | Command::CloseTerminal => Some(Some(runtime_id)),
+        Command::CloseSession => Some(Some(runtime_id)),
         Command::RemoveSession | Command::RewindSessionToMessage { .. } => Some(None),
         _ => None,
     };
@@ -1373,10 +1465,7 @@ fn handle_request(
             | Command::ApplyComposerDraftChanges { .. }
             | Command::RemoveSession
     );
-    let starts_runtime = matches!(
-        &request.command,
-        Command::Start { .. } | Command::OpenTerminal { .. }
-    );
+    let starts_runtime = matches!(&request.command, Command::Start { .. });
     let (mut outcome, executed) = if !notification
         && cacheable
         && let Some(cached) = hub.cached_response(key)
@@ -1384,9 +1473,7 @@ fn handle_request(
         (cached, false)
     } else {
         if starts_runtime {
-            let provider_source =
-                matches!(&request.command, Command::Start { .. }).then_some(source_subscriber_id);
-            hub.begin_runtime(session_id, runtime_id, provider_source);
+            hub.begin_runtime(session_id, runtime_id, Some(source_subscriber_id));
         }
         let operation = request.command.operation_name();
         let provider = match &request.command {
@@ -1432,6 +1519,7 @@ fn handle_request(
                 .insert(session_id, (runtime_id, source_subscriber_id))
         });
         let mut sink = hub.event_sink(session_id, runtime_id);
+        sink.subscriber_id = Some(source_subscriber_id);
         sink.observed = Arc::downgrade(&outgoing.observed);
         let result = backend.handle(request, sink);
         if result.is_err()
@@ -2399,7 +2487,6 @@ mod tests {
                 session_id,
                 runtime_id,
                 WireDriverEvent::new("textDelta", json!("private")),
-                true,
             )
             .unwrap()
         };
@@ -2577,7 +2664,9 @@ mod tests {
                 "resyncRequired",
                 "responseChunks",
                 "operationReview",
-                "dedicatedTransfers"
+                "dedicatedTransfers",
+                #[cfg(unix)]
+                "terminalV2",
             ]
         );
         assert!(info.epoch.is_some());
@@ -2860,12 +2949,11 @@ mod tests {
     fn dropping_an_idle_terminal_does_not_wait_for_output() {
         let root = std::env::temp_dir().join(format!("launcher-terminal-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
-        let hub = Arc::new(Hub::default());
         let terminal = crate::terminal::DaemonTerminal::open_with_shell(
             &root,
             80,
             24,
-            hub.event_sink(Uuid::new_v4(), Uuid::new_v4()),
+            Box::new(|_| {}),
             terminal_test_shell("while IFS= read -r line; do :; done"),
         )
         .unwrap();
@@ -2879,6 +2967,311 @@ mod tests {
             finished.recv_timeout(Duration::from_secs(3)).is_ok(),
             "dropping an idle daemon terminal blocked on its output reader"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_shell_exit_is_detected_while_a_descendant_keeps_writing() {
+        use crate::terminal::{DaemonTerminal, PtyEvent};
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let terminal = DaemonTerminal::open_with_shell(
+            &std::env::temp_dir(),
+            80,
+            24,
+            Box::new(move |event| {
+                if let PtyEvent::Exited(code) = event {
+                    let _ = tx.send(code);
+                }
+            }),
+            terminal_test_shell(
+                r#"trap '' HUP
+                (i=0; while [ "$i" -lt 80 ]; do
+                    printf '.' || break
+                    sleep 0.05
+                    i=$((i + 1))
+                done) &
+                exit 13"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Some(13));
+        drop(terminal);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_lag_releases_writer_without_losing_control_traffic_or_history() {
+        let root = std::env::temp_dir().join(format!("launcher-terminal-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let backend = LauncherBackend::new(
+            DaemonSettingsStore::open(root.join("settings.json")).unwrap(),
+            StateStore::daemon(root.join("app.db")),
+        )
+        .unwrap()
+        .with_terminal_shell(terminal_test_shell(
+            "printf 'marker\\n'; while IFS= read -r line; do :; done",
+        ));
+        let hub = Arc::new(Hub::default());
+        let (outgoing, inbox) = test_outbox();
+        let (id, _) = hub.subscribe(&[], outgoing.clone());
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        let submit = |command| {
+            let mut sink = hub.event_sink(session_id, runtime_id);
+            sink.subscriber_id = Some(id);
+            backend.handle(
+                Request {
+                    request_id: Uuid::new_v4(),
+                    session_id,
+                    runtime_id,
+                    command,
+                },
+                sink,
+            )
+        };
+        let read = |kind: &str| {
+            let ServerMessage::Event(event) = inbox.recv_timeout(Duration::from_secs(3)).unwrap()
+            else {
+                panic!("expected terminal event")
+            };
+            assert_eq!(event.event.kind, kind);
+            event.event.payload
+        };
+        // Reserve the budget for another terminal on this socket.
+        outgoing
+            .terminal_bytes
+            .store(TERMINAL_QUEUE_BUDGET, Ordering::Relaxed);
+        submit(Command::CreateTerminal {
+            cwd: root.clone(),
+            cols: 80,
+            rows: 24,
+        })
+        .unwrap();
+        read("terminalAttached");
+        read("terminalReady");
+        read("terminalLagged");
+        assert!(!outgoing.messages.is_closed());
+        assert!(submit(Command::WriteTerminal { data: vec![b'x'] }).is_err());
+        outgoing.terminal_bytes.store(0, Ordering::Relaxed);
+        submit(Command::AttachTerminal {
+            after_sequence: u64::MAX,
+            claim_if_free: true,
+            take_control: false,
+        })
+        .unwrap();
+        let attached = read("terminalAttached");
+        assert_eq!(attached["writable"], true);
+        assert_eq!(attached["gap"], true);
+        let replay = read("terminalOutput");
+        assert_eq!(replay["replay"], true);
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(replay["data"].as_str().unwrap())
+            .unwrap();
+        assert!(data.starts_with(b"marker"));
+        read("terminalReady");
+        assert_eq!(outgoing.terminal_bytes.load(Ordering::Relaxed), 0);
+        submit(Command::CloseTerminal).unwrap();
+        drop(backend);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn websocket_terminal_v2_reattaches_without_respawn_and_enforces_one_writer() {
+        let root = std::env::temp_dir().join(format!("launcher-terminal-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let backend = Arc::new(
+            LauncherBackend::new(
+                DaemonSettingsStore::open(root.join("settings.json")).unwrap(),
+                StateStore::daemon(root.join("app.db")),
+            )
+            .unwrap()
+            .with_terminal_shell(terminal_test_shell(
+                r#"printf 'ready\n'
+               while IFS= read -r line; do
+                 case "$line" in
+                    end) exit 7 ;;
+                    save) saved=survived ;;
+                 esac
+                 printf 'result=%s:%s\n' "$saved" "$line"
+               done"#,
+            )),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_shutdown = shutdown.clone();
+        let server_backend = backend.clone();
+        let server = std::thread::spawn(move || {
+            serve(
+                listener,
+                "secret".into(),
+                server_backend,
+                server_shutdown,
+                ServerOptions::default(),
+            )
+            .unwrap()
+        });
+        let connect = || DaemonClient::connect(&address, "secret".into()).unwrap();
+        let first = connect();
+        let second = connect();
+        let id = Uuid::new_v4();
+        let run = Uuid::new_v4();
+        let first_subscription = first.subscribe_terminal(id, run).unwrap();
+        let a = first_subscription.events();
+        let second_subscription = second.subscribe_terminal(id, run).unwrap();
+        let b = second_subscription.events();
+        let read = |events: &Receiver<SequencedEvent>, kind: &str| {
+            let event = events.recv_timeout(Duration::from_secs(3)).unwrap().event;
+            assert_eq!(event.kind, kind);
+            event.payload
+        };
+        let create = || Command::CreateTerminal {
+            cwd: root.clone(),
+            cols: 80,
+            rows: 24,
+        };
+        let attach = |after_sequence, take_control| Command::AttachTerminal {
+            after_sequence,
+            take_control,
+            claim_if_free: true,
+        };
+        let write = |s: &str| Command::WriteTerminal {
+            data: format!("{s}\r").into_bytes(),
+        };
+        let list = |client: &DaemonClient, cwd: PathBuf| {
+            let ResponsePayload::TerminalList { terminals } = client
+                .request(Uuid::nil(), Uuid::nil(), Command::ListTerminals { cwd })
+                .unwrap()
+            else {
+                panic!("expected terminal list")
+            };
+            terminals
+        };
+        assert!(
+            first
+                .daemon_info()
+                .capabilities
+                .iter()
+                .any(|s| s == "terminalV2")
+        );
+        assert!(second.request(id, run, attach(0, false)).is_err());
+        first.request(id, run, create()).unwrap();
+        assert_eq!(read(a, "terminalAttached")["writable"], true);
+        assert_eq!(read(a, "terminalReady")["sequence"], 0);
+        terminal_output_until(a, b"ready");
+        assert!(b.is_empty(), "unattached clients received shell output");
+        assert!(list(&second, root.join("other")).is_empty());
+        assert!(list(&second, root.clone())[0].has_writer);
+        first.request(id, run, write("save")).unwrap();
+        terminal_output_until(a, b"result=survived:save");
+
+        // Neither the old open command nor a duplicate create can replace the shell.
+        assert!(
+            second
+                .request(
+                    id,
+                    run,
+                    Command::OpenTerminal {
+                        cwd: root.clone(),
+                        cols: 80,
+                        rows: 24,
+                    }
+                )
+                .is_err()
+        );
+        assert!(second.request(id, Uuid::new_v4(), create()).is_err());
+        second.request(id, run, create()).unwrap();
+        let attached = read(b, "terminalAttached");
+        assert_eq!(attached["writable"], false);
+        assert_eq!(attached["gap"], false);
+        let replay = read(b, "terminalOutput");
+        assert_eq!(replay["replay"], true);
+        let cursor = read(b, "terminalReady")["sequence"].as_u64().unwrap();
+        assert_eq!(replay["sequence"], cursor);
+        for command in [
+            write("blocked"),
+            Command::ResizeTerminal { cols: 1, rows: 1 },
+            Command::CloseTerminal,
+            Command::SetTerminalKeepAlive { keep_alive: true },
+        ] {
+            assert!(second.request(id, run, command).is_err());
+        }
+        second.request(id, run, attach(cursor, true)).unwrap();
+        assert_eq!(read(b, "terminalAttached")["writable"], true);
+        assert_eq!(read(b, "terminalReady")["sequence"], cursor);
+        assert_eq!(read(a, "terminalControl")["writable"], false);
+        assert!(first.request(id, run, write("blocked")).is_err());
+        first.request(id, run, Command::DetachTerminal).unwrap();
+        second
+            .request(
+                id,
+                run,
+                Command::ResizeTerminal {
+                    cols: 101,
+                    rows: 38,
+                },
+            )
+            .unwrap();
+        assert_eq!(read(b, "terminalControl")["cols"], 101);
+        second
+            .request(id, run, Command::SetTerminalKeepAlive { keep_alive: true })
+            .unwrap();
+        assert_eq!(read(b, "terminalControl")["keepAlive"], true);
+        second.request(id, run, write("check")).unwrap();
+        terminal_output_until(b, b"result=survived:check");
+        assert!(a.is_empty());
+        drop(second_subscription);
+        drop(second); // socket loss, not an explicit detach
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while list(&first, root.clone())[0].has_writer {
+            assert!(std::time::Instant::now() < until, "writer was not released");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        first.request(id, run, attach(cursor, false)).unwrap();
+        let state = read(a, "terminalAttached");
+        assert_eq!(state["writable"], true);
+        assert_eq!(state["keepAlive"], true);
+        assert_eq!(state["cols"], 101);
+        let delta = read(a, "terminalOutput");
+        assert_eq!(delta["firstSequence"], cursor + 1);
+        assert_eq!(read(a, "terminalReady")["sequence"], delta["sequence"]);
+        first.request(id, run, write("end")).unwrap();
+        loop {
+            let event = a.recv_timeout(Duration::from_secs(3)).unwrap().event;
+            if event.kind == "terminalExited" {
+                assert_eq!(event.payload["closed"], false);
+                assert_eq!(event.payload["exitCode"], 7);
+                break;
+            }
+            assert_eq!(event.kind, "terminalOutput");
+        }
+        assert!(
+            !backend
+                .maintenance_blockers()
+                .iter()
+                .any(|(name, _)| *name == "activeTerminals")
+        );
+        let ended = list(&first, root.clone());
+        assert!(ended[0].exited && !ended[0].keep_alive && !ended[0].has_writer);
+        first.request(id, run, attach(0, false)).unwrap();
+        let attached = read(a, "terminalAttached");
+        assert_eq!(attached["writable"], false);
+        assert_eq!(attached["keepAlive"], false);
+        assert_eq!(read(a, "terminalOutput")["replay"], true);
+        read(a, "terminalReady");
+        let replayed_exit = read(a, "terminalExited");
+        assert_eq!(replayed_exit["closed"], false);
+        assert_eq!(replayed_exit["exitCode"], 7);
+        first.request(id, run, Command::CloseTerminal).unwrap();
+        assert_eq!(read(a, "terminalExited")["closed"], true);
+        assert!(list(&first, root.clone()).is_empty());
+        assert!(first.request(id, run, attach(0, true)).is_err());
+        assert!(first.last_sequences().is_empty());
+        shutdown.store(true, Ordering::Release);
+        server.join().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2934,7 +3327,8 @@ mod tests {
 
         let client = DaemonClient::connect(&address.to_string(), "secret".into()).unwrap();
         let terminal_id = Uuid::new_v4();
-        let events = client.subscribe(terminal_id, terminal_id);
+        let subscription = client.subscribe_terminal(terminal_id, terminal_id).unwrap();
+        let events = subscription.events();
         assert!(matches!(
             client
                 .request(
@@ -2951,7 +3345,7 @@ mod tests {
         ));
         // Wait until the shell has installed its signal handler. Receiving
         // local echo alone does not prove that shell startup has completed.
-        let ready = terminal_output_until(&events, b"\n");
+        let ready = terminal_output_until(events, b"\n");
         let child_pid: libc::pid_t = String::from_utf8_lossy(&ready)
             .trim()
             .strip_prefix("ready:")
@@ -2970,7 +3364,7 @@ mod tests {
 
         // The response prefix is absent from the input, so a PTY echo cannot
         // satisfy this assertion before the child has actually read it.
-        terminal_output_until(&events, b"received:launcher-terminal-round-trip");
+        terminal_output_until(events, b"received:launcher-terminal-round-trip");
 
         let (closed, finished) = bounded(1);
         let closing_client = client.clone();

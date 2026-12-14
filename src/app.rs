@@ -1533,6 +1533,10 @@ pub struct Launcher {
     /// since the event handler has no `Context` to refresh them itself.
     workspace_queries_stale: bool,
     right_panel_terminals: HashMap<Uuid, Entity<TerminalView>>,
+    #[cfg(launcher_ghostty)]
+    terminal_directory: QueryCache<PathBuf, Result<Vec<launcher_client::TerminalInfo>, String>>,
+    #[cfg(launcher_ghostty)]
+    visible_terminal: Option<Uuid>,
     right_panel_browsers: HashMap<Uuid, Entity<BrowserView>>,
     /// Recency sequence per browser tab so only the most recently used
     /// background webviews stay resident across tabs and sessions.
@@ -3079,6 +3083,10 @@ impl Launcher {
                 working_trees: QueryCache::new(MAX_CACHED_WORKSPACES),
                 workspace_queries_stale: false,
                 right_panel_terminals: HashMap::new(),
+                #[cfg(launcher_ghostty)]
+                terminal_directory: QueryCache::new(1),
+                #[cfg(launcher_ghostty)]
+                visible_terminal: None,
                 right_panel_browsers: HashMap::new(),
                 right_panel_browser_lru: HashMap::new(),
                 right_panel_browser_lru_clock: 0,

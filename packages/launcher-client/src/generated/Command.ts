@@ -41,4 +41,16 @@ expectedTailId?: string, } | { "type": "rewindSessionToMessage", turnCount: numb
 /**
  * Reject a stale edit if another device has already changed the tail.
  */
-expectedTailId?: string, } | { "type": "forkProviderSession", request: ProviderSessionForkRequest, } | { "type": "workspace", operation: WorkspaceOperation, } | { "type": "openTerminal", cwd: string, cols: number, rows: number, } | { "type": "writeTerminal", data: string, } | { "type": "resizeTerminal", cols: number, rows: number, } | { "type": "closeTerminal" } | { "type": "closeSession" };
+expectedTailId?: string, } | { "type": "forkProviderSession", request: ProviderSessionForkRequest, } | { "type": "workspace", operation: WorkspaceOperation, } | { "type": "openTerminal", cwd: string, cols: number, rows: number, } | { "type": "listTerminals", cwd: string, } | { "type": "createTerminal", cwd: string, cols: number, rows: number, } | { "type": "attachTerminal",
+/**
+ * Last terminalOutput.payload.sequence consumed by this emulator.
+ */
+afterSequence: number,
+/**
+ * Explicit takeover, even when another device still has control.
+ */
+takeControl: boolean,
+/**
+ * Restore an interrupted writer only if nobody took over.
+ */
+claimIfFree: boolean, } | { "type": "detachTerminal" } | { "type": "setTerminalKeepAlive", keepAlive: boolean, } | { "type": "writeTerminal", data: string, } | { "type": "resizeTerminal", cols: number, rows: number, } | { "type": "closeTerminal" } | { "type": "closeSession" };

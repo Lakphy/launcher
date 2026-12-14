@@ -7,6 +7,7 @@ import type {
   ProviderKind,
   ProviderSessionSummary,
   ReviewDiffSource,
+  TerminalInfo,
 } from '@launcher/client'
 import { useQueryClient } from '@tanstack/react-query'
 import { toast } from '@ui-sdk/react/toast'
@@ -277,6 +278,14 @@ const styles = stylex.create({
 interface SessionRightPanelState {
   tabs: RightPanelTab[]
   activeTabId: string | null
+}
+
+function terminalTab(cwd: string, title: string, shell?: TerminalInfo): RightPanelTab {
+  const id = shell?.terminalId ?? crypto.randomUUID()
+  return {
+    id, kind: 'terminal', title,
+    target: { terminalId: id, runtimeId: shell?.runtimeId ?? crypto.randomUUID(), cwd, existing: !!shell },
+  }
 }
 
 export function LauncherApp() {
@@ -626,6 +635,12 @@ export function LauncherApp() {
       toast.error(cause instanceof Error ? cause.message : String(cause))
     }
   }, [client, handleAddProjectPath])
+
+  // A daemon connection has one subscription per terminal. Do not offer
+  // another tab for a shell that is already attached in a different task.
+  const openTerminalIds = useMemo(() => new Set(Object.values(rightPanelBySession)
+    .flatMap(({ tabs }) => tabs.filter((tab) => tab.kind === 'terminal').map((tab) => tab.id))),
+  [rightPanelBySession])
 
   const openRightPanelTab = useCallback(
     (tab: RightPanelTab) => {
@@ -1565,11 +1580,7 @@ export function LauncherApp() {
                           return true
                         }
                         if (name === 'terminal') {
-                          openRightPanelTab({
-                            id: crypto.randomUUID(),
-                            kind: 'terminal',
-                            title: t('right_panel.terminal'),
-                          })
+                          if (activeCwd) openRightPanelTab(terminalTab(activeCwd, t('right_panel.terminal')))
                           return true
                         }
                         if (name === 'commit') {
@@ -1700,7 +1711,8 @@ export function LauncherApp() {
                     window.setTimeout(() => composerRef.current?.focus(), 0)
                   }
                 }}
-                onAddTab={(kind) => {
+                openTerminalIds={openTerminalIds}
+                onAddTab={(kind, shell) => {
                   const bgItems = runtime.backgroundWork[sid] ?? []
                   const firstBg = bgItems[0]
                   const newTab: RightPanelTab =
@@ -1716,7 +1728,7 @@ export function LauncherApp() {
                                 ? `${firstBg.key.kind}:${firstBg.key.providerId}`
                                 : '',
                             }
-                          : { id: crypto.randomUUID(), kind: 'terminal', title: t('right_panel.terminal') }
+                          : terminalTab(panelCwd, t('right_panel.terminal'), shell)
                   setRightPanelBySession((prev) => {
                     const existing = prev[sid]?.tabs ?? []
                     return {

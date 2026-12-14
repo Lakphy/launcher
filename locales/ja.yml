@@ -157,6 +157,16 @@ daemon.settings_applied: デーモンのアクセス設定を更新しました
 daemon.restart_failed: デーモンを再起動できませんでした：%{error}
 daemon.url_copied: WebSocket URL をコピーしました
 daemon.token_copied: デーモントークンをコピーしました
+web.terminal_sessions: ワークスペースのターミナル
+web.terminal_resume: 再接続
+web.terminal_detach: ターミナルを切り離す
+web.terminal_read_only: 読み取り専用
+web.terminal_take_control: 操作権を取得
+web.terminal_keep_alive: 実行を継続
+web.terminal_terminate: シェルを終了
+web.terminal_terminate_confirm: すべてのデバイスでこのシェルと実行中のコマンドを終了しますか？
+web.terminal_replaying: ターミナルを復元中…
+web.terminal_gap: 一部の履歴が失われたため、画面が不完全な可能性があります。
 web.connect_title: launcher-daemonに接続
 web.connect_description: デスクトップアプリの「設定 → launcher-daemon」に表示されるリモートリスナー URL とトークンを入力してください。
 web.token_placeholder: デーモンアクセストークン
@@ -827,6 +837,22 @@ right_panel.browser_description: ローカルアプリまたは URL を開きま
 right_panel.terminal_description: このワークスペースでシェルを起動します
 right_panel.files_description: ワークスペースのファイルを閲覧します
 right_panel.diff_description: ファイルの変更をレビューします
+right_panel.terminal_reconnecting: "再接続中…"
+right_panel.terminal_read_only: "読み取り専用"
+right_panel.terminal_take_control: "入力を引き継ぐ"
+right_panel.terminal_pinned: "維持中"
+right_panel.terminal_pin: "実行を維持"
+right_panel.terminal_pinned_hint: "維持を解除すると全端末の切断後、最長 10 分で終了します。"
+right_panel.terminal_pin_hint: "全端末の切断から 10 分を過ぎても実行を続ける"
+right_panel.terminal_gap: "一部の出力が欠落しています。復元可能な履歴を表示します。"
+right_panel.terminal_loading: "ターミナルを検索中…"
+right_panel.terminal_list: "このワークスペースのターミナルを検索"
+right_panel.terminal_refresh: "ターミナル一覧を更新"
+right_panel.terminal_none: "実行中のターミナルはありません"
+right_panel.terminal_resume: "セッションを表示"
+right_panel.terminal_watch: "閲覧"
+right_panel.terminal_unsupported: "既存のターミナルに接続するには daemon を更新してください。"
+right_panel.terminal_open_elsewhere: "このターミナルは別のタスクで開かれています。"
 right_panel.terminal_unavailable: ターミナルを利用できません
 right_panel.terminal_unavailable_description: ターミナルパネルをもう一度開くとシェルが起動します
 right_panel.resize: 右パネルの幅を変更

@@ -850,6 +850,14 @@ export class LauncherClient {
         this.epoch = message.epoch;
       }
       const key = subscriptionKey(message.sessionId, message.runtimeId);
+      // Terminal streams are opt-in and resume via attachTerminal. Their
+      // envelope sequence is not a chat cursor (even on older daemons).
+      // Never retain unattended PTY data or hydrate a terminal as a task.
+      if (message.event.kind.startsWith("terminal")) {
+        const listeners = this.subscriptions.get(key);
+        if (listeners) for (const listener of listeners) listener(message);
+        return;
+      }
       const previous = this.sequences.get(key);
       if (
         previous?.epoch === message.epoch &&

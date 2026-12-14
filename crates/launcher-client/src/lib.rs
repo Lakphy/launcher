@@ -14,7 +14,7 @@ pub mod persistence;
 mod process;
 mod workspace_client;
 
-pub use client::{DaemonClient, ProbeError};
+pub use client::{DaemonClient, ProbeError, TerminalSubscription};
 pub use launcher_protocol::*;
 pub use process::{
     DEFAULT_EXPOSED_DAEMON_PORT, DaemonExposureSettings, DaemonProcess, DaemonSupervisor,

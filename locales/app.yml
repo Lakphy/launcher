@@ -310,6 +310,26 @@ daemon.url_copied:
   en: WebSocket URL copied
 daemon.token_copied:
   en: Daemon token copied
+web.terminal_sessions:
+  en: Workspace terminals
+web.terminal_resume:
+  en: Resume
+web.terminal_detach:
+  en: Detach terminal
+web.terminal_read_only:
+  en: Read only
+web.terminal_take_control:
+  en: Take control
+web.terminal_keep_alive:
+  en: Keep alive
+web.terminal_terminate:
+  en: End shell
+web.terminal_terminate_confirm:
+  en: End this shell and stop its running commands on all devices?
+web.terminal_replaying:
+  en: Restoring terminal…
+web.terminal_gap:
+  en: Some earlier output expired. The screen may be incomplete.
 web.connect_title:
   en: Connect to launcher-daemon
 web.connect_description:
@@ -1616,6 +1636,38 @@ right_panel.files_description:
   en: Browse and read workspace files
 right_panel.diff_description:
   en: Review file changes
+right_panel.terminal_reconnecting:
+  en: "Reconnecting…"
+right_panel.terminal_read_only:
+  en: "Read only"
+right_panel.terminal_take_control:
+  en: "Take control"
+right_panel.terminal_pinned:
+  en: "Keep alive · On"
+right_panel.terminal_pin:
+  en: "Keep alive"
+right_panel.terminal_pinned_hint:
+  en: "Turn off to expire the shell within 10 minutes of the last device disconnecting."
+right_panel.terminal_pin_hint:
+  en: "Keep the shell running beyond 10 minutes after all devices disconnect"
+right_panel.terminal_gap:
+  en: "Some output is missing. Showing the available history."
+right_panel.terminal_loading:
+  en: "Finding terminals…"
+right_panel.terminal_list:
+  en: "Find terminals in this workspace"
+right_panel.terminal_refresh:
+  en: "Refresh terminal list"
+right_panel.terminal_none:
+  en: "No running terminals in this workspace"
+right_panel.terminal_resume:
+  en: "View session"
+right_panel.terminal_watch:
+  en: "Watch"
+right_panel.terminal_unsupported:
+  en: "Update the daemon to connect to existing terminals."
+right_panel.terminal_open_elsewhere:
+  en: "This terminal is open in another task."
 right_panel.terminal_unavailable:
   en: Terminal unavailable
 right_panel.terminal_unavailable_description:

@@ -114,11 +114,34 @@ fn receive_chunk(inner: &ClientInner, id: Uuid, index: u32, last: bool, data: St
     finish_response(pending, outcome);
 }
 
+// None means the bounded reader overflowed. Keep ownership until its
+// worker has stopped so a late detach cannot race a replacement tab.
+type TerminalRoutes = HashMap<(Uuid, Uuid), Option<Sender<SequencedEvent>>>;
+
+pub struct TerminalSubscription {
+    inner: Arc<ClientInner>,
+    key: (Uuid, Uuid),
+    events: Receiver<SequencedEvent>,
+}
+
+impl TerminalSubscription {
+    pub fn events(&self) -> &Receiver<SequencedEvent> {
+        &self.events
+    }
+}
+
+impl Drop for TerminalSubscription {
+    fn drop(&mut self) {
+        self.inner.terminals.lock().remove(&self.key);
+    }
+}
+
 struct ClientInner {
     info: DaemonInfo,
     transfers: Transfers,
     pending: Mutex<HashMap<Uuid, PendingResponse>>,
     sessions: Mutex<HashMap<(Uuid, Uuid), Sender<SequencedEvent>>>,
+    terminals: Mutex<TerminalRoutes>,
     pending_events: Mutex<HashMap<(Uuid, Uuid), VecDeque<SequencedEvent>>>,
     task_state_subscribers: Mutex<Vec<Sender<u64>>>,
     settings_subscribers: Mutex<Vec<Sender<u64>>>,
@@ -436,6 +459,7 @@ impl DaemonClient {
             transfers,
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            terminals: Mutex::new(HashMap::new()),
             pending_events: Mutex::new(HashMap::new()),
             task_state_subscribers: Mutex::new(Vec::new()),
             settings_subscribers: Mutex::new(Vec::new()),
@@ -569,6 +593,31 @@ impl DaemonClient {
             }
         }
         receiver
+    }
+
+    /// Install before creating or attaching. Terminal replay uses the last
+    /// byte block consumed by the emulator, independent of chat snapshots.
+    /// A slow consumer gets a closed receiver and can reattach from that
+    /// cursor without ever blocking the shared WebSocket reader.
+    pub fn subscribe_terminal(
+        &self,
+        terminal: Uuid,
+        runtime: Uuid,
+    ) -> anyhow::Result<TerminalSubscription> {
+        let key = (terminal, runtime);
+        let (sender, events) = bounded(256);
+        let mut routes = self.inner.terminals.lock();
+        if routes.contains_key(&key) {
+            bail!("Terminal already has a local subscription");
+        }
+        if !self.is_disconnected() {
+            routes.insert(key, Some(sender));
+        }
+        Ok(TerminalSubscription {
+            inner: self.inner.clone(),
+            key,
+            events,
+        })
     }
 
     /// Whether two handles send through the same WebSocket connection.
@@ -1101,6 +1150,15 @@ fn run_client(
                             finish_response(pending, complete.then_some(outcome));
                         }
                     }
+                    ServerMessage::Event(event) if event.event.kind.starts_with("terminal") => {
+                        let key = (event.session_id, event.runtime_id);
+                        let mut routes = inner.terminals.lock();
+                        if let Some(route) = routes.get_mut(&key)
+                            && route.as_ref().is_some_and(|tx| tx.try_send(event).is_err())
+                        {
+                            *route = None;
+                        }
+                    }
                     ServerMessage::Event(event) => {
                         let should_deliver = {
                             let mut sequences = inner.last_sequences.lock();
@@ -1221,6 +1279,7 @@ fn run_client(
     // runtime still exists. Real provider exits arrive through the replayable
     // `processExited` event emitted by the daemon.
     drop(std::mem::take(&mut *inner.sessions.lock()));
+    inner.terminals.lock().clear();
     inner.task_state_subscribers.lock().clear();
     inner.settings_subscribers.lock().clear();
     inner.provider_config_subscribers.lock().clear();
@@ -1351,6 +1410,61 @@ mod tests {
         )
         .unwrap();
         ws
+    }
+
+    #[test]
+    fn terminal_overflow_does_not_block_rpc_or_pollute_chat_replay() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let id = Uuid::new_v4();
+        let runtime = Uuid::new_v4();
+        let server = std::thread::spawn(move || {
+            let epoch = Uuid::new_v4();
+            let mut ws = accept_attachment_peer(&listener, epoch, false);
+            for count in [300, 1] {
+                let request: serde_json::Value =
+                    serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                // Terminal events have their own output cursor. The transport
+                // sequence is allowed to repeat across attachments.
+                let event = ServerMessage::Event(SequencedEvent {
+                    session_id: id,
+                    runtime_id: runtime,
+                    epoch,
+                    sequence: 1,
+                    event: launcher_protocol::WireDriverEvent::new(
+                        "terminalReady",
+                        json!({ "sequence": 7 }),
+                    ),
+                });
+                for _ in 0..count {
+                    write_json(&mut ws, &event).unwrap();
+                }
+                write_json(
+                    &mut ws,
+                    &json!({"type":"response","requestId":request["requestId"],
+                    "outcome":{"status":"ok","payload":{"type":"ack"}}}),
+                )
+                .unwrap();
+            }
+        });
+        let client = DaemonClient::connect(&address, "test".into()).unwrap();
+        let chat = client.subscribe(id, runtime);
+        for count in [256, 1] {
+            let sub = client.subscribe_terminal(id, runtime).unwrap();
+            assert!(client.subscribe_terminal(id, runtime).is_err());
+            client.request(id, runtime, Command::Cancel).unwrap();
+            assert_eq!(sub.events().try_iter().count(), count);
+            if count == 256 {
+                assert!(matches!(
+                    sub.events().try_recv(),
+                    Err(crossbeam_channel::TryRecvError::Disconnected)
+                ));
+            }
+            assert!(chat.is_empty());
+            assert!(client.last_sequences().is_empty());
+            assert!(client.inner.pending_events.lock().is_empty());
+        }
+        server.join().unwrap();
     }
 
     #[test]

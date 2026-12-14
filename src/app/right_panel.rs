@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use super::*;
 
 mod review_actions;
+#[cfg(launcher_ghostty)]
+mod terminals;
 use review_actions::FileActionSite;
 
 const TAB_SCROLL_FADE_WIDTH: f32 = 24.0;
@@ -2330,6 +2332,8 @@ impl Launcher {
             return;
         }
         if let Some(terminal_id) = self.right_panel_surfaces[index].terminal_id() {
+            #[cfg(launcher_ghostty)]
+            self.terminal_directory.clear();
             self.right_panel_terminals.remove(&terminal_id);
         }
         if let Some(browser_id) = self.right_panel_surfaces[index].browser_id() {
@@ -2453,8 +2457,9 @@ impl Launcher {
                 .right_panel_terminals
                 .get(&terminal_id)
                 .cloned()
-                .inspect(|terminal| {
-                    terminal.update(cx, |terminal, _| terminal.set_panel_width(width));
+                .inspect(|_terminal| {
+                    #[cfg(not(launcher_ghostty))]
+                    _terminal.update(cx, |terminal, _| terminal.set_panel_width(width));
                 })
                 .map(IntoElement::into_any_element)
                 .unwrap_or_else(|| {
@@ -2621,8 +2626,8 @@ impl Launcher {
     /// single authority — tab switches, panel toggles, session switches, the
     /// settings page and overlay menus all funnel through here, so a webview
     /// can never linger over unrelated UI.
-    pub(super) fn sync_browser_webviews(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.right_panel_browsers.is_empty() {
+    pub(super) fn sync_native_surfaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.right_panel_browsers.is_empty() && self.right_panel_terminals.is_empty() {
             return;
         }
         // A webview composites above the GPUI scene, so the panel's clip does
@@ -2671,10 +2676,11 @@ impl Launcher {
             .values()
             .filter(|browser| browser.read(cx).has_live_webview())
             .count();
-        if live_count == 0 {
-            return;
-        }
-        if !self.scene_overlay_attempted {
+        #[cfg(launcher_ghostty)]
+        let has_terminal = !self.right_panel_terminals.is_empty();
+        #[cfg(not(launcher_ghostty))]
+        let has_terminal = false;
+        if !self.scene_overlay_attempted && (live_count > 0 || has_terminal) {
             crate::platform::install_scene_overlay_cursor_fix();
             match window.enable_scene_overlay() {
                 Ok(()) => {
@@ -2719,6 +2725,8 @@ impl Launcher {
         // native views, open menus never occlude the webview — the snapshot
         // swap is purely the fallback for a window where enabling it failed.
         let overlay_open = !self.scene_overlay_enabled && self.any_overlay_open(cx);
+        #[cfg(launcher_ghostty)]
+        self.sync_terminal_visibility(window, overlay_open, cx);
         for (browser_id, browser) in &self.right_panel_browsers {
             if !browser.read(cx).has_live_webview() {
                 continue;
@@ -2731,10 +2739,9 @@ impl Launcher {
     }
 
     fn ensure_right_panel_terminal(&mut self, terminal_id: Uuid, cx: &mut Context<Self>) {
+        #[cfg(not(launcher_ghostty))]
         if self.daemon.is_remote() {
-            // A desktop PTY would interpret the daemon's cwd on the wrong
-            // machine. Keep the surface unavailable until the protocol grows
-            // a daemon-owned streaming terminal.
+            // The fallback renderer owns a local PTY and cannot use a host path.
             self.right_panel_terminals.remove(&terminal_id);
             return;
         }
@@ -2750,10 +2757,22 @@ impl Launcher {
             .get(&terminal_id)
             .is_some_and(|terminal| terminal.read(cx).working_directory() == working_directory);
         if !matches_project {
-            self.right_panel_terminals.insert(
-                terminal_id,
-                cx.new(|cx| TerminalView::new(working_directory.clone(), cx)),
-            );
+            #[cfg(launcher_ghostty)]
+            let terminal = {
+                self.terminal_directory.invalidate(&working_directory);
+                cx.new(|cx| {
+                    TerminalView::new(
+                        working_directory,
+                        terminal_id,
+                        None,
+                        self.daemon.clone(),
+                        cx,
+                    )
+                })
+            };
+            #[cfg(not(launcher_ghostty))]
+            let terminal = cx.new(|cx| TerminalView::new(working_directory, cx));
+            self.right_panel_terminals.insert(terminal_id, terminal);
         }
     }
 
@@ -2841,6 +2860,12 @@ impl Launcher {
                     .get(browser_id)
                     .and_then(|browser| browser.read(cx).tab_label())
                     .unwrap_or_else(|| surface.label()),
+                #[cfg(launcher_ghostty)]
+                RightPanelSurface::Terminal(id) => self
+                    .right_panel_terminals
+                    .get(id)
+                    .map(|terminal| terminal.read(cx).tab_label())
+                    .unwrap_or_else(|| surface.label()),
                 _ => {
                     right_panel_tab_label(&surface, self.right_panel_files_selected_path.as_deref())
                 }
@@ -2853,6 +2878,16 @@ impl Launcher {
             let focus = self.transcript_control_focus(format!("panel-tab-{index}"), cx);
             let close_focus = self.transcript_control_focus(format!("close-panel-tab-{index}"), cx);
             let close_title = tr!("right_panel.close_tab", title = label.clone());
+            #[cfg(launcher_ghostty)]
+            let close_title = if surface
+                .terminal_id()
+                .and_then(|id| self.right_panel_terminals.get(&id))
+                .is_some_and(|view| view.read(cx).detaches_on_close())
+            {
+                tr!("web.terminal_detach")
+            } else {
+                close_title
+            };
             tabs = tabs.child(
                 div()
                     .id(("right-panel-tab", index))
@@ -3182,6 +3217,8 @@ impl Launcher {
                     )
                     .child(tools),
             );
+        #[cfg(launcher_ghostty)]
+        let content = content.children(self.render_terminal_directory(cx));
 
         div()
             .id("right-panel-chooser")

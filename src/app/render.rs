@@ -435,7 +435,7 @@ impl Render for Launcher {
         // frame — it floats above everything GPUI paints. Runs after pending
         // window commands so a dialog opened by a slash command occludes the
         // webview on the very first frame.
-        self.sync_browser_webviews(window, cx);
+        self.sync_native_surfaces(window, cx);
         if self.fps_counter_visible {
             self.tick_fps(window);
         }

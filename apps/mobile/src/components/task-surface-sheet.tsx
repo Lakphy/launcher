@@ -8,11 +8,16 @@ import {
 } from "@expo/ui/community/bottom-sheet";
 import { MenuView, type MenuAction } from "@expo/ui/community/menu";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import type {
-  AgentSession,
-  Project,
-  ReviewDiffSource,
-  WorkingTreeEntry,
+import {
+  listTerminals,
+  TerminalSession,
+  type AgentSession,
+  type Project,
+  type ReviewDiffSource,
+  type TerminalInfo,
+  type TerminalStatus,
+  type TerminalTarget,
+  type WorkingTreeEntry,
 } from "@launcher/client";
 import { TerminalView, type TerminalViewRef } from "expo-libghostty";
 import * as Crypto from "expo-crypto";
@@ -26,6 +31,7 @@ import {
 } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Platform,
   Pressable,
   StyleSheet,
@@ -137,7 +143,7 @@ export function TaskSurfaceSheet({
       onDismiss={onDismiss}
     >
       <BottomSheetView style={styles.sheet}>
-        {surface ? (
+        {surface && (surface !== "terminal" || visible) ? (
           <SurfaceBody project={project} session={session} surface={surface} />
         ) : null}
       </BottomSheetView>
@@ -239,70 +245,143 @@ function TerminalSurface({ root }: { root: string | null }) {
 
   return (
     <View style={[styles.fill, { backgroundColor: theme.surface }]}>
-      <TerminalSession root={root} />
+      <TerminalPicker key={root} root={root} />
     </View>
   );
 }
 
-function TerminalSession({ root }: { root: string }) {
-  const daemon = useDaemon();
+function newTerminal(cwd: string): TerminalTarget {
+  return { cwd, terminalId: Crypto.randomUUID(), runtimeId: Crypto.randomUUID() };
+}
+
+function TerminalPicker({ root }: { root: string }) {
+  const { client, phase } = useDaemon();
+  const theme = useTheme();
+  const [target, setTarget] = useState<TerminalTarget>();
+  const [shells, setShells] = useState<TerminalInfo[]>();
+  const [error, setError] = useState<string>();
+
+  useEffect(() => {
+    if (target || !client || phase !== "connected") return;
+    let active = true;
+    setError(undefined);
+    void listTerminals(client, root).then((items) => {
+      if (!active) return;
+      if (items.length) setShells(items);
+      else setTarget(newTerminal(root));
+    }).catch((cause) => {
+      if (active) setError(errorMessage(cause));
+    });
+    return () => { active = false };
+  }, [client, phase, root, target]);
+
+  if (target) return <TerminalConsole target={target} />;
+  if (phase !== "connected" || (!shells && !error)) return <LoadingMessage />;
+  return (
+    <View style={styles.fill}>
+      <SurfaceHeader
+        surface="terminal"
+        subtitle="Workspace terminals"
+        action={<HeaderTextButton label="New terminal" onPress={() => setTarget(newTerminal(root))} />}
+      />
+      {error ? <PanelMessage title="Couldn’t list terminals" detail={error} /> : (
+        <BottomSheetScrollView>
+          {shells?.map((item) => (
+            <Pressable
+              key={item.terminalId}
+              accessibilityRole="button"
+              onPress={() => setTarget({ ...item, existing: true })}
+              style={({ pressed }) => [styles.header, {
+                backgroundColor: pressed ? theme.overlay : theme.surface,
+                borderBottomColor: theme.border,
+              }]}
+            >
+              <Text style={[styles.headerTitle, { color: theme.text }]}>
+                {item.terminalId.slice(0, 8)} · {item.cols}×{item.rows}
+              </Text>
+              <Text style={{ color: theme.textSecondary }}>
+                {item.exited ? "Shell exited" : item.hasWriter ? "Read only" : "Resume"}
+              </Text>
+            </Pressable>
+          ))}
+        </BottomSheetScrollView>
+      )}
+    </View>
+  );
+}
+
+function TerminalConsole({ target }: { target: TerminalTarget }) {
+  const { client } = useDaemon();
   const theme = useTheme();
   const colorScheme = useColorScheme();
   const terminal = useRef<TerminalViewRef>(null);
-  const terminalId = useRef(Crypto.randomUUID()).current;
-  const [error, setError] = useState<string | null>(null);
-  const [exited, setExited] = useState(false);
+  const size = useRef({ cols: 80, rows: 24 });
+  const [status, setStatus] = useState<TerminalStatus>();
+
+  const session = useMemo(() => new TerminalSession(target, {
+    output: (data) => terminal.current!.write(data),
+    reset: () => terminal.current!.writeText("\x18\x1bc\x1b[3J"),
+    // Preserve the final screen. Ghostty's finish(0) treats a missing
+    // runtime as a failed launch and writes its own message into the grid.
+    changed: setStatus,
+  }), [target]);
 
   useEffect(() => {
-    const client = daemon.client;
-    if (!client || daemon.phase !== "connected") return;
-    let disposed = false;
-    setError(null);
-    setExited(false);
-    const unsubscribe = client.subscribe(terminalId, terminalId, (event) => {
-      if (event.event.kind === "terminalOutput") {
-        const payload = event.event.payload as { data?: unknown };
-        if (typeof payload.data !== "string") return;
-        void terminal.current?.write(payload.data).catch((cause) => {
-          if (!disposed) setError(errorMessage(cause));
-        });
-      } else if (event.event.kind === "terminalExited") {
-        setExited(true);
-        void terminal.current?.finish(0).catch(() => {});
-      } else if (event.event.kind === "terminalError") {
-        setError(
-          typeof event.event.payload === "string"
-            ? event.event.payload
-            : "The terminal connection failed.",
-        );
-      }
-    });
+    if (!client) return;
+    session.resize(size.current.cols, size.current.rows);
+    return session.start(client);
+  }, [client, session]);
 
-    void client
-      .request(
-        { type: "openTerminal", cwd: root, cols: 80, rows: 24 },
-        terminalId,
-        terminalId,
-      )
-      .catch((cause) => {
-        if (!disposed) setError(errorMessage(cause));
-      });
-
-    return () => {
-      disposed = true;
-      unsubscribe();
-      void client
-        .notify({ type: "closeTerminal" }, terminalId, terminalId)
-        .catch(() => {});
-    };
-  }, [daemon.client, daemon.phase, root, terminalId]);
-
-  const reportTransportError = useCallback((cause: unknown) => {
-    setError(errorMessage(cause));
-  }, []);
+  const report = (cause: unknown) => Alert.alert("Terminal", errorMessage(cause));
+  const message = status?.error ?? (
+    status?.phase === "ready"
+      ? status.writable ? target.terminalId.slice(0, 8) : "Read only"
+      : status?.phase === "exited" ? "Shell exited"
+        : status?.phase === "disconnected" ? "Reconnecting…"
+          : status?.phase === "replaying" ? "Restoring terminal…" : "Starting terminal…"
+  );
 
   return (
     <View style={styles.terminalBody}>
+      {status?.phase !== "ready" || status.resumable ? (
+        <View style={[styles.terminalBar, { borderBottomColor: theme.border }]}>
+          <Text style={[styles.terminalStatusText, { color: theme.textSecondary }]}>{message}</Text>
+          {status?.phase === "error" && status.resumable ? (
+            <HeaderTextButton label="Retry" onPress={() => session.retry()} />
+          ) : null}
+          {status?.phase === "ready" && (status.writable ? (
+            <MenuView
+              actions={[
+                { id: "keep", title: "Keep alive", state: status.keepAlive ? "on" : "off" },
+                { id: "end", title: "End shell", attributes: { destructive: true } },
+              ]}
+              onPressAction={({ nativeEvent }) => {
+                if (nativeEvent.event === "keep") {
+                  void session.setKeepAlive(!status.keepAlive).catch(report);
+                } else if (nativeEvent.event === "end") {
+                  Alert.alert("End shell?", "Running commands will stop on all devices.", [
+                    { text: "Cancel", style: "cancel" },
+                    { text: "End shell", style: "destructive", onPress: () => {
+                      void session.terminate().catch(report);
+                    } },
+                  ]);
+                }
+              }}
+            >
+              <View accessible accessibilityRole="button" style={styles.textButton}>
+                <Text style={[styles.textButtonLabel, { color: NativeTint }]}>Options</Text>
+              </View>
+            </MenuView>
+          ) : (
+            <HeaderTextButton label="Take control" onPress={() => session.takeControl()} />
+          ))}
+        </View>
+      ) : null}
+      {status?.gap ? (
+        <Text style={[styles.terminalWarning, { color: theme.text }]}>
+          Some earlier output expired. The screen may be incomplete.
+        </Text>
+      ) : null}
       <TerminalView
         ref={terminal}
         fontSize={12}
@@ -313,52 +392,12 @@ function TerminalSession({ root }: { root: string }) {
           cursorColor: theme.text,
           selectionBackground: colorScheme === "dark" ? "#40546f" : "#c8d8ee",
         }}
-        onInput={({ nativeEvent }) => {
-          const client = daemon.client;
-          if (!client || daemon.phase !== "connected" || exited) return;
-          void client
-            .notify(
-              {
-                type: "writeTerminal",
-                data: nativeEvent.data,
-              },
-              terminalId,
-              terminalId,
-            )
-            .catch(reportTransportError);
-        }}
+        onInput={({ nativeEvent }) => session.write(nativeEvent.data)}
         onResize={({ nativeEvent }) => {
-          const client = daemon.client;
-          if (!client || daemon.phase !== "connected") return;
-          void client
-            .notify(
-              {
-                type: "resizeTerminal",
-                cols: clampU16(nativeEvent.cols),
-                rows: clampU16(nativeEvent.rows),
-              },
-              terminalId,
-              terminalId,
-            )
-            .catch(() => {});
+          size.current = { cols: nativeEvent.cols, rows: nativeEvent.rows };
+          session.resize(nativeEvent.cols, nativeEvent.rows);
         }}
       />
-      {daemon.phase !== "connected" || error || exited ? (
-        <View
-          pointerEvents="none"
-          style={[styles.terminalStatus, { backgroundColor: theme.surface }]}
-        >
-          <Text
-            numberOfLines={2}
-            style={[
-              styles.terminalStatusText,
-              { color: error ? theme.danger : theme.textSecondary },
-            ]}
-          >
-            {error ?? (exited ? "Shell exited" : "Reconnecting…")}
-          </Text>
-        </View>
-      ) : null}
     </View>
   );
 }
@@ -822,10 +861,6 @@ function PanelMessage({ title, detail }: { title: string; detail: string }) {
   );
 }
 
-function clampU16(value: number): number {
-  return Math.min(65_535, Math.max(1, Math.round(value)));
-}
-
 function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
@@ -855,16 +890,15 @@ const styles = StyleSheet.create({
   textButton: { justifyContent: "center", minHeight: 36, paddingHorizontal: 4 },
   textButtonLabel: { fontSize: 14, fontWeight: "500" },
   terminalBody: { flex: 1, minHeight: 0, position: "relative" },
-  terminalStatus: {
-    borderRadius: Radius.small,
-    bottom: 10,
-    maxWidth: "80%",
-    paddingHorizontal: 9,
-    paddingVertical: 6,
-    position: "absolute",
-    right: 10,
+  terminalBar: {
+    alignItems: "center",
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    minHeight: 40,
+    paddingHorizontal: 14,
   },
-  terminalStatusText: { fontSize: 11 },
+  terminalStatusText: { flex: 1, fontSize: 13 },
+  terminalWarning: { paddingHorizontal: 14, paddingVertical: 6, fontSize: 13 },
   backRow: {
     alignItems: "center",
     flexDirection: "row",

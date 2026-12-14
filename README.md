@@ -90,11 +90,12 @@ desktop's Settings → launcher-daemon page can explicitly
 expose the child daemon on a fixed port, configure exact browser origins, and
 copy its stable authentication token. It remains loopback-only by default.
 
-When connected to a daemon managed outside the desktop process, Launcher never
-interprets daemon paths on the client machine. The local folder picker and PTY
-are therefore unavailable until the protocol gains daemon-host picker and
-terminal-stream endpoints; files, diffs, Git, usage, task state, and
-attachments already use daemon RPC.
+The macOS desktop embeds Ghostty. Its shell runs on the Unix daemon host,
+including when the daemon runs locally. Web, mobile, and macOS can reconnect
+to the same shell, watch it, and transfer input control. See
+[shared terminals](docs/terminal.md) for retention, compatibility and build
+details. Linux and Windows desktops keep the local terminal. The local folder
+picker remains unavailable when using a remotely managed daemon.
 
 To use the bundled Web UI, enable daemon exposure in Settings → launcher-daemon, set a
 connection password, enable Web UI, and open the link. The daemon serves the

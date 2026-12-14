@@ -56,7 +56,7 @@ pub use protocol::{
     DaemonIdentity, DaemonInfo, DaemonReady, InstallationKind, MAX_HANDSHAKE_MESSAGE_BYTES,
     MAX_RESUME_PAGES, MAX_WIRE_MESSAGE_BYTES, OperationReview, PROTOCOL_VERSION, RESUME_PAGE_SIZE,
     ReplayCursor, Request, ResponseOutcome, ResponsePayload, RpcError, SequencedEvent,
-    ServerMessage, WireComputerToolRequest, WireDriverEvent, WireDriverStartOptions,
+    ServerMessage, TerminalInfo, WireComputerToolRequest, WireDriverEvent, WireDriverStartOptions,
     WireSessionOptions,
 };
 pub use settings::DaemonSettings;

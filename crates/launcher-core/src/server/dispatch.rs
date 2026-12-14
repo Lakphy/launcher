@@ -192,7 +192,9 @@ impl RequestDispatcher {
             }
             // A completed mutation may be retried after a disconnect. Return
             // its original receipt, but do not cache a transient refusal.
-            let outcome = if super::durable_operation(&request.command) {
+            let outcome = if super::durable_operation(&request.command)
+                || super::terminal_command(&request.command)
+            {
                 failure(OVERLOADED)
             } else {
                 self.hub
@@ -302,6 +304,7 @@ impl Pool {
                 | Command::CancelComputerUse
                 | Command::CloseSession
                 | Command::CloseTerminal
+                | Command::DetachTerminal
                 | Command::Respond { .. }
                 | Command::RespondUserInput { .. }
                 | Command::RejectComputerTool { .. }

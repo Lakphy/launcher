@@ -1,5 +1,12 @@
 import * as stylex from '@stylexjs/stylex'
-import type { AgentSession, ReviewDiffSource } from '@launcher/client'
+import {
+  listTerminals,
+  supportsTerminalSessions,
+  type AgentSession,
+  type ReviewDiffSource,
+  type TerminalInfo,
+  type TerminalTarget,
+} from '@launcher/client'
 import { formatWorkingElapsed } from '@launcher/client/transcript-presentation'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from '@ui-sdk/react/toast'
@@ -71,7 +78,7 @@ const LazyTerminalSurface = lazy(() =>
 export type RightPanelTab =
   | { id: string; kind: 'files'; selectedPath: string | null }
   | { id: string; kind: 'diff'; source: ReviewDiffSource; repository?: string; workspace?: string }
-  | { id: string; kind: 'terminal'; title: string }
+  | { id: string; kind: 'terminal'; title: string; target: TerminalTarget }
   | { id: string; kind: 'background'; itemKey: string }
 
 const styles = stylex.create({
@@ -374,7 +381,8 @@ export interface RightPanelProps {
   backgroundWork: BackgroundWorkItem[]
   onSelectTab: (id: string) => void
   onCloseTab: (id: string) => void
-  onAddTab: (kind: 'files' | 'diff' | 'terminal' | 'background') => void
+  onAddTab: (kind: 'files' | 'diff' | 'terminal' | 'background', terminal?: TerminalInfo) => void
+  openTerminalIds?: ReadonlySet<string>
   onUpdateTab: (id: string, patch: Partial<RightPanelTab>) => void
   onPublish: (root: string, pushOnly: boolean) => void
   onOpenFile?: (path: string, currentDirty: boolean) => void
@@ -393,6 +401,7 @@ export function RightPanel({
   onSelectTab,
   onCloseTab,
   onAddTab,
+  openTerminalIds,
   onUpdateTab,
   onPublish,
   onOpenFile,
@@ -403,7 +412,15 @@ export function RightPanel({
   // Opening Git review unmounts the editor. Keep only modified buffers, not
   // hidden editor instances, and never let Pull discard those buffers.
   const [edits, setEdits] = useState<Map<string, FileEdit>>(() => new Map())
-  const { client } = useDaemon()
+  const { client, config, connectionCount } = useDaemon()
+  const [adding, setAdding] = useState(false)
+  const sessions = useQuery({
+    queryKey: ['daemon', config?.address, 'terminal-list', cwd, connectionCount],
+    enabled: adding && active && !!client && supportsTerminalSessions(client),
+    queryFn: () => listTerminals(client!, cwd),
+    retry: false,
+    staleTime: 0,
+  })
   useRegisterEdits(client, edits)
   const tabRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0] ?? null
@@ -454,6 +471,28 @@ export function RightPanel({
       ],
     },
   ]
+
+  if (adding && client && supportsTerminalSessions(client)) {
+    const available = (sessions.data ?? []).filter((shell) => !openTerminalIds?.has(shell.terminalId))
+    addMenuSections.push({
+      label: t('web.terminal_sessions'),
+      items: sessions.isFetching || sessions.isError
+        ? [{
+            id: 'terminal-list',
+            label: sessions.isError ? t('common.retry') : t('common.loading'),
+            disabled: sessions.isFetching,
+            onSelect: () => { void sessions.refetch() },
+          }]
+        : available.map((shell) => ({
+            id: shell.terminalId,
+            icon: 'terminal',
+            label: `${t('right_panel.terminal')} · ${shell.terminalId.slice(0, 8)}`,
+            description: `${shell.cols}×${shell.rows} · ${t(shell.exited ? 'terminal.process_exited'
+              : shell.hasWriter ? 'web.terminal_read_only' : 'web.terminal_resume')}`,
+            onSelect: () => onAddTab('terminal', shell),
+          })),
+    })
+  }
 
   return (
     <section {...stylex.props(styles.shell)} style={{ width }} aria-label="Workspace inspector">
@@ -532,7 +571,8 @@ export function RightPanel({
                 <IconButton
                   icon="x"
                   size="xs"
-                  aria-label={`Close ${label}`}
+                  aria-label={tab.kind === 'terminal' && client && supportsTerminalSessions(client)
+                    ? `${t('web.terminal_detach')} · ${label}` : `Close ${label}`}
                   onClick={(e) => {
                     e.stopPropagation()
                     handleTabClose(tab)
@@ -546,6 +586,7 @@ export function RightPanel({
         <ActionMenu
           align="end"
           sections={addMenuSections}
+          onOpenChange={setAdding}
           trigger={<IconButton icon="plus" size="md" aria-label={t('right_panel.new_tab')} />}
         />
         <IconButton
@@ -629,7 +670,7 @@ export function RightPanel({
             const isTerminalVisible = active && activeTab?.id === tab.id
             return (
               <div
-                key={JSON.stringify([cwd, tab.id])}
+                key={tab.id}
                 style={{
                   display: activeTab?.id === tab.id ? 'flex' : 'none',
                   flex: 1,
@@ -640,8 +681,7 @@ export function RightPanel({
               >
                 <Suspense fallback={<div {...stylex.props(styles.emptyCenter)}>{t('terminal.starting')}</div>}>
                   <LazyTerminalSurface
-                    terminalId={tab.id}
-                    cwd={cwd}
+                    target={tab.target}
                     visible={isTerminalVisible}
                     onTitleChange={(title) => onUpdateTab(tab.id, { title })}
                   />

@@ -39,6 +39,7 @@ mod md;
 mod platform;
 mod query;
 mod review_diff;
+#[cfg_attr(launcher_ghostty, path = "terminal/native.rs")]
 mod terminal;
 mod theme;
 mod ui;
@@ -102,6 +103,9 @@ actions!(
         BrowserDevtools,
         FocusBrowserAddress,
         BrowserAddressCancel,
+        TerminalCopy,
+        TerminalPaste,
+        TerminalSelectAll,
         WebviewCopy,
         WebviewCut,
         WebviewPaste,
@@ -318,6 +322,12 @@ pub fn run_with_daemon_token(token: Option<String>) {
                 KeyBinding::new("secondary-v", WebviewPaste, Some("Browser")),
                 KeyBinding::new("secondary-a", WebviewSelectAll, Some("Browser")),
                 KeyBinding::new("escape", BrowserAddressCancel, Some("BrowserAddress")),
+                #[cfg(launcher_ghostty)]
+                KeyBinding::new("secondary-c", TerminalCopy, Some("Terminal")),
+                #[cfg(launcher_ghostty)]
+                KeyBinding::new("secondary-v", TerminalPaste, Some("Terminal")),
+                #[cfg(launcher_ghostty)]
+                KeyBinding::new("secondary-a", TerminalSelectAll, Some("Terminal")),
             ]);
 
             cx.on_action(|_: &Quit, cx| cx.quit());

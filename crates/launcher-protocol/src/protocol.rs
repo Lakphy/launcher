@@ -146,6 +146,23 @@ pub struct ReplayCursor {
     pub sequence: u64,
 }
 
+/// Live terminal directory. The request envelope uses terminal_id as
+/// session_id and a different, per-shell runtime_id. A terminal is never an
+/// agent session, and its output cursor is independent of the chat journal.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalInfo {
+    pub terminal_id: Uuid,
+    pub runtime_id: Uuid,
+    #[ts(type = "string")]
+    pub cwd: PathBuf,
+    pub cols: u16,
+    pub rows: u16,
+    pub has_writer: bool,
+    pub keep_alive: bool,
+    pub exited: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(
     tag = "type",
@@ -455,6 +472,30 @@ pub enum Command {
         cols: u16,
         rows: u16,
     },
+    // Only send these commands to daemons advertising terminalV2. Output
+    // goes to attached connections only, including on legacy openTerminal.
+    ListTerminals {
+        #[ts(type = "string")]
+        cwd: PathBuf,
+    },
+    CreateTerminal {
+        #[ts(type = "string")]
+        cwd: PathBuf,
+        cols: u16,
+        rows: u16,
+    },
+    AttachTerminal {
+        /// Last terminalOutput.payload.sequence consumed by this emulator.
+        after_sequence: u64,
+        /// Explicit takeover, even when another device still has control.
+        take_control: bool,
+        /// Restore an interrupted writer only if nobody took over.
+        claim_if_free: bool,
+    },
+    DetachTerminal,
+    SetTerminalKeepAlive {
+        keep_alive: bool,
+    },
     WriteTerminal {
         #[serde(with = "base64_bytes")]
         #[ts(type = "string")]
@@ -643,6 +684,9 @@ pub enum ResponseOutcome {
 )]
 pub enum ResponsePayload {
     Ack,
+    TerminalList {
+        terminals: Vec<TerminalInfo>,
+    },
     SessionRuntime {
         runtime_id: Option<Uuid>,
         supports_steer: bool,

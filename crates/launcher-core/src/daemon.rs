@@ -56,7 +56,7 @@ pub struct LauncherBackend {
     tasks: Arc<Authority>,
     updating_providers: Mutex<HashSet<ProviderKind>>,
     discovery: discovery::Discovery,
-    terminals: Mutex<HashMap<Uuid, (Uuid, crate::terminal::DaemonTerminal)>>,
+    terminals: crate::terminal::Registry,
     #[cfg(all(test, unix))]
     terminal_shell: Option<alacritty_terminal::tty::Shell>,
     settings: Arc<DaemonSettingsStore>,
@@ -107,7 +107,7 @@ impl LauncherBackend {
             tasks: Arc::new(Authority::new(task_store, task_state, removed_session_ids)?),
             updating_providers: Mutex::default(),
             discovery: discovery::Discovery::default(),
-            terminals: Mutex::new(HashMap::new()),
+            terminals: crate::terminal::Registry::new()?,
             #[cfg(all(test, unix))]
             terminal_shell: None,
             settings,
@@ -133,7 +133,7 @@ impl LauncherBackend {
         cwd: &Path,
         cols: u16,
         rows: u16,
-        events: EventSink,
+        events: crate::terminal::Output,
     ) -> anyhow::Result<crate::terminal::DaemonTerminal> {
         #[cfg(all(test, unix))]
         if let Some(shell) = &self.terminal_shell {
@@ -1160,56 +1160,21 @@ impl LauncherBackend {
             Command::Workspace { operation } => Ok(ResponsePayload::Workspace {
                 result: crate::workspace::execute(operation)?,
             }),
-            Command::OpenTerminal { cwd, cols, rows } => {
-                let terminal = self.open_terminal(&cwd, cols, rows, events)?;
-                let previous = self
-                    .terminals
-                    .lock()
-                    .insert(session_id, (runtime_id, terminal));
-                drop(previous);
-                Ok(ResponsePayload::Ack)
-            }
-            Command::WriteTerminal { data } => {
-                let terminals = self.terminals.lock();
-                let (active_runtime_id, terminal) = terminals
-                    .get(&session_id)
-                    .ok_or_else(|| anyhow!("daemon terminal {session_id} is not running"))?;
-                if *active_runtime_id != runtime_id {
-                    bail!(
-                        "daemon terminal {session_id} belongs to runtime {active_runtime_id}, not {runtime_id}"
-                    );
-                }
-                terminal.write(data)?;
-                Ok(ResponsePayload::Ack)
-            }
-            Command::ResizeTerminal { cols, rows } => {
-                let terminals = self.terminals.lock();
-                let (active_runtime_id, terminal) = terminals
-                    .get(&session_id)
-                    .ok_or_else(|| anyhow!("daemon terminal {session_id} is not running"))?;
-                if *active_runtime_id != runtime_id {
-                    bail!(
-                        "daemon terminal {session_id} belongs to runtime {active_runtime_id}, not {runtime_id}"
-                    );
-                }
-                terminal.resize(cols, rows);
-                Ok(ResponsePayload::Ack)
-            }
-            Command::CloseTerminal => {
-                let removed = {
-                    let mut terminals = self.terminals.lock();
-                    if let Some((active_runtime_id, _)) = terminals.get(&session_id) {
-                        if *active_runtime_id != runtime_id {
-                            bail!(
-                                "daemon terminal {session_id} belongs to runtime {active_runtime_id}, not {runtime_id}"
-                            );
-                        }
-                    }
-                    terminals.remove(&session_id)
-                };
-                drop(removed);
-                Ok(ResponsePayload::Ack)
-            }
+            command @ (Command::OpenTerminal { .. }
+            | Command::CreateTerminal { .. }
+            | Command::ListTerminals { .. }
+            | Command::AttachTerminal { .. }
+            | Command::DetachTerminal
+            | Command::SetTerminalKeepAlive { .. }
+            | Command::WriteTerminal { .. }
+            | Command::ResizeTerminal { .. }
+            | Command::CloseTerminal) => self.terminals.handle(
+                session_id,
+                runtime_id,
+                command,
+                events,
+                |cwd, cols, rows, output| self.open_terminal(cwd, cols, rows, output),
+            ),
             Command::Start { options } => {
                 self.tasks.settle_stalled(session_id, None)?;
                 if self.tasks.sessions.lock().contains_key(&session_id) {
@@ -1344,7 +1309,7 @@ impl Backend for LauncherBackend {
 
     fn maintenance_blockers(&self) -> Vec<(&'static str, usize)> {
         let mut counts = self.tasks.blockers();
-        counts.push(("activeTerminals", self.terminals.lock().len()));
+        counts.push(("activeTerminals", self.terminals.active()));
         counts.push(("providerUpdates", self.updating_providers.lock().len()));
         counts.retain(|(_, count)| *count > 0);
         counts
@@ -1353,8 +1318,7 @@ impl Backend for LauncherBackend {
     fn shutdown(&self) {
         let sessions = std::mem::take(&mut *self.tasks.sessions.lock());
         drop(sessions);
-        let terminals = std::mem::take(&mut *self.terminals.lock());
-        drop(terminals);
+        self.terminals.shutdown();
     }
 }
 
@@ -2574,6 +2538,11 @@ fn handle_driver_command(
         | Command::ForkProviderSession { .. }
         | Command::Workspace { .. }
         | Command::OpenTerminal { .. }
+        | Command::CreateTerminal { .. }
+        | Command::ListTerminals { .. }
+        | Command::AttachTerminal { .. }
+        | Command::DetachTerminal
+        | Command::SetTerminalKeepAlive { .. }
         | Command::WriteTerminal { .. }
         | Command::ResizeTerminal { .. }
         | Command::CloseTerminal

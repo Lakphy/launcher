@@ -6,7 +6,11 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-check-cfg=cfg(launcher_ghostty)");
     export_sparkle_public_key();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        build_ghostty();
+    }
 
     #[cfg(target_os = "windows")]
     {
@@ -14,6 +18,40 @@ fn main() {
         // overflow the 1 MiB the MSVC linker defaults to.
         println!("cargo:rustc-link-arg-bins=/stack:{}", 8 * 1024 * 1024);
         embed_windows_resources();
+    }
+}
+
+fn build_ghostty() {
+    println!("cargo:rerun-if-changed=scripts/build-ghostty.sh");
+    println!("cargo:rerun-if-changed=resources/terminal/LauncherTerminal.swift");
+    for key in [
+        "LAUNCHER_GHOSTTY",
+        "CARGO_NET_OFFLINE",
+        "DEVELOPER_DIR",
+        "SDKROOT",
+    ] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    let release = std::env::var("PROFILE").as_deref() == Ok("release");
+    let mode = std::env::var("LAUNCHER_GHOSTTY").unwrap_or_else(|_| "auto".into());
+    match mode.as_str() {
+        "off" if !release => return,
+        "auto" | "required" => {}
+        _ => panic!("LAUNCHER_GHOSTTY must be auto, required, or off (debug only)"),
+    }
+
+    let status = std::process::Command::new("/bin/zsh")
+        .arg("scripts/build-ghostty.sh")
+        .status()
+        .expect("run the macOS Ghostty build");
+    if status.success() {
+        println!("cargo:rustc-cfg=launcher_ghostty");
+    } else if status.code() == Some(77) && !release && mode == "auto" {
+        println!(
+            "cargo:warning=Ghostty download unavailable. Using the local Alacritty terminal. Set LAUNCHER_GHOSTTY=required to retry."
+        );
+    } else {
+        panic!("building the macOS Ghostty terminal failed ({status})");
     }
 }
 

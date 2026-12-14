@@ -153,6 +153,16 @@ daemon.settings_applied: 守护进程访问设置已更新
 daemon.restart_failed: 无法重启守护进程：%{error}
 daemon.url_copied: 已复制 WebSocket 地址
 daemon.token_copied: 已复制守护进程令牌
+web.terminal_sessions: 工作区终端
+web.terminal_resume: 继续会话
+web.terminal_detach: 断开终端并保留会话
+web.terminal_read_only: 只读
+web.terminal_take_control: 接管终端
+web.terminal_keep_alive: 保持运行
+web.terminal_terminate: 结束进程
+web.terminal_terminate_confirm: 结束此终端及其中运行的命令？这会影响所有设备。
+web.terminal_replaying: 正在恢复终端…
+web.terminal_gap: 部分历史输出已过期，终端画面可能不完整。
 web.connect_title: 连接 launcher-daemon
 web.connect_description: 输入桌面应用“设置 → launcher-daemon”中显示的远程监听地址和令牌。
 web.token_placeholder: 守护进程访问令牌
@@ -791,6 +801,22 @@ right_panel.browser_description: 打开本地应用或网址
 right_panel.terminal_description: 在此工作区中启动 Shell
 right_panel.files_description: 浏览并阅读工作区文件
 right_panel.diff_description: 审阅文件更改
+right_panel.terminal_reconnecting: "正在重新连接…"
+right_panel.terminal_read_only: "只读"
+right_panel.terminal_take_control: "接管输入"
+right_panel.terminal_pinned: "已保持运行"
+right_panel.terminal_pin: "保持运行"
+right_panel.terminal_pinned_hint: "已保持运行，取消后断开所有设备最多保留 10 分钟。"
+right_panel.terminal_pin_hint: "所有设备断开 10 分钟后仍继续运行"
+right_panel.terminal_gap: "部分输出缺失，已显示可恢复的历史。"
+right_panel.terminal_loading: "正在查找终端…"
+right_panel.terminal_list: "查找此工作区的终端"
+right_panel.terminal_refresh: "刷新终端列表"
+right_panel.terminal_none: "此工作区没有运行中的终端"
+right_panel.terminal_resume: "查看会话"
+right_panel.terminal_watch: "旁观"
+right_panel.terminal_unsupported: "请更新 daemon 以连接已有终端。"
+right_panel.terminal_open_elsewhere: "此终端已在其他任务中打开。"
 right_panel.terminal_unavailable: 终端不可用
 right_panel.terminal_unavailable_description: 请重新打开终端面板以启动 Shell
 right_panel.resize: 调整右侧面板宽度

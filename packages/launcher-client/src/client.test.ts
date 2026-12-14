@@ -9,6 +9,7 @@ import {
   type WebSocketLike,
 } from "./client";
 import { PROTOCOL_VERSION } from "./generated";
+import { listTerminals, TerminalSession, type TerminalStatus } from "./terminal";
 
 class FakeSocket implements WebSocketLike {
   readyState = 0;
@@ -1220,5 +1221,249 @@ describe("dedicated attachment transport", () => {
     client.disconnect();
     expect((await results).filter((job) => job.status === "rejected")).toHaveLength(64);
     expect(transfer.sent).toHaveLength(2);
+  });
+});
+
+describe("daemon terminal sessions", () => {
+  const target = { terminalId: "tab", runtimeId: "shell", cwd: "/project" };
+  const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+  const commands = (socket: FakeSocket) => socket.sent.slice(1).map((line) => JSON.parse(line));
+  function ack(socket: FakeSocket, payload: unknown = { type: "ack" }) {
+    const { requestId } = JSON.parse(socket.sent.at(-1)!);
+    socket.receive({ type: "response", requestId, outcome: { status: "ok", payload } });
+  }
+
+  async function setup(options: { existing?: boolean; legacy?: boolean } = {}) {
+    const { client, sockets } = fixture();
+    const output: string[] = [];
+    let state!: TerminalStatus;
+    let wait: Promise<void> | undefined;
+    const shell = new TerminalSession({ ...target, existing: options.existing }, {
+      changed: (next) => { state = next; },
+      output: (data) => {
+        if (state.phase === "replaying") shell.write("query-reply");
+        output.push(data);
+        return wait;
+      },
+      reset: () => { output.push("reset"); },
+    });
+    const stop = shell.start(client);
+    async function reconnect(epoch = "daemon") {
+      const connecting = client.connect();
+      const socket = sockets.at(-1)!;
+      socket.open();
+      socket.receive({
+        type: "hello", protocolVersion: PROTOCOL_VERSION, epoch, daemonVersion: "test",
+        capabilities: options.legacy ? [] : ["terminalV2"],
+      });
+      await connecting;
+      await tick();
+      return socket;
+    }
+    function emit(kind: string, payload: unknown, runtimeId = options.legacy ? "tab" : "shell") {
+      // All envelopes deliberately repeat their number. The only cursor
+      // on this path is the one inside terminalOutput's payload.
+      sockets.at(-1)!.receive({ type: "event", sessionId: "tab", runtimeId,
+        epoch: "daemon", sequence: 7, event: { kind, payload } });
+    }
+    function attach(writable = true, gap = false) {
+      emit("terminalAttached", { writable, gap, keepAlive: false, cols: 80, rows: 24 });
+    }
+    function ready(sequence: number) {
+      emit("terminalReady", { sequence });
+      ack(sockets.at(-1)!);
+    }
+    return { client, socket: await reconnect(), reconnect, shell, stop, output,
+      emit, attach, ready, state: () => state, block: (promise: Promise<void>) => { wait = promise; } };
+  }
+
+  test("resumes only written bytes, with no shell restart, chat cursors or replay query replies", async () => {
+    const { socket, reconnect, client, shell, output, emit, attach, ready, state, stop } = await setup();
+    expect(commands(socket)[0]).toMatchObject({
+      sessionId: "tab", runtimeId: "shell", command: { type: "createTerminal", cwd: "/project" },
+    });
+    attach();
+    ready(0);
+    emit("terminalOutput", { data: "YQ==", sequence: 1, replay: false });
+    emit("terminalOutput", { data: "YQ==", sequence: 1, replay: false });
+    emit("terminalOutput", { data: "old", sequence: 2, replay: false }, "old-shell");
+    await tick();
+    expect(output).toEqual(["YQ=="]);
+    expect(client.replayCursors()).toEqual([]);
+    socket.emitClose();
+    shell.write("disconnected");
+    shell.resize(100, 50);
+    const next = await reconnect();
+    expect(commands(next)[0].command).toEqual({
+      type: "attachTerminal", afterSequence: 1, claimIfFree: true, takeControl: false,
+    });
+    attach();
+    emit("terminalOutput", { data: "YmM=", firstSequence: 2, sequence: 3, replay: true });
+    ready(3);
+    emit("terminalOutput", { data: "ZA==", sequence: 4, replay: false });
+    await tick();
+    expect(output).toEqual(["YQ==", "YmM=", "ZA=="]);
+    expect(state()).toMatchObject({ phase: "ready", writable: true });
+    expect(commands(next).map((item) => item.command)).toEqual([
+      expect.objectContaining({ type: "attachTerminal" }),
+      { type: "resizeTerminal", cols: 100, rows: 50 },
+    ]);
+    shell.write("eA==");
+    expect(commands(next).at(-1).command).toEqual({ type: "writeTerminal", data: "eA==" });
+    stop();
+    expect(commands(next).at(-1).command.type).toBe("detachTerminal");
+    emit("terminalOutput", { data: "late", sequence: 5, replay: false });
+    expect(client.replayCursors()).toEqual([]);
+    client.disconnect();
+  });
+
+  test("reconnect waits for an in-flight native write and discards the stale queue", async () => {
+    const { socket, block, output, emit, attach, ready, reconnect, client, stop } = await setup();
+    let release!: () => void;
+    block(new Promise<void>((resolve) => { release = resolve; }));
+    attach();
+    ready(0);
+    emit("terminalOutput", { data: "MQ==", sequence: 1, replay: false });
+    emit("terminalOutput", { data: "Mg==", sequence: 2, replay: false });
+    await tick();
+    socket.emitClose();
+    const next = await reconnect();
+    expect(commands(next)).toEqual([]);
+    release();
+    await tick();
+    expect(output).toEqual(["MQ=="]);
+    expect(commands(next)[0].command.afterSequence).toBe(1);
+    attach();
+    emit("terminalOutput", { data: "Mg==", sequence: 2, replay: true });
+    ready(2);
+    await tick();
+    expect(output).toEqual(["MQ==", "Mg=="]);
+    stop();
+    client.disconnect();
+  });
+
+  test("flags replay gaps, gates writes, transfers control explicitly and respects terminal exit", async () => {
+    const { socket, shell, emit, attach, ready, output, state, stop, reconnect, client } =
+      await setup({ existing: true });
+    expect(commands(socket)[0].command).toMatchObject({ type: "attachTerminal", takeControl: false });
+    attach(false, true);
+    emit("terminalOutput", { data: "eA==", firstSequence: 5, sequence: 8, replay: true });
+    ready(8);
+    await tick();
+    expect(output).toEqual(["reset", "eA=="]);
+    expect(state()).toMatchObject({ phase: "ready", gap: true, writable: false });
+    shell.write("forbidden");
+    shell.resize(120, 24);
+    await shell.terminate();
+    await shell.setKeepAlive(true);
+    expect(commands(socket)).toHaveLength(1);
+    shell.takeControl();
+    await tick();
+    expect(commands(socket)[1].command).toMatchObject({
+      type: "attachTerminal", takeControl: true, afterSequence: 8,
+    });
+    attach();
+    ready(8);
+    await tick();
+    const pin = shell.setKeepAlive(true);
+    expect(commands(socket).at(-1).command).toEqual({ type: "setTerminalKeepAlive", keepAlive: true });
+    emit("terminalControl", { writable: true, keepAlive: true });
+    ack(socket);
+    await pin;
+    await tick();
+    expect(state().keepAlive).toBe(true);
+    emit("terminalControl", { writable: false, keepAlive: true });
+    await tick();
+    expect(state().writable).toBe(false);
+    emit("terminalExited", { closed: false });
+    await tick();
+    expect(state().phase).toBe("exited");
+    socket.emitClose();
+    expect(commands(await reconnect())).toEqual([]);
+    stop();
+    client.disconnect();
+  });
+
+  test("a live gap stops input and can retry from the last good cursor", async () => {
+    const { socket, reconnect, shell, emit, attach, ready, state, stop, client } = await setup();
+    attach();
+    ready(0);
+    emit("terminalOutput", { data: "eA==", sequence: 3, replay: false });
+    await tick();
+    expect(state().phase).toBe("error");
+    expect(commands(socket).at(-1).command.type).toBe("detachTerminal");
+    shell.retry();
+    await tick();
+    expect(commands(socket).at(-1).command).toMatchObject({ type: "attachTerminal", afterSequence: 0 });
+    socket.emitClose();
+    expect(commands(await reconnect("new-daemon"))).toEqual([]);
+    expect(state().phase).toBe("exited");
+    stop();
+    client.disconnect();
+  });
+
+  test("a lagged stream resumes on its own socket, including a filtered replay batch", async () => {
+    const { socket, emit, attach, ready, output, state, stop, client } = await setup({ existing: true });
+    attach();
+    emit("terminalOutput", { firstSequence: 1, sequence: 4, replay: true, data: "" });
+    emit("terminalLagged", null);
+    ack(socket);
+    await tick();
+    expect(commands(socket).at(-1).command).toEqual({
+      type: "attachTerminal", afterSequence: 4, takeControl: false, claimIfFree: true,
+    });
+    attach();
+    emit("terminalOutput", { firstSequence: 5, sequence: 7, replay: true, data: "YWJj" });
+    ready(7);
+    await tick();
+    expect(output).toEqual(["YWJj"]);
+    expect(state()).toMatchObject({ phase: "ready", writable: true, gap: false });
+    stop();
+    client.disconnect();
+  });
+
+  test("lists the selected workspace and only terminates after an explicit request", async () => {
+    const { socket, emit, attach, ready, shell, state, stop, client } = await setup();
+    attach();
+    ready(0);
+    await tick();
+    const list = listTerminals(client, "/project");
+    expect(commands(socket).at(-1).command).toEqual({ type: "listTerminals", cwd: "/project" });
+    const entry = { ...target, cols: 80, rows: 24, keepAlive: false, hasWriter: true, exited: false };
+    ack(socket, { type: "terminalList", terminals: [entry] });
+    expect(await list).toEqual([entry]);
+    const end = shell.terminate();
+    expect(commands(socket).at(-1)).toMatchObject({
+      sessionId: "tab", runtimeId: "shell", command: { type: "closeTerminal" },
+    });
+    emit("terminalExited", { closed: true });
+    ack(socket);
+    await end;
+    await tick();
+    expect(state().phase).toBe("exited");
+    stop();
+    expect(commands(socket).filter((r) => r.command.type === "closeTerminal")).toHaveLength(1);
+    expect(commands(socket).at(-1).command.type).toBe("closeTerminal");
+    client.disconnect();
+  });
+
+  test("legacy sockets retain their wire format and never reopen on reconnect", async () => {
+    const { socket, reconnect, emit, state, output, stop, client } = await setup({ legacy: true });
+    expect(await listTerminals(client, "/project")).toEqual([]);
+    expect(commands(socket)[0]).toMatchObject({
+      sessionId: "tab", runtimeId: "tab", command: { type: "openTerminal" },
+    });
+    ack(socket);
+    emit("terminalOutput", { data: "YQ==" });
+    emit("terminalOutput", "Yg==");
+    await tick();
+    expect(output).toEqual(["YQ==", "Yg=="]);
+    expect(state().writable).toBe(true);
+    socket.emitClose();
+    const next = await reconnect();
+    expect(state().phase).toBe("exited");
+    stop();
+    expect(commands(next)).toEqual([]);
+    client.disconnect();
   });
 });

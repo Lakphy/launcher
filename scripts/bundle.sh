@@ -177,6 +177,7 @@ fi
 mv "$web_staging" "$contents/Resources/web-ui"
 cp resources/Info.plist "$contents/Info.plist"
 cp "resources/$icon_file" "$contents/Resources/AppIcon.icns"
+cp resources/terminal/THIRD-PARTY-NOTICES.txt "$contents/Resources/Terminal-Notices.txt"
 cp resources/computer-use/pi-extension.ts "$contents/Resources/computer-use/pi-extension.ts"
 bun scripts/cua-api.ts "$cached_helper_bundle/Contents/MacOS/$helper_name" "$contents/Resources/skills/launcher-computer-use/SKILL.md"
 frameworks_directory="$contents/Frameworks"

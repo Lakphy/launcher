@@ -263,6 +263,7 @@ pub const MONO_FONT_FAMILY: &str = "Google Sans Code";
 /// Bundled CJK fallback family paired with [`SANS_FONT_FAMILY`] and [`MONO_FONT_FAMILY`].
 pub const CJK_FONT_FAMILY: &str = "Noto Sans SC";
 /// Family name of [`SYMBOLS_FONT`] for `FontFallbacks` lists.
+#[cfg(not(launcher_ghostty))]
 pub const SYMBOLS_FONT_FAMILY: &str = "Symbols Nerd Font Mono";
 
 static TEXT_FONT_FALLBACKS: LazyLock<FontFallbacks> =

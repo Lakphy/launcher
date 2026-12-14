@@ -20,6 +20,8 @@ jobs:
         os: [macos-latest, ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      LAUNCHER_GHOSTTY: required
 
     steps:
       - name: Check out repository

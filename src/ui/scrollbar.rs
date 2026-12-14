@@ -63,6 +63,7 @@ impl ScrollbarState {
     /// Bubble-phase mouse listeners run in reverse registration order, so a
     /// surface painted beneath the bar hears these events too and must be able
     /// to ignore the ones the bar is handling.
+    #[cfg(not(launcher_ghostty))]
     pub fn engaged(&self) -> bool {
         self.hovered.get() || self.is_grabbed()
     }
