@@ -293,20 +293,33 @@ private func writeFrame(_ payload: Data, to output: FileHandle) throws {
 
 private final class UnixListener {
     let path: String
+    private let directory: URL
     private var descriptor: Int32
 
     init() throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("launcher-computer-use", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        path = directory.appendingPathComponent(UUID().uuidString).path
+        // The per-user macOS temp path can already consume half of sun_path.
+        // Keep a private directory per listener even when TMPDIR is too long.
+        var address = sockaddr_un()
+        let name = UUID().uuidString
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        if temporary.appendingPathComponent("s").path.utf8CString.count <= MemoryLayout.size(ofValue: address.sun_path) {
+            directory = temporary
+        } else {
+            directory = URL(fileURLWithPath: "/tmp/launcher-\(name)", isDirectory: true)
+        }
+        path = directory.appendingPathComponent("s").path
         descriptor = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard descriptor >= 0 else {
             throw CuaError(String(cString: strerror(errno)))
         }
 
         do {
-            var address = sockaddr_un()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        } catch {
+            Darwin.close(descriptor)
+            throw error
+        }
+        do {
             let pathBytes = Array(path.utf8CString)
             guard pathBytes.count <= MemoryLayout.size(ofValue: address.sun_path) else {
                 throw CuaError("socket path is too long")
@@ -320,7 +333,6 @@ private final class UnixListener {
                     }
                 }
             }
-            Darwin.unlink(path)
             let bound = withUnsafePointer(to: &address) { pointer in
                 pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
                     Darwin.bind(descriptor, socketAddress, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -354,8 +366,9 @@ private final class UnixListener {
         if descriptor >= 0 {
             Darwin.close(descriptor)
             descriptor = -1
+            Darwin.unlink(path)
+            try? FileManager.default.removeItem(at: directory)
         }
-        Darwin.unlink(path)
     }
 }
 
