@@ -16,6 +16,13 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.4.1]
+
+- Add split panes (`Cmd+D` / `Cmd+Shift+D`, spatial navigation, zoom, drag dividers), trackpad pinch-to-zoom, and full macOS Ghostty word, scroll, and prompt shortcuts to the standalone Terminal page.
+- Support drag-to-reorder tabs, collapsible colored tab groups with inline renaming, and middle-click close on top tabs.
+- Move the terminal status and control bar to a compact bottom strip with icon actions.
+- Show the Git repository card in the right sidebar on empty task views as well, and remove the redundant workspace terminal list from the right-panel overview.
+
 ## [0.4.0]
 
 - Embed Ghostty on macOS with daemon-managed terminal sessions that can be discovered, resumed, pinned, and handed off across desktop, web, and mobile clients.
