@@ -741,6 +741,10 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_page == Some(AppPage::Terminal) && self.active_terminal_tab_has_splits() {
+            self.cycle_terminal_split_pane(-1, window, cx);
+            return;
+        }
         if self.active_page.take().is_some() {
             let focus_handle = self.composer_focus(cx);
             window.focus(&focus_handle, cx);
@@ -764,9 +768,13 @@ impl Launcher {
     pub(super) fn navigate_forward_action(
         &mut self,
         _: &NavigateForward,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_page == Some(AppPage::Terminal) && self.active_terminal_tab_has_splits() {
+            self.cycle_terminal_split_pane(1, window, cx);
+            return;
+        }
         if self.active_page.is_some() {
             return;
         }

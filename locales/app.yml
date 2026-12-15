@@ -2058,6 +2058,52 @@ terminal.empty_description:
   en: Start a shell session managed by the Launcher daemon.
 terminal.running_sessions:
   en: Find running terminals
+terminal.new_group:
+  en: New tab group
+terminal.split_right:
+  en: Split right
+terminal.split_down:
+  en: Split down
+terminal.add_to_new_group:
+  en: Add to new group
+terminal.move_to_group:
+  en: Move to group
+terminal.remove_from_group:
+  en: Remove from group
+terminal.duplicate_tab:
+  en: Duplicate tab
+terminal.close_tab:
+  en: Close tab
+terminal.close_other_tabs:
+  en: Close other tabs
+terminal.group_default_name:
+  en: "Group %{index}"
+terminal.group_new_tab:
+  en: New terminal in group
+terminal.group_color:
+  en: Color
+terminal.group_color_blue:
+  en: Blue
+terminal.group_color_green:
+  en: Green
+terminal.group_color_amber:
+  en: Amber
+terminal.group_color_purple:
+  en: Purple
+terminal.group_color_rose:
+  en: Rose
+terminal.group_color_teal:
+  en: Teal
+terminal.group_color_gray:
+  en: Gray
+terminal.group_expand:
+  en: Expand group
+terminal.group_collapse:
+  en: Collapse group
+terminal.group_ungroup:
+  en: Ungroup
+terminal.group_close_all:
+  en: Close group
 
 browser.back:
   en: Back (%{shortcut})

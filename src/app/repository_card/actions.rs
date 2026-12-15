@@ -58,6 +58,7 @@ pub(super) struct RowControls {
 impl Launcher {
     pub(super) fn repository_controls(
         &self,
+        site: CardSite,
         row: &Row,
         status: &RepoStatus,
         index: usize,
@@ -65,6 +66,7 @@ impl Launcher {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> RowControls {
+        let prefix = site.slot_prefix();
         let session = self.state.selected_session;
         let pending = self.repository_card.operations.get(&row.root);
         let disabled_by_operation = self.repository_busy(&row.root);
@@ -90,10 +92,12 @@ impl Launcher {
                                 tr!("repositories.pull", repo = row.label.clone())
                             }
                         });
-                        let focus = self
-                            .transcript_control_focus(format!("repository-{label}-{index}"), cx);
+                        let focus = self.transcript_control_focus(
+                            format!("{prefix}-repository-{label}-{index}"),
+                            cx,
+                        );
                         div()
-                            .id((label, index))
+                            .id(SharedString::from(format!("{prefix}-{label}-{index}")))
                             .track_focus(&focus)
                             .tab_index(0)
                             .tab_stop(enabled)
@@ -169,7 +173,8 @@ impl Launcher {
                 .into_iter()
                 .map(|(id, source, label, count, tone)| {
                     let root = row.root.clone();
-                    let focus = self.transcript_control_focus(format!("{id}-{index}"), cx);
+                    let focus = self
+                        .transcript_control_focus(format!("{prefix}-{id}-{index}"), cx);
                     let tip = tr!(
                         "repositories.review",
                         repo = row.label.clone(),
@@ -190,7 +195,7 @@ impl Launcher {
                         tip
                     };
                     div()
-                        .id((id, index))
+                        .id(SharedString::from(format!("{prefix}-{id}-{index}")))
                         .track_focus(&focus)
                         .tab_index(0)
                         .tab_stop(true)

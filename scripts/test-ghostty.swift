@@ -104,6 +104,12 @@ private func release(_ context: UnsafeRawPointer) {
     hostEdit(ha, 4) // Zoom in
     hostEdit(ha, 5) // Zoom out
     hostEdit(ha, 6) // Reset zoom
+    hostCorners(ha, 1) // Top-left only
+    precondition(v.layer?.maskedCorners == [.layerMinXMaxYCorner])
+    hostCorners(ha, 0) // Square
+    precondition(v.layer?.cornerRadius == 0)
+    hostCorners(ha, 3) // Both top corners
+    precondition(v.layer?.cornerRadius == 13)
     hostDark(ha, false)
     awaitEvent("theme") { v.controller?.effectiveColorScheme == .light }
     hostVisible(ha, false)

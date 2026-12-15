@@ -37,13 +37,43 @@ private final class Callbacks: @unchecked Sendable {
     // Ghostty swaps the initial CAMetalLayer for an IOSurfaceLayer when
     // the first drawable is created. Each replacement needs its own clip.
     var cornerRadius: CGFloat = 0 { didSet { clipLayer() } }
+    // Bit 0 = top-left, Bit 1 = top-right (AppKit unflipped MaxY = top).
+    var topCornerMask: UInt8 = 3 { didSet { clipLayer() } }
+    private var pinchAccumulated: CGFloat = 0
     override var layer: CALayer? { didSet { clipLayer() } }
 
     private func clipLayer() {
-        guard cornerRadius > 0 else { return }
-        layer?.cornerRadius = cornerRadius
-        layer?.masksToBounds = true
-        layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        var corners: CACornerMask = []
+        if topCornerMask & 1 != 0 { corners.insert(.layerMinXMaxYCorner) }
+        if topCornerMask & 2 != 0 { corners.insert(.layerMaxXMaxYCorner) }
+        if cornerRadius > 0 && !corners.isEmpty {
+            layer?.cornerRadius = cornerRadius
+            layer?.masksToBounds = true
+            layer?.maskedCorners = corners
+        } else {
+            layer?.cornerRadius = 0
+            layer?.masksToBounds = false
+            layer?.maskedCorners = []
+        }
+    }
+
+    override func magnify(with event: NSEvent) {
+        if event.phase == .began {
+            pinchAccumulated = 0
+        }
+        pinchAccumulated += event.magnification
+        let threshold: CGFloat = 0.08
+        while pinchAccumulated >= threshold {
+            _ = performBindingAction("increase_font_size:1")
+            pinchAccumulated -= threshold
+        }
+        while pinchAccumulated <= -threshold {
+            _ = performBindingAction("decrease_font_size:1")
+            pinchAccumulated += threshold
+        }
+        if event.phase == .ended || event.phase == .cancelled {
+            pinchAccumulated = 0
+        }
     }
 
     var capturingMouse: Bool {
@@ -113,16 +143,21 @@ private final class Callbacks: @unchecked Sendable {
             config.withWindowPaddingX(10)
             config.withWindowPaddingY(8)
             config.withCursorStyleBlink(!NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-            // Keep Launcher in charge of app-wide shortcuts. Preserve the
-            // previous terminal's line editing and clipboard equivalents.
+            // Keep Launcher in charge of app-wide shortcuts while preserving
+            // native macOS Ghostty line/word editing, scrolling, and prompt navigation.
+            config.withCustom("macos-option-as-alt", "true")
             for binding in [
                 "clear", "super+c=copy_to_clipboard", "super+v=paste_from_clipboard",
                 "super+a=select_all", "super+k=clear_screen",
                 "super+left=text:\\x01", "super+right=text:\\x05",
                 "super+backspace=text:\\x15",
+                "alt+left=esc:b", "alt+right=esc:f",
+                "alt+backspace=text:\\x1b\\x7f",
                 "super+up=scroll_to_top", "super+down=scroll_to_bottom",
                 "super+home=scroll_to_top", "super+end=scroll_to_bottom",
+                "super+page_up=scroll_page_up", "super+page_down=scroll_page_down",
                 "shift+page_up=scroll_page_up", "shift+page_down=scroll_page_down",
+                "super+shift+up=jump_to_prompt:-1", "super+shift+down=jump_to_prompt:1",
             ] {
                 config.withCustom("keybind", binding)
             }
@@ -278,6 +313,11 @@ private final class Callbacks: @unchecked Sendable {
     DispatchQueue.main.async { [weak view] in
         view?.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     }
+}
+
+@_cdecl("launcher_ghostty_corners")
+@MainActor public func hostCorners(_ handle: UnsafeMutableRawPointer, _ mask: UInt8) {
+    host(handle).view.topCornerMask = mask
 }
 
 @_cdecl("launcher_ghostty_free")

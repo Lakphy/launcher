@@ -2076,10 +2076,9 @@ impl Launcher {
         for terminal in self.right_panel_terminals.values() {
             terminal.update(cx, |terminal, cx| terminal.refresh_localized_text(cx));
         }
-        for tab in &self.terminal_page.tabs {
-            tab.view
-                .update(cx, |terminal, cx| terminal.refresh_localized_text(cx));
-        }
+        self.terminal_page.for_each_view(|view| {
+            view.update(cx, |terminal, cx| terminal.refresh_localized_text(cx));
+        });
         for probe in &mut self.probes {
             probe.models = crate::model_catalog::fallback_models(probe.provider);
         }

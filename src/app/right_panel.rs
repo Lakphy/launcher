@@ -2332,8 +2332,6 @@ impl Launcher {
             return;
         }
         if let Some(terminal_id) = self.right_panel_surfaces[index].terminal_id() {
-            #[cfg(launcher_ghostty)]
-            self.terminal_directory.clear();
             self.right_panel_terminals.remove(&terminal_id);
         }
         if let Some(browser_id) = self.right_panel_surfaces[index].browser_id() {
@@ -2379,11 +2377,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         if self.active_page == Some(AppPage::Terminal) {
-            if let Some(active) = self.terminal_page.active_tab {
-                self.close_terminal_page_tab(active, window, cx);
-            } else {
-                crate::platform::hide_window(window);
-            }
+            self.close_active_terminal_pane_or_tab(window, cx);
         } else if self.active_page.is_none() && self.right_panel_visible {
             if let Some(active) = self.right_panel_active_surface {
                 self.close_right_panel_surface(active, cx);
@@ -2768,18 +2762,15 @@ impl Launcher {
             .is_some_and(|terminal| terminal.read(cx).working_directory() == working_directory);
         if !matches_project {
             #[cfg(launcher_ghostty)]
-            let terminal = {
-                self.terminal_directory.invalidate(&working_directory);
-                cx.new(|cx| {
-                    TerminalView::new(
-                        working_directory,
-                        terminal_id,
-                        None,
-                        self.daemon.clone(),
-                        cx,
-                    )
-                })
-            };
+            let terminal = cx.new(|cx| {
+                TerminalView::new(
+                    working_directory,
+                    terminal_id,
+                    None,
+                    self.daemon.clone(),
+                    cx,
+                )
+            });
             #[cfg(not(launcher_ghostty))]
             let terminal = cx.new(|cx| TerminalView::new(working_directory, cx));
             self.right_panel_terminals.insert(terminal_id, terminal);
@@ -2924,6 +2915,12 @@ impl Launcher {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
+                    .on_aux_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        if event.is_middle_click() {
+                            cx.stop_propagation();
+                            this.close_right_panel_surface(index, cx);
+                        }
+                    }))
                     .when(active, |element| {
                         element.bg(theme.surface).border_color(theme.border)
                     })
@@ -3227,8 +3224,6 @@ impl Launcher {
                     )
                     .child(tools),
             );
-        #[cfg(launcher_ghostty)]
-        let content = content.children(self.render_terminal_directory(cx));
 
         div()
             .id("right-panel-chooser")

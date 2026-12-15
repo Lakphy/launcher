@@ -924,6 +924,9 @@ mod tests {
             "icons/bot.svg",
             "icons/rotate-cw.svg",
             "icons/trash.svg",
+            "icons/eraser.svg",
+            "icons/pin.svg",
+            "icons/power.svg",
         ];
         for provider in ProviderKind::ALL {
             paths.push(provider_icon(provider));

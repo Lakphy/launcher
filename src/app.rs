@@ -74,10 +74,14 @@ use crate::{
     CancelTaskSwitch, CancelTurn, CloseFind, CloseWindow, ConfirmTaskSwitch, CopySelection,
     FindNext, FindPrevious, FocusComposer, NavigateBack, NavigateForward, NewProject, NewSession,
     OpenFind, OpenFindReplace, OpenResumePicker, OpenSettings, ReplaceAllMatches, SaveFile,
-    SelectFirstTask, SelectLastTask, SwitchTaskBackward, SwitchTaskForward, TerminalNewTab,
-    TerminalNextTab, TerminalPrevTab, TerminalSelectTab1, TerminalSelectTab2, TerminalSelectTab3,
-    TerminalSelectTab4, TerminalSelectTab5, TerminalSelectTab6, TerminalSelectTab7,
-    TerminalSelectTab8, TerminalSelectTab9, ToggleCommandPalette, ToggleFindCaseSensitive,
+    SelectFirstTask, SelectLastTask, SwitchTaskBackward, SwitchTaskForward, TerminalCloseTab,
+    TerminalEqualizeSplits, TerminalFocusNextPane, TerminalFocusPaneDown, TerminalFocusPaneLeft,
+    TerminalFocusPaneRight, TerminalFocusPaneUp, TerminalFocusPrevPane, TerminalNewTab,
+    TerminalNextTab, TerminalPrevTab, TerminalResizePaneDown, TerminalResizePaneLeft,
+    TerminalResizePaneRight, TerminalResizePaneUp, TerminalSelectTab1, TerminalSelectTab2,
+    TerminalSelectTab3, TerminalSelectTab4, TerminalSelectTab5, TerminalSelectTab6,
+    TerminalSelectTab7, TerminalSelectTab8, TerminalSelectTab9, TerminalSplitDown,
+    TerminalSplitRight, TerminalTogglePaneZoom, ToggleCommandPalette, ToggleFindCaseSensitive,
     ToggleFindRegex, ToggleFindWholeWord, ToggleFpsCounter, ToggleModelPicker, ToggleRightPanel,
     ToggleSidebar, ToggleUsagePanel,
 };
@@ -1570,9 +1574,7 @@ pub struct Launcher {
     right_panel_terminals: HashMap<Uuid, Entity<TerminalView>>,
     terminal_page: terminal_page::TerminalPageState,
     #[cfg(launcher_ghostty)]
-    terminal_directory: QueryCache<PathBuf, Result<Vec<launcher_client::TerminalInfo>, String>>,
-    #[cfg(launcher_ghostty)]
-    visible_terminal: Option<Uuid>,
+    visible_terminals: HashSet<Uuid>,
     right_panel_browsers: HashMap<Uuid, Entity<BrowserView>>,
     /// Recency sequence per browser tab so only the most recently used
     /// background webviews stay resident across tabs and sessions.
@@ -1817,6 +1819,7 @@ pub use provider_editors::init as init_provider_editor_keys;
 pub use sidebar::init as init_sidebar_keys;
 use sidebar::{SidebarGroup, SidebarRow};
 use streaming::*;
+pub use terminal_page::init as init_terminal_page_keys;
 use transcript::*;
 use transcript_view::ConversationNavigationRail;
 
@@ -2195,6 +2198,7 @@ impl Launcher {
             input
         });
         let session_rename_input = cx.new(|cx| TextInput::new(window, cx));
+        let terminal_group_rename_input = cx.new(|cx| TextInput::new(window, cx));
         let provider_path_input = cx.new(|cx| {
             TextInput::new(window, cx)
                 .select_all_on_focus_click()
@@ -2765,6 +2769,17 @@ impl Launcher {
             )
             .detach();
             cx.subscribe(
+                &terminal_group_rename_input,
+                |this: &mut Self, _, event: &InputEvent, cx| match event {
+                    InputEvent::Submit(_) => this.commit_terminal_group_rename(cx),
+                    InputEvent::Edited if this.terminal_page.renaming_group.is_some() => {
+                        cx.notify()
+                    }
+                    _ => {}
+                },
+            )
+            .detach();
+            cx.subscribe(
                 &usage_project_filter,
                 |_: &mut Self, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Edited) {
@@ -3122,11 +3137,9 @@ impl Launcher {
                 working_trees: QueryCache::new(MAX_CACHED_WORKSPACES),
                 workspace_queries_stale: false,
                 right_panel_terminals: HashMap::new(),
-                terminal_page: terminal_page::TerminalPageState::new(),
+                terminal_page: terminal_page::TerminalPageState::new(terminal_group_rename_input),
                 #[cfg(launcher_ghostty)]
-                terminal_directory: QueryCache::new(1),
-                #[cfg(launcher_ghostty)]
-                visible_terminal: None,
+                visible_terminals: HashSet::new(),
                 right_panel_browsers: HashMap::new(),
                 right_panel_browser_lru: HashMap::new(),
                 right_panel_browser_lru_clock: 0,

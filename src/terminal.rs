@@ -21,12 +21,12 @@ use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use anyhow::{Context as _, Result};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use gpui::{
-    App, AppContext, Bounds, ClipboardItem, Context, FocusHandle, Focusable, FontFallbacks,
-    FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, Keystroke,
-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent,
-    SharedString, StrikethroughStyle, Styled, StyledText, Subscription, Task, TextRun,
-    UnderlineStyle, Window, canvas, div, font, px, rgb,
+    App, AppContext, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable,
+    FontFallbacks, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta,
+    ScrollWheelEvent, SharedString, StrikethroughStyle, Styled, StyledText, Subscription, Task,
+    TextRun, UnderlineStyle, Window, canvas, div, font, px, rgb,
 };
 use parking_lot::Mutex;
 
@@ -55,7 +55,7 @@ fn terminal_clipboard_modifier_pressed(modifiers: &Modifiers) -> bool {
 }
 const TERMINAL_PADDING_X: f32 = 10.0;
 const TERMINAL_PADDING_Y: f32 = 8.0;
-const TERMINAL_TOOLBAR_HEIGHT: f32 = 34.0;
+const TERMINAL_TOOLBAR_HEIGHT: f32 = 26.0;
 const TERMINAL_MIN_COLUMNS: usize = 20;
 const TERMINAL_MIN_ROWS: usize = 8;
 const TERMINAL_SCROLLBACK_LINES: usize = 10_000;
@@ -624,6 +624,30 @@ impl TerminalCursorBlink {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TerminalViewEvent {
+    Focused,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TerminalCorners {
+    pub top_left: bool,
+    pub top_right: bool,
+    pub bottom_left: bool,
+    pub bottom_right: bool,
+}
+
+impl Default for TerminalCorners {
+    fn default() -> Self {
+        Self {
+            top_left: true,
+            top_right: true,
+            bottom_left: true,
+            bottom_right: true,
+        }
+    }
+}
+
 pub struct TerminalView {
     session: Option<TerminalSession>,
     error: Option<String>,
@@ -716,6 +740,10 @@ impl TerminalView {
     pub fn set_panel_width(&mut self, width: f32) {
         self.panel_width = width;
     }
+
+    pub fn set_corners(&mut self, _: TerminalCorners) {}
+
+    pub fn set_pane_focused_hint(&mut self, _: Option<bool>) {}
 
     pub fn refresh_localized_text(&mut self, cx: &mut Context<Self>) {
         if matches!(self.title.as_str(), "Terminal" | "终端") {
@@ -1075,6 +1103,7 @@ impl TerminalView {
                 terminal.update_cursor_blinking(window, cx);
             }),
             cx.on_focus(&focus_handle, window, |terminal, window, cx| {
+                cx.emit(TerminalViewEvent::Focused);
                 terminal.update_cursor_blinking(window, cx);
             }),
             cx.on_blur(&focus_handle, window, |terminal, window, cx| {
@@ -1099,6 +1128,8 @@ impl TerminalView {
         self.cursor_blink.update(cx, |cursor, cx| cursor.pause(cx));
     }
 }
+
+impl EventEmitter<TerminalViewEvent> for TerminalView {}
 
 impl Focusable for TerminalView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -1339,7 +1370,7 @@ impl Render for TerminalView {
             .min_w_0()
             .px(px(TERMINAL_PADDING_X))
             .py(px(TERMINAL_PADDING_Y))
-            .rounded_b(inner_radius)
+            .rounded_t(inner_radius)
             .bg(theme.terminal)
             .overflow_hidden()
             .flex()
@@ -1362,16 +1393,17 @@ impl Render for TerminalView {
             .flex_col()
             .rounded(inner_radius)
             .bg(theme.terminal)
+            .child(grid)
             .child(
                 div()
                     .h(px(TERMINAL_TOOLBAR_HEIGHT))
                     .flex_none()
-                    .px(px(10.0))
+                    .px(px(8.0))
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
-                    .rounded_t(inner_radius)
-                    .border_b_1()
+                    .gap(px(5.0))
+                    .rounded_b(inner_radius)
+                    .border_t_1()
                     .border_color(theme.border)
                     .bg(theme.surface)
                     .child(
@@ -1390,19 +1422,18 @@ impl Render for TerminalView {
                             .min_w_0()
                             .flex_1()
                             .truncate()
-                            .text_size(crate::ui::tokens::font::subhead())
-                            .text_color(theme.text_secondary)
+                            .text_size(crate::ui::tokens::font::caption())
+                            .text_color(theme.text_tertiary)
                             .child(SharedString::from(title.to_owned())),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .text_size(crate::ui::tokens::font::subhead())
+                            .text_size(crate::ui::tokens::font::caption())
                             .text_color(theme.text_tertiary)
                             .child(directory),
                     ),
             )
-            .child(grid)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
     }

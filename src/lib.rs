@@ -111,8 +111,23 @@ actions!(
         TerminalZoomOut,
         TerminalZoomReset,
         TerminalNewTab,
+        TerminalCloseTab,
         TerminalNextTab,
         TerminalPrevTab,
+        TerminalSplitRight,
+        TerminalSplitDown,
+        TerminalTogglePaneZoom,
+        TerminalFocusPaneLeft,
+        TerminalFocusPaneRight,
+        TerminalFocusPaneUp,
+        TerminalFocusPaneDown,
+        TerminalFocusPrevPane,
+        TerminalFocusNextPane,
+        TerminalResizePaneLeft,
+        TerminalResizePaneRight,
+        TerminalResizePaneUp,
+        TerminalResizePaneDown,
+        TerminalEqualizeSplits,
         TerminalSelectTab1,
         TerminalSelectTab2,
         TerminalSelectTab3,
@@ -243,6 +258,7 @@ pub fn run_with_daemon_token(token: Option<String>) {
             crate::app::init_image_preview_keys(cx);
             crate::app::init_provider_editor_keys(cx);
             crate::app::init_sidebar_keys(cx);
+            crate::app::init_terminal_page_keys(cx);
             crate::theme::init(cx);
             crate::platform::init_reduce_motion(cx);
 
@@ -354,6 +370,41 @@ pub fn run_with_daemon_token(token: Option<String>) {
                 #[cfg(launcher_ghostty)]
                 KeyBinding::new("secondary-0", TerminalZoomReset, Some("Terminal")),
                 KeyBinding::new("secondary-t", TerminalNewTab, Some("TerminalPage")),
+                KeyBinding::new("secondary-shift-w", TerminalCloseTab, Some("TerminalPage")),
+                KeyBinding::new("secondary-d", TerminalSplitRight, Some("TerminalPage")),
+                KeyBinding::new("secondary-shift-d", TerminalSplitDown, Some("TerminalPage")),
+                KeyBinding::new(
+                    "secondary-shift-enter",
+                    TerminalTogglePaneZoom,
+                    Some("TerminalPage"),
+                ),
+                KeyBinding::new("secondary-alt-left", TerminalFocusPaneLeft, Some("TerminalPage")),
+                KeyBinding::new(
+                    "secondary-alt-right",
+                    TerminalFocusPaneRight,
+                    Some("TerminalPage"),
+                ),
+                KeyBinding::new("secondary-alt-up", TerminalFocusPaneUp, Some("TerminalPage")),
+                KeyBinding::new("secondary-alt-down", TerminalFocusPaneDown, Some("TerminalPage")),
+                KeyBinding::new("secondary-alt-[", TerminalFocusPrevPane, Some("TerminalPage")),
+                KeyBinding::new("secondary-alt-]", TerminalFocusNextPane, Some("TerminalPage")),
+                KeyBinding::new(
+                    "secondary-ctrl-left",
+                    TerminalResizePaneLeft,
+                    Some("TerminalPage"),
+                ),
+                KeyBinding::new(
+                    "secondary-ctrl-right",
+                    TerminalResizePaneRight,
+                    Some("TerminalPage"),
+                ),
+                KeyBinding::new("secondary-ctrl-up", TerminalResizePaneUp, Some("TerminalPage")),
+                KeyBinding::new(
+                    "secondary-ctrl-down",
+                    TerminalResizePaneDown,
+                    Some("TerminalPage"),
+                ),
+                KeyBinding::new("secondary-ctrl-=", TerminalEqualizeSplits, Some("TerminalPage")),
                 KeyBinding::new("secondary-shift-[", TerminalPrevTab, Some("TerminalPage")),
                 KeyBinding::new("secondary-shift-]", TerminalNextTab, Some("TerminalPage")),
                 KeyBinding::new("secondary-1", TerminalSelectTab1, Some("TerminalPage")),

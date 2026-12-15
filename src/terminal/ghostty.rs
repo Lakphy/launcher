@@ -36,6 +36,7 @@ unsafe extern "C" {
     fn launcher_ghostty_focus(host: Handle, focused: bool);
     fn launcher_ghostty_edit(host: Handle, action: u8);
     fn launcher_ghostty_dark(host: Handle, dark: bool);
+    fn launcher_ghostty_corners(host: Handle, mask: u8);
     fn launcher_ghostty_free(host: Handle);
     fn launcher_ghostty_writer(host: Handle) -> Handle;
     fn launcher_ghostty_receive(writer: Handle, data: *const u8, len: usize);
@@ -113,6 +114,7 @@ pub(super) struct GhosttyHost {
     last_frame: Cell<Option<[f64; 4]>>,
     visible: Cell<bool>,
     dark: Cell<bool>,
+    top_corners: Cell<u8>,
 }
 
 impl GhosttyHost {
@@ -153,6 +155,7 @@ impl GhosttyHost {
             last_frame: Cell::new(None),
             visible: Cell::new(false),
             dark: Cell::new(dark),
+            top_corners: Cell::new(3),
         })
     }
 
@@ -180,6 +183,13 @@ impl GhosttyHost {
     pub(super) fn set_dark(&self, dark: bool) {
         if self.dark.replace(dark) != dark {
             unsafe { launcher_ghostty_dark(self.host.as_ptr(), dark) };
+        }
+    }
+
+    pub(super) fn set_top_corners(&self, top_left: bool, top_right: bool) {
+        let mask = u8::from(top_left) | (u8::from(top_right) << 1);
+        if self.top_corners.replace(mask) != mask {
+            unsafe { launcher_ghostty_corners(self.host.as_ptr(), mask) };
         }
     }
 

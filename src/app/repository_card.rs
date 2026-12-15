@@ -1,5 +1,6 @@
-//! Shared by the new-task greeting and the workspace pane. Only one
-//! location owns the card at a time, including its list and keyboard focus.
+//! Shared by the new-task greeting and the workspace pane. Both sites share
+//! one background snapshot and query cache, with independent list/scroll/focus
+//! slots so the card can appear in the right sidebar even on an empty task.
 
 use super::*;
 use launcher_client::git::{RepoStatus, Repository};
@@ -21,11 +22,17 @@ impl CardSite {
         visible: bool,
         overview: bool,
     ) -> Option<Self> {
-        if !visible || !session?.detail_loaded || super::render::should_render_empty_state(session)
-        {
+        if !visible || session.is_some_and(|session| !session.detail_loaded) {
             return None;
         }
         Some(if overview { Self::Overview } else { Self::Tool })
+    }
+
+    pub(super) fn slot_prefix(self) -> &'static str {
+        match self {
+            Self::Greeting => "greeting",
+            Self::Overview | Self::Tool => "right-panel",
+        }
     }
 
     fn visible_rows(self, height: f32, count: usize) -> usize {
@@ -41,13 +48,8 @@ impl CardSite {
     }
 }
 
-pub(super) struct RepositoryCard {
-    pub(super) activity_refresh: Option<gpui::Task<()>>,
+struct CardSlot {
     disclosure: FocusHandle,
-    operations: HashMap<PathBuf, actions::Operation>,
-    picker: picker::RepositoryPicker,
-    queries: QueryCache<PathBuf, Snapshot>,
-    visible: Option<(PathBuf, Arc<Snapshot>)>,
     list: ListState,
     row_height: Pixels,
     scrollbar: Rc<ScrollbarState>,
@@ -55,20 +57,53 @@ pub(super) struct RepositoryCard {
     refresh: FocusHandle,
 }
 
-impl RepositoryCard {
-    pub(super) fn new(cx: &mut Context<Launcher>) -> Self {
+impl CardSlot {
+    fn new(cx: &mut Context<Launcher>) -> Self {
         Self {
-            activity_refresh: None,
             disclosure: cx.focus_handle(),
-            operations: HashMap::new(),
-            picker: picker::RepositoryPicker::new(cx),
-            queries: QueryCache::new(MAX_CACHED_WORKSPACES),
-            visible: None,
             list: ListState::new(0, ListAlignment::Top, px(72.0)),
             row_height: px(0.0),
             scrollbar: ScrollbarState::new(),
             focus: cx.focus_handle(),
             refresh: cx.focus_handle(),
+        }
+    }
+}
+
+pub(super) struct RepositoryCard {
+    pub(super) activity_refresh: Option<gpui::Task<()>>,
+    operations: HashMap<PathBuf, actions::Operation>,
+    picker: picker::RepositoryPicker,
+    queries: QueryCache<PathBuf, Snapshot>,
+    visible: Option<(PathBuf, Arc<Snapshot>)>,
+    greeting: CardSlot,
+    right_panel: CardSlot,
+}
+
+impl RepositoryCard {
+    pub(super) fn new(cx: &mut Context<Launcher>) -> Self {
+        Self {
+            activity_refresh: None,
+            operations: HashMap::new(),
+            picker: picker::RepositoryPicker::new(cx),
+            queries: QueryCache::new(MAX_CACHED_WORKSPACES),
+            visible: None,
+            greeting: CardSlot::new(cx),
+            right_panel: CardSlot::new(cx),
+        }
+    }
+
+    fn slot(&self, site: CardSite) -> &CardSlot {
+        match site {
+            CardSite::Greeting => &self.greeting,
+            CardSite::Overview | CardSite::Tool => &self.right_panel,
+        }
+    }
+
+    fn slot_mut(&mut self, site: CardSite) -> &mut CardSlot {
+        match site {
+            CardSite::Greeting => &mut self.greeting,
+            CardSite::Overview | CardSite::Tool => &mut self.right_panel,
         }
     }
 
@@ -246,7 +281,10 @@ impl Launcher {
         let card = &mut self.repository_card;
         match card.snapshot(path) {
             Some(current) if Arc::ptr_eq(current, &snapshot) => return,
-            None => card.list.scroll_to(ListOffset::default()),
+            None => {
+                card.greeting.list.scroll_to(ListOffset::default());
+                card.right_panel.list.scroll_to(ListOffset::default());
+            }
             _ => {}
         }
         card.visible = Some((path.to_owned(), snapshot));
@@ -324,24 +362,30 @@ impl Launcher {
             && !snapshot.incomplete
             && snapshot.rows[0].path.as_ref() == path.to_string_lossy().as_ref()
             && snapshot.rows[0].status.is_some();
+        let slot = self.repository_card.slot(site);
+        let prefix = site.slot_prefix();
         let refresh_path = path.clone();
-        let refresh = icon_button("refresh-repositories", "icons/rotate-cw.svg", theme)
-            .track_focus(&card.refresh)
-            .tab_index(0)
-            .tab_stop(true)
-            .flex_none()
-            .tooltip(Tooltip::text(tr!("repositories.refresh")))
-            .when(refreshing, |el| el.opacity(0.45))
-            .on_activation(cx, move |this, _, cx| {
-                if !refreshing {
-                    // The title bar and footer share a separate branch query.
-                    this.branch_snapshots.invalidate(&refresh_path);
-                    this.repository_card.invalidate(&refresh_path);
-                    cx.notify();
-                }
-            });
+        let refresh = icon_button(
+            SharedString::from(format!("{prefix}-refresh-repositories")),
+            "icons/rotate-cw.svg",
+            theme,
+        )
+        .track_focus(&slot.refresh)
+        .tab_index(0)
+        .tab_stop(true)
+        .flex_none()
+        .tooltip(Tooltip::text(tr!("repositories.refresh")))
+        .when(refreshing, |el| el.opacity(0.45))
+        .on_activation(cx, move |this, _, cx| {
+            if !refreshing {
+                // The title bar and footer share a separate branch query.
+                this.branch_snapshots.invalidate(&refresh_path);
+                this.repository_card.invalidate(&refresh_path);
+                cx.notify();
+            }
+        });
         let heading = div()
-            .id("repository-heading")
+            .id(SharedString::from(format!("{prefix}-repository-heading")))
             .flex()
             .items_center()
             .flex_none()
@@ -377,7 +421,7 @@ impl Launcher {
                     tr!("right_panel.hide_repositories")
                 };
                 heading
-                    .track_focus(&card.disclosure)
+                    .track_focus(&slot.disclosure)
                     .tab_index(0)
                     .tab_stop(true)
                     .cursor_pointer()
@@ -385,7 +429,7 @@ impl Launcher {
                     .focus_visible(|el| el.border_color(theme.accent).bg(theme.overlay_strong))
                     .child(
                         div()
-                            .id("repository-disclosure")
+                            .id(SharedString::from(format!("{prefix}-repository-disclosure")))
                             .flex_none()
                             .size(tokens::size::control_sm())
                             .flex()
@@ -434,16 +478,18 @@ impl Launcher {
         if single {
             let row = &snapshot.rows[0];
             let status = row.status.as_ref().unwrap();
-            let controls = self.repository_controls(row, status, 0, compact, theme, cx);
+            let controls = self.repository_controls(site, row, status, 0, compact, theme, cx);
             container = container
                 .child(
                     heading
-                        .child(branch_label(status, !compact, theme))
+                        .child(branch_label(prefix, 0, status, !compact, theme))
                         .child(controls.remote)
                         .child(refresh),
                 )
                 .when(!collapsed, |el| {
                     el.child(div().px(sp(14.0)).py(sp(11.0)).child(metrics(
+                        prefix,
+                        0,
                         status,
                         compact,
                         0.0,
@@ -505,22 +551,24 @@ impl Launcher {
                         .child(refresh),
                 );
             if count > 0 && !collapsed {
-                let card = &mut self.repository_card;
+                let slot = self.repository_card.slot_mut(site);
                 let row_height = sp(62.0).to_pixels(rem).ceil();
-                if card.list.item_count() != count || card.row_height != row_height {
-                    card.list.reset_with_uniform_height(count, row_height);
-                    card.row_height = row_height;
+                if slot.list.item_count() != count || slot.row_height != row_height {
+                    slot.list.reset_with_uniform_height(count, row_height);
+                    slot.row_height = row_height;
                 }
                 let visible = site.visible_rows(
                     f32::from(window.viewport_size().height) / f32::from(sp(1.0).to_pixels(rem)),
                     count,
                 );
-                let list_state = card.list.clone();
+                let list_state = slot.list.clone();
+                let slot_focus = slot.focus.clone();
+                let slot_scrollbar = slot.scrollbar.clone();
                 let data = snapshot.clone();
                 let launcher = cx.entity().downgrade();
                 let height = row_height * visible as f32;
                 let rows = div()
-                    .id("repository-tree")
+                    .id(SharedString::from(format!("{prefix}-repository-tree")))
                     .relative()
                     .w_full()
                     .min_h_0()
@@ -530,13 +578,13 @@ impl Launcher {
                         el.on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     })
                     .when(count > 1, |el| {
-                        el.track_focus(&card.focus)
+                        el.track_focus(&slot_focus)
                             .tab_index(0)
                             .tab_stop(true)
                             .focus_visible(|style| style.bg(theme.overlay))
                             .on_key_down(cx.listener(
                                 move |this, event: &KeyDownEvent, window, cx| {
-                                    let list = &this.repository_card.list;
+                                    let list = &this.repository_card.slot(site).list;
                                     if event.keystroke.modifiers.modified() {
                                         return;
                                     }
@@ -564,12 +612,12 @@ impl Launcher {
                                 launcher
                                     .update(cx, |this, cx| {
                                         this.repository_controls(
-                                            row, status, index, compact, theme, cx,
+                                            site, row, status, index, compact, theme, cx,
                                         )
                                     })
                                     .ok()
                             });
-                            repository_row(row, index, row_height, compact, controls, theme)
+                            repository_row(prefix, row, index, row_height, compact, controls, theme)
                         })
                         .size_full(),
                     )
@@ -579,7 +627,7 @@ impl Launcher {
                             scrollbar::FadeEdge::Bottom,
                             theme.surface,
                         ))
-                        .child(scrollbar::vertical(&list_state, &card.scrollbar))
+                        .child(scrollbar::vertical(&list_state, &slot_scrollbar))
                     });
                 container = container.child(rows);
             }
@@ -588,13 +636,19 @@ impl Launcher {
     }
 }
 
-fn branch_label(status: &RepoStatus, show_upstream: bool, theme: Theme) -> Stateful<Div> {
+fn branch_label(
+    prefix: &'static str,
+    index: usize,
+    status: &RepoStatus,
+    show_upstream: bool,
+    theme: Theme,
+) -> Stateful<Div> {
     let label = match &status.upstream {
         Some(upstream) => format!("{} → {upstream}", status.branch),
         None => status.branch.clone(),
     };
     div()
-        .id("repository-branch")
+        .id(SharedString::from(format!("{prefix}-repository-branch-{index}")))
         .tooltip(Tooltip::text(label))
         .flex()
         .flex_1()
@@ -626,6 +680,7 @@ fn branch_label(status: &RepoStatus, show_upstream: bool, theme: Theme) -> State
 }
 
 fn repository_row(
+    prefix: &'static str,
     row: &Row,
     index: usize,
     height: Pixels,
@@ -637,7 +692,7 @@ fn repository_row(
     let depth = row.depth.min(3);
     let indent = step * depth as f32;
     let mut body = div()
-        .id(("repository", index))
+        .id(SharedString::from(format!("{prefix}-repository-{index}")))
         .relative()
         .flex()
         .flex_col()
@@ -687,7 +742,7 @@ fn repository_row(
         }
     }
     let name = div()
-        .id(("repository-name", index))
+        .id(SharedString::from(format!("{prefix}-repository-name-{index}")))
         .flex()
         .items_center()
         .gap(sp(6.0))
@@ -708,10 +763,18 @@ fn repository_row(
     if let (Some(status), Some(controls)) = (&row.status, controls) {
         body = body
             .child(
-                line.child(branch_label(status, !compact, theme).justify_end())
+                line.child(branch_label(prefix, index, status, !compact, theme).justify_end())
                     .child(controls.remote),
             )
-            .child(metrics(status, compact, indent, controls.reviews, theme));
+            .child(metrics(
+                prefix,
+                index,
+                status,
+                compact,
+                indent,
+                controls.reviews,
+                theme,
+            ));
     } else {
         body = body.child(line).child(
             div()
@@ -724,7 +787,15 @@ fn repository_row(
 
 /// The left group is measured in commits; the right group is measured in
 /// files. The latter deliberately counts partial staging in both columns.
-fn metrics(status: &RepoStatus, compact: bool, indent: f32, reviews: Div, theme: Theme) -> Div {
+fn metrics(
+    prefix: &'static str,
+    index: usize,
+    status: &RepoStatus,
+    compact: bool,
+    indent: f32,
+    reviews: Div,
+    theme: Theme,
+) -> Div {
     let metric = |glyph: &'static str, label: SharedString, value: usize, ink: Hsla| {
         let color = if value == 0 { theme.text_tertiary } else { ink };
         div()
@@ -747,7 +818,7 @@ fn metrics(status: &RepoStatus, compact: bool, indent: f32, reviews: Div, theme:
     // Keep the divider and file counts in the same columns at every depth.
     let gutter = sp(if compact { 7.0 } else { 17.0 });
     let mut commits = div()
-        .id("upstream-commits")
+        .id(SharedString::from(format!("{prefix}-upstream-commits-{index}")))
         .min_w_0()
         .w(gpui::relative(if compact { 0.37 } else { 0.46 }))
         .pl(sp(indent))
@@ -822,10 +893,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chat_card_only_moves_into_a_visible_panel_with_loaded_content() {
+    fn right_panel_card_shows_for_visible_panel_including_empty_sessions() {
         let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
-        assert_eq!(CardSite::right_panel(None, true, true), None);
-        assert_eq!(CardSite::right_panel(Some(&session), true, true), None);
+        assert_eq!(
+            CardSite::right_panel(None, true, true),
+            Some(CardSite::Overview)
+        );
+        assert_eq!(CardSite::right_panel(None, false, true), None);
+        assert_eq!(
+            CardSite::right_panel(Some(&session), true, true),
+            Some(CardSite::Overview)
+        );
+        assert_eq!(
+            CardSite::right_panel(Some(&session), true, false),
+            Some(CardSite::Tool)
+        );
         session.begin_turn("check the branch");
         assert_eq!(CardSite::right_panel(Some(&session), false, true), None);
         assert_eq!(
