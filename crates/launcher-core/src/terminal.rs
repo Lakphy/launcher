@@ -24,20 +24,30 @@ pub(crate) enum PtyEvent<'a> {
 pub(crate) type Output = Box<dyn FnMut(PtyEvent<'_>) + Send>;
 
 #[cfg(unix)]
+#[derive(Clone)]
+pub(crate) struct Shell {
+    pub program: std::path::PathBuf,
+    pub args: Vec<String>,
+}
+
+#[cfg(unix)]
 mod platform {
+    use std::fs::File;
     use std::io::{Read as _, Write as _};
-    use std::os::fd::AsRawFd as _;
+    use std::os::fd::{AsRawFd as _, OwnedFd};
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Child, Command};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
-    use alacritty_terminal::event::{OnResize as _, WindowSize};
-    use alacritty_terminal::tty::{self, EventedReadWrite as _, Shell};
     use anyhow::{Context as _, bail};
     use parking_lot::Mutex;
+    use rustix_openpty::rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use rustix_openpty::rustix::termios::{self, Winsize};
 
-    use super::{Output, PtyEvent};
+    use super::{Output, PtyEvent, Shell};
 
     const CELL_WIDTH: u16 = 8;
     const CELL_HEIGHT: u16 = 16;
@@ -47,8 +57,8 @@ mod platform {
     const CHILD_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
     pub struct DaemonTerminal {
-        pty: Mutex<tty::Pty>,
-        child_pid: libc::pid_t,
+        writer: Mutex<File>,
+        child: Child,
         shutdown_deadline: OnceLock<Instant>,
         stopped: Arc<AtomicBool>,
         reader: Option<JoinHandle<()>>,
@@ -68,7 +78,10 @@ mod platform {
                 cols,
                 rows,
                 events,
-                Shell::new(shell.to_string_lossy().into_owned(), shell_args),
+                Shell {
+                    program: shell,
+                    args: shell_args,
+                },
             )
         }
 
@@ -86,29 +99,34 @@ mod platform {
                 );
             }
 
-            let mut options = tty::Options {
-                shell: Some(shell),
-                working_directory: Some(cwd.to_owned()),
-                drain_on_exit: false,
-                ..Default::default()
-            };
-            for (name, value) in crate::command_env::shell_environment() {
-                options.env.insert(
-                    name.to_string_lossy().into_owned(),
-                    value.to_string_lossy().into_owned(),
-                );
+            // We poll this shell with waitid. Alacritty's evented PTY also
+            // registers a socket for every SIGCHLD in the daemon. Without its
+            // event loop those sockets fill and can block the signal handler
+            // on macOS, even for unrelated Git children.
+            let pty = rustix_openpty::openpty(None, Some(&window_size(cols, rows)))
+                .context("open pseudoterminal")?;
+            let writer = File::from(pty.controller);
+            fcntl_setfl(&writer, fcntl_getfl(&writer)? | OFlags::NONBLOCK)?;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if let Ok(mut attrs) = termios::tcgetattr(&pty.user) {
+                attrs.input_modes.insert(termios::InputModes::IUTF8);
+                let _ = termios::tcsetattr(&pty.user, termios::OptionalActions::Now, &attrs);
             }
-            options.env.insert("TERM".into(), "xterm-256color".into());
-            options.env.insert("COLORTERM".into(), "truecolor".into());
-
-            let size = window_size(cols, rows);
-            let pty = tty::new(&options, size, 0)
+            let mut output = writer.try_clone().context("clone terminal output")?;
+            let child = spawn_shell(shell, cwd, pty.user)
                 .with_context(|| format!("spawn terminal in {}", cwd.display()))?;
-            let mut output = pty.file().try_clone().context("clone terminal output")?;
-            let stopped = Arc::new(AtomicBool::new(false));
-            let child_pid = pty.child().id() as libc::pid_t;
+            let child_pid = child.id() as libc::pid_t;
+            // Own the child before starting the reader so thread creation
+            // failure follows the same bounded shutdown and reap path.
+            let mut terminal = Self {
+                writer: Mutex::new(writer),
+                child,
+                shutdown_deadline: OnceLock::new(),
+                stopped: Arc::new(AtomicBool::new(false)),
+                reader: None,
+            };
             let mut events = events;
-            let reader_stopped = stopped.clone();
+            let reader_stopped = terminal.stopped.clone();
             let reader = std::thread::Builder::new()
                 .name("launcher-daemon-terminal-output".into())
                 .spawn(move || {
@@ -183,19 +201,13 @@ mod platform {
                 })
                 .context("start terminal output thread")?;
 
-            Ok(Self {
-                pty: Mutex::new(pty),
-                child_pid,
-                shutdown_deadline: OnceLock::new(),
-                stopped,
-                reader: Some(reader),
-            })
+            terminal.reader = Some(reader);
+            Ok(terminal)
         }
 
         pub fn write(&self, data: Vec<u8>) -> anyhow::Result<()> {
-            let mut pty = self.pty.lock();
-            let writer = pty.writer();
-            // Alacritty opens a nonblocking master. A long paste can exceed
+            let mut writer = self.writer.lock();
+            // The master is nonblocking. A long paste can exceed
             // the kernel queue even with a healthy shell. Continue from the
             // exact unwritten suffix, with a deadline on a stalled consumer.
             let mut remaining = data.as_slice();
@@ -230,8 +242,9 @@ mod platform {
             Ok(())
         }
 
-        pub fn resize(&self, cols: u16, rows: u16) {
-            self.pty.lock().on_resize(window_size(cols, rows));
+        pub fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
+            termios::tcsetwinsize(&*self.writer.lock(), window_size(cols, rows))
+                .context("resize terminal")
         }
 
         /// Signal a whole group of expiring terminals before waiting on any
@@ -239,8 +252,9 @@ mod platform {
         pub(crate) fn begin_shutdown(&self) -> Instant {
             *self.shutdown_deadline.get_or_init(|| {
                 self.stopped.store(true, Ordering::Release);
-                if child_exit(self.child_pid).is_none() {
-                    unsafe { libc::kill(self.child_pid, libc::SIGHUP) };
+                let pid = self.child.id() as libc::pid_t;
+                if child_exit(pid).is_none() {
+                    unsafe { libc::kill(pid, libc::SIGHUP) };
                 }
                 Instant::now() + SHELL_SHUTDOWN_GRACE
             })
@@ -250,12 +264,10 @@ mod platform {
     impl Drop for DaemonTerminal {
         fn drop(&mut self) {
             let deadline = self.begin_shutdown();
-            // Alacritty's PTY destructor sends SIGHUP and then waits for the
-            // child without a timeout. A shell can ignore or defer SIGHUP,
-            // so bound its grace period before either join or PTY drop.
-            while child_exit(self.child_pid).is_none() {
+            // A shell can ignore or defer SIGHUP. Bound its grace period.
+            while child_exit(self.child.id() as libc::pid_t).is_none() {
                 if Instant::now() >= deadline {
-                    unsafe { libc::kill(self.child_pid, libc::SIGKILL) };
+                    let _ = self.child.kill();
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(4));
@@ -263,12 +275,55 @@ mod platform {
             if let Some(reader) = self.reader.take() {
                 let _ = reader.join();
             }
+            // The reader can no longer observe the PID. Reap exactly once.
+            let _ = self.child.wait();
         }
     }
 
+    fn spawn_shell(shell: Shell, cwd: &std::path::Path, slave: OwnedFd) -> std::io::Result<Child> {
+        let mut command = Command::new(shell.program);
+        command
+            .args(shell.args)
+            .current_dir(cwd)
+            .stdin(slave.try_clone()?)
+            .stdout(slave.try_clone()?)
+            .stderr(slave)
+            .env("ALACRITTY_WINDOW_ID", "0")
+            .env("WINDOWID", "0")
+            .envs(crate::command_env::terminal_environment())
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .env_remove("XDG_ACTIVATION_TOKEN")
+            .env_remove("DESKTOP_STARTUP_ID");
+        // SAFETY: stdio already points to the slave. Only perform child-side
+        // session, controlling tty and signal setup between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1
+                    || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                for signal in [
+                    libc::SIGCHLD,
+                    libc::SIGHUP,
+                    libc::SIGINT,
+                    libc::SIGQUIT,
+                    libc::SIGTERM,
+                    libc::SIGALRM,
+                ] {
+                    if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        crate::command_env::spawn(&mut command)
+    }
+
     fn child_exit(child_pid: libc::pid_t) -> Option<PtyEvent<'static>> {
-        // WNOWAIT leaves reaping to Alacritty's Child, keeping the PID owned
-        // until its destructor has finished sending signals and waiting.
+        // WNOWAIT keeps the PID reserved until Drop finishes signalling.
         let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let result = unsafe {
             libc::waitid(
@@ -294,12 +349,14 @@ mod platform {
         Some(PtyEvent::Exited(code))
     }
 
-    fn window_size(cols: u16, rows: u16) -> WindowSize {
-        WindowSize {
-            num_lines: rows.max(MIN_ROWS),
-            num_cols: cols.max(MIN_COLUMNS),
-            cell_width: CELL_WIDTH,
-            cell_height: CELL_HEIGHT,
+    fn window_size(cols: u16, rows: u16) -> Winsize {
+        let rows = rows.max(MIN_ROWS);
+        let cols = cols.max(MIN_COLUMNS);
+        Winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: cols.saturating_mul(CELL_WIDTH),
+            ws_ypixel: rows.saturating_mul(CELL_HEIGHT),
         }
     }
 }
@@ -325,7 +382,9 @@ impl DaemonTerminal {
         bail!("daemon terminals are not supported on this platform")
     }
 
-    pub fn resize(&self, _cols: u16, _rows: u16) {}
+    pub fn resize(&self, _cols: u16, _rows: u16) -> anyhow::Result<()> {
+        bail!("daemon terminals are not supported on this platform")
+    }
 
     pub(crate) fn begin_shutdown(&self) {}
 }

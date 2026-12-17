@@ -103,42 +103,68 @@ pub struct RememberedModelTraits {
     context_window: Option<String>,
 }
 
-/// Remote composer-draft proxy. Draft bytes and attachments remain owned by
-/// the daemon even though the desktop keeps an in-memory editing snapshot.
+/// The daemon owns drafts. Only an unacknowledged final save to a managed
+/// local daemon can leave a private, manually recoverable copy on the desktop.
 #[derive(Clone)]
 pub struct ComposerDraftStore {
     daemon: DaemonSupervisor,
+    recovery_directory: Option<PathBuf>,
     save_state: Arc<Mutex<ComposerDraftSaveState>>,
 }
 
 #[derive(Default)]
 struct ComposerDraftSaveState {
-    snapshot: ComposerDrafts,
-    latest_generation: u64,
+    snapshot: Arc<ComposerDrafts>,
+    acknowledged: u64,
+    requested: u64,
+    writing: bool,
+    pending: Option<(Arc<ComposerDrafts>, u64)>,
+    unconfirmed: HashSet<ComposerDraftKey>,
+    quit: Option<smol::channel::Sender<io::Result<()>>>,
+}
+
+impl ComposerDraftSaveState {
+    fn changes(&mut self, next: &ComposerDrafts) -> Vec<ComposerDraftChange> {
+        // A lost ACK can mean the daemon wrote the edit. Send that key again
+        // even if the editor has since reverted to our last confirmed value.
+        self.unconfirmed
+            .extend(draft_keys(next).filter(|&key| self.snapshot.get(key) != next.get(key)));
+        self.unconfirmed
+            .extend(draft_keys(&self.snapshot).filter(|&key| next.get(key).is_none()));
+        self.unconfirmed
+            .iter()
+            .map(|&key| ComposerDraftChange {
+                target: key.into(),
+                draft: next.get(key).cloned(),
+            })
+            .collect()
+    }
 }
 
 impl ComposerDraftStore {
     pub fn remote(daemon: DaemonSupervisor) -> Self {
         Self {
+            recovery_directory: (!daemon.is_remote())
+                .then(|| StateStore::default_path().with_file_name("draft-recovery")),
             daemon,
-            save_state: Arc::new(Mutex::new(ComposerDraftSaveState::default())),
+            save_state: Arc::default(),
         }
     }
 
     pub fn saved_through(&self, generation: u64) -> bool {
         self.save_state
             .try_lock()
-            .is_some_and(|state| state.latest_generation >= generation)
+            .is_some_and(|state| state.acknowledged >= generation)
     }
 
     pub fn adopt_initial_drafts(&self, drafts: &ComposerDrafts) -> bool {
         let Some(mut state) = self.save_state.try_lock() else {
             return false;
         };
-        if state.latest_generation != 0 {
+        if state.requested != 0 {
             return false;
         }
-        state.snapshot = drafts.clone();
+        state.snapshot = Arc::new(drafts.clone());
         true
     }
 
@@ -150,7 +176,7 @@ impl ComposerDraftStore {
             .map_err(to_io_error)?
         {
             ResponsePayload::ComposerDrafts { drafts } => {
-                self.save_state.lock().snapshot = drafts.clone();
+                self.save_state.lock().snapshot = Arc::new(drafts.clone());
                 Ok(drafts)
             }
             _ => Err(io::Error::other(
@@ -159,17 +185,56 @@ impl ComposerDraftStore {
         }
     }
 
+    /// A background caller either becomes the writer or replaces the single
+    /// pending snapshot. No worker waits on another worker's RPC.
     pub fn save(&self, drafts: ComposerDrafts, generation: u64) -> io::Result<()> {
-        // Serialize this client's detached background saves and compare only
-        // against its last local snapshot. A second client may add or remove
-        // other keys without those changes being interpreted as ours.
+        self.submit(Arc::new(drafts), generation, None)
+    }
+
+    fn submit(
+        &self,
+        mut drafts: Arc<ComposerDrafts>,
+        mut generation: u64,
+        quit: Option<smol::channel::Sender<io::Result<()>>>,
+    ) -> io::Result<()> {
         let mut state = self.save_state.lock();
-        if generation < state.latest_generation {
+        if generation < state.requested {
             return Ok(());
         }
-        let changes = composer_draft_changes(&state.snapshot, &drafts);
+        state.requested = generation;
+        if quit.is_some() {
+            state.quit = quit;
+        }
+        if state.writing {
+            state.pending = Some((drafts, generation));
+            return Ok(());
+        }
+        state.writing = true;
+        loop {
+            let changes = state.changes(&drafts);
+            drop(state);
+            let result = self.send_changes(changes);
+            state = self.save_state.lock();
+            if result.is_ok() {
+                state.snapshot = drafts;
+                state.acknowledged = generation;
+                state.unconfirmed.clear();
+            }
+            if let Some(next) = state.pending.take() {
+                (drafts, generation) = next;
+                continue;
+            }
+            state.writing = false;
+            if let Some(reply) = state.quit.take() {
+                let _ = reply.try_send(result);
+                return Ok(());
+            }
+            return result;
+        }
+    }
+
+    fn send_changes(&self, changes: Vec<ComposerDraftChange>) -> io::Result<()> {
         if changes.is_empty() {
-            state.latest_generation = generation;
             return Ok(());
         }
         match self
@@ -182,60 +247,83 @@ impl ComposerDraftStore {
             )
             .map_err(to_io_error)?
         {
-            ResponsePayload::Ack => {
-                state.snapshot = drafts;
-                state.latest_generation = generation;
-                Ok(())
-            }
+            ResponsePayload::Ack => Ok(()),
             _ => Err(io::Error::other(
                 "launcher-daemon returned an invalid composer-drafts save response",
             )),
         }
     }
+
+    pub async fn flush_on_quit(&self, drafts: ComposerDrafts, generation: u64) -> io::Result<()> {
+        let drafts = Arc::new(drafts);
+        let store = self.clone();
+        let final_drafts = drafts.clone();
+        let result = smol::future::race(
+            async move {
+                let (reply, rx) = smol::channel::bounded(1);
+                smol::unblock(move || store.submit(final_drafts, generation, Some(reply))).await?;
+                rx.recv()
+                    .await
+                    .map_err(|_| io::Error::other("draft writer stopped"))?
+            },
+            async {
+                // Reserve time for a local copy inside GPUI's 200ms quit window.
+                smol::Timer::after(std::time::Duration::from_millis(100)).await;
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "draft save not acknowledged before quit",
+                ))
+            },
+        )
+        .await;
+        if result.is_err()
+            && let Some(directory) = self.recovery_directory.clone()
+        {
+            let state = self.save_state.clone();
+            smol::unblock(move || write_draft_recovery(&state, &drafts, &directory)).await?;
+        }
+        result
+    }
 }
 
-fn composer_draft_changes(
-    previous: &ComposerDrafts,
-    next: &ComposerDrafts,
-) -> Vec<ComposerDraftChange> {
-    let mut changes = Vec::new();
-    collect_composer_draft_changes(
-        &previous.new_sessions,
-        &next.new_sessions,
-        |project_id| ComposerDraftTarget::NewSession { project_id },
-        &mut changes,
-    );
-    collect_composer_draft_changes(
-        &previous.sessions,
-        &next.sessions,
-        |session_id| ComposerDraftTarget::Session { session_id },
-        &mut changes,
-    );
-    changes
+fn draft_keys(drafts: &ComposerDrafts) -> impl Iterator<Item = ComposerDraftKey> {
+    drafts
+        .new_sessions
+        .keys()
+        .copied()
+        .map(ComposerDraftKey::NewSession)
+        .chain(
+            drafts
+                .sessions
+                .keys()
+                .copied()
+                .map(ComposerDraftKey::Session),
+        )
 }
 
-fn collect_composer_draft_changes(
-    previous: &HashMap<Uuid, ComposerDraft>,
-    next: &HashMap<Uuid, ComposerDraft>,
-    target: impl Fn(Uuid) -> ComposerDraftTarget,
-    changes: &mut Vec<ComposerDraftChange>,
-) {
-    for (id, draft) in next {
-        if previous.get(id) != Some(draft) {
-            changes.push(ComposerDraftChange {
-                target: target(*id),
-                draft: Some(draft.clone()),
-            });
+fn write_draft_recovery(
+    state: &Mutex<ComposerDraftSaveState>,
+    drafts: &ComposerDrafts,
+    directory: &Path,
+) -> io::Result<()> {
+    // Never replay this automatically. A late ACK or another client may have
+    // changed or consumed the draft by the time the desktop starts again.
+    let mut recovery = ComposerDrafts::default();
+    let state = state.lock();
+    for key in draft_keys(drafts) {
+        if let Some(draft) = drafts.get(key)
+            && (state.unconfirmed.contains(&key) || state.snapshot.get(key) != Some(draft))
+        {
+            recovery.set(key, draft.clone());
         }
     }
-    for id in previous.keys() {
-        if !next.contains_key(id) {
-            changes.push(ComposerDraftChange {
-                target: target(*id),
-                draft: None,
-            });
-        }
+    drop(state);
+    if !recovery.sessions.is_empty() || !recovery.new_sessions.is_empty() {
+        let path = directory.join(format!("{}.json", Uuid::new_v4()));
+        write_json_atomically(&path, &recovery)?;
+        launcher_diagnostics::Event::new("draft.recovery_saved").emit();
     }
+    Ok(())
 }
 
 /// Last observed main-window frame in logical pixels. GPUI window bounds are

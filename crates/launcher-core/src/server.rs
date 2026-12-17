@@ -3055,6 +3055,94 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn idle_terminals_do_not_intercept_unrelated_child_exits() {
+        use crate::terminal::{DaemonTerminal, PtyEvent};
+
+        // Isolate process-wide signal state and put a hard deadline around
+        // the regression: a full signal socket can block even the test runner.
+        const PROBE: &str = "LAUNCHER_IDLE_TERMINAL_PROBE";
+        if std::env::var_os(PROBE).is_none() {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "server::tests::idle_terminals_do_not_intercept_unrelated_child_exits",
+                    "--nocapture",
+                ])
+                .env(PROBE, "1")
+                .env_remove("USER")
+                .env_remove("HOME");
+            let result = crate::command_env::run_capture(&mut command, Duration::from_secs(10))
+                .expect("idle terminals stalled the process during SIGCHLD delivery");
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+
+        fn handler() -> libc::sighandler_t {
+            let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+            assert_eq!(
+                unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut action) },
+                0
+            );
+            action.sa_sigaction
+        }
+
+        let original = handler();
+        let (tx, rx) = bounded(2);
+        let mut terminals = Vec::new();
+        for _ in 0..2 {
+            let tx = tx.clone();
+            terminals.push(
+                DaemonTerminal::open_with_shell(
+                    &std::env::temp_dir(),
+                    80,
+                    24,
+                    Box::new(move |event| {
+                        if let PtyEvent::Exited(code) = event {
+                            tx.try_send(code).unwrap();
+                        }
+                    }),
+                    terminal_test_shell(
+                        r#"read -r line && [ -t 0 ] && [ -t 1 ] && [ -t 2 ] &&
+                           [ -n "$USER" ] && [ -n "$HOME" ] &&
+                           [ "$TERM" = xterm-256color ] && [ "$COLORTERM" = truecolor ] &&
+                           [ "$(stty size </dev/tty)" = "35 97" ] && exit 17"#,
+                    ),
+                )
+                .unwrap(),
+            );
+        }
+        // Deliver synchronously to avoid coalescing. This exceeds the 8 KiB
+        // socket buffer observed on macOS without spawning thousands of jobs.
+        for _ in 0..16_384 {
+            assert_eq!(unsafe { libc::raise(libc::SIGCHLD) }, 0);
+        }
+        assert_eq!(handler(), original);
+        for terminal in &terminals {
+            terminal.resize(97, 35).unwrap();
+            terminal.write(b"done\r".to_vec()).unwrap();
+        }
+        for _ in 0..2 {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Some(17));
+        }
+        drop(terminals);
+        // This isolated process created only the two PTY children.
+        assert_eq!(
+            unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn dropping_an_idle_terminal_does_not_wait_for_output() {
         let root = std::env::temp_dir().join(format!("launcher-terminal-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -3397,10 +3485,13 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn terminal_test_shell(script: &str) -> alacritty_terminal::tty::Shell {
+    fn terminal_test_shell(script: &str) -> crate::terminal::Shell {
         // Do not load the developer's or CI runner's login files, prompt
         // plugins, or terminal capability queries in a transport test.
-        alacritty_terminal::tty::Shell::new("/bin/sh".into(), vec!["-c".into(), script.into()])
+        crate::terminal::Shell {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+        }
     }
 
     #[cfg(unix)]

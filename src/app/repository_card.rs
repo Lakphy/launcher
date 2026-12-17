@@ -75,6 +75,7 @@ pub(super) struct RepositoryCard {
     operations: HashMap<PathBuf, actions::Operation>,
     picker: picker::RepositoryPicker,
     queries: QueryCache<PathBuf, Snapshot>,
+    requests: DiscoveryRequests<PathBuf>,
     visible: Option<(PathBuf, Arc<Snapshot>)>,
     greeting: CardSlot,
     right_panel: CardSlot,
@@ -87,6 +88,7 @@ impl RepositoryCard {
             operations: HashMap::new(),
             picker: picker::RepositoryPicker::new(cx),
             queries: QueryCache::new(MAX_CACHED_WORKSPACES),
+            requests: DiscoveryRequests::new(),
             visible: None,
             greeting: CardSlot::new(cx),
             right_panel: CardSlot::new(cx),
@@ -296,19 +298,24 @@ impl Launcher {
         path: &PathBuf,
         cx: &mut Context<Self>,
     ) -> bool {
-        let query = self.repository_card.queries.read(path);
+        let card = &mut self.repository_card;
+        let query = card.requests.read(&mut card.queries, path);
         let refreshing = !matches!(query, Query::Ready(_));
         match query {
             Query::Missing(token) => {
-                let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
+                let daemon = self.daemon.clone();
                 let path = path.clone();
                 let cwd = path.clone();
                 cx.spawn(async move |launcher, cx| {
                     let snapshot = cx
                         .background_executor()
-                        .spawn(async move { Snapshot::load(workspace, cwd) })
+                        .spawn(async move {
+                            let workspace = launcher_client::WorkspaceClient::new(daemon.client());
+                            Snapshot::load(workspace, cwd)
+                        })
                         .await;
                     let _ = launcher.update(cx, |this, cx| {
+                        let deferred = this.repository_card.requests.finish(&token);
                         if this.repository_card.queries.fulfill(token, snapshot)
                             && this
                                 .selected_workspace_path()
@@ -320,6 +327,16 @@ impl Launcher {
                                 this.review_repositories_ready(&path, cx);
                             }
                             cx.notify();
+                        }
+                        // Review can be waiting for a repository without a
+                        // card on screen, so a redraw alone cannot retry it.
+                        if let Some(next) = deferred
+                            && this
+                                .selected_workspace_path()
+                                .or_else(|| this.selected_project().map(|p| p.path.as_path()))
+                                == Some(next.as_path())
+                        {
+                            this.request_repository_snapshot(&next, cx);
                         }
                     });
                 })

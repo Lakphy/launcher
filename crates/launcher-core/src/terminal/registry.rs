@@ -257,6 +257,16 @@ impl Stream {
         Ok(())
     }
 
+    fn resize(&mut self, pty: &DaemonTerminal, cols: u16, rows: u16) -> anyhow::Result<()> {
+        let size = (cols.max(2), rows.max(1));
+        if (self.info.cols, self.info.rows) != size {
+            pty.resize(size.0, size.1)?;
+            (self.info.cols, self.info.rows) = size;
+            self.controls(None);
+        }
+        Ok(())
+    }
+
     fn receive(&mut self, event: PtyEvent<'_>) {
         if self.info.exited {
             return;
@@ -561,12 +571,12 @@ impl Registry {
                             .filter(|_| !stream.info.exited)
                             .context("terminal is not running")?;
                         drop(entries);
-                        let size = (cols.max(2), rows.max(1));
-                        if (stream.info.cols, stream.info.rows) != size {
-                            (stream.info.cols, stream.info.rows) = size;
-                            pty.resize(stream.info.cols, stream.info.rows);
-                            stream.controls(None);
-                        }
+                        let result = stream.resize(&pty, cols, rows);
+                        // Shutdown may have removed the registry's reference.
+                        // Release the stream before the last PTY joins its reader,
+                        // including when the resize failed.
+                        drop(stream);
+                        result?;
                     }
                     _ => bail!("unexpected terminal command"),
                 }

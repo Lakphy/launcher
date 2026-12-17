@@ -84,6 +84,52 @@ pub struct QueryCache<K, V> {
     generation: u64,
 }
 
+/// Limits blocking discovery RPCs for a single selection (workspace, provider,
+/// etc.). Invalidating a cache entry cannot cancel its underlying RPC. Track
+/// those calls separately so repeated activations cannot exhaust the executor.
+/// A different selection can start immediately while the old one finishes.
+pub(crate) struct DiscoveryRequests<K> {
+    running: Vec<K>,
+    deferred: Option<K>,
+}
+
+impl<K: Clone + Eq + Hash> DiscoveryRequests<K> {
+    // One slow selection must leave room for a switch to another workspace.
+    const MAX_IN_FLIGHT: usize = 2;
+
+    pub fn new() -> Self {
+        Self {
+            running: Vec::new(),
+            deferred: None,
+        }
+    }
+
+    pub fn read<V>(&mut self, cache: &mut QueryCache<K, V>, key: &K) -> Query<K, V> {
+        if (self.running.len() >= Self::MAX_IN_FLIGHT || self.running.contains(key))
+            && !cache.entries.contains_key(key)
+        {
+            if self.deferred.as_ref() != Some(key) {
+                self.deferred = Some(key.clone());
+            }
+            return Query::Pending;
+        }
+
+        self.deferred = None;
+        let query = cache.read(key);
+        if matches!(query, Query::Missing(_)) {
+            self.running.push(key.clone());
+        }
+        query
+    }
+
+    /// Call on both success and failure, even if the cache rejects the token.
+    /// Re-read the last requested key only if it is still selected.
+    pub fn finish(&mut self, token: &FetchToken<K>) -> Option<K> {
+        self.running.retain(|key| key != &token.key);
+        self.deferred.take_if(|key| !self.running.contains(key))
+    }
+}
+
 impl<K: Clone + Eq + Hash, V> QueryCache<K, V> {
     /// `capacity` counts resolved values; entries being fetched are never
     /// evicted, since dropping one would strand its token.
@@ -219,6 +265,51 @@ mod tests {
 
     fn cache() -> QueryCache<&'static str, String> {
         QueryCache::new(4)
+    }
+
+    #[test]
+    fn discovery_coalesces_invalidations_until_the_old_rpc_returns() {
+        let mut cache = cache();
+        let mut requests = DiscoveryRequests::new();
+        let Query::Missing(old) = requests.read(&mut cache, &"a") else {
+            panic!()
+        };
+        for _ in 0..100 {
+            cache.invalidate(&"a");
+            assert!(matches!(requests.read(&mut cache, &"a"), Query::Pending));
+        }
+        assert_eq!(requests.finish(&old), Some("a"));
+        assert!(!cache.fulfill(old, "stale".into()));
+        let Query::Missing(new) = requests.read(&mut cache, &"a") else {
+            panic!()
+        };
+        assert!(matches!(requests.read(&mut cache, &"a"), Query::Pending));
+        assert_eq!(requests.finish(&new), None);
+        assert!(cache.fulfill(new, "new".into()));
+    }
+
+    #[test]
+    fn discovery_bounds_switches_and_retries_only_the_latest_selection_after_failure() {
+        let mut cache = cache();
+        let mut requests = DiscoveryRequests::new();
+        let Query::Missing(a) = requests.read(&mut cache, &"a") else {
+            panic!()
+        };
+        let Query::Missing(b) = requests.read(&mut cache, &"b") else {
+            panic!()
+        };
+        for key in ["c", "d", "e"] {
+            assert!(matches!(requests.read(&mut cache, &key), Query::Pending));
+        }
+        assert_eq!(cache.len(), 2);
+        assert_eq!(requests.finish(&b), Some("e"));
+        cache.abandon(b);
+        assert!(matches!(requests.read(&mut cache, &"e"), Query::Missing(_)));
+        cache.invalidate(&"a");
+        assert!(matches!(requests.read(&mut cache, &"a"), Query::Pending));
+        // A return to an existing in-flight selection drops the queued refresh.
+        assert!(matches!(requests.read(&mut cache, &"e"), Query::Pending));
+        assert_eq!(requests.finish(&a), None);
     }
 
     #[test]

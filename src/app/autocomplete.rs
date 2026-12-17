@@ -125,13 +125,11 @@ impl Launcher {
             .map(std::path::Path::to_path_buf)
         else {
             self.slash_command_index = Rc::new(Vec::new());
-            self.slash_command_index_generation = self.slash_command_index_generation.wrapping_add(1);
+            self.slash_command_index_generation =
+                self.slash_command_index_generation.wrapping_add(1);
             self.slash_command_index_key = None;
             self.slash_command_index_loading = false;
-            self.mention_file_index = Arc::new(Vec::new());
-            self.mention_file_index_generation = self.mention_file_index_generation.wrapping_add(1);
-            self.mention_file_index_path = None;
-            self.mention_file_index_loading = false;
+            self.clear_mention_file_index();
             self.composer_autocomplete.results.borrow_mut().take();
             return;
         };
@@ -140,7 +138,10 @@ impl Launcher {
         let binary_override = self.state.provider_binary_overrides.get(&provider).cloned();
 
         let command_key = (provider, project_path.clone(), binary_override.clone());
-        match self.slash_commands.read(&command_key) {
+        match self
+            .slash_command_requests
+            .read(&mut self.slash_commands, &command_key)
+        {
             Query::Ready(commands) => {
                 self.slash_command_index = Rc::new(composer_complete::merge_reported_commands(
                     &commands, &reported,
@@ -153,7 +154,7 @@ impl Launcher {
             }
             Query::Pending => {
                 self.slash_command_index_loading = true;
-                // A scan for this exact key is in flight; anything drawn
+                // A scan for this key is in flight or deferred. Anything drawn
                 // meanwhile must not be another provider's list.
                 if self.slash_command_index_key.as_ref() != Some(&command_key) {
                     self.slash_command_index = Rc::new(Vec::new());
@@ -173,11 +174,12 @@ impl Launcher {
                     self.composer_autocomplete.results.borrow_mut().take();
                 }
                 let path = project_path.clone();
-                let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
+                let daemon = self.daemon.clone();
                 cx.spawn(async move |launcher, cx| {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
+                            let workspace = launcher_client::WorkspaceClient::new(daemon.client());
                             match workspace.request(
                                 launcher_client::WorkspaceOperation::DiscoverSlashCommands {
                                     provider,
@@ -188,16 +190,21 @@ impl Launcher {
                                 Ok(launcher_client::WorkspaceResult::SlashCommands {
                                     commands,
                                 }) => Ok(commands),
-                                Ok(_) => Err("unexpected daemon response for slash commands".to_owned()),
+                                Ok(_) => {
+                                    Err("unexpected daemon response for slash commands".to_owned())
+                                }
                                 Err(error) => Err(error.to_string()),
                             }
                         })
                         .await;
                     launcher
                         .update(cx, |launcher, cx| {
+                            let deferred = launcher.slash_command_requests.finish(&token);
                             match result {
                                 Ok(commands) => {
-                                    if launcher.slash_commands.fulfill(token, commands) {
+                                    if launcher.slash_commands.fulfill(token, commands)
+                                        || deferred.is_some()
+                                    {
                                         launcher.refresh_composer_sources(cx);
                                         cx.notify();
                                     }
@@ -210,7 +217,16 @@ impl Launcher {
                                     event.describe(&error);
                                     event.emit();
                                     launcher.slash_commands.abandon(token);
-                                    launcher.slash_command_index_loading = false;
+                                    if deferred.is_some() {
+                                        launcher.refresh_composer_sources(cx);
+                                    } else if launcher.selected_workspace_path()
+                                        == Some(command_key.1.as_path())
+                                        && launcher.active_composer_provider() == provider
+                                        && launcher.state.provider_binary_overrides.get(&provider)
+                                            == command_key.2.as_ref()
+                                    {
+                                        launcher.slash_command_index_loading = false;
+                                    }
                                     cx.notify();
                                 }
                             }
@@ -228,15 +244,18 @@ impl Launcher {
             && !self.mention_files.is_loading(&project_path)
             && !has_file_mention(self.composer.read(cx).content(cx))
         {
-            if self.mention_file_index_path.take().is_some() {
-                self.mention_file_index = Arc::new(Vec::new());
-                self.mention_file_index_generation =
-                    self.mention_file_index_generation.wrapping_add(1);
-            }
-            self.mention_file_index_loading = false;
+            self.clear_mention_file_index();
             return;
         }
         self.refresh_mention_files(project_path, cx);
+    }
+
+    fn clear_mention_file_index(&mut self) {
+        if self.mention_file_index_path.take().is_some() {
+            self.mention_file_index = Arc::new(Vec::new());
+            self.mention_file_index_generation = self.mention_file_index_generation.wrapping_add(1);
+        }
+        self.mention_file_index_loading = false;
     }
 
     pub(super) fn prepare_file_mentions(&mut self, cx: &mut Context<Self>) {
@@ -250,7 +269,10 @@ impl Launcher {
     }
 
     fn refresh_mention_files(&mut self, project_path: PathBuf, cx: &mut Context<Self>) {
-        match self.mention_files.read(&project_path) {
+        match self
+            .mention_requests
+            .read(&mut self.mention_files, &project_path)
+        {
             Query::Ready(files) => {
                 if !Arc::ptr_eq(&self.mention_file_index, &files) {
                     self.mention_file_index = Arc::clone(&files);
@@ -278,11 +300,12 @@ impl Launcher {
                     self.mention_file_index_path = None;
                 }
                 let path = project_path.clone();
-                let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
+                let daemon = self.daemon.clone();
                 cx.spawn(async move |launcher, cx| {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
+                            let workspace = launcher_client::WorkspaceClient::new(daemon.client());
                             match workspace.request(
                                 launcher_client::WorkspaceOperation::ListProjectFiles {
                                     root: path,
@@ -300,30 +323,40 @@ impl Launcher {
                         })
                         .await;
                     launcher
-                        .update(cx, |launcher, cx| match result {
-                            Ok(files) => {
-                                if launcher.mention_files.fulfill(token, files)
-                                    && launcher.selected_workspace_path()
-                                        == Some(project_path.as_path())
-                                {
+                        .update(cx, |launcher, cx| {
+                            let deferred = launcher.mention_requests.finish(&token);
+                            let accepted = match result {
+                                Ok(files) => launcher.mention_files.fulfill(token, files),
+                                Err(error) => {
+                                    let mut event = launcher_diagnostics::Event::new(
+                                        "autocomplete.list_files_failed",
+                                    );
+                                    event.describe(&error);
+                                    event.emit();
+                                    launcher.mention_files.abandon(token);
+                                    false
+                                }
+                            };
+                            if let Some(next) = deferred
+                                && launcher.selected_workspace_path() == Some(next.as_path())
+                            {
+                                if has_file_mention(launcher.composer.read(cx).content(cx)) {
+                                    launcher.refresh_mention_files(next, cx);
+                                } else {
+                                    // The @ was removed while the refresh was queued.
+                                    // A later @ must request a fresh index.
+                                    launcher.clear_mention_file_index();
+                                }
+                                cx.notify();
+                            } else if launcher.selected_workspace_path()
+                                == Some(project_path.as_path())
+                            {
+                                if accepted {
                                     launcher.refresh_mention_files(project_path, cx);
-                                    cx.notify();
-                                }
-                            }
-                            Err(error) => {
-                                let mut event = launcher_diagnostics::Event::new(
-                                    "autocomplete.list_files_failed",
-                                );
-                                event.describe(&error);
-                                event.emit();
-                                launcher.mention_files.abandon(token);
-                                if launcher.selected_workspace_path()
-                                    == Some(project_path.as_path())
-                                    && !launcher.mention_files.is_loading(&project_path)
-                                {
+                                } else {
                                     launcher.mention_file_index_loading = false;
-                                    cx.notify();
                                 }
+                                cx.notify();
                             }
                         })
                         .ok();

@@ -41,7 +41,7 @@ pub struct ComposerDrafts {
     pub sessions: HashMap<Uuid, ComposerDraft>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ComposerDraftKey {
     NewSession(Uuid),
     Session(Uuid),

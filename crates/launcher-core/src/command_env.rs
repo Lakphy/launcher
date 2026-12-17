@@ -858,6 +858,40 @@ pub fn default_terminal_shell_args(shell: &Path) -> Vec<String> {
 
 #[cfg(unix)]
 fn account_default_shell() -> Option<PathBuf> {
+    terminal_account()?.shell.map(PathBuf::from)
+}
+
+/// A service may not inherit USER or HOME. Fill only missing values, letting
+/// the captured login environment override these defaults when available.
+#[cfg(unix)]
+pub(crate) fn terminal_environment() -> ShellEnvironment {
+    let mut environment = shell_environment();
+    let missing = |key: &str| {
+        std::env::var_os(key).is_none() && !environment.iter().any(|(name, _)| name == key)
+    };
+    let (user, home) = (missing("USER"), missing("HOME"));
+    if (user || home)
+        && let Some(account) = terminal_account()
+    {
+        if user && let Some(name) = account.name {
+            environment.push(("USER".into(), name));
+        }
+        if home && let Some(dir) = account.home {
+            environment.push(("HOME".into(), dir));
+        }
+    }
+    environment
+}
+
+#[cfg(unix)]
+struct TerminalAccount {
+    name: Option<OsString>,
+    home: Option<OsString>,
+    shell: Option<OsString>,
+}
+
+#[cfg(unix)]
+fn terminal_account() -> Option<TerminalAccount> {
     let suggested_size = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
     let mut buffer_size = if suggested_size > 0 {
         suggested_size as usize
@@ -884,12 +918,20 @@ fn account_default_shell() -> Option<PathBuf> {
         if status != 0 || result.is_null() {
             return None;
         }
-        let shell = unsafe { (*result).pw_shell };
-        if shell.is_null() {
-            return None;
-        }
-        let bytes = unsafe { CStr::from_ptr(shell) }.to_bytes();
-        return (!bytes.is_empty()).then(|| PathBuf::from(OsString::from_vec(bytes.to_vec())));
+        // Copy the passwd fields while their backing buffer is alive.
+        let field = |ptr: *const libc::c_char| {
+            if ptr.is_null() {
+                return None;
+            }
+            let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();
+            (!bytes.is_empty()).then(|| OsString::from_vec(bytes.to_vec()))
+        };
+        let account = unsafe { &*result };
+        return Some(TerminalAccount {
+            name: field(account.pw_name),
+            home: field(account.pw_dir),
+            shell: field(account.pw_shell),
+        });
     }
 }
 

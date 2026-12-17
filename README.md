@@ -68,8 +68,9 @@ authenticated, versioned WebSocket contract in
 [`launcher-client`](crates/launcher-client), not on the daemon implementation. The
 daemon owns task SQLite data, uploaded attachments, provider-native session
 forks, and all workspace filesystem and Git operations; paths returned by it
-always refer to the daemon host. The desktop retains only presentation state
-and a disposable preview cache.
+always refer to the daemon host. The desktop retains presentation state
+and a disposable preview cache. A failed draft save on quit can also leave
+a [recovery file](#local-diagnostics) for a desktop-managed local daemon.
 
 The browser client lives at [`apps/web`](apps/web) and uses the generated
 browser transport in [`packages/launcher-client`](packages/launcher-client). Its
@@ -112,6 +113,16 @@ directories. Debug builds use `temp/logs/` in the checkout. Installed builds
 use `logs/` beside the local Launcher database, for example
 `~/Library/Application Support/Launcher/logs/` on macOS. When a desktop connects
 to a remote daemon, each process writes on its own host.
+
+If a local draft save goes unacknowledged on quit, check for
+`draft.recovery_saved` in the desktop log. Launcher tries to save unsent draft
+text and attachment references in a private JSON file under `draft-recovery/`
+beside the database (`~/Library/Application Support/Launcher/draft-recovery/`
+on macOS, `temp/draft-recovery/` in Debug). Check the current draft and sent
+messages before copying text back from the file. Launcher skips automatic
+replay because the daemon may have saved the edit after the timeout. Delete
+the recovery file once you have retrieved the text. Desktops connected to
+an externally managed daemon skip this local copy.
 
 For a failed task, start with `provider.error`, `provider.turn_failed` and
 `rpc.failed`. Match the session and runtime UUIDs across events. A timed-out

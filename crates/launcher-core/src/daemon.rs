@@ -58,7 +58,7 @@ pub struct LauncherBackend {
     discovery: discovery::Discovery,
     terminals: crate::terminal::Registry,
     #[cfg(all(test, unix))]
-    terminal_shell: Option<alacritty_terminal::tty::Shell>,
+    terminal_shell: Option<crate::terminal::Shell>,
     settings: Arc<DaemonSettingsStore>,
     composer_drafts: ComposerDraftStore,
     attachments: AttachmentStore,
@@ -123,7 +123,7 @@ impl LauncherBackend {
     }
 
     #[cfg(all(test, unix))]
-    pub(crate) fn with_terminal_shell(mut self, shell: alacritty_terminal::tty::Shell) -> Self {
+    pub(crate) fn with_terminal_shell(mut self, shell: crate::terminal::Shell) -> Self {
         self.terminal_shell = Some(shell);
         self
     }

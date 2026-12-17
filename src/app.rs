@@ -56,7 +56,7 @@ use crate::persistence::{
     ComposerDraftStore, ComposerDrafts, DEFAULT_RIGHT_PANEL_WIDTH, DEFAULT_SIDEBAR_WIDTH,
     PersistedState, PersistedWindowState, SidebarGrouping, SidebarOrdering, StateStore,
 };
-use crate::query::{Query, QueryCache};
+use crate::query::{DiscoveryRequests, Query, QueryCache};
 use crate::review_diff::{Snapshot as ReviewDiffSnapshot, Source as ReviewDiffSource};
 use crate::terminal::TerminalView;
 use crate::theme::{Theme, ThemePreference, sp};
@@ -1369,6 +1369,7 @@ pub struct Launcher {
     /// Git subprocess results per concrete workspace path. Render only reads
     /// this in-memory cache; misses are fulfilled on the background executor.
     branch_snapshots: QueryCache<PathBuf, Result<Option<BranchSnapshot>, String>>,
+    branch_requests: DiscoveryRequests<PathBuf>,
     /// Stale-while-revalidate value for the selected path, avoiding label
     /// flicker when app activation invalidates the query.
     visible_branch_snapshot: Option<(PathBuf, BranchSnapshot)>,
@@ -1398,6 +1399,7 @@ pub struct Launcher {
     /// Slash commands discovered per (provider, project root, CLI override).
     /// Filesystem and CLI probes live off the UI thread; frames read this cache.
     slash_commands: QueryCache<(ProviderKind, PathBuf, Option<String>), Vec<SlashCommand>>,
+    slash_command_requests: DiscoveryRequests<(ProviderKind, PathBuf, Option<String>)>,
     /// The merged command list the autocomplete popup draws, and the key it
     /// was built for — a stale key means "no commands", never another
     /// provider's list.
@@ -1407,6 +1409,7 @@ pub struct Launcher {
     slash_command_index_loading: bool,
     /// Workspace file index per project root, for `@` mentions.
     mention_files: QueryCache<PathBuf, Vec<FileEntry>>,
+    mention_requests: DiscoveryRequests<PathBuf>,
     mention_file_index: Arc<Vec<FileEntry>>,
     mention_file_index_generation: u64,
     mention_file_index_path: Option<PathBuf>,
@@ -1626,8 +1629,7 @@ pub struct Launcher {
     /// Branch labels for ordinary local project paths, resolved together on a
     /// background executor so sidebar rows only read memory.
     sidebar_branch_labels: RefCell<HashMap<PathBuf, SharedString>>,
-    sidebar_branch_scan_fingerprint: Cell<Option<u64>>,
-    sidebar_branch_scan_generation: Cell<u64>,
+    sidebar_branch_scan: sidebar::SidebarBranchScan,
     transcript_row_kinds: RefCell<Vec<TranscriptRowKind>>,
     /// Fingerprint of the transcript inputs `transcript_row_kinds` was folded
     /// from, so an unchanged transcript costs nothing on a frame. `None` until
@@ -2634,9 +2636,8 @@ impl Launcher {
             )
             .detach();
 
-            // A normal Cmd-Q waits briefly for this future, so even an edit
-            // made inside the debounce window is durable before the process
-            // exits. Filesystem work still stays off the UI thread.
+            // Capture edits inside the debounce window. The draft writer has
+            // its own quit deadline, independent of the task-state writer.
             cx.on_app_quit(|this, cx| {
                 launcher_diagnostics::Event::new("desktop.quit_requested").emit();
                 this.capture_current_composer_draft(cx);
@@ -2645,11 +2646,10 @@ impl Launcher {
                 let generation = this.composer_draft_save_generation;
                 let store = this.composer_draft_store.clone();
                 let drafts = this.composer_drafts.clone();
-                let save = cx
-                    .background_executor()
-                    .spawn(async move { store.save(drafts, generation) });
                 async move {
-                    let _ = save.await;
+                    if let Err(error) = store.flush_on_quit(drafts, generation).await {
+                        launcher_diagnostics::failed("draft.save_failed", &error);
+                    }
                 }
             })
             .detach();
@@ -3020,6 +3020,7 @@ impl Launcher {
                     nucleo_matcher::Config::DEFAULT,
                 )),
                 branch_snapshots: QueryCache::new(MAX_CACHED_WORKSPACES),
+                branch_requests: DiscoveryRequests::new(),
                 visible_branch_snapshot: None,
                 branch_picker_target: None,
                 commit_dialog: None,
@@ -3033,11 +3034,13 @@ impl Launcher {
                 // Providers × workspaces; both scans are small, the cache
                 // only exists to keep them off the frame path.
                 slash_commands: QueryCache::new(2 * MAX_CACHED_WORKSPACES),
+                slash_command_requests: DiscoveryRequests::new(),
                 slash_command_index: Rc::new(Vec::new()),
                 slash_command_index_generation: 0,
                 slash_command_index_key: None,
                 slash_command_index_loading: false,
                 mention_files: QueryCache::new(MAX_CACHED_WORKSPACES),
+                mention_requests: DiscoveryRequests::new(),
                 mention_file_index: Arc::new(Vec::new()),
                 mention_file_index_generation: 0,
                 mention_file_index_path: None,
@@ -3178,8 +3181,7 @@ impl Launcher {
                 sidebar_rows_fingerprint: Cell::new(None),
                 sidebar_rows_snapshot: RefCell::new(Rc::new(Vec::new())),
                 sidebar_branch_labels: RefCell::new(HashMap::new()),
-                sidebar_branch_scan_fingerprint: Cell::new(None),
-                sidebar_branch_scan_generation: Cell::new(0),
+                sidebar_branch_scan: sidebar::SidebarBranchScan::default(),
                 transcript_row_kinds: RefCell::new(Vec::new()),
                 transcript_row_kinds_fingerprint: Cell::new(None),
                 transcript_navigation_turns: RefCell::new(Rc::new(Vec::new())),

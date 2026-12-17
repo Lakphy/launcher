@@ -63,7 +63,10 @@ impl Launcher {
             .filter(|(path, _)| path == &workspace_path)
             .map(|(_, snapshot)| snapshot.clone());
 
-        match self.branch_snapshots.read(&workspace_path) {
+        match self
+            .branch_requests
+            .read(&mut self.branch_snapshots, &workspace_path)
+        {
             Query::Ready(result) => match result.as_ref() {
                 Ok(Some(snapshot)) => {
                     let snapshot = snapshot.clone();
@@ -87,16 +90,18 @@ impl Launcher {
             Query::Pending => fallback,
             Query::Missing(token) => {
                 let fetch_path = workspace_path.clone();
-                let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
+                let daemon = self.daemon.clone();
                 cx.spawn(async move |launcher, cx| {
                     let result = cx
                         .background_executor()
                         .spawn({
                             let fetch_path = fetch_path.clone();
                             async move {
+                                let workspace =
+                                    launcher_client::WorkspaceClient::new(daemon.client());
                                 match workspace.request(
                                     launcher_client::WorkspaceOperation::InspectBranches {
-                                        cwd: fetch_path.clone(),
+                                        cwd: fetch_path,
                                         recursive: None,
                                     },
                                 ) {
@@ -113,6 +118,11 @@ impl Launcher {
                         })
                         .await;
                     let _ = launcher.update(cx, |launcher, cx| {
+                        if launcher.branch_requests.finish(&token).is_some() {
+                            // Retry the current footer on the next frame, even
+                            // when the invalidated response below is rejected.
+                            cx.notify();
+                        }
                         if !launcher.branch_snapshots.fulfill(token, result.clone()) {
                             return;
                         }

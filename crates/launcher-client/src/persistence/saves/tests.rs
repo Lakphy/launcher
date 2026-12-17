@@ -280,3 +280,187 @@ fn interrupted_socket_keeps_dirty_content_until_the_replacement_connection_ackno
         assert!(state.dirty_sessions.versions.is_empty());
     });
 }
+
+fn draft(text: &str) -> ComposerDraft {
+    ComposerDraft {
+        text: text.to_owned(),
+        ..Default::default()
+    }
+}
+
+fn draft_changes(peer: &Peer) -> Vec<ComposerDraftChange> {
+    let Command::ApplyComposerDraftChanges { changes } = peer.next().command else {
+        panic!("expected draft changes")
+    };
+    changes
+}
+
+fn reply_to_draft(peer: &Peer) {
+    peer.replies
+        .send(Some(ResponseOutcome::Ok {
+            payload: ResponsePayload::Ack,
+        }))
+        .unwrap();
+}
+
+#[test]
+fn draft_saves_coalesce_behind_a_stalled_rpc_and_correct_unconfirmed_edits() {
+    with_peer(true, |store, peer, _| {
+        let writer = ComposerDraftStore::remote(store.daemon.clone());
+        assert!(
+            writer.recovery_directory.is_none(),
+            "external drafts stay on the host"
+        );
+        let key = ComposerDraftKey::Session(Uuid::new_v4());
+        let other = ComposerDraftKey::NewSession(Uuid::new_v4());
+        let mut drafts = ComposerDrafts::default();
+        drafts.set(other, draft("untouched"));
+        assert!(writer.adopt_initial_drafts(&drafts));
+        drafts.set(key, draft("submitted"));
+        let first = {
+            let writer = writer.clone();
+            let drafts = drafts.clone();
+            std::thread::spawn(move || writer.save(drafts, 1))
+        };
+        assert_eq!(
+            draft_changes(peer),
+            vec![ComposerDraftChange {
+                target: key.into(),
+                draft: Some(draft("submitted")),
+            }]
+        );
+        for generation in 2..=40 {
+            drafts.set(key, draft(&format!("edit {generation}")));
+            writer.save(drafts.clone(), generation).unwrap();
+        }
+        drafts.remove(key);
+        writer.save(drafts, 41).unwrap();
+        writer.save(ComposerDrafts::default(), 10).unwrap();
+        assert!(!writer.saved_through(1));
+        assert!(!writer.adopt_initial_drafts(&ComposerDrafts::default()));
+        peer.replies
+            .send(Some(ResponseOutcome::Error {
+                error: RpcError {
+                    message: "unconfirmed write".into(),
+                },
+            }))
+            .unwrap();
+        assert_eq!(
+            draft_changes(peer),
+            vec![ComposerDraftChange {
+                target: key.into(),
+                draft: None,
+            }]
+        );
+        reply_to_draft(peer);
+        first.join().unwrap().unwrap();
+        assert!(writer.saved_through(41));
+        assert!(peer.requests.is_empty());
+    });
+}
+
+#[test]
+fn draft_quit_recovers_only_unsaved_text_while_an_older_request_is_stalled() {
+    with_peer(true, |store, peer, _| {
+        let mut writer = ComposerDraftStore::remote(store.daemon.clone());
+        let directory = store.path.with_file_name("draft-recovery");
+        writer.recovery_directory = Some(directory.clone());
+        let key = ComposerDraftKey::NewSession(Uuid::new_v4());
+        let unrelated = ComposerDraftKey::Session(Uuid::new_v4());
+        let submitted = ComposerDraftKey::Session(Uuid::new_v4());
+        let mut drafts = ComposerDrafts::default();
+        drafts.set(unrelated, draft("other client"));
+        drafts.set(submitted, draft("sent"));
+        assert!(writer.adopt_initial_drafts(&drafts));
+        drafts.set(key, draft("old"));
+        let first = {
+            let writer = writer.clone();
+            let drafts = drafts.clone();
+            std::thread::spawn(move || writer.save(drafts, 1))
+        };
+        let _ = draft_changes(peer);
+        drafts.set(key, draft("inside debounce window"));
+        drafts.remove(submitted);
+        let result = smol::block_on(writer.flush_on_quit(drafts, 2));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(!writer.saved_through(2));
+        let mut files = fs::read_dir(&directory).unwrap();
+        let path = files.next().unwrap().unwrap().path();
+        assert!(files.next().is_none());
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let mut expected = ComposerDrafts::default();
+        expected.set(key, draft("inside debounce window"));
+        let saved: ComposerDrafts = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved, expected);
+        reply_to_draft(peer);
+        assert_eq!(draft_changes(peer).len(), 2);
+        reply_to_draft(peer);
+        first.join().unwrap().unwrap();
+        assert!(writer.saved_through(2));
+    });
+}
+
+#[test]
+fn first_draft_save_at_quit_can_time_out_and_recover_before_ack() {
+    with_peer(true, |store, peer, _| {
+        let mut writer = ComposerDraftStore::remote(store.daemon.clone());
+        let directory = store.path.with_file_name("draft-recovery");
+        writer.recovery_directory = Some(directory.clone());
+        let mut drafts = ComposerDrafts::default();
+        drafts.set(
+            ComposerDraftKey::Session(Uuid::new_v4()),
+            draft("last edit"),
+        );
+        let result = smol::block_on(writer.flush_on_quit(drafts.clone(), 1));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(!writer.saved_through(1));
+        let path = fs::read_dir(directory)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let saved: ComposerDrafts = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved, drafts);
+
+        // A late ACK must still reach the writer after the quit future returns.
+        assert_eq!(draft_changes(peer).len(), 1);
+        reply_to_draft(peer);
+        let deadline = Instant::now() + WAIT;
+        while !writer.saved_through(1) {
+            assert!(Instant::now() < deadline, "late ACK was lost");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+}
+
+#[test]
+fn acknowledged_draft_quit_and_deletion_only_failures_leave_no_recovery_files() {
+    with_peer(true, |store, peer, _| {
+        let mut writer = ComposerDraftStore::remote(store.daemon.clone());
+        let directory = store.path.with_file_name("draft-recovery");
+        writer.recovery_directory = Some(directory.clone());
+        let key = ComposerDraftKey::Session(Uuid::new_v4());
+        let mut drafts = ComposerDrafts::default();
+        drafts.set(key, draft("saved"));
+        reply_to_draft(peer);
+        smol::block_on(writer.flush_on_quit(drafts, 1)).unwrap();
+        let _ = draft_changes(peer);
+        assert!(writer.saved_through(1));
+        assert!(!directory.exists());
+        peer.replies
+            .send(Some(ResponseOutcome::Error {
+                error: RpcError {
+                    message: "offline".into(),
+                },
+            }))
+            .unwrap();
+        assert!(smol::block_on(writer.flush_on_quit(ComposerDrafts::default(), 2)).is_err());
+        assert_eq!(draft_changes(peer)[0].draft, None);
+        assert!(!directory.exists());
+    });
+}

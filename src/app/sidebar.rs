@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use chrono::{DateTime, Datelike, Days, Local, NaiveDate, Utc};
 use gpui::{KeyBinding, actions};
 
@@ -7,6 +9,40 @@ actions!(launcher_sidebar, [CancelSessionRename]);
 
 const SESSION_RENAME_PARENT_CONTEXT: &str = "SessionRename";
 const SESSION_RENAME_FIELD_CONTEXT: &str = "SessionRename > TextInput";
+
+/// Only one pass over the project list may be in flight. An invalidation
+/// stops the old pass between RPCs and lets the next frame start a fresh one.
+#[derive(Default)]
+pub(super) struct SidebarBranchScan {
+    fingerprint: Cell<Option<u64>>,
+    generation: Arc<AtomicU64>,
+    running: Cell<bool>,
+}
+
+impl SidebarBranchScan {
+    pub(super) fn invalidate(&self) {
+        if self.fingerprint.take().is_some() {
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn begin(&self, fingerprint: u64) -> Option<u64> {
+        if self.fingerprint.get() == Some(fingerprint) {
+            return None;
+        }
+        if self.running.replace(true) {
+            self.invalidate();
+            return None;
+        }
+        self.fingerprint.set(Some(fingerprint));
+        Some(self.generation.load(Ordering::Relaxed))
+    }
+
+    fn finish(&self, generation: u64) -> bool {
+        self.running.set(false);
+        self.generation.load(Ordering::Relaxed) == generation
+    }
+}
 
 /// Keep Escape inside the focused inline editor so it cancels the rename,
 /// rather than falling through to the window-wide Stop action.
@@ -774,12 +810,9 @@ impl Launcher {
         for project in &self.state.projects {
             fingerprint = mix_uuid(fingerprint, project.id);
         }
-        if self.sidebar_branch_scan_fingerprint.get() == Some(fingerprint) {
+        let Some(generation) = self.sidebar_branch_scan.begin(fingerprint) else {
             return;
-        }
-        self.sidebar_branch_scan_fingerprint.set(Some(fingerprint));
-        let generation = self.sidebar_branch_scan_generation.get().wrapping_add(1);
-        self.sidebar_branch_scan_generation.set(generation);
+        };
 
         let local_project_ids = self
             .state
@@ -800,17 +833,23 @@ impl Launcher {
             .map(|project| project.path.clone())
             .collect::<HashSet<_>>();
         if paths.is_empty() {
+            self.sidebar_branch_scan.finish(generation);
             self.sidebar_branch_labels.borrow_mut().clear();
             return;
         }
 
-        let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
+        let current = self.sidebar_branch_scan.generation.clone();
+        let daemon = self.daemon.clone();
         cx.spawn(async move |launcher, cx| {
             let labels = cx
                 .background_executor()
                 .spawn(async move {
+                    let workspace = launcher_client::WorkspaceClient::new(daemon.client());
                     let mut labels = HashMap::new();
                     for path in paths {
+                        if current.load(Ordering::Relaxed) != generation {
+                            break;
+                        }
                         let branch = match workspace.request(
                             launcher_client::WorkspaceOperation::InspectBranches {
                                 cwd: path.clone(),
@@ -830,7 +869,8 @@ impl Launcher {
                 })
                 .await;
             let _ = launcher.update(cx, |launcher, cx| {
-                if launcher.sidebar_branch_scan_generation.get() != generation {
+                if !launcher.sidebar_branch_scan.finish(generation) {
+                    cx.notify();
                     return;
                 }
                 *launcher.sidebar_branch_labels.borrow_mut() = labels
@@ -1554,9 +1594,7 @@ impl Launcher {
         }
         self.state.sidebar_grouping = grouping;
         self.sidebar_rows_fingerprint.set(None);
-        self.sidebar_branch_scan_fingerprint.set(None);
-        self.sidebar_branch_scan_generation
-            .set(self.sidebar_branch_scan_generation.get().wrapping_add(1));
+        self.sidebar_branch_scan.invalidate();
         self.sidebar_list_state.scroll_to(ListOffset {
             item_ix: 0,
             offset_in_item: Pixels::ZERO,
@@ -2108,6 +2146,23 @@ fn sidebar_session_selected(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_branch_scans_wait_for_one_obsolete_pass_before_restarting() {
+        let scan = SidebarBranchScan::default();
+        let first = scan.begin(1).unwrap();
+        assert!(scan.begin(1).is_none());
+        for value in 2..100 {
+            assert!(scan.begin(value).is_none());
+        }
+        assert_ne!(scan.generation.load(Ordering::Relaxed), first);
+        assert!(!scan.finish(first));
+        let next = scan.begin(99).unwrap();
+        assert!(scan.finish(next));
+        assert!(scan.begin(99).is_none());
+        scan.invalidate();
+        assert!(scan.begin(99).is_some());
+    }
 
     #[test]
     fn groups_sessions_by_calendar_period() {
