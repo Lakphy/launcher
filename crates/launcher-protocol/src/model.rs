@@ -1167,11 +1167,13 @@ impl AgentSession {
     }
 
     pub fn has_started(&self) -> bool {
-        // A skeleton came from a stored row, and only started sessions are
-        // stored, so it has started even though its transcript is not loaded.
+        // A skeleton came from a stored row. Loading a task whose first
+        // turn unwound must not turn its queued follow-ups into a reusable
+        // blank draft or switch the composer to the project's draft key.
         !self.detail_loaded
             || !self.turns.is_empty()
             || !self.messages.is_empty()
+            || !self.queued_messages.is_empty()
             || self.provider_cursor.is_some()
     }
 
@@ -4525,6 +4527,22 @@ mod tests {
 
         assert_eq!(session.queued_messages.len(), 1);
         assert!(fork.queued_messages.is_empty());
+    }
+
+    #[test]
+    fn queued_follow_up_keeps_its_own_draft_key_after_first_turn_unwinds() {
+        use crate::persistence::ComposerDraftKey;
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        let turn = session.begin_turn("first");
+        session.queued_messages.push(QueuedMessage::new("next"));
+        session.unwind_unstarted_turn(turn);
+        assert!(session.has_started());
+        assert_eq!(
+            ComposerDraftKey::for_session(&session),
+            ComposerDraftKey::Session(session.id)
+        );
+        session.queued_messages.clear();
+        assert!(!session.has_started());
     }
 
     #[test]

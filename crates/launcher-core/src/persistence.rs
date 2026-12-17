@@ -1005,6 +1005,9 @@ pub fn apply_migrations(connection: &Connection) -> io::Result<usize> {
 
 struct Storage {
     connection: Connection,
+    /// External work returned, but writing its outcome failed. Only the
+    /// operation identity and request digest are needed for manual review.
+    failed_completions: HashMap<Uuid, String>,
     /// Sessions known to have a row. Used to spot deletions and to catch a
     /// session that became persistable without being marked dirty.
     persisted_sessions: HashSet<Uuid>,
@@ -1344,6 +1347,7 @@ impl StateStore {
 
         *self.storage.lock() = Some(Storage {
             connection,
+            failed_completions: HashMap::new(),
             persisted_sessions,
             // A fresh connection has written nothing yet. Sessions loaded here
             // are skeletons anyway, so the first save of one is a full write.
@@ -1376,6 +1380,7 @@ impl StateStore {
         if guard.is_none() {
             *guard = Some(Storage {
                 connection: self.open()?,
+                failed_completions: HashMap::new(),
                 persisted_sessions: HashSet::new(),
                 written_messages: HashMap::new(),
                 saved_projects: 0,
@@ -1383,7 +1388,8 @@ impl StateStore {
                 saved_app_state: 0,
             });
         }
-        let connection = &guard.as_ref().expect("storage opened above").connection;
+        let storage = guard.as_ref().expect("storage opened above");
+        let connection = &storage.connection;
         let id = session.id.to_string();
 
         let data: Option<String> = connection
@@ -1394,8 +1400,16 @@ impl StateStore {
             )
             .optional()
             .map_err(to_io_error)?;
-        // A session with no row has nothing stored to load; it is already whole.
         let Some(data) = data else {
+            // Only an unsaved draft may have no detail. Treating a damaged
+            // stored row as hydrated would delete its independent message
+            // rows the next time even a title change is saved.
+            if storage.persisted_sessions.contains(&session.id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing detail for a saved session",
+                ));
+            }
             session.detail_loaded = true;
             return Ok(());
         };
@@ -1480,6 +1494,7 @@ impl StateStore {
         if guard.is_none() {
             *guard = Some(Storage {
                 connection: self.open()?,
+                failed_completions: HashMap::new(),
                 persisted_sessions: HashSet::new(),
                 written_messages: HashMap::new(),
                 saved_projects: 0,
@@ -1557,11 +1572,18 @@ impl StateStore {
                 // snapshot must not be able to resurrect the old transcript.
                 let rewound =
                     change.is_some_and(|c| c.session_id == session.id && c.kind == "rewind");
-                let retained = !self.desktop_files
-                    && storage.persisted_sessions.contains(&session.id)
-                    && journal::head(&transaction, session.id)?.daemon;
-                if !rewound && !retained {
-                    continue;
+                if !rewound {
+                    if self.desktop_files || !storage.persisted_sessions.contains(&session.id) {
+                        continue;
+                    }
+                    if !journal::head(&transaction, session.id)?.daemon {
+                        // A legacy projection became a blank draft again.
+                        // Retire removed IDs while the previous detail still
+                        // exists and clear the head without a tombstone.
+                        journal::record_queue_removals(&transaction, session)?;
+                        journal::record(&transaction, session.id, Some(session), None)?;
+                        continue;
+                    }
                 }
             }
             live.insert(session.id);

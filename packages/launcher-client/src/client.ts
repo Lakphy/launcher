@@ -41,6 +41,8 @@ export function defaultRequestTimeoutMs(command: Command): number {
 }
 
 export type EventListener = (event: SequencedEvent) => void;
+type Attachment = Extract<ResponsePayload, { type: "sessionRuntime" }>;
+type RecoveryListener = (snapshot: AgentSession, attached: Attachment) => void;
 export type LauncherConnectionState = "disconnected" | "connecting" | "connected";
 export type ConnectionStateListener = (state: LauncherConnectionState) => void;
 
@@ -168,7 +170,7 @@ export class LauncherClient {
   private pending = new Map<string, PendingRequest>();
   private transfers?: TransferLane;
   private transferTarget?: { epoch: string; instanceId?: string };
-  private subscriptions = new Map<string, Set<EventListener>>();
+  private subscriptions = new Map<string, Map<EventListener, RecoveryListener | undefined>>();
   private pendingEvents = new Map<string, SequencedEvent[]>();
   private taskStateListeners = new Set<(revision: number, sessionIds?: string[]) => void>();
   private settingsListeners = new Set<(revision: number) => void>();
@@ -530,7 +532,24 @@ export class LauncherClient {
       }
       const track = command.type === "workspace" && options.timeoutMs === undefined &&
         TRACKED_WRITES.has(command.operation.type) && this.info?.capabilities.includes("workspaceReceipts");
-      return this.sendRequest(socket, requestId, wire, timeoutMs, options.onUpdateProgress, track);
+      const result = this.sendRequest(socket, requestId, wire, timeoutMs, options.onUpdateProgress, track);
+      if (command.type !== "respond" && command.type !== "respondUserInput") return result;
+      return result.then((payload) => {
+        // An answer can change Waiting to Working without a new event sequence.
+        // Retry a concurrent snapshot instead of restoring its pre-answer status.
+        if (this.awaitingSnapshot.has(sessionId)) {
+          this.recoverQueue.add(sessionId);
+          void this.recoverSessions();
+        }
+        return payload;
+      }, (error) => {
+        // A lost reply can mean the provider already received the answer.
+        // Read the authoritative controls on reconnect. Never resend it.
+        if (this.onRecoveredSession && this.subscriptions.has(subscriptionKey(sessionId, runtimeId))) {
+          this.invalidateSessions([sessionId]);
+        }
+        throw error;
+      });
     } catch (error) {
       return Promise.reject(asError(error));
     }
@@ -679,14 +698,19 @@ export class LauncherClient {
     this.requireSocket().send(JSON.stringify(message));
   }
 
-  subscribe(sessionId: string, runtimeId: string, listener: EventListener): () => void {
+  subscribe(
+    sessionId: string,
+    runtimeId: string,
+    listener: EventListener,
+    onRecoveredRuntime?: RecoveryListener,
+  ): () => void {
     const key = subscriptionKey(sessionId, runtimeId);
     let listeners = this.subscriptions.get(key);
     if (!listeners) {
-      listeners = new Set();
+      listeners = new Map();
       this.subscriptions.set(key, listeners);
     }
-    listeners.add(listener);
+    listeners.set(listener, onRecoveredRuntime);
     const buffered = this.pendingEvents.get(key);
     if (buffered && !this.awaitingSnapshot.has(sessionId)) {
       this.pendingEvents.delete(key);
@@ -694,7 +718,7 @@ export class LauncherClient {
     }
     return () => {
       listeners?.delete(listener);
-      if (listeners?.size === 0) this.subscriptions.delete(key);
+      if (listeners?.size === 0 && this.subscriptions.get(key) === listeners) this.subscriptions.delete(key);
     };
   }
 
@@ -803,14 +827,47 @@ export class LauncherClient {
         const generation = this.connectionGeneration;
         this.recoverQueue.delete(id);
         try {
-          const response = await this.request({type:"hydrateSession", sessionId:id});
-          if (!this.connected || generation !== this.connectionGeneration || this.recoverQueue.has(id)) continue;
-          if (response.type !== "session" || response.session && response.session.id !== id)
-            throw new Error("invalid session recovery");
-          const snapshot = response.session;
-          if (snapshot) this.onRecoveredSession(snapshot);
+          const stale = () => !this.connected || generation !== this.connectionGeneration || this.recoverQueue.has(id);
+          // A watermark covers both controls and processExited, but the transcript
+          // contains neither the pending requests nor a live runtime identity.
+          // Recheck even settled sessions: an idle provider may have exited.
+          let snapshot: AgentSession | null = null;
+          let attached: Attachment | undefined;
+          const followers = [...this.subscriptions].filter(([key, listeners]) =>
+            key.startsWith(id + ":") && [...listeners.values()].some(Boolean));
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const response = await this.request({type:"hydrateSession", sessionId:id});
+            if (stale()) break;
+            if (response.type !== "session" || response.session && response.session.id !== id)
+              throw new Error("invalid session recovery");
+            snapshot = response.session;
+            if (!snapshot || !followers.length) break;
+            const runtime = await this.request({ type: "attachSession" }, id);
+            if (stale()) break;
+            if (runtime.type !== "sessionRuntime") throw new Error("invalid runtime recovery");
+            attached = runtime;
+            // A replacement or exit raced hydration. Read the completed tail
+            // before retiring its subscription and releasing newer frames.
+            if (snapshot.turns.at(-1)?.status !== "running" ||
+                runtime.runtimeId === snapshot.runtime_event_cursor?.runtime_id) break;
+          }
+          if (stale()) continue;
           const cursor = snapshot?.runtime_event_cursor;
-          if (cursor && (!this.info?.epoch || this.info.epoch === cursor.epoch)) {
+          const currentEpoch = cursor && (!this.info?.epoch || this.info.epoch === cursor.epoch);
+          if (snapshot?.status === "waiting" && attached?.pendingChallenges?.length === 0 &&
+              currentEpoch && cursor.runtime_id === attached.runtimeId && snapshot.turns.at(-1)?.status === "running") {
+            // Another client can answer between hydration and attachment
+            // without advancing the transcript cursor.
+            snapshot = { ...snapshot, status: "working" };
+          }
+          if (snapshot) {
+            this.onRecoveredSession(snapshot);
+            for (const [key, listeners] of followers) {
+              if (!attached || this.subscriptions.get(key) !== listeners) continue;
+              for (const restore of listeners.values()) restore?.(snapshot, attached);
+            }
+          }
+          if (currentEpoch && (!attached || cursor.runtime_id === attached.runtimeId)) {
             const key = subscriptionKey(id, cursor.runtime_id);
             const latest = this.sequences.get(key);
             if (!latest || latest.epoch !== cursor.epoch || latest.sequence < cursor.sequence)
@@ -824,7 +881,7 @@ export class LauncherClient {
             const listeners = this.subscriptions.get(key);
             this.pendingEvents.delete(key);
             if (listeners?.size) {
-              for (const event of live) for (const listener of listeners) listener(event);
+              for (const event of live) for (const listener of listeners.keys()) listener(event);
             } else if (live.length && buffered.at(-1)?.event.kind !== "processExited") {
               this.pendingEvents.set(key, live);
             }
@@ -883,7 +940,7 @@ export class LauncherClient {
       // Never retain unattended PTY data or hydrate a terminal as a task.
       if (message.event.kind.startsWith("terminal")) {
         const listeners = this.subscriptions.get(key);
-        if (listeners) for (const listener of listeners) listener(message);
+        if (listeners) for (const listener of listeners.keys()) listener(message);
         return;
       }
       const previous = this.sequences.get(key);
@@ -905,7 +962,7 @@ export class LauncherClient {
       });
       const listeners = this.subscriptions.get(key);
       if (listeners?.size && !this.awaitingSnapshot.has(message.sessionId)) {
-        for (const listener of listeners) listener(message);
+        for (const listener of listeners.keys()) listener(message);
       } else {
         const buffered = this.pendingEvents.get(key) ?? [];
         buffered.push(message);

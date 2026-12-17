@@ -564,24 +564,56 @@ impl DaemonClient {
         if self.inner.resync.lock().contains(&session) || !awaiting.remove(&session) {
             return;
         }
+        let mut exited = false;
         self.inner.pending_events.lock().retain(|key, events| {
             if key.0 != session {
                 return true;
             }
-            if let Some(cursor) = cursor {
+            if let Some(cursor) = cursor
+                && key.1 == cursor.runtime_id
+            {
                 events.retain(|e| {
-                    e.runtime_id != cursor.runtime_id
-                        || e.epoch != cursor.epoch
-                        || e.sequence > cursor.sequence
+                    // The snapshot contains the interrupted turn, but only
+                    // this signal detaches the desktop's dead provider route.
+                    if e.epoch == cursor.epoch && e.event.kind == "processExited" {
+                        exited = true;
+                        return true;
+                    }
+                    e.epoch != cursor.epoch || e.sequence > cursor.sequence
                 });
             }
             if let Some(tx) = sessions.get(key) {
-                for event in events.drain(..) {
-                    let _ = tx.send(event);
+                while let Some(event) = events.pop_front() {
+                    if let Err(error) = tx.send(event) {
+                        events.push_front(error.0);
+                        break;
+                    }
                 }
             }
             !events.is_empty()
         });
+        // A gap clears the old replay cursor. A second disconnect before
+        // the next event must resume from the snapshot we just installed.
+        if !exited
+            && let Some(cursor) = cursor
+            && self
+                .inner
+                .info
+                .epoch
+                .is_none_or(|epoch| epoch == cursor.epoch)
+            && sessions.contains_key(&(session, cursor.runtime_id))
+        {
+            let mut sequences = self.inner.last_sequences.lock();
+            let position = sequences
+                .entry((session, cursor.runtime_id))
+                .or_insert(LastSequence {
+                    epoch: cursor.epoch,
+                    sequence: cursor.sequence,
+                });
+            if position.epoch == cursor.epoch {
+                position.sequence = position.sequence.max(cursor.sequence);
+            }
+        }
     }
 
     pub fn retry_snapshots(&self, ids: HashSet<Uuid>) {
@@ -652,12 +684,13 @@ impl DaemonClient {
 
     pub fn unsubscribe(&self, session_id: Uuid, runtime_id: Uuid) {
         let key = (session_id, runtime_id);
-        self.inner.sessions.lock().remove(&key);
-        self.inner.pending_events.lock().remove(&key);
+        let mut sessions = self.inner.sessions.lock();
+        sessions.remove(&key);
         // The runtime forwarder also releases its subscription when the
         // transport dies. The supervisor still needs that socket's cursor
         // to resume this runtime on the replacement connection.
         if !self.is_disconnected() {
+            self.inner.pending_events.lock().remove(&key);
             self.inner.last_sequences.lock().remove(&key);
         }
         self.inner.active_turns.lock().remove(&key);
@@ -693,6 +726,26 @@ impl DaemonClient {
         runtime_id: Uuid,
         command: Command,
     ) -> anyhow::Result<ResponsePayload> {
+        // A burst of simultaneous reattachments can fill a mailbox while
+        // the socket is still healthy. Only retry an explicitly refused
+        // read, never an ambiguous timeout or a provider control.
+        if matches!(command, Command::AttachSession) {
+            for delay in [25, 50, 100, 200, 400, 800] {
+                let result = self.request_on_socket(
+                    Uuid::new_v4(),
+                    session_id,
+                    runtime_id,
+                    Command::AttachSession,
+                    None,
+                );
+                if self.is_disconnected()
+                    || !matches!(&result, Err(error) if error.to_string() == launcher_protocol::REQUEST_QUEUE_FULL)
+                {
+                    return result;
+                }
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+        }
         if matches!(
             command,
             Command::StoreBlob { .. }
@@ -733,7 +786,32 @@ impl DaemonClient {
             }
             return client.request_on_socket(Uuid::new_v4(), session_id, runtime_id, command, None);
         }
-        self.request_on_socket(Uuid::new_v4(), session_id, runtime_id, command, None)
+        let catalog = matches!(command, Command::LoadTaskState);
+        let result = self.request_on_socket(Uuid::new_v4(), session_id, runtime_id, command, None);
+        // A refused catalog read consumes the notification before the
+        // desktop can take the resync IDs. A waiting provider may publish
+        // nothing else until its approval is visible. Wake the sync worker
+        // only if a gap still needs attention on this same connection.
+        if catalog
+            && matches!(&result, Err(error) if error.to_string() == launcher_protocol::REQUEST_QUEUE_FULL)
+            && !self.inner.resync.lock().is_empty()
+        {
+            let weak = Arc::downgrade(&self.inner);
+            smol::spawn(async move {
+                smol::Timer::after(Duration::from_secs(1)).await;
+                if let Some(inner) = weak.upgrade()
+                    && !inner.disconnected.load(Ordering::Acquire)
+                    && !inner.resync.lock().is_empty()
+                {
+                    inner
+                        .task_state_subscribers
+                        .lock()
+                        .retain(|tx| tx.send(0).is_ok());
+                }
+            })
+            .detach();
+        }
+        result
     }
 
     pub fn update_provider_client(
@@ -776,9 +854,12 @@ impl DaemonClient {
         let timeout = request_timeout(&command);
         let (response, response_rx) = bounded(1);
         let mut pending = self.inner.pending.lock();
-        if self.is_disconnected() || pending.len() >= 112 {
+        if self.is_disconnected() {
+            bail!("launcher-daemon is disconnected");
+        }
+        if pending.len() >= 112 {
             // Reserve sixteen of the 128 pending slots for controls.
-            bail!("launcher-daemon is disconnected or busy");
+            bail!(launcher_protocol::REQUEST_QUEUE_FULL);
         }
         pending.insert(
             request_id,
@@ -798,6 +879,9 @@ impl DaemonClient {
         });
         if self.outgoing.try_send(message).is_err() {
             self.inner.pending.lock().remove(&request_id);
+            if !self.outgoing.is_closed() {
+                bail!(launcher_protocol::REQUEST_QUEUE_FULL);
+            }
             bail!("launcher-daemon connection is closed");
         }
         match response_rx.recv_timeout(timeout) {
@@ -901,6 +985,11 @@ impl DaemonClient {
     }
 
     pub fn last_sequences(&self) -> Vec<ReplayCursor> {
+        // Reconnect from the last delivered event, not the last received
+        // frame. A replacement connection may itself drop before AttachSession
+        // completes. Its pre-subscription queue won't move to the next socket.
+        let _sessions = self.inner.sessions.lock();
+        let pending = self.inner.pending_events.lock();
         self.inner
             .last_sequences
             .lock()
@@ -909,7 +998,10 @@ impl DaemonClient {
                 session_id,
                 runtime_id,
                 epoch: cursor.epoch,
-                sequence: cursor.sequence,
+                sequence: pending
+                    .get(&(session_id, runtime_id))
+                    .and_then(|events| events.front())
+                    .map_or(cursor.sequence, |event| event.sequence.saturating_sub(1)),
             })
             .collect()
     }
@@ -1216,6 +1308,7 @@ fn run_client(
                         }
                     }
                     ServerMessage::Event(event) => {
+                        let mut sessions = inner.sessions.lock();
                         let should_deliver = {
                             let mut sequences = inner.last_sequences.lock();
                             let previous = sequences
@@ -1247,25 +1340,29 @@ fn run_client(
                                 }
                                 _ => {}
                             }
-                            let sessions = inner.sessions.lock();
-                            if let Some(events) = sessions.get(&key)
+                            let event = if let Some(events) = sessions.get(&key)
                                 && !inner.awaiting_snapshot.lock().contains(&key.0)
                             {
-                                let _ = events.send(event);
+                                let Err(error) = events.send(event) else {
+                                    continue;
+                                };
+                                sessions.remove(&key);
+                                error.0
                             } else {
-                                let mut pending = inner.pending_events.lock();
-                                let buffered = pending.entry(key).or_default();
-                                buffered.push_back(event);
-                                if buffered.len() > MAX_BUFFERED_EVENTS_PER_RUNTIME {
-                                    buffered.clear();
-                                    inner.awaiting_snapshot.lock().insert(key.0);
-                                    inner.last_sequences.lock().remove(&key);
-                                    if inner.resync.lock().insert(key.0) {
-                                        inner
-                                            .task_state_subscribers
-                                            .lock()
-                                            .retain(|tx| tx.send(0).is_ok());
-                                    }
+                                event
+                            };
+                            let mut pending = inner.pending_events.lock();
+                            let buffered = pending.entry(key).or_default();
+                            buffered.push_back(event);
+                            if buffered.len() > MAX_BUFFERED_EVENTS_PER_RUNTIME {
+                                buffered.clear();
+                                inner.awaiting_snapshot.lock().insert(key.0);
+                                inner.last_sequences.lock().remove(&key);
+                                if inner.resync.lock().insert(key.0) {
+                                    inner
+                                        .task_state_subscribers
+                                        .lock()
+                                        .retain(|tx| tx.send(0).is_ok());
                                 }
                             }
                         }
@@ -1629,6 +1726,83 @@ mod tests {
     }
 
     #[test]
+    fn only_an_explicitly_overloaded_attachment_is_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let busy = launcher_protocol::REQUEST_QUEUE_FULL;
+        let server = std::thread::spawn(move || {
+            let mut ws = accept_attachment_peer(&listener, Uuid::new_v4(), false);
+            for (operation, error) in [
+                ("attachSession", Some(busy)),
+                ("attachSession", None),
+                ("attachSession", Some("attachment failed")),
+                ("cancel", Some(busy)),
+            ] {
+                let req: serde_json::Value =
+                    serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(req["command"]["type"], operation);
+                let outcome = match error {
+                    Some(message) => json!({"status":"error","error":{"message": message}}),
+                    None => json!({"status":"ok","payload":{"type":"sessionRuntime",
+                        "runtimeId":null,"supportsSteer":false}}),
+                };
+                write_json(
+                    &mut ws,
+                    &json!({"type":"response","requestId":req["requestId"],"outcome":outcome}),
+                )
+                .unwrap();
+            }
+        });
+        let client = DaemonClient::connect(&address, "test".into()).unwrap();
+        let id = Uuid::new_v4();
+        let request = |command| client.request(id, Uuid::nil(), command);
+        assert!(matches!(
+            request(Command::AttachSession).unwrap(),
+            ResponsePayload::SessionRuntime {
+                runtime_id: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            request(Command::AttachSession).unwrap_err().to_string(),
+            "attachment failed"
+        );
+        assert_eq!(request(Command::Cancel).unwrap_err().to_string(), busy);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn refused_catalog_read_wakes_the_waiting_snapshot_without_more_events() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (done, release) = bounded(1);
+        let server = std::thread::spawn(move || {
+            let mut ws = accept_attachment_peer(&listener, Uuid::new_v4(), false);
+            let req: serde_json::Value =
+                serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(req["command"]["type"], "loadTaskState");
+            write_json(&mut ws, &json!({
+                "type": "response", "requestId": req["requestId"],
+                "outcome": {"status":"error","error":{"message":launcher_protocol::REQUEST_QUEUE_FULL}}
+            })).unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(6));
+        });
+        let client = DaemonClient::connect(&address, "test".into()).unwrap();
+        let revisions = client.subscribe_task_state();
+        let id = Uuid::new_v4();
+        client.restore_resync_sessions(HashSet::from([id]));
+        assert!(
+            client
+                .request(Uuid::nil(), Uuid::nil(), Command::LoadTaskState)
+                .is_err()
+        );
+        assert_eq!(revisions.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+        assert_eq!(client.take_resync_sessions(), HashSet::from([id]));
+        done.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
     fn acknowledged_controls_stay_ordered_and_return_rejection_without_turn_end() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -1714,6 +1888,77 @@ mod tests {
         let rx = client.subscribe(id, id);
         assert_eq!(rx.try_recv().unwrap().sequence, 3);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn snapshot_keeps_the_exit_that_detaches_the_provider() {
+        let client = DaemonClient::offline();
+        let session = Uuid::new_v4();
+        let runtime = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let (sender, received) = unbounded();
+        client
+            .inner
+            .sessions
+            .lock()
+            .insert((session, runtime), sender);
+        client.restore_resync_sessions(HashSet::from([session]));
+        client.take_resync_sessions();
+        let frames = ["textDelta", "processExited"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| SequencedEvent {
+                session_id: session,
+                runtime_id: runtime,
+                epoch,
+                sequence: i as u64 + 1,
+                event: launcher_protocol::WireDriverEvent::new(kind, json!(null)),
+            })
+            .collect();
+        client
+            .inner
+            .pending_events
+            .lock()
+            .insert((session, runtime), frames);
+        client.finish_snapshot(
+            session,
+            Some(launcher_protocol::model::RuntimeEventCursor {
+                runtime_id: runtime,
+                epoch,
+                sequence: 2,
+            }),
+        );
+        assert_eq!(received.try_recv().unwrap().event.kind, "processExited");
+        assert!(received.is_empty());
+        assert!(client.last_sequences().is_empty());
+    }
+
+    #[test]
+    fn resumed_subscription_starts_after_the_installed_snapshot() {
+        let client = DaemonClient::offline();
+        let session = Uuid::new_v4();
+        let runtime = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let (sender, _received) = unbounded();
+        client
+            .inner
+            .sessions
+            .lock()
+            .insert((session, runtime), sender);
+        client.restore_resync_sessions(HashSet::from([session]));
+        client.take_resync_sessions();
+        client.finish_snapshot(
+            session,
+            Some(launcher_protocol::model::RuntimeEventCursor {
+                runtime_id: runtime,
+                epoch,
+                sequence: 42,
+            }),
+        );
+        // A second disconnect can happen before the next provider frame.
+        let resume = client.last_sequences();
+        assert_eq!(resume.len(), 1);
+        assert_eq!(resume[0].sequence, 42);
     }
 
     #[test]

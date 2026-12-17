@@ -355,14 +355,15 @@ pub(super) fn record(
 }
 
 impl StateStore {
+    fn with_storage<T>(&self, run: impl FnOnce(&mut Storage) -> io::Result<T>) -> io::Result<T> {
+        let mut guard = self.storage.lock();
+        run(guard
+            .as_mut()
+            .ok_or_else(|| io::Error::other("task database unavailable"))?)
+    }
+
     fn with_db<T>(&self, read: impl FnOnce(&Connection) -> io::Result<T>) -> io::Result<T> {
-        let guard = self.storage.lock();
-        read(
-            &guard
-                .as_ref()
-                .ok_or_else(|| io::Error::other("task database unavailable"))?
-                .connection,
-        )
+        self.with_storage(|storage| read(&storage.connection))
     }
 
     pub(crate) fn session_head(&self, id: Uuid) -> io::Result<Head> {
@@ -447,7 +448,8 @@ impl StateStore {
         op: &Operation,
         safety_ref: Option<&str>,
     ) -> io::Result<()> {
-        self.with_db(|db| {
+        self.with_storage(|storage| {
+            let db = &storage.connection;
             // Legacy request adapters can allocate a fresh RPC ID when
             // retrying. A matching unresolved side effect is still ambiguous.
             let unresolved: bool = db
@@ -469,7 +471,11 @@ impl StateStore {
                 "pending",
                 safety_ref,
                 None,
-            )
+            )?;
+            // A failed cleanup of an earlier preflight rejection may have
+            // used this ID without ever recording an intent.
+            storage.failed_completions.remove(&op.id);
+            Ok(())
         })
     }
 
@@ -478,19 +484,48 @@ impl StateStore {
         op: &Operation,
         result: Option<&ResponsePayload>,
     ) -> io::Result<()> {
-        self.with_db(|db| {
-            let phase = match (result,op.turn_id) {
-                (None,_)=>"needsReview",
-                (Some(_),Some(_))=>"dispatched",
-                (Some(_),None)=>"completed",
+        self.with_storage(|storage| {
+            let db = &storage.connection;
+            let persist = || -> io::Result<()> {
+                let phase = match (result, op.turn_id) {
+                    (None, _) => "needsReview",
+                    (Some(_), Some(_)) => "dispatched",
+                    (Some(_), None) => "completed",
+                };
+                let result = result.map(serde_json::to_string).transpose().map_err(to_io_error)?;
+                db.execute(
+                    "UPDATE operations SET phase=?2,result=coalesce(?3,result),committed_revision=?4
+                     WHERE instance_id=(SELECT instance_id FROM session_authority_metadata WHERE singleton=1)
+                     AND operation_id=?1 AND request_digest=?5",
+                    params![op.id.to_string(),phase,result,head(db,op.session_id)?.revision,op.digest],
+                ).map_err(to_io_error)?;
+                Ok(())
             };
-            let result=result.map(serde_json::to_string).transpose().map_err(to_io_error)?;
-            db.execute(
-                "UPDATE operations SET phase=?2,result=coalesce(?3,result),committed_revision=?4
-                 WHERE instance_id=(SELECT instance_id FROM session_authority_metadata WHERE singleton=1)
-                 AND operation_id=?1 AND request_digest=?5",
-                params![op.id.to_string(),phase,result,head(db,op.session_id)?.revision,op.digest]).map_err(to_io_error)?;
-            Ok(())
+            persist().inspect_err(|_| {
+                storage.failed_completions.insert(op.id, op.digest.clone());
+            })
+        })
+    }
+
+    /// A transient storage failure can strand an intent in 'pending' after
+    /// the provider call returned. Only those calls may be reviewed without
+    /// a restart. Never change an in-flight request or a committed result.
+    fn with_review_db<T>(&self, run: impl FnOnce(&Connection) -> io::Result<T>) -> io::Result<T> {
+        self.with_storage(|storage| {
+            if !storage.failed_completions.is_empty() {
+                let tx = storage.connection.transaction().map_err(to_io_error)?;
+                for (id, digest) in &storage.failed_completions {
+                    tx.execute(
+                        "UPDATE operations SET phase='needsReview'
+                         WHERE instance_id=(SELECT instance_id FROM session_authority_metadata WHERE singleton=1)
+                         AND operation_id=?1 AND request_digest=?2 AND phase='pending'",
+                        params![id.to_string(), digest],
+                    ).map_err(to_io_error)?;
+                }
+                tx.commit().map_err(to_io_error)?;
+                storage.failed_completions.clear();
+            }
+            run(&storage.connection)
         })
     }
 
@@ -511,7 +546,7 @@ impl StateStore {
         &self,
         session: Uuid,
     ) -> io::Result<Vec<launcher_protocol::OperationReview>> {
-        self.with_db(|db| {
+        self.with_review_db(|db| {
             let mut statement = db
                 .prepare(
                     "SELECT session_id,operation_id,kind,phase,expected_revision FROM operations
@@ -550,7 +585,7 @@ impl StateStore {
         operation: Uuid,
         expected: u64,
     ) -> io::Result<()> {
-        self.with_db(|db| {
+        self.with_review_db(|db| {
             let tx=db.unchecked_transaction().map_err(to_io_error)?;
             let current=head(&tx,op.session_id)?.revision;
             if current!=expected {
@@ -573,9 +608,13 @@ impl StateStore {
 
     pub(crate) fn operation_blockers(&self) -> io::Result<(usize, usize)> {
         self.with_db(|db| {
+            // Older versions could unwind a draft by removing its rows
+            // without resetting the legacy head. There is no queue left to
+            // drain in that case, and no session the user could cancel.
             db.query_row(
                 "SELECT (SELECT COUNT(*) FROM operations WHERE phase IN ('pending','needsReview')),
-            (SELECT coalesce(sum(queue_length),0) FROM session_heads WHERE queue_length>0)",
+            (SELECT coalesce(sum(queue_length),0) FROM session_heads h WHERE queue_length>0
+             AND (write_mode!='legacy' OR EXISTS(SELECT 1 FROM sessions s WHERE s.id=h.session_id)))",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )

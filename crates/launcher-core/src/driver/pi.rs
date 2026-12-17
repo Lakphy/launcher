@@ -306,6 +306,7 @@ impl PiDriver {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let (output, exit) = super::output::Exit::channel()?;
         let mut child = crate::command_env::spawn(command)
             .with_context(|| format!("failed to start `{} --mode rpc`", binary.display()))?;
         let stdin = child
@@ -320,6 +321,8 @@ impl PiDriver {
             .stderr
             .take()
             .ok_or_else(|| anyhow!("{} stderr unavailable", flavor.display_name()))?;
+        let stdout = output.watch(stdout);
+        let stderr = output.watch(stderr);
 
         let (commands, command_rx) = unbounded();
         let pending = Arc::new(Mutex::new(HashMap::new()));
@@ -845,6 +848,7 @@ impl PiDriver {
             .name("launcher-pi-process".into())
             .spawn(move || {
                 let status = child.wait();
+                drop(exit);
                 let _ = reader_thread.join();
                 let _ = stderr_thread.join();
                 match status {
@@ -1444,6 +1448,7 @@ fn clone_ohmypi_session(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    let (output, exit) = super::output::Exit::channel().map_err(|e| e.to_string())?;
     let mut child = crate::command_env::spawn(command)
         .map_err(|error| format!("could not start Oh My Pi to copy the session: {error}"))?;
     let result = (|| {
@@ -1455,6 +1460,7 @@ fn clone_ohmypi_session(
             .stdout
             .take()
             .ok_or_else(|| "Oh My Pi stdout unavailable".to_owned())?;
+        let stdout = output.watch(stdout);
         let (tx, rx) = bounded(1);
         thread::Builder::new()
             .name("launcher-ohmypi-clone".into())
@@ -1494,6 +1500,7 @@ fn clone_ohmypi_session(
     })();
     let _ = child.kill();
     let _ = child.wait();
+    drop(exit);
     result
 }
 

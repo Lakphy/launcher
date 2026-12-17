@@ -127,6 +127,7 @@ impl AmpDriver {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let (output, exit) = super::output::Exit::channel()?;
         let mut child = crate::command_env::spawn(command)
             .context("failed to start `amp` in streaming-input mode")?;
         let stdin = child
@@ -141,6 +142,8 @@ impl AmpDriver {
             .stderr
             .take()
             .ok_or_else(|| anyhow!("Amp stderr unavailable"))?;
+        let stdout = output.watch(stdout);
+        let stderr = output.watch(stderr);
         let active_pid = Arc::new(AtomicU32::new(child.id()));
 
         if let Some(thread_id) = thread_id.clone() {
@@ -322,6 +325,7 @@ impl AmpDriver {
             .spawn(move || {
                 let status = child.wait();
                 process_pid.store(0, Ordering::Relaxed);
+                drop(exit);
                 let _ = reader_thread.join();
                 let _ = stderr_thread.join();
                 if let Ok(status) = status

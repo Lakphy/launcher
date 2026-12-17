@@ -702,6 +702,132 @@ describe("LauncherClient connection failures", () => {
 });
 
 describe("management and replay recovery", () => {
+  test("a disconnected reply is reconciled without sending the answer again", async () => {
+    const sockets: FakeSocket[] = [];
+    const statuses: string[] = [];
+    const client = new LauncherClient({
+      address: "localhost", token: "test",
+      webSocketFactory: () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      onRecoveredSession: (snapshot) => statuses.push(snapshot.status),
+    });
+    const first = await connect(client, sockets);
+    client.subscribe("s", "r", () => {}, () => {});
+    const answer = client.request({ type: "respond", requestId: "p", optionId: "once" }, "s", "r");
+    first.emitClose();
+    await expect(answer).rejects.toThrow();
+    const next = await connect(client, sockets);
+    const respond = async (payload: unknown) => {
+      const requestId = JSON.parse(next.sent.at(-1)!).requestId;
+      next.receive({ type: "response", requestId, outcome: { status: "ok", payload } });
+      await Promise.resolve();
+    };
+    await respond({ type: "session", session: {
+      id: "s", status: "waiting", turns: [{ status: "running" }],
+      runtime_event_cursor: { runtime_id: "r", epoch: "e", sequence: 1 },
+    } });
+    await respond({ type: "sessionRuntime", runtimeId: "r", supportsSteer: true, pendingChallenges: [] });
+    expect(statuses).toEqual(["working"]);
+    expect(next.sent.slice(1).map((wire) => JSON.parse(wire).command.type)).toEqual(["hydrateSession", "attachSession"]);
+    client.disconnect();
+  });
+
+  test("restores outstanding prompts before releasing live events across a replay gap", async () => {
+    const sockets: FakeSocket[] = [];
+    const delivered: string[] = [];
+    const client = new LauncherClient({
+      address: "localhost", token: "test",
+      webSocketFactory: () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      onRecoveredSession: (snapshot) => delivered.push(`snapshot:${snapshot.runtime_event_cursor!.sequence}`),
+    });
+    const socket = await connect(client, sockets);
+    const wire = { sessionId: "s", runtimeId: "r", epoch: "e" };
+    const prompt = { ...wire, sequence: 9, event: { kind: "permission", payload: { requestId: "p" } } };
+    const session = {
+      id: "s", status: "waiting", turns: [{ status: "running" }],
+      runtime_event_cursor: { runtime_id: "r", epoch: "e", sequence: 10 },
+    };
+    const response = async (payload: unknown, requestId = JSON.parse(socket.sent.at(-1)!).requestId) => {
+      socket.receive({ type: "response", requestId, outcome: { status: "ok", payload } });
+      await Promise.resolve();
+    };
+    const runtime = { type: "sessionRuntime", runtimeId: "r", supportsSteer: true, pendingChallenges: [prompt] };
+    const gap = async () => {
+      client.reconcileSession("s");
+      await response({ type: "session", session });
+      expect(JSON.parse(socket.sent.at(-1)!)).toMatchObject({ sessionId: "s", command: { type: "attachSession" } });
+    };
+    const unsubscribe = client.subscribe("s", "r",
+      (event) => delivered.push(`live:${event.sequence}`),
+      (snapshot, attached) => delivered.push(attached.runtimeId !== "r"
+        ? `replaced:${attached.runtimeId}`
+        : `restored:${snapshot.status}:${attached.pendingChallenges?.[0]?.sequence ?? "none"}`));
+    await gap();
+    socket.receive({ type: "event", ...prompt });
+    socket.receive({ type: "event", ...wire, sequence: 11, event: { kind: "textDelta", payload: "x" } });
+    expect(delivered).toEqual([]);
+    await response(runtime);
+    expect(delivered).toEqual(["snapshot:10", "restored:waiting:9", "live:11"]);
+
+    // Acknowledging a prompt updates the daemon's status without advancing
+    // its event cursor. Don't pair a pre-ack waiting snapshot with empty controls.
+    delivered.length = 0;
+    client.reconcileSession("s");
+    const snapshotId = JSON.parse(socket.sent.at(-1)!).requestId;
+    const ack = client.request({ type: "respond", requestId: "p", optionId: "once" }, "s", "r");
+    const answerId = JSON.parse(socket.sent.at(-1)!).requestId;
+    await response({ type: "session", session }, snapshotId);
+    await response({ type: "ack" }, answerId);
+    await ack;
+    await response({ ...runtime, pendingChallenges: [] });
+    expect(delivered).toEqual([]);
+    expect(JSON.parse(socket.sent.at(-1)!).command.type).toBe("hydrateSession");
+    await response({ type: "session", session: { ...session, status: "working" } });
+    await response({ ...runtime, pendingChallenges: [] });
+    expect(delivered).toEqual(["snapshot:10", "restored:working:none"]);
+
+    delivered.length = 0;
+    await gap();
+    client.reconcileSession("s");
+    await response(runtime);
+    expect(delivered).toEqual([]);
+    await response({ type: "session", session });
+    await response({ ...runtime, runtimeId: "replacement" });
+    expect(JSON.parse(socket.sent.at(-1)!).command.type).toBe("hydrateSession");
+    expect(delivered).toEqual([]);
+    await response({ type: "session", session: { ...session, runtime_event_cursor: {
+      runtime_id: "replacement", epoch: "e", sequence: 2,
+    } } });
+    await response({ ...runtime, runtimeId: "replacement", pendingChallenges: [] });
+    expect(delivered).toEqual(["snapshot:2", "replaced:replacement"]);
+    delivered.length = 0;
+    await gap();
+    await response({ ...runtime, pendingChallenges: undefined }); // Legacy daemon.
+    expect(delivered).toEqual(["snapshot:10", "restored:waiting:none"]);
+    delivered.length = 0;
+    client.reconcileSession("s");
+    socket.receive({ type: "event", ...wire, sequence: 11, event: { kind: "processExited", payload: null } });
+    await response({ type: "session", session: {
+      ...session, turns: [], status: "idle", runtime_event_cursor: { ...session.runtime_event_cursor, sequence: 11 },
+    } });
+    await response({ ...runtime, runtimeId: null, pendingChallenges: undefined });
+    expect(delivered).toEqual(["snapshot:11", "replaced:null"]);
+    expect(client.replayCursors()).toEqual([]);
+    delivered.length = 0;
+    await gap();
+    unsubscribe();
+    await response(runtime);
+    expect(delivered).toEqual(["snapshot:10"]);
+    client.disconnect();
+  });
+
   test("waits for the authoritative snapshot before applying newer live deltas", async () => {
     const sockets: FakeSocket[] = [];
     const delivered: number[] = [];

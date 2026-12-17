@@ -13,10 +13,20 @@ import {
   groupSessions,
   relativeSessionTime,
   sessionDateGroup,
+  sessionHasStarted,
   stabilizeTranscriptRows,
 } from './session-presentation';
 
 describe('mobile session presentation', () => {
+  test('keeps stored sessions before and after loading a queued-only task', () => {
+    const empty = session({ messages: [], turns: [], last_reply_at: null });
+    expect(sessionHasStarted(empty)).toBe(false);
+    expect(sessionHasStarted({ ...empty, detail_loaded: false })).toBe(true);
+    expect(sessionHasStarted({
+      ...empty, queued_messages: [{ id: 'q', content: 'next', created_at: 1 }],
+    })).toBe(true);
+  });
+
   test('uses provider title for untouched tasks', () => {
     expect(displaySessionTitle(session({ title: 'New task', auto_title: 'Fix login' }))).toBe(
       'Fix login',

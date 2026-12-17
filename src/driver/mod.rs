@@ -21,7 +21,7 @@ pub(crate) fn start_remote(
     provider: ProviderKind,
     options: DriverStartOptions,
     events: DriverEventSender,
-) -> anyhow::Result<DriverHandle> {
+) -> anyhow::Result<(uuid::Uuid, DriverHandle)> {
     let client = daemon.client();
     let runtime_id = uuid::Uuid::new_v4();
     let command = launcher_client::Command::Start {
@@ -47,7 +47,7 @@ pub(crate) fn start_remote(
         Ok(_) => anyhow::bail!("launcher-daemon returned an invalid start response"),
         Err(error) => return Err(error),
     };
-    connect_remote(
+    let handle = connect_remote(
         daemon,
         client,
         session_id,
@@ -55,7 +55,8 @@ pub(crate) fn start_remote(
         supports_steer,
         None,
         events,
-    )
+    )?;
+    Ok((runtime_id, handle))
 }
 
 pub(crate) fn attach_remote(
@@ -88,6 +89,7 @@ fn connect_remote(
     events: DriverEventSender,
 ) -> anyhow::Result<DriverHandle> {
     let client_updates = daemon.subscribe_clients();
+    let forwarding_daemon = daemon.clone();
     let active_client = Arc::new(Mutex::new(initial_client.clone()));
     let forwarding_client = active_client.clone();
     let closed = Arc::new(AtomicBool::new(false));
@@ -173,30 +175,35 @@ fn connect_remote(
                     Ok(launcher_client::ResponsePayload::SessionRuntime {
                         runtime_id: Some(attached_runtime_id),
                         ..
-                    }) if attached_runtime_id == runtime_id => {
-                        *forwarding_client.lock() = replacement.clone();
-                        client = replacement;
-                        remote_events = client.subscribe(session_id, runtime_id);
-                    }
+                    }) if attached_runtime_id == runtime_id => {}
                     Ok(launcher_client::ResponsePayload::SessionRuntime { .. }) => {
                         let _ = forwarding_events.send(DriverEvent::ProcessExited);
                         break;
                     }
-                    Ok(_) => {
-                        let _ = forwarding_events.send(DriverEvent::Error(
-                            "launcher-daemon returned an invalid runtime attachment response"
-                                .into(),
-                        ));
-                        break;
-                    }
-                    Err(_) => {
+                    Err(_) if replacement.is_disconnected() => {
                         // This replacement also disappeared. Its client
                         // channel will be followed by another supervisor
                         // publication; keep the task live until one can answer
                         // authoritatively.
                         client = replacement;
+                        continue;
+                    }
+                    unexpected => {
+                        // A protocol error or a full queue need not close the
+                        // socket. Waiting for another replacement would strand
+                        // this task. Keep its exact generation's event route
+                        // and request reconciliation without ending the turn.
+                        let reason = unexpected.err().map_or_else(
+                            || "invalid runtime attachment response".into(),
+                            |error| error.to_string(),
+                        );
+                        forwarding_daemon
+                            .report_command_error(session_id, format!("attachSession: {reason}"));
                     }
                 }
+                *forwarding_client.lock() = replacement.clone();
+                client = replacement;
+                remote_events = client.subscribe(session_id, runtime_id);
             }
         });
     if let Err(error) = spawn {

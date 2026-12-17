@@ -9,6 +9,7 @@ mod computer_use;
 mod deepseek;
 mod opencode;
 mod opencode_computer_use;
+pub(crate) mod output;
 mod pi;
 mod support;
 mod title_refresh;

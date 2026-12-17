@@ -44,7 +44,7 @@ import {
   type LocalAttachmentFile,
 } from '@/lib/attachments';
 import { useDaemon } from '@/lib/daemon-context';
-import { sessionBusy, sessionCwd } from '@/lib/mobile-runtime';
+import { requestPanelKey, sessionBusy, sessionCwd } from '@/lib/mobile-runtime';
 import { composerProviderPrompt } from '@/lib/composer-completion';
 import { modelHasConfigurableTraits } from '@/lib/model-traits';
 import { useRuntime } from '@/lib/runtime-context';
@@ -418,12 +418,14 @@ export function MobileComposer({
     <View style={[styles.shell, { paddingBottom: Math.max(insets.bottom, 10) }]}>
       {permission && !userInput && (
         <PermissionPanel
+          key={requestPanelKey(session.id, permission.requestId)}
           permission={permission}
           onRespond={(optionId) => runtime.respond(session.id, permission.requestId, optionId)}
         />
       )}
       {userInput && (
         <UserInputPanel
+          key={requestPanelKey(session.id, userInput.requestId)}
           input={userInput}
           onSubmit={(answers) => runtime.respondUserInput(session.id, userInput.requestId, answers)}
         />
@@ -697,14 +699,6 @@ function UserInputPanel({
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    setIndex(0);
-    setSelections({});
-    setCustomAnswers({});
-    setSubmitting(false);
-    setError(null);
-  }, [input.requestId]);
 
   const question = input.questions[index];
   if (!question) return null;

@@ -676,12 +676,20 @@ struct DriverStartRequest {
 /// A provider process that has started off-thread but is not installed into
 /// Launcher's runtime map yet. Its event receiver safely buffers early events.
 struct PreparedDriver {
+    runtime_id: Uuid,
     handle: DriverHandle,
     events: Receiver<DriverEvent>,
 }
 
+struct RuntimeSnapshot {
+    runtime_id: Uuid,
+    // Older daemons omit the field. An explicit empty list clears controls.
+    challenges: Option<Vec<DriverEvent>>,
+}
+
 struct RemoteTaskStateSnapshot {
     resync: HashSet<Uuid>,
+    runtimes: HashMap<Uuid, RuntimeSnapshot>,
     source: Option<launcher_client::DaemonClient>,
     drafts: Option<ComposerDrafts>,
     started: Instant,
@@ -980,6 +988,9 @@ struct NavigationRailVisualState {
 }
 
 struct SessionRuntime {
+    runtime_id: Uuid,
+    /// A snapshot begun before installation or a reply must be retaken.
+    controls_changed_at: Instant,
     driver: DriverHandle,
     /// Invalidates stale ApplyOptions responses when settings change again or
     /// this runtime is replaced while the RPC is in flight.

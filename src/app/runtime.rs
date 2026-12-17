@@ -27,14 +27,18 @@ fn workspace_has_ref(
 fn start_driver(mut request: DriverStartRequest, cwd: PathBuf) -> anyhow::Result<PreparedDriver> {
     request.options.cwd = cwd;
     let (event_tx, events) = driver::event_channel(request.event_wake);
-    let handle = driver::start_remote(
+    let (runtime_id, handle) = driver::start_remote(
         request.daemon,
         request.session_id,
         request.provider,
         request.options,
         event_tx,
     )?;
-    Ok(PreparedDriver { handle, events })
+    Ok(PreparedDriver {
+        runtime_id,
+        handle,
+        events,
+    })
 }
 
 fn attach_driver(
@@ -42,7 +46,8 @@ fn attach_driver(
     session_id: Uuid,
     event_wake: smol::channel::Sender<()>,
 ) -> anyhow::Result<Option<(AgentSession, PreparedDriver)>> {
-    let Some(session) = launcher_client::persistence::hydrate_session(&daemon, session_id)? else {
+    let Some(mut session) = launcher_client::persistence::hydrate_session(&daemon, session_id)?
+    else {
         return Ok(None);
     };
     let client = daemon.client();
@@ -54,6 +59,7 @@ fn attach_driver(
     let launcher_client::ResponsePayload::SessionRuntime {
         runtime_id,
         supports_steer,
+        pending_challenges,
     } = response
     else {
         anyhow::bail!("launcher-daemon returned an invalid runtime attachment response");
@@ -62,6 +68,9 @@ fn attach_driver(
         return Ok(None);
     };
     let (event_tx, events) = driver::event_channel(event_wake);
+    for challenge in restored_challenges(&mut session, runtime_id, pending_challenges) {
+        let _ = event_tx.send(challenge);
+    }
     let handle = driver::attach_remote(
         daemon,
         client,
@@ -71,7 +80,104 @@ fn attach_driver(
         session.runtime_event_cursor,
         event_tx,
     )?;
-    Ok(Some((session, PreparedDriver { handle, events })))
+    Ok(Some((
+        session,
+        PreparedDriver {
+            runtime_id,
+            handle,
+            events,
+        },
+    )))
+}
+
+// Replay handles events newer than the snapshot. Restore only controls that
+// would otherwise be skipped, without advancing the transcript cursor.
+fn restored_challenges(
+    session: &mut AgentSession,
+    runtime_id: Uuid,
+    pending: Option<Vec<launcher_client::SequencedEvent>>,
+) -> Vec<DriverEvent> {
+    if session.active_turn_id().is_none() {
+        return vec![];
+    }
+    let Some(cursor) = session.runtime_event_cursor else {
+        return vec![];
+    };
+    // Respond and AttachSession are serialized. Hydration can run ahead
+    // of both on another worker. Only a matching runtime with an explicit
+    // empty set can confirm that the waiting snapshot is already obsolete.
+    if cursor.runtime_id == runtime_id
+        && session.status == SessionStatus::Waiting
+        && pending.as_ref().is_some_and(Vec::is_empty)
+    {
+        session.status = SessionStatus::Working;
+    }
+    // Only the latest control of each kind is visible. The daemon presents
+    // the previous one again when the user answers the current request.
+    let mut permission = false;
+    let mut input = false;
+    let mut controls: Vec<_> = pending
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter(|frame| {
+            frame.session_id == session.id
+                && frame.runtime_id == runtime_id
+                && frame.runtime_id == cursor.runtime_id
+                && frame.epoch == cursor.epoch
+                && frame.sequence <= cursor.sequence
+                && match frame.event.kind.as_str() {
+                    "permission" => !std::mem::replace(&mut permission, true),
+                    "userInputRequested" => !std::mem::replace(&mut input, true),
+                    _ => false,
+                }
+        })
+        .filter_map(|frame| launcher_client::event_from_wire(frame.event).ok())
+        .collect();
+    controls.reverse();
+    controls
+}
+
+// Replace controls synchronously with their snapshot. Putting a historical
+// request back on the event queue would let it outlive a newer snapshot.
+// Return whether the selected session's input editor needs to be cleared.
+fn reconcile_challenges(
+    permission: &mut Option<PendingPermission>,
+    input: &mut Option<PendingUserInput>,
+    controls: Vec<DriverEvent>,
+) -> bool {
+    *permission = None;
+    let previous = input.take();
+    for control in controls {
+        match control {
+            DriverEvent::Permission {
+                request_id,
+                title,
+                detail,
+                options,
+            } => {
+                *permission = Some(PendingPermission {
+                    request_id,
+                    title,
+                    detail,
+                    options,
+                });
+            }
+            DriverEvent::UserInputRequested {
+                request_id,
+                questions,
+            } if !questions.is_empty() => {
+                *input = Some(PendingUserInput::new(request_id, questions));
+            }
+            _ => {}
+        }
+    }
+    if previous.as_ref().map(|p| &p.request_id) == input.as_ref().map(|p| &p.request_id) {
+        *input = previous;
+        false
+    } else {
+        true
+    }
 }
 
 // A reconnect can read a completed turn while Git is still working.
@@ -145,6 +251,7 @@ fn load_remote_task_state(
     };
     launcher_client::projectless::set_workspace_root(projectless_root);
     let resync = client.take_resync_sessions();
+    let mut runtimes = HashMap::new();
     for session in &mut sessions {
         session.detail_loaded = false;
         if resync.contains(&session.id) {
@@ -159,6 +266,34 @@ fn load_remote_task_state(
                 Ok(launcher_client::ResponsePayload::Session {
                     session: Some(mut full),
                 }) => {
+                    // A replay gap also affects runtimes already installed on
+                    // this client. Recover controls before releasing live events.
+                    if full.active_turn_id().is_some() {
+                        match client.request(
+                            session.id,
+                            Uuid::nil(),
+                            launcher_client::Command::AttachSession,
+                        ) {
+                            Ok(launcher_client::ResponsePayload::SessionRuntime {
+                                runtime_id: Some(runtime_id),
+                                pending_challenges,
+                                ..
+                            }) => {
+                                let challenges = pending_challenges.map(|pending| {
+                                    restored_challenges(&mut full, runtime_id, Some(pending))
+                                });
+                                runtimes.insert(
+                                    session.id,
+                                    RuntimeSnapshot {
+                                        runtime_id,
+                                        challenges,
+                                    },
+                                );
+                            }
+                            Err(_) => continue, // leave unhydrated for retry_snapshots
+                            _ => {}
+                        }
+                    }
                     full.detail_loaded = true;
                     *session = full;
                 }
@@ -168,6 +303,7 @@ fn load_remote_task_state(
     }
     Ok(RemoteTaskStateSnapshot {
         resync,
+        runtimes,
         source: Some(client.clone()),
         drafts: None,
         started,
@@ -1398,12 +1534,39 @@ impl Launcher {
         {
             self.composer_drafts = drafts;
         }
-        let protected =
+        let mut protected =
             self.store
                 .protect_catalog(&self.state, snapshot.started, snapshot.reconnected);
+        // A reply may have been enqueued after AttachSession read its
+        // controls. Don't resurrect that request, even when another request
+        // is still open and the session status didn't change.
+        protected.extend(
+            snapshot
+                .resync
+                .iter()
+                .filter(|id| {
+                    self.runtimes
+                        .get(id)
+                        .is_some_and(|r| r.controls_changed_at >= snapshot.started)
+                })
+                .copied(),
+        );
+        // Another device can answer a question while we're disconnected.
+        // The final answer has no replay frame, so a contiguous replay alone
+        // cannot retire the old control. Only re-read tasks still showing one.
+        let mut recheck = HashSet::new();
+        if snapshot.reconnected {
+            for (&id, runtime) in &self.runtimes {
+                if (runtime.pending_permission.is_some() || runtime.pending_user_input.is_some())
+                    && !snapshot.resync.contains(&id)
+                {
+                    recheck.insert(id);
+                }
+            }
+        }
         // Hold new live events until this projection is installed. If an
         // earlier local save is still pending, retake the snapshot after ACK.
-        if !snapshot.resync.is_empty()
+        if (!snapshot.resync.is_empty() || !recheck.is_empty())
             && let Some(client) = snapshot.source.clone()
         {
             let mut retry = HashSet::new();
@@ -1421,6 +1584,9 @@ impl Launcher {
                     .spawn(async move {
                         for (id, cursor) in ready {
                             client.finish_snapshot(id, cursor);
+                        }
+                        if !recheck.is_empty() {
+                            client.retry_snapshots(recheck);
                         }
                         if !retry.is_empty() {
                             smol::Timer::after(Duration::from_secs(1)).await;
@@ -1453,7 +1619,33 @@ impl Launcher {
                 }
                 *local = full.clone();
                 selected_refreshed |= self.state.selected_session == Some(full.id);
-                if self.runtimes.contains_key(&full.id) {
+                let attached = snapshot.runtimes.remove(&full.id);
+                if let Some(runtime) = self.runtimes.get_mut(&full.id) {
+                    if attached
+                        .as_ref()
+                        .is_some_and(|a| a.runtime_id != runtime.runtime_id)
+                    {
+                        // Only detach this route. The replacement process
+                        // belongs to the server and is attached below.
+                        self.runtimes.remove(&full.id);
+                        continue;
+                    }
+                    let controls = if full.active_turn_id().is_none() {
+                        Some(Vec::new())
+                    } else {
+                        attached.and_then(|a| a.challenges)
+                    };
+                    if let Some(controls) = controls
+                        && reconcile_challenges(
+                            &mut runtime.pending_permission,
+                            &mut runtime.pending_user_input,
+                            controls,
+                        )
+                        && self.state.selected_session == Some(full.id)
+                    {
+                        self.user_input_answer
+                            .update(cx, |input, cx| input.clear(cx));
+                    }
                     self.refresh_recovered_checkpoint(full.id, cx);
                 }
             }
@@ -1572,7 +1764,19 @@ impl Launcher {
         cx.spawn(async move |launcher, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { attach_driver(daemon, session_id, event_wake) })
+                .spawn(async move {
+                    // Either read can be refused during a burst of attachments.
+                    // There may be no new event to wake an unanswered session.
+                    // A refusal never counts as evidence of an orphan.
+                    for delay in [250, 1000, 2000] {
+                        let result = attach_driver(daemon.clone(), session_id, event_wake.clone());
+                        if !matches!(&result, Err(error) if error.to_string() == launcher_protocol::REQUEST_QUEUE_FULL) {
+                            return result;
+                        }
+                        smol::Timer::after(Duration::from_millis(delay)).await;
+                    }
+                    attach_driver(daemon, session_id, event_wake)
+                })
                 .await;
             let _ = launcher.update(cx, move |launcher, cx| {
                 launcher.finish_runtime_attachment(session_id, started, result, cx);
@@ -3917,6 +4121,8 @@ impl Launcher {
         self.runtimes.insert(
             session_id,
             SessionRuntime {
+                runtime_id: prepared.runtime_id,
+                controls_changed_at: Instant::now(),
                 driver: prepared.handle,
                 options_generation: 0,
                 events: prepared.events,
@@ -5022,6 +5228,95 @@ mod save_catalog_tests {
     use super::*;
 
     #[test]
+    fn attachment_recovers_covered_approvals_without_replaying_text_or_newer_events() {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        session.begin_turn("request");
+        let runtime_id = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        session.runtime_event_cursor = Some(crate::model::RuntimeEventCursor {
+            runtime_id,
+            epoch,
+            sequence: 5,
+        });
+        let approval = launcher_client::SequencedEvent {
+            session_id: session.id,
+            runtime_id,
+            epoch,
+            sequence: 4,
+            event: launcher_client::WireDriverEvent::new(
+                "permission",
+                serde_json::json!({
+                    "requestId": "pending", "title": "Allow?", "detail": "test", "options": []
+                }),
+            ),
+        };
+        let mut text = approval.clone();
+        text.event = launcher_client::WireDriverEvent::new("textDelta", "already saved".into());
+        let mut newer = approval.clone();
+        newer.sequence = 6;
+        let mut old = approval.clone();
+        old.epoch = Uuid::new_v4();
+        let controls = restored_challenges(
+            &mut session,
+            runtime_id,
+            Some(vec![text, old, approval.clone(), newer]),
+        );
+        assert!(
+            matches!(controls.as_slice(), [DriverEvent::Permission { request_id, .. }] if request_id == "pending")
+        );
+        assert_eq!(session.runtime_event_cursor.unwrap().sequence, 5);
+        session.status = SessionStatus::Waiting;
+        restored_challenges(&mut session, runtime_id, None);
+        assert_eq!(session.status, SessionStatus::Waiting);
+        restored_challenges(&mut session, Uuid::new_v4(), Some(vec![]));
+        assert_eq!(session.status, SessionStatus::Waiting);
+        restored_challenges(&mut session, runtime_id, Some(vec![]));
+        assert_eq!(session.status, SessionStatus::Working);
+        session.finish_active_turn(TurnStatus::Completed);
+        assert!(restored_challenges(&mut session, runtime_id, Some(vec![approval])).is_empty());
+    }
+
+    #[test]
+    fn repeated_snapshots_preserve_typed_answers_only_for_the_same_pending_request() {
+        let mut permission = None;
+        let mut input = None;
+        let question = |id: &str| DriverEvent::UserInputRequested {
+            request_id: id.into(),
+            questions: vec![UserInputQuestion {
+                id: "q".into(),
+                header: "Which one?".into(),
+                question: "Choose a file".into(),
+                options: vec![],
+                multi_select: false,
+            }],
+        };
+        assert!(reconcile_challenges(
+            &mut permission,
+            &mut input,
+            vec![question("a")]
+        ));
+        input
+            .as_mut()
+            .unwrap()
+            .custom_answers
+            .insert("q".into(), "draft".into());
+        assert!(!reconcile_challenges(
+            &mut permission,
+            &mut input,
+            vec![question("a")]
+        ));
+        assert_eq!(input.as_ref().unwrap().custom_answers["q"], "draft");
+        assert!(reconcile_challenges(
+            &mut permission,
+            &mut input,
+            vec![question("b")]
+        ));
+        assert!(input.as_ref().unwrap().custom_answers.is_empty());
+        assert!(reconcile_challenges(&mut permission, &mut input, vec![]));
+        assert!(input.is_none());
+    }
+
+    #[test]
     fn late_checkpoint_preserves_the_next_turn_and_its_pending_approval() {
         let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
         let first = session.begin_turn("before reconnect");
@@ -5088,6 +5383,7 @@ mod save_catalog_tests {
         let protected = HashSet::from([existing, created, deleted.id]);
         let mut snapshot = RemoteTaskStateSnapshot {
             resync: HashSet::new(),
+            runtimes: HashMap::new(),
             source: None,
             drafts: None,
             started: Instant::now(),

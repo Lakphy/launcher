@@ -7,6 +7,7 @@ import {
   createSession,
   createResumedSession,
   queueSubmission,
+  requestPanelKey,
   runtimeEventAlreadyApplied,
   sessionBusy,
   sessionCwd,
@@ -15,6 +16,13 @@ import {
 } from './mobile-runtime';
 
 describe('mobile runtime projection', () => {
+  test('a replacement approval or question gets independent button and form state', () => {
+    const key = requestPanelKey('session', 'p2');
+    expect(requestPanelKey('session', 'p2')).toBe(key);
+    expect(requestPanelKey('session', 'p1')).not.toBe(key);
+    expect(requestPanelKey('other', 'p2')).not.toBe(key);
+  });
+
   test('drains a queued message under its original id in the same snapshot', () => {
     let id = 0;
     const clock = { nowSeconds: () => 42, randomUUID: () => String(++id) };
@@ -116,6 +124,7 @@ describe('mobile runtime projection', () => {
       event: { kind: 'textDelta', payload: 'duplicate' },
     } satisfies SequencedEvent;
     expect(shouldApplyRuntimeEvent(current, permission)).toBe(true);
+    expect(shouldApplyRuntimeEvent(current, permission, false)).toBe(false);
     expect(shouldApplyRuntimeEvent(current, text)).toBe(false);
     expect(shouldApplyRuntimeEvent({ ...current, status: 'working' }, permission)).toBe(false);
   });

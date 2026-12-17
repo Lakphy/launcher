@@ -23,6 +23,7 @@ use crate::usage_history::{UsageHistory, UsageWindow};
 use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 
 pub const PROTOCOL_VERSION: u32 = 9;
+pub const REQUEST_QUEUE_FULL: &str = "daemon request queue is full; retry later";
 pub const MAX_HANDSHAKE_MESSAGE_BYTES: usize = 64 * 1024;
 /// A full 256-cursor page (including u64::MAX sequences) fits below 64 KiB.
 /// Pages share the handshake limit and are only accepted after authentication.
@@ -727,6 +728,11 @@ pub enum ResponsePayload {
     SessionRuntime {
         runtime_id: Option<Uuid>,
         supports_steer: bool,
+        /// These are live controls, not transcript rows. A hydrated cursor
+        /// can already cover their events while the provider is still waiting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pending_challenges: Option<Vec<SequencedEvent>>,
     },
     Started {
         supports_steer: bool,

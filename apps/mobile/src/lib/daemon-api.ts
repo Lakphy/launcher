@@ -14,6 +14,7 @@ import type {
   ReviewDiffData,
   ReviewDiffSource,
   ResponsePayload,
+  SequencedEvent,
   SlashCommand,
   LauncherClient,
   WorkingTreeEntry,
@@ -145,13 +146,13 @@ export function providerSessionKey(cursor: ProviderSessionSummary['cursor']): st
 export async function attachDaemonSession(
   client: LauncherClient,
   sessionId: string,
-): Promise<{ runtimeId: string; supportsSteer: boolean } | null> {
+): Promise<{ runtimeId: string; supportsSteer: boolean; pendingChallenges?: SequencedEvent[] } | null> {
   const response = expectResponse(
     await client.request({ type: 'attachSession' }, sessionId),
     'sessionRuntime',
   );
   return response.runtimeId
-    ? { runtimeId: response.runtimeId, supportsSteer: response.supportsSteer }
+    ? { runtimeId: response.runtimeId, supportsSteer: response.supportsSteer, pendingChallenges: response.pendingChallenges }
     : null;
 }
 

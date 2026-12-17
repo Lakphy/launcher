@@ -712,6 +712,79 @@ fn crashed_submission_is_interrupted_and_requires_explicit_review_without_redeli
 }
 
 #[test]
+fn failed_external_completion_can_be_reviewed_without_restarting_or_repeating_work() {
+    let tmp = Scratch::new();
+    let store = tmp.store();
+    let mut state = tmp.state();
+    store.save(&mut state).unwrap();
+    let id = state.sessions[0].id;
+    let revision = store.session_head(id).unwrap().revision;
+    let start = |turn_count| {
+        let op = journal::Operation::new(
+            Uuid::new_v4(),
+            id,
+            &Command::RewindSessionToMessage {
+                turn_count,
+                expected_tail_id: None,
+            },
+        )
+        .unwrap();
+        store.begin_external(&op, None).unwrap();
+        op
+    };
+    let failed = start(1);
+    let running = start(2);
+    let completed = start(3);
+    store
+        .finish_external(&completed, Some(&ResponsePayload::Ack))
+        .unwrap();
+    let db = Connection::open(store.path()).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_finish BEFORE UPDATE ON operations BEGIN SELECT RAISE(ABORT,'injected completion failure'); END;").unwrap();
+    for op in [&failed, &completed] {
+        let error = store
+            .finish_external(op, Some(&ResponsePayload::Ack))
+            .unwrap_err();
+        assert!(error.to_string().contains("injected completion failure"));
+    }
+    assert!(store.replay_operation(&failed).is_err());
+    let _ = store.review_operations(id);
+    db.execute_batch("DROP TRIGGER fail_finish").unwrap();
+    let review = store.review_operations(id).unwrap();
+    let phase = |op: &journal::Operation| {
+        review
+            .iter()
+            .find(|r| r.operation_id == op.id)
+            .map(|r| r.phase.as_str())
+    };
+    assert_eq!(phase(&failed), Some("needsReview"));
+    assert_eq!(phase(&running), Some("pending"));
+    assert_eq!(phase(&completed), None);
+    assert!(matches!(
+        store.replay_operation(&completed).unwrap(),
+        Some(ResponsePayload::Ack)
+    ));
+    let resolve = |operation_id| {
+        let op = journal::Operation::new(
+            Uuid::new_v4(),
+            id,
+            &Command::ResolveOperation {
+                operation_id,
+                expected_revision: revision,
+            },
+        )
+        .unwrap();
+        store.resolve_operation(&op, operation_id, revision)
+    };
+    assert!(resolve(running.id).is_err());
+    resolve(failed.id).unwrap();
+    assert!(store.replay_operation(&failed).is_err());
+    store
+        .finish_external(&running, Some(&ResponsePayload::Ack))
+        .unwrap();
+    assert_eq!(store.operation_blockers().unwrap(), (0, 0));
+}
+
+#[test]
 fn failed_event_write_does_not_advance_projection_operation_or_revision() {
     let tmp = Scratch::new();
     let store = tmp.store();
@@ -867,6 +940,124 @@ fn streaming_over_48_mib_keeps_old_message_allocations_and_rolls_back_on_failure
         state.sessions[0].messages.last().unwrap().content,
         "abbbbbbbbbb"
     );
+}
+
+#[test]
+fn first_turn_unwind_keeps_acknowledged_follow_ups_until_cancelled() {
+    use crate::model::{QueuedMessage, SessionStatus};
+    let tmp = Scratch::new();
+    let state = PersistedState::fresh(tmp.0.clone());
+    let mut session = state.sessions[0].clone();
+    let id = session.id;
+    let turn = session.begin_turn("still preparing");
+    session.status = SessionStatus::Connecting;
+    let follow_up = QueuedMessage::new("keep this queued");
+    session.queued_messages.push(follow_up.clone());
+    let save = |client: &DaemonClient, snapshot: &AgentSession| {
+        let reply = client
+            .request(
+                Uuid::nil(),
+                Uuid::nil(),
+                Command::SaveTaskState {
+                    projects: state.projects.clone(),
+                    live_session_ids: vec![],
+                    sessions: vec![snapshot.clone()],
+                    compact_ack: Some(true),
+                },
+            )
+            .unwrap();
+        assert!(matches!(reply, ResponsePayload::Ack));
+    };
+    with_clients(&tmp, |a, _| {
+        save(&a, &session);
+        // Preparation failed before any prompt reached the provider.
+        session.unwind_unstarted_turn(turn);
+        session.status = SessionStatus::Idle;
+        save(&a, &session);
+    });
+    with_clients(&tmp, |a, _| {
+        let ResponsePayload::Session {
+            session: Some(mut saved),
+        } = a
+            .request(id, Uuid::nil(), Command::HydrateSession { session_id: id })
+            .unwrap()
+        else {
+            panic!("acknowledged queue disappeared on restart")
+        };
+        assert!(saved.messages.is_empty() && saved.turns.is_empty());
+        assert_eq!(saved.queued_messages.len(), 1);
+        assert_eq!(saved.queued_messages[0].id, follow_up.id);
+        saved.queued_messages.clear();
+        save(&a, &saved);
+    });
+    let store = tmp.store();
+    assert!(store.load().unwrap().sessions.is_empty());
+    assert_eq!(store.operation_blockers().unwrap(), (0, 0));
+    assert!(store.discard_retired_queue(&mut session).unwrap());
+    assert!(session.queued_messages.is_empty());
+}
+
+#[test]
+fn missing_detail_cannot_turn_saved_messages_into_a_blank_draft() {
+    let tmp = Scratch::new();
+    let mut state = tmp.state();
+    let id = state.sessions[0].id;
+    tmp.store().save(&mut state).unwrap();
+    let db = Connection::open(tmp.0.join("app.db")).unwrap();
+    db.execute("DELETE FROM session_details", []).unwrap();
+    let store = tmp.store();
+    let mut cold = store.load().unwrap();
+    let session = cold.session_mut(id).unwrap();
+    let read = store.hydrate(session);
+    session.title = "metadata only".into();
+    store.save(&mut cold).unwrap();
+    let count: usize = db
+        .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(read.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert!(!cold.sessions[0].detail_loaded);
+}
+
+#[test]
+fn first_turn_unwind_and_queue_removal_leave_no_phantom_blockers() {
+    let tmp = Scratch::new();
+    let store = tmp.store();
+    let mut state = PersistedState::fresh(tmp.0.clone());
+    let id = state.sessions[0].id;
+    let turn = state.sessions[0].begin_turn("still preparing");
+    state.sessions[0]
+        .queued_messages
+        .push(crate::model::QueuedMessage::new("cancel me"));
+    store.save(&mut state).unwrap();
+    let mut stale = state.sessions[0].clone();
+    let current = state.session_mut(id).unwrap();
+    current.unwind_unstarted_turn(turn);
+    current.queued_messages.clear();
+    store.save(&mut state).unwrap();
+    assert_eq!(store.operation_blockers().unwrap(), (0, 0));
+    assert!(store.discard_retired_queue(&mut stale).unwrap());
+    assert!(!store.session_head(id).unwrap().deleted);
+    // A later prompt may reuse the blank draft's identity.
+    state.session_mut(id).unwrap().begin_turn("retry");
+    store.save(&mut state).unwrap();
+}
+
+#[test]
+fn legacy_queue_count_for_a_discarded_draft_does_not_block_updates() {
+    let tmp = Scratch::new();
+    let mut state = tmp.state();
+    state.sessions[0]
+        .queued_messages
+        .push(crate::model::QueuedMessage::new("pending"));
+    let store = tmp.store();
+    store.save(&mut state).unwrap();
+    assert_eq!(store.operation_blockers().unwrap(), (0, 1));
+    // Simulate the orphaned legacy head left by a pre-fix unwind.
+    let db = Connection::open(store.path()).unwrap();
+    db.execute_batch("DELETE FROM messages; DELETE FROM session_details; DELETE FROM sessions;")
+        .unwrap();
+    assert_eq!(store.operation_blockers().unwrap(), (0, 0));
 }
 
 #[test]

@@ -100,7 +100,12 @@ export function displaySessionTitle(session: AgentSession): string {
 
 export function sessionHasStarted(session: AgentSession): boolean {
   return Boolean(
-    session.turns.length || session.messages.length || session.provider_cursor || session.last_reply_at,
+    session.detail_loaded === false ||
+      session.turns.length ||
+      session.messages.length ||
+      session.queued_messages?.length ||
+      session.provider_cursor ||
+      session.last_reply_at,
   );
 }
 

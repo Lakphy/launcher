@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { activitiesForBlock, reduceRuntimeEvent, reduceRuntimeEventBatch } from './event-reducer'
+import { activitiesForBlock, reduceRuntimeEvent, reduceRuntimeEventBatch, restoredChallenges } from './event-reducer'
 import { activityDisclosureSections } from './transcript-presentation'
 import type { AgentSession, SequencedEvent } from './generated'
 
@@ -18,6 +18,25 @@ const SUBMISSION = {
   turnId: '10000000-0000-4000-8000-000000000002',
   messageId: '20000000-0000-4000-8000-000000000002',
 }
+
+test('attachment restores only pending controls covered by this snapshot', () => {
+  const current = apply(runningSession(), 'turnStarted', null)
+  const permission = event('permission', { requestId: 'approval', title: 'Allow?' })
+  const input = event('userInputRequested', {
+    requestId: 'input', questions: [{ id: 'q', header: 'Select', question: 'Which?', options: [] }],
+  })
+  const cursor = current.runtime_event_cursor
+  expect(restoredChallenges(current, 'runtime', [
+    permission, input, { ...permission, sequence: 2, event: { ...permission.event, payload: { requestId: 'later' } } },
+  ])).toMatchObject({ permission: { requestId: 'approval' }, userInput: { requestId: 'input' } })
+  expect(current.runtime_event_cursor).toBe(cursor)
+  expect(restoredChallenges(current, 'runtime', [
+    { ...permission, sessionId: 'other' }, { ...permission, epoch: 'old' },
+    { ...permission, runtimeId: 'old' }, { ...permission, sequence: 2 },
+  ]).permission).toBeUndefined()
+  expect(restoredChallenges(current, 'runtime', undefined)).toEqual({})
+  expect(restoredChallenges(idleSession(), 'runtime', [permission])).toEqual({})
+})
 
 describe('promptSubmitted', () => {
   test('a client following the runtime mirrors another client’s submission under its ids', () => {

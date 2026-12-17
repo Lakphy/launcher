@@ -114,6 +114,23 @@ export function reduceRuntimeEvent(
   return result
 }
 
+/** Hydration includes the original event cursor but no pending controls.
+ * Recover only those controls; newer events are handled by normal replay. */
+export function restoredChallenges(
+  current: AgentSession,
+  runtimeId: string,
+  pending: readonly SequencedEvent[] | undefined,
+): Pick<RuntimeEventResult, 'permission' | 'userInput'> {
+  const cursor = current.runtime_event_cursor
+  if (!pending?.length || !cursor || cursor.runtime_id !== runtimeId || !activeTurn(current)) return {}
+  const covered = pending.filter(({ sessionId, runtimeId: id, epoch, sequence, event }) =>
+    sessionId === current.id && id === runtimeId && epoch === cursor.epoch &&
+    sequence <= cursor.sequence && (event.kind === 'permission' || event.kind === 'userInputRequested'),
+  )
+  const { permission, userInput } = reduceRuntimeEventBatch(current, covered)
+  return { permission, userInput }
+}
+
 export function reduceRuntimeEventBatch(
   current: AgentSession,
   wires: readonly SequencedEvent[],

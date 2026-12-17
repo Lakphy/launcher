@@ -6,6 +6,7 @@ use crate::model::{
     BackgroundWorkEvent, BackgroundWorkKey, BackgroundWorkKind, MessageRole, Project, QueuedMessage,
 };
 use crate::persistence::journal::{Change, Operation};
+use launcher_protocol::SequencedEvent;
 use parking_lot::{RwLock, RwLockUpgradableReadGuard, RwLockWriteGuard};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -13,7 +14,11 @@ use std::time::{Duration, Instant};
 struct Seed {
     cwd: PathBuf,
     session: AgentSession,
+    queue_changed: crossbeam_channel::Sender<()>,
+    completed_turn: Option<Uuid>,
 }
+
+type Challenges = HashMap<(bool, String), SequencedEvent>;
 
 pub(super) struct Authority {
     pub sessions: Mutex<HashMap<Uuid, (Uuid, DriverHandle)>>,
@@ -27,7 +32,7 @@ pub(super) struct Authority {
     background: Mutex<HashMap<Uuid, HashSet<BackgroundWorkKey>>>,
     stalled: Mutex<HashMap<Uuid, Uuid>>,
     cancelling: Mutex<HashSet<Uuid>>,
-    challenges: Mutex<HashMap<Uuid, HashSet<(bool, String)>>>,
+    challenges: Mutex<HashMap<Uuid, Challenges>>,
     writing: AtomicUsize,
 }
 
@@ -36,6 +41,27 @@ impl Drop for Pending<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+// Drain the frames already in the provider channel when a late save woke
+// us. An exit or autonomous turn start takes precedence over a new prompt.
+// Bound the wait by that initial backlog, even on a busy background stream.
+fn before_queue_wake(
+    receiver: &crossbeam_channel::Receiver<DriverEvent>,
+    remaining: &mut Option<usize>,
+) -> (Option<DriverEvent>, bool) {
+    let event = match receiver.try_recv() {
+        Ok(event) => Some(event),
+        Err(crossbeam_channel::TryRecvError::Disconnected) => Some(DriverEvent::ProcessExited),
+        Err(crossbeam_channel::TryRecvError::Empty) => None,
+    };
+    let ready = event.is_none() || *remaining == Some(0);
+    *remaining = if ready {
+        None
+    } else {
+        remaining.map(|n| n - 1)
+    };
+    (event, ready)
 }
 
 impl Authority {
@@ -174,7 +200,13 @@ impl Authority {
         ]
     }
 
-    pub fn seed(&self, id: Uuid, provider: ProviderKind, options: &DriverStartOptions) {
+    pub fn seed(
+        &self,
+        id: Uuid,
+        provider: ProviderKind,
+        options: &DriverStartOptions,
+    ) -> crossbeam_channel::Receiver<()> {
+        let (queue_changed, wake) = crossbeam_channel::bounded(1);
         let mut session = AgentSession::new(Uuid::nil(), provider);
         session.id = id;
         session.provider_cursor = options.provider_cursor.clone();
@@ -189,8 +221,21 @@ impl Authority {
             Seed {
                 cwd: options.cwd.clone(),
                 session,
+                queue_changed,
+                completed_turn: None,
             },
         );
+        wake
+    }
+
+    pub fn wake_queue(&self, id: Uuid, turn_id: Uuid) {
+        if let Some(seed) = self.seeds.lock().get(&id)
+            && seed.completed_turn == Some(turn_id)
+        {
+            // The worker re-reads the committed queue under its gate. Multiple
+            // saves only need one wakeup, never retain a second prompt copy.
+            let _ = seed.queue_changed.try_send(());
+        }
     }
 
     pub fn forget(&self, id: Uuid) {
@@ -325,7 +370,7 @@ impl Authority {
             }),
         )?;
         let result = self.task_store.session_head(id)?.response();
-        events.remember_queue(id, observed);
+        events.remember_queue(id, observed, None);
         Ok(result)
     }
 
@@ -358,13 +403,25 @@ impl Authority {
         Ok(())
     }
 
+    pub fn pending_challenges(&self, id: Uuid) -> Vec<SequencedEvent> {
+        let mut pending: Vec<_> = self
+            .challenges
+            .lock()
+            .get(&id)
+            .into_iter()
+            .flat_map(|requests| requests.values().cloned())
+            .collect();
+        pending.sort_unstable_by_key(|event| event.sequence);
+        pending
+    }
+
     pub fn control(
         &self,
         id: Uuid,
         rid: Uuid,
         request_id: Uuid,
         command: Command,
-    ) -> anyhow::Result<ResponsePayload> {
+    ) -> anyhow::Result<(ResponsePayload, Option<WireDriverEvent>)> {
         let key = if request_id.is_nil() {
             Operation::control_id(rid, &command)
         } else {
@@ -372,7 +429,7 @@ impl Authority {
         };
         let mut op = Operation::new(key, id, &command)?;
         if let Some(result) = self.task_store.replay_operation(&op)? {
-            return Ok(result);
+            return Ok((result, None));
         }
         let driver = self
             .driver(id, rid)
@@ -387,7 +444,7 @@ impl Authority {
                 .challenges
                 .lock()
                 .get(&id)
-                .is_some_and(|set| set.contains(challenge))
+                .is_some_and(|set| set.contains_key(challenge))
         {
             bail!("the provider challenge is no longer pending")
         }
@@ -402,6 +459,7 @@ impl Authority {
                 .and_then(AgentSession::active_turn_id);
         }
         self.task_store.begin_external(&op, None)?;
+        let mut reveal = None;
         let result = (|| -> anyhow::Result<_> {
             let response = handle_driver_command(&driver, command)?;
             if cancelling && op.turn_id.is_some() {
@@ -413,7 +471,19 @@ impl Authority {
                     .lock()
                     .get_mut(&id)
                     .is_some_and(|challenges| {
-                        challenges.remove(&challenge);
+                        // Each client has one slot per kind of control.
+                        // When the visible request is answered, bring the
+                        // previous one back. A retry must not re-publish it.
+                        if let Some(removed) = challenges.remove(&challenge)
+                            && let Some(next) = challenges
+                                .iter()
+                                .filter(|(key, _)| key.0 == challenge.0)
+                                .map(|(_, event)| event)
+                                .max_by_key(|event| event.sequence)
+                            && next.sequence < removed.sequence
+                        {
+                            reveal = Some(next.event.clone());
+                        }
                         !challenges.is_empty()
                     });
                 let mut state = self.task_state.lock();
@@ -442,7 +512,7 @@ impl Authority {
             Ok(response)
         })();
         self.task_store.finish_external(&op, result.as_ref().ok())?;
-        result
+        Ok((result?, reveal))
     }
 
     pub fn submit(
@@ -521,7 +591,7 @@ impl Authority {
         Ok(ResponsePayload::Ack)
     }
 
-    fn commit_batch(
+    pub(super) fn commit_batch(
         &self,
         id: Uuid,
         sink: &EventSink,
@@ -545,6 +615,7 @@ impl Authority {
             .iter()
             .any(|event| matches!(event, DriverEvent::ProcessExited));
         let cancelled = terminal && self.cancelling.lock().contains(&id);
+        let mut completed_turn = None;
         #[derive(Serialize)]
         struct Batch<'a> {
             cursor: &'a crate::model::RuntimeEventCursor,
@@ -575,7 +646,7 @@ impl Authority {
                 operation: op,
                 terminal,
             };
-            let apply = |session: &mut AgentSession| -> anyhow::Result<()> {
+            let mut apply = |session: &mut AgentSession| -> anyhow::Result<()> {
                 if op.is_some()
                     && session.provider_cursor.is_none()
                     && let Some(seed) = self.seeds.lock().get(&id)
@@ -583,6 +654,11 @@ impl Authority {
                     session.provider_cursor = seed.session.provider_cursor.clone();
                 }
                 for event in events {
+                    if !cancelled
+                        && matches!(event, DriverEvent::TurnFinished { success: true, .. })
+                    {
+                        completed_turn = session.active_turn_id();
+                    }
                     if cancelled && matches!(event, DriverEvent::TurnFinished { .. }) {
                         reducer::interrupt(session);
                     } else {
@@ -639,16 +715,31 @@ impl Authority {
                 )?;
             }
         }
-        for event in events {
+        for (index, event) in events.iter().enumerate() {
             match event {
                 DriverEvent::Permission { request_id, .. }
                 | DriverEvent::UserInputRequested { request_id, .. } => {
-                    self.challenges.lock().entry(id).or_default().insert((
+                    let key = (
                         matches!(event, DriverEvent::UserInputRequested { .. }),
                         request_id.clone(),
-                    ));
+                    );
+                    self.challenges.lock().entry(id).or_default().insert(
+                        key,
+                        SequencedEvent {
+                            session_id: id,
+                            runtime_id: cursor.runtime_id,
+                            epoch: cursor.epoch,
+                            sequence: cursor.sequence - (events.len() - 1 - index) as u64,
+                            event: wire[index].clone(),
+                        },
+                    );
                 }
                 DriverEvent::TurnFinished { .. } | DriverEvent::ProcessExited => {
+                    // A replacement driver may publish a fresh cursor for a
+                    // session whose last turn belonged to its predecessor.
+                    if let Some(seed) = self.seeds.lock().get_mut(&id) {
+                        seed.completed_turn = completed_turn;
+                    }
                     self.challenges.lock().remove(&id);
                     self.cancelling.lock().remove(&id);
                 }
@@ -697,6 +788,7 @@ impl Authority {
         rid: Uuid,
         sink: &EventSink,
         success: bool,
+        provider_checked: bool,
     ) -> anyhow::Result<bool> {
         let pending = {
             let state = self.task_state.lock();
@@ -715,7 +807,14 @@ impl Authority {
                 Some((
                     cwd,
                     last.turn_count,
-                    if last.status == crate::model::TurnStatus::Completed {
+                    if last.status == crate::model::TurnStatus::Completed
+                        && !s.queued_messages.is_empty()
+                        && self
+                            .seeds
+                            .lock()
+                            .get(&id)
+                            .is_some_and(|seed| seed.completed_turn == Some(last.id))
+                    {
                         s.queued_messages.first().cloned()
                     } else {
                         None
@@ -727,9 +826,10 @@ impl Authority {
             return Ok(false);
         };
         self.capture_turn_checkpoint(cwd.clone(), id, count, Some(sink))?;
-        // A v9 client drains its own queue while online. Keep a wakeup
-        // only until it consumes the queue or drops the connection.
-        if success && queued.is_some() && sink.has_prompt_owner() {
+        // A v9 client drains its own queue while online. Even if the owner
+        // already left, check for an exit or a new autonomous turn that may
+        // have arrived during the Git checkpoint before claiming a prompt.
+        if success && queued.is_some() && (!provider_checked || sink.has_prompt_owner()) {
             return Ok(true);
         }
         if success
@@ -762,30 +862,48 @@ impl Authority {
         id: Uuid,
         rid: Uuid,
         provider: ProviderKind,
-        receiver: crossbeam_channel::Receiver<DriverEvent>,
+        (receiver, queue_changed): (
+            crossbeam_channel::Receiver<DriverEvent>,
+            crossbeam_channel::Receiver<()>,
+        ),
         quota: Arc<crate::quota_coordinator::QuotaCoordinator>,
         sink: EventSink,
     ) {
         let mut timing = ProviderTiming::default();
         let mut waiting_for_owner = false;
+        let mut before_wake = None;
         loop {
-            let first = if waiting_for_owner {
+            // Check on every iteration. A busy stream of background frames
+            // may never time out, and an exit may be queued behind them.
+            if waiting_for_owner && !sink.has_prompt_owner() {
+                waiting_for_owner = false;
+                before_wake = Some(receiver.len());
+            }
+            let (first, owner_check) = if before_wake.is_some() {
+                before_queue_wake(&receiver, &mut before_wake)
+            } else if waiting_for_owner {
                 match receiver.recv_timeout(Duration::from_millis(500)) {
-                    Ok(event) => Some(event),
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+                    Ok(event) => (Some(event), false),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => (None, true),
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                        Some(DriverEvent::ProcessExited)
+                        (Some(DriverEvent::ProcessExited), false)
                     }
                 }
             } else {
                 // A reader can die without its explicit exit notification.
                 // Commit that interruption once, after the queued frames.
-                Some(receiver.recv().unwrap_or(DriverEvent::ProcessExited))
+                crossbeam_channel::select_biased! {
+                    recv(queue_changed) -> wake => {
+                        if wake.is_err() { return; }
+                        before_wake = Some(receiver.len());
+                        continue;
+                    }
+                    recv(receiver) -> frame => (Some(frame.unwrap_or(DriverEvent::ProcessExited)), false),
+                }
             };
             let Some(tasks) = weak.upgrade() else { return };
             tasks.writing.fetch_add(1, Ordering::AcqRel);
             let _pending = Pending(&tasks.writing);
-            let owner_check = first.is_none();
             let mut batch = first.into_iter().collect::<Vec<_>>();
             // Coalesce only adjacent deltas of the same kind. An activity,
             // prompt boundary or terminal frame always flushes immediately.
@@ -868,18 +986,20 @@ impl Authority {
                 return;
             }
             let completed = match durable.last() {
-                Some(DriverEvent::TurnFinished { success, .. }) => Some(*success),
+                Some(DriverEvent::TurnFinished { success, .. }) => {
+                    before_wake = None;
+                    Some(*success)
+                }
                 Some(DriverEvent::ProcessExited) => {
                     tasks.retire_runtime(id, rid);
                     return;
                 }
                 Some(DriverEvent::TurnStarted) => {
                     waiting_for_owner = false;
+                    before_wake = None;
                     None
                 }
-                // Background notifications can arrive more frequently than
-                // the idle timeout. Don't lose the handoff on a busy stream.
-                _ if owner_check || (waiting_for_owner && !sink.has_prompt_owner()) => Some(true),
+                _ if owner_check => Some(true),
                 _ => None,
             };
             if let Some(success) = completed {
@@ -888,7 +1008,7 @@ impl Authority {
                 // slip between the finished turn and its queued successor.
                 let mut checkpoint = RwLockWriteGuard::downgrade_to_upgradable(guard);
                 waiting_for_owner = tasks
-                    .finish_turn(&mut checkpoint, id, rid, &sink, success)
+                    .finish_turn(&mut checkpoint, id, rid, &sink, success, owner_check)
                     .unwrap_or_else(|error| {
                         let _ = sink.send(WireDriverEvent::new(
                             "error",
@@ -924,6 +1044,77 @@ mod tests {
         fn rollback(&self, _: usize) -> anyhow::Result<Option<ProviderResumeCursor>> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn late_queue_wake_cannot_overtake_exit_or_starve_on_background_frames() {
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        tx.send(DriverEvent::AutoTitleUpdated(Some("title".into())))
+            .unwrap();
+        tx.send(DriverEvent::ProcessExited).unwrap();
+        let mut remaining = Some(rx.len());
+        assert!(matches!(
+            before_queue_wake(&rx, &mut remaining),
+            (Some(DriverEvent::AutoTitleUpdated(_)), false)
+        ));
+        assert!(matches!(
+            before_queue_wake(&rx, &mut remaining),
+            (Some(DriverEvent::ProcessExited), false)
+        ));
+        drop(tx);
+        assert!(matches!(
+            before_queue_wake(&rx, &mut remaining),
+            (Some(DriverEvent::ProcessExited), _)
+        ));
+
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let send = || {
+            tx.send(DriverEvent::AutoTitleUpdated(Some("busy".into())))
+                .unwrap()
+        };
+        send();
+        let mut remaining = Some(rx.len());
+        send();
+        assert!(!before_queue_wake(&rx, &mut remaining).1);
+        send();
+        assert!(before_queue_wake(&rx, &mut remaining).1);
+    }
+
+    #[test]
+    fn late_queue_wake_belongs_only_to_the_worker_that_completed_the_turn() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("launcher-queue-{}", Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let backend = LauncherBackend::new(
+            DaemonSettingsStore::open(root.join("settings.json"))?,
+            StateStore::daemon(root.join("app.db")),
+        )?;
+        let tasks = &backend.tasks;
+        let id = Uuid::new_v4();
+        let turn = Uuid::new_v4();
+        let options = DriverStartOptions {
+            binary: PathBuf::new(),
+            cwd: root.clone(),
+            mode: Default::default(),
+            model: None,
+            reasoning_effort: None,
+            service_tier: None,
+            context_window: None,
+            agent_preset: None,
+            computer_use_enabled: false,
+            provider_cursor: None,
+        };
+        let original = tasks.seed(id, ProviderKind::Codex, &options);
+        tasks.seeds.lock().get_mut(&id).unwrap().completed_turn = Some(turn);
+        tasks.wake_queue(id, Uuid::new_v4());
+        assert!(original.is_empty());
+        tasks.wake_queue(id, turn);
+        original.try_recv()?;
+        let replacement = tasks.seed(id, ProviderKind::Codex, &options);
+        tasks.wake_queue(id, turn);
+        assert!(replacement.is_empty());
+        drop(backend);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -1005,12 +1196,17 @@ mod tests {
             .sessions
             .lock()
             .insert(id, (rid, DriverHandle::from_control(provider.clone())));
-        tasks
-            .challenges
-            .lock()
-            .entry(id)
-            .or_default()
-            .insert((false, "p".into()));
+        tasks.challenges.lock().entry(id).or_default().insert(
+            (false, "p".into()),
+            SequencedEvent {
+                session_id: id,
+                runtime_id: rid,
+                epoch: Uuid::new_v4(),
+                sequence: 3,
+                event: WireDriverEvent::new("permission", json!({"requestId":"p"})),
+            },
+        );
+        assert_eq!(tasks.pending_challenges(id)[0].sequence, 3);
         assert!(tasks.blockers().contains(&("waitingForInput", 1)));
         let reply = Command::Respond {
             request_id: "p".into(),
@@ -1021,6 +1217,7 @@ mod tests {
         }
         assert!(tasks.control(id, rid, Uuid::new_v4(), reply).is_err());
         assert_eq!(provider.responses.load(Ordering::SeqCst), 1);
+        assert!(tasks.pending_challenges(id).is_empty());
         assert!(tasks.blockers().contains(&("activeTurns", 1)));
         let op = Uuid::new_v4();
         for _ in 0..2 {

@@ -21,7 +21,7 @@ const WORKSPACE_QUEUE_LIMIT: Duration = Duration::from_secs(10);
 const MIB: usize = 1024 * 1024;
 pub(super) const BACKGROUND_WORKERS: usize = 3;
 pub(super) const MAX_SESSION_WAITING: usize = 64;
-const OVERLOADED: &str = "daemon request queue is full; retry later";
+const OVERLOADED: &str = launcher_protocol::REQUEST_QUEUE_FULL;
 
 pub(super) struct RequestDispatcher {
     backend: Arc<dyn Backend>,
@@ -30,6 +30,7 @@ pub(super) struct RequestDispatcher {
     started: std::sync::Once,
     quick: Pool,
     persistence: Pool,
+    drafts: Pool,
     background: Pool,
     runtime: Pool,
 }
@@ -60,6 +61,7 @@ impl RequestDispatcher {
             started: std::sync::Once::new(),
             quick: Pool::new("quick", 2, 128, 8 * MIB)?,
             persistence: Pool::new("persistence", 1, 64, 64 * MIB)?,
+            drafts: Pool::new("drafts", 1, 64, 64 * MIB)?,
             background: Pool::new("background", BACKGROUND_WORKERS, 64, 64 * MIB)?,
             runtime: Pool::new("runtime", 4, 256, 64 * MIB)?,
         })
@@ -119,6 +121,7 @@ impl RequestDispatcher {
         let jobs: usize = [
             &self.quick,
             &self.persistence,
+            &self.drafts,
             &self.background,
             &self.runtime,
         ]
@@ -172,15 +175,17 @@ impl RequestDispatcher {
         let serial = command_targets_runtime(&request.command).then_some(request.session_id);
         let pool = if serial.is_some() {
             &self.runtime
+        } else if matches!(request.command, Command::SaveTaskState { .. }) {
+            &self.persistence
         } else if matches!(
             request.command,
-            Command::SaveTaskState { .. }
-                | Command::SaveComposerDrafts { .. }
+            Command::SaveComposerDrafts { .. }
                 | Command::ApplyComposerDraftChanges { .. }
                 | Command::CompareComposerDraftChanges { .. }
         ) {
-            // Keep writes ordered and independent of Git and provider I/O.
-            &self.persistence
+            // Task saves can be waiting on a Git checkpoint. Draft writes
+            // have their own ordering and must keep progressing during it.
+            &self.drafts
         } else if matches!(
             request.command,
             // A stuck installer can occupy every background worker.
@@ -234,6 +239,7 @@ impl RequestDispatcher {
             // its original receipt, but do not cache a transient refusal.
             let outcome = if super::durable_operation(&request.command)
                 || super::terminal_command(&request.command)
+                || matches!(request.command, Command::AttachSession)
             {
                 failure(OVERLOADED)
             } else {
@@ -540,6 +546,67 @@ mod tests {
             self.0.fetch_add(1, Ordering::Relaxed);
             Ok(ResponsePayload::Ack)
         }
+    }
+
+    #[test]
+    fn task_save_waiting_on_a_checkpoint_does_not_block_draft_writes() {
+        struct Saving {
+            started: crossbeam_channel::Sender<()>,
+            release: crossbeam_channel::Receiver<()>,
+            draft: crossbeam_channel::Sender<()>,
+        }
+        impl Backend for Saving {
+            fn handle(&self, request: Request, _: EventSink) -> anyhow::Result<ResponsePayload> {
+                match request.command {
+                    Command::SaveTaskState { .. } => {
+                        self.started.send(())?;
+                        self.release.recv_timeout(Duration::from_secs(10))?;
+                    }
+                    Command::ApplyComposerDraftChanges { .. } => self.draft.send(())?,
+                    _ => unreachable!(),
+                }
+                Ok(ResponsePayload::Ack)
+            }
+        }
+        let (started, saving) = crossbeam_channel::bounded(1);
+        let (resume, release) = crossbeam_channel::bounded(1);
+        let (draft, saved) = crossbeam_channel::bounded(1);
+        let dispatcher = RequestDispatcher::new(
+            Arc::new(Saving {
+                started,
+                release,
+                draft,
+            }),
+            Arc::default(),
+        )
+        .unwrap();
+        let (outgoing, _responses) = Outbox::bounded(4);
+        let dispatch = |command| {
+            dispatcher
+                .dispatch(
+                    Request {
+                        request_id: Uuid::new_v4(),
+                        session_id: Uuid::nil(),
+                        runtime_id: Uuid::nil(),
+                        command,
+                    },
+                    outgoing.clone(),
+                    0,
+                    128,
+                )
+                .unwrap();
+        };
+        dispatch(Command::SaveTaskState {
+            compact_ack: Some(true),
+            projects: vec![],
+            sessions: vec![],
+            live_session_ids: vec![],
+        });
+        saving.recv_timeout(Duration::from_secs(2)).unwrap();
+        dispatch(Command::ApplyComposerDraftChanges { changes: vec![] });
+        let result = saved.recv_timeout(Duration::from_secs(2));
+        resume.send(()).unwrap();
+        result.expect("draft write queued behind a slow task save");
     }
 
     #[test]

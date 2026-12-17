@@ -291,16 +291,18 @@ impl LauncherBackend {
         let runtime_id = request.runtime_id;
         match request.command {
             Command::AttachSession => {
-                let sessions = self.tasks.sessions.lock();
-                let Some((runtime_id, driver)) = sessions.get(&session_id) else {
+                let runtime = self.tasks.sessions.lock().get(&session_id).cloned();
+                let Some((runtime_id, driver)) = runtime else {
                     return Ok(ResponsePayload::SessionRuntime {
                         runtime_id: None,
                         supports_steer: false,
+                        pending_challenges: None,
                     });
                 };
                 Ok(ResponsePayload::SessionRuntime {
-                    runtime_id: Some(*runtime_id),
+                    runtime_id: Some(runtime_id),
                     supports_steer: driver.supports_steer(),
+                    pending_challenges: Some(self.tasks.pending_challenges(session_id)),
                 })
             }
             Command::GetSettings => Ok(ResponsePayload::Settings {
@@ -684,10 +686,12 @@ impl LauncherBackend {
                 }
                 let removed_session_ids = self.tasks.removed_session_ids.lock();
                 let mut confirmed_checkpoints = Vec::new();
+                let mut late_queues = Vec::new();
                 let mut updates = Vec::with_capacity(sessions.len());
                 let mut saved_ids = Vec::with_capacity(sessions.len());
                 let mut seen = HashSet::with_capacity(sessions.len());
                 let mut submitted_queues = HashMap::<Uuid, HashSet<Uuid>>::new();
+                let mut queue_versions = HashMap::new();
                 for mut incoming in sessions {
                     if removed_session_ids.contains(&incoming.id) {
                         continue;
@@ -715,10 +719,36 @@ impl LauncherBackend {
                             incoming = merged;
                         } else {
                             self.tasks.task_store.hydrate(existing)?;
+                            let mut confirmed_edit = false;
                             if !existing.queued_messages.is_empty()
                                 || !incoming.queued_messages.is_empty()
                             {
-                                let observed = events.observed_queue(existing.id);
+                                let (observed, version) = events.observed_queue(existing.id);
+                                // Compare with the writer's last successful queue save, not
+                                // the most recent assistant delta. Only observed IDs can be
+                                // cancelled, even if another connection appended new work.
+                                if head.daemon
+                                    && let Some(mut edit) = QueueVersion::for_save(
+                                        existing,
+                                        &incoming,
+                                        active_runtimes.get(&existing.id).copied(),
+                                    )
+                                {
+                                    if let Some(old) = version.filter(|v| edit.same_turn(*v)) {
+                                        confirmed_edit = !retired && edit.covers(old);
+                                        if !confirmed_edit {
+                                            // A replay cannot lower this connection's watermark
+                                            // or make it forget the IDs it already observed.
+                                            edit = old;
+                                            if let Some(ids) =
+                                                submitted_queues.get_mut(&existing.id)
+                                            {
+                                                ids.extend(&observed);
+                                            }
+                                        }
+                                    }
+                                    queue_versions.insert(existing.id, edit);
+                                }
                                 protect_unobserved_queue(
                                     existing,
                                     &mut incoming,
@@ -727,10 +757,28 @@ impl LauncherBackend {
                                 );
                             }
                             if head.daemon {
+                                // A task save can wait behind the ending Git
+                                // checkpoint. Wake that same worker if it has
+                                // already finished with an empty queue. Never
+                                // start an old queue from a new runtime.
+                                let late = existing.queued_messages.is_empty()
+                                    && queued_during_latest_turn(existing, &incoming)
+                                    && existing.turns.last().is_some_and(|t| {
+                                        t.status == crate::model::TurnStatus::Completed
+                                    })
+                                    && existing.runtime_event_cursor.is_some_and(|c| {
+                                        active_runtimes.get(&existing.id) == Some(&c.runtime_id)
+                                    });
                                 // A v9 echo can contain completely different
                                 // assistant UUIDs. Only a real metadata change
                                 // is a write; echoes must not advance revision.
-                                match merge_legacy_projection(existing, incoming, retired, &head) {
+                                match merge_legacy_projection(
+                                    existing,
+                                    incoming,
+                                    retired,
+                                    &head,
+                                    confirmed_edit,
+                                ) {
                                     Some(changed) => incoming = changed,
                                     None if self
                                         .tasks
@@ -745,6 +793,12 @@ impl LauncherBackend {
                                         saved_ids.push(existing.id);
                                         continue;
                                     }
+                                }
+                                if late
+                                    && !incoming.queued_messages.is_empty()
+                                    && let Some(last) = existing.turns.last()
+                                {
+                                    late_queues.push((incoming.id, last.id));
                                 }
                             } else if retired
                                 || session_projection_precedes(
@@ -785,6 +839,9 @@ impl LauncherBackend {
                     updates,
                     None,
                 )?;
+                for (id, turn_id) in late_queues {
+                    self.tasks.wake_queue(id, turn_id);
+                }
                 if !confirmed_checkpoints.is_empty() {
                     let mut pending = self.tasks.pending_checkpoints.lock();
                     for key in confirmed_checkpoints {
@@ -804,7 +861,11 @@ impl LauncherBackend {
                                 // pending queue to this connection.
                                 if compact_ack != Some(true) {
                                     if session.detail_loaded {
-                                        events.remember_queue(session.id, queue_ids(session));
+                                        events.remember_queue(
+                                            session.id,
+                                            queue_ids(session),
+                                            queue_versions.remove(&session.id),
+                                        );
                                     }
                                     return session.clone();
                                 }
@@ -812,6 +873,7 @@ impl LauncherBackend {
                                     events.remember_queue(
                                         session.id,
                                         acknowledged_queue(session, submitted),
+                                        queue_versions.remove(&session.id),
                                     );
                                 }
                                 // The server builds its SessionCatalogEntry before
@@ -876,7 +938,7 @@ impl LauncherBackend {
                 };
                 let removed = self.tasks.sessions.lock().remove(&session_id);
                 self.tasks.forget(session_id);
-                events.remember_queue(session_id, Vec::new());
+                events.remember_queue(session_id, Vec::new(), None);
                 drop(removed);
                 let _ = self
                     .composer_drafts
@@ -920,6 +982,7 @@ impl LauncherBackend {
                 events.remember_queue(
                     session_id,
                     session.as_ref().map(queue_ids).unwrap_or_default(),
+                    session.as_ref().and_then(QueueVersion::hydrated),
                 );
                 Ok(ResponsePayload::Session { session })
             }
@@ -1292,13 +1355,6 @@ impl LauncherBackend {
                 |cwd, cols, rows, output| self.open_terminal(cwd, cols, rows, output),
             ),
             Command::Start { options } => {
-                self.tasks.settle_stalled(session_id, None)?;
-                if self.tasks.sessions.lock().contains_key(&session_id) {
-                    self.tasks.interrupt_active(session_id)?;
-                    self.tasks.forget(session_id);
-                }
-                let previous = self.tasks.sessions.lock().remove(&session_id);
-                drop(previous);
                 let provider = decode_enum(&options.provider)?;
                 let options = DriverStartOptions {
                     binary: options.binary,
@@ -1316,13 +1372,33 @@ impl LauncherBackend {
                         .transpose()
                         .context("daemon received an invalid provider cursor")?,
                 };
-                let (wake, _wake_events) = smol::channel::bounded(1);
-                let (event_sender, event_receiver) = driver::bounded_event_channel(wake, 1024);
                 if self.tasks.removed_session_ids.lock().contains(&session_id) {
                     bail!("the session was removed")
                 }
-                self.tasks.seed(session_id, provider, &options);
-                let handle = driver::start_local(provider, options, event_sender)?;
+                self.tasks.settle_stalled(session_id, None)?;
+                let previous_id = self
+                    .tasks
+                    .sessions
+                    .lock()
+                    .get(&session_id)
+                    .map(|(id, _)| *id);
+                if let Some(previous_id) = previous_id {
+                    if previous_id == runtime_id {
+                        bail!("runtime is already running; attach to it instead");
+                    }
+                    self.tasks.interrupt_active(session_id)?;
+                    self.tasks.forget(session_id);
+                    let previous = self.tasks.sessions.lock().remove(&session_id);
+                    drop(previous);
+                }
+                // The old provider can't publish another frame under this
+                // session gate. Only now may its subscribers observe an exit.
+                let start = events.begin_runtime();
+                let (wake, _wake_events) = smol::channel::bounded(1);
+                let (event_sender, event_receiver) = driver::bounded_event_channel(wake, 1024);
+                let queue_changed = self.tasks.seed(session_id, provider, &options);
+                let handle = driver::start_local(provider, options, event_sender)
+                    .inspect_err(|_| self.tasks.forget(session_id))?;
                 let supports_steer = handle.supports_steer();
                 let quota = Arc::clone(&self.quota);
                 let tasks = Arc::downgrade(&self.tasks);
@@ -1334,16 +1410,18 @@ impl LauncherBackend {
                             session_id,
                             runtime_id,
                             provider,
-                            event_receiver,
+                            (event_receiver, queue_changed),
                             quota,
                             events,
                         )
                     })
-                    .context("could not start daemon event forwarding thread")?;
+                    .context("could not start daemon event forwarding thread")
+                    .inspect_err(|_| self.tasks.forget(session_id))?;
                 self.tasks
                     .sessions
                     .lock()
                     .insert(session_id, (runtime_id, handle));
+                start.commit();
                 Ok(ResponsePayload::Started { supports_steer })
             }
             ref command @ Command::Prompt { .. } => {
@@ -1355,8 +1433,23 @@ impl LauncherBackend {
             | Command::RespondUserInput { .. }
             | Command::Rollback { .. }
             | Command::Fork { .. } => {
-                self.tasks
-                    .control(session_id, runtime_id, request.request_id, request.command)
+                let (response, reveal) = self.tasks.control(
+                    session_id,
+                    runtime_id,
+                    request.request_id,
+                    request.command,
+                )?;
+                if let Some(event) = reveal {
+                    // Commit a fresh cursor so a subsequent reattachment
+                    // cannot replay an already answered request as live.
+                    self.tasks.commit_batch(
+                        session_id,
+                        &events,
+                        &[event_from_wire(event)?],
+                        None,
+                    )?;
+                }
+                Ok(response)
             }
             Command::CloseSession => {
                 self.tasks.settle_stalled(session_id, Some(runtime_id))?;
@@ -1403,6 +1496,10 @@ impl LauncherBackend {
 }
 
 impl Backend for LauncherBackend {
+    fn manages_runtime_start(&self) -> bool {
+        true
+    }
+
     fn handle(&self, request: Request, events: EventSink) -> anyhow::Result<ResponsePayload> {
         self.discovery.run(request, |request| {
             self.tasks
@@ -1477,6 +1574,59 @@ fn acknowledged_queue(session: &AgentSession, submitted: &HashSet<Uuid>) -> Vec<
         .collect()
 }
 
+/// The projection the connection used to edit its queue. Streaming can
+/// advance the durable cursor between an enqueue and a cancellation.
+#[derive(Clone, Copy)]
+pub(crate) struct QueueVersion {
+    turn: Uuid,
+    cursor: crate::model::RuntimeEventCursor,
+    updated_at: u64,
+}
+
+impl QueueVersion {
+    fn hydrated(session: &AgentSession) -> Option<Self> {
+        Some(Self {
+            turn: session.active_turn_id()?,
+            cursor: session.runtime_event_cursor?,
+            updated_at: session.updated_at,
+        })
+    }
+
+    fn for_save(
+        existing: &AgentSession,
+        incoming: &AgentSession,
+        runtime: Option<Uuid>,
+    ) -> Option<Self> {
+        let turn = incoming.active_turn_id()?;
+        let mut cursor = existing.runtime_event_cursor?;
+        if existing.turns.last()?.id != turn || runtime != Some(cursor.runtime_id) {
+            return None;
+        }
+        // A client can queue before it sees the first frame. Associate
+        // this with the active turn's runtime, never a future generation.
+        cursor.sequence = match incoming.runtime_event_cursor {
+            None => 0,
+            Some(c) if c.runtime_id == cursor.runtime_id && c.epoch == cursor.epoch => c.sequence,
+            Some(_) => return None,
+        };
+        Some(Self {
+            turn,
+            cursor,
+            updated_at: incoming.updated_at,
+        })
+    }
+
+    fn same_turn(self, old: Self) -> bool {
+        self.turn == old.turn
+            && self.cursor.runtime_id == old.cursor.runtime_id
+            && self.cursor.epoch == old.cursor.epoch
+    }
+
+    fn covers(self, old: Self) -> bool {
+        self.cursor.sequence >= old.cursor.sequence && self.updated_at >= old.updated_at
+    }
+}
+
 /// A v9 snapshot cannot express the difference between "removed" and
 /// "never read". Only the first is a deletion. Existing queue identities
 /// retain their committed content and order. Newly submitted identities are
@@ -1537,6 +1687,7 @@ fn merge_legacy_projection(
     incoming: AgentSession,
     retired: bool,
     head: &crate::persistence::journal::Head,
+    confirmed_edit: bool,
 ) -> Option<AgentSession> {
     // Clone on the first accepted change, not on every stream echo.
     let mut changed = None;
@@ -1572,12 +1723,15 @@ fn merge_legacy_projection(
             saved.display_content.clone_from(&message.display_content);
         }
     }
-    if incoming.updated_at < existing.updated_at {
+    let stale = incoming.updated_at < existing.updated_at;
+    let confirmed_edit = confirmed_edit && !retired && !head.explicit_queue;
+    if stale && !confirmed_edit && !queued_during_latest_turn(existing, &incoming) {
         return changed;
     }
     // A compare-and-swap edit can share the very same second and delivery
     // cursor as a client echo. The acknowledged edit wins that tie.
-    if current
+    if !stale
+        && current
         && !retired
         && (!head.explicit_edit || incoming.updated_at > existing.updated_at)
         && (existing.title != incoming.title
@@ -1605,7 +1759,12 @@ fn merge_legacy_projection(
     }
     let mut queue = incoming.queued_messages;
     queue.retain(|q| !existing.messages.iter().any(|m| m.id == q.id));
-    if current && !retired && (!head.explicit_queue || incoming.updated_at > existing.updated_at) {
+    if confirmed_edit
+        || (!stale
+            && current
+            && !retired
+            && (!head.explicit_queue || incoming.updated_at > existing.updated_at))
+    {
         let same = existing.queued_messages.len() == queue.len()
             && existing.queued_messages.iter().zip(&queue).all(|(a, b)| {
                 a.id == b.id
@@ -1617,18 +1776,28 @@ fn merge_legacy_projection(
         if !same {
             let saved = changed.get_or_insert_with(|| existing.clone());
             saved.queued_messages = queue;
-            saved.updated_at = incoming.updated_at;
+            saved.updated_at = saved.updated_at.max(incoming.updated_at);
         }
     } else {
         for queued in queue {
             if !existing.queued_messages.iter().any(|m| m.id == queued.id) {
                 let saved = changed.get_or_insert_with(|| existing.clone());
                 saved.queued_messages.push(queued);
-                saved.updated_at = incoming.updated_at;
+                saved.updated_at = saved.updated_at.max(incoming.updated_at);
             }
         }
     }
     changed
+}
+
+// Streaming updates can overtake a save in transit. A client composing
+// during this very turn may add IDs even after the last delta or completion.
+// Never use a stale snapshot to cancel entries, or revive an older turn.
+fn queued_during_latest_turn(existing: &AgentSession, incoming: &AgentSession) -> bool {
+    !incoming.queued_messages.is_empty()
+        && incoming
+            .active_turn_id()
+            .is_some_and(|id| existing.turns.last().is_some_and(|turn| turn.id == id))
 }
 
 fn merge_stale_session_metadata(existing: &mut AgentSession, incoming: AgentSession) {
@@ -1647,14 +1816,16 @@ fn merge_stale_session_metadata(existing: &mut AgentSession, incoming: AgentSess
         existing.thread_goal = incoming.thread_goal;
         existing.updated_at = incoming.updated_at;
         existing.last_reply_at = incoming.last_reply_at.or(existing.last_reply_at);
-        for queued in incoming.queued_messages {
-            if !existing
-                .queued_messages
-                .iter()
-                .any(|candidate| candidate.id == queued.id)
-            {
-                existing.queued_messages.push(queued);
-            }
+    } else if !queued_during_latest_turn(existing, &incoming) {
+        return;
+    }
+    for queued in incoming.queued_messages {
+        if !existing
+            .queued_messages
+            .iter()
+            .any(|candidate| candidate.id == queued.id)
+        {
+            existing.queued_messages.push(queued);
         }
     }
 }
@@ -3037,6 +3208,33 @@ struct TurnFinishedWire {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_edits_follow_the_writers_cursor_and_runtime() {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        session.begin_turn("question");
+        let runtime = Uuid::new_v4();
+        session.runtime_event_cursor = Some(crate::model::RuntimeEventCursor {
+            runtime_id: runtime,
+            epoch: Uuid::new_v4(),
+            sequence: 12,
+        });
+        let observed = QueueVersion::hydrated(&session).unwrap();
+        let mut delayed = session.clone();
+        session.runtime_event_cursor.as_mut().unwrap().sequence += 1;
+        let edit = QueueVersion::for_save(&session, &delayed, Some(runtime)).unwrap();
+        assert!(edit.same_turn(observed) && edit.covers(observed));
+        delayed.runtime_event_cursor.as_mut().unwrap().sequence -= 1;
+        let older = QueueVersion::for_save(&session, &delayed, Some(runtime)).unwrap();
+        assert!(!older.covers(observed));
+        let replacement = Uuid::new_v4();
+        assert!(QueueVersion::for_save(&session, &delayed, Some(replacement)).is_none());
+        session.runtime_event_cursor.as_mut().unwrap().runtime_id = replacement;
+        assert!(QueueVersion::for_save(&session, &delayed, Some(replacement)).is_none());
+        delayed.runtime_event_cursor = None;
+        let next = QueueVersion::for_save(&session, &delayed, Some(replacement)).unwrap();
+        assert!(!next.same_turn(observed));
+    }
 
     #[test]
     fn partial_queue_observations_protect_missed_ids_and_bound_compact_acks() {

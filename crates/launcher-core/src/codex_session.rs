@@ -42,6 +42,7 @@ fn app_server_request_in(binary: &Path, cwd: &Path, request: Value) -> anyhow::R
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    let (output, exit) = crate::driver::output::Exit::channel()?;
     let mut child = crate::command_env::spawn(command)
         .with_context(|| format!("could not start {} app-server", binary.display()))?;
     let mut stdin = child
@@ -52,6 +53,7 @@ fn app_server_request_in(binary: &Path, cwd: &Path, request: Value) -> anyhow::R
         .stdout
         .take()
         .ok_or_else(|| anyhow!("Codex app-server stdout is unavailable"))?;
+    let stdout = output.watch(stdout);
     let (tx, rx) = mpsc::channel();
     let reader = std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -128,6 +130,7 @@ fn app_server_request_in(binary: &Path, cwd: &Path, request: Value) -> anyhow::R
         let _ = child.kill();
         let _ = child.wait();
     }
+    drop(exit);
     if reader.is_finished() {
         let _ = reader.join();
     }

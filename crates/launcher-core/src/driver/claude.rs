@@ -49,7 +49,7 @@ enum CommandMessage {
     Cancel,
     Respond {
         request_id: String,
-        option_id: String,
+        denial: Option<&'static str>,
     },
     RespondUserInput {
         request_id: String,
@@ -219,6 +219,7 @@ impl ClaudeDriver {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let (output, exit) = super::output::Exit::channel()?;
         let mut child = crate::command_env::spawn(command)
             .context("failed to start `claude` in streaming-input mode")?;
         let stdin = child
@@ -233,6 +234,8 @@ impl ClaudeDriver {
             .stderr
             .take()
             .ok_or_else(|| anyhow!("Claude stderr unavailable"))?;
+        let stdout = output.watch(stdout);
+        let stderr = output.watch(stderr);
 
         // The cursor is known up front, so a rewind can address this session
         // before it has produced anything.
@@ -359,12 +362,12 @@ impl ClaudeDriver {
                         }
                         CommandMessage::Respond {
                             request_id,
-                            option_id,
+                            denial,
                         } => {
-                            let decision = if option_id == "deny" {
+                            let decision = if let Some(message) = denial {
                                 json!({
                                     "behavior": "deny",
-                                    "message": "The user denied this tool call."
+                                    "message": message
                                 })
                             } else {
                                 json!({"behavior": "allow"})
@@ -505,6 +508,7 @@ impl ClaudeDriver {
             .name("launcher-claude-process".into())
             .spawn(move || {
                 let status = child.wait();
+                drop(exit);
                 let _ = reader_thread.join();
                 let _ = stderr_thread.join();
                 if let Ok(status) = status
@@ -554,7 +558,7 @@ impl DriverControl for ClaudeDriver {
     fn respond(&self, request_id: String, option_id: String) {
         let _ = self.commands.send(CommandMessage::Respond {
             request_id,
-            option_id,
+            denial: (option_id == "deny").then_some("The user denied this tool call."),
         });
     }
 
@@ -1317,7 +1321,7 @@ fn handle_message(
         Some("control_request") => {
             if value.pointer("/request/subtype").and_then(Value::as_str) == Some("can_use_tool") {
                 begin_unprompted_turn(turn_active, state, events);
-                if !request_user_input(value, events, state) {
+                if !request_user_input(value, events, commands, state) {
                     request_permission(value, events, commands, auto_approve);
                 }
             }
@@ -1619,6 +1623,7 @@ fn handle_message(
 fn request_user_input(
     value: &Value,
     events: &impl DriverEventSink,
+    commands: &Sender<CommandMessage>,
     state: &ClaudeStreamState,
 ) -> bool {
     let request = value.get("request").unwrap_or(&Value::Null);
@@ -1681,6 +1686,10 @@ fn request_user_input(
         })
         .collect::<Vec<_>>();
     if questions.is_empty() {
+        let _ = commands.send(CommandMessage::Respond {
+            request_id: request_id.to_owned(),
+            denial: Some("The request contained no displayable questions."),
+        });
         return true;
     }
     state
@@ -1706,7 +1715,7 @@ fn request_permission(
     if auto_approve {
         let _ = commands.send(CommandMessage::Respond {
             request_id: request_id.to_owned(),
-            option_id: "allow".into(),
+            denial: None,
         });
         return;
     }
@@ -2544,11 +2553,32 @@ mod tests {
         assert!(command_rx.try_recv().is_err());
 
         handle_message(&request, "s", &events, &commands, &turn, true, &mut state);
-        let Ok(CommandMessage::Respond { option_id, .. }) = command_rx.try_recv() else {
+        let Ok(CommandMessage::Respond { denial, .. }) = command_rx.try_recv() else {
             panic!("auto modes must answer without the user");
         };
-        assert_eq!(option_id, "allow");
+        assert!(denial.is_none());
         assert!(event_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn empty_input_request_is_denied_even_in_auto_mode() {
+        let (events, event_rx, commands, command_rx, turn, mut state) = harness();
+        let request = json!({
+            "type":"control_request",
+            "request_id":"ask-1",
+            "request":{
+                "subtype":"can_use_tool",
+                "tool_name":"AskUserQuestion",
+                "input":{"questions":[{"header":"Environment","question":"  ","options":[{"label":"A"},{"label":"B"}]}]}
+            }
+        });
+        handle_message(&request, "s", &events, &commands, &turn, true, &mut state);
+        assert!(event_rx.is_empty());
+        assert!(state.pending_user_inputs.lock().is_empty());
+        assert!(matches!(
+            command_rx.try_recv(),
+            Ok(CommandMessage::Respond {request_id, denial: Some(_)}) if request_id == "ask-1"
+        ));
     }
 
     #[test]

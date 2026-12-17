@@ -227,6 +227,7 @@ export function sessionHasStarted(session: AgentSession): boolean {
     session.detail_loaded === false
       || session.turns.length
       || session.messages.length
+      || session.queued_messages?.length
       || session.provider_cursor
       || session.last_reply_at,
   )

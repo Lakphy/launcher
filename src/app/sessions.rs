@@ -1333,11 +1333,24 @@ impl Launcher {
         let Some(session_id) = self.state.selected_session else {
             return;
         };
-        if let Some(runtime) = self.runtimes.get_mut(&session_id) {
-            runtime.driver.respond(request_id, option_id);
-            runtime.pending_permission = None;
+        let Some(runtime) = self.runtimes.get_mut(&session_id) else {
+            return;
+        };
+        if !runtime
+            .pending_permission
+            .as_ref()
+            .is_some_and(|p| p.request_id == request_id)
+        {
+            return;
         }
-        if let Some(session) = self.selected_session_mut() {
+        runtime.driver.respond(request_id, option_id);
+        runtime.controls_changed_at = Instant::now();
+        runtime.pending_permission = None;
+        // This is an optimistic display change. The daemon commits the
+        // answer. Marking a local edit here would block its resync on error.
+        if runtime.pending_user_input.is_none()
+            && let Some(session) = self.state.sessions.iter_mut().find(|s| s.id == session_id)
+        {
             session.status = SessionStatus::Working;
         }
         cx.notify();
@@ -1503,7 +1516,10 @@ impl Launcher {
             runtime
                 .driver
                 .respond_user_input(pending.request_id, answers);
-            if let Some(session) = self.state.session_mut(session_id) {
+            runtime.controls_changed_at = Instant::now();
+            if runtime.pending_permission.is_none()
+                && let Some(session) = self.state.sessions.iter_mut().find(|s| s.id == session_id)
+            {
                 session.status = SessionStatus::Working;
             }
             self.user_input_answer

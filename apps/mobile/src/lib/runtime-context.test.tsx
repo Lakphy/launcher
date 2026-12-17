@@ -60,6 +60,7 @@ function fixture(options: { attached?: boolean } = {}) {
   const hydration = deferred<AgentSession | null>();
   const commands: Command[] = [];
   let listener: ((event: SequencedEvent) => void) | undefined;
+  let recover: Parameters<LauncherClient['subscribe']>[3];
   const client = {
     connected: true,
     request: async (command: Command): Promise<ResponsePayload> => {
@@ -95,9 +96,10 @@ function fixture(options: { attached?: boolean } = {}) {
           return { type: 'ack' };
       }
     },
-    subscribe: (_sessionId: string, _runtimeId: string, next: typeof listener) => {
+    subscribe: (_sessionId: string, _runtimeId: string, next: typeof listener, restored: typeof recover) => {
       listener = next;
-      return () => { listener = undefined; };
+      recover = restored;
+      return () => { listener = undefined; recover = undefined; };
     },
   } as unknown as LauncherClient;
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
@@ -121,6 +123,14 @@ function fixture(options: { attached?: boolean } = {}) {
   });
   return {
     history, skeleton, hydration, commands, client, queryClient, key, runtime,
+    recoverPermission(requestId: string) {
+      const permission = event('permission', { requestId });
+      const snapshot = reduceRuntimeEvent(history, permission, clock).session;
+      queryClient.setQueryData(key, snapshot);
+      recover?.(snapshot, {
+        type: 'sessionRuntime', runtimeId: 'runtime', supportsSteer: true, pendingChallenges: [permission],
+      });
+    },
     emit(kind: string, payload: SequencedEvent['event']['payload']) {
       if (!listener) throw new Error('The runtime is not subscribed');
       listener(event(kind, payload));
@@ -130,6 +140,27 @@ function fixture(options: { attached?: boolean } = {}) {
 }
 
 describe('mobile runtime history', () => {
+  test('answers a recovered approval and keeps a newer prompt when a reply is in flight', async () => {
+    const f = fixture();
+    f.queryClient.setQueryData(f.key, f.history);
+    await f.runtime.attachSession(f.history);
+    f.recoverPermission('recovered');
+    await f.runtime.respond(f.history.id, 'recovered', 'allow');
+    expect(f.current().status).toBe('working');
+    f.emit('permission', { requestId: 'p1' });
+    const response = f.runtime.respond(f.history.id, 'p1', 'allow');
+    f.emit('permission', { requestId: 'p2' });
+    await response;
+    expect(f.current().status).toBe('waiting');
+    f.emit('userInputRequested', { requestId: 'q1', questions: [{ id: 'q', question: 'Where?' }] });
+    await f.runtime.respond(f.history.id, 'p2', 'allow');
+    expect(f.current().status).toBe('waiting');
+    const input = f.runtime.respondUserInput(f.history.id, 'q1', []);
+    f.emit('turnFinished', { success: true });
+    await input;
+    expect(f.current().status).toBe('idle');
+  });
+
   test('creates a task with expanded provider text while retaining its slash command for display', async () => {
     const f = fixture({ attached: false });
     const session = await f.runtime.createTask('project', 'codex', false, '/deploy production', {}, '$deploy production');

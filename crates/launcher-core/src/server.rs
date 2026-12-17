@@ -105,6 +105,12 @@ impl Drop for ActiveConnections {
 pub trait Backend: Send + Sync + 'static {
     fn handle(&self, request: Request, events: EventSink) -> anyhow::Result<ResponsePayload>;
 
+    /// The built-in backend switches the replay journal under its session
+    /// gate. Other backends may emit immediately from handle(Start).
+    fn manages_runtime_start(&self) -> bool {
+        false
+    }
+
     /// Register the server's quota broadcast callback and optionally start the
     /// daemon-owned background quota collector until `shutdown` is signalled.
     fn start_background_tasks(
@@ -133,16 +139,18 @@ pub struct EventSink {
     hub: Arc<Hub>,
 }
 
-/// Track IDs and file digests, never text. Losing an observation only makes a legacy edit
+/// Track IDs, cursors and file digests, never text. Losing an observation only makes a legacy edit
 /// more conservative. A background runtime cannot keep a disconnected
 /// subscriber or its observation window alive.
 #[derive(Default)]
 struct QueueObservations {
-    sessions: HashMap<Uuid, Vec<Uuid>>,
+    sessions: HashMap<Uuid, ObservedQueue>,
     ids: usize,
     files: HashMap<std::path::PathBuf, String>,
     checkpoints: HashMap<(Uuid, Uuid), CheckpointRead>,
 }
+
+type ObservedQueue = (Vec<Uuid>, Option<crate::daemon::QueueVersion>);
 
 // A completed turn may be readable before Git has produced its checkpoint.
 // Coalesce concurrent reads, even when publication races response encoding.
@@ -150,6 +158,24 @@ struct QueueObservations {
 struct CheckpointRead {
     encoding: usize,
     refresh: Option<Utf8Bytes>,
+}
+
+/// Retire a failed generation, including when a worker unwinds. Errors
+/// before the switch must never retire the previous generation.
+pub(crate) struct RuntimeStart(Option<EventSink>);
+
+impl RuntimeStart {
+    pub(crate) fn commit(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RuntimeStart {
+    fn drop(&mut self) {
+        if let Some(sink) = &self.0 {
+            sink.hub.end_runtime(sink.session_id, Some(sink.runtime_id));
+        }
+    }
 }
 
 fn missing_checkpoint(session: &AgentSession) -> Option<(Uuid, Uuid)> {
@@ -161,9 +187,14 @@ fn missing_checkpoint(session: &AgentSession) -> Option<(Uuid, Uuid)> {
 }
 
 impl QueueObservations {
-    fn record(&mut self, session: Uuid, ids: Vec<Uuid>) {
+    fn record(
+        &mut self,
+        session: Uuid,
+        ids: Vec<Uuid>,
+        version: Option<crate::daemon::QueueVersion>,
+    ) {
         const MAX_IDS: usize = 4096;
-        if let Some(old) = self.sessions.remove(&session) {
+        if let Some((old, _)) = self.sessions.remove(&session) {
             self.ids -= old.len();
         }
         if ids.is_empty() || ids.len() > MAX_IDS {
@@ -174,11 +205,17 @@ impl QueueObservations {
             self.ids = 0;
         }
         self.ids += ids.len();
-        self.sessions.insert(session, ids);
+        self.sessions.insert(session, (ids, version));
     }
 }
 
 impl EventSink {
+    pub(crate) fn begin_runtime(&self) -> RuntimeStart {
+        self.hub
+            .begin_runtime(self.session_id, self.runtime_id, self.subscriber_id);
+        RuntimeStart(Some(self.clone()))
+    }
+
     pub(crate) fn reading_checkpoint(&self, session: &AgentSession) {
         if let Some(key) = missing_checkpoint(session)
             && let Some(window) = self.observed.upgrade()
@@ -242,16 +279,21 @@ impl EventSink {
         }
     }
 
-    pub(crate) fn observed_queue(&self, session: Uuid) -> Vec<Uuid> {
+    pub(crate) fn observed_queue(&self, session: Uuid) -> ObservedQueue {
         self.observed
             .upgrade()
             .and_then(|window| window.lock().sessions.get(&session).cloned())
             .unwrap_or_default()
     }
 
-    pub(crate) fn remember_queue(&self, session: Uuid, ids: Vec<Uuid>) {
+    pub(crate) fn remember_queue(
+        &self,
+        session: Uuid,
+        ids: Vec<Uuid>,
+        version: Option<crate::daemon::QueueVersion>,
+    ) {
         if let Some(window) = self.observed.upgrade() {
-            window.lock().record(session, ids);
+            window.lock().record(session, ids, version);
         }
     }
 
@@ -1562,7 +1604,7 @@ fn process_request(
         && !terminal_command(&request.command)
         && !matches!(
             request.command,
-            Command::SessionHead | Command::ReviewOperations
+            Command::AttachSession | Command::SessionHead | Command::ReviewOperations
         );
     let publishes_session = matches!(request.command, Command::CommitSession { .. });
     let task_catalog_action = task_catalog_action(&request.command);
@@ -1598,9 +1640,6 @@ fn process_request(
     {
         (cached, false)
     } else {
-        if starts_runtime {
-            hub.begin_runtime(session_id, runtime_id, Some(source_subscriber_id));
-        }
         let operation = request.command.operation_name();
         let provider = match &request.command {
             Command::ProbeProvider { provider, .. }
@@ -1643,7 +1682,14 @@ fn process_request(
         sink.is_prompt_request = matches!(request.command, Command::Prompt { .. });
         sink.observed = Arc::downgrade(&outgoing.observed);
         let notify_write = notification && matches!(request.command, Command::WriteTerminal { .. });
+        let start =
+            (starts_runtime && !backend.manages_runtime_start()).then(|| sink.begin_runtime());
         let result = backend.handle(request, sink);
+        if let Some(start) = start
+            && result.is_ok()
+        {
+            start.commit();
+        }
         if notify_write && let Err(error) = &result {
             // Older clients send input without a reply channel. Report a
             // rejected or partial write only to its sender. Terminal controls
@@ -1711,9 +1757,6 @@ fn process_request(
         };
         (outcome, true)
     };
-    if executed && starts_runtime && matches!(&outcome, ResponseOutcome::Error { .. }) {
-        hub.end_runtime(session_id, Some(runtime_id));
-    }
     if executed {
         if let Some(generation) = closes_runtime
             && matches!(outcome, ResponseOutcome::Ok { .. })
@@ -2105,6 +2148,7 @@ mod tests {
                 Command::AttachSession => Ok(ResponsePayload::SessionRuntime {
                     runtime_id: self.runtimes.lock().get(&session_id).copied(),
                     supports_steer: true,
+                    pending_challenges: None,
                 }),
                 Command::GetSettings => Ok(ResponsePayload::Settings {
                     settings: DaemonSettings::default(),
@@ -3148,6 +3192,7 @@ mod tests {
             ResponsePayload::SessionRuntime {
                 runtime_id: Some(attached),
                 supports_steer: true,
+                ..
             } if attached == runtime_id
         ));
         let late_events = late.subscribe(session_id, runtime_id);
@@ -3155,6 +3200,17 @@ mod tests {
         assert_eq!(replayed.sequence, 1);
         assert_eq!(replayed.event.kind, "connected");
 
+        // A replacement socket can fail after receiving replay but before
+        // the runtime forwarder has completed its attachment.
+        let between = DaemonClient::connect_with_resume(
+            &address.to_string(),
+            "secret".into(),
+            late.last_sequences(),
+        )
+        .unwrap();
+        between
+            .request(session_id, Uuid::nil(), Command::AttachSession)
+            .unwrap();
         source
             .request(
                 session_id,
@@ -3173,6 +3229,23 @@ mod tests {
             assert_eq!(live.event.payload, json!("streamed from the first client"));
         }
 
+        // The reply is ordered behind the event on this socket.
+        between
+            .request(session_id, Uuid::nil(), Command::AttachSession)
+            .unwrap();
+        let resume = between.last_sequences();
+        drop(between);
+        let resumed =
+            DaemonClient::connect_with_resume(&address.to_string(), "secret".into(), resume)
+                .unwrap();
+        let recovered = resumed.subscribe(session_id, runtime_id);
+        resumed
+            .request(session_id, Uuid::nil(), Command::AttachSession)
+            .unwrap();
+        assert_eq!(recovered.try_recv().unwrap().sequence, 2);
+        assert!(recovered.try_recv().is_err());
+        assert_eq!(resumed.last_sequences()[0].sequence, 2);
+
         source
             .request(session_id, runtime_id, Command::CloseSession)
             .unwrap();
@@ -3184,6 +3257,7 @@ mod tests {
             ResponsePayload::SessionRuntime {
                 runtime_id: None,
                 supports_steer: true,
+                ..
             }
         ));
         let stale_events = after_close.subscribe(session_id, runtime_id);
@@ -3278,6 +3352,7 @@ mod tests {
             ResponsePayload::SessionRuntime {
                 runtime_id: Some(attached),
                 supports_steer: true,
+                ..
             } if attached == runtime_id
         ));
 
@@ -4076,41 +4151,64 @@ mod tests {
         let binary = root.join("codex");
         std::fs::write(&binary, include_str!("driver/fixtures/codex_fork.sh")).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let backend = LauncherBackend::new(
-            DaemonSettingsStore::open(root.join("settings.json")).unwrap(),
-            StateStore::daemon(root.join("app.db")),
-        )
-        .unwrap();
+        let backend = Arc::new(
+            LauncherBackend::new(
+                DaemonSettingsStore::open(root.join("settings.json")).unwrap(),
+                StateStore::daemon(root.join("app.db")),
+            )
+            .unwrap(),
+        );
         let hub = Arc::new(Hub::default());
         let (tx, rx) = test_outbox();
         hub.subscribe(&[], tx);
         let session_id = Uuid::new_v4();
         let request = |runtime_id, command| {
-            backend
-                .handle(
-                    Request {
-                        request_id: Uuid::new_v4(),
-                        session_id,
-                        runtime_id,
-                        command,
-                    },
-                    hub.event_sink(session_id, runtime_id),
-                )
-                .unwrap()
+            let (_, outcome) = process_request(
+                Request {
+                    request_id: Uuid::new_v4(),
+                    session_id,
+                    runtime_id,
+                    command,
+                },
+                test_outbox().0,
+                1,
+                backend.clone(),
+                hub.clone(),
+            );
+            match outcome {
+                ResponseOutcome::Ok { payload } => Ok(payload),
+                ResponseOutcome::Error { error } => Err(error),
+            }
         };
+        let start = |id, options| request(id, Command::Start { options });
         let cursor = json!({"provider": "codex", "threadId": "thread-original"});
         let first = Uuid::new_v4();
         let second = Uuid::new_v4();
         for id in [first, second] {
-            hub.begin_runtime(session_id, id, Some(1));
             let options = WireDriverStartOptions {
                 binary: binary.clone(),
                 cwd: root.clone(),
                 provider_cursor: Some(cursor.clone()),
                 ..test_start_options()
             };
+            if id == second {
+                // A rejected start must not force other clients off a healthy
+                // runtime or retire its journal before the replacement exists.
+                let mut invalid = options.clone();
+                invalid.provider = "unknown".into();
+                for (candidate, start_options) in [(second, invalid), (first, options.clone())] {
+                    assert!(start(candidate, start_options).is_err());
+                    assert!(
+                        matches!(request(Uuid::nil(), Command::AttachSession).unwrap(),
+                        ResponsePayload::SessionRuntime { runtime_id: Some(rid), .. } if rid == first)
+                    );
+                    let state = hub.state.lock();
+                    assert_eq!(state.active_runtimes.get(&session_id), Some(&first));
+                    assert!(state.journal.runtimes.contains_key(&(session_id, first)));
+                }
+            }
             assert!(matches!(
-                request(id, Command::Start { options }),
+                start(id, options).unwrap(),
                 ResponsePayload::Started { .. }
             ));
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -4127,10 +4225,12 @@ mod tests {
                 }
             }
         }
-        request(first, Command::CloseSession);
-        assert!(matches!(request(Uuid::nil(), Command::AttachSession),
-            ResponsePayload::SessionRuntime { runtime_id: Some(id), .. } if id == second));
-        request(second, Command::CloseSession);
+        request(first, Command::CloseSession).unwrap();
+        assert!(
+            matches!(request(Uuid::nil(), Command::AttachSession).unwrap(),
+            ResponsePayload::SessionRuntime { runtime_id: Some(id), .. } if id == second)
+        );
+        request(second, Command::CloseSession).unwrap();
         drop(backend);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -4317,6 +4417,32 @@ mod tests {
         sink.send(WireDriverEvent::new("three", serde_json::Value::Null))
             .unwrap();
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn retrying_attach_reads_the_current_runtime_instead_of_a_stale_receipt() {
+        let hub = Arc::new(Hub::default());
+        let backend = Arc::new(TestBackend::default());
+        let request_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        for runtime in [Uuid::new_v4(), Uuid::new_v4()] {
+            backend.runtimes.lock().insert(session_id, runtime);
+            let (_, outcome) = process_request(
+                Request {
+                    request_id,
+                    session_id,
+                    runtime_id: Uuid::nil(),
+                    command: Command::AttachSession,
+                },
+                test_outbox().0,
+                1,
+                backend.clone(),
+                hub.clone(),
+            );
+            assert!(matches!(outcome, ResponseOutcome::Ok {
+                payload: ResponsePayload::SessionRuntime { runtime_id: Some(id), .. }
+            } if id == runtime));
+        }
     }
 
     #[test]
@@ -4751,6 +4877,12 @@ mod tests {
         }
         assert!(dispatch(runtime_id, Uuid::nil(), Command::AttachSession).is_err());
         let overflow = Uuid::new_v4();
+        hub.cache_response(
+            (overflow, None),
+            &ResponseOutcome::Ok {
+                payload: ResponsePayload::Ack,
+            },
+        );
         dispatch(runtime_id, overflow, Command::AttachSession).unwrap();
         assert!(matches!(responses.recv().unwrap(),
             ServerMessage::Response { request_id, outcome: ResponseOutcome::Error { .. } } if request_id == overflow));

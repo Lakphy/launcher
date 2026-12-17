@@ -26,6 +26,7 @@ import type {
   RequestOptions,
   RuntimeMode,
   SessionMessageMatch,
+  SequencedEvent,
   SlashCommand,
   UsageHistory,
   UsageWindow,
@@ -147,13 +148,13 @@ export async function hydrateSession(
 export async function attachSession(
   client: LauncherClient,
   sessionId: string,
-): Promise<{ runtimeId: string; supportsSteer: boolean } | null> {
+): Promise<{ runtimeId: string; supportsSteer: boolean; pendingChallenges?: SequencedEvent[] } | null> {
   const response = expectResponse(
     await client.request({ type: 'attachSession' }, sessionId),
     'sessionRuntime',
   )
   return response.runtimeId
-    ? { runtimeId: response.runtimeId, supportsSteer: response.supportsSteer }
+    ? { runtimeId: response.runtimeId, supportsSteer: response.supportsSteer, pendingChallenges: response.pendingChallenges }
     : null
 }
 

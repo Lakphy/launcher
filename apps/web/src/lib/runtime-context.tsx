@@ -1,6 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query'
 import {
   mergeLivePlanUsage,
+  restoredChallenges,
   type AgentSession,
   type DaemonSettings,
   type GoalOperation,
@@ -87,6 +88,8 @@ interface RuntimeSummary {
 }
 
 interface RuntimeEntry extends RuntimeSummary {
+  permission?: PendingPermission
+  userInput?: PendingUserInput
   lastDriverError: string | null
   unsubscribe: () => void
 }
@@ -309,6 +312,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     const entry = entries.current.get(sessionId)
     entry?.unsubscribe()
     entries.current.delete(sessionId)
+    setPermissions((current) => removeRecordKey(current, sessionId))
+    setUserInputs((current) => removeRecordKey(current, sessionId))
     setRuntimes((current) => {
       const next = { ...current }
       delete next[sessionId]
@@ -479,19 +484,37 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   )
 
   const subscribe = useCallback(
-    (session: AgentSession, runtimeId: string) => {
+    function subscribe(session: AgentSession, runtimeId: string, pendingChallenges?: SequencedEvent[], supportsSteer?: boolean): RuntimeEntry {
       if (!client || !config) {
         throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
       }
       const entry: RuntimeEntry = {
         runtimeId,
-        supportsSteer: false,
-        starting: true,
+        supportsSteer: supportsSteer ?? false,
+        starting: supportsSteer === undefined,
         lastDriverError: null,
         unsubscribe: () => {},
       }
       entries.current.set(session.id, entry)
       setRuntimes((current) => ({ ...current, [session.id]: publicRuntime(entry) }))
+      // Keep the live requests in sync before React commits. A reply can race
+      // the next prompt, and restoring the same question must preserve its form.
+      const applyChallenges = (permission?: PendingPermission | null, userInput?: PendingUserInput | null) => {
+        if (permission !== undefined && entry.permission?.requestId !== permission?.requestId) {
+          entry.permission = permission ?? undefined
+          setPermissions((values) => ({ ...values, [session.id]: permission ?? undefined }))
+        }
+        if (userInput !== undefined && entry.userInput?.requestId !== userInput?.requestId) {
+          entry.userInput = userInput ?? undefined
+          setUserInputs((values) => ({ ...values, [session.id]: userInput ?? undefined }))
+        }
+      }
+      const restore = (snapshot: AgentSession, pending: readonly SequencedEvent[]) => {
+        if (entries.current.get(session.id) !== entry) return
+        const { permission, userInput } = restoredChallenges(snapshot, runtimeId, pending)
+        applyChallenges(permission ?? null, userInput ?? null)
+      }
+      if (pendingChallenges) restore(session, pendingChallenges)
       const pendingDeltaQueue: SequencedEvent[] = []
       let flushTimer: number | null = null
 
@@ -513,6 +536,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       }
 
       const rawUnsubscribe = client.subscribe(session.id, runtimeId, (event) => {
+        if (entries.current.get(session.id) !== entry) return
         if (BATCHABLE_EVENT_KINDS.has(event.event.kind)) {
           pendingDeltaQueue.push(event)
           if (flushTimer === null) {
@@ -625,18 +649,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         const result = reduceRuntimeEvent(current, event, undefined, entry.lastDriverError)
         cacheSession(result.session)
         scheduleProjectionPersist(session.id)
-        if (result.permission !== undefined) {
-          setPermissions((previous) => ({
-            ...previous,
-            [session.id]: result.permission ?? undefined,
-          }))
-        }
-        if (result.userInput !== undefined) {
-          setUserInputs((previous) => ({
-            ...previous,
-            [session.id]: result.userInput ?? undefined,
-          }))
-        }
+        applyChallenges(result.permission, result.userInput)
         if (result.error) toast.error(result.error)
         if (result.settled) {
           const projectionTimer = projectionPersistTimers.current.get(session.id)
@@ -694,6 +707,16 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           finishSettledTurn(result.session)
         }
         if (result.removeRuntime) removeRuntime(session.id)
+      }, (snapshot, attached) => {
+        if (entries.current.get(session.id) !== entry) return
+        if (attached.runtimeId !== runtimeId) {
+          removeRuntime(session.id)
+          if (attached.runtimeId) {
+            subscribe(snapshot, attached.runtimeId, attached.pendingChallenges, attached.supportsSteer)
+          }
+        } else if (attached.pendingChallenges || snapshot.turns.at(-1)?.status !== 'running') {
+          restore(snapshot, attached.pendingChallenges ?? [])
+        }
       })
       const unsubscribe = () => {
         if (flushTimer !== null) {
@@ -730,22 +753,26 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       if (pending) return pending
 
       const request = (async () => {
+        // The task list also attaches background sessions. Its skeletons have
+        // no turn or cursor, so share any in-flight hydration before replay.
+        const key = daemonKeys.session(config.address, session.id)
+        const cached = queryClient.getQueryData<AgentSession>(key)
+        if ((cached ?? session).detail_loaded === false) {
+          const loaded = await queryClient.fetchQuery({
+            queryKey: key,
+            queryFn: () => hydrateSession(client, session.id),
+          })
+          if (!loaded || !client.connected) return false
+          if (entries.current.has(session.id)) return true
+        }
         const attached = await attachDaemonSession(client, session.id)
         if (!client.connected) return false
         if (!attached || entries.current.has(session.id)) {
           return entries.current.has(session.id)
         }
-        const current = queryClient.getQueryData<AgentSession>(
-          daemonKeys.session(config.address, session.id),
-        ) ?? session
-        const runtime = subscribe(current, attached.runtimeId)
+        const current = queryClient.getQueryData<AgentSession>(key) ?? session
+        const runtime = subscribe(current, attached.runtimeId, attached.pendingChallenges, attached.supportsSteer)
         if (entries.current.get(session.id) !== runtime) return false
-        runtime.supportsSteer = attached.supportsSteer
-        runtime.starting = false
-        setRuntimes((previous) => ({
-          ...previous,
-          [session.id]: publicRuntime(runtime),
-        }))
         void client
           .notify({ type: 'refreshBackgroundWork' }, session.id, runtime.runtimeId)
           .catch(() => {})
@@ -1340,31 +1367,37 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       persistenceTails.current.delete(sessionId)
       saveGenerations.current.delete(sessionId)
       pendingSteers.current.delete(sessionId)
-      setPermissions((current) => removeRecordKey(current, sessionId))
-      setUserInputs((current) => removeRecordKey(current, sessionId))
       setBackgroundWork((current) => removeRecordKey(current, sessionId))
     },
     [client, phase, removeRuntime],
   )
+
+  const markWorking = useCallback((sessionId: string, runtime: RuntimeEntry) => {
+    if (!config || runtime.permission || runtime.userInput) return
+    const session = queryClient.getQueryData<AgentSession>(daemonKeys.session(config.address, sessionId))
+    if (session?.status === 'waiting' && session.turns.at(-1)?.status === 'running'
+        && session.runtime_event_cursor?.runtime_id === runtime.runtimeId) {
+      cacheSession({ ...session, status: 'working' })
+    }
+  }, [config, queryClient, cacheSession])
 
   const respond = useCallback(
     async (sessionId: string, requestId: string, optionId: string) => {
       if (!client) throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
       const runtime = entries.current.get(sessionId)
       if (!runtime) throw new Error(translate(localeRef.current, 'errors.no_live_runtime'))
+      const permission = runtime.permission
       await client.request(
         { type: 'respond', requestId, optionId },
         sessionId,
         runtime.runtimeId,
       )
-      setPermissions((current) => ({ ...current, [sessionId]: undefined }))
-      const key = config && daemonKeys.session(config.address, sessionId)
-      if (key) {
-        const session = queryClient.getQueryData<AgentSession>(key)
-        if (session) cacheSession({ ...session, status: 'working' })
-      }
+      if (entries.current.get(sessionId) !== runtime || permission?.requestId !== requestId || runtime.permission !== permission) return
+      runtime.permission = undefined
+      setPermissions((current) => removeRecordKey(current, sessionId))
+      markWorking(sessionId, runtime)
     },
-    [client, config, queryClient, cacheSession],
+    [client, markWorking],
   )
 
   const respondUserInput = useCallback(
@@ -1372,19 +1405,18 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       if (!client) throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
       const runtime = entries.current.get(sessionId)
       if (!runtime) throw new Error(translate(localeRef.current, 'errors.no_live_runtime'))
+      const userInput = runtime.userInput
       await client.request(
         { type: 'respondUserInput', requestId, answers },
         sessionId,
         runtime.runtimeId,
       )
-      setUserInputs((current) => ({ ...current, [sessionId]: undefined }))
-      const key = config && daemonKeys.session(config.address, sessionId)
-      if (key) {
-        const session = queryClient.getQueryData<AgentSession>(key)
-        if (session) cacheSession({ ...session, status: 'working' })
-      }
+      if (entries.current.get(sessionId) !== runtime || userInput?.requestId !== requestId || runtime.userInput !== userInput) return
+      runtime.userInput = undefined
+      setUserInputs((current) => removeRecordKey(current, sessionId))
+      markWorking(sessionId, runtime)
     },
-    [client, config, queryClient, cacheSession],
+    [client, markWorking],
   )
 
   const refreshBackgroundWork = useCallback(

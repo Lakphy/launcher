@@ -55,6 +55,12 @@ describe('desktop sidebar presentation', () => {
     expect(nextSidebarUpdateDelay([live], 165)).toBe(1)
   })
 
+  test('retains a task whose first turn unwound with a queued follow-up', () => {
+    const restored = session({ queued_messages: [{ id: 'q', content: 'next', created_at: 1 }] })
+    expect(sessionHasStarted(restored)).toBe(true)
+    expect(sessionHasStarted(session({ queued_messages: [] }))).toBe(false)
+  })
+
   test('does not invent a reply time and keeps cursor-only resumed tasks', () => {
     const resumed = session({ provider_cursor: { provider: 'codex', value: {} } as never })
     expect(sessionHasStarted(resumed)).toBe(true)

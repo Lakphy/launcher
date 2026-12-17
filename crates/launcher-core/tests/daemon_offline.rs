@@ -53,8 +53,20 @@ while IFS= read -r request; do
       [[ -f disconnected ]] || exit 22
       printf '%s\n' '{"id":11,"result":{"turn":{"id":"fixture-turn"}}}' \
         '{"method":"turn/started","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn"}}}' \
-        '{"method":"item/agentMessage/delta","params":{"threadId":"fixture-thread","delta":"offline-assistant"}}' \
-        '{"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn","status":"completed"}}}'
+        '{"method":"item/agentMessage/delta","params":{"threadId":"fixture-thread","delta":"offline-assistant"}}'
+      if [[ -f approval ]]; then
+        printf '%s\n' '{"id":47,"method":"item/commandExecution/requestApproval","params":{"threadId":"fixture-thread","command":"prior"}}'
+        printf '%s\n' '{"id":48,"method":"item/commandExecution/requestApproval","params":{"threadId":"fixture-thread","command":"test"}}'
+        while IFS= read -r -t 6 answer; do
+          [[ "$answer" == *'"id":48'* ]] && break
+        done
+        [[ "$answer" == *'"id":48'* && "$answer" == *'"decision":"decline"'* ]] || exit 24
+        while IFS= read -r -t 6 answer; do
+          [[ "$answer" == *'"id":47'* ]] && break
+        done
+        [[ "$answer" == *'"id":47'* && "$answer" == *'"decision":"decline"'* ]] || exit 25
+      fi
+      printf '%s\n' '{"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn","status":"completed"}}}'
       : > emitted ;;
   esac
 done
@@ -199,6 +211,8 @@ fn offline_turn() -> Result<()> {
         let root = std::env::current_dir()?;
         run_fixture(&root, Scenario::Single)?;
         run_fixture(&root, Scenario::CheckpointInProgress)?;
+        run_fixture(&root, Scenario::OfflineApproval)?;
+        run_fixture(&root, Scenario::DelayedQueue)?;
         run_fixture(&root, Scenario::Unseeded)?;
         run_fixture(&root, Scenario::Queued)?;
         run_fixture(&root, Scenario::PassiveObserver)?;
@@ -228,6 +242,8 @@ fn offline_turn() -> Result<()> {
 enum Scenario {
     Single,
     CheckpointInProgress,
+    OfflineApproval,
+    DelayedQueue,
     Unseeded,
     Queued,
     PassiveObserver,
@@ -237,13 +253,19 @@ enum Scenario {
 fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
     let queue = matches!(
         scenario,
-        Scenario::Queued | Scenario::PassiveObserver | Scenario::OwnerLeavesAfterTurn
+        Scenario::Queued
+            | Scenario::PassiveObserver
+            | Scenario::OwnerLeavesAfterTurn
+            | Scenario::DelayedQueue
     );
     println!("offline scenario={scenario:?}");
     let dir = root.join(format!("offline-{}", Uuid::new_v4()));
     fs::create_dir_all(&dir)?;
     let dir = dir.canonicalize()?;
     let blocked = scenario == Scenario::CheckpointInProgress;
+    if scenario == Scenario::OfflineApproval {
+        fs::write(dir.join("approval"), b"")?;
+    }
     if blocked || scenario == Scenario::Queued {
         fs::create_dir(dir.join(".git"))?;
     }
@@ -277,8 +299,11 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
     let mid = session.messages[0].id;
     session.status = SessionStatus::Working;
     let follow_up = QueuedMessage::new("probe-prompt-next");
+    let composing = session.clone();
     let expected_turns = if queue {
-        session.queued_messages.push(follow_up.clone());
+        if scenario != Scenario::DelayedQueue {
+            session.queued_messages.push(follow_up.clone());
+        }
         2
     } else {
         1
@@ -378,7 +403,10 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
         } else {
             None
         };
-        if scenario == Scenario::OwnerLeavesAfterTurn {
+        if matches!(
+            scenario,
+            Scenario::OwnerLeavesAfterTurn | Scenario::DelayedQueue
+        ) {
             fs::write(dir.join("disconnected"), b"")?;
             loop {
                 if let ServerMessage::Event(event) = first.read()?
@@ -390,12 +418,185 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
             // The session gate ensures the online queue decision is complete.
             first.request(sid, rid, Command::SessionHead)?;
             ensure!(fs::read_to_string(dir.join("submissions"))?.lines().count() == 1);
+            if scenario == Scenario::DelayedQueue {
+                // The first turn settled before the writer could commit a
+                // follow-up typed while streaming. Its owner is still online.
+                let save = |snapshot: &AgentSession| Command::SaveTaskState {
+                    compact_ack: Some(true),
+                    projects: vec![],
+                    live_session_ids: vec![],
+                    sessions: vec![snapshot.clone()],
+                };
+                let mut delayed = composing;
+                delayed.updated_at -= 1;
+                delayed.title = "stale title".into();
+                // Remove the first follow-up while the same sequence is
+                // still displayed. The daemon must honor this cancellation
+                // before taking over the queue on disconnect.
+                let mut cancelled = delayed.clone();
+                cancelled
+                    .queued_messages
+                    .push(QueuedMessage::new("probe-prompt-cancelled"));
+                let mut old = cancelled.clone();
+                old.updated_at -= 2;
+                for snapshot in [&cancelled, &old] {
+                    ensure!(matches!(
+                        first.request(Uuid::nil(), Uuid::nil(), save(snapshot))?,
+                        ResponsePayload::Ack
+                    ));
+                }
+                let mut other = Wire::open(addr, &token)?;
+                old.queued_messages.clear();
+                old.updated_at += 1;
+                first.request(Uuid::nil(), Uuid::nil(), save(&old))?;
+                ensure!(
+                    matches!(
+                        other.request(sid, Uuid::nil(), Command::HydrateSession { session_id: sid })?,
+                        ResponsePayload::Session { session: Some(task) } if task.queued_messages.len() == 1
+                    ),
+                    "older queue echo lowered the cancellation watermark"
+                );
+                ensure!(matches!(
+                    first.request(Uuid::nil(), Uuid::nil(), save(&delayed))?,
+                    ResponsePayload::Ack
+                ));
+                ensure!(
+                    matches!(
+                        other.request(sid, Uuid::nil(), Command::HydrateSession { session_id: sid })?,
+                        ResponsePayload::Session { session: Some(task) } if task.queued_messages.is_empty()
+                    ),
+                    "cancelled follow-up remained queued after acknowledgement"
+                );
+                delayed.queued_messages.push(follow_up.clone());
+                for snapshot in [&delayed, &delayed, &cancelled] {
+                    ensure!(matches!(
+                        first.request(Uuid::nil(), Uuid::nil(), save(snapshot))?,
+                        ResponsePayload::Ack
+                    ));
+                }
+                let mut before = delayed.clone();
+                before.queued_messages.clear();
+                other.request(Uuid::nil(), Uuid::nil(), save(&before))?;
+                other.close()?;
+                before.updated_at -= 1;
+                first.request(Uuid::nil(), Uuid::nil(), save(&before))?;
+                let ResponsePayload::Session {
+                    session: Some(latest),
+                } = first.request(
+                    sid,
+                    Uuid::nil(),
+                    Command::HydrateSession { session_id: sid },
+                )?
+                else {
+                    bail!("missing merged queue")
+                };
+                ensure!(
+                    latest.queued_messages.len() == 1
+                        && latest.queued_messages[0].id == follow_up.id,
+                    "delayed save acknowledged but new queued message missing or duplicated"
+                );
+                ensure!(latest.title != delayed.title && latest.updated_at > delayed.updated_at);
+                ensure!(
+                    latest.messages[1].content == "offline-assistant"
+                        && latest.status == SessionStatus::Idle
+                );
+            }
             first.close().context("closing queue owner")?;
         } else {
             first.close().context("disconnecting submitting client")?;
             fs::write(dir.join("disconnected"), b"")?;
         }
         let deadline = Instant::now() + TIMEOUT;
+        if scenario == Scenario::OfflineApproval {
+            let mut approver = Wire::open(addr, &token)?;
+            // The client's usual replay filter skips all frames already in
+            // the hydrated cursor, including the pending approval.
+            let cursor = loop {
+                let ResponsePayload::Session {
+                    session: Some(task),
+                } = approver.request(
+                    sid,
+                    Uuid::nil(),
+                    Command::HydrateSession { session_id: sid },
+                )?
+                else {
+                    bail!("missing pending session")
+                };
+                // A second frame may arrive while the older hydration
+                // response is in flight. Wait until the snapshot covers both.
+                if task.status == SessionStatus::Waiting
+                    && let Some(cursor) = task.runtime_event_cursor
+                    && approver
+                        .events
+                        .iter()
+                        .filter(|e| e.event.kind == "permission" && e.sequence <= cursor.sequence)
+                        .count()
+                        == 2
+                {
+                    break cursor;
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "no pending approval, status={:?}, events={:?}",
+                    task.status,
+                    approver
+                        .events
+                        .iter()
+                        .map(|e| &e.event.kind)
+                        .collect::<Vec<_>>()
+                );
+                thread::sleep(Duration::from_millis(20));
+            };
+            let ResponsePayload::SessionRuntime {
+                runtime_id: Some(active),
+                pending_challenges: Some(pending),
+                ..
+            } = approver.request(sid, Uuid::nil(), Command::AttachSession)?
+            else {
+                bail!("missing approval on reattach")
+            };
+            ensure!(active == rid && pending.len() == 2);
+            let challenge = &pending[1];
+            ensure!(
+                challenge.epoch == cursor.epoch
+                    && challenge.runtime_id == rid
+                    && challenge.session_id == sid
+                    && challenge.sequence == cursor.sequence
+            );
+            ensure!(
+                challenge.event.kind == "permission"
+                    && challenge.event.payload["requestId"] == "48"
+            );
+            approver.request(
+                sid,
+                rid,
+                Command::Respond {
+                    request_id: "48".into(),
+                    option_id: "decline".into(),
+                },
+            )?;
+            // Only one approval is visible at a time. Completing the latest
+            // must bring back its predecessor without a second reconnect.
+            ensure!(
+                approver.events.iter().any(|e| e.sequence > cursor.sequence
+                    && e.event.kind == "permission"
+                    && e.event.payload["requestId"] == "47"),
+                "earlier pending approval was hidden"
+            );
+            approver.request(
+                sid,
+                rid,
+                Command::Respond {
+                    request_id: "47".into(),
+                    option_id: "decline".into(),
+                },
+            )?;
+            ensure!(
+                matches!(approver.request(sid, Uuid::nil(), Command::AttachSession)?,
+                ResponsePayload::SessionRuntime { pending_challenges: Some(pending), .. } if pending.is_empty())
+            );
+            approver.close()?;
+        }
         // Observe committed transactions from a separate read-only connection.
         // Do not subscribe or hydrate until the provider has finished offline.
         let reader = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;

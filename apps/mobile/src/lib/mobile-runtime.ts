@@ -14,6 +14,12 @@ export interface MobileRuntimeClock {
   randomUUID: () => string;
 }
 
+/** A new request can replace the visible panel before the first reply
+ * returns. Keep its pending button and form state local to the request. */
+export function requestPanelKey(sessionId: string, requestId: string): string {
+  return sessionId + ':' + requestId;
+}
+
 export interface NewSessionOptions {
   model?: string | null;
   reasoningEffort?: string | null;
@@ -255,9 +261,10 @@ export function runtimeEventAlreadyApplied(session: AgentSession, event: Sequenc
 export function shouldApplyRuntimeEvent(
   session: AgentSession,
   event: SequencedEvent,
+  legacyReplay = true,
 ): boolean {
   if (!runtimeEventAlreadyApplied(session, event)) return true;
-  return session.status === 'waiting' && (
+  return legacyReplay && session.status === 'waiting' && (
     event.event.kind === 'permission' || event.event.kind === 'userInputRequested'
   );
 }
