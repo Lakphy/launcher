@@ -16,6 +16,13 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.4.4]
+
+- Reconnect to a task and read its latest reply while Launcher finishes saving the Git checkpoint. The list of changed files refreshes when the checkpoint is ready.
+- Keep queued messages moving when the sending device disconnects, even if another device retries a message that Launcher already accepted.
+- Skip unnecessary Git checks outside repositories and stop waiting indefinitely for stalled Git filters or helpers.
+- Protect rollback points from late requests and report unreadable checkpoints before reverting files.
+
 ## [0.4.3]
 
 - Protect drafts edited on multiple devices. With an updated daemon, Launcher keeps the newer draft and saves conflicting unsent text in `draft-recovery/` beside the daemon database.
