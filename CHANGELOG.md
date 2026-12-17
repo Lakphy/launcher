@@ -16,6 +16,14 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.4.5]
+
+- Keep queued follow-ups when a task finishes during a save or fails to start. Cancelled messages stay cancelled after disconnecting.
+- Restore pending approvals and questions after reconnecting to an updated daemon. When several requests arrive together, answering one reveals the next.
+- Keep draft saves responsive while Git finishes a checkpoint and protect saved conversations when task details cannot be read.
+- Apply an early Stop request to the intended Codex turn, even when Codex has yet to report that the turn started.
+- On macOS and Linux, finish reading the agent's final output without waiting for background tools to exit.
+
 ## [0.4.4]
 
 - Reconnect to a task and read its latest reply while Launcher finishes saving the Git checkpoint. The list of changed files refreshes when the checkpoint is ready.
