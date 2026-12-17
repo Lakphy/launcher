@@ -160,6 +160,7 @@ impl Authority {
         cwd: PathBuf,
         session_id: Uuid,
         turn_count: usize,
+        events: Option<&EventSink>,
     ) -> anyhow::Result<Checkpoint> {
         let mut timer = crate::checkpoint::CaptureTimer::new(session_id, turn_count);
         let key = (cwd.clone(), session_id, turn_count);
@@ -236,6 +237,10 @@ impl Authority {
                     return Err(error).context("could not persist the captured checkpoint");
                 }
                 self.pending_checkpoints.lock().remove(&key);
+                drop(state);
+                if let Some(events) = events {
+                    events.checkpoint_published(session_id, key.1);
+                }
             }
         }
         timer.stage("persist", Some(checkpoint.files.len()));
@@ -902,6 +907,11 @@ impl LauncherBackend {
                     .find(|session| session.id == session_id)
                 {
                     self.tasks.task_store.hydrate(session)?;
+                    // Register under the same lock as save_checkpoint, so a
+                    // concurrent publish can't pass this snapshot unnoticed.
+                    if !request.request_id.is_nil() {
+                        events.reading_checkpoint(session);
+                    }
                     Some(session.clone())
                 } else {
                     None
@@ -1192,14 +1202,79 @@ impl LauncherBackend {
                     },
             } => Ok(ResponsePayload::Workspace {
                 result: WorkspaceResult::Checkpoint {
-                    checkpoint: self
-                        .tasks
-                        .capture_turn_checkpoint(cwd, session_id, turn_count)?,
+                    checkpoint: self.tasks.capture_turn_checkpoint(
+                        cwd,
+                        session_id,
+                        turn_count,
+                        Some(&events),
+                    )?,
                 },
             }),
-            Command::Workspace { operation } => Ok(ResponsePayload::Workspace {
-                result: crate::workspace::execute_for_client(operation, Some(&events))?,
-            }),
+            Command::Workspace {
+                operation:
+                    WorkspaceOperation::ReadCheckpoint {
+                        session_id,
+                        turn_id,
+                    },
+            } => {
+                // A second hydration would also acknowledge newly queued
+                // messages that the reconnecting client has never displayed.
+                let mut state = self.tasks.task_state.lock();
+                let mut result = WorkspaceResult::Ack;
+                if let Some(session) = state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    let resident = session.detail_loaded;
+                    self.tasks.task_store.hydrate(session)?;
+                    if let Some(checkpoint) = session
+                        .turns
+                        .iter()
+                        .rev()
+                        .find(|turn| turn.id == turn_id)
+                        .and_then(|turn| turn.checkpoint.clone())
+                    {
+                        result = WorkspaceResult::Checkpoint { checkpoint };
+                    }
+                    if !resident {
+                        session.release_transcript();
+                    }
+                }
+                Ok(ResponsePayload::Workspace { result })
+            }
+            Command::Workspace { operation } => {
+                if let WorkspaceOperation::CaptureTurnStart {
+                    session_id,
+                    turn_count,
+                    ..
+                } = &operation
+                {
+                    // A reconnect can enqueue a capture while the offline
+                    // worker is starting the same turn. Once accepted, its
+                    // pre-prompt snapshot must never include provider edits.
+                    // A client may have saved a provisional turn before Prompt.
+                    let mut state = self.tasks.task_state.lock();
+                    if let Some(session) = state.sessions.iter_mut().find(|s| s.id == *session_id) {
+                        let resident = session.detail_loaded;
+                        self.tasks.task_store.hydrate(session)?;
+                        let turn = session
+                            .turns
+                            .iter()
+                            .rev()
+                            .find(|t| t.turn_count == *turn_count)
+                            .map(|t| (t.id, t.provider_turn_started));
+                        if !resident {
+                            session.release_transcript();
+                        }
+                        if let Some((id, started)) = turn
+                            && (started
+                                || self.tasks.task_store.prompt_recorded(*session_id, id)?)
+                        {
+                            bail!("cannot replace the starting checkpoint of an accepted turn");
+                        }
+                    }
+                }
+                Ok(ResponsePayload::Workspace {
+                    result: crate::workspace::execute_for_client(operation, Some(&events))?,
+                })
+            }
             command @ (Command::OpenTerminal { .. }
             | Command::CreateTerminal { .. }
             | Command::ListTerminals { .. }
@@ -1330,9 +1405,8 @@ impl LauncherBackend {
 impl Backend for LauncherBackend {
     fn handle(&self, request: Request, events: EventSink) -> anyhow::Result<ResponsePayload> {
         self.discovery.run(request, |request| {
-            let gates = self.tasks.gates_for(&request);
-            let _guards = gates.iter().map(|g| g.lock()).collect::<Vec<_>>();
-            self.execute_request(request, events)
+            self.tasks
+                .with_session_access(request, |request| self.execute_request(request, events))
         })
     }
 
@@ -1820,12 +1894,12 @@ impl LauncherBackend {
         let _write = crate::repo_sync::Checkout::open(&root)?.begin_write()?;
         let turn_start_ref = crate::checkpoint::turn_start_ref(session_id, turn_count);
         let retained_ref = crate::checkpoint::checkpoint_ref(session_id, retained_turn_count);
-        let restore_ref = if crate::checkpoint::has_ref(&cwd, &turn_start_ref) {
+        let restore_ref = if crate::checkpoint::try_has_ref(&cwd, &turn_start_ref)? {
             turn_start_ref
         } else {
             retained_ref
         };
-        if !crate::checkpoint::has_ref(&cwd, &restore_ref) {
+        if !crate::checkpoint::try_has_ref(&cwd, &restore_ref)? {
             bail!("the checkpoint before this message is unavailable");
         }
 
@@ -3064,7 +3138,7 @@ mod tests {
         assert!(
             backend
                 .tasks
-                .capture_turn_checkpoint(cwd.clone(), id, 2)
+                .capture_turn_checkpoint(cwd.clone(), id, 2, None)
                 .is_err()
         );
         assert!(
@@ -3078,7 +3152,7 @@ mod tests {
         sql.execute_batch("DROP TRIGGER reject_insert").unwrap();
         let checkpoint = backend
             .tasks
-            .capture_turn_checkpoint(cwd.clone(), id, 2)
+            .capture_turn_checkpoint(cwd.clone(), id, 2, None)
             .unwrap();
         assert_eq!(checkpoint, pending);
         let saved = std::process::Command::new("git")

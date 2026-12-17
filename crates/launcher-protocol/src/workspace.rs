@@ -222,6 +222,12 @@ pub enum WorkspaceOperation {
         session_id: Uuid,
         turn_count: usize,
     },
+    /// Wait for a pending capture, then return its stored checkpoint or Ack.
+    /// Never run Git or acknowledge queue entries. Requires readCheckpoint.
+    ReadCheckpoint {
+        session_id: Uuid,
+        turn_id: Uuid,
+    },
     CaptureRef {
         #[ts(type = "string")]
         cwd: PathBuf,

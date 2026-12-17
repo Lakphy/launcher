@@ -369,6 +369,18 @@ impl StateStore {
         self.with_db(|db| head(db, id))
     }
 
+    pub(crate) fn prompt_recorded(&self, session: Uuid, turn: Uuid) -> io::Result<bool> {
+        self.with_db(|db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operations
+                 WHERE session_id=?1 AND turn_id=?2 AND kind='prompt')",
+                params![session.to_string(), turn.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(to_io_error)
+        })
+    }
+
     /// Older snapshots cannot restore an explicitly removed or dispatched
     /// entry. A client that wants to resubmit creates a new queue identity.
     pub(crate) fn discard_retired_queue(&self, session: &mut AgentSession) -> io::Result<bool> {

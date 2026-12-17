@@ -74,6 +74,56 @@ fn attach_driver(
     Ok(Some((session, PreparedDriver { handle, events })))
 }
 
+// A reconnect can read a completed turn while Git is still working.
+// Wait only for the saved checkpoint. A second CaptureTurn could include
+// files from the next turn, and a full hydration would observe its queue.
+fn read_published_checkpoint(
+    client: &launcher_client::DaemonClient,
+    session_id: Uuid,
+    turn_id: Uuid,
+) -> anyhow::Result<Option<Checkpoint>> {
+    use launcher_client::{Command, ResponsePayload, WorkspaceOperation, WorkspaceResult};
+    if !client
+        .daemon_info()
+        .capabilities
+        .iter()
+        .any(|c| c == "readCheckpoint")
+    {
+        return Ok(None);
+    }
+    let ResponsePayload::Workspace {
+        result: WorkspaceResult::Checkpoint { checkpoint },
+    } = client.request(
+        Uuid::nil(),
+        Uuid::nil(),
+        Command::Workspace {
+            operation: WorkspaceOperation::ReadCheckpoint {
+                session_id,
+                turn_id,
+            },
+        },
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(checkpoint))
+}
+
+fn merge_published_checkpoint(
+    session: &mut AgentSession,
+    turn_id: Uuid,
+    checkpoint: Checkpoint,
+) -> bool {
+    let Some(turn) = session.turns.iter_mut().rev().find(|t| t.id == turn_id) else {
+        return false;
+    };
+    if turn.turn_count != checkpoint.turn_count || turn.checkpoint.is_some() {
+        return false;
+    }
+    turn.checkpoint = Some(checkpoint);
+    true
+}
+
 fn load_remote_task_state(
     client: &launcher_client::DaemonClient,
     reconnected: bool,
@@ -1403,6 +1453,9 @@ impl Launcher {
                 }
                 *local = full.clone();
                 selected_refreshed |= self.state.selected_session == Some(full.id);
+                if self.runtimes.contains_key(&full.id) {
+                    self.refresh_recovered_checkpoint(full.id, cx);
+                }
             }
         }
         if selected_refreshed {
@@ -1557,6 +1610,7 @@ impl Launcher {
                         self.state.sessions[index] = session;
                     }
                     self.install_prepared_driver(session_id, prepared);
+                    self.refresh_recovered_checkpoint(session_id, cx);
                     if self.state.selected_session == Some(session_id) {
                         self.reset_visible_state();
                         self.reset_transcript_rows(self.transcript_row_count());
@@ -1596,6 +1650,59 @@ impl Launcher {
                 eprintln!("could not attach desktop to daemon session {session_id}: {error:#}");
             }
         }
+    }
+
+    fn refresh_recovered_checkpoint(&self, session_id: Uuid, cx: &mut Context<Self>) {
+        let Some(turn) = self
+            .state
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .and_then(|s| s.turns.last())
+            .filter(|t| t.status != TurnStatus::Running && t.checkpoint.is_none())
+        else {
+            return;
+        };
+        if self.checkpoint_capture_pending(session_id, turn.turn_count) {
+            return;
+        }
+        let turn_id = turn.id;
+        let daemon = self.daemon.clone();
+        cx.spawn(async move |launcher, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let client = daemon.client();
+                    let result = read_published_checkpoint(&client, session_id, turn_id);
+                    (client, result)
+                })
+                .await;
+            let (client, Ok(Some(checkpoint))) = result else {
+                return;
+            };
+            let _ = launcher.update(cx, |launcher, cx| {
+                if client.is_disconnected() {
+                    return;
+                }
+                let previous = launcher.snapshot_selected_transcript_rows(session_id);
+                // Do not dirty the transcript or replace later live events.
+                if let Some(session) = launcher
+                    .state
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.id == session_id)
+                    && merge_published_checkpoint(session, turn_id, checkpoint)
+                {
+                    launcher.invalidate_checkpoint_refs();
+                    if let Some(previous) = previous {
+                        launcher.splice_transcript_rows_after_visibility_change(&previous);
+                        launcher.remeasure_changed_files(turn_id);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn interrupt_orphaned_runtime(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
@@ -4913,6 +5020,50 @@ mod version_tests {
 #[cfg(test)]
 mod save_catalog_tests {
     use super::*;
+
+    #[test]
+    fn late_checkpoint_preserves_the_next_turn_and_its_pending_approval() {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        let first = session.begin_turn("before reconnect");
+        session.finish_active_turn(TurnStatus::Completed);
+        let checkpoint = Checkpoint {
+            turn_count: session.turns[0].turn_count,
+            git_ref: "refs/launcher/checkpoint".into(),
+            status: CheckpointStatus::Ready,
+            files: Vec::new(),
+            additions: 1,
+            deletions: 0,
+            created_at: unix_time(),
+        };
+        let second = session.begin_turn("queued follow-up");
+        session.status = SessionStatus::Waiting;
+        let cursor = crate::model::RuntimeEventCursor {
+            runtime_id: Uuid::new_v4(),
+            epoch: Uuid::new_v4(),
+            sequence: 17,
+        };
+        session.runtime_event_cursor = Some(cursor);
+        assert!(!merge_published_checkpoint(
+            &mut session,
+            Uuid::new_v4(),
+            checkpoint.clone()
+        ));
+        assert!(merge_published_checkpoint(
+            &mut session,
+            first,
+            checkpoint.clone()
+        ));
+        assert!(!merge_published_checkpoint(
+            &mut session,
+            first,
+            checkpoint.clone()
+        ));
+        assert_eq!(session.turns[0].checkpoint, Some(checkpoint));
+        assert!(session.turns[1].checkpoint.is_none());
+        assert_eq!(session.active_turn_id(), Some(second));
+        assert_eq!(session.status, SessionStatus::Waiting);
+        assert_eq!(session.runtime_event_cursor, Some(cursor));
+    }
 
     #[test]
     fn catalog_keeps_new_and_modified_tasks_and_hides_pending_removals() {

@@ -37,6 +37,7 @@ pub(crate) fn execute_for_client(
     };
     Ok(match operation {
         WorkspaceOperation::AwaitMutation { .. } => bail!("mutation receipts require a daemon"),
+        WorkspaceOperation::ReadCheckpoint { .. } => bail!("stored checkpoints require a daemon"),
         WorkspaceOperation::ListTree {
             root,
             expanded_paths,
@@ -289,10 +290,10 @@ pub(crate) fn execute_for_client(
             WorkspaceResult::Ack
         }
         WorkspaceOperation::HasRef { cwd, git_ref } => WorkspaceResult::Bool {
-            value: crate::checkpoint::has_ref(&cwd, &git_ref),
+            value: crate::checkpoint::try_has_ref(&cwd, &git_ref)?,
         },
         WorkspaceOperation::SessionTurnRefs { cwd, session_id } => {
-            let mut turn_counts = crate::checkpoint::session_turn_refs(&cwd, session_id)
+            let mut turn_counts = crate::checkpoint::try_session_turn_refs(&cwd, session_id)?
                 .into_iter()
                 .collect::<Vec<_>>();
             turn_counts.sort_unstable();

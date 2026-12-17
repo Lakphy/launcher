@@ -127,6 +127,7 @@ pub trait Backend: Send + Sync + 'static {
 pub struct EventSink {
     observed: Weak<Mutex<QueueObservations>>,
     subscriber_id: Option<u64>,
+    is_prompt_request: bool,
     session_id: Uuid,
     runtime_id: Uuid,
     hub: Arc<Hub>,
@@ -140,6 +141,23 @@ struct QueueObservations {
     sessions: HashMap<Uuid, Vec<Uuid>>,
     ids: usize,
     files: HashMap<std::path::PathBuf, String>,
+    checkpoints: HashMap<(Uuid, Uuid), CheckpointRead>,
+}
+
+// A completed turn may be readable before Git has produced its checkpoint.
+// Coalesce concurrent reads, even when publication races response encoding.
+#[derive(Default)]
+struct CheckpointRead {
+    encoding: usize,
+    refresh: Option<Utf8Bytes>,
+}
+
+fn missing_checkpoint(session: &AgentSession) -> Option<(Uuid, Uuid)> {
+    session
+        .turns
+        .last()
+        .filter(|t| t.status != crate::model::TurnStatus::Running && t.checkpoint.is_none())
+        .map(|t| (session.id, t.id))
 }
 
 impl QueueObservations {
@@ -161,6 +179,51 @@ impl QueueObservations {
 }
 
 impl EventSink {
+    pub(crate) fn reading_checkpoint(&self, session: &AgentSession) {
+        if let Some(key) = missing_checkpoint(session)
+            && let Some(window) = self.observed.upgrade()
+        {
+            let mut window = window.lock();
+            // Older imported sessions may never receive a checkpoint.
+            if window.checkpoints.len() >= 4096 && !window.checkpoints.contains_key(&key) {
+                window.checkpoints.retain(|_, read| read.encoding != 0);
+            }
+            window.checkpoints.entry(key).or_default().encoding += 1;
+        }
+    }
+
+    pub(crate) fn checkpoint_published(&self, session: Uuid, turn: Uuid) {
+        let mut state = self.hub.state.lock();
+        let revision = state.task_state_revision.saturating_add(1);
+        let key = (session, turn);
+        let mut changed = false;
+        for outgoing in state.subscribers.values() {
+            let mut window = outgoing.observed.lock();
+            let Some(read) = window.checkpoints.get_mut(&key) else {
+                continue;
+            };
+            // This is not a replay gap. A forced resync can discard approval
+            // requests from a queued turn that starts just after publication.
+            changed = true;
+            let message = ServerMessage::TaskStateChanged {
+                revision,
+                session_ids: vec![session],
+            };
+            let text = serde_json::to_string(&message)
+                .expect("checkpoint refresh")
+                .into();
+            if read.encoding == 0 {
+                window.checkpoints.remove(&key);
+                outgoing.enqueue(text);
+            } else {
+                read.refresh = Some(text);
+            }
+        }
+        if changed {
+            state.task_state_revision = revision;
+        }
+    }
+
     pub(crate) fn update_progress(
         &self,
         request_id: Uuid,
@@ -207,6 +270,21 @@ impl EventSink {
                 window.files.clear();
             }
             window.files.insert(path, version.to_owned());
+        }
+    }
+
+    pub(crate) fn claim_prompt_owner(&self) {
+        // Offline submissions reuse the Start sink. Its subscriber may
+        // still be watching, but it never accepted ownership of this turn.
+        if self.is_prompt_request
+            && let Some(owner) = self.subscriber_id
+        {
+            let mut state = self.hub.state.lock();
+            if state.active_runtimes.get(&self.session_id) == Some(&self.runtime_id) {
+                state
+                    .prompt_owners
+                    .insert(self.session_id, (self.runtime_id, owner));
+            }
         }
     }
 
@@ -575,6 +653,7 @@ impl Hub {
         EventSink {
             observed: Weak::new(),
             subscriber_id: None,
+            is_prompt_request: false,
             session_id,
             runtime_id,
             hub: self.clone(),
@@ -1188,6 +1267,7 @@ fn handle_connection(
                 "conditionalDrafts".into(),
                 "workspaceReceipts".into(),
                 "versionedFiles".into(),
+                "readCheckpoint".into(),
                 "pagedResume".into(),
                 "sessionHeads".into(),
                 "resyncRequired".into(),
@@ -1558,17 +1638,9 @@ fn process_request(
                 | Command::CloseSession
         );
         let started = std::time::Instant::now();
-        // Reserve ownership before the driver can finish synchronously. Only
-        // the originating connection advances its queue. An unrelated observer
-        // must never strand an offline queue. Commands are serialized by session.
-        let previous_owner = matches!(request.command, Command::Prompt { .. }).then(|| {
-            hub.state
-                .lock()
-                .prompt_owners
-                .insert(session_id, (runtime_id, source_subscriber_id))
-        });
         let mut sink = hub.event_sink(session_id, runtime_id);
         sink.subscriber_id = Some(source_subscriber_id);
+        sink.is_prompt_request = matches!(request.command, Command::Prompt { .. });
         sink.observed = Arc::downgrade(&outgoing.observed);
         let notify_write = notification && matches!(request.command, Command::WriteTerminal { .. });
         let result = backend.handle(request, sink);
@@ -1587,16 +1659,6 @@ fn process_request(
                 0,
                 WireDriverEvent::new("terminalError", error.to_string().into()),
             ));
-        }
-        if result.is_err()
-            && let Some(previous) = previous_owner
-        {
-            let mut state = hub.state.lock();
-            if let Some(owner) = previous {
-                state.prompt_owners.insert(session_id, owner);
-            } else {
-                state.prompt_owners.remove(&session_id);
-            }
         }
         let elapsed = started.elapsed();
         launcher_diagnostics::request_handled();
@@ -1778,6 +1840,15 @@ impl QueuedFrame {
 }
 
 fn enqueue_response(outgoing: &Outbox, request_id: Uuid, outcome: ResponseOutcome) {
+    let snapshot = match &outcome {
+        ResponseOutcome::Ok {
+            payload:
+                ResponsePayload::Session {
+                    session: Some(session),
+                },
+        } => missing_checkpoint(session),
+        _ => None,
+    };
     let message = ServerMessage::Response {
         request_id,
         outcome,
@@ -1797,6 +1868,20 @@ fn enqueue_response(outgoing: &Outbox, request_id: Uuid, outcome: ResponseOutcom
         }
         Err(_) => {
             outgoing.messages.close();
+        }
+    }
+    if let Some(key) = snapshot {
+        let mut window = outgoing.observed.lock();
+        if let Some(read) = window.checkpoints.get_mut(&key)
+            && read.encoding != 0
+        {
+            read.encoding -= 1;
+            if read.encoding == 0
+                && let Some(text) = read.refresh.take()
+            {
+                window.checkpoints.remove(&key);
+                outgoing.enqueue(text);
+            }
         }
     }
 }
@@ -1897,6 +1982,47 @@ mod tests {
     fn test_outbox() -> (Outbox, TestMessages) {
         let (tx, rx) = Outbox::bounded(128);
         (tx, TestMessages(rx))
+    }
+
+    #[test]
+    fn checkpoint_refresh_follows_all_incomplete_snapshots_and_only_reaches_the_reader() {
+        let hub = Arc::new(Hub::default());
+        let (other, unrelated) = test_outbox();
+        hub.subscribe(&[], other);
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        let turn = session.begin_turn("offline");
+        session.finish_active_turn(crate::model::TurnStatus::Completed);
+        for modern in [false, true] {
+            let (mut outgoing, rx) = test_outbox();
+            outgoing.resumable = modern;
+            hub.subscribe(&[], outgoing.clone());
+            let mut reader = hub.event_sink(session.id, Uuid::nil());
+            reader.observed = Arc::downgrade(&outgoing.observed);
+            reader.reading_checkpoint(&session);
+            reader.reading_checkpoint(&session);
+            reader.checkpoint_published(session.id, turn);
+            for _ in 0..2 {
+                enqueue_response(
+                    &outgoing,
+                    Uuid::new_v4(),
+                    ResponseOutcome::Ok {
+                        payload: ResponsePayload::Session {
+                            session: Some(session.clone()),
+                        },
+                    },
+                );
+                assert!(matches!(
+                    decode(rx.0.try_recv().unwrap()),
+                    ServerMessage::Response { .. }
+                ));
+            }
+            assert!(matches!(decode(rx.0.try_recv().unwrap()),
+                ServerMessage::TaskStateChanged { session_ids, .. } if session_ids == [session.id]
+            ));
+            reader.checkpoint_published(session.id, turn);
+            assert!(rx.0.is_empty());
+            assert!(unrelated.0.is_empty());
+        }
     }
 
     #[test]
@@ -2873,6 +2999,7 @@ mod tests {
                 "conditionalDrafts",
                 "workspaceReceipts",
                 "versionedFiles",
+                "readCheckpoint",
                 "pagedResume",
                 "sessionHeads",
                 "resyncRequired",

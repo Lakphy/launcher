@@ -6,6 +6,7 @@ use crate::model::{
     BackgroundWorkEvent, BackgroundWorkKey, BackgroundWorkKind, MessageRole, Project, QueuedMessage,
 };
 use crate::persistence::journal::{Change, Operation};
+use parking_lot::{RwLock, RwLockUpgradableReadGuard, RwLockWriteGuard};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,7 @@ pub(super) struct Authority {
     pub removed_session_ids: Mutex<HashSet<Uuid>>,
     pub checkpoint_capture_locks: Mutex<HashMap<(PathBuf, Uuid, usize), Weak<Mutex<()>>>>,
     pub pending_checkpoints: Mutex<HashMap<(Uuid, Uuid), Checkpoint>>,
-    gates: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
+    gates: Mutex<HashMap<Uuid, Weak<RwLock<()>>>>,
     seeds: Mutex<HashMap<Uuid, Seed>>,
     background: Mutex<HashMap<Uuid, HashSet<BackgroundWorkKey>>>,
     stalled: Mutex<HashMap<Uuid, Uuid>>,
@@ -84,7 +85,7 @@ impl Authority {
         })
     }
 
-    fn gate(&self, id: Uuid) -> Arc<Mutex<()>> {
+    fn gate(&self, id: Uuid) -> Arc<RwLock<()>> {
         let mut gates = self.gates.lock();
         if let Some(existing) = gates.get(&id).and_then(Weak::upgrade) {
             return existing;
@@ -92,24 +93,56 @@ impl Authority {
         if gates.len() > 256 {
             gates.retain(|_, gate| gate.strong_count() > 0);
         }
-        let gate = Arc::new(Mutex::new(()));
+        let gate = Arc::new(RwLock::new(()));
         gates.insert(id, Arc::downgrade(&gate));
         gate
     }
 
-    pub fn gates_for(&self, request: &Request) -> Vec<Arc<Mutex<()>>> {
-        let mut ids = match &request.command {
-            Command::SaveTaskState { sessions, .. } => sessions.iter().map(|s| s.id).collect(),
-            Command::Workspace {
-                operation: WorkspaceOperation::CaptureTurn { session_id, .. },
-            } => vec![*session_id],
-            Command::HydrateSession { session_id } => vec![*session_id],
-            _ if !request.session_id.is_nil() => vec![request.session_id],
-            _ => Vec::new(),
+    pub fn with_session_access<T>(&self, request: Request, run: impl FnOnce(Request) -> T) -> T {
+        // Reconnection needs the last published runtime and transcript.
+        // Neither depends on Git finishing the checkpoint for that turn.
+        // Other requests (including SessionHead barriers) keep write ordering.
+        let snapshot = match &request.command {
+            Command::AttachSession => Some(request.session_id),
+            Command::HydrateSession { session_id } => Some(*session_id),
+            _ => None,
         };
-        ids.sort_unstable();
-        ids.dedup();
-        ids.into_iter().map(|id| self.gate(id)).collect()
+        if let Some(id) = snapshot {
+            let gate = self.gate(id);
+            let _read = gate.read();
+            return run(request);
+        }
+        if let Command::Workspace {
+            operation:
+                WorkspaceOperation::CaptureTurn { session_id, .. }
+                | WorkspaceOperation::CaptureTurnStart { session_id, .. }
+                | WorkspaceOperation::ReadCheckpoint { session_id, .. },
+        } = &request.command
+        {
+            let gate = self.gate(*session_id);
+            let _checkpoint = gate.upgradable_read();
+            return run(request);
+        }
+        if let Command::SaveTaskState { sessions, .. } = &request.command {
+            // Reserve in ID order first. Waiting on a slow checkpoint in
+            // one session must not block readers of the rest of the batch.
+            let mut ids = sessions.iter().map(|s| s.id).collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids.dedup();
+            let gates = ids.into_iter().map(|id| self.gate(id)).collect::<Vec<_>>();
+            let reservations = gates
+                .iter()
+                .map(|g| g.upgradable_read())
+                .collect::<Vec<_>>();
+            let _write = reservations
+                .into_iter()
+                .map(RwLockUpgradableReadGuard::upgrade)
+                .collect::<Vec<_>>();
+            return run(request);
+        }
+        let gate = (!request.session_id.is_nil()).then(|| self.gate(request.session_id));
+        let _write = gate.as_ref().map(|g| g.write());
+        run(request)
     }
 
     pub fn blockers(&self) -> Vec<(&'static str, usize)> {
@@ -482,6 +515,8 @@ impl Authority {
         )?;
         // Only this edge has a provider side effect. Recovery and replay only
         // read the accepted identity and never cross this edge a second time.
+        // Claim the queue after durable acceptance, before a synchronous reply.
+        sink.claim_prompt_owner();
         driver.prompt(prompt.clone());
         Ok(ResponsePayload::Ack)
     }
@@ -657,6 +692,7 @@ impl Authority {
 
     fn finish_turn(
         &self,
+        gate: &mut RwLockUpgradableReadGuard<'_, ()>,
         id: Uuid,
         rid: Uuid,
         sink: &EventSink,
@@ -690,7 +726,7 @@ impl Authority {
         let Some((cwd, count, queued)) = pending else {
             return Ok(false);
         };
-        self.capture_turn_checkpoint(cwd.clone(), id, count)?;
+        self.capture_turn_checkpoint(cwd.clone(), id, count, Some(sink))?;
         // A v9 client drains its own queue while online. Keep a wakeup
         // only until it consumes the queue or drops the connection.
         if success && queued.is_some() && sink.has_prompt_owner() {
@@ -704,17 +740,19 @@ impl Authority {
             }) = queued
         {
             crate::checkpoint::capture_turn_start(&cwd, id, count + 1)?;
-            self.submit(
-                id,
-                rid,
-                message_id,
-                &Command::Prompt {
-                    prompt: content,
-                    turn_id: Some(Uuid::new_v4()),
-                    message_id: Some(message_id),
-                },
-                sink,
-            )?;
+            gate.with_upgraded(|_| {
+                self.submit(
+                    id,
+                    rid,
+                    message_id,
+                    &Command::Prompt {
+                        prompt: content,
+                        turn_id: Some(Uuid::new_v4()),
+                        message_id: Some(message_id),
+                    },
+                    sink,
+                )
+            })?;
         }
         Ok(false)
     }
@@ -773,7 +811,7 @@ impl Authority {
                 }
             }
             let gate = tasks.gate(id);
-            let _guard = gate.lock();
+            let guard = gate.write();
             if tasks.driver(id, rid).is_none() || sink.next_cursor().is_none() {
                 return;
             }
@@ -839,20 +877,25 @@ impl Authority {
                     waiting_for_owner = false;
                     None
                 }
-                _ if owner_check => Some(true),
+                // Background notifications can arrive more frequently than
+                // the idle timeout. Don't lose the handoff on a busy stream.
+                _ if owner_check || (waiting_for_owner && !sink.has_prompt_owner()) => Some(true),
                 _ => None,
             };
             if let Some(success) = completed {
-                waiting_for_owner =
-                    tasks
-                        .finish_turn(id, rid, &sink, success)
-                        .unwrap_or_else(|error| {
-                            let _ = sink.send(WireDriverEvent::new(
-                                "error",
-                                Value::String(format!("could not finalize task: {error}")),
-                            ));
-                            false
-                        });
+                // The transaction and its replay frames are now visible.
+                // Downgrade atomically: a save, rewind or new turn must never
+                // slip between the finished turn and its queued successor.
+                let mut checkpoint = RwLockWriteGuard::downgrade_to_upgradable(guard);
+                waiting_for_owner = tasks
+                    .finish_turn(&mut checkpoint, id, rid, &sink, success)
+                    .unwrap_or_else(|error| {
+                        let _ = sink.send(WireDriverEvent::new(
+                            "error",
+                            Value::String(format!("could not finalize task: {error}")),
+                        ));
+                        false
+                    });
             }
         }
     }
@@ -881,6 +924,58 @@ mod tests {
         fn rollback(&self, _: usize) -> anyhow::Result<Option<ProviderResumeCursor>> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn saving_a_batch_waits_for_checkpoints_without_blocking_reconnects() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("launcher-gates-{}", Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let backend = LauncherBackend::new(
+            DaemonSettingsStore::open(root.join("settings.json"))?,
+            StateStore::daemon(root.join("app.db")),
+        )?;
+        let tasks = &backend.tasks;
+        let mut sessions = (0..2)
+            .map(|_| AgentSession::new(Uuid::new_v4(), ProviderKind::Codex))
+            .collect::<Vec<_>>();
+        sessions.sort_by_key(|s| s.id);
+        let first = tasks.gate(sessions[0].id);
+        let second = tasks.gate(sessions[1].id);
+        let request = Request {
+            request_id: Uuid::new_v4(),
+            session_id: Uuid::nil(),
+            runtime_id: Uuid::nil(),
+            command: Command::SaveTaskState {
+                projects: vec![],
+                live_session_ids: vec![],
+                compact_ack: None,
+                sessions,
+            },
+        };
+        std::thread::scope(|scope| {
+            let capture = second.upgradable_read();
+            scope.spawn(|| {
+                tasks.with_session_access(request, |_| {
+                    assert!(first.try_read().is_none());
+                    assert!(second.try_read().is_none());
+                });
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while first.try_upgradable_read().is_some() {
+                assert!(
+                    Instant::now() < deadline,
+                    "save did not reserve the first session"
+                );
+                std::thread::yield_now();
+            }
+            assert!(first.try_read().is_some());
+            assert!(second.try_read().is_some());
+            assert!(first.try_write().is_none());
+            drop(capture);
+        });
+        drop(backend);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

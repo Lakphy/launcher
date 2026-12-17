@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write as _;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
-use std::time::Instant;
+use std::process::Output;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{Context as _, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -16,6 +16,33 @@ use crate::model::{Checkpoint, CheckpointFile, CheckpointStatus, unix_time};
 
 const TURN_START_METADATA_PREFIX: &str = "Launcher-Turn-Start: ";
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+// Share one deadline across the entire snapshot, including helpers spawned
+// by filters and hooks. A simple revision lookup has a much smaller budget.
+#[derive(Clone, Copy)]
+struct Repository<'a> {
+    cwd: &'a Path,
+    deadline: Instant,
+}
+
+impl<'a> Repository<'a> {
+    fn new(cwd: &'a Path) -> Self {
+        Self {
+            cwd,
+            deadline: Instant::now() + Duration::from_secs(90),
+        }
+    }
+
+    fn probe(&self, args: &[&str]) -> anyhow::Result<Output> {
+        crate::repo_status::capture(
+            crate::repo_sync::plain_git()
+                .current_dir(self.cwd)
+                .args(args),
+            self.deadline.min(Instant::now() + Duration::from_secs(5)),
+            None,
+        )
+    }
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 struct TurnStartMetadata {
@@ -73,14 +100,17 @@ pub fn turn_diff_base_ref(session_id: Uuid, turn_count: usize) -> String {
 /// attributed to either response. Returns false when no Git working tree
 /// is available, so the client can warn before dispatching the prompt.
 pub fn capture_turn_start(cwd: &Path, session_id: Uuid, turn_count: usize) -> anyhow::Result<bool> {
-    if !is_git_repository(cwd) {
+    let repo = Repository::new(cwd);
+    let mut timer = CaptureTimer::new(session_id, turn_count);
+    let available = is_git_repository(repo);
+    timer.stage("repository_probe", None);
+    if !available? {
         return Ok(false);
     }
 
-    let mut timer = CaptureTimer::new(session_id, turn_count);
-    let head = resolve_ref(cwd, "HEAD");
-    let branch = symbolic_head(cwd);
-    let refs = repository_refs(cwd)?;
+    let head = resolve_ref(repo, "HEAD")?;
+    let branch = symbolic_head(repo)?;
+    let refs = repository_refs(repo)?;
     let metadata = TurnStartMetadata {
         head: head.clone(),
         branch,
@@ -104,22 +134,26 @@ pub fn capture_turn_start(cwd: &Path, session_id: Uuid, turn_count: usize) -> an
     }
     timer.stage("start_refs", Some(metadata.refs.len()));
     let (commit, _) =
-        capture_worktree_commit_from(cwd, head.as_deref(), &message, &parents, Some(&mut timer))?;
+        capture_worktree_commit_from(repo, head.as_deref(), &message, &parents, Some(&mut timer))?;
     timer.stage("start_snapshot", None);
     let start_ref = turn_start_ref(session_id, turn_count);
     let baseline_ref = checkpoint_ref(session_id, turn_count.saturating_sub(1));
     let mut commands = format!("update {start_ref} {commit}\n");
-    if !has_ref(cwd, &baseline_ref) {
-        commands.push_str(&format!("update {baseline_ref} {commit}\n"));
+    if resolve_ref(repo, &baseline_ref)?.is_none() {
+        commands.push_str(&format!("create {baseline_ref} {commit}\n"));
     }
-    let result = update_refs(cwd, commands);
+    let result = update_refs(repo, commands);
     timer.stage("start_publish", None);
     result.map(|()| true)
 }
 
 pub fn capture_turn(cwd: &Path, session_id: Uuid, turn_count: usize) -> anyhow::Result<Checkpoint> {
+    let repo = Repository::new(cwd);
     let git_ref = checkpoint_ref(session_id, turn_count);
-    if !is_git_repository(cwd) {
+    let mut timer = CaptureTimer::new(session_id, turn_count);
+    let available = is_git_repository(repo);
+    timer.stage("repository_probe", None);
+    if !available? {
         return Ok(Checkpoint {
             turn_count,
             git_ref,
@@ -131,11 +165,10 @@ pub fn capture_turn(cwd: &Path, session_id: Uuid, turn_count: usize) -> anyhow::
         });
     }
 
-    let mut timer = CaptureTimer::new(session_id, turn_count);
-    let end_branch = symbolic_head(cwd);
-    let end_head = resolve_ref(cwd, "HEAD");
+    let end_branch = symbolic_head(repo)?;
+    let end_head = resolve_ref(repo, "HEAD")?;
     let (end_commit, end_tree) = capture_worktree_commit_from(
-        cwd,
+        repo,
         end_head.as_deref(),
         "Launcher worktree snapshot",
         &[],
@@ -143,14 +176,14 @@ pub fn capture_turn(cwd: &Path, session_id: Uuid, turn_count: usize) -> anyhow::
     )?;
     timer.stage("end_snapshot", None);
 
-    // Publish the snapshot and its review base together. Compare immutable
-    // objects even if a later request replaces a ref during the diff.
+    // Compare immutable objects before publishing either ref. A failed diff
+    // must leave the previously published snapshot and review base together.
     let mut commands = format!("update {git_ref} {end_commit}\n");
     let base = if turn_count == 0 {
         None
-    } else if let Some(start) = resolve_ref(cwd, &turn_start_ref(session_id, turn_count)) {
+    } else if let Some(start) = resolve_ref(repo, &turn_start_ref(session_id, turn_count))? {
         let (commit, same_tree) = prepare_turn_diff_base(
-            cwd,
+            repo,
             &start,
             end_head.as_deref(),
             end_branch.as_deref(),
@@ -160,16 +193,16 @@ pub fn capture_turn(cwd: &Path, session_id: Uuid, turn_count: usize) -> anyhow::
         commands.push_str(&format!("update {diff_ref} {commit}\n"));
         (!same_tree).then_some(commit)
     } else {
-        resolve_ref(cwd, &checkpoint_ref(session_id, turn_count - 1))
+        resolve_ref(repo, &checkpoint_ref(session_id, turn_count - 1))?
     };
     timer.stage("diff_base", None);
-    update_refs(cwd, commands)?;
-    timer.stage("end_publish", None);
     let files = match base {
-        Some(base) => diff_files(cwd, &base, &end_commit)?,
+        Some(base) => diff_files(repo, &base, &end_commit)?,
         None => Vec::new(),
     };
     timer.stage("numstat", Some(files.len()));
+    update_refs(repo, commands)?;
+    timer.stage("end_publish", None);
     let additions = files.iter().map(|file| file.additions).sum();
     let deletions = files.iter().map(|file| file.deletions).sum();
     Ok(Checkpoint {
@@ -184,12 +217,9 @@ pub fn capture_turn(cwd: &Path, session_id: Uuid, turn_count: usize) -> anyhow::
 }
 
 pub fn capture_ref(cwd: &Path, git_ref: &str) -> anyhow::Result<()> {
-    if !is_git_repository(cwd) {
-        bail!("checkpoints require a Git repository");
-    }
-
-    let commit = capture_worktree_commit(cwd)?;
-    git_output(cwd, ["update-ref", git_ref, &commit])?;
+    let repo = Repository::new(cwd);
+    let commit = worktree_commit(repo)?;
+    git_output(repo, ["update-ref", git_ref, &commit])?;
     Ok(())
 }
 
@@ -199,13 +229,16 @@ pub fn capture_ref(cwd: &Path, git_ref: &str) -> anyhow::Result<()> {
 /// stages or unstages the user's files. Review uses the returned treeish to
 /// compare a stable worktree snapshot while edits continue on disk.
 pub fn capture_worktree_commit(cwd: &Path) -> anyhow::Result<String> {
-    if !is_git_repository(cwd) {
+    worktree_commit(Repository::new(cwd))
+}
+
+fn worktree_commit(repo: Repository<'_>) -> anyhow::Result<String> {
+    if !is_git_repository(repo)? {
         bail!("worktree snapshots require a Git repository");
     }
-
-    let head = resolve_ref(cwd, "HEAD");
+    let head = resolve_ref(repo, "HEAD")?;
     capture_worktree_commit_from(
-        cwd,
+        repo,
         head.as_deref(),
         "Launcher worktree snapshot",
         &[],
@@ -215,7 +248,7 @@ pub fn capture_worktree_commit(cwd: &Path) -> anyhow::Result<String> {
 }
 
 fn capture_worktree_commit_from(
-    cwd: &Path,
+    repo: Repository<'_>,
     head: Option<&str>,
     message: &str,
     parents: &[String],
@@ -224,7 +257,7 @@ fn capture_worktree_commit_from(
     // Keep Git's stat cache for clean tracked files. Each worktree gets its
     // own seed. Renaming claims it exclusively without serializing concurrent
     // captures: a racing caller can always build a fresh private index.
-    let git_dir = git_output(cwd, ["rev-parse", "--absolute-git-dir"])?;
+    let git_dir = checked_output(repo.probe(&["rev-parse", "--absolute-git-dir"])?)?;
     let git_dir = Path::new(git_dir.trim_end_matches('\n'));
     if !git_dir.is_absolute() {
         bail!("git did not return an absolute worktree Git directory");
@@ -238,19 +271,19 @@ fn capture_worktree_commit_from(
             // previously untracked files must pass today's ignore rules.
             let reused = fs::rename(&seed, &temporary_index).is_ok();
             if !reused
-                || git_with_index(cwd, &temporary_index, ["read-tree", "--reset", head]).is_err()
+                || git_with_index(repo, &temporary_index, ["read-tree", "--reset", head]).is_err()
             {
                 if reused {
                     fs::remove_file(&temporary_index)?;
                 }
-                git_with_index(cwd, &temporary_index, ["read-tree", head])?;
+                git_with_index(repo, &temporary_index, ["read-tree", head])?;
             }
         }
         if let Some(timer) = timer.as_deref_mut() {
             timer.stage("prepare_index", None);
         }
         let add = git_with_index(
-            cwd,
+            repo,
             &temporary_index,
             ["add", "-A", "--", ".", crate::fs_ext::exclude_write_temps()],
         );
@@ -258,7 +291,7 @@ fn capture_worktree_commit_from(
             timer.stage("add_worktree", None);
         }
         add?;
-        let tree = git_with_index(cwd, &temporary_index, ["write-tree"])?
+        let tree = git_with_index(repo, &temporary_index, ["write-tree"])?
             .trim()
             .to_owned();
         if tree.is_empty() {
@@ -274,7 +307,7 @@ fn capture_worktree_commit_from(
             arguments.push("-p".to_owned());
             arguments.push(parent.clone());
         }
-        let commit = git_with_identity_and_index(cwd, &temporary_index, &arguments)?
+        let commit = git_with_identity_and_index(repo, &temporary_index, &arguments)?
             .trim()
             .to_owned();
         if commit.is_empty() {
@@ -291,7 +324,7 @@ fn capture_worktree_commit_from(
 }
 
 fn prepare_turn_diff_base(
-    cwd: &Path,
+    repo: Repository<'_>,
     start: &str,
     end_head: Option<&str>,
     end_branch: Option<&str>,
@@ -299,7 +332,7 @@ fn prepare_turn_diff_base(
 ) -> anyhow::Result<(String, bool)> {
     // Read the raw commit once. Turn starts can have many parents, and
     // reading metadata must never invoke merge diff or signature machinery.
-    let raw = git_output(cwd, ["cat-file", "commit", start])?;
+    let raw = git_output(repo, ["cat-file", "commit", start])?;
     let start_tree = raw
         .lines()
         .next()
@@ -319,13 +352,13 @@ fn prepare_turn_diff_base(
     if same_line {
         return Ok((start.to_owned(), start_tree == Some(end_tree)));
     }
-    let target_base = target_branch_start(cwd, start, &metadata, end_head, end_branch)?;
-    let base = virtual_branch_start(cwd, start, metadata.head.as_deref(), &target_base)?;
+    let target_base = target_branch_start(repo, start, &metadata, end_head, end_branch)?;
+    let base = virtual_branch_start(repo, start, metadata.head.as_deref(), &target_base)?;
     Ok((base, false))
 }
 
 fn target_branch_start(
-    cwd: &Path,
+    repo: Repository<'_>,
     start_ref: &str,
     metadata: &TurnStartMetadata,
     end_head: Option<&str>,
@@ -337,10 +370,10 @@ fn target_branch_start(
         return Ok(commit.clone());
     }
     let Some(end_head) = end_head else {
-        return empty_tree_commit(cwd);
+        return empty_tree_commit(repo);
     };
     let new_commits = git_output(
-        cwd,
+        repo,
         [
             "rev-list",
             "--first-parent",
@@ -353,11 +386,11 @@ fn target_branch_start(
     let Some(first_new_commit) = new_commits.lines().find(|line| !line.trim().is_empty()) else {
         return Ok(end_head.to_owned());
     };
-    resolve_ref(cwd, &format!("{first_new_commit}^1")).map_or_else(|| empty_tree_commit(cwd), Ok)
+    resolve_ref(repo, &format!("{first_new_commit}^1"))?.map_or_else(|| empty_tree_commit(repo), Ok)
 }
 
 fn virtual_branch_start(
-    cwd: &Path,
+    repo: Repository<'_>,
     start_ref: &str,
     start_head: Option<&str>,
     target_base: &str,
@@ -366,21 +399,27 @@ fn virtual_branch_start(
         return Ok(target_base.to_owned());
     };
     if start_head == target_base {
-        return resolve_ref(cwd, start_ref)
+        return resolve_ref(repo, start_ref)?
             .ok_or_else(|| anyhow!("turn starting checkpoint `{start_ref}` is unavailable"));
     }
-    if git_output(cwd, ["diff", "--name-only", start_head, start_ref])?
-        .trim()
-        .is_empty()
-    {
-        return Ok(target_base.to_owned());
+    let diff = crate::repo_status::capture(
+        crate::repo_sync::plain_git()
+            .args(["diff", "--quiet", "--no-ext-diff", start_head, start_ref])
+            .current_dir(repo.cwd),
+        repo.deadline,
+        None,
+    )?;
+    match diff.status.code() {
+        Some(0) => return Ok(target_base.to_owned()),
+        Some(1) => {}
+        _ => bail!("{}", command_error(&diff)),
     }
 
     // Recreate the state Git would have after carrying the user's pre-turn
     // dirty files onto the target branch. Comparing against the raw target tip
     // would otherwise attribute those already-present edits to the response.
     let output = git_output(
-        cwd,
+        repo,
         [
             "merge-tree",
             "--write-tree",
@@ -396,27 +435,27 @@ fn virtual_branch_start(
         .map(str::trim)
         .filter(|tree| !tree.is_empty())
         .ok_or_else(|| anyhow!("git merge-tree returned no tree"))?;
-    commit_tree(cwd, tree, "Launcher turn diff base", &[])
+    commit_tree(repo, tree, "Launcher turn diff base", &[])
 }
 
-fn empty_tree_commit(cwd: &Path) -> anyhow::Result<String> {
-    commit_tree(cwd, EMPTY_TREE, "Launcher empty turn diff base", &[])
+fn empty_tree_commit(repo: Repository<'_>) -> anyhow::Result<String> {
+    commit_tree(repo, EMPTY_TREE, "Launcher empty turn diff base", &[])
 }
 
 fn commit_tree(
-    cwd: &Path,
+    repo: Repository<'_>,
     tree: &str,
     message: &str,
     parents: &[String],
 ) -> anyhow::Result<String> {
-    let common_dir = git_output(cwd, ["rev-parse", "--git-common-dir"])?
+    let common_dir = checked_output(repo.probe(&["rev-parse", "--git-common-dir"])?)?
         .trim()
         .to_owned();
     let common_dir = PathBuf::from(common_dir);
     let common_dir = if common_dir.is_absolute() {
         common_dir
     } else {
-        cwd.join(common_dir)
+        repo.cwd.join(common_dir)
     };
     let temporary_index = common_dir.join(format!("launcher-checkpoint-index-{}", Uuid::new_v4()));
     let mut arguments = vec![
@@ -429,15 +468,16 @@ fn commit_tree(
         arguments.push("-p".to_owned());
         arguments.push(parent.clone());
     }
-    git_with_identity_and_index(cwd, &temporary_index, &arguments)
+    git_with_identity_and_index(repo, &temporary_index, &arguments)
         .map(|commit| commit.trim().to_owned())
 }
 
 pub fn restore_ref(cwd: &Path, git_ref: &str) -> anyhow::Result<()> {
-    let commit = resolve_ref(cwd, git_ref)
+    let repo = Repository::new(cwd);
+    let commit = resolve_ref(repo, git_ref)?
         .ok_or_else(|| anyhow!("checkpoint `{git_ref}` is unavailable"))?;
     git_output(
-        cwd,
+        repo,
         [
             "restore",
             "--source",
@@ -448,37 +488,40 @@ pub fn restore_ref(cwd: &Path, git_ref: &str) -> anyhow::Result<()> {
             ".",
         ],
     )?;
-    git_output(cwd, ["clean", "-fd", "--", "."])?;
-    if has_head(cwd) {
-        git_output(cwd, ["reset", "--quiet", "--", "."])?;
+    git_output(repo, ["clean", "-qfd", "--", "."])?;
+    if resolve_ref(repo, "HEAD")?.is_some() {
+        git_output(repo, ["reset", "--quiet", "--", "."])?;
     }
     Ok(())
 }
 
 pub fn has_ref(cwd: &Path, git_ref: &str) -> bool {
-    resolve_ref(cwd, git_ref).is_some()
+    try_has_ref(cwd, git_ref).unwrap_or(false)
+}
+
+pub fn try_has_ref(cwd: &Path, git_ref: &str) -> anyhow::Result<bool> {
+    Ok(!outside_worktree(cwd) && resolve_ref(Repository::new(cwd), git_ref)?.is_some())
 }
 
 /// Every turn count that has a checkpoint ref for `session_id`, resolved with
 /// a single `git for-each-ref` instead of one `git rev-parse` per turn.
 pub fn session_turn_refs(cwd: &Path, session_id: Uuid) -> HashSet<usize> {
-    session_checkpoint_ref_commits(cwd, session_id)
-        .turns
-        .into_keys()
-        .collect()
+    try_session_turn_refs(cwd, session_id).unwrap_or_default()
+}
+
+pub fn try_session_turn_refs(cwd: &Path, session_id: Uuid) -> anyhow::Result<HashSet<usize>> {
+    Ok(
+        session_checkpoint_ref_commits(Repository::new(cwd), session_id)?
+            .turns
+            .into_keys()
+            .collect(),
+    )
 }
 
 pub fn delete_ref(cwd: &Path, git_ref: &str) -> anyhow::Result<()> {
-    let output = crate::repo_sync::plain_git()
-        .args(["update-ref", "-d", git_ref])
-        .current_dir(cwd)
-        .output()
+    git_output(Repository::new(cwd), ["update-ref", "-d", git_ref])
         .with_context(|| format!("failed to delete checkpoint `{git_ref}`"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        bail!("{}", command_error(&output))
-    }
+    Ok(())
 }
 
 pub fn delete_turn_refs_after(
@@ -487,6 +530,7 @@ pub fn delete_turn_refs_after(
     retained_turn_count: usize,
     previous_turn_count: usize,
 ) -> anyhow::Result<()> {
+    let repo = Repository::new(cwd);
     let mut commands = String::new();
     for turn_count in retained_turn_count + 1..=previous_turn_count {
         commands.push_str(&format!(
@@ -496,7 +540,7 @@ pub fn delete_turn_refs_after(
             turn_diff_base_ref(session_id, turn_count)
         ));
     }
-    update_refs(cwd, commands)
+    update_refs(repo, commands)
 }
 
 pub fn delete_session_refs(
@@ -504,6 +548,7 @@ pub fn delete_session_refs(
     session_id: Uuid,
     last_turn_count: usize,
 ) -> anyhow::Result<()> {
+    let repo = Repository::new(cwd);
     let mut commands = String::new();
     for turn_count in 0..=last_turn_count {
         commands.push_str(&format!(
@@ -518,14 +563,15 @@ pub fn delete_session_refs(
             ));
         }
     }
-    update_refs(cwd, commands)
+    update_refs(repo, commands)
 }
 
 /// Delete every checkpoint ref owned by a session without requiring a client
 /// to know how many turns are stored. This is the remote-safe deletion path:
 /// the daemon enumerates its own repository refs as the authority.
 pub fn delete_all_session_refs(cwd: &Path, session_id: Uuid) -> anyhow::Result<()> {
-    let refs = session_checkpoint_ref_commits(cwd, session_id);
+    let repo = Repository::new(cwd);
+    let refs = session_checkpoint_ref_commits(repo, session_id)?;
     let mut commands = String::new();
     for turn_count in refs.turns.keys() {
         commands.push_str(&format!(
@@ -545,7 +591,7 @@ pub fn delete_all_session_refs(cwd: &Path, session_id: Uuid) -> anyhow::Result<(
             turn_diff_base_ref(session_id, *turn_count)
         ));
     }
-    update_refs(cwd, commands)
+    update_refs(repo, commands)
 }
 
 pub fn copy_session_refs(
@@ -554,11 +600,8 @@ pub fn copy_session_refs(
     target_session_id: Uuid,
     through_turn_count: usize,
 ) -> anyhow::Result<()> {
-    if !is_git_repository(cwd) {
-        return Ok(());
-    }
-
-    let source = session_checkpoint_ref_commits(cwd, source_session_id);
+    let repo = Repository::new(cwd);
+    let source = session_checkpoint_ref_commits(repo, source_session_id)?;
     let mut commands = String::new();
     for turn_count in 0..=through_turn_count {
         if let Some(commit) = source.turns.get(&turn_count) {
@@ -583,7 +626,7 @@ pub fn copy_session_refs(
             ));
         }
     }
-    update_refs(cwd, commands)
+    update_refs(repo, commands)
 }
 
 #[derive(Default)]
@@ -594,16 +637,19 @@ struct SessionCheckpointRefs {
 }
 
 /// Every checkpoint ref for `session_id`, resolved in one `git for-each-ref`.
-fn session_checkpoint_ref_commits(cwd: &Path, session_id: Uuid) -> SessionCheckpointRefs {
+fn session_checkpoint_ref_commits(
+    repo: Repository<'_>,
+    session_id: Uuid,
+) -> anyhow::Result<SessionCheckpointRefs> {
+    if outside_worktree(repo.cwd) {
+        return Ok(SessionCheckpointRefs::default());
+    }
     let prefix = format!("refs/launcher/session-{session_id}-");
-    git_output(
-        cwd,
-        [
-            "for-each-ref",
-            "--format=%(refname) %(objectname)",
-            &format!("{prefix}*"),
-        ],
-    )
+    checked_output(repo.probe(&[
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        &format!("{prefix}*"),
+    ])?)
     .map(|output| {
         let mut refs = SessionCheckpointRefs::default();
         for line in output.lines() {
@@ -637,7 +683,6 @@ fn session_checkpoint_ref_commits(cwd: &Path, session_id: Uuid) -> SessionCheckp
         }
         refs
     })
-    .unwrap_or_default()
 }
 
 /// Applies a batch of ref updates through one `git update-ref --stdin`.
@@ -649,34 +694,27 @@ fn session_checkpoint_ref_commits(cwd: &Path, session_id: Uuid) -> SessionCheckp
 ///
 /// Checkpoint ref names are generated, never user text, so they cannot contain
 /// the space or newline this line-oriented format delimits on.
-fn update_refs(cwd: &Path, commands: String) -> anyhow::Result<()> {
+fn update_refs(repo: Repository<'_>, commands: String) -> anyhow::Result<()> {
     if commands.is_empty() {
         return Ok(());
     }
-    let mut child = crate::repo_sync::plain_git()
-        .args(["update-ref", "--stdin"])
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed to execute git")?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow!("git update-ref stdin is unavailable"))?
-        .write_all(commands.as_bytes())
-        .context("failed to send ref updates to git")?;
-    let output = child.wait_with_output().context("failed to execute git")?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        bail!("{}", command_error(&output))
-    }
+    let output = crate::repo_status::capture(
+        crate::repo_sync::plain_git()
+            .args(["update-ref", "--stdin"])
+            .current_dir(repo.cwd),
+        repo.deadline,
+        Some(commands.into_bytes()),
+    )?;
+    ensure!(output.status.success(), "{}", command_error(&output));
+    Ok(())
 }
 
-fn diff_files(cwd: &Path, from_ref: &str, to_ref: &str) -> anyhow::Result<Vec<CheckpointFile>> {
-    let output = git_output(cwd, ["diff", "--numstat", from_ref, to_ref, "--", "."])?;
+fn diff_files(
+    repo: Repository<'_>,
+    from_ref: &str,
+    to_ref: &str,
+) -> anyhow::Result<Vec<CheckpointFile>> {
+    let output = git_output(repo, ["diff", "--numstat", from_ref, to_ref, "--", "."])?;
     let mut files = Vec::new();
     for line in output.lines().filter(|line| !line.trim().is_empty()) {
         let mut columns = line.splitn(3, '\t');
@@ -694,31 +732,47 @@ fn diff_files(cwd: &Path, from_ref: &str, to_ref: &str) -> anyhow::Result<Vec<Ch
     Ok(files)
 }
 
-fn is_git_repository(cwd: &Path) -> bool {
-    crate::repo_sync::plain_git()
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(cwd)
-        .output()
-        // In a bare repo or inside .git, rev-parse succeeds but prints false.
-        .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"true")
+fn outside_worktree(cwd: &Path) -> bool {
+    // Git may be an expensive toolchain shim on macOS. Only skip discovery
+    // when we can rule out a .git directory or gitfile along the physical path.
+    fs::canonicalize(cwd).is_ok_and(|path| {
+        path.ancestors().all(|parent| {
+            parent
+                .join(".git")
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        })
+    })
 }
 
-fn symbolic_head(cwd: &Path) -> Option<String> {
-    let output = crate::repo_sync::plain_git()
-        .args(["symbolic-ref", "--quiet", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|branch| !branch.is_empty())
+fn is_git_repository(repo: Repository<'_>) -> anyhow::Result<bool> {
+    if outside_worktree(repo.cwd) {
+        return Ok(false);
+    }
+    // A transient failure starting the toolchain must not strand an offline
+    // queue. Only retry this first, read-only probe, never a mutation.
+    let probe = || repo.probe(&["rev-parse", "--is-inside-work-tree"]);
+    let output = match probe() {
+        Ok(output) if output.status.success() => output,
+        _ if Instant::now() < repo.deadline => probe()?,
+        result => result?,
+    };
+    // In a bare repo or inside .git, rev-parse succeeds but prints false.
+    ensure!(output.status.success(), "{}", command_error(&output));
+    match output.stdout.trim_ascii() {
+        b"true" => Ok(true),
+        b"false" => Ok(false),
+        _ => bail!("Git returned an invalid worktree status"),
+    }
 }
 
-fn repository_refs(cwd: &Path) -> anyhow::Result<BTreeMap<String, String>> {
+fn symbolic_head(repo: Repository<'_>) -> anyhow::Result<Option<String>> {
+    optional_revision(repo.probe(&["symbolic-ref", "--quiet", "HEAD"])?)
+}
+
+fn repository_refs(repo: Repository<'_>) -> anyhow::Result<BTreeMap<String, String>> {
     let output = git_output(
-        cwd,
+        repo,
         [
             "for-each-ref",
             "--format=%(refname)%09%(objecttype)%09%(objectname)%09%(*objecttype)%09%(*objectname)",
@@ -749,62 +803,81 @@ fn repository_refs(cwd: &Path) -> anyhow::Result<BTreeMap<String, String>> {
         .collect())
 }
 
-fn has_head(cwd: &Path) -> bool {
-    crate::repo_sync::plain_git()
-        .args(["rev-parse", "--verify", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .is_ok_and(|output| output.status.success())
-}
-
-fn resolve_ref(cwd: &Path, git_ref: &str) -> Option<String> {
-    let output = crate::repo_sync::plain_git()
-        .args(["rev-parse", "--verify", &format!("{git_ref}^{{commit}}")])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|value| !value.is_empty())
-}
-
-fn git_output<I, S>(cwd: &Path, args: I) -> anyhow::Result<String>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    let output = crate::repo_sync::plain_git()
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .context("failed to execute git")?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        bail!("{}", command_error(&output))
+fn resolve_ref(repo: Repository<'_>, git_ref: &str) -> anyhow::Result<Option<String>> {
+    let value = optional_revision(repo.probe(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{git_ref}^{{commit}}"),
+    ])?)?;
+    if value.is_none() && git_ref.starts_with("refs/launcher/") {
+        // Peeling to a commit also fails for a dangling object or a blob.
+        // Neither permits a rewind to silently select an older checkpoint.
+        let check = repo.probe(&["show-ref", "--exists", git_ref])?;
+        let missing = match check.status.code() {
+            Some(2) => true,
+            Some(129) => {
+                // Older Git lacks --exists. Reject even a warning about a
+                // broken loose ref when checking its unpeeled object ID.
+                let raw = repo.probe(&["rev-parse", "--verify", "--quiet", git_ref])?;
+                raw.status.code() == Some(1) && raw.stderr.is_empty()
+            }
+            _ => false,
+        };
+        ensure!(missing, "Invalid or unreadable checkpoint `{git_ref}`");
     }
+    Ok(value)
 }
 
-fn git_with_index<I, S>(cwd: &Path, index: &Path, args: I) -> anyhow::Result<String>
+// Only --quiet's documented missing-ref or detached-HEAD result means
+// absence. A timed-out probe must never cause an existing ref to be replaced.
+fn optional_revision(output: Output) -> anyhow::Result<Option<String>> {
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    ensure!(output.status.success(), "{}", command_error(&output));
+    let value = String::from_utf8(output.stdout)?.trim().to_owned();
+    ensure!(!value.is_empty(), "Git returned an empty revision");
+    Ok(Some(value))
+}
+
+fn git_output<I, S>(repo: Repository<'_>, args: I) -> anyhow::Result<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    git_with_environment(cwd, index, args, false)
+    let output = crate::repo_status::capture(
+        crate::repo_sync::plain_git()
+            .args(args)
+            .current_dir(repo.cwd),
+        repo.deadline,
+        None,
+    )?;
+    checked_output(output)
 }
 
-fn git_with_identity_and_index<I, S>(cwd: &Path, index: &Path, args: I) -> anyhow::Result<String>
+fn git_with_index<I, S>(repo: Repository<'_>, index: &Path, args: I) -> anyhow::Result<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    git_with_environment(cwd, index, args, true)
+    git_with_environment(repo, index, args, false)
+}
+
+fn git_with_identity_and_index<I, S>(
+    repo: Repository<'_>,
+    index: &Path,
+    args: I,
+) -> anyhow::Result<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    git_with_environment(repo, index, args, true)
 }
 
 fn git_with_environment<I, S>(
-    cwd: &Path,
+    repo: Repository<'_>,
     index: &Path,
     args: I,
     identity: bool,
@@ -817,7 +890,7 @@ where
     command
         .args(["-c", "core.ignoreStat=false", "-c", "core.splitIndex=false"])
         .args(args)
-        .current_dir(cwd)
+        .current_dir(repo.cwd)
         .env("GIT_INDEX_FILE", index);
     if identity {
         command
@@ -826,7 +899,11 @@ where
             .env("GIT_COMMITTER_NAME", "Launcher")
             .env("GIT_COMMITTER_EMAIL", "launcher@localhost");
     }
-    let output = command.output().context("failed to execute git")?;
+    let output = crate::repo_status::capture(&mut command, repo.deadline, None)?;
+    checked_output(output)
+}
+
+fn checked_output(output: Output) -> anyhow::Result<String> {
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
@@ -864,6 +941,108 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "git {args:?} failed");
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn skips_git_only_when_no_worktree_marker_is_present() {
+        let root = std::env::temp_dir().join(format!("launcher-probe-{}", Uuid::new_v4()));
+        let nested = root.join("project/nested");
+        fs::create_dir_all(&nested).unwrap();
+        let expired = Repository {
+            cwd: &nested,
+            deadline: Instant::now(),
+        };
+        // TMPDIR can itself be in a checkout. In that case Git must be
+        // consulted even before this test creates its own worktree.
+        let temp_dir = root.parent().unwrap().canonicalize().unwrap();
+        if temp_dir.ancestors().any(|p| p.join(".git").exists()) {
+            assert!(is_git_repository(expired).is_err());
+        } else {
+            assert!(!is_git_repository(expired).unwrap());
+        }
+        assert!(!outside_worktree(&root.join("missing")));
+
+        git_ok(
+            &root,
+            &["init", "--quiet", "--separate-git-dir=store", "project"],
+        );
+        assert!(root.join("project/.git").is_file());
+        assert!(is_git_repository(Repository::new(&nested)).unwrap());
+        #[cfg(unix)]
+        {
+            let alias = root.join("alias");
+            std::os::unix::fs::symlink(&nested, &alias).unwrap();
+            assert!(is_git_repository(Repository::new(&alias)).unwrap());
+        }
+        assert!(is_git_repository(expired).is_err());
+        assert!(resolve_ref(expired, "HEAD").is_err());
+        assert!(session_checkpoint_ref_commits(expired, Uuid::new_v4()).is_err());
+        fs::write(root.join("project/.git"), "invalid gitfile\n").unwrap();
+        assert!(is_git_repository(Repository::new(&nested)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_checkpoint_objects_are_not_treated_as_missing() {
+        let cwd = diverged_repository();
+        let session = Uuid::new_v4();
+        let start = turn_start_ref(session, 1);
+        assert!(!try_has_ref(&cwd, &start).unwrap());
+        let blob = git_text(&cwd, &["rev-parse", "HEAD:shared.txt"]);
+        git_ok(&cwd, &["update-ref", &start, &blob]);
+        assert!(try_has_ref(&cwd, &start).is_err());
+        assert!(capture_turn(&cwd, session, 1).is_err());
+        assert!(!try_has_ref(&cwd, &checkpoint_ref(session, 1)).unwrap());
+
+        // Remove a real, private commit object, leaving the ref intact
+        // regardless of whether Git uses loose refs or reftable.
+        let commit = git_text(&cwd, &["commit-tree", "HEAD^{tree}", "-m", "checkpoint"]);
+        git_ok(&cwd, &["update-ref", &start, &commit]);
+        assert!(try_has_ref(&cwd, &start).unwrap());
+        let (prefix, suffix) = commit.split_at(2);
+        let objects = cwd.join(".git/objects");
+        fs::rename(objects.join(prefix).join(suffix), objects.join("missing")).unwrap();
+        assert!(try_has_ref(&cwd, &start).is_err());
+        fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_add_releases_the_private_index_without_touching_the_users_index() {
+        let cwd = diverged_repository();
+        let tree = git_text(&cwd, &["write-tree"]);
+        fs::write(cwd.join(".git/info/attributes"), "slow filter=stall\n").unwrap();
+        git_ok(
+            &cwd,
+            &[
+                "config",
+                "filter.stall.clean",
+                ": > .git/filter-started && sleep 12 && cat",
+            ],
+        );
+        git_ok(&cwd, &["config", "filter.stall.required", "true"]);
+        fs::write(cwd.join("slow"), "blocked").unwrap();
+        let start = Instant::now();
+        let error = worktree_commit(Repository {
+            cwd: &cwd,
+            deadline: start + Duration::from_secs(2),
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "git command timed out");
+        assert!(
+            cwd.join(".git/filter-started").exists(),
+            "git add never reached the filter"
+        );
+        assert!(start.elapsed() < Duration::from_secs(8));
+        assert!(!fs::read_dir(cwd.join(".git")).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("launcher-checkpoint-index")
+        }));
+        assert_eq!(git_text(&cwd, &["write-tree"]), tree);
+        fs::remove_dir_all(cwd).unwrap();
     }
 
     fn diverged_repository() -> PathBuf {
@@ -1034,18 +1213,18 @@ mod tests {
             "a copy carries every ref the source actually has"
         );
         assert_eq!(
-            resolve_ref(&directory, &checkpoint_ref(fork, 1)),
-            resolve_ref(&directory, &checkpoint_ref(session, 1)),
+            resolve_ref(Repository::new(&directory), &checkpoint_ref(fork, 1)).unwrap(),
+            resolve_ref(Repository::new(&directory), &checkpoint_ref(session, 1)).unwrap(),
             "and points at the same commit"
         );
         assert_eq!(
-            resolve_ref(&directory, &turn_start_ref(fork, 1)),
-            resolve_ref(&directory, &turn_start_ref(session, 1)),
+            resolve_ref(Repository::new(&directory), &turn_start_ref(fork, 1)).unwrap(),
+            resolve_ref(Repository::new(&directory), &turn_start_ref(session, 1)).unwrap(),
             "the turn's distinct starting snapshot is copied too"
         );
         assert_eq!(
-            resolve_ref(&directory, &turn_diff_base_ref(fork, 1)),
-            resolve_ref(&directory, &turn_diff_base_ref(session, 1)),
+            resolve_ref(Repository::new(&directory), &turn_diff_base_ref(fork, 1)).unwrap(),
+            resolve_ref(Repository::new(&directory), &turn_diff_base_ref(session, 1)).unwrap(),
             "the branch-aware review base is copied too"
         );
 
@@ -1121,12 +1300,20 @@ mod tests {
         let fork_session_id = Uuid::new_v4();
         copy_session_refs(&directory, session_id, fork_session_id, 1).unwrap();
         assert_eq!(
-            resolve_ref(&directory, &checkpoint_ref(fork_session_id, 0)),
-            resolve_ref(&directory, &checkpoint_ref(session_id, 0))
+            resolve_ref(
+                Repository::new(&directory),
+                &checkpoint_ref(fork_session_id, 0)
+            )
+            .unwrap(),
+            resolve_ref(Repository::new(&directory), &checkpoint_ref(session_id, 0)).unwrap()
         );
         assert_eq!(
-            resolve_ref(&directory, &checkpoint_ref(fork_session_id, 1)),
-            resolve_ref(&directory, &checkpoint_ref(session_id, 1))
+            resolve_ref(
+                Repository::new(&directory),
+                &checkpoint_ref(fork_session_id, 1)
+            )
+            .unwrap(),
+            resolve_ref(Repository::new(&directory), &checkpoint_ref(session_id, 1)).unwrap()
         );
 
         fs::write(directory.join("tracked.txt"), "later\n").unwrap();
@@ -1255,8 +1442,8 @@ mod tests {
         let end = capture_turn(&directory, session, 1).unwrap();
         assert!(end.files.is_empty());
         assert_eq!(
-            resolve_ref(&directory, &turn_diff_base_ref(session, 1)),
-            resolve_ref(&directory, &turn_start_ref(session, 1))
+            resolve_ref(Repository::new(&directory), &turn_diff_base_ref(session, 1)).unwrap(),
+            resolve_ref(Repository::new(&directory), &turn_start_ref(session, 1)).unwrap()
         );
         assert_eq!(
             git_text(

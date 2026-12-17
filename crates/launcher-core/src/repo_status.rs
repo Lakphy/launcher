@@ -1,9 +1,9 @@
 //! Read-only Git status for the new task overview. Run on a workspace worker.
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Read as _};
+use std::io::{self, BufRead, BufReader, Read as _, Write as _};
 use std::path::Path;
-use std::process::{ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,26 +32,86 @@ pub(crate) fn run<T: Send + 'static>(
     deadline: Instant,
     consume: impl FnOnce(BufReader<ChildStdout>) -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<(ExitStatus, T)> {
+    command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped());
+    run_child(command, deadline, Duration::ZERO, |child| {
+        let stdout = child.stdout.take().context("git stdout unavailable")?;
+        let read = pipe(deadline, move || consume(BufReader::new(stdout)))?;
+        read()
+    })
+}
+
+// Drain every pipe concurrently: Git can fill stderr before reading a long
+// update-ref batch. A helper may still own a pipe after Git itself exits.
+pub(crate) fn capture(
+    command: &mut Command,
+    deadline: Instant,
+    input: Option<Vec<u8>>,
+) -> anyhow::Result<Output> {
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let grace = Duration::from_millis(150);
+    let (status, (stdout, stderr)) = run_child(command, deadline, grace, |child| {
+        let stdout = child.stdout.take().context("git stdout unavailable")?;
+        let mut stderr = child.stderr.take().context("git stderr unavailable")?;
+        let read = pipe(deadline, move || read_metadata(stdout))?;
+        let errors = pipe(deadline, move || {
+            let mut bytes = Vec::new();
+            stderr.by_ref().take(256 * 1024).read_to_end(&mut bytes)?;
+            io::copy(&mut stderr, &mut io::sink())?;
+            Ok(bytes)
+        })?;
+        if let Some(input) = input {
+            let mut stdin = child.stdin.take().context("git stdin unavailable")?;
+            let write = pipe(deadline, move || Ok(stdin.write_all(&input)?))?;
+            write()?;
+        }
+        Ok((read()?, errors()?))
+    })?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn pipe<T: Send + 'static>(
+    deadline: Instant,
+    task: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> io::Result<impl FnOnce() -> anyhow::Result<T>> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new().spawn(move || {
+        let _ = tx.send(task());
+    })?;
+    Ok(move || {
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .context("git command timed out")?
+    })
+}
+
+fn run_child<T>(
+    command: &mut Command,
+    deadline: Instant,
+    _grace: Duration,
+    consume: impl FnOnce(&mut Child) -> anyhow::Result<T>,
+) -> anyhow::Result<(ExitStatus, T)> {
     ensure!(Instant::now() < deadline, "git command timed out");
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
     }
-    command
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped());
     let mut child = command_env::spawn(command)?;
     let result = (|| -> anyhow::Result<_> {
-        let stdout = child.stdout.take().context("git stdout unavailable")?;
-        let (tx, rx) = mpsc::channel();
-        thread::Builder::new().spawn(move || {
-            let _ = tx.send(consume(BufReader::new(stdout)));
-        })?;
-        let output = rx
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .context("git command timed out")??;
+        let output = consume(&mut child)?;
         // EOF usually coincides with exit, but a process may close stdout early.
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             if let Some(status) = child.try_wait()? {
@@ -64,8 +124,14 @@ pub(crate) fn run<T: Send + 'static>(
     if result.is_err() {
         #[cfg(unix)]
         unsafe {
-            // This child owns its process group and has not yet been reaped.
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
+            // Give Git's signal handlers time to remove its own lockfiles.
+            // Do not reap the leader before the final signal: a helper may
+            // still own a pipe and the group ID must not be recycled.
+            let group = -(child.id() as i32);
+            if !_grace.is_zero() && libc::kill(group, libc::SIGTERM) == 0 {
+                thread::sleep(_grace);
+            }
+            libc::kill(group, libc::SIGKILL);
         }
         let _ = child.kill();
         let _ = child.wait();
@@ -78,16 +144,18 @@ pub(crate) fn output(
     command: &mut Command,
     deadline: Instant,
 ) -> anyhow::Result<(ExitStatus, Vec<u8>)> {
-    run(command, deadline, |reader| {
-        const LIMIT: u64 = 16 * 1024 * 1024;
-        let mut data = Vec::new();
-        reader.take(LIMIT + 1).read_to_end(&mut data)?;
-        ensure!(
-            data.len() as u64 <= LIMIT,
-            "Git metadata exceeds the read limit"
-        );
-        Ok(data)
-    })
+    run(command, deadline, read_metadata)
+}
+
+fn read_metadata(reader: impl io::Read) -> anyhow::Result<Vec<u8>> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let mut data = Vec::new();
+    reader.take(LIMIT + 1).read_to_end(&mut data)?;
+    ensure!(
+        data.len() as u64 <= LIMIT,
+        "Git metadata exceeds the read limit"
+    );
+    Ok(data)
 }
 
 pub(crate) fn filter_overrides(root: &Path, deadline: Instant) -> anyhow::Result<Vec<String>> {
@@ -247,6 +315,44 @@ mod tests {
             assert_eq!(error.to_string(), "git command timed out");
             assert!(start.elapsed() < Duration::from_secs(3));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_deadline_covers_inherited_pipes_and_a_stalled_writer() {
+        for (script, input) in [
+            ("sleep 8 2>/dev/null & exit 0", None),
+            ("sleep 8 >/dev/null & exit 0", None),
+            (
+                "trap '' TERM; exec sleep 8 >/dev/null 2>&1",
+                Some(vec![0; 1024 * 1024]),
+            ),
+        ] {
+            let start = Instant::now();
+            let error = capture(
+                Command::new("sh").args(["-c", script]),
+                start + Duration::from_millis(200),
+                input,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), "git command timed out");
+            assert!(start.elapsed() < Duration::from_secs(3));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_drains_diagnostics_while_sending_a_large_batch() {
+        let input = vec![b'x'; 2 * 1024 * 1024];
+        let output = capture(
+            Command::new("sh").args(["-c", "dd if=/dev/zero bs=65536 count=20 >&2; cat"]),
+            Instant::now() + Duration::from_secs(5),
+            Some(input.clone()),
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout == input);
+        assert_eq!(output.stderr.len(), 256 * 1024);
     }
 
     #[test]
