@@ -667,6 +667,7 @@ composer.suggestions: 输入建议
 composer.loading_suggestions: 正在加载建议…
 composer.file_index_limit: "索引已达到 %{count} 条路径的上限，部分文件可能不会出现在建议中。"
 composer.remove_attachment: 移除 %{name}
+composer.finish_draft_before_edit: 请先发送或清空当前草稿，再编辑队列中的消息。
 composer.queued_message_actions: 后续消息操作
 branches.detached_head: 游离 HEAD
 branches.search_project: 搜索 %{project} 的分支
@@ -707,6 +708,7 @@ errors.remote_host_path: 此路径属于守护进程主机，无法在桌面应�
 errors.change_branch: "无法切换分支：%{error}"
 errors.capture_pre_turn_checkpoint: "无法创建任务开始前的检查点：%{error}"
 errors.capture_turn_checkpoint: "无法创建本轮任务的检查点：%{error}"
+errors.draft_conflict: "已保留较新的草稿。发生冲突的未发送文字保存在后台主机的 draft-recovery/ 目录。"
 errors.save_local_state: "无法保存本地状态：%{error}"
 errors.task_project_not_found: 找不到该任务所属的项目
 errors.provider_native_session_unavailable: "%{provider} 的原生会话不可用"
@@ -906,6 +908,8 @@ background.status.stopped: 已停止
 background.status.lost: 已断开
 background.unavailable: 此后台工作已不可用。
 files.workspace_changed: "工作区已切换，无法保存旧编辑。请先复制内容，再放弃旧编辑。"
+files.confirm_discard: "要放弃对 %{path} 的未保存更改吗？如需保留，请先复制编辑内容。"
+files.discard_and_close: 放弃更改并关闭
 files.unsaved_changes: 有未保存的更改 — 按 %{shortcut} 保存
 files.no_project_open: 尚未打开项目
 files.no_project_open_description: 打开一个项目即可浏览其中的文件
@@ -997,6 +1001,9 @@ diff.status_deleted: 删除
 diff.rows_hidden_one: 还有 1 行 · 打开审阅查看完整更改
 diff.rows_hidden: "还有 %{count} 行 · 打开审阅查看完整更改"
 terminal.transport_failed: 终端传输失败
+terminal.input_interrupted: 终端输入已中断，请检查当前命令后再继续。
+terminal.resume_input: 恢复输入
+terminal.input_rejected: 终端输入未能加入队列，请检查当前命令并尝试分段粘贴。
 terminal.no_workspace_description: 请先选择一个任务，再打开终端。
 terminal.process_exited: 进程已退出
 terminal.page_keywords: 终端 命令行 控制台 shell zsh bash ghostty pty terminal

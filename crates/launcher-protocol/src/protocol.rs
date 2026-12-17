@@ -11,7 +11,10 @@ use crate::model::{
     AgentSession, GoalOperation, Project, ProviderKind, ProviderProbe, ProviderResumeCursor,
     ProviderSessionHistory, ProviderSessionSummary, UserInputAnswer,
 };
-use crate::persistence::{ComposerDraftChange, ComposerDrafts, SessionMessageMatch};
+use crate::persistence::{
+    ComposerDraftChange, ComposerDraftTarget, ComposerDrafts, ConditionalDraftChange,
+    SessionMessageMatch,
+};
 use crate::provider_inspect::{ProviderInspectSnapshot, ProviderMcpConfig, ProviderSkillDocument};
 use crate::provider_session::{ProviderSessionFork, ProviderSessionForkRequest};
 use crate::settings::DaemonSettings;
@@ -441,6 +444,11 @@ pub enum Command {
     ApplyComposerDraftChanges {
         changes: Vec<ComposerDraftChange>,
     },
+    /// Requires the conditionalDrafts capability. Successful keys commit
+    /// together even when an unrelated key has a conflict.
+    CompareComposerDraftChanges {
+        changes: Vec<ConditionalDraftChange>,
+    },
     StoreBlob {
         mime_type: String,
         #[serde(with = "base64_bytes")]
@@ -798,6 +806,10 @@ pub enum ResponsePayload {
     },
     ComposerDrafts {
         drafts: ComposerDrafts,
+    },
+    /// These targets were left unchanged. All other changes were accepted.
+    DraftConflicts {
+        targets: Vec<ComposerDraftTarget>,
     },
     BlobStored {
         reference: String,

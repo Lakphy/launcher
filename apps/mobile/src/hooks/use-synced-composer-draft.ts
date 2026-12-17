@@ -3,15 +3,18 @@ import type {
   ComposerDraftAttachment,
   ComposerDrafts,
   ComposerDraftTarget,
+  LauncherClient,
 } from '@launcher/client';
+import * as Crypto from 'expo-crypto';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useComposerDraftRefreshRevision } from './use-composer-draft-refresh';
 import {
   ComposerDraftSaveTracker,
   ComposerDraftWriteQueue,
+  type NewTaskDraft,
 } from '@/lib/composer-draft-sync';
-import { applyComposerDraftChanges, loadComposerDrafts } from '@/lib/daemon-api';
+import { loadComposerDrafts } from '@/lib/daemon-api';
 import { useDaemon } from '@/lib/daemon-context';
 
 export interface SynchronizedComposerDraft {
@@ -20,10 +23,13 @@ export interface SynchronizedComposerDraft {
 }
 
 interface SyncedComposerDraftOptions {
+  newTask?: NewTaskDraft;
   target: ComposerDraftTarget | null;
   text: string;
+  submitting: boolean;
   attachments?: ComposerDraftAttachment[];
   onHydrate: (draft: SynchronizedComposerDraft) => void;
+  onError: (message: string) => void;
   /** Preserve the visible New Task prompt when its project changes. */
   carryAcrossTargets?: boolean;
   /** Existing-session composers stay mounted across navigation less reliably,
@@ -33,7 +39,7 @@ interface SyncedComposerDraftOptions {
 
 interface SyncedComposerDraft {
   markEdited: () => void;
-  removeSubmittedDraft: () => void;
+  removeSubmittedDraft: () => boolean;
 }
 
 /**
@@ -42,29 +48,39 @@ interface SyncedComposerDraft {
  * edits win until written, and all writes from this composer remain ordered.
  */
 export function useSyncedComposerDraft({
+  newTask,
   target,
   text,
+  submitting,
   attachments,
   onHydrate,
+  onError,
   carryAcrossTargets = false,
   flushOnUnmount = false,
 }: SyncedComposerDraftOptions): SyncedComposerDraft {
   const daemon = useDaemon();
   const refreshRevision = useComposerDraftRefreshRevision();
   const [hydratedTarget, setHydratedTarget] = useState<string | null>(null);
-  const lastHydratedTarget = useRef<string | null>(null);
+  const lastHydratedTarget = useRef(newTask?.lastHydratedTarget ?? null);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const trackerRef = useRef<ComposerDraftSaveTracker | null>(null);
+  const trackerRef = useRef<ComposerDraftSaveTracker | null>(newTask?.tracker ?? null);
   if (!trackerRef.current) trackerRef.current = new ComposerDraftSaveTracker();
   const tracker = trackerRef.current;
-  useEffect(() => daemon.client?.service?.registerSaveGuard(
-    () => !tracker.dirty && timer.current === null,
-  ), [daemon.client, tracker]);
-  const queueRef = useRef<ComposerDraftWriteQueue | null>(null);
-  if (!queueRef.current) queueRef.current = new ComposerDraftWriteQueue();
+  const queueRef = useRef<ComposerDraftWriteQueue | null>(newTask?.queue ?? null);
+  if (!queueRef.current) queueRef.current = new ComposerDraftWriteQueue(Crypto.randomUUID);
   const queue = queueRef.current;
+  useEffect(() => daemon.client?.service?.registerSaveGuard(
+    () => !tracker.dirty && !queue.busy && timer.current === null,
+  ), [daemon.client, queue, tracker]);
 
   const targetKey = composerDraftTargetKey(daemon.activeProfile?.id ?? null, target);
+  const targetKeyRef = useRef(targetKey);
+  targetKeyRef.current = targetKey;
   const targetRef = useRef(target);
   targetRef.current = target;
   const clientRef = useRef(daemon.client);
@@ -73,6 +89,24 @@ export function useSyncedComposerDraft({
   valueRef.current = { text, attachments: attachments ?? [] };
   const hydrateRef = useRef(onHydrate);
   hydrateRef.current = onHydrate;
+  const submittingRef = useRef(submitting);
+  submittingRef.current = submitting;
+  const errorRef = useRef(onError);
+  errorRef.current = onError;
+
+  const save = useCallback((
+    client: LauncherClient,
+    key: string,
+    destination: ComposerDraftTarget,
+    draft: ComposerDraft | null,
+    revision: number,
+  ) => {
+    void queue.save(client, key, destination, draft, () => {
+      errorRef.current('A newer draft was kept. Conflicting unsent text is in draft-recovery/ on the daemon host.');
+    }).then(() => tracker.markSaved(revision)).catch((cause) => {
+      errorRef.current(cause instanceof Error ? cause.message : String(cause));
+    });
+  }, [queue, tracker]);
 
   useEffect(() => {
     const client = daemon.client;
@@ -91,20 +125,21 @@ export function useSyncedComposerDraft({
       && lastHydratedTarget.current
       && lastHydratedTarget.current !== targetKey
       && hasDraftContent(valueRef.current)
-      && !tracker.dirty
     ) {
       tracker.markEdited();
     }
-    const cleanAtStart = !tracker.dirty;
+    const cleanAtStart = tracker.cleanRevision();
     setHydratedTarget(null);
     let cancelled = false;
     void loadComposerDrafts(client)
       .then((drafts) => {
-        if (cancelled) return;
+        if (cancelled || targetKeyRef.current !== targetKey || clientRef.current !== client) return;
         if (
-          cleanAtStart
-          && !tracker.dirty
+          cleanAtStart !== null
+          && cleanAtStart === tracker.cleanRevision()
+          && !submittingRef.current
           && (authoritative || !hasDraftContent(valueRef.current))
+          && queue.hydrate(targetKey, activeTarget, drafts)
         ) {
           const synchronized = normalizeDraft(draftForTarget(drafts, activeTarget));
           valueRef.current = synchronized;
@@ -113,8 +148,9 @@ export function useSyncedComposerDraft({
       })
       .catch(() => {})
       .finally(() => {
-        if (!cancelled) {
+        if (!cancelled && targetKeyRef.current === targetKey && clientRef.current === client) {
           lastHydratedTarget.current = targetKey;
+          if (newTask) newTask.lastHydratedTarget = targetKey;
           setHydratedTarget(targetKey);
         }
       });
@@ -125,6 +161,8 @@ export function useSyncedComposerDraft({
     carryAcrossTargets,
     daemon.client,
     daemon.phase,
+    newTask,
+    queue,
     refreshRevision,
     targetKey,
     tracker,
@@ -147,15 +185,9 @@ export function useSyncedComposerDraft({
     const snapshot = valueRef.current;
     const pendingTimer = setTimeout(() => {
       if (timer.current === pendingTimer) timer.current = null;
-      void queue
-        .enqueue(() => applyComposerDraftChanges(client, [{
-          target: activeTarget,
-          draft: draftPayload(snapshot),
-        }]))
-        .then(() => {
-          tracker.markSaved(saveRevision);
-        })
-        .catch(() => {});
+      if (tracker.pendingRevision() === saveRevision) {
+        save(client, targetKey, activeTarget, draftPayload(snapshot), saveRevision);
+      }
     }, 800);
     timer.current = pendingTimer;
     return () => {
@@ -167,7 +199,7 @@ export function useSyncedComposerDraft({
     daemon.client,
     daemon.phase,
     hydratedTarget,
-    queue,
+    save,
     targetKey,
     text,
     tracker,
@@ -178,37 +210,30 @@ export function useSyncedComposerDraft({
     if (timer.current) clearTimeout(timer.current);
     const client = clientRef.current;
     const activeTarget = targetRef.current;
+    const key = targetKeyRef.current;
     const saveRevision = tracker.pendingRevision();
-    if (!client || !activeTarget || saveRevision === null) return;
-    const snapshot = valueRef.current;
-    void queue
-      .enqueue(() => applyComposerDraftChanges(client, [{
-        target: activeTarget,
-        draft: draftPayload(snapshot),
-      }]))
-      .then(() => {
-        tracker.markSaved(saveRevision);
-      })
-      .catch(() => {});
-  }, [flushOnUnmount, queue, tracker]);
+    if (!client?.connected || !activeTarget || !key || saveRevision === null) return;
+    save(client, key, activeTarget, draftPayload(valueRef.current), saveRevision);
+  }, [flushOnUnmount, save, tracker]);
 
   const markEdited = useCallback(() => {
     tracker.markEdited();
   }, [tracker]);
 
+  // The submit handler retains this render's client, destination and edit
+  // revision across its await. A later screen or edit must never be cleared.
+  const submittedRevision = tracker.revision;
   const removeSubmittedDraft = useCallback(() => {
+    const client = daemon.client;
+    if (!mounted.current || !client || clientRef.current !== client || !target || !targetKey ||
+        !tracker.canConsume(targetKey, targetKeyRef.current, submittedRevision)) return false;
     if (timer.current) clearTimeout(timer.current);
-    tracker.markSynchronized();
-    const client = clientRef.current;
-    const activeTarget = targetRef.current;
-    if (!client || !activeTarget) return;
-    void queue
-      .enqueue(() => applyComposerDraftChanges(client, [{
-        target: activeTarget,
-        draft: null,
-      }]))
-      .catch(() => {});
-  }, [queue, tracker]);
+    timer.current = null;
+    valueRef.current = { text: '', attachments: [] };
+    const revision = tracker.markEdited();
+    save(client, targetKey, target, null, revision);
+    return true;
+  }, [daemon.client, target, targetKey, submittedRevision, save, tracker]);
 
   return { markEdited, removeSubmittedDraft };
 }

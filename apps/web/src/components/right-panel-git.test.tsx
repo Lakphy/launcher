@@ -15,7 +15,9 @@ vi.mock('@stylexjs/stylex', () => ({
 }))
 vi.mock('./code-surfaces', () => ({
   CodeFileSurface: ({ contents, onChange }: { contents: string; onChange: (value: string) => void }) => (
-    <button data-editor onClick={() => onChange('unsaved draft')}>{contents}</button>
+    <button data-editor onClick={() => onChange(contents === 'disk version' ? 'unsaved draft' : 'disk version')}>
+      {contents}
+    </button>
   ),
   CodeDiffSurface: () => null,
 }))
@@ -47,8 +49,14 @@ const clean: RepoStatus = {
   staged: 0, unstaged: 0, uncommitted: 0,
 }
 
+function pressSaveShortcut() {
+  return act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { ctrlKey: true, key: 's' }))
+  })
+}
+
 async function renderPanel(legacy = false, editPath = 'packages/nested/' + path) {
-  const state = { dirty: true, staged: false, available: true }
+  const state = { dirty: true, staged: false, available: true, disk: 'disk version', version: 'original' }
   const operations: WorkspaceOperation[] = []
   function respond(operation: WorkspaceOperation): WorkspaceResult {
     operations.push(operation)
@@ -56,7 +64,14 @@ async function renderPanel(legacy = false, editPath = 'packages/nested/' + path)
       case 'listTree':
         return { type: 'workingTree', entries: [] }
       case 'readTextFile':
-        return { type: 'textFile', content: 'disk version' }
+        return legacy
+          ? { type: 'textFile', content: state.disk }
+          : { type: 'textFile', content: state.disk, version: state.version }
+      case 'writeTextFile':
+        if (operation.expected_version !== state.version) throw new Error('File changed on disk')
+        state.disk = operation.content
+        state.version = 'saved'
+        return { type: 'textFileWritten', version: state.version }
       case 'inspectBranches': {
         if (legacy) return { type: 'branches', snapshot: null }
         const status = state.dirty
@@ -105,11 +120,12 @@ async function renderPanel(legacy = false, editPath = 'packages/nested/' + path)
     client.request.mockReset()
   })
   const onPublish = vi.fn()
-  function Panel({ workspace }: { workspace: string }) {
+  function Panel({ workspace, active }: { workspace: string; active: boolean }) {
     const [activeId, setActiveId] = useState('git')
     const [tab, setTab] = useState<RightPanelTab>({ id: 'git', kind: 'diff', source: 'uncommitted' })
     return (
       <RightPanel
+        active={active}
         width={500}
         cwd={workspace}
         tabs={[tab, { id: 'edit', kind: 'files', selectedPath: editPath }]}
@@ -125,15 +141,15 @@ async function renderPanel(legacy = false, editPath = 'packages/nested/' + path)
       />
     )
   }
-  const showWorkspace = (workspace: string) => act(async () => root.render(
-    <QueryClientProvider client={queryClient}><Panel workspace={workspace} /></QueryClientProvider>,
+  const showWorkspace = (workspace: string, active = true) => act(async () => root.render(
+    <QueryClientProvider client={queryClient}><Panel workspace={workspace} active={active} /></QueryClientProvider>,
   ))
   await showWorkspace(cwd)
   const button = (label: string) => Array.from(host.querySelectorAll('button'))
     .find((item) => item.textContent === label || item.getAttribute('aria-label') === label)
   const click = (label: string) => act(async () => button(label)!.click())
   if (!legacy) await click('packages/nested')
-  return { state, host, operations, onPublish, button, click, showWorkspace }
+  return { state, host, operations, onPublish, button, click, showWorkspace, queryClient }
 }
 
 test('staging refreshes the selected checkout and passes it to both publish actions', async () => {
@@ -210,6 +226,95 @@ test('an older daemon retains workspace diff without offering checkout writes', 
   }
 })
 
+test('a daemon without file versions exposes a read-only file', async () => {
+  const { host, operations } = await renderPanel(true)
+  await act(async () => host.querySelectorAll<HTMLElement>('[role="tab"]')[1]!.click())
+  expect(host.querySelector('textarea')?.readOnly).toBe(true)
+  expect(host.querySelector('textarea')?.value).toBe('disk version')
+  expect(operations.some((op) => op.type === 'writeTextFile')).toBe(false)
+})
+
+test('an inactive session retains edits without refreshing the tree or file', async () => {
+  const { host, operations, click, queryClient, showWorkspace } = await renderPanel()
+  await act(async () => host.querySelectorAll<HTMLElement>('[role="tab"]')[1]!.click())
+  await act(async () => { await vi.dynamicImportSettled() })
+  await click('disk version')
+  await showWorkspace(cwd, false)
+  expect(host.querySelector('[data-editor]')).toBeNull()
+  const reads = () => operations.filter((op) => ['readTextFile', 'listTree'].includes(op.type)).length
+  const before = reads()
+  await act(async () => { await queryClient.invalidateQueries() })
+  expect(reads()).toBe(before)
+  await showWorkspace(cwd)
+  expect(reads()).toBeGreaterThan(before)
+  expect(host.querySelector('[data-editor]')?.textContent).toBe('unsaved draft')
+})
+
+test('an external write between edit and save preserves both versions and blocks stale retries', async () => {
+  const { click, host, operations, state } = await renderPanel()
+  await act(async () => host.querySelectorAll<HTMLElement>('[role="tab"]')[1]!.click())
+  await act(async () => { await vi.dynamicImportSettled() })
+  await click('disk version')
+  state.disk = 'external edit'
+  state.version = 'changed'
+  await pressSaveShortcut()
+  expect(state.disk).toBe('external edit')
+  expect(host.querySelector('textarea')?.value).toBe('unsaved draft')
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('changed on disk')
+  await pressSaveShortcut()
+  expect(operations.filter((op) => op.type === 'writeTextFile')).toEqual([{
+    type: 'writeTextFile', root: cwd, relative_path: 'packages/nested/' + path,
+    content: 'unsaved draft', expected_version: 'original',
+  }])
+})
+
+test('undo during save remains a local edit and the next save uses the acknowledged version', async () => {
+  const { click, host, operations, state } = await renderPanel()
+  await act(async () => host.querySelectorAll<HTMLElement>('[role="tab"]')[1]!.click())
+  await act(async () => { await vi.dynamicImportSettled() })
+  await click('disk version')
+  let complete!: () => void
+  client.request.mockImplementationOnce(() => new Promise((resolve) => {
+    complete = () => resolve({ type: 'workspace', result: { type: 'textFileWritten', version: 'first' } })
+  }))
+  await pressSaveShortcut()
+  await click('unsaved draft')
+  state.version = 'first'
+  await act(async () => complete())
+  expect(host.querySelector('[data-editor]')?.textContent).toBe('disk version')
+  await pressSaveShortcut()
+  expect(operations).toContainEqual({
+    type: 'writeTextFile', root: cwd, relative_path: 'packages/nested/' + path,
+    content: 'disk version', expected_version: 'first',
+  })
+})
+
+test('switching tabs during a lost save reply keeps the undo and prevents duplicate writes', async () => {
+  const { click, host, operations, state } = await renderPanel()
+  const selectTab = (index: number) =>
+    act(async () => host.querySelectorAll<HTMLElement>('[role="tab"]')[index]!.click())
+  await selectTab(1)
+  await act(async () => { await vi.dynamicImportSettled() })
+  await click('disk version')
+  let disconnect!: () => void
+  client.request.mockImplementationOnce(() => new Promise((_, reject) => {
+    disconnect = () => reject(new Error('Disconnected after save'))
+  }))
+  await pressSaveShortcut()
+  await selectTab(0)
+  await selectTab(1)
+  await pressSaveShortcut()
+  expect(operations.some((op) => op.type === 'writeTextFile')).toBe(false)
+  await click('unsaved draft')
+  state.disk = 'unsaved draft'
+  state.version = 'changed'
+  await act(async () => disconnect())
+  expect(host.querySelector('textarea')?.value).toBe('disk version')
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('changed on disk')
+  await pressSaveShortcut()
+  expect(operations.some((op) => op.type === 'writeTextFile')).toBe(false)
+})
+
 test('a new worktree never receives a pending edit from the previous checkout', async () => {
   const { click, host, operations, showWorkspace } = await renderPanel()
   await act(async () => host.querySelectorAll<HTMLElement>('[role="tab"]')[1]!.click())
@@ -220,7 +325,7 @@ test('a new worktree never receives a pending edit from the previous checkout', 
   expect(original?.readOnly).toBe(true)
   expect(original?.value).toBe('unsaved draft')
   expect(host.querySelector('[role="alert"]')?.textContent).toContain('workspace changed')
-  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { ctrlKey: true, key: 's' })) })
+  await pressSaveShortcut()
   expect(operations.some((op) => op.type === 'writeTextFile')).toBe(false)
   await showWorkspace(cwd)
   expect(host.querySelector('[data-editor]')?.textContent).toBe('unsaved draft')

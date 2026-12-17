@@ -366,10 +366,13 @@ function stripAnsi(text: string): string {
 
 interface FileEdit {
   cwd: string
-  base: string
+  version: string
   content: string
   revision: number
+  save?: 'saving' | 'unconfirmed'
 }
+
+type SavedFileEdit = { edit: FileEdit; version: string | null }
 
 export interface RightPanelProps {
   width: number
@@ -426,15 +429,20 @@ export function RightPanel({
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0] ?? null
   const latestTurnSource = useMemo(() => latestReviewTurnSource(session), [session])
 
-  const updateEdit = useCallback((path: string, edit: FileEdit | null, saved?: FileEdit) => {
+  const updateEdit = useCallback((path: string, edit: FileEdit | null, saved?: SavedFileEdit) => {
     setEdits((prev) => {
       const current = prev.get(path)
-      if ((!edit && !current) || (saved && saved.cwd !== current?.cwd)) return prev
+      if (!edit && !current) return prev
+      if (saved && (saved.edit.cwd !== current?.cwd || saved.edit.version !== current.version)) return prev
       const next = new Map(prev)
-      if (saved && current && current !== saved && current.content !== saved.content) {
+      if (saved && current && saved.version === null) {
+        // Losing the reply can leave the disk at either version. Keep the
+        // buffer, even if the user undid to the old text while saving.
+        next.set(path, { ...current, save: 'unconfirmed' })
+      } else if (saved?.version && current && current.content !== saved.edit.content) {
         // The user continued typing while the daemon was saving.
-        next.set(path, { ...current, base: saved.content })
-      } else if (edit && edit.content !== edit.base) {
+        next.set(path, { ...current, version: saved.version, save: undefined })
+      } else if (edit) {
         next.set(path, edit)
       } else {
         next.delete(path)
@@ -445,6 +453,10 @@ export function RightPanel({
 
   function handleTabClose(tab: RightPanelTab) {
     if (tab.kind === 'files' && tab.selectedPath && edits.has(tab.selectedPath)) {
+      if (edits.get(tab.selectedPath)?.save === 'saving') {
+        toast.error(t('common.saving'))
+        return
+      }
       if (!window.confirm(t('files.discard_unsaved'))) return
       updateEdit(tab.selectedPath, null)
     }
@@ -755,7 +767,7 @@ function FilesSurface({
   selectedPath: string | null
   onSelectPath: (path: string, currentDirty: boolean) => void
   localEdit?: FileEdit
-  updateEdit: (path: string, edit: FileEdit | null, saved?: FileEdit) => void
+  updateEdit: (path: string, edit: FileEdit | null, saved?: SavedFileEdit) => void
 }) {
   const { t } = useI18n()
   const isMac = useMacLikePlatform()
@@ -766,7 +778,8 @@ function FilesSurface({
   const [treeWidth, setTreeWidth] = useState(184)
   const [treeFocusIndex, setTreeFocusIndex] = useState(0)
   const treeRowRefs = useRef<Map<number, HTMLButtonElement>>(new Map())
-  const [saving, setSaving] = useState(false)
+  // The file tab can unmount while a write is in flight.
+  const saving = localEdit?.save === 'saving'
   const [mdMode, setMdModeState] = useState<'source' | 'preview'>(readStoredMdMode)
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
@@ -788,7 +801,7 @@ function FilesSurface({
   const treeQuery = useQuery({
     queryKey: daemonKeys.workspaceTree(config?.address ?? 'disconnected', cwd, expanded),
     queryFn: () => listWorkspaceTree(client!, cwd, expanded),
-    enabled: Boolean(client && config && cwd),
+    enabled: Boolean(active && client && config && cwd),
   })
 
   const moved = Boolean(localEdit && localEdit.cwd !== cwd)
@@ -799,38 +812,52 @@ function FilesSurface({
       selectedPath ?? '',
     ),
     queryFn: () => readWorkspaceTextFile(client!, cwd, selectedPath!),
-    enabled: Boolean(client && config && cwd && selectedPath && !moved),
+    enabled: Boolean(active && client && config && cwd && selectedPath && !moved),
     retry: false,
   })
 
-  const savedContent = fileQuery.data ?? ''
+  const savedContent = fileQuery.data?.content ?? ''
+  const savedVersion = fileQuery.data?.version
+  const readOnly = Boolean(fileQuery.data && !savedVersion)
   const content = localEdit?.content ?? savedContent
   const revision = localEdit?.revision ?? 0
-  const dirty = Boolean(localEdit && (moved || content !== savedContent))
-  const changedOnDisk = Boolean(localEdit && (moved || fileQuery.isError || (dirty && localEdit.base !== savedContent)))
+  const dirty = Boolean(localEdit && (localEdit.save || moved || content !== savedContent))
+  const changedOnDisk = Boolean(localEdit && (moved || fileQuery.isError || (dirty && localEdit.version !== savedVersion)))
   function editContent(next: string, nextRevision: number) {
-    if (!selectedPath || moved) return
-    updateEdit(selectedPath, { cwd, base: localEdit?.base ?? savedContent, content: next, revision: nextRevision })
+    if (!selectedPath || moved || !savedVersion) return
+    // Undo to the old disk text during a save is still an unsaved change
+    // once the in-flight replacement succeeds.
+    if (!localEdit?.save && next === savedContent) {
+      updateEdit(selectedPath, null)
+      return
+    }
+    updateEdit(selectedPath, {
+      cwd,
+      version: dirty && localEdit ? localEdit.version : savedVersion,
+      content: next,
+      revision: nextRevision,
+      save: localEdit?.save,
+    })
   }
 
   const isMarkdown = Boolean(selectedPath && /\.(md|mdx|markdown)$/i.test(selectedPath))
 
   const saveFile = useCallback(async () => {
-    if (!client || !config || !selectedPath || !dirty || saving || changedOnDisk || fileQuery.isError) return
-    setSaving(true)
+    if (!client || !config || !selectedPath || !localEdit || !dirty || saving || changedOnDisk || fileQuery.isError) return
+    updateEdit(selectedPath, { ...localEdit, save: 'saving' })
+    const queryKey = daemonKeys.workspaceFile(config.address, cwd, selectedPath)
     try {
-      await writeWorkspaceTextFile(client, cwd, selectedPath, content)
-      queryClient.setQueryData(
-        daemonKeys.workspaceFile(config.address, cwd, selectedPath),
-        content,
-      )
-      updateEdit(selectedPath, null, localEdit)
+      const version = await writeWorkspaceTextFile(client, cwd, selectedPath, content, localEdit.version)
+      // A focus refresh may still be returning the pre-save bytes.
+      await queryClient.cancelQueries({ queryKey, exact: true })
+      queryClient.setQueryData(queryKey, { content, version })
+      updateEdit(selectedPath, null, { edit: localEdit, version })
       void invalidateGitQueries(queryClient, config.address, cwd)
       toast.success(t('files.saved'))
     } catch (cause) {
+      updateEdit(selectedPath, null, { edit: localEdit, version: null })
+      void queryClient.invalidateQueries({ queryKey, exact: true })
       toast.error(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setSaving(false)
     }
   }, [client, config, cwd, selectedPath, content, dirty, saving, changedOnDisk, fileQuery.isError, queryClient, updateEdit, localEdit, t])
 
@@ -899,6 +926,10 @@ function FilesSurface({
     )
   }, [])
 
+  // Hidden sessions retain edits and save state, without rendering a code
+  // surface or issuing a focus refresh for each background session.
+  if (!active) return null
+
   return (
     <>
       <div {...stylex.props(styles.subHeader)}>
@@ -937,6 +968,8 @@ function FilesSurface({
           ) : null}
           {changedOnDisk ? (
             <span role="alert">{t(moved ? 'files.workspace_changed' : 'files.changed_on_disk')}</span>
+          ) : readOnly ? (
+            <span role="status">{t('files.could_not_save_read_only', { path: selectedPath ?? '' })}</span>
           ) : null}
           {dirty ? (
             <Button variant="primary" size="sm" disabled={saving || changedOnDisk || fileQuery.isError} onClick={() => void saveFile()}>
@@ -1057,6 +1090,8 @@ function FilesSurface({
             <div {...stylex.props(styles.mdPreviewWrap)}>
               <MarkdownView content={content} />
             </div>
+          ) : readOnly ? (
+            <textarea readOnly aria-label={selectedPath} style={{ flex: 1 }} value={content} />
           ) : (
             <Suspense fallback={<div {...stylex.props(styles.emptyCenter)}>{t('files.loading_editor')}</div>}>
               <LazyCodeFileSurface

@@ -1117,6 +1117,31 @@ impl Launcher {
         }
     }
 
+    #[cfg(launcher_ghostty)]
+    pub(super) fn build_daemon_terminal(
+        &mut self,
+        cwd: PathBuf,
+        id: Uuid,
+        existing_runtime: Option<Uuid>,
+        tab_focus: Option<FocusHandle>,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalView> {
+        self.terminal_page.directory_terminals.invalidate(&cwd);
+        let view = cx.new(|cx| {
+            TerminalView::new(
+                cwd,
+                id,
+                existing_runtime,
+                self.daemon.clone(),
+                tab_focus,
+                cx,
+            )
+        });
+        // Ghostty notifies on metadata/status changes, never on PTY output.
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        view
+    }
+
     fn build_terminal_pane(
         &mut self,
         cwd: PathBuf,
@@ -1138,25 +1163,7 @@ impl Launcher {
         let id = Uuid::new_v4();
 
         #[cfg(launcher_ghostty)]
-        let view = {
-            if existing_runtime.is_none() {
-                self.terminal_page.directory_terminals.invalidate(&cwd);
-            }
-            let view = cx.new(|cx| {
-                TerminalView::new(
-                    cwd.clone(),
-                    id,
-                    existing_runtime,
-                    self.daemon.clone(),
-                    cx,
-                )
-            });
-            // Ghostty only notifies on rare metadata/status changes (never on
-            // PTY output bytes), so observing keeps tab titles live at zero
-            // steady-state cost.
-            cx.observe(&view, |_, _, cx| cx.notify()).detach();
-            view
-        };
+        let view = self.build_daemon_terminal(cwd.clone(), id, existing_runtime, None, cx);
         #[cfg(not(launcher_ghostty))]
         let view = cx.new(|cx| TerminalView::new(cwd.clone(), cx));
 
@@ -3410,8 +3417,12 @@ impl Launcher {
     }
 
     #[cfg(launcher_ghostty)]
-    fn render_terminal_page_daemon_sessions(&self, cx: &mut Context<Self>) -> Div {
-        let cwd = self.terminal_page_default_cwd();
+    pub(super) fn render_daemon_terminals(
+        &self,
+        cwd: PathBuf,
+        in_workspace: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = Theme::current(cx);
         let loading = self.terminal_page.directory_terminals.is_loading(&cwd);
         let entries = self.terminal_page.directory_terminals.peek(&cwd);
@@ -3441,6 +3452,8 @@ impl Launcher {
                     tr!("right_panel.terminal_loading")
                 } else if entries.is_some() {
                     tr!("right_panel.terminal_refresh")
+                } else if in_workspace {
+                    tr!("right_panel.terminal_list")
                 } else {
                     tr!("terminal.running_sessions")
                 })
@@ -3486,7 +3499,11 @@ impl Launcher {
                     .child(format!("{}  ·  {} × {}", &short[..8], item.cols, item.rows))
                     .child(status)
                     .on_activation(cx, move |this, _, cx| {
-                        this.attach_terminal_page_session(&item, cx);
+                        if in_workspace {
+                            this.attach_workspace_terminal(&item, cx);
+                        } else {
+                            this.attach_terminal_page_session(&item, cx);
+                        }
                     }),
                 );
             }
@@ -3552,7 +3569,11 @@ impl Launcher {
             );
 
         #[cfg(launcher_ghostty)]
-        let content = content.child(self.render_terminal_page_daemon_sessions(cx));
+        let content = content.child(self.render_daemon_terminals(
+            self.terminal_page_default_cwd(),
+            false,
+            cx,
+        ));
 
         div()
             .track_focus(&self.page_focus)

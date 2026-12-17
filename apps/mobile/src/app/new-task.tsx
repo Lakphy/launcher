@@ -6,6 +6,7 @@ import {
   type ComposerPreferences,
 } from '@launcher/client/composer-preferences';
 import * as Haptics from 'expo-haptics';
+import * as Crypto from 'expo-crypto';
 import { router } from 'expo-router';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -45,6 +46,7 @@ import { useSyncedComposerDraft } from '@/hooks/use-synced-composer-draft';
 import { useTheme } from '@/hooks/use-theme';
 import { daemonKeys, inspectBranches } from '@/lib/daemon-api';
 import { composerProviderPrompt } from '@/lib/composer-completion';
+import { NewTaskDrafts, type NewTaskDraft } from '@/lib/composer-draft-sync';
 import {
   loadComposerPreferences,
   loadNewTaskExtras,
@@ -68,6 +70,13 @@ type SheetKind =
   | 'branch';
 
 export default function NewTaskScreen() {
+  const { activeProfile } = useDaemon();
+  const [drafts] = useState(() => new NewTaskDrafts(Crypto.randomUUID));
+  const owner = activeProfile?.id ?? null;
+  return <ProfileNewTask key={owner} draft={drafts.forProfile(owner)} />;
+}
+
+function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
   const headerInset = useScreenHeaderInset();
@@ -75,7 +84,7 @@ export default function NewTaskScreen() {
   const runtime = useRuntime();
   const taskState = useTaskState();
   const catalog = useProviderCatalog();
-  const [projectId, setProjectId] = useState<string | null>(null);
+  const [projectId, setProjectId] = useState(draft.projectId);
   const [provider, setProvider] = useState<ProviderKind | null>(null);
   const [model, setModel] = useState<string | null>(null);
   const [reasoningEffort, setReasoningEffort] = useState<string | null>(null);
@@ -84,7 +93,11 @@ export default function NewTaskScreen() {
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>('fullAccess');
   const [isolated, setIsolated] = useState(false);
   const [baseBranch, setBaseBranch] = useState<string | null>(null);
-  const [prompt, setPrompt] = useState('');
+  const [prompt, setPromptText] = useState(draft.text);
+  function setPrompt(value: string) {
+    draft.text = value;
+    setPromptText(value);
+  }
   const [submitting, setSubmitting] = useState(false);
   const [openSheet, setOpenSheet] = useState<SheetKind | null>(null);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
@@ -108,10 +121,15 @@ export default function NewTaskScreen() {
   });
 
   useEffect(() => {
+    if (!taskState.data) return;
     if (!projectId || !projects.some((project) => project.id === projectId)) {
       setProjectId(projects[0]?.id ?? null);
     }
-  }, [projectId, projects]);
+  }, [projectId, projects, taskState.data]);
+
+  useEffect(() => {
+    if (selectedProject) draft.projectId = selectedProject.id;
+  }, [draft, selectedProject]);
 
   useEffect(() => {
     if (projectless && isolated) setIsolated(false);
@@ -149,7 +167,7 @@ export default function NewTaskScreen() {
       ]);
       setRuntimeMode(extras.runtimeMode);
       setIsolated(extras.isolated);
-      if (extras.projectId) setProjectId(extras.projectId);
+      if (extras.projectId && !draft.text && !draft.tracker.dirty) setProjectId(extras.projectId);
       setProvider(prefs.lastProvider);
       setModel(prefs.lastModel);
       setReasoningEffort(prefs.lastReasoningEffort);
@@ -212,12 +230,16 @@ export default function NewTaskScreen() {
   // but persist only real local edits. Echoing a hydrated value would let a
   // backgrounded mobile client resurrect it after desktop submits it.
   const draftSync = useSyncedComposerDraft({
+    newTask: draft,
+    flushOnUnmount: true,
     target: selectedProject
       ? { type: 'newSession', projectId: selectedProject.id }
       : null,
     text: prompt,
     carryAcrossTargets: true,
     onHydrate: (synchronized) => setPrompt(synchronized.text),
+    onError: setError,
+    submitting,
   });
   const contextPicker = useComposerPicker({
     text: prompt,
@@ -317,9 +339,10 @@ export default function NewTaskScreen() {
           projectId: selectedProject.id,
         }).catch(() => {});
       }
-      draftSync.removeSubmittedDraft();
-      setPrompt('');
+      const current = draftSync.removeSubmittedDraft();
       setSubmitting(false);
+      if (!current) return;
+      setPrompt('');
       router.push({ pathname: '/session/[id]', params: { id: session.id } });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -373,6 +396,7 @@ export default function NewTaskScreen() {
         <SelectorRow
           icon={{ ios: 'laptopcomputer', android: 'laptop_mac', web: 'laptop_mac' }}
           label="Daemon"
+          disabled={submitting}
           loading={
             daemon.phase === 'connecting'
             || daemon.phase === 'booting'
@@ -384,6 +408,7 @@ export default function NewTaskScreen() {
         <SelectorRow
           icon={{ ios: 'folder', android: 'folder', web: 'folder' }}
           label="Project"
+          disabled={submitting}
           loading={taskState.isPending}
           value={selectedProject?.name ?? 'Choose a project'}
           onPress={() => setOpenSheet('project')}
@@ -569,19 +594,21 @@ function SelectorRow({
   value,
   onPress,
   loading = false,
+  disabled = false,
 }: {
   icon: Parameters<typeof AppSymbol>[0]['name'];
   label: string;
   value: string;
   onPress: () => void;
   loading?: boolean;
+  disabled?: boolean;
 }) {
   const theme = useTheme();
   return (
     <Pressable
       accessibilityLabel={`${label}: ${value}`}
       accessibilityRole="button"
-      disabled={loading}
+      disabled={loading || disabled}
       onPress={onPress}
       style={({ pressed }) => [
         styles.row,

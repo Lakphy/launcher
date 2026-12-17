@@ -830,7 +830,9 @@ struct RightPanelFileEditor {
     /// A dirty buffer must never follow the task into a different checkout.
     workspace: Option<PathBuf>,
     disk_content: String,
-    writable: bool,
+    /// A read from an older daemon with no conditional-write support is read-only.
+    version: Option<String>,
+    saves: right_panel::EditorSaves,
     dirty: bool,
     /// A read is in flight on the background executor. Set from the moment the
     /// editor is created, because `render` may not touch the filesystem: until
@@ -1561,6 +1563,7 @@ pub struct Launcher {
     right_panel_diff_loading: bool,
     right_panel_diff_error: Option<String>,
     right_panel_diff_generation: u64,
+    right_panel_diff_requests: DiscoveryRequests<PathBuf>,
     right_panel_diff_selected_file: Option<usize>,
     right_panel_diff_expanded_paths: HashSet<String>,
     right_panel_diff_tree_rows: RefCell<Vec<right_panel::ReviewDiffTreeRow>>,
@@ -1571,6 +1574,7 @@ pub struct Launcher {
     /// Working tree per project path. Walking it is filesystem I/O and must
     /// never happen in a frame.
     working_trees: QueryCache<PathBuf, Vec<right_panel::WorkingTreeEntry>>,
+    working_tree_requests: DiscoveryRequests<PathBuf>,
     /// Set when a turn finishes; the drain loop drops the workspace queries,
     /// since the event handler has no `Context` to refresh them itself.
     workspace_queries_stale: bool,
@@ -2554,30 +2558,13 @@ impl Launcher {
             cx.subscribe(
                 &composer,
                 |this: &mut Self, _, event: &ComposerEvent, cx| match event {
-                    ComposerEvent::Submit(prompt) => {
-                        if let Some(session_id) = this.selected_session().and_then(|session| {
-                            this.response_fork_preparations
-                                .contains_key(&session.id)
-                                .then_some(session.id)
-                        }) {
-                            this.defer_restore_composer_after_fork(session_id, prompt.clone(), cx);
-                        } else if let Some(submission) =
-                            this.submission_with_attachments(prompt, cx)
-                        {
-                            this.submit_composer_submission(submission, cx);
-                        }
-                    }
-                    ComposerEvent::SubmitSteer(prompt) => {
-                        if let Some(session_id) = this.selected_session().and_then(|session| {
-                            this.response_fork_preparations
-                                .contains_key(&session.id)
-                                .then_some(session.id)
-                        }) {
-                            this.defer_restore_composer_after_fork(session_id, prompt.clone(), cx);
-                        } else if let Some(submission) =
-                            this.submission_with_attachments(prompt, cx)
-                        {
-                            this.steer_composer_submission(submission, cx);
+                    ComposerEvent::Submit(prompt) | ComposerEvent::SubmitSteer(prompt) => {
+                        if let Some(submission) = this.submission_with_attachments(prompt, cx) {
+                            if matches!(event, ComposerEvent::SubmitSteer(_)) {
+                                this.steer_composer_submission(submission, cx);
+                            } else {
+                                this.submit_composer_submission(submission, cx);
+                            }
                         }
                     }
                     ComposerEvent::SteerQueued => {
@@ -2636,29 +2623,35 @@ impl Launcher {
             )
             .detach();
 
-            // Capture edits inside the debounce window. The draft writer has
-            // its own quit deadline, independent of the task-state writer.
-            cx.on_app_quit(|this, cx| {
-                launcher_diagnostics::Event::new("desktop.quit_requested").emit();
-                this.capture_current_composer_draft(cx);
-                this.composer_draft_save_generation =
-                    this.composer_draft_save_generation.saturating_add(1);
-                let generation = this.composer_draft_save_generation;
-                let store = this.composer_draft_store.clone();
-                let drafts = this.composer_drafts.clone();
-                async move {
-                    if let Err(error) = store.flush_on_quit(drafts, generation).await {
-                        launcher_diagnostics::failed("draft.save_failed", &error);
+            // The last window can be gone before shutdown (Linux and
+            // Windows). App observers retain the root through the snapshot,
+            // whereas Context observers only keep a weak entity reference.
+            let root = cx.entity();
+            App::on_app_quit(cx, move |cx| {
+                root.update(cx, |this, cx| {
+                    launcher_diagnostics::Event::new("desktop.quit_requested").emit();
+                    this.capture_current_composer_draft(cx);
+                    this.composer_draft_save_generation =
+                        this.composer_draft_save_generation.saturating_add(1);
+                    let generation = this.composer_draft_save_generation;
+                    let store = this.composer_draft_store.clone();
+                    let drafts = this.composer_drafts.clone();
+                    async move {
+                        if let Err(error) = store.flush_on_quit(drafts, generation).await {
+                            launcher_diagnostics::failed("draft.save_failed", &error);
+                        }
                     }
-                }
+                })
             })
             .detach();
 
-            // Window-frame changes are only mirrored in memory; the quit save
-            // is what lands the final position and size on disk.
-            cx.on_app_quit(|this, _| {
-                let _ = this.daemon.update_settings(this.state.daemon_settings());
-                let flush = this.store.flush_on_quit(&this.state);
+            // Keep the task writer's deadline independent of the draft writer.
+            let root = cx.entity();
+            App::on_app_quit(cx, move |cx| {
+                let flush = root.update(cx, |this, _| {
+                    let _ = this.daemon.update_settings(this.state.daemon_settings());
+                    this.store.flush_on_quit(&this.state)
+                });
                 async move {
                     if let Err(error) = flush.await {
                         launcher_diagnostics::failed("state.save_failed", &error);
@@ -3132,12 +3125,14 @@ impl Launcher {
                 right_panel_diff_loading: false,
                 right_panel_diff_error: None,
                 right_panel_diff_generation: 0,
+                right_panel_diff_requests: DiscoveryRequests::new(),
                 right_panel_diff_selected_file: None,
                 right_panel_diff_expanded_paths: HashSet::new(),
                 right_panel_diff_tree_rows: RefCell::new(Vec::new()),
                 right_panel_diff_tree_cursor: None,
                 right_panel_working_tree: Arc::default(),
                 working_trees: QueryCache::new(MAX_CACHED_WORKSPACES),
+                working_tree_requests: DiscoveryRequests::new(),
                 workspace_queries_stale: false,
                 right_panel_terminals: HashMap::new(),
                 terminal_page: terminal_page::TerminalPageState::new(terminal_group_rename_input),

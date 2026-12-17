@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail, ensure};
 use base64::Engine as _;
 use launcher_protocol::TerminalInfo;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -312,6 +312,9 @@ type Entries = Mutex<HashMap<Uuid, Entry>>;
 
 pub(crate) struct Registry {
     entries: Arc<Entries>,
+    // A command or the reaper can own the last PTY reference outside
+    // entries. Shutdown waits for those owners after signalling every PTY.
+    active_operations: Arc<RwLock<()>>,
     shutting_down: AtomicBool,
     wake: SyncSender<()>,
 }
@@ -320,6 +323,8 @@ impl Registry {
     pub fn new() -> anyhow::Result<Self> {
         let entries = Arc::new(Entries::default());
         let weak = Arc::downgrade(&entries);
+        let active_operations = Arc::new(RwLock::new(()));
+        let operations = active_operations.clone();
         let (wake, receiver) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("launcher-terminal-reaper".into())
@@ -340,12 +345,14 @@ impl Registry {
                     let Some(entries) = weak.upgrade() else {
                         break;
                     };
+                    let _active = operations.read();
                     idle = Self::reap(&entries, Instant::now());
                 }
             })
             .context("start terminal reaper")?;
         Ok(Self {
             entries,
+            active_operations,
             shutting_down: AtomicBool::new(false),
             wake,
         })
@@ -388,6 +395,9 @@ impl Registry {
         for process in entries.values().filter_map(|entry| entry.process.as_ref()) {
             process.begin_shutdown();
         }
+        // No registry or stream lock may be held here. Active writes now
+        // observe the stop flag, release their references and finish promptly.
+        let _exclusive = self.active_operations.write();
         drop(entries);
     }
 
@@ -413,6 +423,7 @@ impl Registry {
         &self,
         terminal_id: Uuid,
         runtime_id: Uuid,
+        notification: bool,
         command: Command,
         events: EventSink,
         open: impl FnOnce(&Path, u16, u16, Output) -> anyhow::Result<DaemonTerminal>,
@@ -420,6 +431,7 @@ impl Registry {
         if let Command::ListTerminals { cwd } = command {
             return Ok(self.list(&cwd));
         }
+        let _active = self.active_operations.read();
         let peer = events.terminal_peer()?;
         let now = Instant::now();
         let mut entries = self.entries.lock();
@@ -505,8 +517,8 @@ impl Registry {
             }
             bail!("terminal is closed or expired")
         };
-        let stream = entry.stream.clone();
-        let mut stream = stream.lock();
+        let shared = entry.stream.clone();
+        let mut stream = shared.lock();
         stream.prune(now);
         ensure!(
             stream.info.runtime_id == runtime_id,
@@ -562,7 +574,18 @@ impl Registry {
                             .context("terminal is not running")?;
                         drop(entries);
                         drop(stream);
-                        pty.write(data)?;
+                        if let Err(error) = pty.write(data) {
+                            // Notification senders may already have queued a
+                            // suffix or Enter. Detach this peer before another
+                            // command runs. The directed terminalError lets it
+                            // explicitly reattach and inspect the partial line.
+                            if notification {
+                                let mut stream = shared.lock();
+                                stream.viewers.remove(&peer.id);
+                                stream.prune(Instant::now());
+                            }
+                            return Err(error);
+                        }
                     }
                     Command::ResizeTerminal { cols, rows } => {
                         let pty = entry

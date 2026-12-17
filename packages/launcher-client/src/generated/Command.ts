@@ -3,6 +3,7 @@ import type { AgentSession } from "./AgentSession";
 import type { AttachmentUpload } from "./AttachmentUpload";
 import type { ComposerDraftChange } from "./ComposerDraftChange";
 import type { ComposerDrafts } from "./ComposerDrafts";
+import type { ConditionalDraftChange } from "./ConditionalDraftChange";
 import type { DaemonSettings } from "./DaemonSettings";
 import type { GoalOperation } from "./GoalOperation";
 import type { Project } from "./Project";
@@ -37,7 +38,7 @@ force?: boolean, } | { "type": "probeComputerPermissions", prompt: boolean, } | 
 /**
  * State writers that keep their own projection can skip the full echo.
  */
-compactAck?: boolean, } | { "type": "removeSession" } | { "type": "sessionHead" } | { "type": "reviewOperations" } | { "type": "resolveOperation", operationId: string, expectedRevision: number, } | { "type": "commitSession", expectedRevision: number, session: AgentSession, } | { "type": "hydrateSession", sessionId: string, } | { "type": "searchSessionMessages", query: string, limit: number, } | { "type": "listProviderSessions", provider: ProviderKind, limit: number, } | { "type": "loadProviderSession", cursor: ProviderResumeCursor, cwd: string, } | { "type": "loadComposerDrafts" } | { "type": "saveComposerDrafts", drafts: ComposerDrafts, generation: number, } | { "type": "applyComposerDraftChanges", changes: Array<ComposerDraftChange>, } | { "type": "storeBlob", mimeType: string, bytes: string, } | { "type": "importAttachment", name: string, upload: AttachmentUpload, } | { "type": "importPathAttachment", path: string, } | { "type": "readBlob", reference: string, } | { "type": "readAttachment", reference: string, path: string, } | { "type": "sweepBlobs" } | { "type": "forkSessionFromResponse", turnCount: number,
+compactAck?: boolean, } | { "type": "removeSession" } | { "type": "sessionHead" } | { "type": "reviewOperations" } | { "type": "resolveOperation", operationId: string, expectedRevision: number, } | { "type": "commitSession", expectedRevision: number, session: AgentSession, } | { "type": "hydrateSession", sessionId: string, } | { "type": "searchSessionMessages", query: string, limit: number, } | { "type": "listProviderSessions", provider: ProviderKind, limit: number, } | { "type": "loadProviderSession", cursor: ProviderResumeCursor, cwd: string, } | { "type": "loadComposerDrafts" } | { "type": "saveComposerDrafts", drafts: ComposerDrafts, generation: number, } | { "type": "applyComposerDraftChanges", changes: Array<ComposerDraftChange>, } | { "type": "compareComposerDraftChanges", changes: Array<ConditionalDraftChange>, } | { "type": "storeBlob", mimeType: string, bytes: string, } | { "type": "importAttachment", name: string, upload: AttachmentUpload, } | { "type": "importPathAttachment", path: string, } | { "type": "readBlob", reference: string, } | { "type": "readAttachment", reference: string, path: string, } | { "type": "sweepBlobs" } | { "type": "forkSessionFromResponse", turnCount: number,
 /**
  * Reject a stale edit if another device has already changed the tail.
  */

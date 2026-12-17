@@ -915,31 +915,98 @@ fn file_highlighter_language(relative_path: &str) -> &'static str {
     }
 }
 
-/// Reads a file for the editor, returning its text and whether it can be saved.
-///
-/// One unbounded `read_to_string`, so callers keep it off the UI thread; the
-/// only caller is [`Launcher::read_right_panel_file_into_editor`].
+const MAX_CACHED_EDITORS: usize = 8;
+
+fn last_file_tab_path<'a>(
+    surfaces: &'a [RightPanelSurface],
+    selected: Option<&'a str>,
+    index: usize,
+) -> Option<&'a str> {
+    let path = surfaces.get(index)?.editor_path(selected)?;
+    // Files and a pinned tab can point at one shared editor.
+    (!surfaces
+        .iter()
+        .enumerate()
+        .any(|(i, surface)| i != index && surface.editor_path(selected) == Some(path)))
+    .then_some(path)
+}
+
+fn cached_editor_paths<'a>(
+    surfaces: &'a [RightPanelSurface],
+    selected: Option<&'a str>,
+    active: Option<&'a str>,
+) -> HashSet<&'a str> {
+    let mut paths = HashSet::from_iter(active);
+    for surface in surfaces.iter().rev() {
+        paths.extend(surface.editor_path(selected));
+        if paths.len() == MAX_CACHED_EDITORS {
+            break;
+        }
+    }
+    paths
+}
+
+/// A single writer per editor. Save captures the requested snapshot, never
+/// later typing. A burst retains only the latest additional explicit save.
+#[derive(Default)]
+pub(super) struct EditorSaves {
+    active: bool,
+    queued: Option<String>,
+    // Without an acknowledgement, the old contents are not a reliable
+    // baseline. Keep even an undo to those contents until a guarded save
+    // succeeds or the user explicitly discards the buffer.
+    unconfirmed: bool,
+}
+
+impl EditorSaves {
+    fn dirty(&self, content: &str, disk: &str) -> bool {
+        self.active || self.unconfirmed || content != disk
+    }
+
+    fn request(&mut self, content: &str, disk: &str) -> Option<String> {
+        if self.active {
+            // Even undoing to the old baseline is a real save while the first
+            // request is replacing that baseline.
+            self.queued = Some(content.to_owned());
+            return None;
+        }
+        if !self.dirty(content, disk) {
+            return None;
+        }
+        self.active = true;
+        Some(content.to_owned())
+    }
+
+    fn finish(&mut self, saved: Option<&str>) -> Option<String> {
+        self.unconfirmed = saved.is_none();
+        let next = self
+            .queued
+            .take()
+            .filter(|text| saved.is_some_and(|s| s != text));
+        self.active = next.is_some();
+        next
+    }
+}
+
+/// Text is editable only when the daemon can validate its baseline.
 fn read_right_panel_file(
     workspace: &launcher_client::WorkspaceClient,
     project_path: &Path,
     relative_path: &str,
-) -> (String, bool) {
+) -> (String, Option<String>) {
     match workspace.request(launcher_client::WorkspaceOperation::ReadTextFile {
         root: project_path.to_path_buf(),
         relative_path: PathBuf::from(relative_path),
     }) {
-        Ok(launcher_client::WorkspaceResult::TextFile { content }) => (content, true),
+        Ok(launcher_client::WorkspaceResult::TextFile { content, version }) => (content, version),
         Ok(_) => (
             tr!(
                 "files.unable_to_edit",
                 error = "the daemon returned an invalid file response"
             ),
-            false,
+            None,
         ),
-        Err(error) => (
-            tr!("files.unable_to_edit", error = error.to_string()),
-            false,
-        ),
+        Err(error) => (tr!("files.unable_to_edit", error = error.to_string()), None),
     }
 }
 
@@ -1007,6 +1074,14 @@ fn active_tab_after_close(
 }
 
 impl RightPanelSurface {
+    fn editor_path<'a>(&'a self, selected: Option<&'a str>) -> Option<&'a str> {
+        match self {
+            Self::Files => selected,
+            Self::File(path) => Some(path),
+            _ => None,
+        }
+    }
+
     fn new_browser() -> Self {
         Self::Browser(Uuid::new_v4())
     }
@@ -1548,6 +1623,76 @@ mod tests {
     }
 
     #[test]
+    fn save_skips_clean_text_and_serializes_only_requested_snapshots() {
+        let mut saves = EditorSaves::default();
+        assert_eq!(saves.request("a", "a"), None);
+        assert!(!saves.active);
+        assert_eq!(saves.request("b", "a").as_deref(), Some("b"));
+        assert_eq!(saves.request("c", "a"), None);
+        assert_eq!(saves.request("a", "a"), None);
+        assert_eq!(saves.finish(Some("b")).as_deref(), Some("a"));
+        assert!(saves.active);
+        assert_eq!(saves.request("a", "b"), None);
+        assert_eq!(saves.finish(Some("a")), None);
+        assert!(!saves.active);
+    }
+
+    #[test]
+    fn failed_save_never_retries_a_queued_edit_against_an_unknown_baseline() {
+        let mut saves = EditorSaves::default();
+        assert!(saves.request("b", "a").is_some());
+        assert_eq!(saves.request("c", "a"), None);
+        assert_eq!(saves.finish(None), None);
+        assert!(!saves.active);
+        assert_eq!(saves.request("d", "a").as_deref(), Some("d"));
+        assert_eq!(saves.finish(Some("d")), None);
+    }
+
+    #[test]
+    fn undo_survives_a_missing_save_reply_and_a_later_guarded_retry() {
+        let mut saves = EditorSaves::default();
+        assert!(saves.request("b", "a").is_some());
+        assert_eq!(saves.request("a", "a"), None);
+        assert!(saves.dirty("a", "a"));
+        // The daemon might have replaced a with b before disconnecting.
+        // Parking the editor must not evict the user's undo as clean text.
+        assert_eq!(saves.finish(None), None);
+        assert!(saves.dirty("a", "a"));
+        assert_eq!(saves.request("a", "a").as_deref(), Some("a"));
+        assert_eq!(saves.finish(Some("a")), None);
+        assert!(!saves.dirty("a", "a"));
+    }
+
+    #[test]
+    fn clean_editor_cache_excludes_closed_files_and_keeps_the_active_file() {
+        let mut tabs = (0..50)
+            .map(|i| RightPanelSurface::File(format!("file-{i}")))
+            .collect::<Vec<_>>();
+        tabs.push(RightPanelSurface::Files);
+        let keep = cached_editor_paths(&tabs, Some("selected"), Some("file-0"));
+        assert_eq!(keep.len(), MAX_CACHED_EDITORS);
+        assert!(keep.contains("file-0"));
+        assert!(keep.contains("selected"));
+        let keep = cached_editor_paths(&tabs[..2], Some("selected"), Some("file-1"));
+        assert_eq!(keep, HashSet::from(["file-0", "file-1"]));
+        assert!(cached_editor_paths(&[], Some("selected"), None).is_empty());
+    }
+
+    #[test]
+    fn closing_one_of_two_views_must_not_discard_a_shared_editor() {
+        let tabs = [
+            RightPanelSurface::Files,
+            RightPanelSurface::File("a".into()),
+        ];
+        assert_eq!(last_file_tab_path(&tabs, Some("a"), 0), None);
+        assert_eq!(last_file_tab_path(&tabs, Some("a"), 1), None);
+        assert_eq!(last_file_tab_path(&tabs, Some("b"), 0), Some("b"));
+        assert_eq!(last_file_tab_path(&tabs, Some("b"), 1), Some("a"));
+        assert_eq!(last_file_tab_path(&tabs, None, 0), None);
+        assert_eq!(last_file_tab_path(&tabs, None, 2), None);
+    }
+
+    #[test]
     fn working_tree_only_descends_into_expanded_directories() {
         let root = std::env::temp_dir().join(format!("launcher-working-tree-{}", Uuid::new_v4()));
         std::fs::create_dir_all(root.join("src/nested")).unwrap();
@@ -1980,6 +2125,10 @@ impl Launcher {
         let Some(session_id) = self.state.selected_session else {
             return;
         };
+        // Park only unsaved text. Tabs still remember their paths, so a clean
+        // editor is recreated from the current workspace when next shown.
+        self.right_panel_file_editors
+            .retain(|_, editor| editor.dirty);
         let state = self.take_active_right_panel_state();
         self.right_panel_session_states.insert(session_id, state);
     }
@@ -1992,28 +2141,12 @@ impl Launcher {
         self.replace_active_right_panel_state(state);
         self.right_panel_diff_filter.update(cx, |input, cx| input.clear(cx));
         self.sync_right_panel_diff_tree_rows(cx);
-        // A read in flight when this session was switched away from had its
-        // result dropped, and the flag it left behind would stop the editor
-        // ever asking again. Clear it and read afresh, which also picks up
-        // edits made while another session was on screen.
-        for editor in self.right_panel_file_editors.values_mut() {
-            editor.reading = false;
-        }
         // The find bar pointed into the editors that were just swapped out;
         // its match list means nothing here, and restored editors may carry
         // washes stored mid-search.
         self.reset_file_search_for_session(cx);
-        self.reload_clean_right_panel_file_editors(cx);
         self.state.right_panel_visible = self.right_panel_visible;
-        if self.active_right_panel_surface() == Some(&RightPanelSurface::Diff) {
-            self.refresh_right_panel_diff(cx);
-        }
-        if matches!(
-            self.active_right_panel_surface(),
-            Some(RightPanelSurface::Files | RightPanelSurface::File(_))
-        ) {
-            self.refresh_right_panel_working_tree(cx);
-        }
+        self.refresh_workspace_surfaces(cx);
         self.ensure_right_panel_terminals(cx);
         self.retain_right_panel_browsers();
         if self.right_panel_visible {
@@ -2034,6 +2167,8 @@ impl Launcher {
         if let Some(state) = state {
             for surface in &state.surfaces {
                 if let Some(terminal_id) = surface.terminal_id() {
+                    #[cfg(launcher_ghostty)]
+                    self.terminal_page.directory_terminals.clear();
                     self.right_panel_terminals.remove(&terminal_id);
                 }
                 if let Some(browser_id) = surface.browser_id() {
@@ -2120,21 +2255,31 @@ impl Launcher {
     }
 
     /// The file the active editor surface is showing, whether via a File tab
-    /// or the Files browser's selection — regardless of whether the panel is
-    /// currently visible, which is a per-caller decision: save works on a
-    /// hidden panel, find does not.
+    /// or the Files browser's selection. Callers check panel visibility.
     pub(super) fn visible_right_panel_file_path(&self) -> Option<String> {
-        match self.active_right_panel_surface() {
-            Some(RightPanelSurface::Files) => self.right_panel_files_selected_path.clone(),
-            Some(RightPanelSurface::File(path)) => Some(path.clone()),
-            _ => None,
-        }
+        self.active_right_panel_surface()?
+            .editor_path(self.right_panel_files_selected_path.as_deref())
+            .map(str::to_owned)
     }
 
     fn right_panel_file_is_dirty(&self, relative_path: &str) -> bool {
         self.right_panel_file_editors
             .get(relative_path)
             .is_some_and(|editor| editor.dirty)
+    }
+
+    /// Retain dirty editors even if their tab was closed. Keep a bounded set
+    /// of open clean editors, reserving a slot for the active file before its
+    /// first render creates it.
+    fn prune_right_panel_file_editors(&mut self) {
+        let active = self.visible_right_panel_file_path();
+        let keep = cached_editor_paths(
+            &self.right_panel_surfaces,
+            self.right_panel_files_selected_path.as_deref(),
+            active.as_deref(),
+        );
+        self.right_panel_file_editors
+            .retain(|path, editor| editor.dirty || keep.contains(path.as_str()));
     }
 
     /// A checkout may also be open in another task, or be a nested repository
@@ -2185,17 +2330,8 @@ impl Launcher {
         if matches!(&surface, RightPanelSurface::File(_)) {
             self.ensure_initial_right_panel_file_editor_width();
         }
-        if surface == RightPanelSurface::Diff {
-            if reusable_index.is_none() {
-                self.right_panel_width = widened_panel_width_for_review(self.right_panel_width);
-            }
-            self.refresh_right_panel_diff(cx);
-        }
-        if matches!(
-            surface,
-            RightPanelSurface::Files | RightPanelSurface::File(_)
-        ) {
-            self.refresh_right_panel_working_tree(cx);
+        if surface == RightPanelSurface::Diff && reusable_index.is_none() {
+            self.right_panel_width = widened_panel_width_for_review(self.right_panel_width);
         }
         if let Some(terminal_id) = surface.terminal_id() {
             self.ensure_right_panel_terminal(terminal_id, cx);
@@ -2210,6 +2346,11 @@ impl Launcher {
             }
         };
         self.right_panel_active_surface = Some(index);
+        self.prune_right_panel_file_editors();
+        // A newly revealed panel refreshes in set_right_panel_visible.
+        if self.right_panel_visible {
+            self.refresh_workspace_surfaces(cx);
+        }
         self.reveal_right_panel_tab(index);
         self.request_active_terminal_focus();
         self.request_active_browser_focus();
@@ -2292,6 +2433,8 @@ impl Launcher {
                 }
 
                 self.right_panel_files_selected_path = Some(relative_path);
+                self.prune_right_panel_file_editors();
+                self.reload_clean_right_panel_file_editors(cx);
                 self.set_right_panel_visible(true, cx);
                 cx.notify();
             }
@@ -2320,6 +2463,8 @@ impl Launcher {
                     self.right_panel_surfaces[active] = requested;
                     self.reveal_right_panel_tab(active);
                 }
+                self.prune_right_panel_file_editors();
+                self.reload_clean_right_panel_file_editors(cx);
                 self.set_right_panel_visible(true, cx);
                 cx.notify();
             }
@@ -2327,11 +2472,79 @@ impl Launcher {
         }
     }
 
+    fn request_close_right_panel_surface(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = last_file_tab_path(
+            &self.right_panel_surfaces,
+            self.right_panel_files_selected_path.as_deref(),
+            index,
+        )
+        .filter(|path| self.right_panel_file_is_dirty(path)) else {
+            self.close_right_panel_surface(index, cx);
+            return;
+        };
+        let editor = &self.right_panel_file_editors[path];
+        if editor.saves.active {
+            self.show_toast(tr!("common.saving"));
+            cx.notify();
+            return;
+        }
+        let path = path.to_owned();
+        let session = self.state.selected_session;
+        let id = editor.state.entity_id();
+        let epoch = editor.read_epoch;
+        let decision = window.prompt(
+            gpui::PromptLevel::Warning,
+            &tr!("files.confirm_discard", path = &path),
+            None,
+            &[
+                gpui::PromptButton::cancel(tr!("common.cancel")),
+                gpui::PromptButton::new(tr!("files.discard_and_close")),
+            ],
+            cx,
+        );
+        cx.spawn(async move |launcher, cx| {
+            if decision.await != Ok(1) {
+                return;
+            }
+            let _ = launcher.update(cx, |launcher, cx| {
+                // A delayed confirmation cannot authorize deleting a new edit,
+                // another session's file or the replacement tab at this index.
+                if launcher.state.selected_session == session
+                    && last_file_tab_path(
+                        &launcher.right_panel_surfaces,
+                        launcher.right_panel_files_selected_path.as_deref(),
+                        index,
+                    ) == Some(path.as_str())
+                    && let Some(editor) = launcher.right_panel_file_editors.get(&path)
+                    && editor.state.entity_id() == id
+                    && editor.read_epoch == epoch
+                    && editor.dirty
+                    && !editor.saves.active
+                {
+                    launcher.right_panel_file_editors.remove(&path);
+                    launcher.close_right_panel_surface(index, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn close_right_panel_surface(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.right_panel_surfaces.len() {
             return;
         }
         if let Some(terminal_id) = self.right_panel_surfaces[index].terminal_id() {
+            #[cfg(launcher_ghostty)]
+            if let Some(view) = self.right_panel_terminals.get(&terminal_id) {
+                self.terminal_page
+                    .directory_terminals
+                    .invalidate(&view.read(cx).working_directory().to_owned());
+            }
             self.right_panel_terminals.remove(&terminal_id);
         }
         if let Some(browser_id) = self.right_panel_surfaces[index].browser_id() {
@@ -2349,6 +2562,7 @@ impl Launcher {
         } else {
             // An inactive close moves indices without changing focus.
             self.right_panel_active_surface = next;
+            self.prune_right_panel_file_editors();
             if let Some(active) = next {
                 self.reveal_right_panel_tab(active);
             }
@@ -2358,6 +2572,7 @@ impl Launcher {
 
     fn select_right_panel_tab(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
         self.right_panel_active_surface = index;
+        self.prune_right_panel_file_editors();
         if let Some(active) = index {
             self.refresh_workspace_surfaces(cx);
             self.reveal_right_panel_tab(active);
@@ -2380,7 +2595,7 @@ impl Launcher {
             self.close_active_terminal_pane_or_tab(window, cx);
         } else if self.active_page.is_none() && self.right_panel_visible {
             if let Some(active) = self.right_panel_active_surface {
-                self.close_right_panel_surface(active, cx);
+                self.request_close_right_panel_surface(active, window, cx);
             } else {
                 self.set_right_panel_visible(false, cx);
             }
@@ -2762,15 +2977,21 @@ impl Launcher {
             .is_some_and(|terminal| terminal.read(cx).working_directory() == working_directory);
         if !matches_project {
             #[cfg(launcher_ghostty)]
-            let terminal = cx.new(|cx| {
-                TerminalView::new(
-                    working_directory,
-                    terminal_id,
-                    None,
-                    self.daemon.clone(),
-                    cx,
-                )
-            });
+            let terminal = {
+                // The tab keeps its focus across worktree changes. Its old
+                // shell may still be live, so only reuse the UI identity.
+                let focus = self
+                    .right_panel_terminals
+                    .get(&terminal_id)
+                    .map(|previous| {
+                        let view = previous.read(cx);
+                        self.terminal_page
+                            .directory_terminals
+                            .invalidate(&view.working_directory().to_owned());
+                        view.focus_handle(cx)
+                    });
+                self.build_daemon_terminal(working_directory, Uuid::new_v4(), None, focus, cx)
+            };
             #[cfg(not(launcher_ghostty))]
             let terminal = cx.new(|cx| TerminalView::new(working_directory, cx));
             self.right_panel_terminals.insert(terminal_id, terminal);
@@ -2915,12 +3136,14 @@ impl Launcher {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
-                    .on_aux_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                        if event.is_middle_click() {
-                            cx.stop_propagation();
-                            this.close_right_panel_surface(index, cx);
-                        }
-                    }))
+                    .on_aux_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            if event.is_middle_click() {
+                                cx.stop_propagation();
+                                this.request_close_right_panel_surface(index, window, cx);
+                            }
+                        }),
+                    )
                     .when(active, |element| {
                         element.bg(theme.surface).border_color(theme.border)
                     })
@@ -2987,8 +3210,8 @@ impl Launcher {
                                 tokens::size::ICON_XS,
                                 theme.text_tertiary,
                             ))
-                            .on_activation(cx, move |this, _, cx| {
-                                this.close_right_panel_surface(index, cx);
+                            .on_activation(cx, move |this, window, cx| {
+                                this.request_close_right_panel_surface(index, window, cx);
                             }),
                     )
                     .on_activation(cx, move |this, _, cx| {
@@ -3224,6 +3447,12 @@ impl Launcher {
                     )
                     .child(tools),
             );
+
+        #[cfg(launcher_ghostty)]
+        let content = content.children(
+            self.selected_workspace_path()
+                .map(|cwd| self.render_daemon_terminals(cwd.to_owned(), true, cx)),
+        );
 
         div()
             .id("right-panel-chooser")
@@ -3650,7 +3879,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> (Entity<TextInput>, bool, bool) {
         if let Some(editor) = self.right_panel_file_editors.get(relative_path) {
-            return (editor.state.clone(), editor.writable, editor.dirty);
+            return (editor.state.clone(), editor.version.is_some(), editor.dirty);
         }
 
         // Reached from `render`, so the file cannot be read here. The editor
@@ -3670,16 +3899,15 @@ impl Launcher {
                 state: state.clone(),
                 workspace: None,
                 disk_content: String::new(),
-                writable: false,
+                version: None,
+                saves: EditorSaves::default(),
                 dirty: false,
                 reading: false,
                 read_epoch: 0,
             },
         );
 
-        // Dirty tracking follows content edits. Observing raw notifies would
-        // also fire for caret blinks and selection drags, cloning the whole
-        // file's text for each one.
+        // Compare content on edits only, never on caret blinks or selection drags.
         let subscribed_path = relative_path.to_owned();
         cx.subscribe(
             &state,
@@ -3687,14 +3915,20 @@ impl Launcher {
                 if !matches!(event, InputEvent::Edited) {
                     return;
                 }
-                let value = state.read(cx).content().to_owned();
                 let mut restored = false;
                 if let Some(editor) = this
                     .right_panel_file_editors
                     .get_mut(subscribed_path.as_str())
                     .filter(|editor| editor.state == state)
                 {
-                    let dirty = editor.writable && value != editor.disk_content;
+                    let dirty = editor.version.is_some()
+                        && editor
+                            .saves
+                            .dirty(state.read(cx).content(), &editor.disk_content);
+                    // Retire stale reads and discard confirmations. A save
+                    // still uses the version of the text the user edited.
+                    editor.read_epoch = editor.read_epoch.wrapping_add(1);
+                    editor.reading = false;
                     if editor.dirty != dirty {
                         editor.dirty = dirty;
                         restored = !dirty;
@@ -3728,9 +3962,7 @@ impl Launcher {
 
     /// Reads a file into its editor off the UI thread.
     ///
-    /// One `read_to_string` of an arbitrarily large file — hundreds of frames
-    /// for a big one — so it never runs in a frame. The editor keeps whatever
-    /// it is already showing until the read lands.
+    /// The editor keeps whatever it is already showing until the read lands.
     ///
     /// The result is applied only if the same session is still selected and the
     /// editor is still the one that asked, so a read started before a project
@@ -3746,10 +3978,13 @@ impl Launcher {
             if let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) {
                 editor.reading = false;
                 editor.disk_content = tr!("files.no_project_is_open");
-                editor.writable = false;
+                editor.version = None;
                 let state = editor.state.clone();
                 let content = editor.disk_content.clone();
-                state.update(cx, |state, cx| state.set_content(content, cx));
+                state.update(cx, |state, cx| {
+                    state.set_read_only(true);
+                    state.set_content(content, cx);
+                });
             }
             return;
         };
@@ -3764,8 +3999,7 @@ impl Launcher {
             // the replacement read succeeds, even for identical relative paths.
             editor.workspace = Some(project_path.clone());
             editor.reading = false;
-            if editor.writable {
-                editor.writable = false;
+            if editor.version.take().is_some() {
                 editor
                     .state
                     .update(cx, |state, _| state.set_read_only(true));
@@ -3776,9 +4010,10 @@ impl Launcher {
             return;
         }
         editor.reading = true;
-        editor.read_epoch += 1;
+        editor.read_epoch = editor.read_epoch.wrapping_add(1);
         let epoch = editor.read_epoch;
-        let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
+        let editor_id = editor.state.entity_id();
+        let workspace = launcher_client::WorkspaceClient::supervised(&self.daemon);
 
         cx.spawn(async move |launcher, cx| {
             let read = cx
@@ -3796,18 +4031,16 @@ impl Launcher {
                             .selected_workspace_path()
                             .is_none_or(|path| path != project_path)
                     {
-                        // Restoring a session resets its own read flags. A
-                        // same-named editor in the new session is unrelated.
                         return;
                     }
-                    let (content, writable) = read;
+                    let (content, version) = read;
                     let Some(editor) = launcher.right_panel_file_editors.get_mut(&relative_path)
                     else {
                         return;
                     };
-                    // A save landed while the read was in flight, so this text
-                    // describes the file as it was before that save.
-                    if editor.read_epoch != epoch {
+                    // A close followed by reopening the same path can produce
+                    // a new editor with the same initial epoch.
+                    if editor.state.entity_id() != editor_id || editor.read_epoch != epoch {
                         return;
                     }
                     editor.reading = false;
@@ -3816,11 +4049,12 @@ impl Launcher {
                     if editor.dirty {
                         return;
                     }
-                    if editor.disk_content == content && editor.writable == writable {
+                    if editor.disk_content == content && editor.version == version {
                         return;
                     }
                     editor.disk_content = content.clone();
-                    editor.writable = writable;
+                    let writable = version.is_some();
+                    editor.version = version;
                     editor.dirty = false;
                     let state = editor.state.clone();
                     state.update(cx, |state, cx| {
@@ -4082,13 +4316,9 @@ impl Launcher {
     }
 
     pub(super) fn reload_clean_right_panel_file_editors(&mut self, cx: &mut Context<Self>) {
-        let paths = self
-            .right_panel_file_editors
-            .iter()
-            .filter(|(_, editor)| !editor.dirty)
-            .map(|(path, _)| path.clone())
-            .collect::<Vec<_>>();
-        for path in paths {
+        if self.right_panel_visible
+            && let Some(path) = self.visible_right_panel_file_path()
+        {
             self.reload_right_panel_file_if_clean(&path, cx);
         }
     }
@@ -4099,16 +4329,17 @@ impl Launcher {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(relative_path) = self.visible_right_panel_file_path() else {
+        if !self.right_panel_visible || self.active_page.is_some() {
+            return;
+        }
+        let (Some(relative_path), Some(project_path), Some(session_id)) = (
+            self.visible_right_panel_file_path(),
+            self.selected_workspace_path().map(Path::to_owned),
+            self.state.selected_session,
+        ) else {
             return;
         };
-        let Some(project_path) = self
-            .selected_workspace_path()
-            .map(std::path::Path::to_path_buf)
-        else {
-            return;
-        };
-        let Some(editor) = self.right_panel_file_editors.get(&relative_path) else {
+        let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) else {
             return;
         };
         if editor.workspace.as_deref() != Some(&project_path) {
@@ -4116,77 +4347,118 @@ impl Launcher {
             cx.notify();
             return;
         }
-        if !editor.writable {
-            self.show_toast(if editor.reading {
-                tr!("files.could_not_save_opening", path = relative_path)
-            } else {
-                tr!("files.could_not_save_read_only", path = relative_path)
-            });
+        if editor.reading {
+            self.show_toast(tr!("files.could_not_save_opening", path = relative_path));
             cx.notify();
             return;
         }
-
-        let content = editor.state.read(cx).content().to_owned();
-        let Some(session_id) = self.state.selected_session else {
+        let Some(mut version) = editor.version.clone() else {
+            self.show_toast(tr!("files.could_not_save_read_only", path = relative_path));
+            cx.notify();
             return;
         };
-        let epoch = if let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) {
-            editor.reading = false;
-            editor.read_epoch += 1;
-            editor.read_epoch
-        } else {
+        let Some(mut content) = editor
+            .saves
+            .request(editor.state.read(cx).content(), &editor.disk_content)
+        else {
             return;
         };
-        let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
+        editor.dirty = true;
+        editor.read_epoch = editor.read_epoch.wrapping_add(1);
+        let editor_id = editor.state.entity_id();
+        let workspace = launcher_client::WorkspaceClient::supervised(&self.daemon);
         cx.spawn(async move |launcher, cx| {
-            let result = cx
-                .background_executor()
-                .spawn({
-                    let project_path = project_path.clone();
-                    let relative_path = relative_path.clone();
-                    let content = content.clone();
-                    async move {
-                        match workspace.request(
-                            launcher_client::WorkspaceOperation::WriteTextFile {
-                                root: project_path,
-                                relative_path: PathBuf::from(relative_path),
-                                content,
-                            },
-                        )? {
-                            launcher_client::WorkspaceResult::Ack => Ok(()),
-                            _ => anyhow::bail!("the daemon returned an invalid file response"),
+            loop {
+                let (saved, result) = cx
+                    .background_executor()
+                    .spawn({
+                        let root = project_path.clone();
+                        let relative_path = PathBuf::from(&relative_path);
+                        let workspace = workspace.clone();
+                        async move {
+                            let result = workspace
+                                .request(launcher_client::WorkspaceOperation::WriteTextFile {
+                                    root,
+                                    relative_path,
+                                    content: content.clone(),
+                                    expected_version: Some(version),
+                                })
+                                .and_then(|response| match response {
+                                    launcher_client::WorkspaceResult::TextFileWritten {
+                                        version,
+                                    } => Ok(version),
+                                    _ => anyhow::bail!(
+                                        "the daemon returned an invalid file response"
+                                    ),
+                                });
+                            (content, result)
                         }
-                    }
-                })
-                .await;
-            let _ = launcher.update(cx, |launcher, cx| {
-                if launcher.state.selected_session != Some(session_id)
-                    || launcher
-                        .selected_workspace_path()
-                        .is_none_or(|path| path != project_path)
-                {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
+                    })
+                    .await;
+                let next = launcher.update(cx, |launcher, cx| {
+                    let active = launcher.state.selected_session == Some(session_id);
+                    if result.is_ok() {
                         launcher.repository_card.invalidate(&project_path);
-                        if let Some(editor) =
-                            launcher.right_panel_file_editors.get_mut(&relative_path)
-                            && editor.read_epoch == epoch
-                        {
-                            let current = editor.state.read(cx).content();
-                            editor.disk_content = content.clone();
-                            editor.dirty = current != content;
-                        }
                     }
-                    Err(error) => launcher.show_toast(tr!(
-                        "files.could_not_save",
-                        path = relative_path,
-                        error = error.to_string()
-                    )),
-                }
-                cx.notify();
-            });
+                    // Switching sessions parks this exact editor. Its save must
+                    // still advance its own baseline, never a same-named tab.
+                    let editor = if active {
+                        launcher.right_panel_file_editors.get_mut(&relative_path)
+                    } else {
+                        launcher
+                            .right_panel_session_states
+                            .get_mut(&session_id)
+                            .and_then(|panel| panel.file_editors.get_mut(&relative_path))
+                    }?;
+                    if editor.state.entity_id() != editor_id
+                        || editor.workspace.as_ref() != Some(&project_path)
+                    {
+                        return None;
+                    }
+                    let next = match result {
+                        Ok(version) => {
+                            editor.disk_content = saved;
+                            editor.version = Some(version.clone());
+                            let next = editor.saves.finish(Some(&editor.disk_content));
+                            editor.dirty = editor
+                                .saves
+                                .dirty(editor.state.read(cx).content(), &editor.disk_content);
+                            next.map(|text| (text, version))
+                        }
+                        Err(error) => {
+                            editor.saves.finish(None);
+                            editor.dirty = editor
+                                .saves
+                                .dirty(editor.state.read(cx).content(), &editor.disk_content);
+                            launcher.show_warning_toast(tr!(
+                                "files.could_not_save",
+                                path = &relative_path,
+                                error = error.to_string()
+                            ));
+                            None
+                        }
+                    };
+                    if active {
+                        launcher.prune_right_panel_file_editors();
+                        if launcher.selected_workspace_path() != Some(project_path.as_path()) {
+                            // A worktree switch may have skipped this editor
+                            // while it was dirty. Rebind only after it is clean.
+                            launcher.reload_clean_right_panel_file_editors(cx);
+                        }
+                    } else if let Some(panel) =
+                        launcher.right_panel_session_states.get_mut(&session_id)
+                    {
+                        panel.file_editors.retain(|_, editor| editor.dirty);
+                    }
+                    cx.notify();
+                    next
+                });
+                let Ok(Some((text, new_version))) = next else {
+                    break;
+                };
+                content = text;
+                version = new_version;
+            }
         })
         .detach();
     }
@@ -5186,9 +5458,13 @@ impl Launcher {
 
     /// Re-reads whichever workspace surface is on screen.
     pub(super) fn refresh_workspace_surfaces(&mut self, cx: &mut Context<Self>) {
+        if !self.right_panel_visible {
+            return;
+        }
         match self.active_right_panel_surface() {
             Some(RightPanelSurface::Diff) => self.refresh_right_panel_diff(cx),
             Some(RightPanelSurface::Files | RightPanelSurface::File(_)) => {
+                self.reload_clean_right_panel_file_editors(cx);
                 self.refresh_right_panel_working_tree(cx)
             }
             _ => {}
@@ -5227,13 +5503,16 @@ impl Launcher {
         // The tree on disk moves under us, and the expanded set may just have
         // changed, so a cached listing is only good until something asks again.
         self.working_trees.invalidate(&project_path);
-        match self.working_trees.read(&project_path) {
+        match self
+            .working_tree_requests
+            .read(&mut self.working_trees, &project_path)
+        {
             Query::Ready(entries) => self.publish_working_tree(entries),
             Query::Pending => {}
             Query::Missing(token) => {
                 let session_id = self.state.selected_session;
                 let expanded = self.right_panel_expanded_paths.clone();
-                let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
+                let workspace = launcher_client::WorkspaceClient::supervised(&self.daemon);
                 cx.spawn(async move |launcher, cx| {
                     let entries = cx
                         .background_executor()
@@ -5268,6 +5547,7 @@ impl Launcher {
                         .await;
                     launcher
                         .update(cx, |launcher, cx| {
+                            let deferred = launcher.working_tree_requests.finish(&token);
                             if launcher.working_trees.fulfill(token, entries)
                                 && launcher.state.selected_session == session_id
                                 && launcher.selected_workspace_path()
@@ -5276,6 +5556,16 @@ impl Launcher {
                             {
                                 launcher.publish_working_tree(entries);
                                 cx.notify();
+                            }
+                            if deferred.as_deref().is_some_and(|path| {
+                                launcher.selected_workspace_path() == Some(path)
+                            }) && launcher.right_panel_visible
+                                && matches!(
+                                    launcher.active_right_panel_surface(),
+                                    Some(RightPanelSurface::Files | RightPanelSurface::File(_))
+                                )
+                            {
+                                launcher.refresh_right_panel_working_tree(cx);
                             }
                         })
                         .ok();
@@ -5446,6 +5736,12 @@ impl Launcher {
         }
         self.set_review_target(target.clone(), cx);
         self.right_panel_diff_generation = self.right_panel_diff_generation.wrapping_add(1);
+        self.right_panel_diff_loading = true;
+        self.right_panel_diff_error = None;
+        cx.notify();
+        if !self.right_panel_diff_requests.begin(&project_path) {
+            return;
+        }
         let generation = self.right_panel_diff_generation;
         let source = target.source;
         let repository = target.repository.clone();
@@ -5456,11 +5752,7 @@ impl Launcher {
             .map_or_else(HashSet::new, |snapshot| {
                 review_diff_directory_paths(&snapshot.files)
             });
-        self.right_panel_diff_loading = true;
-        self.right_panel_diff_error = None;
-        cx.notify();
-
-        let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
+        let workspace = launcher_client::WorkspaceClient::supervised(&self.daemon);
         cx.spawn(async move |launcher, cx| {
             let result = cx
                 .background_executor()
@@ -5484,6 +5776,15 @@ impl Launcher {
                 .await;
             launcher
                 .update(cx, |launcher, cx| {
+                    if let Some(deferred) =
+                        launcher.right_panel_diff_requests.finish_key(&project_path)
+                        && launcher.right_panel_visible
+                        && launcher.active_right_panel_surface() == Some(&RightPanelSurface::Diff)
+                        && launcher.review_workspace() == Some(deferred)
+                    {
+                        launcher.refresh_right_panel_diff(cx);
+                        return;
+                    }
                     let still_current = launcher.state.selected_session == session_id
                         && launcher.right_panel_diff_generation == generation
                         && launcher.right_panel_diff_target == target

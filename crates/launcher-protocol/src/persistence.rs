@@ -31,6 +31,14 @@ impl ComposerDraft {
     pub fn is_empty(&self) -> bool {
         self.text.is_empty() && self.attachments.is_empty()
     }
+
+    /// A content version covers the text and the ordered attachment metadata.
+    /// This avoids transmitting the entire previous draft on every edit.
+    pub fn version(&self) -> serde_json::Result<String> {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use ring::digest::{SHA256, digest};
+        Ok(URL_SAFE_NO_PAD.encode(digest(&SHA256, &serde_json::to_vec(self)?)))
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
@@ -91,6 +99,26 @@ pub struct ComposerDraftChange {
     pub target: ComposerDraftTarget,
     /// `None` removes the target. Empty drafts are normalized to removal too.
     pub draft: Option<ComposerDraft>,
+}
+
+/// Compare a native content digest or the observed value from a client
+/// that does not share Rust's exact JSON serialization.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(untagged)]
+pub enum ExpectedDraft {
+    Version(String),
+    Content(ComposerDraft),
+}
+
+/// Compare against the last acknowledged value of this key. A null
+/// expectation means that the key was absent. A write whose reply was lost can
+/// be corrected with the same write id until another writer takes its place.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ConditionalDraftChange {
+    pub change: ComposerDraftChange,
+    pub expected: Option<ExpectedDraft>,
+    pub write_id: Uuid,
 }
 
 impl ComposerDraftKey {

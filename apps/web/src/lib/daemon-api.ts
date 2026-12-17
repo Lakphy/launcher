@@ -560,14 +560,14 @@ export async function readWorkspaceTextFile(
   client: LauncherClient,
   root: string,
   relativePath: string,
-): Promise<string> {
+): Promise<{ content: string; version?: string }> {
   const result = await workspaceRequest(client, {
     type: 'readTextFile',
     root,
     relative_path: relativePath,
   })
   if (result.type !== 'textFile') throw new Error('The daemon returned an unexpected file response')
-  return result.content
+  return result
 }
 
 export async function writeWorkspaceTextFile(
@@ -575,14 +575,17 @@ export async function writeWorkspaceTextFile(
   root: string,
   relativePath: string,
   content: string,
-): Promise<void> {
+  expectedVersion: string,
+): Promise<string> {
   const result = await workspaceRequest(client, {
     type: 'writeTextFile',
     root,
     relative_path: relativePath,
     content,
+    expected_version: expectedVersion,
   })
-  if (result.type !== 'ack') throw new Error('The daemon returned an unexpected file response')
+  if (result.type !== 'textFileWritten') throw new Error('The daemon returned an unexpected file response')
+  return result.version
 }
 
 export async function inspectWorkspaceBranches(

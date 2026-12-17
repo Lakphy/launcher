@@ -105,27 +105,35 @@ impl<K: Clone + Eq + Hash> DiscoveryRequests<K> {
     }
 
     pub fn read<V>(&mut self, cache: &mut QueryCache<K, V>, key: &K) -> Query<K, V> {
-        if (self.running.len() >= Self::MAX_IN_FLIGHT || self.running.contains(key))
-            && !cache.entries.contains_key(key)
-        {
+        if cache.entries.contains_key(key) {
+            self.deferred = None;
+        } else if !self.begin(key) {
+            return Query::Pending;
+        }
+        cache.read(key)
+    }
+
+    /// For refreshes that always need a fresh snapshot, with no query cache.
+    pub fn begin(&mut self, key: &K) -> bool {
+        if self.running.len() >= Self::MAX_IN_FLIGHT || self.running.contains(key) {
             if self.deferred.as_ref() != Some(key) {
                 self.deferred = Some(key.clone());
             }
-            return Query::Pending;
+            return false;
         }
-
         self.deferred = None;
-        let query = cache.read(key);
-        if matches!(query, Query::Missing(_)) {
-            self.running.push(key.clone());
-        }
-        query
+        self.running.push(key.clone());
+        true
     }
 
     /// Call on both success and failure, even if the cache rejects the token.
     /// Re-read the last requested key only if it is still selected.
     pub fn finish(&mut self, token: &FetchToken<K>) -> Option<K> {
-        self.running.retain(|key| key != &token.key);
+        self.finish_key(&token.key)
+    }
+
+    pub fn finish_key(&mut self, finished: &K) -> Option<K> {
+        self.running.retain(|key| key != finished);
         self.deferred.take_if(|key| !self.running.contains(key))
     }
 }
@@ -265,6 +273,24 @@ mod tests {
 
     fn cache() -> QueryCache<&'static str, String> {
         QueryCache::new(4)
+    }
+
+    #[test]
+    fn uncached_refresh_bursts_keep_only_one_trailing_request() {
+        let mut requests = DiscoveryRequests::new();
+        assert!(requests.begin(&"one"));
+        for _ in 0..100 {
+            assert!(!requests.begin(&"one"));
+        }
+        assert_eq!(requests.finish_key(&"one"), Some("one"));
+        assert!(requests.begin(&"one"));
+        assert!(requests.begin(&"two"));
+        assert!(!requests.begin(&"three"));
+        assert!(!requests.begin(&"four"));
+        assert_eq!(requests.finish_key(&"two"), Some("four"));
+        assert!(requests.begin(&"four"));
+        assert_eq!(requests.finish_key(&"one"), None);
+        assert_eq!(requests.finish_key(&"four"), None);
     }
 
     #[test]

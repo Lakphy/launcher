@@ -418,7 +418,7 @@ impl Launcher {
             return;
         };
         cx.notify();
-        let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
+        let workspace = launcher_client::WorkspaceClient::supervised(&self.daemon);
         cx.spawn(async move |launcher, cx| {
             let result = cx
                 .background_executor()

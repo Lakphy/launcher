@@ -695,6 +695,9 @@ fn git_listed_files(root: &Path, cap: usize) -> Option<Vec<String>> {
             "--others",
             "--exclude-standard",
             "-z",
+            "--",
+            ".",
+            crate::fs_ext::exclude_write_temps(),
         ])
         .output()
         .ok()?;

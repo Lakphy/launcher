@@ -1320,6 +1320,8 @@ composer.steer:
   en: Steer
 composer.remove_followup:
   en: Remove from queue
+composer.finish_draft_before_edit:
+  en: Send or clear the current draft before editing a queued message.
 composer.queued_message_actions:
   en: Follow-up actions
 user_input.other_placeholder:
@@ -1446,6 +1448,8 @@ errors.capture_pre_turn_checkpoint:
   en: "Could not capture the pre-turn checkpoint: %{error}"
 errors.capture_turn_checkpoint:
   en: "Could not capture the turn checkpoint: %{error}"
+errors.draft_conflict:
+  en: "A newer draft was preserved. Any conflicting unsent text is in draft-recovery/ on the daemon host."
 errors.save_local_state:
   en: "Could not save local state: %{error}"
 errors.task_project_not_found:
@@ -1851,6 +1855,10 @@ background.unavailable:
 
 files.workspace_changed:
   en: "The workspace changed. Copy your edits before discarding them. Saving to the new workspace is disabled."
+files.confirm_discard:
+  en: "Discard unsaved changes to %{path}? Copy any edits you want to keep before closing."
+files.discard_and_close:
+  en: Discard and Close
 files.unsaved_changes:
   en: Unsaved changes — %{shortcut} to save
 files.no_project_open:
@@ -2036,6 +2044,12 @@ diff.rows_hidden:
 
 terminal.transport_failed:
   en: Terminal transport failed
+terminal.input_interrupted:
+  en: Input interrupted. Check the command line before continuing.
+terminal.resume_input:
+  en: Resume Input
+terminal.input_rejected:
+  en: Input could not be queued. Check the command line and try a smaller paste.
 terminal.no_workspace_description:
   en: Select a task before opening a terminal.
 terminal.process_exited:

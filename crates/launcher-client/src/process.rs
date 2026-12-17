@@ -21,6 +21,10 @@ use launcher_protocol::{
 };
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+// Leave time for the socket to flush, and for the daemon's 100ms listener
+// poll and 250ms PTY grace period if the socket never delivers Shutdown.
+#[cfg(unix)]
+const SOCKET_SHUTDOWN_GRACE: Duration = Duration::from_millis(300);
 const REBUILD_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub const DEFAULT_EXPOSED_DAEMON_PORT: u16 = 34_123;
 
@@ -133,6 +137,10 @@ pub fn parse_allowed_origins(text: &str) -> anyhow::Result<Vec<String>> {
 pub struct DaemonProcess {
     client: DaemonClient,
     child: Child,
+    // The child may have bound an ephemeral port. Reuse its actual address
+    // and credentials only while we still supervise this exact process.
+    address: std::net::SocketAddr,
+    token: String,
 }
 
 impl DaemonProcess {
@@ -238,15 +246,21 @@ impl DaemonProcess {
                 return Err(error);
             }
         };
-        let client = match DaemonClient::connect_desktop_child(client_address, token) {
-            Ok(client) => client,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
-        };
-        Ok(Self { client, child })
+        let client =
+            match DaemonClient::connect_desktop_child(client_address, token.clone(), Vec::new()) {
+                Ok(client) => client,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+            };
+        Ok(Self {
+            client,
+            child,
+            address: client_address,
+            token,
+        })
     }
 
     pub fn client(&self) -> DaemonClient {
@@ -258,12 +272,29 @@ impl DaemonProcess {
     }
 
     fn stop(&mut self) {
+        let start = Instant::now();
+        #[cfg(unix)]
+        let mut signal_after = Some(if self.client.is_disconnected() {
+            Duration::ZERO
+        } else {
+            SOCKET_SHUTDOWN_GRACE
+        });
         self.client.shutdown();
-        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        let deadline = start + SHUTDOWN_TIMEOUT;
         while Instant::now() < deadline {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Ok(None) => {
+                    // Shutdown is best-effort. A full outgoing queue or a
+                    // transport failure after enqueue can lose it. SIGTERM
+                    // sets the same shutdown flag on our still-unreaped child.
+                    #[cfg(unix)]
+                    if signal_after.is_some_and(|grace| start.elapsed() >= grace) {
+                        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+                        signal_after = None;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
                 Err(_) => break,
             }
         }
@@ -801,21 +832,73 @@ fn monitor_daemon(
         if !inner.running.load(Ordering::Acquire) {
             return;
         }
-        let process_exited = match &mut *inner.target.lock() {
-            DaemonTarget::Local(process) => process.has_exited(),
-            DaemonTarget::Restarting(_) => true,
+        // A concurrent reconfiguration temporarily leaves a Restarting target.
+        // Don't mistake that intermediate state for a failed process and
+        // immediately tear down the replacement (and its new terminals).
+        let Some(restart) = inner.restart.try_lock() else {
+            continue;
+        };
+        let (process_exited, reconnect) = match &mut *inner.target.lock() {
+            DaemonTarget::Local(process) => {
+                let exited = process.has_exited();
+                let reconnect = (!exited && process.client.is_disconnected())
+                    .then(|| (process.client(), process.address, process.token.clone()));
+                (exited, reconnect)
+            }
+            DaemonTarget::Restarting(_) => (true, None),
             DaemonTarget::Remote { .. } => continue,
         };
         let Some(executable) = inner.executable.as_ref() else {
             return;
         };
-        let observed_stamp = ExecutableStamp::read(executable).ok();
+        let observed_stamp = watch_for_rebuilds
+            .then(|| ExecutableStamp::read(executable).ok())
+            .flatten();
         let executable_changed = watch_for_rebuilds
             && observed_stamp.is_some_and(|observed| Some(observed) != active_stamp);
         if !process_exited && !executable_changed {
+            drop(restart);
+            if let Some((previous, address, token)) = reconnect {
+                // Never hold the target lock or keep the supervisor alive
+                // across a potentially slow handshake. Reconfiguration may
+                // have replaced this child by the time the socket is ready.
+                drop(inner);
+                let Ok(client) =
+                    DaemonClient::connect_desktop_child(address, token, previous.last_sequences())
+                else {
+                    continue;
+                };
+                if previous.daemon_info().epoch.is_none()
+                    || client.daemon_info().epoch != previous.daemon_info().epoch
+                    || client.daemon_info().instance_id != previous.daemon_info().instance_id
+                {
+                    continue;
+                }
+                client.restore_resync_sessions(previous.interrupted_snapshots());
+                let Some(inner) = weak_inner.upgrade() else {
+                    return;
+                };
+                let mut target = inner.target.lock();
+                let DaemonTarget::Local(process) = &mut *target else {
+                    continue;
+                };
+                if !inner.running.load(Ordering::Acquire)
+                    || !process.client.same_connection(&previous)
+                    || process.has_exited()
+                    || client.is_disconnected()
+                {
+                    continue;
+                }
+                process.client = client.clone();
+                inner
+                    .client_updates
+                    .lock()
+                    .retain(|subscriber| subscriber.send(client.clone()).is_ok());
+                drop(target);
+                launcher_diagnostics::Event::new("connection.local_resumed").emit();
+            }
             continue;
         }
-        let _restart = inner.restart.lock();
         let Some(exposure) = inner.exposure.lock().clone() else {
             return;
         };
@@ -830,7 +913,7 @@ fn monitor_daemon(
         if let Some(observed_stamp) = observed_stamp {
             active_stamp = Some(observed_stamp);
         }
-        drop(_restart);
+        drop(restart);
         drop(inner);
     }
 }
@@ -932,6 +1015,140 @@ fn persist_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_flushes_the_socket_before_signalling_an_unresponsive_child() {
+        use serde_json::json;
+        use std::os::unix::process::ExitStatusExt as _;
+        use tungstenite::Message;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut socket = tungstenite::accept(tcp).unwrap();
+            let _hello = socket.read().unwrap();
+            socket
+                .send(Message::Text(
+                    json!({"type":"hello","protocolVersion": PROTOCOL_VERSION,
+                    "daemonVersion":"test","epoch":Uuid::new_v4()})
+                    .to_string()
+                    .into(),
+                ))
+                .unwrap();
+            let message = socket.read().unwrap();
+            assert!(matches!(
+                serde_json::from_str(message.to_text().unwrap()).unwrap(),
+                launcher_protocol::ClientMessage::Shutdown
+            ));
+            // The transport closed without notifying the supervised process.
+        });
+        let client = DaemonClient::connect_desktop_child(address, "test".into(), vec![]).unwrap();
+        let child = ProcessCommand::new("/bin/sleep").arg("15").spawn().unwrap();
+        let mut process = DaemonProcess {
+            client,
+            child,
+            address,
+            token: "test".into(),
+        };
+        assert!(!process.client.is_disconnected());
+        let start = Instant::now();
+        process.stop();
+        assert!(start.elapsed() >= SOCKET_SHUTDOWN_GRACE);
+        assert_eq!(process.child.wait().unwrap().signal(), Some(libc::SIGTERM));
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_supervisor_recovers_socket_only_for_original_child_epoch() {
+        use serde_json::{Value, json};
+        use std::os::unix::process::ExitStatusExt as _;
+        use tungstenite::Message;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let epoch = Uuid::new_v4();
+        let cursor = crate::ReplayCursor {
+            session_id: Uuid::new_v4(),
+            runtime_id: Uuid::new_v4(),
+            epoch,
+            sequence: 42,
+        };
+        let resume = json!([cursor]);
+        let (closed, close) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for actual in [epoch, Uuid::new_v4(), epoch] {
+                let (tcp, _) = listener.accept().unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut ws = tungstenite::accept(tcp).unwrap();
+                let hello: Value =
+                    serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(hello["token"], "test");
+                assert_eq!(hello["resumeFrom"], resume);
+                ws.send(Message::Text(
+                    json!({"type":"hello","protocolVersion": PROTOCOL_VERSION,
+                        "daemonVersion":"test","epoch":actual})
+                    .to_string()
+                    .into(),
+                ))
+                .unwrap();
+                if actual == epoch {
+                    close.recv_timeout(Duration::from_secs(5)).unwrap();
+                } else {
+                    // Keep this socket live until the supervisor rejects it.
+                    assert!(matches!(ws.read(), Ok(Message::Close(_)) | Err(_)));
+                }
+            }
+        });
+        let client =
+            DaemonClient::connect_desktop_child(address, "test".into(), vec![cursor]).unwrap();
+        // A separate child represents the live daemon even when its transport
+        // has vanished. The supervisor must never respawn it in this test.
+        let child = ProcessCommand::new("/bin/sleep").arg("15").spawn().unwrap();
+        let pid = child.id();
+        let process = DaemonProcess {
+            child,
+            client,
+            address,
+            token: "test".into(),
+        };
+        let supervisor = DaemonSupervisor::from_target(
+            DaemonTarget::Local(process),
+            Some("/nonexistent/launcher-daemon".into()),
+            Some(DaemonExposureSettings::default()),
+            DaemonSettings::default(),
+        )
+        .unwrap();
+        let updates = supervisor.subscribe_clients();
+        let previous = updates.recv_timeout(Duration::from_secs(1)).unwrap();
+        let weak = Arc::downgrade(&supervisor.inner);
+        let monitor = std::thread::spawn(move || monitor_daemon(weak, None, false));
+        closed.send(()).unwrap();
+        let client = updates.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert!(!client.same_connection(&previous));
+        assert!(client.same_connection(&supervisor.client()));
+        assert_eq!(client.daemon_info().epoch, Some(epoch));
+        assert!(!client.is_disconnected());
+        supervisor.inner.running.store(false, Ordering::Release);
+        monitor.join().unwrap();
+        closed.send(()).unwrap();
+        server.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !client.is_disconnected() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(client.is_disconnected());
+        let mut target = supervisor.inner.target.lock();
+        let DaemonTarget::Local(process) = &mut *target else {
+            panic!("child replaced")
+        };
+        assert_eq!(process.child.id(), pid);
+        process.stop();
+        assert_eq!(process.child.wait().unwrap().signal(), Some(libc::SIGTERM));
+    }
 
     #[test]
     fn offline_start_waits_for_authenticated_settings_and_manual_retry() {

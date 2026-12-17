@@ -562,6 +562,9 @@ impl Launcher {
             return;
         }
         self.right_panel_visible = visible;
+        if visible {
+            self.refresh_workspace_surfaces(cx);
+        }
         // The greeting already keeps its overview visible. During a chat,
         // there is no scan while the panel is closed, so refresh on reveal.
         if !visible {

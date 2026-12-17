@@ -394,13 +394,13 @@ describe('writeWorkspaceTextFile', () => {
     const client = {
       request: async (next: unknown) => {
         command = next
-        return { type: 'workspace', result: { type: 'ack' } }
+        return { type: 'workspace', result: { type: 'textFileWritten', version: 'saved' } }
       },
     } as unknown as LauncherClient
 
     await expect(
-      writeWorkspaceTextFile(client, '/srv/launcher', 'src/app.ts', 'export const ready = true\n'),
-    ).resolves.toBeUndefined()
+      writeWorkspaceTextFile(client, '/srv/launcher', 'src/app.ts', 'export const ready = true\n', 'original'),
+    ).resolves.toBe('saved')
     expect(command).toEqual({
       type: 'workspace',
       operation: {
@@ -408,6 +408,7 @@ describe('writeWorkspaceTextFile', () => {
         root: '/srv/launcher',
         relative_path: 'src/app.ts',
         content: 'export const ready = true\n',
+        expected_version: 'original',
       },
     })
   })

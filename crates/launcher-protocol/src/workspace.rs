@@ -54,6 +54,11 @@ pub struct WorkingTreeEntry {
 #[serde(tag = "type", rename_all = "camelCase")]
 #[derive(strum_macros::IntoStaticStr)]
 pub enum WorkspaceOperation {
+    /// Retrieve the outcome of a previous write on this daemon, or join
+    /// it if still running. This query can never start or repeat the write.
+    AwaitMutation {
+        request_id: Uuid,
+    },
     ListTree {
         #[ts(type = "string")]
         root: PathBuf,
@@ -76,6 +81,10 @@ pub enum WorkspaceOperation {
         #[ts(type = "string")]
         relative_path: PathBuf,
         content: String,
+        /// Opaque token returned by ReadTextFile or the last successful save.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_version: Option<String>,
     },
     ListProjectFiles {
         #[ts(type = "string")]
@@ -269,6 +278,27 @@ pub enum WorkspaceOperation {
     },
 }
 
+impl WorkspaceOperation {
+    /// User-visible writes can outlive the connection that submitted them.
+    /// Internal turn checkpoints retain their own recovery protocol.
+    pub fn is_mutation(&self) -> bool {
+        matches!(
+            self,
+            Self::CheckoutBranch { .. }
+                | Self::WriteTextFile { .. }
+                | Self::Commit { .. }
+                | Self::Push { .. }
+                | Self::SetReviewFileStaged { .. }
+                | Self::ReviewCommit { .. }
+                | Self::ReviewPush { .. }
+                | Self::Fetch { .. }
+                | Self::Pull { .. }
+                | Self::RestoreRef { .. }
+                | Self::CreateWorktree { .. }
+        )
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum WorkspaceResult {
@@ -289,6 +319,12 @@ pub enum WorkspaceResult {
     },
     TextFile {
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        version: Option<String>,
+    },
+    TextFileWritten {
+        version: String,
     },
     ProjectFiles {
         entries: Vec<FileEntry>,

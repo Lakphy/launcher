@@ -1,6 +1,40 @@
 use super::*;
 
 impl Launcher {
+    pub(in crate::app) fn attach_workspace_terminal(
+        &mut self,
+        info: &launcher_client::TerminalInfo,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_workspace_path() != Some(info.cwd.as_path()) {
+            return;
+        }
+        if let Some(index) = self.right_panel_surfaces.iter().position(|surface| {
+            surface
+                .terminal_id()
+                .and_then(|id| self.right_panel_terminals.get(&id))
+                .is_some_and(|view| view.read(cx).daemon_terminal_id() == info.terminal_id)
+        }) {
+            self.select_right_panel_tab(Some(index), cx);
+            return;
+        }
+        // There can be only one subscription per runtime on this connection.
+        if self.has_open_daemon_terminal(info.terminal_id, cx) {
+            self.show_toast(tr!("right_panel.terminal_open_elsewhere"));
+            return;
+        }
+        let tab_id = Uuid::new_v4();
+        let view = self.build_daemon_terminal(
+            info.cwd.clone(),
+            info.terminal_id,
+            Some(info.runtime_id),
+            None,
+            cx,
+        );
+        self.right_panel_terminals.insert(tab_id, view);
+        self.open_right_panel_surface(RightPanelSurface::Terminal(tab_id), cx);
+    }
+
     /// Synchronize native Ghostty visibility for every active surface (either
     /// all unzoomed split panes on the Terminal page, or the foreground right
     /// panel terminal on the chat route).

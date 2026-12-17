@@ -567,7 +567,7 @@ impl Launcher {
             .as_ref()
             .filter(|search| search.open)
             .and_then(|search| self.right_panel_file_editors.get(&search.path))
-            .is_some_and(|editor| editor.writable)
+            .is_some_and(|editor| editor.version.is_some())
     }
 
     fn file_search_replace_current(&mut self, cx: &mut Context<Self>) {

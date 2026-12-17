@@ -15,6 +15,7 @@ export * from "./generated";
 export * from "./event-reducer";
 export * from "./transcript-presentation";
 export * from "./composer-preferences";
+export { ComposerDraftWriter } from "./composer-drafts";
 export * from "./provider-probe-cache";
 export * from "./quota";
 export * from "./usage";

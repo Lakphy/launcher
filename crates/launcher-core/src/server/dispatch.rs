@@ -3,14 +3,21 @@
 
 use super::{
     Backend, Command, Hub, Outbox, Request, ResponseOutcome, RpcError, command_targets_runtime,
-    enqueue_response, handle_request,
+    enqueue_response, process_request,
 };
+use crate::daemon::discovery::{self, Key};
+use launcher_protocol::WorkspaceOperation;
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+// Ordinary clients wait 120s. Allow Git its 90s operation budget plus
+// discovery and delivery even when unrelated jobs were queued first.
+const WORKSPACE_QUEUE_LIMIT: Duration = Duration::from_secs(10);
 const MIB: usize = 1024 * 1024;
 pub(super) const BACKGROUND_WORKERS: usize = 3;
 pub(super) const MAX_SESSION_WAITING: usize = 64;
@@ -22,6 +29,7 @@ pub(super) struct RequestDispatcher {
     admission: Mutex<Admission>,
     started: std::sync::Once,
     quick: Pool,
+    persistence: Pool,
     background: Pool,
     runtime: Pool,
 }
@@ -51,6 +59,7 @@ impl RequestDispatcher {
             admission: Mutex::default(),
             started: std::sync::Once::new(),
             quick: Pool::new("quick", 2, 128, 8 * MIB)?,
+            persistence: Pool::new("persistence", 1, 64, 64 * MIB)?,
             background: Pool::new("background", BACKGROUND_WORKERS, 64, 64 * MIB)?,
             runtime: Pool::new("runtime", 4, 256, 64 * MIB)?,
         })
@@ -107,10 +116,15 @@ impl RequestDispatcher {
             "invalid maintenance operation"
         );
         let mut result = Vec::new();
-        let jobs: usize = [&self.quick, &self.background, &self.runtime]
-            .iter()
-            .map(|p| p.queue.state.lock().jobs)
-            .sum();
+        let jobs: usize = [
+            &self.quick,
+            &self.persistence,
+            &self.background,
+            &self.runtime,
+        ]
+        .iter()
+        .map(|p| p.queue.state.lock().jobs)
+        .sum();
         if jobs > 0 {
             result.push(format!("pendingRequest:{jobs}"));
         }
@@ -160,6 +174,15 @@ impl RequestDispatcher {
             &self.runtime
         } else if matches!(
             request.command,
+            Command::SaveTaskState { .. }
+                | Command::SaveComposerDrafts { .. }
+                | Command::ApplyComposerDraftChanges { .. }
+                | Command::CompareComposerDraftChanges { .. }
+        ) {
+            // Keep writes ordered and independent of Git and provider I/O.
+            &self.persistence
+        } else if matches!(
+            request.command,
             // A stuck installer can occupy every background worker.
             Command::CancelProviderUpdate { .. }
                 | Command::GetSettings
@@ -171,7 +194,22 @@ impl RequestDispatcher {
         } else {
             &self.background
         };
+        let scan = match &request.command {
+            Command::Workspace {
+                operation: WorkspaceOperation::AwaitMutation { request_id },
+            } => Some(SharedJob::Mutation(*request_id)),
+            Command::Workspace { operation }
+                if operation.is_mutation() && !request.request_id.is_nil() =>
+            {
+                Some(SharedJob::Mutation(request.request_id))
+            }
+            command => Key::for_command(command).map(|key| {
+                SharedJob::Discovery(self.hub.discovery_generation.load(Ordering::Acquire), key)
+            }),
+        };
         let job = Box::new(Job {
+            queued: Instant::now(),
+            scan,
             request,
             outgoing,
             source_subscriber_id,
@@ -217,7 +255,21 @@ fn failure(message: &str) -> ResponseOutcome {
     }
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum SharedJob {
+    Discovery(usize, Key),
+    Mutation(Uuid),
+}
+
+struct Follower {
+    id: Uuid,
+    outgoing: Outbox,
+    bytes: usize,
+}
+
 struct Job {
+    queued: Instant,
+    scan: Option<SharedJob>,
     request: Request,
     outgoing: Outbox,
     source_subscriber_id: u64,
@@ -228,33 +280,63 @@ struct Job {
 }
 
 impl Job {
-    fn run(self) {
-        let request_id = self.request.request_id;
+    fn run(self) -> ResponseOutcome {
+        if let Command::Workspace {
+            operation: WorkspaceOperation::AwaitMutation { request_id },
+        } = &self.request.command
+        {
+            // A running operation takes this query as a follower. A finished
+            // one can be retrieved until its bounded receipt is evicted.
+            let key = (
+                *request_id,
+                Some(std::mem::discriminant(&self.request.command)),
+            );
+            return self.hub.cached_response(key).unwrap_or_else(|| {
+                failure("No receipt available. Check the workspace before retrying.")
+            });
+        }
+        let notification = self.request.request_id.is_nil();
         let outgoing = self.outgoing.clone();
-        // One backend panic must not strand the rest of this session or
-        // permanently reduce the pool's capacity.
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            handle_request(
+        let invalidates = discovery::invalidates(&self.request.command);
+        if matches!(&self.request.command, Command::Workspace { .. })
+            && (self.queued.elapsed() >= WORKSPACE_QUEUE_LIMIT
+                || (invalidates && outgoing.messages.is_closed()))
+        {
+            // A replay after a disconnection can still retrieve an earlier
+            // receipt. A queued mutation that never ran must not start now.
+            let key = super::response_key(&self.request);
+            if let Some(receipt) = self.hub.cached_response(key) {
+                return receipt;
+            }
+            let expired = failure("workspace request expired before execution");
+            if invalidates && !notification {
+                self.hub.cache_response(key, &expired);
+            }
+            return expired;
+        }
+        let hub = self.hub.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            process_request(
                 self.request,
                 self.outgoing,
                 self.source_subscriber_id,
                 self.backend,
                 self.hub,
-            );
-        }))
-        .is_err()
-        {
-            launcher_diagnostics::Event::new("rpc.worker_panicked").emit();
-            if request_id.is_nil() {
-                outgoing.messages.close();
-            } else {
-                enqueue_response(
-                    &outgoing,
-                    request_id,
-                    failure("daemon request worker failed"),
-                );
-            }
+            )
+            .1
+        }));
+        // Advance before publishing the acknowledgement. Subscribers already
+        // attached to an older scan still receive that scan's result.
+        if invalidates {
+            hub.discovery_generation.fetch_add(1, Ordering::Release);
         }
+        result.unwrap_or_else(|_| {
+            launcher_diagnostics::Event::new("rpc.worker_panicked").emit();
+            if notification {
+                outgoing.messages.close();
+            }
+            failure("daemon request worker failed")
+        })
     }
 }
 
@@ -273,6 +355,9 @@ struct Queue {
 #[derive(Default)]
 struct State {
     ready: VecDeque<Box<Job>>,
+    // A duplicate still pays its entire admission charge, but waits here
+    // without borrowing a worker or retaining another backend.
+    scans: HashMap<SharedJob, Vec<Follower>>,
     // A registered session has exactly one job running or on the ready
     // queue. Its remaining jobs cannot run until that job completes.
     waiting: HashMap<Uuid, VecDeque<Box<Job>>>,
@@ -297,7 +382,7 @@ impl Pool {
         Ok(pool)
     }
 
-    fn submit(&self, job: Box<Job>) -> Result<(), Box<Job>> {
+    fn submit(&self, mut job: Box<Job>) -> Result<(), Box<Job>> {
         // Keep room for controls without letting them jump earlier commands
         // in the same session, especially a start or generation change.
         let control = matches!(
@@ -315,6 +400,24 @@ impl Pool {
         let (extra_jobs, extra_bytes, extra_session) =
             if control { (32, 2 * MIB, 4) } else { (0, 0, 0) };
         let mut state = self.queue.state.lock();
+        // Consecutive size notifications can collapse. Never cross input,
+        // an acknowledged command, a runtime change or a writer handoff.
+        if job.request.request_id.is_nil()
+            && matches!(job.request.command, Command::ResizeTerminal { .. })
+            && let Some(id) = job.serial
+            && let Some(last) = state.waiting.get(&id).and_then(|q| q.back())
+            && last.request.request_id.is_nil()
+            && matches!(last.request.command, Command::ResizeTerminal { .. })
+            && last.source_subscriber_id == job.source_subscriber_id
+            && last.request.runtime_id == job.request.runtime_id
+        {
+            let remaining = state.bytes - last.bytes;
+            if job.bytes <= self.max_bytes.saturating_sub(remaining) {
+                state.bytes = remaining + job.bytes;
+                *state.waiting.get_mut(&id).unwrap().back_mut().unwrap() = job;
+                return Ok(());
+            }
+        }
         if state.jobs >= self.max_jobs + extra_jobs
             || job.bytes > (self.max_bytes + extra_bytes).saturating_sub(state.bytes)
             || job
@@ -326,6 +429,32 @@ impl Pool {
         }
         state.jobs += 1;
         state.bytes += job.bytes;
+        if let Some(scan) = &job.scan {
+            use std::collections::hash_map::Entry;
+            match state.scans.entry(scan.clone()) {
+                Entry::Occupied(mut entry) => {
+                    entry.get_mut().push(Follower {
+                        id: job.request.request_id,
+                        outgoing: job.outgoing,
+                        bytes: job.bytes,
+                    });
+                    return Ok(());
+                }
+                Entry::Vacant(entry) => {
+                    if matches!(
+                        job.request.command,
+                        Command::Workspace {
+                            operation: WorkspaceOperation::AwaitMutation { .. }
+                        }
+                    ) {
+                        // A lookup is never a leader for a future write.
+                        job.scan = None;
+                    } else {
+                        entry.insert(Vec::new());
+                    }
+                }
+            }
+        }
         if let Some(id) = job.serial {
             if let Some(waiting) = state.waiting.get_mut(&id) {
                 waiting.push_back(job);
@@ -362,10 +491,26 @@ impl Queue {
                 }
             };
             let serial = job.serial;
-            let bytes = job.bytes;
-            job.run();
+            let mut bytes = job.bytes;
+            let id = job.request.request_id;
+            let outgoing = job.outgoing.clone();
+            let scan = job.scan.clone();
+            let result = job.run();
+            let followers = scan
+                .and_then(|key| self.state.lock().scans.remove(&key))
+                .unwrap_or_default();
+            let count = 1 + followers.len();
+            for follower in followers {
+                bytes += follower.bytes;
+                if !follower.id.is_nil() && !follower.outgoing.messages.is_closed() {
+                    enqueue_response(&follower.outgoing, follower.id, result.clone());
+                }
+            }
+            if !id.is_nil() {
+                enqueue_response(&outgoing, id, result);
+            }
             let mut state = self.state.lock();
-            state.jobs -= 1;
+            state.jobs -= count;
             state.bytes -= bytes;
             if let Some(id) = serial {
                 // Rotate hot sessions behind other ready sessions. Retirement
@@ -378,5 +523,119 @@ impl Queue {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::{EventSink, ResponsePayload};
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct Recorder(AtomicUsize);
+
+    impl Backend for Recorder {
+        fn handle(&self, _: Request, _: EventSink) -> anyhow::Result<ResponsePayload> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(ResponsePayload::Ack)
+        }
+    }
+
+    #[test]
+    fn expired_or_disconnected_queued_checkout_never_reaches_the_backend() {
+        let backend = Arc::new(Recorder::default());
+        let (outgoing, _replies) = Outbox::bounded(4);
+        let job = |queued| Job {
+            queued,
+            scan: None,
+            request: Request {
+                request_id: Uuid::new_v4(),
+                session_id: Uuid::nil(),
+                runtime_id: Uuid::nil(),
+                command: Command::Workspace {
+                    operation: WorkspaceOperation::CheckoutBranch {
+                        cwd: "test".into(),
+                        repository: None,
+                        branch: "late".into(),
+                        create: true,
+                    },
+                },
+            },
+            outgoing: outgoing.clone(),
+            source_subscriber_id: 0,
+            bytes: 128,
+            serial: None,
+            backend: backend.clone(),
+            hub: Arc::default(),
+        };
+        assert!(matches!(
+            job(Instant::now() - WORKSPACE_QUEUE_LIMIT).run(),
+            ResponseOutcome::Error { .. }
+        ));
+        assert!(matches!(
+            job(Instant::now()).run(),
+            ResponseOutcome::Ok { .. }
+        ));
+        outgoing.messages.close();
+        assert!(matches!(
+            job(Instant::now()).run(),
+            ResponseOutcome::Error { .. }
+        ));
+        assert_eq!(backend.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn queued_sizes_collapse_only_between_input_and_acknowledgement_boundaries() {
+        // No worker: the first job owns the runtime until we inspect the queue.
+        let pool = Pool::new("test", 0, 128, MIB).unwrap();
+        let (outgoing, _replies) = Outbox::bounded(4);
+        let id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        let send = |request_id, command, bytes| {
+            assert!(
+                pool.submit(Box::new(Job {
+                    queued: Instant::now(),
+                    scan: None,
+                    request: Request {
+                        request_id,
+                        session_id: id,
+                        runtime_id,
+                        command
+                    },
+                    outgoing: outgoing.clone(),
+                    source_subscriber_id: 1,
+                    bytes,
+                    serial: Some(id),
+                    backend: Arc::new(Recorder::default()),
+                    hub: Arc::default(),
+                }))
+                .is_ok()
+            );
+        };
+        let resize = |cols| Command::ResizeTerminal { cols, rows: 24 };
+        let input = || Command::WriteTerminal { data: vec![42] };
+        send(Uuid::nil(), input(), 32);
+        for cols in 80..180 {
+            send(Uuid::nil(), resize(cols), cols as usize);
+        }
+        send(Uuid::nil(), input(), 32);
+        send(Uuid::nil(), resize(180), 180);
+        send(Uuid::new_v4(), resize(181), 181);
+        send(Uuid::nil(), resize(182), 182);
+        let state = pool.queue.state.lock();
+        assert_eq!(state.jobs, 6);
+        assert_eq!(state.bytes, 32 + 179 + 32 + 180 + 181 + 182);
+        let waiting = &state.waiting[&id];
+        assert_eq!(waiting.len(), 5);
+        assert!(matches!(
+            waiting[0].request.command,
+            Command::ResizeTerminal { cols: 179, .. }
+        ));
+        assert!(matches!(
+            waiting[1].request.command,
+            Command::WriteTerminal { .. }
+        ));
+        assert!(!waiting[3].request.request_id.is_nil());
     }
 }

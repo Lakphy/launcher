@@ -22,6 +22,11 @@ const MAX_CHUNK_BYTES = 128 * 1024;
 // Coalesce back-to-back selections without retaining a maintenance blocker.
 const TRANSFER_IDLE_MS = 150;
 const MAX_TRANSFER_REQUESTS = 64;
+// Keep aligned with WorkspaceOperation::is_mutation in launcher-protocol.
+const TRACKED_WRITES = new Set([
+  "checkoutBranch", "writeTextFile", "commit", "push", "setReviewFileStaged",
+  "reviewCommit", "reviewPush", "fetch", "pull", "restoreRef", "createWorktree",
+]);
 // Uploads are mostly ASCII base64. Bound the serialized strings retained by
 // the queue (UTF-16 code units), including the in-flight request.
 const MAX_TRANSFER_CHARS = 64 * 1024 * 1024;
@@ -519,7 +524,13 @@ export class LauncherClient {
       const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs ?? defaultRequestTimeoutMs(command);
       const wire = JSON.stringify(message);
       if (this.useTransfer(command)) return this.queueTransfer(requestId, wire, timeoutMs);
-      return this.sendRequest(socket, requestId, wire, timeoutMs, options.onUpdateProgress);
+      if (command.type === "workspace" && command.operation.type === "writeTextFile" &&
+          command.operation.expected_version != null && !this.info?.capabilities.includes("versionedFiles")) {
+        throw new LauncherRpcError("This daemon cannot verify the file version. Your edits were not saved.");
+      }
+      const track = command.type === "workspace" && options.timeoutMs === undefined &&
+        TRACKED_WRITES.has(command.operation.type) && this.info?.capabilities.includes("workspaceReceipts");
+      return this.sendRequest(socket, requestId, wire, timeoutMs, options.onUpdateProgress, track);
     } catch (error) {
       return Promise.reject(asError(error));
     }
@@ -527,13 +538,18 @@ export class LauncherClient {
 
   private sendRequest(
     socket: WebSocketLike, requestId: string, wire: string, timeoutMs?: number,
-    onUpdateProgress?: RequestOptions["onUpdateProgress"],
+    onUpdateProgress?: RequestOptions["onUpdateProgress"], trackWorkspaceWrite = false,
   ): Promise<ResponsePayload> {
     return new Promise((resolve, reject) => {
       // A transfer has one deadline spanning queueing, handshake and I/O.
       const timeout = timeoutMs === undefined ? undefined : setTimeout(() => {
         this.pending.delete(requestId);
-        reject(new Error("timed out waiting for launcher-daemon"));
+        // Follow the original write on this connection. Never issue it twice.
+        if (trackWorkspaceWrite && this.socket === socket) {
+          resolve(this.request({ type: "workspace", operation: { type: "awaitMutation", request_id: requestId } }));
+        } else {
+          reject(new Error("timed out waiting for launcher-daemon"));
+        }
       }, timeoutMs);
       this.pending.set(requestId, { resolve, reject, timeout, onUpdateProgress });
       try {

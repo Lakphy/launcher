@@ -353,7 +353,7 @@ impl Launcher {
             relative_path: PathBuf::from(&path),
             staged,
         };
-        let client = launcher_client::WorkspaceClient::new(self.daemon.client());
+        let client = launcher_client::WorkspaceClient::supervised(&self.daemon);
         self.repository_card.operations.insert(
             root.clone(),
             Operation::Index {
@@ -422,7 +422,7 @@ impl Launcher {
         let label = row.label.clone();
         let root = root.to_owned();
         let cwd = root.clone();
-        let client = launcher_client::WorkspaceClient::new(self.daemon.client());
+        let client = launcher_client::WorkspaceClient::supervised(&self.daemon);
         self.repository_card
             .operations
             .insert(root.clone(), Operation::Remote(op));

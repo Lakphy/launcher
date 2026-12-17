@@ -437,7 +437,7 @@ impl Launcher {
         });
         cx.notify();
 
-        let workspace_client = WorkspaceClient::new(self.daemon.client());
+        let workspace_client = WorkspaceClient::supervised(&self.daemon);
         cx.spawn(async move |launcher, cx| {
             let result = cx
                 .background_executor()
@@ -599,7 +599,7 @@ impl Launcher {
         window_handle: gpui::AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
-        let workspace_client = WorkspaceClient::new(self.daemon.client());
+        let workspace_client = WorkspaceClient::supervised(&self.daemon);
         cx.spawn(async move |launcher, cx| {
             let operation = target.generate(include_unstaged, invocation);
             let result = cx
@@ -686,7 +686,7 @@ impl Launcher {
         };
         let confirmed = dialog.snapshot.clone();
         let lifetime = Arc::downgrade(&dialog.lifetime);
-        let workspace_client = WorkspaceClient::new(self.daemon.client());
+        let workspace_client = WorkspaceClient::supervised(&self.daemon);
         cx.spawn(async move |launcher, cx| {
             let checkout = target.clone();
             let result = cx

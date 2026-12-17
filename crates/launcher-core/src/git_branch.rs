@@ -4,17 +4,19 @@
 //! from the background executor; render paths consume only the cached
 //! [`BranchSnapshot`] values they return.
 
+use crate::repo_status::{self, git};
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::time::{Duration, Instant};
+const INSPECT_BUDGET: Duration = Duration::from_secs(6);
 
 #[cfg(unix)]
 use std::ffi::OsString;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt as _;
 
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{Context as _, bail};
 const MAX_UNTRACKED_FILES: usize = 2_048;
 const MAX_UNTRACKED_FILE_BYTES: u64 = 8 * 1_024 * 1_024;
 const MAX_UNTRACKED_TOTAL_BYTES: u64 = 32 * 1_024 * 1_024;
@@ -25,25 +27,31 @@ pub use launcher_protocol::git::{BranchEntry, BranchSnapshot};
 /// Inspect local branches and which worktree, if any, currently owns each.
 /// `Ok(None)` means `cwd` is not inside a Git repository.
 pub fn inspect(cwd: &Path) -> anyhow::Result<Option<BranchSnapshot>> {
-    let repository_output = crate::repo_sync::plain_git()
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(cwd)
-        .output()
-        .context("failed to execute git")?;
-    if !repository_output.status.success() {
+    inspect_until(cwd, Instant::now() + INSPECT_BUDGET)
+}
+
+pub(crate) fn inspect_until(
+    cwd: &Path,
+    deadline: Instant,
+) -> anyhow::Result<Option<BranchSnapshot>> {
+    let deadline = deadline.min(Instant::now() + INSPECT_BUDGET);
+    let (status, stdout) =
+        repo_status::output(git(cwd).args(["rev-parse", "--show-toplevel"]), deadline)?;
+    if !status.success() {
         return Ok(None);
     }
-    let repository = PathBuf::from(
-        String::from_utf8_lossy(&repository_output.stdout)
-            .trim()
-            .to_owned(),
-    );
+    let repository = PathBuf::from(String::from_utf8_lossy(&stdout).trim().to_owned());
     let repository = fs::canonicalize(&repository).unwrap_or(repository);
 
-    let current =
-        optional_stdout(cwd, &["branch", "--show-current"])?.filter(|branch| !branch.is_empty());
+    let current = optional_stdout(cwd, deadline, &["branch", "--show-current"])?
+        .filter(|branch| !branch.is_empty());
     let detached_head = if current.is_none() {
-        Some(git_stdout(cwd, &["rev-parse", "--short", "HEAD"])?).filter(|head| !head.is_empty())
+        Some(git_stdout(
+            cwd,
+            deadline,
+            &["rev-parse", "--short", "HEAD"],
+        )?)
+        .filter(|head| !head.is_empty())
     } else {
         None
     };
@@ -53,6 +61,7 @@ pub fn inspect(cwd: &Path) -> anyhow::Result<Option<BranchSnapshot>> {
     // paths containing spaces need no shell-style decoding.
     let refs = git_stdout(
         cwd,
+        deadline,
         &[
             "for-each-ref",
             "--format=%(refname:short)%00%(worktreepath)",
@@ -90,6 +99,7 @@ pub fn inspect(cwd: &Path) -> anyhow::Result<Option<BranchSnapshot>> {
 
     let remote_default = optional_stdout(
         cwd,
+        deadline,
         &[
             "symbolic-ref",
             "--quiet",
@@ -103,7 +113,7 @@ pub fn inspect(cwd: &Path) -> anyhow::Result<Option<BranchSnapshot>> {
         .filter(|branch| branches.iter().any(|entry| entry.name == *branch))
         .map(str::to_owned)
         .or_else(|| current.clone());
-    let (additions, deletions) = worktree_line_counts(&repository);
+    let (additions, deletions) = worktree_line_counts(&repository, deadline)?;
 
     Ok(Some(BranchSnapshot {
         repository,
@@ -116,18 +126,33 @@ pub fn inspect(cwd: &Path) -> anyhow::Result<Option<BranchSnapshot>> {
     }))
 }
 
-fn worktree_line_counts(cwd: &Path) -> (u64, u64) {
-    let tracked = crate::repo_sync::plain_git()
-        .args(["diff", "--numstat", "HEAD", "--"])
-        .current_dir(cwd)
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map_or((0, 0), |output| numstat_line_counts(&output.stdout));
-    (
-        tracked.0.saturating_add(untracked_line_additions(cwd)),
+fn worktree_line_counts(cwd: &Path, deadline: Instant) -> anyhow::Result<(u64, u64)> {
+    // Background branch labels should never start a project filter or fetch.
+    let mut diff = git(cwd);
+    for setting in repo_status::filter_overrides(cwd, deadline)? {
+        diff.arg("-c").arg(setting);
+    }
+    let (exit, stats) = repo_status::output(
+        diff.args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            "HEAD",
+            "--",
+        ]),
+        deadline,
+    )?;
+    // A freshly initialized repository has no HEAD yet.
+    let tracked = if exit.success() {
+        numstat_line_counts(&stats)
+    } else {
+        (0, 0)
+    };
+    Ok((
+        tracked.0.saturating_add(untracked_until(cwd, deadline)),
         tracked.1,
-    )
+    ))
 }
 
 fn numstat_line_counts(output: &[u8]) -> (u64, u64) {
@@ -153,26 +178,36 @@ fn numstat_line_counts(output: &[u8]) -> (u64, u64) {
 /// source that opens when it is clicked. Bounds keep generated trees from
 /// turning a background metadata refresh into unbounded work.
 pub(crate) fn untracked_line_additions(repository: &Path) -> u64 {
-    let Ok(output) = crate::repo_sync::plain_git()
-        .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
-        .current_dir(repository)
-        .output()
-    else {
+    untracked_until(repository, Instant::now() + INSPECT_BUDGET)
+}
+
+fn untracked_until(repository: &Path, deadline: Instant) -> u64 {
+    let Ok((exit, stdout)) = repo_status::output(
+        git(repository).args([
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+            crate::fs_ext::exclude_write_temps(),
+        ]),
+        deadline,
+    ) else {
         return 0;
     };
-    if !output.status.success() {
+    if !exit.success() {
         return 0;
     }
 
     let mut remaining_bytes = MAX_UNTRACKED_TOTAL_BYTES;
     let mut additions = 0_u64;
-    for path in output
-        .stdout
+    for path in stdout
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
         .take(MAX_UNTRACKED_FILES)
     {
-        if remaining_bytes == 0 {
+        if remaining_bytes == 0 || Instant::now() >= deadline {
             break;
         }
         let path = repository.join(path_from_git_bytes(path));
@@ -259,44 +294,45 @@ pub(crate) fn switch(root: &Path, branch: &str, create: bool) -> anyhow::Result<
     if !output.status.success() {
         bail!("Git branch switch failed");
     }
-    inspect(root)?
-        .filter(|snapshot| {
-            root.canonicalize()
-                .is_ok_and(|path| path == snapshot.repository)
-        })
-        .ok_or_else(|| anyhow!("the workspace is no longer a Git repository"))
+    // The mutation succeeded. A timeout or metadata failure during the
+    // optional refresh must not encourage the user to repeat it.
+    let repository = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    if let Ok(Some(snapshot)) = inspect(root)
+        && snapshot.repository == repository
+    {
+        return Ok(snapshot);
+    }
+    Ok(BranchSnapshot {
+        repository,
+        current: Some(branch.to_owned()),
+        detached_head: None,
+        default_branch: None,
+        branches: vec![BranchEntry {
+            name: branch.to_owned(),
+            checked_out_elsewhere: false,
+        }],
+        additions: 0,
+        deletions: 0,
+    })
 }
 
-fn git_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let output = crate::repo_sync::plain_git()
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .context("failed to execute git")?;
-    if !output.status.success() {
-        bail!("{}", command_error(&output));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+fn git_stdout(cwd: &Path, deadline: Instant, args: &[&str]) -> anyhow::Result<String> {
+    optional_stdout(cwd, deadline, args)?.context("failed to read Git metadata")
 }
 
-fn optional_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<Option<String>> {
-    let output = crate::repo_sync::plain_git()
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .context("failed to execute git")?;
-    if output.status.success() {
-        return Ok(Some(
-            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-        ));
+fn optional_stdout(cwd: &Path, deadline: Instant, args: &[&str]) -> anyhow::Result<Option<String>> {
+    let (exit, out) = repo_status::output(git(cwd).args(args), deadline)?;
+    if exit.success() {
+        return Ok(Some(String::from_utf8_lossy(&out).trim().to_owned()));
     }
-    if output.status.code() == Some(1) {
+    if exit.code() == Some(1) {
         return Ok(None);
     }
-    bail!("{}", command_error(&output))
+    bail!("git {} exited with {exit}", args[0])
 }
 
-fn command_error(output: &Output) -> String {
+#[cfg(test)]
+fn command_error(output: &std::process::Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if stderr.is_empty() {
         format!("git exited with {}", output.status)
@@ -342,6 +378,35 @@ mod tests {
     }
 
     #[test]
+    fn branch_reads_honor_an_expired_deadline() {
+        assert!(
+            inspect_until(Path::new("."), Instant::now())
+                .unwrap_err()
+                .to_string()
+                .contains("timed out")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_diff_never_invokes_a_configured_clean_filter() {
+        let repo = repository();
+        fs::write(repo.join(".gitattributes"), "README.md filter=fixture\n").unwrap();
+        run_git(
+            &repo,
+            &[
+                "config",
+                "filter.fixture.clean",
+                "touch .git/filter-ran; cat",
+            ],
+        );
+        fs::write(repo.join("README.md"), "a different size\n").unwrap();
+        let _ = inspect(&repo).unwrap().unwrap();
+        assert!(!repo.join(".git/filter-ran").exists());
+        let _ = fs::remove_dir_all(repo);
+    }
+
+    #[test]
     fn discovers_current_and_worktree_owned_branches() {
         let repository = repository();
         let other = repository.with_extension("other-worktree");
@@ -369,6 +434,27 @@ mod tests {
                 .unwrap()
                 .checked_out_elsewhere
         );
+    }
+
+    #[test]
+    fn a_failed_metadata_refresh_cannot_turn_a_successful_switch_into_an_error() {
+        let root = repository();
+        // A valid filter subsection that cannot be represented by -c key=value.
+        run_git(&root, &["config", "filter.a=b.clean", "cat"]);
+        assert!(inspect(&root).is_err());
+        let result = checkout(&root, "feature").unwrap();
+        assert_eq!(result.current.as_deref(), Some("feature"));
+        assert_eq!(result.repository, root.canonicalize().unwrap());
+        assert_eq!(
+            git_stdout(
+                &root,
+                Instant::now() + INSPECT_BUDGET,
+                &["branch", "--show-current"],
+            )
+            .unwrap(),
+            "feature"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

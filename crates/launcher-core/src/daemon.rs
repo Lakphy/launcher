@@ -1,7 +1,7 @@
 //! Provider backend and driver-event wire translation for `launcher-daemon`.
 
 mod authority;
-mod discovery;
+pub(crate) mod discovery;
 mod reducer;
 use crate::persistence::journal::Operation;
 use authority::Authority;
@@ -1086,6 +1086,14 @@ impl LauncherBackend {
                 self.composer_drafts.apply_changes(changes)?;
                 Ok(ResponsePayload::Ack)
             }
+            Command::CompareComposerDraftChanges { changes } => {
+                let targets = self.composer_drafts.compare_changes(changes)?;
+                Ok(if targets.is_empty() {
+                    ResponsePayload::Ack
+                } else {
+                    ResponsePayload::DraftConflicts { targets }
+                })
+            }
             Command::StoreBlob { mime_type, bytes } => {
                 let reference = self
                     .tasks
@@ -1190,7 +1198,7 @@ impl LauncherBackend {
                 },
             }),
             Command::Workspace { operation } => Ok(ResponsePayload::Workspace {
-                result: crate::workspace::execute(operation)?,
+                result: crate::workspace::execute_for_client(operation, Some(&events))?,
             }),
             command @ (Command::OpenTerminal { .. }
             | Command::CreateTerminal { .. }
@@ -1203,6 +1211,7 @@ impl LauncherBackend {
             | Command::CloseTerminal) => self.terminals.handle(
                 session_id,
                 runtime_id,
+                request.request_id.is_nil(),
                 command,
                 events,
                 |cwd, cols, rows, output| self.open_terminal(cwd, cols, rows, output),
@@ -2560,6 +2569,7 @@ fn handle_driver_command(
         | Command::LoadComposerDrafts
         | Command::SaveComposerDrafts { .. }
         | Command::ApplyComposerDraftChanges { .. }
+        | Command::CompareComposerDraftChanges { .. }
         | Command::StoreBlob { .. }
         | Command::ImportAttachment { .. }
         | Command::ImportPathAttachment { .. }

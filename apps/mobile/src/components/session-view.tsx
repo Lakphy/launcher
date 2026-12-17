@@ -433,7 +433,7 @@ export function SessionView({
       <ScreenHeaderBackdrop visible={underHeader} />
       {session && (
         <MobileComposer
-          key={`composer:${session.id}`}
+          key={`composer:${daemon.activeProfile?.id}:${session.id}`}
           session={session}
           onSubmitted={() => listRef.current?.followNextGrowth()}
         />

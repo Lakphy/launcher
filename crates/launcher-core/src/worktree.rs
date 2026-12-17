@@ -4,9 +4,10 @@
 //! worktree beneath `~/.launcher/worktrees`, then every workspace consumer uses
 //! the returned project-relative path for the lifetime of the task.
 
+use crate::command_env::CapturedOutput;
+use crate::repo_sync::{self, Checkout};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::path::Path;
 
 use anyhow::{Context as _, anyhow, bail};
 use uuid::Uuid;
@@ -47,10 +48,10 @@ fn create_in(
 ) -> anyhow::Result<CreatedWorktree> {
     let project_path = fs::canonicalize(project_path)
         .with_context(|| format!("could not open project {}", project_path.display()))?;
-    let repository = git_stdout(&project_path, &["rev-parse", "--show-toplevel"])
-        .context("new worktrees require a Git repository")?;
-    let repository = fs::canonicalize(PathBuf::from(repository.trim()))
-        .context("could not resolve the Git repository root")?;
+    let repository =
+        repo_sync::root(&project_path).context("new worktrees require a Git repository")?;
+    let checkout = Checkout::open(&repository)?;
+    let _guard = checkout.begin_write()?;
     let project_relative = project_path
         .strip_prefix(&repository)
         .context("the project is outside its Git repository root")?
@@ -60,9 +61,9 @@ fn create_in(
         .filter(|branch| !branch.is_empty())
         .map(str::to_owned)
         .map(Ok)
-        .unwrap_or_else(|| default_base_ref(&repository))?;
+        .unwrap_or_else(|| default_base_ref(&checkout))?;
     git_stdout(
-        &repository,
+        &checkout,
         &["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")],
     )
     .with_context(|| format!("base branch `{base_ref}` is unavailable"))?;
@@ -75,26 +76,34 @@ fn create_in(
     })?;
 
     let slug = worktree_slug(prompt);
-    for index in 0..MAX_CANDIDATES {
-        let name = candidate_name(&slug, index);
+    // The UUID fallback gives the final attempt a name independent of
+    // collisions. All probes and the actual write share the same deadline.
+    for index in 0..=MAX_CANDIDATES {
+        let name = if index == MAX_CANDIDATES {
+            format!("{slug}-{}", &session_id.simple().to_string()[..8])
+        } else {
+            candidate_name(&slug, index)
+        };
         let branch = format!("launcher/{name}");
         let path = project_worktrees.join(&name);
-        if path.exists() || local_branch_exists(&repository, &branch)? {
+        if path.exists() || local_branch_exists(&checkout, &branch)? {
             continue;
         }
 
-        let output = crate::repo_sync::plain_git()
-            .args(["worktree", "add", "-b"])
-            .arg(&branch)
-            .arg(&path)
-            .arg(&base_ref)
-            .current_dir(&repository)
-            .output()
+        let output = checkout
+            .capture(
+                checkout
+                    .command()
+                    .args(["worktree", "add", "-b"])
+                    .arg(&branch)
+                    .arg(&path)
+                    .arg(&base_ref),
+                None,
+            )
             .context("failed to execute git worktree add")?;
         if !output.status.success() {
             bail!("{}", command_error(&output));
         }
-
         let project_path = path.join(&project_relative);
         if !project_path.is_dir() {
             bail!(
@@ -107,37 +116,14 @@ fn create_in(
             branch,
         });
     }
-
-    // A UUID fallback makes the final attempt independent of human-readable
-    // name collisions while keeping the common path and branch pleasant.
-    let fallback = format!("{slug}-{}", &session_id.simple().to_string()[..8]);
-    let branch = format!("launcher/{fallback}");
-    let path = project_worktrees.join(&fallback);
-    if path.exists() || local_branch_exists(&repository, &branch)? {
-        bail!("could not allocate a unique Git worktree name");
-    }
-    let output = crate::repo_sync::plain_git()
-        .args(["worktree", "add", "-b"])
-        .arg(&branch)
-        .arg(&path)
-        .arg(&base_ref)
-        .current_dir(&repository)
-        .output()
-        .context("failed to execute git worktree add")?;
-    if !output.status.success() {
-        bail!("{}", command_error(&output));
-    }
-    Ok(CreatedWorktree {
-        path: path.join(project_relative),
-        branch,
-    })
+    bail!("could not allocate a unique Git worktree name")
 }
 
 /// Prefer the local branch named by `origin/HEAD`, so a worktree starts from
 /// the default branch without fetching or mutating the user's ordinary
 /// checkout. Repositories without that metadata fall back to their current
 /// branch, then detached `HEAD`.
-fn default_base_ref(repository: &Path) -> anyhow::Result<String> {
+fn default_base_ref(repository: &Checkout<'_>) -> anyhow::Result<String> {
     if let Some(remote_default) = git_optional_stdout(
         repository,
         &[
@@ -163,13 +149,13 @@ fn default_base_ref(repository: &Path) -> anyhow::Result<String> {
     Ok("HEAD".to_owned())
 }
 
-fn local_branch_exists(repository: &Path, branch: &str) -> anyhow::Result<bool> {
-    let output = crate::repo_sync::plain_git()
-        .args(["show-ref", "--verify", "--quiet"])
-        .arg(format!("refs/heads/{branch}"))
-        .current_dir(repository)
-        .output()
-        .context("failed to inspect Git branches")?;
+fn local_branch_exists(repository: &Checkout<'_>, branch: &str) -> anyhow::Result<bool> {
+    let output = repository.run(&[
+        "show-ref",
+        "--verify",
+        "--quiet",
+        &format!("refs/heads/{branch}"),
+    ])?;
     match output.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -177,24 +163,16 @@ fn local_branch_exists(repository: &Path, branch: &str) -> anyhow::Result<bool> 
     }
 }
 
-fn git_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let output = crate::repo_sync::plain_git()
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .context("failed to execute git")?;
+fn git_stdout(checkout: &Checkout<'_>, args: &[&str]) -> anyhow::Result<String> {
+    let output = checkout.run(args)?;
     if !output.status.success() {
         bail!("{}", command_error(&output));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn git_optional_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<Option<String>> {
-    let output = crate::repo_sync::plain_git()
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .context("failed to execute git")?;
+fn git_optional_stdout(checkout: &Checkout<'_>, args: &[&str]) -> anyhow::Result<Option<String>> {
+    let output = checkout.run(args)?;
     if output.status.success() {
         return Ok(Some(
             String::from_utf8_lossy(&output.stdout).trim().to_owned(),
@@ -206,7 +184,7 @@ fn git_optional_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<Option<Strin
     bail!("{}", command_error(&output))
 }
 
-fn command_error(output: &Output) -> String {
+fn command_error(output: &CapturedOutput) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if stderr.is_empty() {
         format!("git exited with {}", output.status)
@@ -249,7 +227,11 @@ mod tests {
             .current_dir(cwd)
             .output()
             .unwrap();
-        assert!(output.status.success(), "{}", command_error(&output));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

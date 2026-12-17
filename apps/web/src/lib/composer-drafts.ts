@@ -5,27 +5,76 @@ import type {
   ComposerDraftTarget,
   MessageAttachment,
 } from '@launcher/client'
+import type { QueryClient } from '@tanstack/react-query'
+export { ComposerDraftWriter } from '@launcher/client'
 
 export class MissingRollbackNotice extends Error {}
 
 export type DraftInput = { text: string; attachments: MessageAttachment[] }
+export type DeferredDraftEdit =
+  | { type: 'appendAttachments' }
+  | { type: 'restore'; pausedSessionId?: string }
 
-/** The first optimistic turn briefly moves edits from a project's blank
- * draft to a session key. Restore both slots in chronological order. */
-export function restorePausedDraft(
-  latest: Record<string, DraftInput>,
+/** An upload or failed send can finish after more typing, navigation or
+ * even a save. Resolve the original key against the latest local edit or,
+ * after an acknowledgement, its current query cache entry. */
+export function mergeDeferredDraft(
+  local: Record<string, DraftInput>,
+  cached: ComposerDrafts,
   target: ComposerDraftTarget,
-  sessionId: string,
-  submitted: DraftInput,
+  draft: DraftInput,
+  edit: DeferredDraftEdit,
 ): DraftInput {
-  const pending = target.type === 'newSession'
-    ? latest[composerDraftId({ type: 'session', sessionId })]
-    : undefined
-  const drafts = [submitted, pending, latest[composerDraftId(target)]]
-  return {
-    text: drafts.map((draft) => draft?.text).filter(Boolean).join('\n\n'),
-    attachments: drafts.flatMap((draft) => draft?.attachments ?? []),
+  const current = (key: ComposerDraftTarget): DraftInput => {
+    const saved = local[composerDraftId(key)] ?? composerDraftFor(cached, key)
+    return { text: saved.text ?? '', attachments: saved.attachments ?? [] }
   }
+  const latest = current(target)
+  if (edit.type === 'appendAttachments') {
+    return { text: latest.text, attachments: [...latest.attachments, ...draft.attachments] }
+  }
+  // The first optimistic turn temporarily moves typing from a project's
+  // blank draft to a session. Restore both slots in chronological order.
+  const pending = edit.pausedSessionId && target.type === 'newSession'
+    ? current({ type: 'session', sessionId: edit.pausedSessionId })
+    : undefined
+  const parts = [draft, pending, latest]
+  return {
+    text: parts.map((part) => part?.text).filter(Boolean).join('\n\n'),
+    attachments: parts.flatMap((part) => part?.attachments ?? []),
+  }
+}
+
+/** Prevent a read started before the ACK from republishing the previous
+ * draft once the editor's local override is removed. Refresh interrupted
+ * reads so updates to unrelated keys are still observed. */
+export async function publishSavedDraft(
+  cache: QueryClient,
+  queryKey: readonly string[],
+  target: ComposerDraftTarget,
+  draft: DraftInput,
+) {
+  const filter = { queryKey, exact: true }
+  const fetching = cache.isFetching(filter) > 0
+  if (fetching) await cache.cancelQueries(filter)
+  const incomplete = cache.getQueryData(queryKey) === undefined
+  cache.setQueryData<ComposerDrafts>(queryKey, (current) => {
+    const next = structuredClone(current ?? {})
+    setComposerDraft(next, target, draft)
+    return next
+  })
+  if (fetching || incomplete) void cache.invalidateQueries(filter)
+}
+
+export function releaseSavedDraft(
+  local: Record<string, DraftInput>,
+  key: string,
+  saved: DraftInput,
+): Record<string, DraftInput> {
+  if (local[key] !== saved) return local
+  const remaining = { ...local }
+  delete remaining[key]
+  return remaining
 }
 
 export function composerDraftId(target: ComposerDraftTarget): string {
@@ -35,18 +84,18 @@ export function composerDraftId(target: ComposerDraftTarget): string {
 }
 
 // A slow clear may still be in flight when the original text is restored.
-// Compare against the cache after that write, or deduplication can drop the
-// restore and the clear can become the final persisted state.
+// Settle the queue after failures, but let the caller report the error.
 export function queueDraftWrite(
   writes: Map<string, Promise<void>>,
   key: string,
   save: () => Promise<void>,
 ) {
   const previous = writes.get(key) ?? Promise.resolve()
-  const write = previous.then(save).catch(() => {})
-  writes.set(key, write)
-  return write.then(() => {
-    if (writes.get(key) === write) writes.delete(key)
+  const write = previous.then(save)
+  const settled = write.catch(() => {})
+  writes.set(key, settled)
+  return write.finally(() => {
+    if (writes.get(key) === settled) writes.delete(key)
   })
 }
 

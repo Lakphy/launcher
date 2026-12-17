@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-enum Key {
+pub(crate) enum Key {
     Branches(PathBuf),
     Repositories(PathBuf),
     Files(PathBuf, usize),
@@ -18,7 +18,7 @@ enum Key {
 }
 
 impl Key {
-    fn for_command(command: &Command) -> Option<Self> {
+    pub(crate) fn for_command(command: &Command) -> Option<Self> {
         match command {
             Command::ProbeProvider {
                 provider,
@@ -58,6 +58,16 @@ impl Key {
     }
 }
 
+pub(crate) fn invalidates(command: &Command) -> bool {
+    match command {
+        Command::Workspace { operation } => operation.is_mutation(),
+        Command::UpdateProviderClient { .. }
+        | Command::RefreshProviderModels { .. }
+        | Command::RewindSessionToMessage { .. } => true,
+        _ => false,
+    }
+}
+
 struct Scan {
     id: Uuid,
     result: OnceLock<Result<ResponsePayload, String>>,
@@ -75,24 +85,7 @@ impl Discovery {
         execute: impl FnOnce(Request) -> anyhow::Result<ResponsePayload>,
     ) -> anyhow::Result<ResponsePayload> {
         let Some(key) = Key::for_command(&request.command) else {
-            let invalidates = matches!(
-                request.command,
-                Command::Workspace {
-                    operation: WorkspaceOperation::CheckoutBranch { .. }
-                        | WorkspaceOperation::WriteTextFile { .. }
-                        | WorkspaceOperation::Commit { .. }
-                        | WorkspaceOperation::Push { .. }
-                        | WorkspaceOperation::SetReviewFileStaged { .. }
-                        | WorkspaceOperation::ReviewCommit { .. }
-                        | WorkspaceOperation::ReviewPush { .. }
-                        | WorkspaceOperation::Fetch { .. }
-                        | WorkspaceOperation::Pull { .. }
-                        | WorkspaceOperation::RestoreRef { .. }
-                        | WorkspaceOperation::CreateWorktree { .. }
-                } | Command::UpdateProviderClient { .. }
-                    | Command::RefreshProviderModels { .. }
-                    | Command::RewindSessionToMessage { .. }
-            );
+            let invalidates = invalidates(&request.command);
             let result = execute(request);
             if invalidates {
                 // An older scan may finish later. Existing subscribers retain

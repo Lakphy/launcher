@@ -6,7 +6,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -47,14 +47,39 @@ unsafe extern "C" {
 pub(super) enum GhosttyEvent {
     Ready { cols: u16, rows: u16 },
     Resize { cols: u16, rows: u16 },
-    Input(Vec<u8>),
+    Input(Vec<u8>, usize),
     Title(String),
     Focus(bool),
     Error(String),
     OpenUrl(String),
 }
 
+/// Even generations accept input. Pausing retires every outstanding byte,
+/// including callbacks that are still waiting on the GPUI event queue.
+#[derive(Default)]
+pub(super) struct InputGate(AtomicUsize);
+
+impl InputGate {
+    pub(super) fn generation(&self) -> Option<usize> {
+        let value = self.0.load(Ordering::Acquire);
+        (value & 1 == 0).then_some(value)
+    }
+
+    pub(super) fn pause(&self) {
+        self.0.fetch_or(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn resume(&self) {
+        let _ = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                (value & 1 != 0).then_some(value.wrapping_add(1))
+            });
+    }
+}
+
 struct Callbacks {
+    input_gate: Arc<InputGate>,
     events: UnboundedSender<GhosttyEvent>,
     read_only: AtomicBool,
     replaying: AtomicBool,
@@ -69,7 +94,10 @@ impl Callbacks {
             2 if !self.read_only.load(Ordering::Acquire)
                 && !self.replaying.load(Ordering::Acquire) =>
             {
-                GhosttyEvent::Input(bytes.to_vec())
+                let Some(generation) = self.input_gate.generation() else {
+                    return;
+                };
+                GhosttyEvent::Input(bytes.to_vec(), generation)
             }
             3 => GhosttyEvent::Title(text()),
             4 => GhosttyEvent::Focus(cols != 0),
@@ -133,6 +161,7 @@ impl GhosttyHost {
         };
         let callbacks = Arc::new(Callbacks {
             events,
+            input_gate: Arc::default(),
             read_only: AtomicBool::new(true),
             replaying: AtomicBool::new(false),
         });
@@ -246,6 +275,10 @@ impl GhosttyHost {
             })
     }
 
+    pub(super) fn input_gate(&self) -> &Arc<InputGate> {
+        &self.callbacks.input_gate
+    }
+
     pub(super) fn writer(&self) -> GhosttyWriter {
         // This separately retained handle references *only* the thread-safe
         // InMemoryTerminalSession. It may outlive the native rendering host.
@@ -344,6 +377,7 @@ mod tests {
         let (events, mut receiver) = futures::channel::mpsc::unbounded();
         let state = Callbacks {
             events,
+            input_gate: Arc::default(),
             read_only: AtomicBool::new(true),
             replaying: AtomicBool::new(false),
         };
@@ -353,9 +387,12 @@ mod tests {
         state.send(2, b"ignore", 0, 0);
         state.send(3, "终端".as_bytes(), 0, 0);
         state.replaying.store(false, Ordering::Release);
+        state.input_gate.pause();
+        state.send(2, b"\r", 0, 0);
+        state.input_gate.resume();
         state.send(2, &[0xff, 0], 0, 0);
         assert!(matches!(receiver.try_recv(), Ok(GhosttyEvent::Title(s)) if s == "终端"));
-        assert!(matches!(receiver.try_recv(), Ok(GhosttyEvent::Input(d)) if d == [0xff, 0]));
+        assert!(matches!(receiver.try_recv(), Ok(GhosttyEvent::Input(d, 2)) if d == [0xff, 0]));
         assert!(receiver.try_recv().is_err());
     }
 }

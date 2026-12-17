@@ -7,10 +7,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 use crate::repo_sync::{self, Checkout};
 use anyhow::{Context as _, anyhow, bail, ensure};
+use sha2::{Digest as _, Sha256};
 
 const MAX_HYDRATED_PATCH_BYTES: usize = 32 * 1024 * 1024;
 
@@ -19,18 +21,22 @@ pub use launcher_protocol::workspace::{
 };
 
 pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult> {
-    // Worktree creation and checkpoint restores can race
-    // a commit just like another client staging a file in this checkout.
+    execute_for_client(operation, None)
+}
+
+pub(crate) fn execute_for_client(
+    operation: WorkspaceOperation,
+    client: Option<&crate::server::EventSink>,
+) -> anyhow::Result<WorkspaceResult> {
+    // Worktree creation acquires its own guard alongside its Git deadline.
     let _write = match &operation {
-        WorkspaceOperation::CreateWorktree {
-            project_path: cwd, ..
-        }
-        | WorkspaceOperation::RestoreRef { cwd, .. } => {
+        WorkspaceOperation::RestoreRef { cwd, .. } => {
             Some(Checkout::open(&repo_sync::root(cwd)?)?.begin_write()?)
         }
         _ => None,
     };
     Ok(match operation {
+        WorkspaceOperation::AwaitMutation { .. } => bail!("mutation receipts require a daemon"),
         WorkspaceOperation::ListTree {
             root,
             expanded_paths,
@@ -64,16 +70,39 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
         WorkspaceOperation::ReadTextFile {
             root,
             relative_path,
-        } => WorkspaceResult::TextFile {
-            content: fs::read_to_string(resolve_workspace_path(&root, &relative_path)?)?,
-        },
+        } => {
+            let path = resolve_workspace_path(&root, &relative_path)?;
+            let target = fs::canonicalize(&path)?;
+            let content = read_editor_text(&target)?;
+            let version = file_version(&target, &content);
+            if let Some(client) = client {
+                client.remember_file_version(path, &version);
+            }
+            WorkspaceResult::TextFile {
+                content,
+                version: Some(version),
+            }
+        }
         WorkspaceOperation::WriteTextFile {
             root,
             relative_path,
             content,
+            expected_version,
         } => {
-            fs::write(resolve_workspace_path(&root, &relative_path)?, content)?;
-            WorkspaceResult::Ack
+            let path = resolve_workspace_path(&root, &relative_path)?;
+            let legacy = expected_version.is_none();
+            let expected = expected_version
+                .or_else(|| client?.observed_file_version(&path))
+                .context("No file version available. Reopen the file before saving.")?;
+            let version = save_editor_text(&path, &content, &expected)?;
+            if let Some(client) = client {
+                client.remember_file_version(path, &version);
+            }
+            if legacy {
+                WorkspaceResult::Ack
+            } else {
+                WorkspaceResult::TextFileWritten { version }
+            }
         }
         WorkspaceOperation::ListProjectFiles { root, cap } => WorkspaceResult::ProjectFiles {
             entries: crate::composer_complete::list_project_files(&root, cap),
@@ -322,8 +351,6 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
 }
 
 fn inspect_repositories(cwd: &Path) -> WorkspaceResult {
-    use std::time::{Duration, Instant};
-
     let discovery = crate::repo_discovery::discover_repositories(cwd);
     let mut entries: Vec<_> = discovery
         .roots
@@ -372,6 +399,58 @@ fn resolve_workspace_path(root: &Path, relative: &Path) -> anyhow::Result<PathBu
     Ok(root.join(relative))
 }
 
+const MAX_EDITOR_BYTES: usize = launcher_protocol::MAX_WIRE_MESSAGE_BYTES;
+
+fn read_editor_text(path: &Path) -> std::io::Result<String> {
+    crate::fs_ext::read_file_bounded(path, MAX_EDITOR_BYTES as u64)
+}
+
+fn file_version(target: &Path, content: &str) -> String {
+    // Bind to the resolved target as well: repointing a symlink to a file with
+    // identical text must not authorize overwriting that other file.
+    let mut digest = Sha256::new();
+    digest.update(target.as_os_str().as_encoded_bytes());
+    digest.update([0]);
+    digest.update(content.as_bytes());
+    format!("{:x}", digest.finalize())
+}
+
+fn save_editor_text(path: &Path, content: &str, expected: &str) -> anyhow::Result<String> {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
+    ensure!(content.len() <= MAX_EDITOR_BYTES, "File too large to save");
+    let target = fs::canonicalize(path)?;
+    // Serialize compare-and-replace across connections, including aliases of
+    // one file. Fixed stripes avoid retaining a lock for every file ever seen.
+    static SAVES: [parking_lot::Mutex<()>; 64] = [const { parking_lot::Mutex::new(()) }; 64];
+    let mut hash = DefaultHasher::new();
+    target.hash(&mut hash);
+    let _save = SAVES[hash.finish() as usize % SAVES.len()].lock();
+
+    let current = read_editor_text(&target)?;
+    let version = file_version(&target, content);
+    if current == content {
+        // A retry after losing the save response needs no disk mutation.
+        return Ok(version);
+    }
+    const CONFLICT: &str = "File changed on disk. Copy your edits before reopening the file.";
+    ensure!(file_version(&target, &current) == expected, CONFLICT);
+    // Replacement only needs directory permissions. Respect file permissions
+    // as well, as a direct write would, without truncating the original.
+    ensure!(
+        !fs::metadata(&target)?.permissions().readonly(),
+        "File is read-only"
+    );
+    fs::OpenOptions::new().write(true).open(&target)?;
+    crate::fs_ext::atomic_write_file_checked(&target, content.as_bytes(), false, || {
+        if fs::canonicalize(path)? != target || read_editor_text(&target)? != current {
+            return Err(std::io::Error::other(CONFLICT));
+        }
+        Ok(())
+    })?;
+    Ok(version)
+}
+
 fn list_tree(root: &Path, expanded_paths: &HashSet<PathBuf>) -> Vec<WorkingTreeEntry> {
     fn visit(
         directory: &Path,
@@ -387,7 +466,7 @@ fn list_tree(root: &Path, expanded_paths: &HashSet<PathBuf>) -> Vec<WorkingTreeE
             .filter_map(Result::ok)
             .filter_map(|entry| {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name == ".git" {
+                if name == ".git" || crate::fs_ext::is_write_temp(&name) {
                     return None;
                 }
                 let is_dir = entry.file_type().ok()?.is_dir();
@@ -428,6 +507,9 @@ fn list_directory(directory: &Path) -> anyhow::Result<Vec<WorkingTreeEntry>> {
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
+            if crate::fs_ext::is_write_temp(&name) {
+                return None;
+            }
             let is_dir = fs::metadata(entry.path()).ok()?.is_dir();
             Some(WorkingTreeEntry {
                 relative_path: name.clone(),
@@ -554,10 +636,14 @@ fn set_review_file_staged(root: &Path, relative: &Path, staged: bool) -> anyhow:
     Ok(())
 }
 
-fn changed_names(cwd: &Path, from: &str, to: &str) -> anyhow::Result<Vec<String>> {
-    let output = repo_sync::plain_git()
-        .current_dir(cwd)
-        .args([
+fn changed_names(
+    cwd: &Path,
+    from: &str,
+    to: &str,
+    deadline: Instant,
+) -> anyhow::Result<Vec<String>> {
+    let (status, output) = crate::repo_status::output(
+        crate::repo_status::git(cwd).args([
             "diff",
             "--name-only",
             "-z",
@@ -568,11 +654,11 @@ fn changed_names(cwd: &Path, from: &str, to: &str) -> anyhow::Result<Vec<String>
             to,
             "--",
             ".",
-        ])
-        .output()?;
-    ensure!(output.status.success(), "could not inspect the Git index");
+        ]),
+        deadline,
+    )?;
+    ensure!(status.success(), "could not inspect the Git index");
     Ok(output
-        .stdout
         .split(|&byte| byte == 0)
         .filter(|name| !name.is_empty())
         // A lossy conversion must never target a different file.
@@ -581,21 +667,23 @@ fn changed_names(cwd: &Path, from: &str, to: &str) -> anyhow::Result<Vec<String>
 }
 
 fn collect_review_diff(cwd: &Path, source: ReviewDiffSource) -> anyhow::Result<ReviewDiffData> {
-    ensure_repository(cwd)?;
-    let range = resolve_diff_range(cwd, source)?;
-    let stats = diff_command(cwd, &range, "--numstat").output()?;
-    if !stats.status.success() {
-        bail!("{}", command_error(&stats));
-    }
-    let numstat = diff_text(stats.stdout);
+    // One budget for all Git reads, including both patch attempts and the
+    // private index. A slow checkout cannot renew it at each subprocess.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    ensure_repository(cwd, deadline)?;
+    let range = resolve_diff_range(cwd, source, deadline)?;
+    let (status, stats) =
+        crate::repo_status::output(&mut diff_command(cwd, &range, "--numstat"), deadline)?;
+    ensure!(status.success(), "could not read Git diff summary");
+    let numstat = diff_text(stats);
     let (staged_paths, unstaged_paths) = match &range.index_tree {
         Some(index) => (
-            changed_names(cwd, &range.from, index)?,
-            changed_names(cwd, index, &range.to)?,
+            changed_names(cwd, &range.from, index, deadline)?,
+            changed_names(cwd, index, &range.to, deadline)?,
         ),
         None => (Vec::new(), Vec::new()),
     };
-    let (patch, complete_context) = review_patch(cwd, &range, MAX_HYDRATED_PATCH_BYTES)?;
+    let (patch, complete_context) = review_patch(cwd, &range, MAX_HYDRATED_PATCH_BYTES, deadline)?;
     Ok(ReviewDiffData {
         source,
         numstat,
@@ -606,10 +694,14 @@ fn collect_review_diff(cwd: &Path, source: ReviewDiffSource) -> anyhow::Result<R
     })
 }
 
-fn resolve_diff_range(cwd: &Path, source: ReviewDiffSource) -> anyhow::Result<DiffRange> {
-    let head = match resolve(cwd, "HEAD") {
+fn resolve_diff_range(
+    cwd: &Path,
+    source: ReviewDiffSource,
+    deadline: Instant,
+) -> anyhow::Result<DiffRange> {
+    let head = match resolve(cwd, &["HEAD"], deadline)? {
         Some(head) => head,
-        None => empty_tree(cwd)?,
+        None => empty_tree(cwd, deadline)?,
     };
     Ok(match source {
         ReviewDiffSource::LastTurn {
@@ -626,40 +718,42 @@ fn resolve_diff_range(cwd: &Path, source: ReviewDiffSource) -> anyhow::Result<Di
             let to_ref = crate::checkpoint::checkpoint_ref(session_id, turn_count);
             DiffRange {
                 index_tree: None,
-                from: resolve(cwd, &diff_base_ref)
-                    .or_else(|| resolve(cwd, &start_ref))
-                    .or_else(|| resolve(cwd, &legacy_ref))
+                from: resolve(cwd, &[&diff_base_ref, &start_ref, &legacy_ref], deadline)?
                     .ok_or_else(|| anyhow!("the turn's starting checkpoint is unavailable"))?,
-                to: resolve(cwd, &to_ref)
+                to: resolve(cwd, &[&to_ref], deadline)?
                     .ok_or_else(|| anyhow!("the turn's ending checkpoint is unavailable"))?,
             }
         }
         ReviewDiffSource::Uncommitted | ReviewDiffSource::Unstaged | ReviewDiffSource::Staged => {
-            local_review_range(cwd, source, head)?
+            local_review_range(cwd, source, head, deadline)?
         }
         ReviewDiffSource::Committed => DiffRange {
             index_tree: None,
-            from: branch_base(cwd)?,
+            from: branch_base(cwd, deadline)?,
             to: head,
         },
-        ReviewDiffSource::Branch => local_review_range(cwd, source, branch_base(cwd)?)?,
+        ReviewDiffSource::Branch => {
+            local_review_range(cwd, source, branch_base(cwd, deadline)?, deadline)?
+        }
     })
 }
 
 // New repositories can use either SHA-1 or SHA-256. Compute the empty
 // tree with the repository's object format, without writing a placeholder.
-fn empty_tree(cwd: &Path) -> anyhow::Result<String> {
-    Ok(git(cwd, ["hash-object", "-t", "tree", "--stdin"])?
-        .trim()
-        .to_owned())
+fn empty_tree(cwd: &Path, deadline: Instant) -> anyhow::Result<String> {
+    Ok(
+        git(cwd, ["hash-object", "-t", "tree", "--stdin"], deadline)?
+            .trim()
+            .to_owned(),
+    )
 }
 
-fn branch_base(cwd: &Path) -> anyhow::Result<String> {
-    let Some(snapshot) = crate::git_branch::inspect(cwd)? else {
+fn branch_base(cwd: &Path, deadline: Instant) -> anyhow::Result<String> {
+    let Some(snapshot) = crate::git_branch::inspect_until(cwd, deadline)? else {
         bail!("the workspace is not a Git repository");
     };
-    let Some(head) = resolve(cwd, "HEAD") else {
-        return empty_tree(cwd);
+    let Some(head) = resolve(cwd, &["HEAD"], deadline)? else {
+        return empty_tree(cwd, deadline);
     };
     let current = snapshot.current.as_deref();
     let default_branch = snapshot
@@ -680,7 +774,11 @@ fn branch_base(cwd: &Path) -> anyhow::Result<String> {
     let Some(default_branch) = default_branch else {
         return Ok(head);
     };
-    let output = git(cwd, ["merge-base", "HEAD", default_branch.as_str()])?;
+    let output = git(
+        cwd,
+        ["merge-base", "HEAD", default_branch.as_str()],
+        deadline,
+    )?;
     let base = output.trim();
     Ok(if base.is_empty() {
         head
@@ -696,10 +794,9 @@ fn local_review_range(
     cwd: &Path,
     source: ReviewDiffSource,
     base: String,
+    deadline: Instant,
 ) -> anyhow::Result<DiffRange> {
-    use std::time::{Duration, Instant};
-
-    let directory = git(cwd, ["rev-parse", "--absolute-git-dir"])?;
+    let directory = git(cwd, ["rev-parse", "--absolute-git-dir"], deadline)?;
     let directory = Path::new(directory.strip_suffix('\n').unwrap_or(&directory));
     if !directory.is_absolute() {
         bail!("Git did not return an absolute index directory");
@@ -712,7 +809,6 @@ fn local_review_range(
         }
         // write-tree can revalidate an entry with a racy timestamp and
         // invoke its clean filter, so apply the overrides to every command.
-        let deadline = Instant::now() + Duration::from_secs(30);
         let overrides = crate::repo_status::filter_overrides(cwd, deadline)?;
         let command = || {
             let mut cmd = repo_sync::plain_git();
@@ -732,11 +828,10 @@ fn local_review_range(
             cmd
         };
         let write_tree = || -> anyhow::Result<String> {
-            let output = command().arg("write-tree").output()?;
-            if !output.status.success() {
-                bail!("{}", command_error(&output));
-            }
-            Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+            let (status, output) =
+                crate::repo_status::output(command().arg("write-tree"), deadline)?;
+            ensure!(status.success(), "could not snapshot the Git index");
+            Ok(String::from_utf8(output)?.trim().to_owned())
         };
         if source == ReviewDiffSource::Staged {
             return Ok(DiffRange {
@@ -759,9 +854,12 @@ fn local_review_range(
         };
 
         let paths = repo_sync::add_pathspecs(&mut command(), ".", deadline)?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .context("git command timed out")?;
         let output = crate::command_env::run_capture_with_input(
             command().args(repo_sync::ADD_ARGS),
-            deadline.saturating_duration_since(Instant::now()),
+            remaining,
             Some(paths),
         )?;
         ensure!(
@@ -780,7 +878,7 @@ fn local_review_range(
 }
 
 fn diff_command(cwd: &Path, range: &DiffRange, mode: &str) -> Command {
-    let mut command = repo_sync::plain_git();
+    let mut command = crate::repo_status::git(cwd);
     command
         .args([
             "-c",
@@ -796,8 +894,7 @@ fn diff_command(cwd: &Path, range: &DiffRange, mode: &str) -> Command {
         ])
         .arg(&range.from)
         .arg(&range.to)
-        .args(["--", "."])
-        .current_dir(cwd);
+        .args(["--", "."]);
     command
 }
 
@@ -806,112 +903,78 @@ fn diff_text(bytes: Vec<u8>) -> String {
         .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
-fn review_patch(cwd: &Path, range: &DiffRange, limit: usize) -> anyhow::Result<(String, bool)> {
+fn review_patch(
+    cwd: &Path,
+    range: &DiffRange,
+    limit: usize,
+    deadline: Instant,
+) -> anyhow::Result<(String, bool)> {
     for (mode, full) in [("--unified=2147483647", true), ("--unified=3", false)] {
-        let mut child = diff_command(cwd, range, mode)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("failed to generate Git diff")?;
-        // Drain diagnostics concurrently so a full stderr pipe cannot stall
-        // the producer while we read stdout. Always reap it, even on errors.
-        let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
-        let mut bytes = Vec::new();
-        let (overflow, status, error) = std::thread::scope(|scope| {
-            let errors = scope.spawn(move || {
-                let mut error = Vec::new();
-                let _ = stderr.by_ref().take(64 * 1024).read_to_end(&mut error);
-                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-                error
-            });
-            let overflow = stdout
-                .by_ref()
-                .take(limit as u64)
-                .read_to_end(&mut bytes)
-                .and_then(|_| stdout.read(&mut [0u8; 1]))
-                .map(|n| n != 0);
-            drop(stdout);
-            if !matches!(overflow, Ok(false)) {
-                let _ = child.kill();
-            }
-            (overflow, child.wait(), errors.join().unwrap())
-        });
-        let status = status?;
-        if overflow? {
+        // Closing stdout at the limit can cause SIGPIPE. Only accept that
+        // nonzero exit when the reader actually saw the extra byte. The runner
+        // also enforces the deadline if Git closes its pipes before exiting.
+        let (status, mut bytes) = crate::repo_status::run(
+            &mut diff_command(cwd, range, mode),
+            deadline,
+            move |reader| {
+                let mut bytes = Vec::new();
+                reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+                Ok(bytes)
+            },
+        )?;
+        if bytes.len() > limit {
             if full {
-                // Drop the full-context buffer before starting compact Git.
                 continue;
             }
-            // A generated file may exceed the limit even without context.
-            // Keep complete lines only. The numstat summary remains intact.
+            // Keep complete lines; the numstat summary remains intact.
+            bytes.truncate(limit);
             bytes.truncate(bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1));
-        } else if !status.success() {
-            bail!(
-                "{}",
-                command_error(&Output {
-                    status,
-                    stdout: Vec::new(),
-                    stderr: error
-                })
-            );
+        } else {
+            ensure!(status.success(), "could not generate Git diff");
         }
         return Ok((diff_text(bytes), full));
     }
     unreachable!("the compact diff always returns a result")
 }
 
-fn ensure_repository(cwd: &Path) -> anyhow::Result<()> {
-    let output = repo_sync::plain_git()
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(cwd)
-        .output()
-        .context("failed to inspect Git workspace")?;
-    if output.status.success() && output.stdout.trim_ascii() == b"true" {
-        Ok(())
-    } else {
-        bail!("the workspace is not a Git repository")
+fn ensure_repository(cwd: &Path, deadline: Instant) -> anyhow::Result<()> {
+    let (status, output) = crate::repo_status::output(
+        crate::repo_status::git(cwd).args(["rev-parse", "--is-inside-work-tree"]),
+        deadline,
+    )?;
+    ensure!(
+        status.success() && output.trim_ascii() == b"true",
+        "the workspace is not a Git repository"
+    );
+    Ok(())
+}
+
+fn resolve(cwd: &Path, revisions: &[&str], deadline: Instant) -> anyhow::Result<Option<String>> {
+    for revision in revisions {
+        let (status, output) = crate::repo_status::output(
+            crate::repo_status::git(cwd).args([
+                "rev-parse",
+                "--verify",
+                &format!("{revision}^{{commit}}"),
+            ]),
+            deadline,
+        )?;
+        if status.success() && !output.trim_ascii().is_empty() {
+            return Ok(Some(String::from_utf8(output)?.trim().to_owned()));
+        }
     }
+    Ok(None)
 }
 
-fn resolve(cwd: &Path, revision: &str) -> Option<String> {
-    let output = repo_sync::plain_git()
-        .args(["rev-parse", "--verify", &format!("{revision}^{{commit}}")])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|value| !value.is_empty())
-}
-
-fn git<I, S>(cwd: &Path, args: I) -> anyhow::Result<String>
+fn git<I, S>(cwd: &Path, args: I, deadline: Instant) -> anyhow::Result<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let output = repo_sync::plain_git()
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .context("failed to execute git")?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        bail!("{}", command_error(&output))
-    }
-}
-
-fn command_error(output: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    if stderr.is_empty() {
-        format!("git exited with {}", output.status)
-    } else {
-        stderr
-    }
+    let (status, output) =
+        crate::repo_status::output(crate::repo_status::git(cwd).args(args), deadline)?;
+    ensure!(status.success(), "git exited with {status}");
+    Ok(String::from_utf8(output)?)
 }
 
 #[cfg(test)]
@@ -927,7 +990,11 @@ mod tests {
             .current_dir(cwd)
             .output()
             .unwrap();
-        assert!(output.status.success(), "{}", command_error(&output));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     fn repository() -> PathBuf {
@@ -1140,6 +1207,171 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    fn editor_fixture() -> (PathBuf, String) {
+        let root = std::env::temp_dir().join(format!("launcher-save-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("file"), "original").unwrap();
+        let WorkspaceResult::TextFile {
+            version: Some(version),
+            ..
+        } = execute(WorkspaceOperation::ReadTextFile {
+            root: root.clone(),
+            relative_path: "file".into(),
+        })
+        .unwrap()
+        else {
+            panic!("expected a versioned read")
+        };
+        (root, version)
+    }
+
+    #[test]
+    fn editor_save_rejects_stale_unobserved_or_deleted_files() {
+        let (root, version) = editor_fixture();
+        let path = root.join("file");
+        let save = |content: &str, expected_version| {
+            execute(WorkspaceOperation::WriteTextFile {
+                root: root.clone(),
+                relative_path: "file".into(),
+                content: content.to_owned(),
+                expected_version,
+            })
+        };
+        assert!(save("unchecked", None).is_err());
+        fs::write(&path, "external").unwrap();
+        for text in ["original", "local edit"] {
+            assert!(save(text, Some(version.clone())).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(save("local edit", Some(version)).is_err());
+        assert!(!path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn editor_concurrent_saves_commit_once_and_return_the_next_version() {
+        let (root, version) = editor_fixture();
+        let path = root.join("file");
+        let save = |content: &str| {
+            execute(WorkspaceOperation::WriteTextFile {
+                root: root.clone(),
+                relative_path: "file".into(),
+                content: content.to_owned(),
+                expected_version: Some(version.clone()),
+            })
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| save("a"));
+            let b = scope.spawn(|| save("b"));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a.is_ok(), b.is_ok());
+        let winner = if a.is_ok() { "a" } else { "b" };
+        let WorkspaceResult::TextFileWritten { version: next } = a.or(b).unwrap() else {
+            panic!("expected a versioned save")
+        };
+        assert_eq!(fs::read_to_string(&path).unwrap(), winner);
+        assert!(save(winner).is_ok(), "retry should be idempotent");
+        save_editor_text(&path, "next edit", &next).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "next edit");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn editor_saves_a_long_filename_without_extending_it_for_the_temp_file() {
+        let (root, _) = editor_fixture();
+        let path = root.join("x".repeat(230));
+        fs::write(&path, "original").unwrap();
+        let version = file_version(&path.canonicalize().unwrap(), "original");
+        save_editor_text(&path, "edit", &version).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "edit");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pending_editor_data_is_hidden_from_git_and_lists_but_similar_user_files_are_not() {
+        let root = repository();
+        let src = root.join("src");
+        let user_file = ".launcher-tmp-user-0000000000000000";
+        fs::write(root.join(".gitignore"), "src/.env\n").unwrap();
+        fs::write(src.join(user_file), "user file\n").unwrap();
+        let path = src.join(".env");
+        fs::write(&path, "old").unwrap();
+
+        crate::fs_ext::atomic_write_file_checked(&path, b"pending", false, || {
+            let temp = fs::read_dir(&src)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .find(|name| crate::fs_ext::is_write_temp(name))
+                .unwrap();
+            for entries in [
+                list_tree(&src, &HashSet::new()),
+                list_directory(&src).unwrap(),
+            ] {
+                assert!(!entries.iter().any(|entry| entry.name == temp));
+                assert!(entries.iter().any(|entry| entry.name == user_file));
+                assert!(entries.iter().any(|entry| entry.name == ".env"));
+            }
+            let assert_listing = |listing: &str| {
+                assert!(!listing.contains(&temp));
+                assert!(listing.contains(user_file));
+            };
+            let listing =
+                |args: &[&str]| git(&root, args, Instant::now() + Duration::from_secs(10)).unwrap();
+            let review = collect(&root, ReviewDiffSource::Uncommitted);
+            assert_listing(&review.numstat);
+            let checkpoint = crate::checkpoint::capture_turn(&root, Uuid::new_v4(), 0).unwrap();
+            assert_listing(&listing(&[
+                "ls-tree",
+                "-r",
+                "--name-only",
+                &checkpoint.git_ref,
+            ]));
+            Checkout::open(&root).unwrap().add_changes(".").unwrap();
+            assert_listing(&listing(&["ls-files", "--cached"]));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "pending");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn editor_failed_publication_keeps_original_and_cleans_temp() {
+        let (root, _) = editor_fixture();
+        let path = root.join("file");
+        let result = crate::fs_ext::atomic_write_file_checked(&path, b"edit", false, || {
+            Err(std::io::Error::other("simulated failure before rename"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_preserves_permissions_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let (root, version) = editor_fixture();
+        let path = root.join("file");
+        let alias = root.join("alias");
+        symlink(&path, &alias).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
+        let next = save_editor_text(&alias, "edit", &version).unwrap();
+        assert!(alias.is_symlink());
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o775
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(save_editor_text(&path, "readonly", &next).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "edit");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn file_reader_keeps_the_complete_disk_content() {
         let root = std::env::temp_dir().join(format!("launcher-editor-file-{}", Uuid::new_v4()));
@@ -1147,12 +1379,13 @@ mod tests {
         let content = "line\n".repeat(10_000);
         fs::write(root.join("large.txt"), &content).unwrap();
 
-        let WorkspaceResult::TextFile { content: restored } =
-            execute(WorkspaceOperation::ReadTextFile {
-                root: root.clone(),
-                relative_path: PathBuf::from("large.txt"),
-            })
-            .unwrap()
+        let WorkspaceResult::TextFile {
+            content: restored, ..
+        } = execute(WorkspaceOperation::ReadTextFile {
+            root: root.clone(),
+            relative_path: PathBuf::from("large.txt"),
+        })
+        .unwrap()
         else {
             panic!("unexpected workspace response")
         };
@@ -1166,6 +1399,25 @@ mod tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_metadata_and_patch_do_not_extend_an_expired_deadline() {
+        let cwd = Path::new("missing-workspace");
+        let deadline = Instant::now();
+        let range = DiffRange {
+            from: "HEAD".into(),
+            to: "HEAD".into(),
+            index_tree: None,
+        };
+        for error in [
+            ensure_repository(cwd, deadline).unwrap_err(),
+            resolve(cwd, &["HEAD"], deadline).unwrap_err(),
+            changed_names(cwd, "HEAD", "HEAD", deadline).unwrap_err(),
+            review_patch(cwd, &range, 512, deadline).unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), "git command timed out");
+        }
     }
 
     #[test]
@@ -1184,6 +1436,7 @@ mod tests {
                 index_tree: None,
             },
             512,
+            Instant::now() + Duration::from_secs(10),
         )
         .unwrap();
         assert!(!full && patch.contains("+changed") && patch.len() <= 512);
@@ -1197,6 +1450,7 @@ mod tests {
                 index_tree: None,
             },
             512,
+            Instant::now() + Duration::from_secs(10),
         )
         .unwrap();
         assert!(!full && patch.ends_with('\n') && patch.len() <= 512);
@@ -1386,7 +1640,13 @@ mod tests {
             .is_err()
         );
         assert_eq!(
-            git(&root, ["branch", "--show-current"]).unwrap().trim(),
+            git(
+                &root,
+                ["branch", "--show-current"],
+                Instant::now() + Duration::from_secs(10)
+            )
+            .unwrap()
+            .trim(),
             "main"
         );
         assert!(

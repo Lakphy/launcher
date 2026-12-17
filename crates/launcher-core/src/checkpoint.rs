@@ -249,7 +249,11 @@ fn capture_worktree_commit_from(
         if let Some(timer) = timer.as_deref_mut() {
             timer.stage("prepare_index", None);
         }
-        let add = git_with_index(cwd, &temporary_index, ["add", "-A", "--", "."]);
+        let add = git_with_index(
+            cwd,
+            &temporary_index,
+            ["add", "-A", "--", ".", crate::fs_ext::exclude_write_temps()],
+        );
         if let Some(timer) = timer {
             timer.stage("add_worktree", None);
         }

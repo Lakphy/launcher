@@ -37,6 +37,10 @@ export async function listTerminals(client: LauncherClient, cwd: string): Promis
 // they arrive. Stop this subscription rather than silently skipping output.
 const MAX_PENDING_CHARS = 16 * 1024 * 1024;
 const MAX_PENDING_EVENTS = 8192;
+const MAX_INPUT_CHARS = 4 * Math.ceil(4 * 1024 * 1024 / 3);
+const INPUT_CHUNK_CHARS = 64 * 1024; // Split base64 only between complete quartets.
+const MAX_INPUT_ACTIONS = 512;
+type InputAction = Extract<Command, { type: "writeTerminal" | "resizeTerminal" }>;
 
 /** One display attached to one daemon-owned shell. Socket reconnection
  * preserves the emulator and its cursor. A new display starts at zero. */
@@ -58,6 +62,8 @@ export class TerminalSession {
   private pending = Promise.resolve();
   private pendingChars = 0;
   private pendingEvents = 0;
+  private input: InputAction[] = [];
+  private inputChars = 0;
 
   constructor(
     private readonly target: TerminalTarget,
@@ -92,6 +98,7 @@ export class TerminalSession {
 
   private unlisten() {
     ++this.generation;
+    this.discardInput();
     this.unsubscribe?.();
     this.unsubscribe = undefined;
   }
@@ -233,6 +240,7 @@ export class TerminalSession {
     if (kind === "terminalControl") {
       const gained = !this.status.writable && data.writable === true;
       this.claimIfFree = data.writable === true;
+      if (!this.claimIfFree) this.discardInput();
       this.update({ writable: this.status.phase === "ready" && this.claimIfFree, keepAlive: data.keepAlive === true });
       if (gained) this.syncSize();
       return;
@@ -270,7 +278,45 @@ export class TerminalSession {
   }
 
   write(data: string) {
-    if (data && this.canWrite) this.send({ type: "writeTerminal", data });
+    if (!data || !this.canWrite) return;
+    if (this.inputChars + data.length > MAX_INPUT_CHARS ||
+        this.input.length + Math.ceil(data.length / INPUT_CHUNK_CHARS) > MAX_INPUT_ACTIONS) {
+      this.fail(new Error("Terminal input queue full. Check the command line before continuing."));
+      return;
+    }
+    const idle = !this.input.length;
+    this.inputChars += data.length;
+    for (let i = 0; i < data.length; i += INPUT_CHUNK_CHARS)
+      this.input.push({ type: "writeTerminal", data: data.slice(i, i + INPUT_CHUNK_CHARS) });
+    if (idle) void this.drainInput(this.input);
+  }
+
+  private discardInput() {
+    this.input.length = 0;
+    this.input = [];
+    this.inputChars = 0;
+  }
+
+  // Keep output flowing while waiting for one input ACK. A failed command
+  // may have reached the PTY in part. Never send its queued suffix or Enter
+  // after an error, writer handoff or socket replacement.
+  private async drainInput(queue: InputAction[]) {
+    try {
+      while (queue === this.input && queue.length && this.canWrite) {
+        const action = queue[0]!;
+        if (action.type === "resizeTerminal") {
+          this.send(action);
+        } else {
+          const reply = await this.client.request(action, this.target.terminalId, this.runtimeId);
+          if (queue !== this.input) return;
+          if (reply.type !== "ack") throw new Error("Invalid terminal input acknowledgement");
+          this.inputChars -= action.data.length;
+        }
+        queue.shift();
+      }
+    } catch (error) {
+      if (queue === this.input) this.fail(error);
+    }
   }
 
   resize(cols: number, rows: number) {
@@ -281,7 +327,11 @@ export class TerminalSession {
   }
 
   private syncSize() {
-    if (this.canWrite) this.send({ type: "resizeTerminal", ...this.size });
+    if (!this.canWrite) return;
+    const action = { type: "resizeTerminal" as const, ...this.size };
+    if (!this.input.length) this.send(action);
+    else if (this.input.at(-1)?.type === "resizeTerminal") this.input[this.input.length - 1] = action;
+    else this.input.push(action);
   }
 
   private send(command: Command) {

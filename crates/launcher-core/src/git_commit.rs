@@ -907,6 +907,7 @@ fn worktree_status(checkout: &Checkout<'_>, scope: &str) -> anyhow::Result<Strin
             "--untracked-files=all",
             "--",
             scope,
+            crate::fs_ext::exclude_write_temps(),
         ],
     )?;
     Ok(status

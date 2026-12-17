@@ -50,7 +50,7 @@ import {
 } from '@/hooks/use-daemon-data'
 import { invalidateGitQueries, useGitOperation } from '@/hooks/use-git-operation'
 import { importDaemonPathAttachment, importFiles } from '@/lib/attachments'
-import { MissingRollbackNotice } from '@/lib/composer-drafts'
+import { MissingRollbackNotice, type DeferredDraftEdit } from '@/lib/composer-drafts'
 import {
   checkoutWorkspaceBranch,
   daemonKeys,
@@ -606,7 +606,7 @@ export interface ComposerProps {
   modelPickerOpen: boolean
   usageOpen: boolean
   textareaRef: RefObject<HTMLTextAreaElement | null>
-  onDraftChange: (text: string, attachments: MessageAttachment[], pausedSessionId?: string) => void
+  onDraftChange: (text: string, attachments: MessageAttachment[], edit?: DeferredDraftEdit) => void
   onModelPickerOpenChange: (open: boolean) => void
   onUsageOpenChange: (open: boolean) => void
   onSubmit: (
@@ -837,7 +837,7 @@ export function Composer({
     if (!files.length) return
     try {
       const uploaded = await importFiles(client, files)
-      onDraftChange(draftText, [...draftAttachments, ...uploaded])
+      onDraftChange('', uploaded, { type: 'appendAttachments' })
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : String(cause))
     }
@@ -955,11 +955,10 @@ export function Composer({
         await onSubmit(draftText, attachmentsToSend, providerPromptOverride)
       }
     } catch (cause) {
-      if (cause instanceof MissingRollbackNotice) {
-        onDraftChange(draftText, attachmentsToSend, session.id)
-      } else {
-        onDraftChange(draftText, attachmentsToSend)
-      }
+      onDraftChange(draftText, attachmentsToSend, {
+        type: 'restore',
+        pausedSessionId: cause instanceof MissingRollbackNotice ? session.id : undefined,
+      })
       toast.error(cause instanceof Error ? cause.message : String(cause))
     } finally {
       setSubmitting(false)
@@ -1738,7 +1737,7 @@ export function Composer({
         onSelect={(path) => {
           if (!client) return
           void importDaemonPathAttachment(client, path)
-            .then((att) => onDraftChange(draftText, [...draftAttachments, att]))
+            .then((att) => onDraftChange('', [att], { type: 'appendAttachments' }))
             .catch((cause) =>
               toast.error(cause instanceof Error ? cause.message : String(cause)),
             )

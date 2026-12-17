@@ -55,6 +55,8 @@ mod platform {
     const MIN_ROWS: u16 = 1;
     const SHELL_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
     const CHILD_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+    const INPUT_STALL_TIMEOUT: Duration = Duration::from_secs(4);
+    const INPUT_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 
     pub struct DaemonTerminal {
         writer: Mutex<File>,
@@ -207,23 +209,45 @@ mod platform {
 
         pub fn write(&self, data: Vec<u8>) -> anyhow::Result<()> {
             let mut writer = self.writer.lock();
-            // The master is nonblocking. A long paste can exceed
-            // the kernel queue even with a healthy shell. Continue from the
-            // exact unwritten suffix, with a deadline on a stalled consumer.
-            let mut remaining = data.as_slice();
-            let deadline = Instant::now() + Duration::from_secs(1);
-            while !remaining.is_empty() {
+            // Report the accepted prefix. Retrying the whole paste could
+            // execute commands twice, and even its suffix may be unsafe.
+            let mut written = 0;
+            self.write_input(&mut writer, &data, &mut written)
+                .map_err(|error| {
+                    let message = format!(
+                        "{error} (terminal accepted {written}/{} input bytes)",
+                        data.len()
+                    );
+                    error.context(message)
+                })
+        }
+
+        fn write_input(
+            &self,
+            writer: &mut File,
+            data: &[u8],
+            written: &mut usize,
+        ) -> anyhow::Result<()> {
+            // A slow shell can fill the nonblocking master repeatedly. Reset
+            // the stall timer on progress, but cap total mailbox occupancy.
+            let start = Instant::now();
+            let mut deadline = start + INPUT_STALL_TIMEOUT;
+            while *written < data.len() {
                 if self.stopped.load(Ordering::Acquire) {
                     bail!("terminal is closing");
                 }
-                match writer.write(remaining) {
+                if Instant::now() >= deadline {
+                    bail!("timed out writing terminal input");
+                }
+                match writer.write(&data[*written..]) {
                     Ok(0) => bail!("terminal stopped accepting input"),
-                    Ok(n) => remaining = &remaining[n..],
+                    Ok(n) => {
+                        *written += n;
+                        deadline =
+                            (Instant::now() + INPUT_STALL_TIMEOUT).min(start + INPUT_TOTAL_TIMEOUT);
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        if Instant::now() >= deadline {
-                            bail!("timed out writing terminal input");
-                        }
                         let mut fd = libc::pollfd {
                             fd: writer.as_raw_fd(),
                             events: libc::POLLOUT,

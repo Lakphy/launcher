@@ -472,6 +472,15 @@ fn migration_preserves_each_conflicting_row_and_pins_its_assets() {
 /// Run through real, authenticated client sockets. Wait for all connection
 /// workers to drop the database lease before reopening the same directory.
 fn with_clients(tmp: &Scratch, test: impl FnOnce(DaemonClient, DaemonClient)) {
+    with_daemon(tmp, |address, token| {
+        test(
+            DaemonClient::connect(address, token.clone()).unwrap(),
+            DaemonClient::connect(address, token).unwrap(),
+        )
+    });
+}
+
+fn with_daemon(tmp: &Scratch, test: impl FnOnce(&str, String)) {
     let backend = Arc::new(
         LauncherBackend::new(
             DaemonSettingsStore::open(tmp.0.join("settings.json")).unwrap(),
@@ -499,10 +508,7 @@ fn with_clients(tmp: &Scratch, test: impl FnOnce(DaemonClient, DaemonClient)) {
         .unwrap()
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        test(
-            DaemonClient::connect(&address, token.clone()).unwrap(),
-            DaemonClient::connect(&address, token).unwrap(),
-        );
+        test(&address, token);
     }));
     stop.store(true, Ordering::Release);
     server.join().unwrap();
@@ -517,6 +523,48 @@ fn with_clients(tmp: &Scratch, test: impl FnOnce(DaemonClient, DaemonClient)) {
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
+}
+
+#[test]
+fn rejected_draft_followed_by_revert_cannot_erase_another_clients_accepted_draft() {
+    use launcher_client::{DaemonSupervisor, persistence::ComposerDraftStore as Writer};
+    let tmp = Scratch::new();
+    let key = ComposerDraftKey::Session(Uuid::new_v4());
+    let other = ComposerDraftKey::NewSession(Uuid::new_v4());
+    let draft = |text: &str| ComposerDraft {
+        text: text.to_owned(),
+        ..Default::default()
+    };
+    with_daemon(&tmp, |address, token| {
+        let first = Writer::remote(DaemonSupervisor::connect(address, token.clone()).unwrap());
+        let second = Writer::remote(DaemonSupervisor::connect(address, token).unwrap());
+        let mut a = first.load().unwrap();
+        let mut b = second.load().unwrap();
+        // Block the write even when the test runs as an administrative user.
+        let path = tmp.0.join(COMPOSER_DRAFTS_FILENAME);
+        fs::create_dir(&path).unwrap();
+        a.set(key, draft("unsent"));
+        assert!(first.save(a.clone(), 1).is_err());
+        a.remove(key);
+        first.save(a.clone(), 2).unwrap();
+        assert!(first.saved_through(2));
+        fs::remove_dir(path).unwrap();
+
+        b.set(key, draft("second client"));
+        second.save(b.clone(), 1).unwrap();
+        a.set(other, draft("unrelated"));
+        first.save(a.clone(), 3).unwrap();
+        b.set(other, draft("unrelated"));
+        assert_eq!(second.load().unwrap(), b);
+
+        // Even an explicit subsequent edit to that stale key cannot replace
+        // the second author's text. The independent key still commits.
+        a.set(key, draft("first client"));
+        a.set(other, draft("latest"));
+        assert!(first.save(a, 4).is_err());
+        b.set(other, draft("latest"));
+        assert_eq!(second.load().unwrap(), b);
+    });
 }
 
 #[test]

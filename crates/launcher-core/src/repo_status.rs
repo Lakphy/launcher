@@ -13,7 +13,7 @@ use launcher_protocol::git::RepoStatus;
 
 use crate::command_env;
 
-fn git(root: &Path) -> Command {
+pub(crate) fn git(root: &Path) -> Command {
     let mut command = crate::repo_sync::plain_git();
     command
         .current_dir(root)
@@ -73,6 +73,23 @@ pub(crate) fn run<T: Send + 'static>(
     result
 }
 
+/// Bounded stdout for metadata reads. Do not silently use truncated paths.
+pub(crate) fn output(
+    command: &mut Command,
+    deadline: Instant,
+) -> anyhow::Result<(ExitStatus, Vec<u8>)> {
+    run(command, deadline, |reader| {
+        const LIMIT: u64 = 16 * 1024 * 1024;
+        let mut data = Vec::new();
+        reader.take(LIMIT + 1).read_to_end(&mut data)?;
+        ensure!(
+            data.len() as u64 <= LIMIT,
+            "Git metadata exceeds the read limit"
+        );
+        Ok(data)
+    })
+}
+
 pub(crate) fn filter_overrides(root: &Path, deadline: Instant) -> anyhow::Result<Vec<String>> {
     // A discovered checkout may configure arbitrary filter programs. Ask
     // only for keys, then override the drivers for this invocation alone.
@@ -122,6 +139,9 @@ pub(crate) fn read(root: &Path, deadline: Instant) -> anyhow::Result<RepoStatus>
         // changed gitlinks without running status inside submodules.
         "--ignore-submodules=dirty",
         "-z",
+        "--",
+        ".",
+        crate::fs_ext::exclude_write_temps(),
     ]);
     let (exit, status) = run(&mut command, deadline, parse)?;
     ensure!(exit.success(), "git status failed");

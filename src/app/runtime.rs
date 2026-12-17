@@ -2519,7 +2519,7 @@ impl Launcher {
             {
                 continue;
             }
-            let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
+            let workspace = launcher_client::WorkspaceClient::supervised(&self.daemon);
             cx.spawn(async move |launcher, cx| {
                 let captured = cx
                     .background_executor()
@@ -2779,7 +2779,7 @@ impl Launcher {
             None
         };
         let request = ResponseForkRequest {
-            workspace_client: launcher_client::WorkspaceClient::new(self.daemon.client()),
+            workspace_client: launcher_client::WorkspaceClient::supervised(&self.daemon),
             source,
             source_workspace_path,
             fork_title,
@@ -2872,33 +2872,6 @@ impl Launcher {
             None => self.show_success_toast(tr!("session.forked_from_response")),
         }
         cx.notify();
-    }
-
-    /// Composer Enter clears the field after emitting its event. A response
-    /// fork temporarily owns the source provider, so restore a keyboard
-    /// submission on the next task turn instead of racing it against the fork.
-    pub(super) fn defer_restore_composer_after_fork(
-        &self,
-        session_id: Uuid,
-        prompt: String,
-        cx: &mut Context<Self>,
-    ) {
-        let composer = self.composer.clone();
-        cx.spawn(async move |launcher, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1))
-                .await;
-            let _ = launcher.update(cx, |launcher, cx| {
-                if launcher.state.selected_session == Some(session_id) {
-                    composer.update(cx, |input, cx| {
-                        if input.content(cx).is_empty() {
-                            input.set_content(prompt, cx);
-                        }
-                    });
-                }
-            });
-        })
-        .detach();
     }
 
     pub(super) fn begin_message_edit(
@@ -3197,7 +3170,7 @@ impl Launcher {
             return;
         };
         let request = MessageRewindRequest {
-            workspace_client: launcher_client::WorkspaceClient::new(self.daemon.client()),
+            workspace_client: launcher_client::WorkspaceClient::supervised(&self.daemon),
             session_id,
             provider,
             provider_cursor,
@@ -3726,7 +3699,7 @@ impl Launcher {
             .unwrap_or_else(|| tr!("goal.title"));
         self.promptless_runtime_starts.insert(session_id);
         cx.notify();
-        let workspace_client = launcher_client::WorkspaceClient::new(self.daemon.client());
+        let workspace_client = launcher_client::WorkspaceClient::supervised(&self.daemon);
         cx.spawn(async move |launcher, cx| {
             let prepared = cx
                 .background_executor()
@@ -3997,6 +3970,15 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state.selected_session != Some(session_id) {
+            return;
+        }
+        // Check before removing the message so both drafts remain available.
+        if !self.composer.read(cx).content(cx).is_empty() || !self.composer_attachments.is_empty() {
+            self.show_warning_toast(tr!("composer.finish_draft_before_edit"));
+            cx.notify();
+            return;
+        }
         let Some(message) = self.state.session_mut(session_id).and_then(|session| {
             let index = session
                 .queued_messages
@@ -4142,10 +4124,8 @@ impl Launcher {
             .find(|project| project.id == project_id)
             .cloned()
         else {
-            if selected {
-                self.restore_composer_submission(submission, cx);
-                self.show_toast(tr!("errors.prepare_task_project_not_found"));
-            }
+            self.restore_paused_submission(session_id, submission, cx);
+            self.show_toast(tr!("errors.prepare_task_project_not_found"));
             cx.notify();
             return;
         };
@@ -4227,7 +4207,7 @@ impl Launcher {
         cx.notify();
 
         let preparation_prompt = human_prompt;
-        let workspace_client = launcher_client::WorkspaceClient::new(self.daemon.client());
+        let workspace_client = launcher_client::WorkspaceClient::supervised(&self.daemon);
         cx.spawn(async move |launcher, cx| {
             let prepared = cx
                 .background_executor()
@@ -4305,11 +4285,10 @@ impl Launcher {
                     }
                     self.splice_transcript_rows_after_visibility_change(&previous_kinds);
                 }
+                self.restore_paused_submission(session_id, submission, cx);
                 if notice.is_some() {
-                    self.restore_paused_submission(session_id, submission, cx);
                     self.show_warning_toast(error.to_string());
-                } else if selected {
-                    self.restore_composer_submission(submission, cx);
+                } else {
                     self.show_toast(tr!("errors.create_worktree", error = error));
                 }
                 cx.notify();

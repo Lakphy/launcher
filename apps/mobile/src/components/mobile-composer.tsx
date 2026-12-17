@@ -225,6 +225,8 @@ export function MobileComposer({
   // clear on send. A daemon-loaded value must never be echoed back as an edit.
   const draftSync = useSyncedComposerDraft({
     target: { type: 'session', sessionId: session.id },
+    onError: setLocalError,
+    submitting,
     text: draft,
     attachments,
     onHydrate: (synchronized) => {
@@ -371,7 +373,7 @@ export function MobileComposer({
       onSubmitted?.();
       if (canSteer) await runtime.steerPrompt(session, prompt, submittedAttachments, providerPrompt);
       else await runtime.sendPrompt(session, prompt, submittedAttachments, providerPrompt);
-      draftSync.removeSubmittedDraft();
+      if (!draftSync.removeSubmittedDraft()) return;
       setDraft('');
       setAttachments([]);
       await Haptics.selectionAsync();

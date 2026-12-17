@@ -62,10 +62,11 @@ class FakeSocket implements WebSocketLike {
   }
 }
 
-function fixture() {
+function fixture(requestTimeoutMs?: number) {
   const sockets: FakeSocket[] = [];
   let nextId = 0;
   const client = new LauncherClient({
+    requestTimeoutMs,
     address: "127.0.0.1:4312",
     token: "secret",
     randomUUID: () => `00000000-0000-4000-8000-${String(++nextId).padStart(12, "0")}`,
@@ -599,6 +600,40 @@ describe("LauncherClient connection failures", () => {
     expect(defaultRequestTimeoutMs({ type: "workspace", operation: {
       type: "push", cwd: "/repo",
     } })).toBe(120_000);
+  });
+
+  test("a lost checkout reply queries its receipt without repeating the write", async () => {
+    const { client, sockets } = fixture(15);
+    const connected = client.connect();
+    const socket = sockets[0]!;
+    socket.open();
+    socket.receive({ type: "hello", protocolVersion: PROTOCOL_VERSION, daemonVersion: "test",
+      capabilities: ["workspaceReceipts"] });
+    await connected;
+    const send = socket.send.bind(socket);
+    socket.send = wire => {
+      send(wire);
+      const message = JSON.parse(wire);
+      if (message.command.operation.type === "awaitMutation") {
+        socket.receive({ type: "response", requestId: message.requestId,
+          outcome: { status: "ok", payload: { type: "workspace", result: { type: "ack" } } } });
+      }
+    };
+    await expect(client.request({ type: "workspace", operation: {
+      type: "checkoutBranch", cwd: "/repo", branch: "topic", create: true,
+    } })).resolves.toMatchObject({ type: "workspace" });
+    const sent = socket.sent.slice(1).map(wire => JSON.parse(wire));
+    expect(sent.map(row => row.command.operation.type)).toEqual(["checkoutBranch", "awaitMutation"]);
+    expect(sent[1].command.operation.request_id).toBe(sent[0].requestId);
+  });
+
+  test("a versioned edit cannot overwrite a file on a downgraded host", async () => {
+    const { client, sockets } = fixture();
+    const socket = await connect(client, sockets);
+    await expect(client.request({ type: "workspace", operation: {
+      type: "writeTextFile", root: "/repo", relative_path: "README", content: "test", expected_version: "old",
+    } })).rejects.toThrow("cannot verify the file version");
+    expect(socket.sent).toHaveLength(1);
   });
 
   test("lets a request shorten its own timeout", async () => {
@@ -1308,6 +1343,66 @@ describe("daemon terminal sessions", () => {
     return { client, socket: await reconnect(), reconnect, shell, stop, output,
       emit, attach, ready, state: () => state, block: (promise: Promise<void>) => { wait = promise; } };
   }
+
+  test("bounds a paste, coalesces adjacent resizes and never submits Enter after a failed write", async () => {
+    const { socket, client, shell, attach, ready, state, stop } = await setup();
+    attach();
+    ready(0);
+    await tick();
+    const prefix = "YWFh".repeat(16 * 1024);
+    shell.write(prefix + "eA==");
+    for (let cols = 81; cols <= 150; cols++) shell.resize(cols, 24);
+    shell.write("DQ==");
+    const writes = () => commands(socket).filter(({ command }) => command.type === "writeTerminal");
+    expect(writes().map((item) => item.command.data)).toEqual([prefix]);
+    ack(socket);
+    await tick();
+    expect(writes().map((item) => item.command.data)).toEqual([prefix, "eA=="]);
+    ack(socket);
+    await tick();
+    expect(commands(socket).slice(-2).map((item) => item.command)).toEqual([
+      { type: "resizeTerminal", cols: 150, rows: 24 },
+      { type: "writeTerminal", data: "DQ==" },
+    ]);
+    ack(socket);
+    await tick();
+    shell.write("eA==");
+    shell.write("DQ==");
+    const { requestId } = commands(socket).at(-1);
+    socket.receive({ type: "response", requestId,
+      outcome: { status: "error", error: { message: "partial input" } } });
+    await tick();
+    expect(state()).toMatchObject({ phase: "error", writable: false, error: "partial input" });
+    shell.retry();
+    await tick();
+    expect(commands(socket).at(-1).command.type).toBe("attachTerminal");
+    attach();
+    ready(0);
+    await tick();
+    expect(state().writable).toBe(true);
+    expect(writes()).toHaveLength(4);
+    stop();
+    client.disconnect();
+  });
+
+  test("an oversized paste sends nothing and queued input never crosses reconnect", async () => {
+    const { socket, client, shell, attach, ready, reconnect, state, stop } = await setup();
+    attach();
+    ready(0);
+    await tick();
+    shell.write("eA==");
+    shell.write("DQ==");
+    socket.emitClose();
+    const next = await reconnect();
+    attach();
+    ready(0);
+    await tick();
+    shell.write("YWFh".repeat(2 * 1024 * 1024));
+    expect(state().phase).toBe("error");
+    expect(commands(next).some((item) => item.command.type === "writeTerminal")).toBe(false);
+    stop();
+    client.disconnect();
+  });
 
   test("resumes only written bytes, with no shell restart, chat cursors or replay query replies", async () => {
     const { socket, reconnect, client, shell, output, emit, attach, ready, state, stop } = await setup();

@@ -4,7 +4,7 @@ import { act, createRef, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, test, vi } from 'vitest'
 import { createSession, daemonKeys } from '@/lib/daemon-api'
-import { MissingRollbackNotice } from '@/lib/composer-drafts'
+import { mergeDeferredDraft, MissingRollbackNotice, type DraftInput } from '@/lib/composer-drafts'
 import { RuntimeProvider, useRuntime } from '@/lib/runtime-context'
 import { Composer, type ComposerProps } from './composer'
 
@@ -156,7 +156,43 @@ test('a paused submission requests draft recovery for the original session', asy
     onSubmit: vi.fn().mockRejectedValue(new MissingRollbackNotice('Not sent')),
   })
   onTestFinished(cleanup)
-  expect(props.onDraftChange).toHaveBeenLastCalledWith('edit file', [], props.session.id)
+  expect(props.onDraftChange).toHaveBeenLastCalledWith(
+    'edit file', [], { type: 'restore', pausedSessionId: props.session.id },
+  )
+})
+
+test('an upload and a rejected send preserve input typed while both are pending', async ({ onTestFinished }) => {
+  const target = { type: 'session', sessionId: 'task' } as const
+  let draft: DraftInput = { text: 'submitted', attachments: [] }
+  let reject!: (error: Error) => void
+  const pending = new Promise<void>((_, fail) => { reject = fail })
+  const { host, props, cleanup } = await submitGitCommand({
+    draftText: draft.text,
+    onSubmit: () => pending,
+    onDraftChange(text, attachments, edit) {
+      const next = { text, attachments }
+      draft = edit ? mergeDeferredDraft({ 'session:task': draft }, {}, target, next, edit) : next
+    },
+  })
+  onTestFinished(cleanup)
+  expect(draft.text).toBe('')
+  let finish!: (value: unknown) => void
+  client.request.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+  const input = host.querySelector<HTMLInputElement>('input[type="file"]')!
+  Object.defineProperty(input, 'files', { value: [new File(['readme'], 'README.txt')] })
+  await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })) })
+  await vi.waitFor(() => expect(client.request).toHaveBeenCalledWith(
+    expect.objectContaining({ type: 'importAttachment' }),
+  ))
+  props.onDraftChange('new typing', [])
+  await act(async () => {
+    finish({ type: 'attachmentStored', attachment: { name: 'README.txt', path: '/doc', isDir: false } })
+  })
+  expect(draft.text).toBe('new typing')
+  expect(draft.attachments.map((file) => file.name)).toEqual(['README.txt'])
+  await act(async () => { reject(new Error('send failed')) })
+  expect(draft.text).toBe('submitted\n\nnew typing')
+  expect(draft.attachments.map((file) => file.name)).toEqual(['README.txt'])
 })
 
 test('an unseen missing checkpoint restores a blank task and respects edits before retry', async ({ onTestFinished }) => {

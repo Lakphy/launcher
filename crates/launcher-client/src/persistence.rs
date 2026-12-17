@@ -24,6 +24,7 @@ use launcher_protocol::model::{
     AgentSession, FavoriteModel, Project, ProviderKind, ProviderResumeCursor,
     ProviderSessionHistory, ProviderSessionSummary, RuntimeMode,
 };
+use launcher_protocol::persistence::{ConditionalDraftChange, ExpectedDraft};
 use launcher_protocol::theme::ThemePreference;
 
 pub use launcher_protocol::persistence::{
@@ -119,23 +120,38 @@ struct ComposerDraftSaveState {
     requested: u64,
     writing: bool,
     pending: Option<(Arc<ComposerDrafts>, u64)>,
-    unconfirmed: HashSet<ComposerDraftKey>,
+    unconfirmed: HashMap<ComposerDraftKey, Uuid>,
+    // Only needed to reconcile a missing reply with a legacy daemon.
+    last_attempt: Option<Arc<ComposerDrafts>>,
+    // A conflicting draft is recoverable on the daemon host. Continue
+    // updating its recovery file until the conflict clears.
+    conflicts: HashMap<ComposerDraftKey, Uuid>,
     quit: Option<smol::channel::Sender<io::Result<()>>>,
 }
 
 impl ComposerDraftSaveState {
-    fn changes(&mut self, next: &ComposerDrafts) -> Vec<ComposerDraftChange> {
-        // A lost ACK can mean the daemon wrote the edit. Send that key again
-        // even if the editor has since reverted to our last confirmed value.
-        self.unconfirmed
-            .extend(draft_keys(next).filter(|&key| self.snapshot.get(key) != next.get(key)));
-        self.unconfirmed
-            .extend(draft_keys(&self.snapshot).filter(|&key| next.get(key).is_none()));
+    fn changes(&mut self, next: &ComposerDrafts) -> Vec<(ComposerDraftChange, Uuid)> {
+        // A lost ACK can mean the daemon wrote the edit. Reuse its id even
+        // if the editor has since reverted to our last confirmed value.
+        let changed = draft_keys(next)
+            .filter(|&key| self.snapshot.get(key) != next.get(key))
+            .chain(draft_keys(&self.snapshot).filter(|&key| next.get(key).is_none()));
+        for key in changed {
+            self.unconfirmed.entry(key).or_insert_with(|| {
+                self.conflicts
+                    .get(&key)
+                    .copied()
+                    .unwrap_or_else(Uuid::new_v4)
+            });
+        }
         self.unconfirmed
             .iter()
-            .map(|&key| ComposerDraftChange {
-                target: key.into(),
-                draft: next.get(key).cloned(),
+            .map(|(&key, &id)| {
+                let change = ComposerDraftChange {
+                    target: key.into(),
+                    draft: next.get(key).cloned(),
+                };
+                (change, id)
             })
             .collect()
     }
@@ -210,21 +226,73 @@ impl ComposerDraftStore {
             return Ok(());
         }
         state.writing = true;
+        let mut new_conflict = false;
         loop {
+            let prior = state.unconfirmed.clone();
             let changes = state.changes(&drafts);
+            let baseline = state.snapshot.clone();
+            let last_attempt = state.last_attempt.clone();
+            let recovering = changes
+                .iter()
+                .any(|(change, _)| state.conflicts.contains_key(&change.target.into()));
             drop(state);
-            let result = self.send_changes(changes);
+            let response =
+                self.send_changes(&baseline, changes, last_attempt.as_deref(), recovering);
             state = self.save_state.lock();
-            if result.is_ok() {
-                state.snapshot = drafts;
-                state.acknowledged = generation;
-                state.unconfirmed.clear();
-            }
+            let result = match response {
+                Ok(conflicts) => {
+                    state.last_attempt = None;
+                    // Accepted edits were committed. Conflicting text was
+                    // saved separately on the daemon, so an unrelated edit
+                    // should never retry this stale change.
+                    let attempted = std::mem::take(&mut state.unconfirmed);
+                    // Notify once while continued typing updates the same
+                    // recovery file, instead of replacing the toast per edit.
+                    new_conflict |= conflicts.iter().any(|&target| {
+                        !state
+                            .conflicts
+                            .contains_key(&ComposerDraftKey::from(target))
+                    });
+                    for key in attempted.keys() {
+                        state.conflicts.remove(key);
+                    }
+                    for target in conflicts {
+                        let key = ComposerDraftKey::from(target);
+                        if let Some(&id) = attempted.get(&key)
+                            && drafts.get(key).is_some()
+                        {
+                            state.conflicts.insert(key, id);
+                        }
+                    }
+                    state.snapshot = drafts;
+                    state.acknowledged = generation;
+                    Ok(())
+                }
+                Err(error) => {
+                    if error.is::<crate::client::MissingReply>() {
+                        state.last_attempt = Some(drafts);
+                    } else {
+                        // Definite refusals (including local send errors) did
+                        // not commit. Retain only older ambiguous attempts.
+                        state.unconfirmed = prior;
+                    }
+                    Err(to_io_error(error))
+                }
+            };
             if let Some(next) = state.pending.take() {
                 (drafts, generation) = next;
                 continue;
             }
             state.writing = false;
+            let result = result.and_then(|()| {
+                if new_conflict {
+                    Err(io::Error::other(launcher_protocol::i18n::translate(
+                        "errors.draft_conflict",
+                    )))
+                } else {
+                    Ok(())
+                }
+            });
             if let Some(reply) = state.quit.take() {
                 let _ = reply.try_send(result);
                 return Ok(());
@@ -233,24 +301,79 @@ impl ComposerDraftStore {
         }
     }
 
-    fn send_changes(&self, changes: Vec<ComposerDraftChange>) -> io::Result<()> {
+    fn send_changes(
+        &self,
+        baseline: &ComposerDrafts,
+        mut changes: Vec<(ComposerDraftChange, Uuid)>,
+        last_attempt: Option<&ComposerDrafts>,
+        recovering: bool,
+    ) -> anyhow::Result<Vec<ComposerDraftTarget>> {
         if changes.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        match self
-            .daemon
-            .client()
-            .request(
-                Uuid::nil(),
-                Uuid::nil(),
-                Command::ApplyComposerDraftChanges { changes },
+        let client = self.daemon.client();
+        let guarded = client
+            .daemon_info()
+            .capabilities
+            .iter()
+            .any(|c| c == "conditionalDrafts");
+        let command = if guarded {
+            let mut edits = Vec::with_capacity(changes.len());
+            for (change, write_id) in changes {
+                let key = change.target.into();
+                let expected = baseline
+                    .get(key)
+                    .map(ComposerDraft::version)
+                    .transpose()?
+                    .map(ExpectedDraft::Version);
+                edits.push(ConditionalDraftChange {
+                    change,
+                    expected,
+                    write_id,
+                });
+            }
+            Command::CompareComposerDraftChanges { changes: edits }
+        } else {
+            anyhow::ensure!(
+                !recovering,
+                "Reconnect to a daemon that supports draft recovery"
+            );
+            if let Some(attempted) = last_attempt {
+                // An older daemon cannot check receipts. Refuse to replay a
+                // deletion over a third value after a disconnect. A failed
+                // read isn't an attempt to write this new snapshot.
+                let ResponsePayload::ComposerDrafts { drafts } = client
+                    .request(Uuid::nil(), Uuid::nil(), Command::LoadComposerDrafts)
+                    .map_err(to_io_error)?
+                else {
+                    anyhow::bail!("Invalid draft response");
+                };
+                changes.retain(|(change, _)| {
+                    drafts.get(change.target.into()) != change.draft.as_ref()
+                });
+                for (change, _) in &changes {
+                    let key = change.target.into();
+                    let current = drafts.get(key);
+                    anyhow::ensure!(
+                        current == baseline.get(key) || current == attempted.get(key),
+                        "Draft changed on another client"
+                    );
+                }
+                if changes.is_empty() {
+                    return Ok(Vec::new());
+                }
+            }
+            Command::ApplyComposerDraftChanges {
+                changes: changes.into_iter().map(|(change, _)| change).collect(),
+            }
+        };
+        match client.request(Uuid::nil(), Uuid::nil(), command)? {
+            ResponsePayload::Ack => Ok(Vec::new()),
+            ResponsePayload::DraftConflicts { targets } if guarded => Ok(targets),
+            _ => Err(crate::client::MissingReply(
+                "launcher-daemon returned an invalid composer-drafts save response".into(),
             )
-            .map_err(to_io_error)?
-        {
-            ResponsePayload::Ack => Ok(()),
-            _ => Err(io::Error::other(
-                "launcher-daemon returned an invalid composer-drafts save response",
-            )),
+            .into()),
         }
     }
 
@@ -312,7 +435,7 @@ fn write_draft_recovery(
     let state = state.lock();
     for key in draft_keys(drafts) {
         if let Some(draft) = drafts.get(key)
-            && (state.unconfirmed.contains(&key) || state.snapshot.get(key) != Some(draft))
+            && (state.unconfirmed.contains_key(&key) || state.snapshot.get(key) != Some(draft))
         {
             recovery.set(key, draft.clone());
         }

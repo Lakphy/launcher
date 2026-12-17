@@ -17,7 +17,7 @@ use launcher_protocol::MAX_WIRE_MESSAGE_BYTES;
 use launcher_protocol::model::ProviderKind;
 use launcher_protocol::{
     ClientMessage, Command, DaemonInfo, PROTOCOL_VERSION, ReplayCursor, Request, ResponseOutcome,
-    ResponsePayload, RpcError, SequencedEvent, ServerMessage,
+    ResponsePayload, SequencedEvent, ServerMessage,
 };
 
 use launcher_transport::{Connection, Event};
@@ -40,15 +40,28 @@ const MAX_BUFFERED_EVENTS_PER_RUNTIME: usize = 4096;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 128 * 1024;
 
+/// The request was enqueued, but no trustworthy response was received.
+/// A mutation may already have been committed on the daemon.
+#[derive(Debug)]
+pub(crate) struct MissingReply(pub(crate) String);
+
+impl std::fmt::Display for MissingReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MissingReply {}
+
 // Fragments live and expire with the outstanding request. No cross-connection
 // cache and no allocations for unknown, cancelled or timed-out request IDs.
 enum ReplySink {
-    Request(Sender<Result<ResponsePayload, RpcError>>),
-    Control(smol::channel::Sender<Result<ResponsePayload, RpcError>>),
+    Request(Sender<anyhow::Result<ResponsePayload>>),
+    Control(smol::channel::Sender<anyhow::Result<ResponsePayload>>),
 }
 
 impl ReplySink {
-    fn send(self, result: Result<ResponsePayload, RpcError>) {
+    fn send(self, result: anyhow::Result<ResponsePayload>) {
         match self {
             Self::Request(tx) => {
                 let _ = tx.try_send(result);
@@ -72,10 +85,8 @@ struct PendingResponse {
 fn finish_response(pending: PendingResponse, outcome: Option<ResponseOutcome>) {
     let result = match outcome {
         Some(ResponseOutcome::Ok { payload }) => Ok(payload),
-        Some(ResponseOutcome::Error { error }) => Err(error),
-        None => Err(RpcError {
-            message: "invalid launcher-daemon response chunks".into(),
-        }),
+        Some(ResponseOutcome::Error { error }) => Err(anyhow!(error.message)),
+        None => Err(MissingReply("invalid launcher-daemon response chunks".into()).into()),
     };
     pending.sender.send(result);
 }
@@ -292,11 +303,12 @@ impl DaemonClient {
     pub(crate) fn connect_desktop_child(
         address: std::net::SocketAddr,
         token: String,
+        resume_from: Vec<ReplayCursor>,
     ) -> anyhow::Result<Self> {
         Self::connect_endpoint(
             url::Url::parse(&format!("ws://{address}/v1"))?,
             token,
-            vec![],
+            resume_from,
             true,
             None,
             None,
@@ -719,9 +731,9 @@ impl DaemonClient {
                 client.interrupt_transfer();
                 bail!("launcher-daemon disconnected during attachment transfer");
             }
-            return client.request_on_socket(session_id, runtime_id, command, None);
+            return client.request_on_socket(Uuid::new_v4(), session_id, runtime_id, command, None);
         }
-        self.request_on_socket(session_id, runtime_id, command, None)
+        self.request_on_socket(Uuid::new_v4(), session_id, runtime_id, command, None)
     }
 
     pub fn update_provider_client(
@@ -731,6 +743,7 @@ impl DaemonClient {
         progress: UpdateProgress,
     ) -> anyhow::Result<ResponsePayload> {
         self.request_on_socket(
+            Uuid::new_v4(),
             Uuid::nil(),
             Uuid::nil(),
             Command::UpdateProviderClient {
@@ -748,8 +761,9 @@ impl DaemonClient {
         }
     }
 
-    fn request_on_socket(
+    pub(crate) fn request_on_socket(
         &self,
+        request_id: Uuid,
         session_id: Uuid,
         runtime_id: Uuid,
         command: Command,
@@ -760,7 +774,6 @@ impl DaemonClient {
         }
         let operation = command.operation_name();
         let timeout = request_timeout(&command);
-        let request_id = Uuid::new_v4();
         let (response, response_rx) = bounded(1);
         let mut pending = self.inner.pending.lock();
         if self.is_disconnected() || pending.len() >= 112 {
@@ -788,8 +801,7 @@ impl DaemonClient {
             bail!("launcher-daemon connection is closed");
         }
         match response_rx.recv_timeout(timeout) {
-            Ok(Ok(payload)) => Ok(payload),
-            Ok(Err(error)) => Err(anyhow!(error.message)),
+            Ok(result) => result,
             Err(error) => {
                 self.inner.pending.lock().remove(&request_id);
                 let mut event =
@@ -802,7 +814,7 @@ impl DaemonClient {
                     "disconnected"
                 });
                 event.emit();
-                Err(anyhow!("timed out waiting for launcher-daemon: {error}"))
+                Err(MissingReply(format!("timed out waiting for launcher-daemon: {error}")).into())
             }
         }
     }
@@ -852,7 +864,7 @@ impl DaemonClient {
                     match rx.recv().await {
                         Ok(Ok(ResponsePayload::Ack)) => Ok(()),
                         Ok(Ok(_)) => Err(anyhow!("invalid launcher-daemon acknowledgement")),
-                        Ok(Err(error)) => Err(anyhow!(error.message)),
+                        Ok(Err(error)) => Err(error),
                         Err(_) => Err(anyhow!("launcher-daemon disconnected")),
                     }
                 },
@@ -1135,6 +1147,14 @@ fn run_client(
                     connection.close();
                     break;
                 }
+                // A slow socket can outlive the caller's wait budget. Don't
+                // start a queued operation after its request has expired.
+                if let ClientMessage::Request(request) = &message
+                    && !request.request_id.is_nil()
+                    && !inner.pending.lock().contains_key(&request.request_id)
+                {
+                    continue;
+                }
                 if connection.send_queued(text).is_err() {
                     break;
                 }
@@ -1305,9 +1325,9 @@ fn run_client(
     inner.disconnected.store(true, Ordering::Release);
     let pending = std::mem::take(&mut *inner.pending.lock());
     for (_, response) in pending {
-        response.sender.send(Err(RpcError {
-            message: "launcher-daemon disconnected".into(),
-        }));
+        response.sender.send(Err(
+            MissingReply("launcher-daemon disconnected".into()).into()
+        ));
     }
     // Closing the desktop transport is not evidence that a daemon-owned
     // provider exited. Drop the subscription senders so runtime adapters can
@@ -1817,6 +1837,16 @@ mod tests {
         let first = DaemonClient::connect(&address, "test-token".into()).unwrap();
         let last = first.clone();
         drop(first);
+        // Simulate an RPC whose waiter timed out while it was in the
+        // outgoing queue. Only the following notification may reach the peer.
+        last.outgoing
+            .try_send(ClientMessage::Request(Request {
+                request_id: Uuid::new_v4(),
+                session_id: Uuid::nil(),
+                runtime_id: Uuid::nil(),
+                command: Command::ApplyComposerDraftChanges { changes: vec![] },
+            }))
+            .unwrap();
         last.notify(Uuid::nil(), Uuid::nil(), Command::GetSettings)
             .unwrap();
         drop(last);

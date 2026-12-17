@@ -58,12 +58,12 @@ pub(crate) fn plain_git() -> Command {
 }
 
 pub(crate) fn root(cwd: &Path) -> Result<PathBuf> {
-    let output = plain_git()
-        .current_dir(cwd)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()?;
-    ensure!(output.status.success(), UNAVAILABLE);
-    let path = String::from_utf8(output.stdout)?;
+    let (exit, stdout) = crate::repo_status::output(
+        crate::repo_status::git(cwd).args(["rev-parse", "--show-toplevel"]),
+        Instant::now() + Duration::from_secs(5),
+    )?;
+    ensure!(exit.success(), UNAVAILABLE);
+    let path = String::from_utf8(stdout)?;
     Ok(std::fs::canonicalize(
         path.strip_suffix('\n').unwrap_or(&path),
     )?)
@@ -164,7 +164,11 @@ impl<'a> Checkout<'a> {
         command
     }
 
-    fn capture(&self, command: &mut Command, input: Option<Vec<u8>>) -> Result<CapturedOutput> {
+    pub(crate) fn capture(
+        &self,
+        command: &mut Command,
+        input: Option<Vec<u8>>,
+    ) -> Result<CapturedOutput> {
         let remaining = self
             .deadline
             .checked_duration_since(Instant::now())
@@ -190,6 +194,8 @@ pub(crate) fn add_pathspecs(
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     let mut paths = scope.as_bytes().to_vec();
+    paths.push(0);
+    paths.extend_from_slice(crate::fs_ext::exclude_write_temps().as_bytes());
     paths.push(0);
     let (exit, paths) = crate::repo_status::run(
         command.args([

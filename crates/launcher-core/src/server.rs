@@ -132,13 +132,14 @@ pub struct EventSink {
     hub: Arc<Hub>,
 }
 
-/// Track IDs, never text. Losing an observation only makes a legacy edit
+/// Track IDs and file digests, never text. Losing an observation only makes a legacy edit
 /// more conservative. A background runtime cannot keep a disconnected
 /// subscriber or its observation window alive.
 #[derive(Default)]
 struct QueueObservations {
     sessions: HashMap<Uuid, Vec<Uuid>>,
     ids: usize,
+    files: HashMap<std::path::PathBuf, String>,
 }
 
 impl QueueObservations {
@@ -188,6 +189,24 @@ impl EventSink {
     pub(crate) fn remember_queue(&self, session: Uuid, ids: Vec<Uuid>) {
         if let Some(window) = self.observed.upgrade() {
             window.lock().record(session, ids);
+        }
+    }
+
+    // Pre-version clients can only edit files read on this connection. A
+    // reconnect or eviction must require a fresh read, never a blind write.
+    pub(crate) fn observed_file_version(&self, path: &std::path::Path) -> Option<String> {
+        self.observed
+            .upgrade()
+            .and_then(|window| window.lock().files.get(path).cloned())
+    }
+
+    pub(crate) fn remember_file_version(&self, path: std::path::PathBuf, version: &str) {
+        if let Some(window) = self.observed.upgrade() {
+            let mut window = window.lock();
+            if window.files.len() >= 256 && !window.files.contains_key(&path) {
+                window.files.clear();
+            }
+            window.files.insert(path, version.to_owned());
         }
     }
 
@@ -537,6 +556,7 @@ impl From<&AgentSession> for SessionCatalogEntry {
 
 struct Hub {
     epoch: Uuid,
+    discovery_generation: AtomicUsize,
     state: Mutex<HubState>,
 }
 
@@ -544,6 +564,7 @@ impl Default for Hub {
     fn default() -> Self {
         Self {
             epoch: Uuid::new_v4(),
+            discovery_generation: AtomicUsize::default(),
             state: Mutex::new(HubState::default()),
         }
     }
@@ -1164,6 +1185,9 @@ fn handle_connection(
             capabilities: Some(vec![
                 "daemonInfo".into(),
                 "compactTaskAck".into(),
+                "conditionalDrafts".into(),
+                "workspaceReceipts".into(),
+                "versionedFiles".into(),
                 "pagedResume".into(),
                 "sessionHeads".into(),
                 "resyncRequired".into(),
@@ -1355,7 +1379,9 @@ type ResponseKey = (Uuid, Option<std::mem::Discriminant<Command>>);
 fn response_key(request: &Request) -> ResponseKey {
     (
         request.request_id,
-        transfer_command(&request.command).then(|| std::mem::discriminant(&request.command)),
+        (transfer_command(&request.command)
+            || matches!(&request.command, Command::Workspace { operation } if operation.is_mutation()))
+            .then(|| std::mem::discriminant(&request.command)),
     )
 }
 
@@ -1439,19 +1465,20 @@ fn durable_operation(command: &Command) -> bool {
     )
 }
 
-fn handle_request(
+fn process_request(
     request: Request,
     outgoing: Outbox,
     source_subscriber_id: u64,
     backend: Arc<dyn Backend>,
     hub: Arc<Hub>,
-) -> HandledRequest {
+) -> (HandledRequest, ResponseOutcome) {
     let request_id = request.request_id;
     let key = response_key(&request);
     let notification = request_id.is_nil();
     let session_id = request.session_id;
     let runtime_id = request.runtime_id;
-    let cacheable = !durable_operation(&request.command)
+    let cacheable = crate::daemon::discovery::Key::for_command(&request.command).is_none()
+        && !durable_operation(&request.command)
         && !terminal_command(&request.command)
         && !matches!(
             request.command,
@@ -1481,6 +1508,7 @@ fn handle_request(
         &request.command,
         Command::SaveComposerDrafts { .. }
             | Command::ApplyComposerDraftChanges { .. }
+            | Command::CompareComposerDraftChanges { .. }
             | Command::RemoveSession
     );
     let starts_runtime = matches!(&request.command, Command::Start { .. });
@@ -1542,7 +1570,24 @@ fn handle_request(
         let mut sink = hub.event_sink(session_id, runtime_id);
         sink.subscriber_id = Some(source_subscriber_id);
         sink.observed = Arc::downgrade(&outgoing.observed);
+        let notify_write = notification && matches!(request.command, Command::WriteTerminal { .. });
         let result = backend.handle(request, sink);
+        if notify_write && let Err(error) = &result {
+            // Older clients send input without a reply channel. Report a
+            // rejected or partial write only to its sender. Terminal controls
+            // never participate in chat replay or advance the output cursor.
+            let peer = TerminalPeer {
+                id: source_subscriber_id,
+                epoch: hub.epoch,
+                outgoing: outgoing.clone(),
+            };
+            peer.enqueue(peer.encode(
+                session_id,
+                runtime_id,
+                0,
+                WireDriverEvent::new("terminalError", error.to_string().into()),
+            ));
+        }
         if result.is_err()
             && let Some(previous) = previous_owner
         {
@@ -1680,13 +1725,30 @@ fn handle_request(
         ResponseOutcome::Error { .. } => HandledRequest::Failed,
         ResponseOutcome::Ok { .. } => HandledRequest::Succeeded,
     };
-    if !notification {
-        if executed && cacheable {
-            // Save is a mutation. Cache the exact response negotiated by the
-            // caller, including full echoes for legacy and web clients.
-            hub.cache_response(key, &outcome);
-        }
-        enqueue_response(&outgoing, request_id, outcome);
+    if !notification && executed && cacheable {
+        hub.cache_response(key, &outcome);
+    }
+    (handled, outcome)
+}
+
+#[cfg(test)]
+fn handle_request(
+    request: Request,
+    outgoing: Outbox,
+    source_subscriber_id: u64,
+    backend: Arc<dyn Backend>,
+    hub: Arc<Hub>,
+) -> HandledRequest {
+    let id = request.request_id;
+    let (handled, outcome) = process_request(
+        request,
+        outgoing.clone(),
+        source_subscriber_id,
+        backend,
+        hub,
+    );
+    if !id.is_nil() {
+        enqueue_response(&outgoing, id, outcome);
     }
     handled
 }
@@ -1835,6 +1897,46 @@ mod tests {
     fn test_outbox() -> (Outbox, TestMessages) {
         let (tx, rx) = Outbox::bounded(128);
         (tx, TestMessages(rx))
+    }
+
+    #[test]
+    fn legacy_workspace_saves_require_a_connection_local_observation() {
+        use crate::workspace::{WorkspaceOperation, WorkspaceResult, execute_for_client};
+
+        let root = std::env::temp_dir().join(format!("launcher-legacy-save-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("file");
+        std::fs::write(&path, "original").unwrap();
+        let hub = Arc::new(Hub::default());
+        let (outgoing, _rx) = test_outbox();
+        let mut reader = hub.event_sink(Uuid::nil(), Uuid::nil());
+        reader.observed = Arc::downgrade(&outgoing.observed);
+        execute_for_client(
+            WorkspaceOperation::ReadTextFile {
+                root: root.clone(),
+                relative_path: "file".into(),
+            },
+            Some(&reader),
+        )
+        .unwrap();
+        let save = |client: &EventSink, content: &str| {
+            execute_for_client(
+                WorkspaceOperation::WriteTextFile {
+                    root: root.clone(),
+                    relative_path: "file".into(),
+                    content: content.to_owned(),
+                    expected_version: None,
+                },
+                Some(client),
+            )
+        };
+        assert!(save(&hub.event_sink(Uuid::nil(), Uuid::nil()), "blind").is_err());
+        assert!(matches!(save(&reader, "edit"), Ok(WorkspaceResult::Ack)));
+        assert!(save(&reader, "next").is_ok());
+        std::fs::write(&path, "external").unwrap();
+        assert!(save(&reader, "stale").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     impl TestMessages {
@@ -2768,6 +2870,9 @@ mod tests {
             [
                 "daemonInfo",
                 "compactTaskAck",
+                "conditionalDrafts",
+                "workspaceReceipts",
+                "versionedFiles",
                 "pagedResume",
                 "sessionHeads",
                 "resyncRequired",
@@ -3164,6 +3269,143 @@ mod tests {
             finished.recv_timeout(Duration::from_secs(3)).is_ok(),
             "dropping an idle daemon terminal blocked on its output reader"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_paste_survives_a_slow_reader_without_repeating_bytes() {
+        use crate::terminal::{DaemonTerminal, PtyEvent};
+
+        let (tx, rx) = unbounded();
+        let terminal = DaemonTerminal::open_with_shell(
+            &std::env::temp_dir(),
+            80,
+            24,
+            Box::new(move |event| {
+                if let PtyEvent::Output(bytes) = event {
+                    let _ = tx.send(bytes.to_vec());
+                }
+            }),
+            terminal_test_shell("stty raw -echo; printf ready; sleep 2; exec cat"),
+        )
+        .unwrap();
+        let mut received = Vec::new();
+        while received.len() < 5 {
+            received.extend(rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        }
+        assert_eq!(received, b"ready");
+        let paste: Vec<u8> = (0..=255).cycle().take(64 * 1024).collect();
+        terminal.write(paste.clone()).unwrap();
+        let mut received = Vec::new();
+        while received.len() < paste.len() {
+            received.extend(rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        }
+        assert!(received == paste, "unexpected terminal paste contents");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_shutdown_reaps_during_input_and_reports_failure_only_to_writer() {
+        let root = std::env::temp_dir().join(format!("launcher-terminal-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let backend = Arc::new(
+            LauncherBackend::new(
+                DaemonSettingsStore::open(root.join("settings.json")).unwrap(),
+                StateStore::daemon(root.join("app.db")),
+            )
+            .unwrap()
+            .with_terminal_shell(terminal_test_shell(
+                r#"trap '' HUP
+                   stty raw -echo
+                   printf '%s\n' "$$"
+                   dd bs=1 count=1 >/dev/null 2>&1
+                   printf busy
+                   exec sleep 15"#,
+            )),
+        );
+        let hub = Arc::new(Hub::default());
+        let (outgoing, inbox) = test_outbox();
+        let (id, _) = hub.subscribe(&[], outgoing.clone());
+        let (other, observer) = test_outbox();
+        hub.subscribe(&[], other);
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        let request = |command| Request {
+            request_id: Uuid::nil(),
+            session_id,
+            runtime_id,
+            command,
+        };
+        let mut sink = hub.event_sink(session_id, runtime_id);
+        sink.subscriber_id = Some(id);
+        backend
+            .handle(
+                request(Command::CreateTerminal {
+                    cwd: root.clone(),
+                    cols: 80,
+                    rows: 24,
+                }),
+                sink,
+            )
+            .unwrap();
+        let read_until = |marker: &[u8]| {
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(marker) {
+                let ServerMessage::Event(event) =
+                    inbox.recv_timeout(Duration::from_secs(3)).unwrap()
+                else {
+                    panic!("expected terminal event");
+                };
+                if event.event.kind == "terminalOutput" {
+                    bytes.extend(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(event.event.payload["data"].as_str().unwrap())
+                            .unwrap(),
+                    );
+                }
+            }
+            bytes
+        };
+        let pid: libc::pid_t = String::from_utf8(read_until(b"\n"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let write = request(Command::WriteTerminal {
+            data: vec![b'x'; 64 * 1024],
+        });
+        let worker = backend.clone();
+        let writer = std::thread::spawn(move || process_request(write, outgoing, id, worker, hub));
+        // The child proves the write is underway, then refuses further data
+        // and ignores the normal hangup signal.
+        read_until(b"busy");
+        let started = std::time::Instant::now();
+        backend.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        let (handled, _) = writer.join().unwrap();
+        assert!(matches!(handled, HandledRequest::Failed));
+        let ServerMessage::Event(event) = inbox.recv().unwrap() else {
+            panic!("expected input failure");
+        };
+        assert_eq!(event.event.kind, "terminalError");
+        assert!(
+            event
+                .event
+                .payload
+                .as_str()
+                .unwrap()
+                .contains("/65536 input bytes")
+        );
+        assert!(observer.try_recv().is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -4053,6 +4295,146 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_scans_share_one_worker_and_reply_to_each_subscriber() {
+        let (probe_started, started) = unbounded();
+        let (release, release_probe) = unbounded();
+        let dispatcher = RequestDispatcher::new(
+            Arc::new(BlockingProbeBackend {
+                probe_started,
+                release_probe,
+            }),
+            Arc::new(Hub::default()),
+        )
+        .unwrap();
+        let probe = || Command::ProbeProvider {
+            provider: ProviderKind::Codex,
+            binary_override: None,
+            discover_models: false,
+            probe_version: false,
+        };
+        let dispatch = |command| {
+            let (outgoing, responses) = test_outbox();
+            let request_id = Uuid::new_v4();
+            let request = Request {
+                request_id,
+                session_id: Uuid::nil(),
+                runtime_id: Uuid::nil(),
+                command,
+            };
+            dispatcher.dispatch(request, outgoing, 0, 128).unwrap();
+            move || {
+                assert!(matches!(responses.recv().unwrap(),
+                ServerMessage::Response { request_id: id, outcome: ResponseOutcome::Ok { .. } } if id == request_id))
+            }
+        };
+        let first = dispatch(probe());
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let others = (0..dispatch::BACKGROUND_WORKERS)
+            .map(|_| dispatch(probe()))
+            .collect::<Vec<_>>();
+        // This also uses the background pool. It must finish before the
+        // blocked scan is released, even with more subscribers than workers.
+        dispatch(Command::Workspace {
+            operation: crate::workspace::WorkspaceOperation::ReadTextFile {
+                root: PathBuf::from("test"),
+                relative_path: PathBuf::from("readme"),
+            },
+        })();
+        assert!(started.try_recv().is_err());
+        release.send(()).unwrap();
+        first();
+        for receive in others {
+            receive();
+        }
+        let fresh = dispatch(probe());
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        release.send(()).unwrap();
+        fresh();
+    }
+
+    #[test]
+    fn mutation_receipts_join_inflight_or_completed_writes_without_replaying() {
+        use crate::workspace::{WorkspaceOperation, WorkspaceResult};
+
+        struct HeldCheckout(Sender<()>, Receiver<()>);
+        impl Backend for HeldCheckout {
+            fn handle(&self, request: Request, _: EventSink) -> anyhow::Result<ResponsePayload> {
+                assert!(matches!(
+                    request.command,
+                    Command::Workspace {
+                        operation: WorkspaceOperation::CheckoutBranch { .. }
+                    }
+                ));
+                self.0.send(()).unwrap();
+                self.1.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(ResponsePayload::Workspace {
+                    result: WorkspaceResult::Ack,
+                })
+            }
+        }
+
+        let (entered, started) = unbounded();
+        let (release, wait) = unbounded();
+        let dispatcher =
+            RequestDispatcher::new(Arc::new(HeldCheckout(entered, wait)), Arc::default()).unwrap();
+        let dispatch = |request_id, operation| {
+            let (outgoing, responses) = test_outbox();
+            let request = Request {
+                request_id,
+                session_id: Uuid::nil(),
+                runtime_id: Uuid::nil(),
+                command: Command::Workspace { operation },
+            };
+            dispatcher.dispatch(request, outgoing, 0, 128).unwrap();
+            responses
+        };
+        let id = Uuid::new_v4();
+        let original = dispatch(
+            id,
+            WorkspaceOperation::CheckoutBranch {
+                cwd: "repo".into(),
+                repository: None,
+                branch: "new".into(),
+                create: true,
+            },
+        );
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(original);
+        let lookup = |request_id| {
+            dispatch(
+                Uuid::new_v4(),
+                WorkspaceOperation::AwaitMutation { request_id },
+            )
+        };
+        let follower = lookup(id);
+        assert!(follower.try_recv().is_err());
+        release.send(()).unwrap();
+        let check = |responses: TestMessages| {
+            assert!(matches!(
+                responses.recv().unwrap(),
+                ServerMessage::Response {
+                    outcome: ResponseOutcome::Ok {
+                        payload: ResponsePayload::Workspace {
+                            result: WorkspaceResult::Ack
+                        }
+                    },
+                    ..
+                }
+            ))
+        };
+        check(follower);
+        check(lookup(id));
+        assert!(matches!(
+            lookup(Uuid::new_v4()).recv().unwrap(),
+            ServerMessage::Response {
+                outcome: ResponseOutcome::Error { .. },
+                ..
+            }
+        ));
+        assert!(started.try_recv().is_err());
+    }
+
+    #[test]
     fn saturated_probes_do_not_block_settings_or_session_hydration() {
         let (outgoing, responses) = test_outbox();
         let (probe_started, started) = unbounded();
@@ -4080,7 +4462,7 @@ mod tests {
         };
         let probe = || Command::ProbeProvider {
             provider: ProviderKind::Codex,
-            binary_override: None,
+            binary_override: Some(Uuid::new_v4().to_string()),
             discover_models: false,
             probe_version: false,
         };
@@ -4095,6 +4477,9 @@ mod tests {
             ServerMessage::Response { request_id, outcome: ResponseOutcome::Error { .. } } if request_id == overflow));
         assert!(dispatch(Uuid::nil(), probe(), 8 * 1024 * 1024).is_err());
         for command in [
+            Command::ApplyComposerDraftChanges {
+                changes: Vec::new(),
+            },
             Command::GetSettings,
             Command::CancelProviderUpdate {
                 provider: ProviderKind::Codex,

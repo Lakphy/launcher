@@ -30,6 +30,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use launcher_protocol::persistence::{ConditionalDraftChange, ExpectedDraft};
+
 use crate::blob_store::BlobStore;
 use crate::computer_use::ComputerAppGrant;
 use crate::i18n::AppLanguage;
@@ -47,6 +49,7 @@ pub use launcher_protocol::persistence::{
 const STATE_VERSION: u32 = 5;
 const APP_STATE_VERSION: u32 = 1;
 const COMPOSER_DRAFTS_FILENAME: &str = "composer-drafts.json";
+const DRAFT_RECOVERY_DIR: &str = "draft-recovery";
 /// Uploading a blob and committing the reference are separate operations. A
 /// sweep may reclaim abandoned payloads, but never ones a client could still
 /// be handing off to a draft or task save.
@@ -106,7 +109,33 @@ pub struct RememberedModelTraits {
 #[derive(Clone)]
 pub struct ComposerDraftStore {
     path: PathBuf,
-    latest_write: Arc<Mutex<u64>>,
+    writes: Arc<Mutex<DraftWrites>>,
+}
+
+#[derive(Default)]
+struct DraftWrites {
+    generation: u64,
+    // An ACK can be lost after the rename. Only the same logical write can
+    // correct its result. A daemon restart or eviction safely falls back to
+    // checking the content version, including for deleted keys.
+    receipts: HashMap<ComposerDraftKey, Uuid>,
+}
+
+struct DraftEdit {
+    change: ComposerDraftChange,
+    condition: Option<(Option<ExpectedDraft>, Uuid)>,
+}
+
+fn draft_matches(
+    current: Option<&ComposerDraft>,
+    expected: Option<&ExpectedDraft>,
+) -> io::Result<bool> {
+    Ok(match (current, expected) {
+        (None, None) => true,
+        (Some(draft), Some(ExpectedDraft::Content(value))) => draft == value,
+        (Some(draft), Some(ExpectedDraft::Version(version))) => draft.version()? == *version,
+        _ => false,
+    })
 }
 
 impl ComposerDraftStore {
@@ -114,7 +143,7 @@ impl ComposerDraftStore {
         let directory = state_path.parent().unwrap_or_else(|| Path::new("."));
         Self {
             path: directory.join(COMPOSER_DRAFTS_FILENAME),
-            latest_write: Arc::new(Mutex::new(0)),
+            writes: Arc::default(),
         }
     }
 
@@ -132,50 +161,107 @@ impl ComposerDraftStore {
     /// Write a complete snapshot atomically. Older background jobs become
     /// no-ops if a newer generation reached the store first.
     pub fn save(&self, drafts: ComposerDrafts, generation: u64) -> io::Result<()> {
-        let data = serde_json::to_vec_pretty(&drafts).map_err(to_io_error)?;
-        let mut latest_write = self.latest_write.lock();
-        if generation < *latest_write {
+        let mut writes = self.writes.lock();
+        if generation < writes.generation {
             return Ok(());
         }
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let temporary = self.path.with_extension("json.tmp");
-        fs::write(&temporary, data)?;
-        fs::rename(temporary, &self.path)?;
-        *latest_write = generation;
+        self.publish(&drafts)?;
+        writes.generation = generation;
+        writes.receipts.clear();
         Ok(())
     }
 
-    /// Apply only the drafts a client actually changed. The mutation and
-    /// atomic file replacement share the same lock as legacy snapshot writes,
-    /// so concurrent clients cannot clobber unrelated draft keys.
+    fn publish(&self, drafts: &ComposerDrafts) -> io::Result<()> {
+        let data = serde_json::to_vec_pretty(drafts).map_err(to_io_error)?;
+        crate::fs_ext::atomic_write_file(&self.path, &data, true)
+    }
+
+    /// Legacy writers still invalidate any outstanding correction receipts
+    /// for the keys they touch, even if they wrote an identical value.
     pub fn apply_changes(&self, changes: Vec<ComposerDraftChange>) -> io::Result<()> {
-        if changes.is_empty() {
-            return Ok(());
+        self.update(changes.into_iter().map(|change| DraftEdit {
+            change,
+            condition: None,
+        }))?;
+        Ok(())
+    }
+
+    pub(crate) fn compare_changes(
+        &self,
+        changes: Vec<ConditionalDraftChange>,
+    ) -> io::Result<Vec<ComposerDraftTarget>> {
+        self.update(changes.into_iter().map(|edit| DraftEdit {
+            change: edit.change,
+            condition: Some((edit.expected, edit.write_id)),
+        }))
+    }
+
+    fn update(
+        &self,
+        edits: impl ExactSizeIterator<Item = DraftEdit>,
+    ) -> io::Result<Vec<ComposerDraftTarget>> {
+        if edits.len() == 0 {
+            return Ok(Vec::new());
         }
-        let mut latest_write = self.latest_write.lock();
+        let mut writes = self.writes.lock();
         let mut drafts = self.load()?;
         let mut changed = false;
-        for change in changes {
+        let mut accepted = Vec::new();
+        let mut conflicts = Vec::new();
+        for DraftEdit { change, condition } in edits {
             let key = ComposerDraftKey::from(change.target);
-            changed |= match change.draft {
+            let desired = change.draft.filter(|draft| !draft.is_empty());
+            let current = drafts.get(key);
+            if let Some((expected, write_id)) = &condition
+                && current != desired.as_ref()
+                && writes.receipts.get(&key) != Some(write_id)
+                && !draft_matches(current, expected.as_ref())?
+            {
+                // Preserve the other writer's value in place. Keep the local
+                // author's unsent text on the daemon host, including for remote
+                // clients. Further edits to this conflict replace the same copy.
+                if let Some(draft) = desired {
+                    let mut recovery = ComposerDrafts::default();
+                    recovery.set(key, draft);
+                    let path = self
+                        .path
+                        .with_file_name(DRAFT_RECOVERY_DIR)
+                        .join(format!("conflict-{write_id}.json"));
+                    let data = serde_json::to_vec_pretty(&recovery).map_err(to_io_error)?;
+                    crate::fs_ext::atomic_write_file(&path, &data, true)?;
+                }
+                conflicts.push(change.target);
+                continue;
+            }
+            let edited = match desired {
                 Some(draft) => drafts.set(key, draft),
                 None => drafts.remove(key),
             };
+            changed |= edited;
+            // An idempotent retry can retain its own receipt, but matching
+            // another author's text cannot confer permission to undo it.
+            let receipt = condition
+                .map(|(_, id)| id)
+                .filter(|id| edited || writes.receipts.get(&key) == Some(id));
+            accepted.push((key, receipt));
         }
-        if !changed {
-            return Ok(());
+        if changed {
+            self.publish(&drafts)?;
+            writes.generation = writes.generation.saturating_add(1);
         }
-        let data = serde_json::to_vec_pretty(&drafts).map_err(to_io_error)?;
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+        // Publish receipts only after the atomic rewrite succeeded. Bound
+        // retained tombstones even on a daemon running for months.
+        for (key, id) in accepted {
+            if let Some(id) = id {
+                if writes.receipts.len() >= 4096 {
+                    writes.receipts.clear();
+                }
+                writes.receipts.insert(key, id);
+            } else {
+                writes.receipts.remove(&key);
+            }
         }
-        let temporary = self.path.with_extension("json.tmp");
-        fs::write(&temporary, data)?;
-        fs::rename(temporary, &self.path)?;
-        *latest_write = latest_write.saturating_add(1);
-        Ok(())
+        Ok(conflicts)
     }
 }
 
@@ -687,6 +773,37 @@ fn collect_blob_references(data: &str, references: &mut HashSet<String>) {
 
 fn collect_attachment_references(data: &str, references: &mut HashSet<String>) {
     collect_references(data, crate::attachments::ATTACHMENT_SCHEME, references);
+}
+
+/// A conflict or quit recovery file might be the only remaining owner of an
+/// attachment. Skip reclamation if any of these drafts could not be checked.
+fn collect_draft_references(
+    path: &Path,
+    blobs: &mut HashSet<String>,
+    attachments: &mut HashSet<String>,
+) -> io::Result<()> {
+    let mut collect = |data: &str| {
+        collect_blob_references(data, blobs);
+        collect_attachment_references(data, attachments);
+    };
+    match fs::read_to_string(path) {
+        Ok(drafts) => collect(&drafts),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let entries = match fs::read_dir(path.with_file_name(DRAFT_RECOVERY_DIR)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_file() && entry.path().extension().is_some_and(|ext| ext == "json")
+        {
+            collect(&fs::read_to_string(entry.path())?);
+        }
+    }
+    Ok(())
 }
 
 fn collect_references(data: &str, scheme: &str, references: &mut HashSet<String>) {
@@ -1582,20 +1699,13 @@ impl StateStore {
             let Ok(mut live) = live_blob_references(&connection) else {
                 return;
             };
-            if let Ok(drafts) = fs::read_to_string(drafts_path) {
-                collect_blob_references(&drafts, &mut live);
-            }
-            let _ = blobs.retain_unreferenced_older_than(&live, cutoff);
             let Ok(mut live_attachments) = live_attachment_references(&connection) else {
                 return;
             };
-            if let Ok(drafts) = fs::read_to_string(
-                path.parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join(COMPOSER_DRAFTS_FILENAME),
-            ) {
-                collect_attachment_references(&drafts, &mut live_attachments);
+            if collect_draft_references(&drafts_path, &mut live, &mut live_attachments).is_err() {
+                return;
             }
+            let _ = blobs.retain_unreferenced_older_than(&live, cutoff);
             let _ = crate::attachments::AttachmentStore::new(attachments_root)
                 .retain_unreferenced_older_than(&live_attachments, cutoff);
         }
@@ -2262,6 +2372,151 @@ mod tests {
         );
     }
 
+    fn conditional_draft(
+        key: ComposerDraftKey,
+        baseline: Option<&str>,
+        text: Option<&str>,
+    ) -> ConditionalDraftChange {
+        ConditionalDraftChange {
+            change: ComposerDraftChange {
+                target: key.into(),
+                draft: text.map(text_draft),
+            },
+            expected: baseline
+                .map(|text| ExpectedDraft::Version(text_draft(text).version().unwrap())),
+            write_id: Uuid::new_v4(),
+        }
+    }
+
+    #[test]
+    fn draft_correction_after_lost_ack_cannot_delete_another_clients_write() {
+        let directory = temporary_directory();
+        let store = ComposerDraftStore::for_state_path(&directory.join("app.db"));
+        let key = ComposerDraftKey::Session(Uuid::new_v4());
+        let mut sent = conditional_draft(key, None, Some("sent"));
+        assert!(
+            store
+                .compare_changes(vec![sent.clone()])
+                .unwrap()
+                .is_empty()
+        );
+        // The client reverted before it saw the ACK. Only that write's id
+        // can undo the edit while comparing against the original baseline.
+        sent.change.draft = None;
+        assert!(
+            store
+                .compare_changes(vec![sent.clone()])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.load().unwrap().get(key).is_none());
+
+        // A legacy client can commit on this key too. Its write invalidates
+        // the correction receipt even though it has no write id of its own.
+        store
+            .apply_changes(vec![ComposerDraftChange {
+                target: key.into(),
+                draft: Some(text_draft("other")),
+            }])
+            .unwrap();
+        let other = ComposerDraftKey::NewSession(Uuid::new_v4());
+        let unrelated = conditional_draft(other, None, Some("unrelated"));
+        let conflicts = store.compare_changes(vec![sent, unrelated]).unwrap();
+        assert_eq!(conflicts, vec![key.into()]);
+        let saved = store.load().unwrap();
+        assert_eq!(saved.get(key), Some(&text_draft("other")));
+        assert_eq!(saved.get(other), Some(&text_draft("unrelated")));
+        let mut same = conditional_draft(key, None, Some("other"));
+        assert!(
+            store
+                .compare_changes(vec![same.clone()])
+                .unwrap()
+                .is_empty()
+        );
+        same.change.draft = None;
+        assert_eq!(store.compare_changes(vec![same]).unwrap(), vec![key.into()]);
+        assert_eq!(store.load().unwrap(), saved);
+        assert!(!directory.join("draft-recovery").exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn stale_draft_edit_preserves_the_newer_value_and_recovers_only_conflicting_text() {
+        let directory = temporary_directory();
+        let store = ComposerDraftStore::for_state_path(&directory.join("app.db"));
+        let key = ComposerDraftKey::NewSession(Uuid::new_v4());
+        let other = ComposerDraftKey::Session(Uuid::new_v4());
+        store
+            .compare_changes(vec![conditional_draft(key, None, Some("original"))])
+            .unwrap();
+        // Browser clients can send the exact observed value instead of
+        // matching Rust's JSON serialization to compute a digest.
+        let mut fresh = conditional_draft(key, None, Some("fresh"));
+        fresh.expected = Some(ExpectedDraft::Content(text_draft("original")));
+        assert!(store.compare_changes(vec![fresh]).unwrap().is_empty());
+        let mut stale = conditional_draft(key, None, Some("local"));
+        stale.expected = Some(ExpectedDraft::Content(text_draft("original")));
+        let unrelated = conditional_draft(other, None, Some("other"));
+        assert_eq!(
+            store
+                .compare_changes(vec![stale.clone(), unrelated])
+                .unwrap(),
+            vec![key.into()],
+        );
+        let saved = store.load().unwrap();
+        assert_eq!(saved.get(key), Some(&text_draft("fresh")));
+        assert_eq!(saved.get(other), Some(&text_draft("other")));
+        let recovery = directory.join("draft-recovery");
+        let file = recovery.join(format!("conflict-{}.json", stale.write_id));
+        let recovered =
+            || serde_json::from_slice::<ComposerDrafts>(&fs::read(&file).unwrap()).unwrap();
+        let mut expected = ComposerDrafts::default();
+        expected.set(key, text_draft("local"));
+        assert_eq!(recovered(), expected);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o077, 0);
+        }
+        stale.change.draft = Some(text_draft("edited locally"));
+        assert_eq!(
+            store.compare_changes(vec![stale]).unwrap(),
+            vec![key.into()]
+        );
+        expected.set(key, text_draft("edited locally"));
+        assert_eq!(recovered(), expected);
+        assert_eq!(fs::read_dir(recovery).unwrap().count(), 1);
+        assert_eq!(store.load().unwrap(), saved);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn lost_ack_for_a_draft_delete_cannot_restore_it_over_an_intervening_edit() {
+        let directory = temporary_directory();
+        let store = ComposerDraftStore::for_state_path(&directory.join("app.db"));
+        let key = ComposerDraftKey::Session(Uuid::new_v4());
+        let mut deletion = conditional_draft(key, Some("original"), None);
+        store
+            .compare_changes(vec![conditional_draft(key, None, Some("original"))])
+            .unwrap();
+        assert!(
+            store
+                .compare_changes(vec![deletion.clone()])
+                .unwrap()
+                .is_empty()
+        );
+        store
+            .compare_changes(vec![conditional_draft(key, None, Some("other"))])
+            .unwrap();
+        deletion.change.draft = Some(text_draft("local"));
+        assert_eq!(
+            store.compare_changes(vec![deletion]).unwrap(),
+            vec![key.into()]
+        );
+        assert_eq!(store.load().unwrap().get(key), Some(&text_draft("other")));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn empty_and_older_composer_drafts_cannot_resurface() {
         let directory = temporary_directory();
@@ -2683,9 +2938,25 @@ mod tests {
             .save(drafts, 1)
             .unwrap();
 
+        // Age out the grace period, so a missing reference would delete it.
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - 2 * ASSET_SWEEP_GRACE_PERIOD)
+            .unwrap();
         store.blob_sweep()();
+        assert_eq!(fs::read(&path).unwrap(), payload);
 
-        assert_eq!(fs::read(path).unwrap(), payload);
+        let recovery = directory.join(DRAFT_RECOVERY_DIR);
+        fs::create_dir(&recovery).unwrap();
+        let backup = recovery.join("conflict-test.json");
+        fs::rename(directory.join(COMPOSER_DRAFTS_FILENAME), &backup).unwrap();
+        store.blob_sweep()();
+        assert_eq!(fs::read(&path).unwrap(), payload);
+        fs::remove_file(backup).unwrap();
+        store.blob_sweep()();
+        assert!(!path.exists());
         fs::remove_dir_all(directory).ok();
     }
 

@@ -3,7 +3,11 @@ import type { AgentInvocation } from "./AgentInvocation";
 import type { ProviderKind } from "./ProviderKind";
 import type { ReviewDiffSource } from "./ReviewDiffSource";
 
-export type WorkspaceOperation = { "type": "listTree", root: string, expanded_paths: string[], } | { "type": "browseDirectory", path: string | null, } | { "type": "readTextFile", root: string, relative_path: string, } | { "type": "writeTextFile", root: string, relative_path: string, content: string, } | { "type": "listProjectFiles", root: string, cap: number, } | { "type": "discoverSlashCommands", provider: ProviderKind, project_root: string, binary_override?: string | null, } | { "type": "createProjectlessWorkspace", prompt: string | null, } | { "type": "migrateProjectlessWorkspace", path: string, } | { "type": "inspectBranches", cwd: string,
+export type WorkspaceOperation = { "type": "awaitMutation", request_id: string, } | { "type": "listTree", root: string, expanded_paths: string[], } | { "type": "browseDirectory", path: string | null, } | { "type": "readTextFile", root: string, relative_path: string, } | { "type": "writeTextFile", root: string, relative_path: string, content: string,
+/**
+ * Opaque token returned by ReadTextFile or the last successful save.
+ */
+expected_version?: string, } | { "type": "listProjectFiles", root: string, cap: number, } | { "type": "discoverSlashCommands", provider: ProviderKind, project_root: string, binary_override?: string | null, } | { "type": "createProjectlessWorkspace", prompt: string | null, } | { "type": "migrateProjectlessWorkspace", path: string, } | { "type": "inspectBranches", cwd: string,
 /**
  * Return the current branch and status of every working tree instead
  * of the branch picker snapshot. Older daemons ignore this option.

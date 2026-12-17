@@ -78,6 +78,7 @@ impl TerminalView {
         terminal_id: Uuid,
         existing: Option<Uuid>,
         daemon: DaemonSupervisor,
+        tab_focus: Option<FocusHandle>,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -87,7 +88,7 @@ impl TerminalView {
             daemon,
             host: None,
             connection: None,
-            focus: cx.focus_handle(),
+            focus: tab_focus.unwrap_or_else(|| cx.focus_handle()),
             clear_focus: cx.focus_handle(),
             control_focus: cx.focus_handle(),
             terminate_focus: cx.focus_handle(),
@@ -145,14 +146,21 @@ impl TerminalView {
         matches!(self.status, Status::Reconnecting)
     }
 
+    fn input_paused(&self) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.input_gate().generation().is_none())
+    }
+
     pub fn is_read_only(&self) -> bool {
-        matches!(
-            self.status,
-            Status::Connected {
-                writable: false,
-                ..
-            }
-        )
+        self.input_paused()
+            || matches!(
+                self.status,
+                Status::Connected {
+                    writable: false,
+                    ..
+                }
+            )
     }
 
     pub fn tab_label(&self) -> String {
@@ -254,7 +262,7 @@ impl TerminalView {
             self.existing,
             self.cwd.clone(),
             (cols, rows),
-            host.writer(),
+            host,
             updates,
         ) {
             Ok(connection) => self.connection = Some(connection),
@@ -280,6 +288,17 @@ impl TerminalView {
                         match update {
                             Update::State(status) => this.status = status,
                             Update::Gap => this.gap = true,
+                            Update::InputInterrupted(detail) => {
+                                if !this.input_paused() {
+                                    return;
+                                }
+                                let mut message = tr!("terminal.input_interrupted");
+                                if let Some(detail) = detail {
+                                    message.push(' ');
+                                    message.push_str(&detail);
+                                }
+                                this.error = Some(message);
+                            }
                             Update::Failed(error) => {
                                 this.error = Some(error);
                                 this.status = Status::Failed;
@@ -305,6 +324,7 @@ impl TerminalView {
         self.gap = false;
         self.title.clear();
         if let Some(host) = &self.host {
+            host.input_gate().resume();
             host.clear_screen();
         }
         let (cols, rows) = self.last_size.unwrap_or((80, 24));
@@ -327,10 +347,16 @@ impl TerminalView {
                     self.send(Action::Resize(cols, rows), cx);
                 }
             }
-            GhosttyEvent::Input(bytes) => {
+            GhosttyEvent::Input(bytes, generation) => {
                 // The worker toggles the writer gate synchronously with the
                 // byte stream. A live query can precede the GPUI status update.
-                self.send(Action::Input(bytes), cx);
+                if self
+                    .host
+                    .as_ref()
+                    .is_some_and(|host| host.input_gate().generation() == Some(generation))
+                {
+                    self.send(Action::Input(bytes, generation), cx);
+                }
             }
             GhosttyEvent::Title(title) => {
                 self.title = title
@@ -373,11 +399,16 @@ impl TerminalView {
     }
 
     fn send(&mut self, action: Action, cx: &mut Context<Self>) {
+        let input = matches!(action, Action::Input(..));
         if let Some(connection) = &self.connection
             && !connection.send(action)
             && !matches!(self.status, Status::Exited(_) | Status::Failed)
         {
-            self.error = Some(tr!("terminal.transport_failed"));
+            self.error = Some(if input {
+                tr!("terminal.input_rejected")
+            } else {
+                tr!("terminal.transport_failed")
+            });
             cx.notify();
         }
     }
@@ -496,7 +527,33 @@ impl Render for TerminalView {
                     .text_color(status_color)
                     .child(label),
             );
-        if matches!(self.status, Status::Connected { writable: true, .. }) {
+        let writable = matches!(self.status, Status::Connected { writable: true, .. });
+        if writable && self.input_paused() {
+            status_bar = status_bar.child(
+                button(
+                    "terminal-resume-input",
+                    ButtonVariant::Ghost,
+                    ButtonSize::Sm,
+                    false,
+                    &theme,
+                )
+                .h(px(20.0))
+                .px(px(6.0))
+                .text_size(tokens::font::caption())
+                .track_focus(&self.clear_focus)
+                .tab_index(0)
+                .tab_stop(true)
+                .child(tr!("terminal.resume_input"))
+                .on_activation(cx, |this, window, cx| {
+                    if let Some(host) = &this.host {
+                        host.input_gate().resume();
+                    }
+                    this.error = None;
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
+            );
+        } else if writable {
             status_bar = status_bar.child(
                 status_icon_button(
                     "terminal-clear",
@@ -632,9 +689,8 @@ impl Render for TerminalView {
                             );
                             cx.spawn(async move |weak, cx| {
                                 if decision.await == Ok(1) {
-                                    let _ = weak.update(cx, |this, cx| {
-                                        this.send(Action::Terminate, cx)
-                                    });
+                                    let _ = weak
+                                        .update(cx, |this, cx| this.send(Action::Terminate, cx));
                                 }
                             })
                             .detach();

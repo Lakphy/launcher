@@ -16,6 +16,7 @@ import { toast } from '@ui-sdk/react/toast'
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
   useMemo,
   useRef,
   useState,
@@ -34,7 +35,6 @@ import { useCopyFeedback } from '@/hooks/use-copy-feedback'
 import { invalidateGitQueries, useUnsavedFiles } from '@/hooks/use-git-operation'
 import { useDocumentTitle } from '@/hooks/use-document-title'
 import {
-  applyComposerDraftChanges,
   createProject,
   createProjectlessWorkspace,
   createResumedSession,
@@ -56,9 +56,12 @@ import { backgroundStatusKey, useI18n } from '@/lib/i18n'
 import {
   composerDraftFor,
   composerDraftId,
+  ComposerDraftWriter,
+  mergeDeferredDraft,
+  publishSavedDraft,
   queueDraftWrite,
-  restorePausedDraft,
-  setComposerDraft,
+  releaseSavedDraft,
+  type DeferredDraftEdit,
   type DraftInput,
 } from '@/lib/composer-drafts'
 import {
@@ -295,7 +298,7 @@ function terminalTab(cwd: string, title: string, shell?: TerminalInfo): RightPan
 
 export function LauncherApp() {
   const { t } = useI18n()
-  const { client, config } = useDaemon()
+  const { client, config, phase } = useDaemon()
   const queryClient = useQueryClient()
   const router = useAppRouter()
   const runtime = useRuntime()
@@ -426,9 +429,25 @@ export function LauncherApp() {
   const latestDrafts = useRef(draftOverrides)
   const draftPersistTimers = useRef<Map<string, number>>(new Map())
   const draftWrites = useRef(new Map<string, Promise<void>>())
-  useEffect(() => client?.service?.registerSaveGuard(
-    () => draftPersistTimers.current.size === 0 && draftWrites.current.size === 0,
-  ), [client])
+  const draftWriters = useRef(new Map<string, ComposerDraftWriter>())
+  useEffect(() => {
+    const settled = () => {
+      if (draftPersistTimers.current.size || draftWrites.current.size) return false
+      for (const writer of draftWriters.current.values()) {
+        if (writer.failed) return false
+      }
+      return true
+    }
+    const unregister = client?.service?.registerSaveGuard(settled)
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      if (!settled()) event.preventDefault()
+    }
+    window.addEventListener('beforeunload', beforeUnload)
+    return () => {
+      unregister?.()
+      window.removeEventListener('beforeunload', beforeUnload)
+    }
+  }, [client])
   const [draftSession, setDraftSession] = useState<AgentSession | null>(null)
   const composerRef = useRef<HTMLTextAreaElement>(null)
 
@@ -949,46 +968,73 @@ export function LauncherApp() {
   }, [activeDraftTarget, activeDraftKey, draftOverrides, composerDraftsQuery.data])
 
   const updateDraft = useCallback(
-    (target: ComposerDraftTarget, draft: DraftInput) => {
+    (target: ComposerDraftTarget, draft: DraftInput, observed = composerDraftsQuery.data) => {
       const key = composerDraftId(target)
       latestDrafts.current = { ...latestDrafts.current, [key]: draft }
       setDraftOverrides(latestDrafts.current)
-      if (!client || !config) return
+      const writer = draftWriters.current.get(key)
+        ?? new ComposerDraftWriter(target, observed)
+      draftWriters.current.set(key, writer)
+      if (!client || !config) {
+        writer.failed = true
+        return
+      }
       const existingTimer = draftPersistTimers.current.get(key)
       if (existingTimer !== undefined) window.clearTimeout(existingTimer)
       const timer = window.setTimeout(() => {
         draftPersistTimers.current.delete(key)
         void queueDraftWrite(draftWrites.current, key, async () => {
           if (latestDrafts.current[key] !== draft) return
+          const result = await writer.save(client, draft)
+          if (result === 'conflict') toast.error(t('errors.draft_conflict'))
           const cacheKey = daemonKeys.composerDrafts(config.address)
-          const base = structuredClone(queryClient.getQueryData<ComposerDrafts>(cacheKey) ?? {})
-          const change = setComposerDraft(base, target, draft)
-          if (!change) return
-          await applyComposerDraftChanges(client, [change])
-          queryClient.setQueryData<ComposerDrafts>(cacheKey, (current) => {
-            const next = structuredClone(current ?? base)
-            setComposerDraft(next, target, draft)
-            return next
-          })
+          if (result === 'saved') await publishSavedDraft(queryClient, cacheKey, target, draft)
+          if (writer.recovering) return
+          if (result === 'conflict' || result === 'recovered') {
+            void queryClient.invalidateQueries({ queryKey: cacheKey, exact: true })
+          }
+          const remaining = releaseSavedDraft(latestDrafts.current, key, draft)
+          if (remaining === latestDrafts.current) return
+          draftWriters.current.delete(key)
+          latestDrafts.current = remaining
+          setDraftOverrides(remaining)
+        }).catch((error) => {
+          toast.error(t('errors.save_draft', {
+            error: error instanceof Error ? error.message : String(error),
+          }))
         })
       }, 250)
       draftPersistTimers.current.set(key, timer)
     },
-    [client, config, queryClient],
+    [client, config, queryClient, composerDraftsQuery.data, t],
   )
 
+  const retryDrafts = useEffectEvent(() => {
+    for (const [key, writer] of draftWriters.current) {
+      const draft = latestDrafts.current[key]
+      if (writer.failed && draft && !draftPersistTimers.current.has(key)) {
+        updateDraft(writer.target, draft)
+      }
+    }
+  })
+  useEffect(() => {
+    if (client && phase === 'connected') retryDrafts()
+  }, [phase, client])
+
   const updateActiveDraft = useCallback(
-    (text: string, attachments: MessageAttachment[], pausedSessionId?: string) => {
+    (text: string, attachments: MessageAttachment[], edit?: DeferredDraftEdit) => {
       if (!activeDraftTarget) return
       const draft = { text, attachments }
-      if (!pausedSessionId) return updateDraft(activeDraftTarget, draft)
-      const restored = restorePausedDraft(latestDrafts.current, activeDraftTarget, pausedSessionId, draft)
-      if (activeDraftTarget.type === 'newSession') {
-        updateDraft({ type: 'session', sessionId: pausedSessionId }, { text: '', attachments: [] })
+      if (!edit) return updateDraft(activeDraftTarget, draft)
+      const cacheKey = daemonKeys.composerDrafts(config?.address ?? 'disconnected')
+      const cached = queryClient.getQueryData<ComposerDrafts>(cacheKey) ?? {}
+      const merged = mergeDeferredDraft(latestDrafts.current, cached, activeDraftTarget, draft, edit)
+      if (edit.type === 'restore' && edit.pausedSessionId && activeDraftTarget.type === 'newSession') {
+        updateDraft({ type: 'session', sessionId: edit.pausedSessionId }, { text: '', attachments: [] }, cached)
       }
-      updateDraft(activeDraftTarget, restored)
+      updateDraft(activeDraftTarget, merged, cached)
     },
-    [activeDraftTarget, updateDraft],
+    [activeDraftTarget, updateDraft, config?.address, queryClient],
   )
 
   const activeInvocation = useMemo<AgentInvocation | null>(() => {

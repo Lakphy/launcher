@@ -45,6 +45,14 @@ impl Peer {
 }
 
 fn with_peer(compact: bool, test: impl FnOnce(&mut StateStore, &Peer, &mut PersistedState)) {
+    with_capabilities(compact, false, test);
+}
+
+fn with_capabilities(
+    compact: bool,
+    conditional_drafts: bool,
+    test: impl FnOnce(&mut StateStore, &Peer, &mut PersistedState),
+) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let (tx, requests) = bounded(1);
@@ -60,11 +68,13 @@ fn with_peer(compact: bool, test: impl FnOnce(&mut StateStore, &Peer, &mut Persi
                 serde_json::from_str::<ClientMessage>(hello.to_text().unwrap()).unwrap(),
                 ClientMessage::Hello { .. }
             ));
-            let capabilities = if compact {
-                vec!["compactTaskAck"]
-            } else {
-                Vec::new()
-            };
+            let mut capabilities = Vec::new();
+            if compact {
+                capabilities.push("compactTaskAck");
+            }
+            if conditional_drafts {
+                capabilities.push("conditionalDrafts");
+            }
             let hello = serde_json::json!({
                 "type": "hello", "protocolVersion": 9, "daemonVersion": "test",
                 "capabilities": capabilities
@@ -304,7 +314,7 @@ fn reply_to_draft(peer: &Peer) {
 }
 
 #[test]
-fn draft_saves_coalesce_behind_a_stalled_rpc_and_correct_unconfirmed_edits() {
+fn draft_saves_coalesce_without_replaying_a_reverted_rejected_write() {
     with_peer(true, |store, peer, _| {
         let writer = ComposerDraftStore::remote(store.daemon.clone());
         assert!(
@@ -334,28 +344,176 @@ fn draft_saves_coalesce_behind_a_stalled_rpc_and_correct_unconfirmed_edits() {
             writer.save(drafts.clone(), generation).unwrap();
         }
         drafts.remove(key);
-        writer.save(drafts, 41).unwrap();
+        writer.save(drafts.clone(), 41).unwrap();
         writer.save(ComposerDrafts::default(), 10).unwrap();
         assert!(!writer.saved_through(1));
         assert!(!writer.adopt_initial_drafts(&ComposerDrafts::default()));
         peer.replies
             .send(Some(ResponseOutcome::Error {
                 error: RpcError {
-                    message: "unconfirmed write".into(),
+                    message: "write refused".into(),
                 },
             }))
             .unwrap();
-        assert_eq!(
-            draft_changes(peer),
-            vec![ComposerDraftChange {
-                target: key.into(),
-                draft: None,
-            }]
-        );
-        reply_to_draft(peer);
         first.join().unwrap().unwrap();
         assert!(writer.saved_through(41));
         assert!(peer.requests.is_empty());
+
+        // Another client could have created this key after our rejection.
+        // Editing a different key must not send a stale delete.
+        drafts.set(other, draft("edited"));
+        reply_to_draft(peer);
+        writer.save(drafts, 42).unwrap();
+        assert_eq!(
+            draft_changes(peer),
+            vec![ComposerDraftChange {
+                target: other.into(),
+                draft: Some(draft("edited")),
+            }]
+        );
+    });
+}
+
+fn guarded_draft_changes(peer: &Peer) -> Vec<ConditionalDraftChange> {
+    let Command::CompareComposerDraftChanges { changes } = peer.next().command else {
+        panic!("expected guarded draft changes")
+    };
+    changes
+}
+
+#[test]
+fn draft_revert_after_lost_ack_reuses_only_that_attempts_id() {
+    with_capabilities(true, true, |store, peer, _| {
+        let writer = ComposerDraftStore::remote(store.daemon.clone());
+        let clients = store.daemon.subscribe_clients();
+        let original = clients.recv_timeout(WAIT).unwrap();
+        let key = ComposerDraftKey::Session(Uuid::new_v4());
+        let mut drafts = ComposerDrafts::default();
+        drafts.set(key, draft("sent"));
+        let first = {
+            let writer = writer.clone();
+            std::thread::spawn(move || writer.save(drafts, 1))
+        };
+        let sent = guarded_draft_changes(peer).pop().unwrap();
+        assert_eq!(sent.expected, None);
+        peer.replies.send(None).unwrap();
+        assert!(first.join().unwrap().is_err());
+        assert!(!writer.saved_through(1));
+        assert!(
+            !clients
+                .recv_timeout(WAIT)
+                .unwrap()
+                .same_connection(&original)
+        );
+        reply_to_draft(peer);
+        writer.save(ComposerDrafts::default(), 2).unwrap();
+        let revert = guarded_draft_changes(peer).pop().unwrap();
+        assert_eq!(revert.write_id, sent.write_id);
+        assert_eq!(revert.change.target, key.into());
+        assert_eq!(revert.expected, None);
+        assert_eq!(revert.change.draft, None);
+        assert!(writer.saved_through(2));
+    });
+}
+
+#[test]
+fn legacy_reconnect_only_undoes_a_missing_ack_over_the_observed_attempt() {
+    with_peer(true, |store, peer, _| {
+        let writer = ComposerDraftStore::remote(store.daemon.clone());
+        let clients = store.daemon.subscribe_clients();
+        let original = clients.recv_timeout(WAIT).unwrap();
+        let key = ComposerDraftKey::Session(Uuid::new_v4());
+        let mut drafts = ComposerDrafts::default();
+        drafts.set(key, draft("sent"));
+        let first = {
+            let writer = writer.clone();
+            std::thread::spawn(move || writer.save(drafts, 1))
+        };
+        assert_eq!(draft_changes(peer).len(), 1);
+        peer.replies.send(None).unwrap();
+        assert!(first.join().unwrap().is_err());
+        assert!(
+            !clients
+                .recv_timeout(WAIT)
+                .unwrap()
+                .same_connection(&original)
+        );
+
+        let revert = |generation, text| {
+            let writer = writer.clone();
+            let attempt =
+                std::thread::spawn(move || writer.save(ComposerDrafts::default(), generation));
+            assert!(matches!(peer.next().command, Command::LoadComposerDrafts));
+            let mut drafts = ComposerDrafts::default();
+            drafts.set(key, draft(text));
+            peer.replies
+                .send(Some(ResponseOutcome::Ok {
+                    payload: ResponsePayload::ComposerDrafts { drafts },
+                }))
+                .unwrap();
+            attempt
+        };
+        assert!(revert(2, "another author").join().unwrap().is_err());
+        assert!(peer.requests.is_empty());
+        assert!(!writer.saved_through(2));
+        let retry = revert(3, "sent");
+        assert_eq!(draft_changes(peer)[0].draft, None);
+        reply_to_draft(peer);
+        retry.join().unwrap().unwrap();
+        assert!(writer.saved_through(3));
+    });
+}
+
+#[test]
+fn draft_conflict_keeps_one_recovery_id_and_does_not_replay_unrelated_edits() {
+    with_capabilities(true, true, |store, peer, _| {
+        let writer = ComposerDraftStore::remote(store.daemon.clone());
+        let key = ComposerDraftKey::Session(Uuid::new_v4());
+        let other = ComposerDraftKey::NewSession(Uuid::new_v4());
+        let mut drafts = ComposerDrafts::default();
+        drafts.set(key, draft("baseline"));
+        assert!(writer.adopt_initial_drafts(&drafts));
+        drafts.set(key, draft("first"));
+        drafts.set(other, draft("other"));
+        let conflict = || {
+            peer.replies
+                .send(Some(ResponseOutcome::Ok {
+                    payload: ResponsePayload::DraftConflicts {
+                        targets: vec![key.into()],
+                    },
+                }))
+                .unwrap();
+        };
+        conflict();
+        assert!(writer.save(drafts.clone(), 1).is_err());
+        let changes = guarded_draft_changes(peer);
+        assert_eq!(changes.len(), 2);
+        let first = changes
+            .iter()
+            .find(|edit| edit.change.target == key.into())
+            .unwrap();
+        assert_eq!(
+            first.expected,
+            Some(ExpectedDraft::Version(draft("baseline").version().unwrap()))
+        );
+
+        drafts.set(other, draft("edited elsewhere"));
+        reply_to_draft(peer);
+        writer.save(drafts.clone(), 2).unwrap();
+        let edits = guarded_draft_changes(peer);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].change.target, other.into());
+        assert_eq!(
+            edits[0].expected,
+            Some(ExpectedDraft::Version(draft("other").version().unwrap()))
+        );
+
+        drafts.set(key, draft("second"));
+        conflict();
+        writer.save(drafts, 3).unwrap();
+        let edits = guarded_draft_changes(peer);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].write_id, first.write_id);
     });
 }
 

@@ -3388,13 +3388,12 @@ impl ComposerInput {
         });
         let focus_handle = input.read(cx).focus();
         let _subscriptions = vec![
-            cx.subscribe(&input, |composer, _, event: &InputEvent, cx| match event {
+            cx.subscribe(&input, |_, _, event: &InputEvent, cx| match event {
                 InputEvent::Submit(raw) => {
-                    // The prompt is consumed by sending it, and whitespace
-                    // alone is nothing to send.
+                    // Only the receiver knows whether it can accept the
+                    // submission. Until then preserve the field and undo stack.
                     let value = raw.trim().to_owned();
                     if !value.is_empty() {
-                        composer.input.update(cx, |input, cx| input.clear(cx));
                         cx.emit(ComposerEvent::Submit(value));
                     }
                 }
@@ -3511,7 +3510,6 @@ impl Render for ComposerInput {
                     cx.emit(ComposerEvent::SteerQueued);
                     return;
                 }
-                composer.input.update(cx, |input, cx| input.clear(cx));
                 cx.emit(ComposerEvent::SubmitSteer(value));
             }))
             .child(self.input.clone())
@@ -3632,7 +3630,24 @@ mod tests {
             )
         );
         cx.read_entity(&composer, |composer, cx| {
-            assert_eq!(composer.content(cx), "")
+            assert_eq!(composer.content(cx), "hold on")
+        });
+
+        // An observer that declines the submission leaves the original input
+        // intact, including whitespace absent from the event.
+        composer.update(cx, |composer, cx| {
+            composer.set_content("  still here  ", cx)
+        });
+        events.borrow_mut().clear();
+        cx.simulate_keystrokes("enter");
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|event| matches!(event, ComposerEvent::Submit(text) if text == "still here"))
+        );
+        cx.read_entity(&composer, |composer, cx| {
+            assert_eq!(composer.content(cx), "  still here  ")
         });
     }
 

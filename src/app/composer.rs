@@ -2486,6 +2486,10 @@ impl Launcher {
         prompt: &str,
         cx: &mut Context<Self>,
     ) -> Option<ComposerSubmission> {
+        let session = self.selected_session()?;
+        if self.response_fork_preparations.contains_key(&session.id) {
+            return None;
+        }
         if self.execute_local_composer_command(prompt, false, cx) {
             return None;
         }
@@ -2517,6 +2521,7 @@ impl Launcher {
             .collect::<Vec<_>>();
         let submission = merged_submission(prompt, &mentions)?;
         let display_content = (!attachments.is_empty()).then(|| prompt.trim().to_owned());
+        self.composer.update(cx, |input, cx| input.clear(cx));
         self.discard_current_composer_draft(cx);
         Some(ComposerSubmission {
             queued_message_id: None,
@@ -3678,8 +3683,6 @@ impl Launcher {
                                                 if let Some(submission) =
                                                     this.submission_with_attachments(&prompt, cx)
                                                 {
-                                                    this.composer
-                                                        .update(cx, |input, cx| input.clear(cx));
                                                     this.submit_composer_submission(submission, cx);
                                                 }
                                             })),
@@ -3722,7 +3725,6 @@ impl Launcher {
                                     if let Some(submission) =
                                         this.submission_with_attachments(&prompt, cx)
                                     {
-                                        this.composer.update(cx, |input, cx| input.clear(cx));
                                         this.submit_composer_submission(submission, cx);
                                     }
                                 })),
