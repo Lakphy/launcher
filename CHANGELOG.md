@@ -16,6 +16,15 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.4.3]
+
+- Protect drafts edited on multiple devices. With an updated daemon, Launcher keeps the newer draft and saves conflicting unsent text in `draft-recovery/` beside the daemon database.
+- Keep the message and attachments available when starting a task fails, and keep mobile drafts separate when switching hosts.
+- Check for changes on disk before saving an edited file. Keep unsaved edits when switching tasks or when a save cannot be confirmed.
+- Keep Git lookups responsive in large or slow repositories and prevent expired queued operations from running later.
+- Reconnect to the running desktop daemon after a connection drops and restore terminal tabs without starting duplicate shells.
+- Send large terminal pastes in smaller chunks and report interrupted input so you can check the command before continuing.
+
 ## [0.4.2]
 
 - Fix a macOS freeze that could interrupt draft saves and delay quitting after leaving built-in terminals open through many Git operations ([#8](https://github.com/Lakphy/launcher/issues/8)).
