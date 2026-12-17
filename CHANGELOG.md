@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.4.2]
+
+- Fix a macOS freeze that could interrupt draft saves and delay quitting after leaving built-in terminals open through many Git operations ([#8](https://github.com/Lakphy/launcher/issues/8)).
+- Keep repeated Git branch queries, autocomplete requests, and draft saves from piling up when the daemon is slow.
+- If the bundled daemon does not confirm a draft save before quit, Launcher tries to save a private recovery copy in `draft-recovery/` beside the local database. You can copy unsent text from the JSON file after restarting.
+
 ## [0.4.1]
 
 - Add split panes (`Cmd+D` / `Cmd+Shift+D`, spatial navigation, zoom, drag dividers), trackpad pinch-to-zoom, and full macOS Ghostty word, scroll, and prompt shortcuts to the standalone Terminal page.
