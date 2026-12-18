@@ -11,23 +11,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::schema::v1::{
-    CancelNotification, ClientCapabilities, ContentBlock, Implementation, InitializeRequest,
-    InitializeResponse, LoadSessionRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
-    PromptResponse, RequestId, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOptions, SessionId, SessionModeId, SessionModeState, SessionNotification,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TextContent,
+use agent_client_protocol::v1::schema::{
+    CancelNotification, ContentBlock, InitializeResponse, LoadSessionRequest, NewSessionRequest,
+    PermissionOptionKind, PromptRequest, PromptResponse, RequestId, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
+    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOptions, SessionId, SessionModeId,
+    SessionModeState, SessionNotification, SetSessionConfigOptionRequest, SetSessionModeRequest,
+    StopReason, TextContent,
 };
+use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
-    AcpAgent, AcpAgentConfig, Agent, Client, ConnectionTo, Handled, LineDirection, Responder,
-    UntypedMessage,
+    AcpAgent, AcpAgentConfig, Agent, Client, Handled, LineDirection, UntypedMessage,
 };
 use anyhow::{Context as _, anyhow};
 use parking_lot::Mutex;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::activity;
 use crate::driver::{
@@ -390,7 +389,7 @@ async fn run_sdk_connection(
     };
 
     Client
-        .builder()
+        .v1()
         .name("launcher")
         .on_receive_notification(
             {
@@ -511,21 +510,8 @@ async fn run_sdk_connection(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(agent, async move |connection: ConnectionTo<Agent>| {
-            let mut client_capabilities = ClientCapabilities::new().terminal(false);
-            if provider == ProviderKind::Cursor {
-                // Cursor only exposes its parameterized model controls to
-                // clients that opt in. Launcher applies the returned config option
-                // ids rather than assuming Cursor's private ids stay stable.
-                let mut meta = Map::new();
-                meta.insert("parameterizedModelPicker".to_owned(), Value::Bool(true));
-                client_capabilities = client_capabilities.meta(meta);
-            }
             let initialize = connection
-                .send_request(
-                    InitializeRequest::new(ProtocolVersion::V1)
-                        .client_capabilities(client_capabilities)
-                        .client_info(Implementation::new("launcher", env!("CARGO_PKG_VERSION"))),
-                )
+                .send_request(crate::acp_session::initialize_request(Some(provider)))
                 .block_task()
                 .await?;
             let (session_id, modes, config_options) = establish_session(
@@ -2223,7 +2209,7 @@ impl Drop for AcpDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         SessionConfigSelectOption, SessionMode, SessionModeState, ToolCallUpdate,
         ToolCallUpdateFields,
     };
@@ -2866,6 +2852,84 @@ mod tests {
             permission_reason(&params).as_deref(),
             Some("Not in allowlist: rm")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_sdk_resume_fallback_suppresses_replay_and_preserves_permission_order() {
+        let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (events, rx) = crate::driver::test_event_channel();
+        let driver = AcpDriver::start(
+            ProviderKind::Cursor,
+            DriverStartOptions {
+                binary: cwd.join("src/driver/fixtures/acp.sh"),
+                cwd: cwd.to_owned(),
+                mode: RuntimeMode::Ask,
+                model: None,
+                reasoning_effort: None,
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                computer_use_enabled: false,
+                provider_cursor: Some(ProviderResumeCursor::from_session_id(
+                    ProviderKind::Cursor,
+                    "saved".into(),
+                )),
+            },
+            events,
+        )
+        .unwrap();
+        let next = || rx.recv_timeout(Duration::from_secs(5)).expect("ACP event");
+        // The provider rejects resume and replays on load. None of the old
+        // chunks should reach the live session, including its private thought.
+        match next() {
+            DriverEvent::Connected {
+                provider_cursor: Some(cursor),
+            } => assert_eq!(cursor.native_id(), "saved"),
+            event => panic!("expected connection, got {event:?}"),
+        }
+        for cancel in [false, true] {
+            driver.prompt("review".into());
+            assert!(matches!(next(), DriverEvent::TurnStarted));
+            assert!(matches!(next(), DriverEvent::ReasoningDelta(text) if text == "thinking"));
+            let DriverEvent::Permission {
+                request_id,
+                options,
+                ..
+            } = next()
+            else {
+                panic!("expected permission request");
+            };
+            assert_eq!(options.len(), 2);
+            assert!(!options[0].allow);
+            assert!(options[1].allow);
+            if cancel {
+                driver.cancel();
+            } else {
+                driver.respond(request_id, options[0].id.clone());
+                let DriverEvent::UserInputRequested {
+                    request_id,
+                    questions,
+                } = next()
+                else {
+                    panic!("expected Cursor question");
+                };
+                driver.respond_user_input(
+                    request_id,
+                    vec![UserInputAnswer {
+                        question_id: questions[0].id.clone(),
+                        answers: vec!["Stop".into()],
+                    }],
+                );
+                assert!(matches!(next(), DriverEvent::TextDelta(text) if text == "denied"));
+            }
+            assert!(matches!(
+                next(),
+                DriverEvent::TurnFinished { success: true, .. }
+            ));
+        }
+        drop(driver);
+        assert!(matches!(next(), DriverEvent::ProcessExited));
     }
 
     /// Drives a real agent through the SDK-backed driver. Ignored by default:

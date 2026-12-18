@@ -1,6 +1,6 @@
 import { BlurView } from "expo-blur";
 import { router, type NativeStackHeaderItem } from "expo-router";
-import { useHeaderHeight } from "expo-router/build/react-navigation/elements";
+import { useHeaderHeight } from "expo-router/react-navigation";
 import type { ReactNode } from "react";
 import {
   Pressable,

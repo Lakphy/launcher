@@ -175,13 +175,14 @@ panic location. macOS crash reports remain useful for native crashes.
 ## Development
 
 Development is supported on macOS, Linux, and Windows and requires
-[Rust 1.96 or newer](https://www.rust-lang.org/tools/install) and
-[Bun](https://bun.sh/). Linux supports both Wayland and X11, and Windows needs
-the MSVC toolchain; install the native build prerequisites listed in
+[Rust 1.96.1 or newer](https://www.rust-lang.org/tools/install) and the
+[Bun](https://bun.sh/) version pinned in [package.json](package.json).
+Linux supports both Wayland and X11, and Windows needs the MSVC toolchain.
+Install the native build prerequisites listed in
 [CONTRIBUTING.md](CONTRIBUTING.md) first.
 
 ```sh
-bun install
+bun install --frozen-lockfile
 bun run dev
 ```
 

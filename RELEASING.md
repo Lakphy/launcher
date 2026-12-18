@@ -42,9 +42,9 @@ bun run release
 
 ## One-time setup
 
-The release runs on [Bun](https://bun.sh) and needs
-[`create-dmg`](https://github.com/create-dmg/create-dmg)
-(`brew install bun create-dmg`).
+Use the [Bun](https://bun.sh) version pinned in [package.json](package.json)
+and install [`create-dmg`](https://github.com/create-dmg/create-dmg)
+with `brew install create-dmg`.
 
 ### 1. Sparkle signing keys
 

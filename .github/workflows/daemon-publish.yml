@@ -18,12 +18,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: "^24.24.0"
           package-manager-cache: false
       - name: Require a public stable release and matching tag
         env:
@@ -36,7 +36,7 @@ jobs:
           test "$(gh release view "$GITHUB_REF_NAME" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease')" = false
           gh release download "$GITHUB_REF_NAME" --pattern 'lakphy-launcher-daemon-*.tgz' -D dist/daemon
           node scripts/daemon-release.mjs verify dist/daemon "$APPROVED"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: approved-daemon
           path: dist/daemon/*.tgz
@@ -51,14 +51,14 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: "^24.24.0"
           package-manager-cache: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: approved-daemon
           path: dist/daemon

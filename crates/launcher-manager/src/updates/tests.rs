@@ -125,6 +125,33 @@ impl Fixture {
 }
 
 #[test]
+fn backup_includes_committed_wal_frames_and_excludes_uncommitted_edits() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = rusqlite::Connection::open(f.root.join("data/app.db"))?;
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         INSERT INTO messages VALUES ('committed');
+         BEGIN;
+         INSERT INTO messages VALUES ('pending');",
+    )?;
+    let id = Uuid::new_v4();
+    recovery::backup(&f.root, id, 1)?;
+    db.execute_batch("ROLLBACK")?;
+
+    let snapshot = rusqlite::Connection::open_with_flags(
+        f.root.join(format!("updates/{id}.sqlite")),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let messages = snapshot
+        .prepare("SELECT id FROM messages ORDER BY rowid")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(messages, ["keep", "committed"]);
+    Ok(())
+}
+
+#[test]
 fn retries_merge_and_cancel_wins_before_switch() -> Result<()> {
     let f = Fixture::new()?;
     let busy = ["pty:1".to_string()];

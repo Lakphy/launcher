@@ -148,13 +148,12 @@ function renderLeaf(
   return pieces.map(([pieceStart, pieceEnd, opacity]) => {
     const slice = value.slice(pieceStart - start, pieceEnd - start);
     if (opacity >= 1 && !style) return slice;
-    const faded: TextStyle = {};
-    if (opacity < 1) {
-      faded.color = applyAlpha(style?.color ?? ictx.ink, opacity);
-      if (style?.backgroundColor) {
-        faded.backgroundColor = applyAlpha(style.backgroundColor, opacity);
-      }
-    }
+    const faded = opacity < 1 ? {
+      color: applyAlpha(style?.color ?? ictx.ink, opacity),
+      backgroundColor: style?.backgroundColor
+        ? applyAlpha(style.backgroundColor, opacity)
+        : undefined,
+    } : undefined;
     return (
       <Text key={`p${pieceStart}`} style={[style, faded]}>
         {slice}

@@ -12,7 +12,7 @@ use std::{
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{
-        ServerConfig,
+        ServerConfig, crypto,
         pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     },
 };
@@ -52,7 +52,11 @@ impl Config {
             (Some(cert), Some(key)) if cert.is_absolute() && key.is_absolute() => {
                 let certs = CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?;
                 let key = PrivateKeyDer::from_pem_file(key)?;
-                let config = ServerConfig::builder()
+                // Keep the same TLS backend as launcher-client on all daemon targets.
+                #[expect(deprecated, reason = "ring lacks post-quantum key exchange")]
+                let provider = crypto::ring::default_provider();
+                let config = ServerConfig::builder_with_provider(Arc::new(provider))
+                    .with_safe_default_protocol_versions()?
                     .with_no_client_auth()
                     .with_single_cert(certs, key)?;
                 Ok(Some(Arc::new(config).into()))

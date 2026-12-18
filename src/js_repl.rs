@@ -506,6 +506,15 @@ impl JavaScriptRepl {
     }
 }
 
+// Re-throw a failed microtask in the current context so the same exception
+// reporting path handles synchronous errors, promises, and timer callbacks.
+fn drain_jobs(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    if let Err(error) = ctx.drain_jobs() {
+        return Err(ctx.throw(error.into_value(ctx)?));
+    }
+    Ok(())
+}
+
 fn run_due_timers<'js>(
     ctx: &Ctx<'js>,
     timer_dispatch: &Persistent<Function<'static>>,
@@ -519,7 +528,7 @@ fn run_due_timers<'js>(
         let dispatch = timer_dispatch.clone().restore(ctx)?;
         for id in due {
             dispatch.call::<_, ()>((id,))?;
-            while ctx.execute_pending_job() {}
+            drain_jobs(ctx)?;
         }
     }
 }
@@ -533,13 +542,13 @@ fn finish_promise_with_timers<'js>(
     timed_out: &AtomicBool,
 ) -> rquickjs::Result<Value<'js>> {
     loop {
-        while ctx.execute_pending_job() {}
+        drain_jobs(ctx)?;
         if let Some(result) = promise.result::<Value<'js>>() {
             return result;
         }
 
         run_due_timers(ctx, timer_dispatch, timers)?;
-        while ctx.execute_pending_job() {}
+        drain_jobs(ctx)?;
         if let Some(result) = promise.result::<Value<'js>>() {
             return result;
         }
@@ -1266,6 +1275,25 @@ mod tests {
         );
         assert_eq!(result["isError"], false);
         assert_eq!(result["content"][0]["text"], "function:7");
+    }
+
+    #[test]
+    fn timer_microtask_rejection_keeps_its_error_and_the_kernel_usable() {
+        let mut repl = JavaScriptRepl::new().unwrap();
+        let failed = call(
+            &mut repl,
+            r#"await new Promise(resolve => setTimeout(resolve, 1))
+                .then(() => { throw new Error("timer microtask failed") });"#,
+        );
+        assert_eq!(failed["isError"], true);
+        assert!(
+            failed["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("timer microtask failed")
+        );
+        let next = call(&mut repl, "jsRepl.write(await Promise.resolve(42));");
+        assert_eq!(next["content"][0]["text"], "42");
     }
 
     #[test]

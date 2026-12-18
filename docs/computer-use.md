@@ -95,7 +95,14 @@ enables Cua's existing cursor facility and main loop; it does not implement
 input, capture, or rendering. Authorization still uses Cua's original checks.
 
 The SDK uses its own pinned Rust toolchain and lockfile, isolated from Launcher's
-workspace. Sources and builds are cached under `.launcher-cache/cua-host` so normal
+workspace. The build applies [the SDK dependency patch](../patches/cua-driver-0.28.0.patch)
+to the pinned manifests and lockfile before running Cargo with `--locked`.
+The patch keeps the allocating postcard API used by cursor themes, drops
+the unused heapless backend, and updates the CLI's ZIP dependency.
+When updating Cua, review those features and the lockfile, then regenerate
+or retire the patch. Its contents are part of the SDK cache key.
+
+Sources and builds are cached under `.launcher-cache/cua-host` so normal
 dev rebuilds reuse the compiled SDK. The macOS bundle, Windows installer/zip,
 Linux tarball, and dev watcher package the same host-enabled SDK. `scripts/cua-api.ts` reads the native tool
 metadata during packaging and writes the complete API reference into the

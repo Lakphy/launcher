@@ -1715,7 +1715,7 @@ fn process_request(
                 event.sqlite_code = error
                     .downcast_ref::<rusqlite::Error>()
                     .and_then(rusqlite::Error::sqlite_error)
-                    .map(|err| err.extended_code);
+                    .map(|err| err.extended_code.get());
                 event.os_error = error
                     .downcast_ref::<std::io::Error>()
                     .and_then(std::io::Error::raw_os_error);

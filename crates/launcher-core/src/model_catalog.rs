@@ -6,10 +6,9 @@ use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::schema::v1::{ClientCapabilities, Implementation, InitializeRequest};
-use agent_client_protocol::{Agent, Client, ConnectionTo, UntypedMessage};
-use serde_json::{Map, Value, json};
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::{Agent, Client, UntypedMessage};
+use serde_json::{Value, json};
 
 use crate::model::{ProviderAgentPreset, ProviderKind, ProviderModel, ProviderModelOption};
 use launcher_protocol::model_catalog::normalize_cursor_reasoning_effort;
@@ -612,19 +611,13 @@ fn discover_cursor_models_via_acp(binary: &Path) -> Vec<ProviderModel> {
         return Vec::new();
     };
     let request = Client
-        .builder()
+        .v1()
         .name("launcher-cursor-model-discovery")
         .connect_with(agent, async move |connection: ConnectionTo<Agent>| {
-            let mut capabilities = ClientCapabilities::new().terminal(false);
-            let mut meta = Map::new();
-            meta.insert("parameterizedModelPicker".to_owned(), Value::Bool(true));
-            capabilities = capabilities.meta(meta);
             connection
-                .send_request(
-                    InitializeRequest::new(ProtocolVersion::V1)
-                        .client_capabilities(capabilities)
-                        .client_info(Implementation::new("launcher", env!("CARGO_PKG_VERSION"))),
-                )
+                .send_request(crate::acp_session::initialize_request(Some(
+                    ProviderKind::Cursor,
+                )))
                 .block_task()
                 .await?;
             let request = UntypedMessage::new("cursor/list_available_models", json!({}))?;
@@ -2274,6 +2267,15 @@ sleep 110
         assert_eq!(models[1].name, "Codex 5.3 Low");
         assert_eq!(models[2].name, "Composer 2.5");
         assert!(!models[2].is_default);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_sdk_opts_into_cursors_parameterized_picker() {
+        let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/driver/fixtures/acp.sh");
+        let models = discover_cursor_models_via_acp(&binary);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "fixture");
     }
 
     #[test]

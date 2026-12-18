@@ -19,6 +19,7 @@ import {
   type LayoutChangeEvent,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
+  type ScrollViewInstance,
 } from 'react-native';
 import { ScrollViewMarker } from 'react-native-screens/experimental';
 
@@ -119,7 +120,7 @@ export function TranscriptList({
   const theme = useTheme();
   const reducedMotion = useReducedMotion();
   const markdownStyles = useMarkdownStyles();
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
 
   // Parse + veil state live as long as this list does (keyed per session).
   const [md] = useState(() => new TranscriptMarkdownCache());

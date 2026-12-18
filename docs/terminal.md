@@ -60,14 +60,21 @@ Legacy daemons support only open, write, resize and close. Closing their tab
 ends the shell. Linux and Windows desktop builds retain the local Alacritty
 terminal. The Windows daemon has no Unix PTY capability.
 
-## macOS build and checks
+## Apple builds and checks
 
-The [build script](../scripts/build-ghostty.sh) checks the hashes of the
-Apple sources and the macOS archive from expo-libghostty 0.8.1
-(libghostty-spm 1.2.11 and MSDisplayLink 2.1.0). It uses an existing verified
-install when available and otherwise downloads the pinned inputs. The Swift
-adapter uses an in-memory Ghostty session with bytes supplied by the daemon.
-See [third-party notices](../resources/terminal/THIRD-PARTY-NOTICES.txt).
+The [macOS build](../scripts/build-ghostty.sh) and the [Expo iOS module](../patches/expo-libghostty@0.8.1.patch)
+use the same [verified inputs](../scripts/ghostty-apple.sh). The script caches
+libghostty-spm 2.2.2026121401, its matching GhosttyKit archive (Ghostty
+`e92100b9874c`), and DisplayLink 3.0.1 in `.launcher-cache/ghostty`. It
+checks each archive against its SHA-256 before extracting it. The iOS module
+uses the upstream software Return key handling. Both platforms deny
+terminal-initiated clipboard access and ask for confirmation when Ghostty
+flags a user paste as unsafe. See [third-party notices](../resources/terminal/THIRD-PARTY-NOTICES.txt).
+
+On macOS, `bun install` prepares the iOS sources for CocoaPods. After changing
+the pinned versions or shared Swift files in an existing install, rerun
+`node node_modules/expo-libghostty/scripts/download-xcframework.mjs`.
+The desktop build works independently of the mobile install.
 
 Release builds and CI require Ghostty. Debug builds can use
 `LAUNCHER_GHOSTTY=off` for the local fallback or `LAUNCHER_GHOSTTY=required`
@@ -83,3 +90,32 @@ bun run protocol:check
 ```
 
 The Swift check uses a hidden AppKit window and needs a macOS user session.
+
+## Web and Android engines
+
+The Web renderer loads [Launcher's WASM](../apps/web/src/lib/ghostty-vt.wasm)
+explicitly. The WTerm patch disables its stock fallback. Android uses the
+headers and font from `expo-libghostty`, with the two static libraries from
+[`android-vt.tar.gz`](../resources/terminal/android-vt.tar.gz). CMake checks
+the archive hash before extracting the arm64-v8a and x86_64 libraries.
+
+The two engines have different interfaces. Web uses WTerm 0.6.1's Ghostty
+1.3.1 with its WASM compatibility patches. Android uses Ghostty
+`b0947378349e`. Both apply the same [cursor page ownership fix](https://github.com/ghostty-org/ghostty/commit/e257bb45e6d4d61c14eacdc717be89c6110f99ff)
+through [the backport script](../scripts/patch-ghostty-vt.py). Remove the
+backport for each engine once its upstream source contains that change.
+
+Ordinary app builds use the checked-in artifacts. To rebuild them on Linux
+or macOS, use Zig 0.15.2, Python 3 and Android NDK r27b. The script checks
+source hashes and uses a temporary Zig cache.
+
+```sh
+export ANDROID_NDK_HOME=/path/to/android-ndk-r27b
+bash scripts/build-ghostty-vt.sh
+bun run --filter @launcher/web test
+```
+
+When changing the Android archive, update the SHA-256 in the
+[Expo patch](../patches/expo-libghostty@0.8.1.patch), run
+`bun install --frozen-lockfile`, then rebuild both Android ABIs. On macOS,
+use a host SDK supported by Zig 0.15.2 for its build-time tools.

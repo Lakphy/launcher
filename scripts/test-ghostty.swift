@@ -1,7 +1,7 @@
 // Run on macOS with `zsh scripts/build-ghostty.sh --test`. The window is
 // never ordered on screen. No PTY, daemon, or system clipboard is involved.
 import AppKit
-import GhosttyTerminal
+@testable import GhosttyTerminal
 
 private final class Events: @unchecked Sendable {
     private let lock = NSLock()
@@ -67,8 +67,19 @@ private func release(_ context: UnsafeRawPointer) {
     return session.readViewportText() ?? ""
 }
 
+// No OS clipboard or visible alert is needed to test the denial paths.
+@MainActor private func assertDenied(_ kind: TerminalClipboardRequestKind, _ view: AppTerminalView) {
+    var answers: [Bool] = []
+    let request = TerminalClipboardConfirmationRequest(contents: "sample", kind: kind) { answers.append($0) }
+    let delegate = view.delegate as? any TerminalSurfaceClipboardConfirmationDelegate
+    delegate?.terminalDidRequestClipboardConfirmation(request)
+    precondition(answers == [false])
+}
+
 @MainActor private func exercise(_ a: Events, _ b: Events) {
     _ = NSApplication.shared.setActivationPolicy(.prohibited)
+    precondition(GhosttyRuntimeResources.directoryURL != nil)
+    precondition(GhosttyRuntimeResources.terminfoDirectoryURL != nil)
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 890, height: 660),
                           styleMask: .borderless, backing: .buffered, defer: true)
     let parent = Unmanaged.passUnretained(window.contentView!).toOpaque()
@@ -87,7 +98,10 @@ private func release(_ context: UnsafeRawPointer) {
     precondition(text(hb).contains("Hello B") && !text(hb).contains("你好 A"))
     let v = view(ha)
     precondition(v.controller !== view(hb).controller)
+    assertDenied(.paste, v)
     hostVisible(ha, true)
+    assertDenied(.osc52Read, v)
+    assertDenied(.osc52Write, v)
     hostFocus(ha, true)
     awaitEvent("focus") { window.firstResponder === v && a.saw(4) }
     precondition(!window.isVisible && v.layer?.cornerRadius == 13)

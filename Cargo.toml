@@ -29,10 +29,8 @@ base64 = "0.22"
 chrono = "0.4"
 crossbeam-channel = "0.5"
 dirs = "6.0"
-# The egoist/zed fork is upstream main plus PR #61945 (layered scene
-# rendering), which lets GPUI composite menus and tooltips above native child
-# views — the browser surface's WKWebView. Drop back to upstream once the PR
-# merges.
+# The waku-webview fork provides native surfaces and scene overlays so GPUI
+# can composite menus above WKWebView. Upstream PR #61945 closed unmerged.
 gpui = { git = "https://github.com/egoist/zed", branch = "waku-webview" }
 gpui_platform = { git = "https://github.com/egoist/zed", branch = "waku-webview", features = [
   "font-kit",
@@ -40,7 +38,7 @@ gpui_platform = { git = "https://github.com/egoist/zed", branch = "waku-webview"
   "x11",
 ] }
 parking_lot = "0.12"
-rquickjs = "0.12.2"
+rquickjs = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 unicode-segmentation = "1.12"
@@ -51,10 +49,10 @@ launcher-client = { path = "crates/launcher-client" }
 launcher-protocol = { path = "crates/launcher-protocol" }
 pulldown-cmark = "0.13"
 # Native, offline math typesetting; all layout and raster work runs on workers.
-ratex-parser = "=0.1.14"
-ratex-layout = "=0.1.14"
-ratex-types = "=0.1.14"
-ratex-svg = { version = "=0.1.14", features = ["embed-fonts"] }
+ratex-parser = "=0.1.16"
+ratex-layout = "=0.1.16"
+ratex-types = "=0.1.16"
+ratex-svg = { version = "=0.1.16", features = ["embed-fonts"] }
 # Native, offline Mermaid layout and rasterization with the bundled fonts.
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 resvg = "0.46"
@@ -63,7 +61,6 @@ image = { version = "0.25", default-features = false }
 regex = "1"
 rust-i18n = "4"
 smol = "2"
-ropey = "=2.0.0-beta.1"
 futures-lite = "2"
 futures = "0.3"
 nucleo-matcher = "0.3.1"
@@ -82,7 +79,7 @@ gpui = { git = "https://github.com/egoist/zed", branch = "waku-webview", feature
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-wry = { version = "0.56", features = ["devtools"] }
+wry = { version = "0.58", features = ["devtools"] }
 block2 = "0.6"
 # Matches the version GPUI itself renders with, so RenderImage frames are the
 # same `image` types.
@@ -157,7 +154,7 @@ raw-window-handle = "0.6"
 [target.'cfg(target_os = "linux")'.dependencies]
 # Linux verifies the release archive with the same key as Sparkle and unpacks
 # it into a sibling staging prefix before the handoff helper swaps it in.
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 flate2 = "1"
 # Matches the version GPUI exposes through `WindowOptions::icon`.
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -195,7 +192,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 # Verifies the EdDSA signatures `generate_appcast` writes, so the Windows
 # updater trusts the same key Sparkle does on macOS.
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 
 [profile.release]
 lto = "thin"

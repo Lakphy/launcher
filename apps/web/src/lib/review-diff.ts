@@ -47,7 +47,7 @@ export function createReviewDiffLoader(
 
   return async (fileDiff) => {
     hydratedFiles ??= new Map(
-      parsePatchFiles(patch, `${cacheKeyPrefix}:full`, true)
+      parsePatchFiles(patch, { cacheKeyPrefix: `${cacheKeyPrefix}:full`, throwOnError: true })
         .flatMap((entry) => entry.files)
         .map((file) => [fileIdentity(file), file]),
     )

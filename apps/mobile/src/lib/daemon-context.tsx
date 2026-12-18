@@ -10,7 +10,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { AppState, Platform, type AppStateStatus } from "react-native";
+import { AppState, Platform } from "react-native";
 
 import { daemonKeys } from "./daemon-api";
 import { hydratePersistentStorage } from "./composer-preferences-store";
@@ -507,7 +507,7 @@ export function useDaemon() {
 
 /** Only a backgrounded (or transitioning) app pauses the link; an `unknown`
  * state at launch must not leave it waiting for a change that never comes. */
-function inForeground(state: AppStateStatus): boolean {
+function inForeground(state: typeof AppState.currentState): boolean {
   return state !== "background" && state !== "inactive";
 }
 

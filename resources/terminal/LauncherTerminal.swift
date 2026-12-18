@@ -120,7 +120,7 @@ private final class Callbacks: @unchecked Sendable {
 }
 
 @MainActor private final class Host: TerminalSurfaceTitleDelegate, TerminalSurfaceResizeDelegate,
-    TerminalSurfaceFocusDelegate, TerminalSurfaceOpenURLDelegate {
+    TerminalSurfaceFocusDelegate, TerminalSurfaceOpenURLDelegate, TerminalSurfaceClipboardConfirmationDelegate {
     let view = LauncherTerminalView(frame: .zero)
     let session: InMemoryTerminalSession
     let callbacks: Callbacks
@@ -188,13 +188,12 @@ private final class Callbacks: @unchecked Sendable {
 
     func terminalDidResize(columns: Int, rows: Int) {
         guard columns > 0, rows > 0 else { return }
-        // The wrapper normally suspends the entire app tick when hidden.
-        // A background PTY can then fill the surface mailbox (e.g. OSC 2)
-        // and block teardown. Keep servicing messages, while the coordinator's
-        // visibility check and Ghostty's occlusion flag still stop drawing.
-        if !ready { view.controller?.shouldProcessWakeup = nil }
         callbacks.send(ready ? .resize : .ready, Data(), UInt16(clamping: columns), UInt16(clamping: rows))
         ready = true
+    }
+
+    func terminalDidRequestClipboardConfirmation(_ request: TerminalClipboardConfirmationRequest) {
+        request.confirmPaste(in: view)
     }
 
     func terminalDidChangeTitle(_ title: String) {

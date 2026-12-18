@@ -1,0 +1,9 @@
+diff --git a/dist/wasm-bindings.js b/dist/wasm-bindings.js
+--- a/dist/wasm-bindings.js
++++ b/dist/wasm-bindings.js
+@@ -29,3 +29,4 @@
+ function defaultWasmUrl() {
+-    return new URL("../wasm/ghostty-vt.wasm", import.meta.url).href;
++    // The stock binary predates Ghostty e257bb45. Never bundle it as a fallback.
++    throw new Error("Launcher requires an explicit patched Ghostty WASM URL");
+ }

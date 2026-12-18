@@ -8,8 +8,8 @@ well-scoped features are welcome.
 The debug app requires:
 
 - macOS, Linux (Wayland or X11), or Windows 10 1809 and newer
-- Rust 1.96 or newer
-- Bun
+- Rust 1.96.1 or newer
+- Bun matching `packageManager` in [package.json](package.json)
 - A supported agent CLI when testing a provider integration
 
 On Ubuntu and Debian, install the Linux compiler and GPUI runtime
@@ -28,9 +28,26 @@ Install dependencies and start the development watcher from the repository
 root:
 
 ```sh
-bun install
+bun install --frozen-lockfile
+bun scripts/check-workspace-deps.mjs
 bun run dev
 ```
+
+Web and mobile use different React versions. Use the pinned Bun for both
+full and filtered installs to preserve each workspace's React resolution.
+If an existing watcher uses an older Bun, the Web bundler also accepts the
+pinned executable at `.launcher-cache/bun/<version>/bun` (`bun.exe` on Windows).
+If a previous install left stale nested packages, the dependency check lists
+the consumers still resolving them. Move the three generated `node_modules`
+directories aside, then repeat the install and check.
+The mobile workspace keeps Expo's recommended TypeScript 6.0.3. Root
+scripts use TypeScript 7.1.2. Run each workspace's own typecheck command.
+
+The overrides in `package.json` apply only to specific parent versions.
+Recheck Expo fingerprint matching, SVG CSS selectors, and Drizzle's
+TypeScript loader when updating those parents. Remove each override once
+the parent resolves a fixed dependency on its own. For the pinned terminal
+engines and their patches, see [Terminal](docs/terminal.md).
 
 On macOS the watcher builds and signs `target/debug/Launcher Debug.app`; on Linux
 and Windows it builds `target/debug/launcher`. In both cases the provider daemon remains an

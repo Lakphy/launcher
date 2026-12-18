@@ -20,15 +20,23 @@ const daemonPath = join(
 const watchedDirectories = [
   "src",
   "crates",
-  "patches/usvg",
+  "patches",
   "assets",
   "resources",
   "locales",
   "apps/web/src",
+  "apps/web/public",
   "packages/launcher-client/src",
   "scripts",
 ];
-const watchedFiles = ["Cargo.toml", "Cargo.lock", "build.rs"];
+const watchedFiles = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "build.rs",
+  "package.json",
+  "bun.lock",
+  "bunfig.toml",
+];
 const rebuildDebounceMs = 1_000;
 type BuildTarget = "app" | "daemon";
 type HyprlandWorkspace = {

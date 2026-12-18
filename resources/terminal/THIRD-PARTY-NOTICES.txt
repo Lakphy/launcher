@@ -1,20 +1,16 @@
 The macOS terminal includes the following MIT-licensed software.
 
-Ghostty
+Ghostty e92100b9874c
 Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors
 https://github.com/ghostty-org/ghostty
 
-libghostty-spm 1.2.11
+libghostty-spm 2.2.2026121401
 Copyright (c) 2026 @Lakr233
 https://github.com/Lakr233/libghostty-spm
 
-MSDisplayLink 2.1.0
+DisplayLink 3.0.1
 Copyright (c) 2024 Lakr Aream
-https://github.com/Lakr233/MSDisplayLink
-
-Swift sources distributed through expo-libghostty 0.8.1
-Copyright (c) 2026 ArcBox, Inc.
-https://github.com/arcboxlabs/expo-libghostty
+https://github.com/Lakr233/DisplayLink
 
 MIT License
 

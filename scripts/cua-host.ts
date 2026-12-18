@@ -17,6 +17,7 @@ import { join, resolve } from "node:path";
 const root = resolve(import.meta.dir, "..");
 const revision = "1b50c02e2d34734f64d2d22f54eb76cc97b4a663";
 const version = "0.28.0";
+const dependencyPatch = join(root, `patches/cua-driver-${version}.patch`);
 
 export async function prepareCuaHost(): Promise<string> {
   const extension = await readFile(
@@ -27,19 +28,7 @@ export async function prepareCuaHost(): Promise<string> {
     join(root, "resources/computer-use/cua-host.h"),
     "utf8",
   );
-  const compiler = await $`rustc -vV`.quiet().text();
-  const key = createHash("sha256")
-    .update(revision + extension + header + compiler)
-    .digest("hex");
   const cache = join(root, ".launcher-cache/cua-host");
-  const destination = join(cache, key);
-  const library =
-    process.platform === "darwin"
-      ? "libcua_driver_sdk.dylib"
-      : process.platform === "win32"
-        ? "cua_driver_sdk.dll"
-        : "libcua_driver_sdk.so";
-  if (existsSync(join(destination, library))) return destination;
   await mkdir(cache, { recursive: true });
   const source = join(cache, revision);
   if (!existsSync(join(source, "libs/cua-driver/rust/Cargo.lock"))) {
@@ -57,6 +46,37 @@ export async function prepareCuaHost(): Promise<string> {
       await rm(staging, { recursive: true, force: true });
     }
   }
+  const sdk = join(source, "libs/cua-driver/rust");
+  // The SDK has its own rust-toolchain.toml. Xcode 27 can produce a misaligned
+  // LINKEDIT string pool when stripping dylibs targeting macOS 13, including
+  // proc macros loaded by rustc during this build.
+  const compiler = await $`rustc -vV`.cwd(sdk).quiet().text();
+  const config =
+    process.platform === "darwin"
+      ? ["--config", 'profile.release.strip="none"']
+      : [];
+  const key = createHash("sha256")
+    .update(revision + extension + header + compiler)
+    .update(JSON.stringify(config))
+    .update(await readFile(dependencyPatch))
+    .digest("hex");
+  const destination = join(cache, key);
+  const library =
+    process.platform === "darwin"
+      ? "libcua_driver_sdk.dylib"
+      : process.platform === "win32"
+        ? "cua_driver_sdk.dll"
+        : "libcua_driver_sdk.so";
+  if (existsSync(join(destination, library))) return destination;
+  // Always reapply to pristine manifests, even when reusing an older cache.
+  const patchedFiles = [
+    "libs/cua-driver/rust/Cargo.toml",
+    "libs/cua-driver/rust/Cargo.lock",
+    "libs/cua-driver/rust/crates/cursor-theme-cli/Cargo.toml",
+  ];
+  await $`git -C ${source} restore --source=${revision} --worktree -- ${patchedFiles}`;
+  // The two checkouts may use different line endings on Windows.
+  await $`git -C ${source} apply --ignore-space-change ${dependencyPatch}`;
   const abi = join(
     source,
     "libs/cua-driver/rust/crates/cua-driver-sdk/src/abi.rs",
@@ -70,9 +90,7 @@ export async function prepareCuaHost(): Promise<string> {
     await writeFile(abi, extended);
   const target = join(cache, "target");
   console.error("Building Cua SDK native cursor host...");
-  await $`cargo build --locked --release --manifest-path ${join(source, "libs/cua-driver/rust/Cargo.toml")} --target-dir ${target} --package cua-driver-sdk`.cwd(
-    join(source, "libs/cua-driver/rust"),
-  );
+  await $`cargo ${config} build --locked --release --target-dir ${target} --package cua-driver-sdk`.cwd(sdk);
   if (existsSync(join(destination, library))) return destination;
   const staging = await mkdtemp(join(cache, ".host-"));
   try {

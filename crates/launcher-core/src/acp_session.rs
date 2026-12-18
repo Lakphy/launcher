@@ -12,11 +12,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema::{
     ClientCapabilities, Implementation, InitializeRequest, ListSessionsRequest, LoadSessionRequest,
     SessionNotification,
 };
-use agent_client_protocol::{Agent, Client, ConnectionTo};
+use agent_client_protocol::{Agent, Client};
 use anyhow::{Context as _, anyhow};
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -52,9 +53,18 @@ pub(crate) fn catalog_working_directory() -> anyhow::Result<PathBuf> {
     Ok(directory)
 }
 
-fn initialize_request() -> InitializeRequest {
+/// Advertise model controls only for live sessions and picker discovery.
+/// Session listing and history import use the same V1 handshake without extensions.
+pub(crate) fn initialize_request(model_provider: Option<ProviderKind>) -> InitializeRequest {
+    let mut capabilities = ClientCapabilities::new().terminal(false);
+    if model_provider == Some(ProviderKind::Cursor) {
+        // Cursor exposes parameterized model options only when the client opts in.
+        let mut meta = serde_json::Map::new();
+        meta.insert("parameterizedModelPicker".to_owned(), Value::Bool(true));
+        capabilities = capabilities.meta(meta);
+    }
     InitializeRequest::new(ProtocolVersion::V1)
-        .client_capabilities(ClientCapabilities::new().terminal(false))
+        .client_capabilities(capabilities)
         .client_info(Implementation::new("launcher", env!("CARGO_PKG_VERSION")))
 }
 
@@ -104,12 +114,11 @@ pub fn list_provider_sessions(
             .collect()
     };
 
-    let request = Client
-        .builder()
-        .name("launcher-session-catalog")
-        .connect_with(agent, async move |connection: ConnectionTo<Agent>| {
+    let request = Client.v1().name("launcher-session-catalog").connect_with(
+        agent,
+        async move |connection: ConnectionTo<Agent>| {
             let initialize = connection
-                .send_request(initialize_request())
+                .send_request(initialize_request(None))
                 .block_task()
                 .await?;
             if initialize
@@ -170,7 +179,8 @@ pub fn list_provider_sessions(
             found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
             found.truncate(limit);
             Ok(found)
-        });
+        },
+    );
     smol::block_on(smol::future::race(
         async move { request.await.map_err(anyhow::Error::new) },
         async move {
@@ -202,7 +212,7 @@ pub fn provider_session_history(
     let session_id = session_id.to_owned();
 
     let request = Client
-        .builder()
+        .v1()
         .name("launcher-session-import")
         .on_receive_notification(
             async move |notification: SessionNotification, _connection| {
@@ -215,12 +225,12 @@ pub fn provider_session_history(
         )
         .connect_with(agent, async move |connection: ConnectionTo<Agent>| {
             let initialize = connection
-                .send_request(initialize_request())
+                .send_request(initialize_request(None))
                 .block_task()
                 .await?;
             if !initialize.agent_capabilities.load_session {
                 return Err(agent_client_protocol::Error::new(
-                    agent_client_protocol::ErrorCode::MethodNotFound.into(),
+                    agent_client_protocol::ErrorCode::METHOD_NOT_FOUND,
                     "the agent does not support session/load",
                 ));
             }
@@ -370,6 +380,28 @@ mod tests {
                 assert!(!directory.starts_with(home.join(protected)));
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_sdk_lists_and_replays_only_visible_messages() {
+        let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/driver/fixtures/acp.sh");
+        let sessions = list_provider_sessions(ProviderKind::Cursor, &binary, &[], 10).unwrap();
+        assert_eq!(sessions.len(), 1);
+        let session = &sessions[0];
+        assert_eq!(session.cursor.native_id(), "saved");
+        let history = provider_session_history(
+            ProviderKind::Cursor,
+            &binary,
+            &session.cwd,
+            session.cursor.native_id(),
+            10,
+        )
+        .unwrap();
+        assert_eq!(history.turns.len(), 1);
+        assert_eq!(history.messages.len(), 2);
+        assert_eq!(history.messages[0].content, "old question");
+        assert_eq!(history.messages[1].content, "old answer");
     }
 
     #[test]

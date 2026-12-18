@@ -16,7 +16,7 @@ describe('compactReviewPatch', () => {
     const patch = hydratedFilePatch('one.txt', 20) + hydratedFilePatch('two.txt', 30)
 
     const compacted = compactReviewPatch(patch)
-    const files = parsePatchFiles(compacted, 'test', true).flatMap((entry) => entry.files)
+    const files = parsePatchFiles(compacted, { cacheKeyPrefix: 'test', throwOnError: true }).flatMap((entry) => entry.files)
 
     expect(files).toHaveLength(2)
     expect(compacted).toContain('@@ -17,7 +17,7 @@')
@@ -28,10 +28,12 @@ describe('compactReviewPatch', () => {
   test('hydrates a compact file when unchanged context is expanded', async () => {
     const patch = hydratedFilePatch('one.txt', 20)
     const compacted = compactReviewPatch(patch)
-    const file = parsePatchFiles(compacted, 'compact', true)[0]?.files[0]
+    const file = parsePatchFiles(compacted, { cacheKeyPrefix: 'compact', throwOnError: true })[0]?.files[0]
     expect(file).toBeDefined()
 
     const loaded = await createReviewDiffLoader(patch, 'test')(file!)
+    expect(loaded.newFile?.cacheKey).toContain('test:full')
+    expect(file?.cacheKey).toContain('compact')
     const hydrated = hydratePartialDiff('clone', file!, loaded)
 
     expect(hydrated.isPartial).toBe(false)

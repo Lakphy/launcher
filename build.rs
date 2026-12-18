@@ -23,6 +23,8 @@ fn main() {
 
 fn build_ghostty() {
     println!("cargo:rerun-if-changed=scripts/build-ghostty.sh");
+    println!("cargo:rerun-if-changed=scripts/ghostty-apple.sh");
+    println!("cargo:rerun-if-changed=resources/terminal/LauncherClipboard.swift");
     println!("cargo:rerun-if-changed=resources/terminal/LauncherTerminal.swift");
     for key in [
         "LAUNCHER_GHOSTTY",

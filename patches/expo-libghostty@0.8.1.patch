@@ -1,47 +1,274 @@
-diff --git a/ios/vendor/GhosttyTerminal/Platform/UIKit/UITerminalView+UITextInput.swift b/ios/vendor/GhosttyTerminal/Platform/UIKit/UITerminalView+UITextInput.swift
-index f2fc42e015abe04eb3c9f5c2ced4b2f9771ee820..28dc4f594a2918b1314498da884f52b47fae26e6 100644
---- a/ios/vendor/GhosttyTerminal/Platform/UIKit/UITerminalView+UITextInput.swift
-+++ b/ios/vendor/GhosttyTerminal/Platform/UIKit/UITerminalView+UITextInput.swift
-@@ -69,9 +69,42 @@
-                 }
-             #endif
- 
-+            // The software keyboard's Return arrives as a text insertion of
-+            // "\n". The text path is paste-like — with bracketed paste active
-+            // the shell inserts a literal newline into its edit buffer
-+            // instead of accepting the line — so Return must travel the key
-+            // path, the way a hardware keyboard delivers it. Longer strings
-+            // containing newlines (dictation, actual pastes) stay on the
-+            // text path, where paste semantics are correct.
-+            if text == "\n" {
-+                sendReturnKey()
-+                return
-+            }
+diff --git a/android/CMakeLists.txt b/android/CMakeLists.txt
+--- a/android/CMakeLists.txt
++++ b/android/CMakeLists.txt
+@@ -4,11 +4,20 @@
+ set(CMAKE_CXX_STANDARD 17)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+-# Prebuilt libghostty-vt for this ABI (fetched into vendor/ at install time;
+-# see scripts/ and vendor-manifest.json).
++# Use Launcher's patched VT engine for both ABIs. Keep the exact headers and
++# font from the pinned expo-libghostty vendor package. Never link its old VT.
++find_file(LAUNCHER_VT android-vt.tar.gz
++  PATHS "${CMAKE_CURRENT_SOURCE_DIR}/../../.." "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.."
++  PATH_SUFFIXES resources/terminal NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
++set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${LAUNCHER_VT}")
++file(SHA256 "${LAUNCHER_VT}" VT_SHA)
++if(NOT VT_SHA STREQUAL "f4f7a679a659dad67e7344d7299129e4dc448e8ea35d966c17a68fff8c8a6c9f")
++  message(FATAL_ERROR "Launcher Android VT archive checksum mismatch")
++endif()
++file(ARCHIVE_EXTRACT INPUT "${LAUNCHER_VT}" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/vt")
+ add_library(ghostty-vt STATIC IMPORTED)
+ set_target_properties(ghostty-vt PROPERTIES
+-  IMPORTED_LOCATION ${CMAKE_CURRENT_SOURCE_DIR}/vendor/${ANDROID_ABI}/libghostty-vt.a)
++  IMPORTED_LOCATION "${CMAKE_CURRENT_BINARY_DIR}/vt/${ANDROID_ABI}/libghostty-vt.a")
+
+ add_library(expolibghostty SHARED src/main/cpp/ghostty_jni.cpp)
+
+diff --git a/android/src/main/assets/launcher-terminal-licenses.txt b/android/src/main/assets/launcher-terminal-licenses.txt
+new file mode 100644
+--- /dev/null
++++ b/android/src/main/assets/launcher-terminal-licenses.txt
+@@ -0,0 +1,30 @@
++Launcher Android terminal
 +
-             inputHandler.insertText(text)
++Ghostty b0947378349e with the cursor page ownership fix from e257bb45
++https://github.com/ghostty-org/ghostty
++
++uucode 0.2.0
++https://github.com/jacobsandlund/uucode
++
++MIT License
++
++Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors
++Copyright (c) 2026 Jacob Sandlund
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/expo-module.config.json b/expo-module.config.json
+--- a/expo-module.config.json
++++ b/expo-module.config.json
+@@ -1,6 +1,7 @@
+ {
+   "platforms": ["apple", "android"],
+   "apple": {
++    "swiftModuleName": "ExpoLibghostty",
+     "modules": ["ExpoLibghosttyModule"]
+   },
+   "android": {
+diff --git a/ios/ExpoLibghosttyView.swift b/ios/ExpoLibghosttyView.swift
+index 12925b5..4d13412 100644
+--- a/ios/ExpoLibghosttyView.swift
++++ b/ios/ExpoLibghosttyView.swift
+@@ -1,10 +1,20 @@
+ import ExpoModulesCore
+ import GhosttyTerminal
++import UIKit
+
+ // Ghostty-backed terminal view. The JS side owns transport and session
+ // lifecycle; this view only renders bytes pushed via `write` and reports
+ // user input / grid resizes back through events.
+-class ExpoLibghosttyView: ExpoView {
++class ExpoLibghosttyView: ExpoView, TerminalSurfaceClipboardConfirmationDelegate {
++  private static let controller = TerminalController { config in
++    config.withCustom("clipboard-read", "deny")
++    config.withCustom("clipboard-write", "deny")
++  }
++
++  func terminalDidRequestClipboardConfirmation(_ request: TerminalClipboardConfirmationRequest) {
++    request.confirmPaste(in: terminalView)
++  }
++
+   private let terminalView = TerminalView(frame: .zero)
+   private var session: InMemoryTerminalSession?
+
+@@ -39,7 +49,7 @@ class ExpoLibghosttyView: ExpoView {
          }
- 
-+        /// Deliver Return exactly as a hardware keyboard would: one Enter key
-+        /// event through the core's key encoder, so terminal modes (kitty
-+        /// keyboard protocol included) keep deciding the bytes.
-+        private func sendReturnKey() {
-+            let usage = UInt16(UIKeyboardHIDUsage.keyboardReturnOrEnter.rawValue)
-+
-+            var keyEvent = ghostty_input_key_s()
-+            keyEvent.action = GHOSTTY_ACTION_PRESS
-+            keyEvent.mods = ghostty_input_mods_e(rawValue: 0)
-+            keyEvent.keycode = TerminalHardwareKeyRouter.appKitKeyCodeForUIKit(
-+                usage: usage
-+            )
-+            keyEvent.composing = false
-+
-+            let carriageReturn = "\r"
-+            carriageReturn.withCString { ptr in
-+                keyEvent.text = ptr
-+                surface?.sendKeyEvent(keyEvent)
-+            }
+       }
+     }
+-    _ = TerminalController.shared.setTheme(TerminalTheme(light: config, dark: config))
++    _ = Self.controller.setTheme(TerminalTheme(light: config, dark: config))
+   }
+
+   let onInput = EventDispatcher()
+@@ -51,19 +61,24 @@ class ExpoLibghosttyView: ExpoView {
+
+     let session = InMemoryTerminalSession(
+       write: { [weak self] data in
+-        self?.onInput([
+-          "data": data.base64EncodedString(),
+-          "text": String(decoding: data, as: UTF8.self),
+-        ])
++        DispatchQueue.main.async { [weak self] in
++          self?.onInput([
++            "data": data.base64EncodedString(),
++            "text": String(decoding: data, as: UTF8.self),
++          ])
 +        }
-+
-         open func deleteBackward() {
-             if inputHandler.deleteBackwardInMarkedText() {
-                 TerminalDebugLog.log(.input, "deleteBackward handled by marked text")
+       },
+       resize: { [weak self] viewport in
+-        self?.onResize(["cols": viewport.columns, "rows": viewport.rows])
++        DispatchQueue.main.async { [weak self] in
++          self?.onResize(["cols": viewport.columns, "rows": viewport.rows])
++        }
+       }
+     )
+     self.session = session
+     // Without a controller the coordinator never builds a surface
+     // ("surface rebuild skipped: missing controller").
+-    terminalView.controller = TerminalController.shared
++    terminalView.delegate = self
++    terminalView.controller = Self.controller
+     terminalView.configuration = TerminalSurfaceOptions(backend: .inMemory(session))
+     terminalView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+     addSubview(terminalView)
+diff --git a/ios/GhosttyKit.podspec b/ios/GhosttyKit.podspec
+index 364f73c..8a3c1e9 100644
+--- a/ios/GhosttyKit.podspec
++++ b/ios/GhosttyKit.podspec
+@@ -3,7 +3,7 @@
+ # scripts/download-xcframework.mjs fetches (checksum-pinned) at install time.
+ Pod::Spec.new do |s|
+   s.name    = 'GhosttyKit'
+-  s.version = '1.2.11'
++  s.version = '2.2.2026121401'
+   s.summary = "Ghostty's libghostty C API for Apple platforms (vendored by expo-libghostty)."
+   s.author  = { 'Lakr233' => 'https://github.com/Lakr233' }
+   s.homepage = 'https://github.com/Lakr233/libghostty-spm'
+diff --git a/ios/GhosttyTerminal.podspec b/ios/GhosttyTerminal.podspec
+index 41f4b94..bdce10e 100644
+--- a/ios/GhosttyTerminal.podspec
++++ b/ios/GhosttyTerminal.podspec
+@@ -2,7 +2,7 @@
+ # Swift wrapper layer: native terminal views, input/IME handling, display link.
+ Pod::Spec.new do |s|
+   s.name    = 'GhosttyTerminal'
+-  s.version = '1.2.11'
++  s.version = '2.2.2026121401'
+   s.summary = 'Ghostty-powered native terminal view (vendored by expo-libghostty).'
+   s.author  = { 'Lakr233' => 'https://github.com/Lakr233' }
+   s.homepage = 'https://github.com/Lakr233/libghostty-spm'
+@@ -17,5 +17,12 @@ Pod::Spec.new do |s|
+   s.dependency 'MSDisplayLink'
+
+   s.source_files = 'vendor/GhosttyTerminal/**/*.swift'
+-  s.resource_bundles = { 'GhosttyTerminal_privacy' => 'privacy/GhosttyTerminal/PrivacyInfo.xcprivacy' }
++  s.resource_bundles = {
++    'GhosttyTerminal_privacy' => 'privacy/GhosttyTerminal/PrivacyInfo.xcprivacy',
++    'Launcher_GhosttyTerminal' => [
++      'vendor/GhosttyTerminal/Resources/Ghostty',
++      'vendor/GhosttyTerminal/Resources/terminfo',
++      'vendor/GhosttyTerminal/Resources/Localization/*.lproj/*.strings',
++    ],
++  }
+ end
+diff --git a/ios/MSDisplayLink.podspec b/ios/MSDisplayLink.podspec
+index c535525..ef5d2c7 100644
+--- a/ios/MSDisplayLink.podspec
++++ b/ios/MSDisplayLink.podspec
+@@ -1,11 +1,12 @@
+-# Vendored from https://github.com/Lakr233/MSDisplayLink (MIT) — see ios/vendor/README.md.
++# Vendored from https://github.com/Lakr233/DisplayLink (MIT) — see ios/vendor/README.md.
+ # Upstream ships SPM only; this pod exists because CocoaPods cannot consume SPM packages.
+ Pod::Spec.new do |s|
+   s.name    = 'MSDisplayLink'
+-  s.version = '2.1.0'
++  s.version = '3.0.1'
++  s.module_name = 'DisplayLink'
+   s.summary = 'Cross-platform DisplayLink (vendored by expo-libghostty).'
+   s.author  = { 'Lakr233' => 'https://github.com/Lakr233' }
+-  s.homepage = 'https://github.com/Lakr233/MSDisplayLink'
++  s.homepage = 'https://github.com/Lakr233/DisplayLink'
+   s.license  = { :type => 'MIT', :file => 'vendor/LICENSE-MSDisplayLink.txt' }
+   s.source   = { :git => 'https://github.com/arcboxlabs/expo-libghostty.git' }
+   s.static_framework = true
+@@ -13,6 +14,6 @@ Pod::Spec.new do |s|
+   s.ios.deployment_target = '15.1'
+   s.swift_version = '6.0'
+
+-  s.source_files = 'vendor/MSDisplayLink/**/*.swift'
++  s.source_files = 'vendor/DisplayLink/**/*.swift'
+   s.resource_bundles = { 'MSDisplayLink_privacy' => 'privacy/MSDisplayLink/PrivacyInfo.xcprivacy' }
+ end
+diff --git a/scripts/download-xcframework.mjs b/scripts/download-xcframework.mjs
+index 86132ce..ed0705f 100644
+--- a/scripts/download-xcframework.mjs
++++ b/scripts/download-xcframework.mjs
+@@ -1,51 +1,18 @@
+ #!/usr/bin/env node
+-// Fetch the pre-built libghostty XCFramework pinned in vendor-manifest.json
+-// into ios/vendor/Frameworks/. Runs on postinstall; idempotent (skips when the
+-// extracted framework already matches the pinned checksum). The zip is
+-// SHA256-verified against the same checksum the upstream SPM binary target pins.
+-//
+-// pnpm users: pnpm blocks dependency postinstall scripts by default — allow
+-// `expo-libghostty` (e.g. `allowBuilds` in pnpm-workspace.yaml) or run
+-// `node node_modules/expo-libghostty/scripts/download-xcframework.mjs` manually.
+-
+-import { createHash } from 'node:crypto';
+-import { existsSync } from 'node:fs';
+-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
++// macOS and iOS compile the same checksum-pinned Swift sources and C library.
+ import { execFileSync } from 'node:child_process';
++import { existsSync } from 'node:fs';
+ import { dirname, join } from 'node:path';
+ import { fileURLToPath } from 'node:url';
+
+-const root = dirname(dirname(fileURLToPath(import.meta.url)));
+-const manifest = JSON.parse(await readFile(join(root, 'vendor-manifest.json'), 'utf8'));
+-const { url, sha256 } = manifest['libghostty-spm'].xcframework;
+-
+-const frameworksDir = join(root, 'ios', 'vendor', 'Frameworks');
+-const frameworkDir = join(frameworksDir, 'GhosttyKit.xcframework');
+-const stampFile = join(frameworksDir, '.checksum');
+-
+-if (existsSync(frameworkDir) && existsSync(stampFile)) {
+-  const stamp = (await readFile(stampFile, 'utf8')).trim();
+-  if (stamp === sha256) {
+-    console.log('[expo-libghostty] GhosttyKit.xcframework up to date');
+-    process.exit(0);
++if (process.platform === 'darwin') {
++  const root = dirname(dirname(fileURLToPath(import.meta.url)));
++  let workspace = root;
++  while (!existsSync(join(workspace, 'scripts', 'ghostty-apple.sh'))) {
++    if (workspace === dirname(workspace)) throw new Error('Launcher Apple terminal build script missing');
++    workspace = dirname(workspace);
+   }
++  execFileSync('/bin/zsh', [
++    join(workspace, 'scripts', 'ghostty-apple.sh'), 'ios', join(root, 'ios', 'vendor'),
++  ], { stdio: 'inherit' });
+ }
+-
+-console.log(`[expo-libghostty] downloading GhosttyKit.xcframework (${url})`);
+-const response = await fetch(url, { redirect: 'follow' });
+-if (!response.ok) throw new Error(`download failed: HTTP ${response.status}`);
+-const zip = Buffer.from(await response.arrayBuffer());
+-
+-const actual = createHash('sha256').update(zip).digest('hex');
+-if (actual !== sha256) {
+-  throw new Error(`checksum mismatch: expected ${sha256}, got ${actual}`);
+-}
+-
+-await rm(frameworkDir, { recursive: true, force: true });
+-await mkdir(frameworksDir, { recursive: true });
+-const zipPath = join(frameworksDir, 'GhosttyKit.xcframework.zip');
+-await writeFile(zipPath, zip);
+-execFileSync('unzip', ['-oq', zipPath, '-d', frameworksDir]);
+-await rm(zipPath);
+-await writeFile(stampFile, `${sha256}\n`);
+-console.log('[expo-libghostty] GhosttyKit.xcframework ready');

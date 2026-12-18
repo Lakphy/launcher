@@ -6,7 +6,7 @@ import {
   type SupportedLanguages,
   type ThemeTypes,
 } from '@pierre/diffs'
-import { Editor, type EditorOptions } from '@pierre/diffs/edit'
+import { Editor, type EditorFactory, type EditorOptions } from '@pierre/diffs/edit'
 import {
   CodeView,
   EditProvider,
@@ -140,35 +140,27 @@ export interface CodeDiffSurfaceHandle {
   scrollToFile: (id: string) => void
 }
 
+const createEditor: EditorFactory<undefined, undefined> = (type, options, key) =>
+  new Editor(type, options, key)
+
 export function CodeFileSurface({
   path,
   contents,
   cacheKey,
-  editor,
   onChange,
-  onEditor,
   onFocus,
 }: {
   path: string
   contents: string
   cacheKey?: string
-  editor?: Editor<undefined>
   onChange: (contents: string) => void
-  onEditor?: (editor: Editor<undefined>) => void
   onFocus?: () => void
 }) {
   const { t } = useI18n()
   const themeType = useResolvedTheme()
-  const editorRef = useRef<Editor<undefined> | null>(null)
-  const [createFileEditor] = useState(() => (options: EditorOptions<undefined>) => {
-    const nextEditor = editor ?? new Editor<undefined>({ ...options, persistState: true })
-    if (editor) nextEditor.setOptions({ ...options, persistState: true })
-    editorRef.current = nextEditor
-    onEditor?.(nextEditor)
-    return nextEditor
-  })
+  const editorRef = useRef<Editor<'file'> | null>(null)
   // Diffs owns the live document while this surface is mounted. Keep the seed
-  // on every keystroke. A path or disk-revision change remounts this surface.
+  // stable on every keystroke. A path or disk-revision change remounts this surface.
   const [file] = useState(() => ({
     name: path,
     contents,
@@ -182,9 +174,9 @@ export function CodeFileSurface({
     themeType,
     unsafeCSS: fullHeightEditorCSS,
   }
-  const editorOptions: EditorOptions<undefined> = {
-    persistState: true,
-    onChange: (nextFile) => onChange(nextFile.contents),
+  const editorOptions: EditorOptions<'file', undefined, undefined> = {
+    onAttach: (editor) => { editorRef.current = editor },
+    onChange: ({ file }) => onChange(file.contents),
     onFocus,
   }
   const focusEditorFromCanvas = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -206,7 +198,7 @@ export function CodeFileSurface({
   }
 
   return (
-    <EditProvider createEditor={createFileEditor}>
+    <EditProvider createEditor={createEditor}>
       <div {...stylex.props(surfaceStyles.editorWrap)} onPointerDown={focusEditorFromCanvas}>
         <DiffsFile
           className="launcher-code-editor launcher-code-surface"
@@ -263,7 +255,7 @@ function CodeDiffSurfaceContent({
 }) {
   const { t } = useI18n()
   const themeType = useResolvedTheme()
-  const codeView = useRef<CodeViewHandle<undefined>>(null)
+  const codeView = useRef<CodeViewHandle<undefined, undefined>>(null)
   const [readyCacheKey, setReadyCacheKey] = useState<string | null>(null)
   const [model] = useState(() => {
     // The daemon hydrates review patches so the native client can expand any
@@ -271,7 +263,7 @@ function CodeDiffSurfaceContent({
     // lazily expose the hydrated file contents when Diffs expands a gap.
     const cacheKey = `workspace-${fastHash(patch)}`
     const reviewPatch = compactReviewPatch(patch)
-    const diffItems = parsePatchFiles(reviewPatch, `${cacheKey}:compact`, true)
+    const diffItems = parsePatchFiles(reviewPatch, { cacheKeyPrefix: `${cacheKey}:compact`, throwOnError: true })
       .flatMap((entry) => entry.files)
       .map((fileDiff, index) => ({
         id: `${fileDiff.name}-${index}`,
@@ -290,7 +282,7 @@ function CodeDiffSurfaceContent({
     return {
       cacheKey,
       files,
-      items: diffItems satisfies CodeViewItem[],
+      items: diffItems satisfies CodeViewItem<undefined>[],
       loadDiffFiles: completeContext ? createReviewDiffLoader(patch, cacheKey) : undefined,
     }
   })

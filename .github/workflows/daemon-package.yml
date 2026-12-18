@@ -9,6 +9,7 @@ on:
       - ".github/workflows/daemon-package.yml"
       - ".cargo/**"
       - "Cargo.*"
+      - "package.json"
       - "apps/web/src/lib/daemon-api.ts"
       - "crates/**"
       - "db/**"
@@ -51,18 +52,18 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: "^24.24.0"
           package-manager-cache: false
       - uses: oven-sh/setup-bun@v2
       - name: Verify native toolchain
         run: |
-          rustup toolchain install 1.96.0 --profile minimal
-          rustup default 1.96.0
+          rustup toolchain install 1.96.1 --profile minimal
+          rustup default 1.96.1
           rustc -vV | grep -Fx 'host: ${{ matrix.target }}'
           node --version
           npm --version
@@ -72,7 +73,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/release
-          key: daemon-${{ matrix.runner }}-rust-1.96.0-${{ hashFiles('Cargo.lock') }}
+          key: daemon-${{ matrix.runner }}-rust-1.96.1-${{ hashFiles('Cargo.lock') }}
       - name: Build and isolate a test predecessor
         env:
           LAUNCHER_BUILD_ID: test-${{ github.sha }}-${{ matrix.target }}-${{ github.run_id }}

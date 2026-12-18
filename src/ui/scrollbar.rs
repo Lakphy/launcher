@@ -440,6 +440,51 @@ where
 mod tests {
     use super::*;
 
+    #[gpui::test]
+    fn resizing_a_long_list_keeps_the_scroll_range_without_building_offscreen_rows(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let rows = ListState::new(1_000, gpui::ListAlignment::Top, px(0.0));
+        let builds = Rc::new(Cell::new(0));
+        struct Transcript(ListState, Rc<Cell<usize>>);
+        impl gpui::Render for Transcript {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let builds = self.1.clone();
+                gpui::list(self.0.clone(), move |_, _, _| {
+                    builds.set(builds.get() + 1);
+                    gpui::div().h(px(40.0)).w_full().into_any()
+                })
+                .size_full()
+            }
+        }
+        let view = cx.update(|_, cx| cx.new(|_| Transcript(rows.clone(), builds.clone())));
+        let mut layout = |width| {
+            builds.set(0);
+            cx.draw(
+                point(px(0.0), px(0.0)),
+                size(px(width), px(800.0)),
+                |_, _| view.clone().into_any_element(),
+            );
+        };
+
+        // Scroll back from the tail so all pages have known heights.
+        for item_ix in (0..1_000).step_by(20).rev() {
+            rows.scroll_to(gpui::ListOffset {
+                item_ix,
+                offset_in_item: px(0.0),
+            });
+            layout(700.0);
+        }
+        assert_eq!(rows.max_offset(), px(39_200.0));
+        for width in [720.0, 650.0, 800.0] {
+            layout(width);
+            assert_eq!(rows.viewport_height(), px(800.0));
+            assert_eq!(rows.max_offset(), px(39_200.0));
+            assert_eq!(builds.get(), 20);
+        }
+    }
+
     fn track() -> Bounds<Pixels> {
         Bounds::new(point(px(500.0), px(100.0)), size(px(11.0), px(400.0)))
     }

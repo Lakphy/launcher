@@ -26,7 +26,7 @@ jobs:
       tag: ${{ steps.resolve.outputs.tag }}
       published: ${{ steps.published.outputs.published }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Resolve version from Cargo.toml
         id: resolve
@@ -75,14 +75,14 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: oven-sh/setup-bun@v2
 
       - name: Install Rust
         run: |
-          rustup toolchain install 1.96.0 --profile minimal
-          rustup default 1.96.0
+          rustup toolchain install 1.96.1 --profile minimal
+          rustup default 1.96.1
 
       - name: Install Linux dependencies
         run: |
@@ -106,9 +106,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ubuntu-22.04-rust-1.96.0-release-${{ hashFiles('Cargo.lock') }}
+          key: ubuntu-22.04-rust-1.96.1-release-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ubuntu-22.04-rust-1.96.0-release-
+            ubuntu-22.04-rust-1.96.1-release-
 
       # `target/` is restored from the release cache, so the previous
       # release's bundles are still sitting in `target/release` when this one
@@ -135,14 +135,14 @@ jobs:
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: oven-sh/setup-bun@v2
 
       - name: Install Rust
         run: |
-          rustup toolchain install 1.96.0 --profile minimal
-          rustup default 1.96.0
+          rustup toolchain install 1.96.1 --profile minimal
+          rustup default 1.96.1
 
       - name: Install Linux dependencies
         run: |
@@ -166,9 +166,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ubuntu-22.04-arm-rust-1.96.0-release-${{ hashFiles('Cargo.lock') }}
+          key: ubuntu-22.04-arm-rust-1.96.1-release-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ubuntu-22.04-arm-rust-1.96.0-release-
+            ubuntu-22.04-arm-rust-1.96.1-release-
 
       # `target/` is restored from the release cache, so the previous
       # release's bundles are still sitting in `target/release` when this one
@@ -192,12 +192,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         run: |
-          rustup toolchain install 1.96.0 --profile minimal
-          rustup default 1.96.0
+          rustup toolchain install 1.96.1 --profile minimal
+          rustup default 1.96.1
           rustup target add x86_64-pc-windows-msvc
 
       - uses: oven-sh/setup-bun@v2
@@ -211,9 +211,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: windows-latest-rust-1.96.0-release-${{ hashFiles('Cargo.lock') }}
+          key: windows-latest-rust-1.96.1-release-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            windows-latest-rust-1.96.0-release-
+            windows-latest-rust-1.96.1-release-
 
       # `target/` is restored from the release cache, so the previous
       # release's bundles are still sitting in `target/release` when this one
@@ -242,12 +242,12 @@ jobs:
     runs-on: windows-11-arm
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         run: |
-          rustup toolchain install 1.96.0 --profile minimal
-          rustup default 1.96.0
+          rustup toolchain install 1.96.1 --profile minimal
+          rustup default 1.96.1
           rustup target add aarch64-pc-windows-msvc
 
       - uses: oven-sh/setup-bun@v2
@@ -261,9 +261,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: windows-11-arm-rust-1.96.0-release-${{ hashFiles('Cargo.lock') }}
+          key: windows-11-arm-rust-1.96.1-release-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            windows-11-arm-rust-1.96.0-release-
+            windows-11-arm-rust-1.96.1-release-
 
       # `target/` is restored from the release cache, so the previous
       # release's bundles are still sitting in `target/release` when this one
@@ -292,12 +292,12 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         run: |
-          rustup toolchain install 1.96.0 --profile minimal
-          rustup default 1.96.0
+          rustup toolchain install 1.96.1 --profile minimal
+          rustup default 1.96.1
 
       - uses: oven-sh/setup-bun@v2
 
@@ -310,9 +310,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: macos-latest-rust-1.96.0-release-${{ hashFiles('Cargo.lock') }}
+          key: macos-latest-rust-1.96.1-release-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            macos-latest-rust-1.96.0-release-
+            macos-latest-rust-1.96.1-release-
 
       - name: Detect Apple signing
         id: apple
@@ -510,7 +510,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: oven-sh/setup-bun@v2
 

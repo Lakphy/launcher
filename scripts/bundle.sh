@@ -61,7 +61,7 @@ fi
 debug_adhoc_requirement="=designated => identifier \"$bundle_identifier\""
 if [ "${LAUNCHER_SKIP_CARGO_BUILD:-0}" != "1" ]; then
   if [ "$profile" = "release" ]; then
-    cargo build --release --package launcher --bin launcher --bin launcher_js_repl --package launcher-daemon --bin launcher-daemon
+    cargo build --locked --release --package launcher --bin launcher --bin launcher_js_repl --package launcher-daemon --bin launcher-daemon
   else
     cargo build --package launcher --bin launcher --bin launcher_js_repl
   fi
@@ -142,8 +142,8 @@ fi
 # the same distribution's bin/ tools (generate_appcast, sign_update) sign
 # releases, so both come from one pinned archive cached outside target/ where
 # `cargo clean` cannot evict it. Bump the version and checksum together.
-sparkle_version="2.9.4"
-sparkle_sha256="ce89daf967db1e1893ed3ebd67575ed82d3902563e3191ca92aaec9164fbdef9"
+sparkle_version="2.11.0"
+sparkle_sha256="34940e60a4f8a0b1c3bcbb8a6ecc15a0708b55d0b667e9a3bfc732df354bb89e"
 sparkle_cache_root=".launcher-cache/sparkle"
 sparkle_cache_entry="$sparkle_cache_root/$sparkle_version"
 sparkle_framework_source="$sparkle_cache_entry/Sparkle.framework"
@@ -178,6 +178,7 @@ mv "$web_staging" "$contents/Resources/web-ui"
 cp resources/Info.plist "$contents/Info.plist"
 cp "resources/$icon_file" "$contents/Resources/AppIcon.icns"
 cp resources/terminal/THIRD-PARTY-NOTICES.txt "$contents/Resources/Terminal-Notices.txt"
+zsh scripts/ghostty-apple.sh resources "$contents/Resources/Launcher_GhosttyTerminal.bundle" "$profile"
 cp resources/computer-use/pi-extension.ts "$contents/Resources/computer-use/pi-extension.ts"
 bun scripts/cua-api.ts "$cached_helper_bundle/Contents/MacOS/$helper_name" "$contents/Resources/skills/launcher-computer-use/SKILL.md"
 frameworks_directory="$contents/Frameworks"

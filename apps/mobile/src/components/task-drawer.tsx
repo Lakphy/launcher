@@ -148,9 +148,9 @@ function TaskDrawerContent({
     if (!open) return;
     let timer: ReturnType<typeof setInterval> | undefined;
     const refresh = () => setNow(Date.now());
-    const updateClock = (state: string | null) => {
+    const updateClock = (state: typeof AppState.currentState) => {
       clearInterval(timer);
-      if (state === 'active' || state === null) {
+      if (state === 'active' || state == null) {
         refresh();
         timer = setInterval(refresh, 30_000);
       }

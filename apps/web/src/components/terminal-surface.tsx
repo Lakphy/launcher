@@ -5,6 +5,7 @@ import { GhosttyCore } from '@wterm/ghostty'
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { useDaemon } from '@/lib/daemon-context'
 import { useI18n } from '@/lib/i18n'
+import wasmPath from '@/lib/ghostty-vt.wasm?url'
 import { WebTerminal } from '@/lib/web-terminal'
 import { colors, fonts } from '@/styles/tokens.stylex'
 import { Button } from './primitives'
@@ -60,7 +61,7 @@ export function TerminalSurface({
     let active = true
     // wterm measures cell width on mount, so initialize in a visible panel.
     const cellFont = document.fonts?.load('13px "Google Sans Code"', 'W').catch(() => {})
-    void Promise.all([GhosttyCore.load(), cellFont])
+    void Promise.all([GhosttyCore.load({ wasmPath }), cellFont])
       .then(([loaded]) => {
         if (active) setCore(loaded)
       })

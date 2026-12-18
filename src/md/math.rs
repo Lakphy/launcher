@@ -253,6 +253,9 @@ fn typeset(latex: &Arc<str>, display: bool) -> anyhow::Result<Arc<DisplayList>> 
         ..Default::default()
     };
     let layout = ratex_layout::layout(&ast, &options);
+    // Bound drawing work before allocating the display list. Our cache has a
+    // tighter limit on the number of items it will retain.
+    ratex_layout::validate_layout(&layout).map_err(anyhow::Error::msg)?;
     let list = Arc::new(ratex_layout::to_display_list(&layout));
     anyhow::ensure!(list.items.len() <= 8192, "math layout limit");
     let mut cache = LAYOUTS.lock().unwrap();
@@ -347,6 +350,14 @@ mod tests {
         assert!(typeset(&Arc::from(r"\notARealMathCommand{x}"), false).is_err());
         assert!(typeset(&Arc::from("x".repeat(MAX_SOURCE_BYTES + 1)), false).is_err());
         assert!(typeset(&Arc::from(""), false).is_err());
+    }
+
+    #[test]
+    fn oversized_dashed_array_is_rejected_before_building_drawing_items() {
+        // A short input can describe tens of thousands of individual dashes.
+        let source = Arc::from(r"\begin{array}{:c:}\rule{1em}{15000em}\end{array}");
+        let error = typeset(&source, true).err().expect("layout exceeds budget");
+        assert!(error.to_string().contains("Layout resource limit"));
     }
 
     #[test]

@@ -19,7 +19,7 @@ import {
   type TerminalTarget,
   type WorkingTreeEntry,
 } from "@launcher/client";
-import { TerminalView, type TerminalViewRef } from "expo-libghostty";
+import type { TerminalViewProps, TerminalViewRef } from "expo-libghostty";
 import * as Crypto from "expo-crypto";
 import {
   useCallback,
@@ -27,6 +27,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentType,
   type ReactNode,
 } from "react";
 import {
@@ -65,6 +66,12 @@ import {
 export type TaskSurface = "terminal" | "files" | "review" | "quota";
 
 type ReviewPatchSection = ReviewPatchFile & { data: ReviewPatchFile[] };
+
+// Loading expo-libghostty registers a native view, even before the terminal
+// is opened. Web renders the unavailable message in TerminalSurface instead.
+const TerminalView: ComponentType<TerminalViewProps> = Platform.OS === "web"
+  ? () => null
+  : require("expo-libghostty").TerminalView;
 
 const SNAP_POINTS = Platform.OS === "ios" ? undefined : ["58%", "100%"];
 const MAX_FILE_CHARACTERS = 250_000;
@@ -734,7 +741,7 @@ function ReviewSurface({ root }: { root: string | null }) {
               >
                 This comparison has partial context.
               </Text>
-            ) : null
+            ) : undefined
           }
           ListEmptyComponent={
             <PanelMessage

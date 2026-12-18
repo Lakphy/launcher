@@ -25,12 +25,12 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust
         run: |
-          rustup toolchain install 1.96.0 --profile minimal
-          rustup default 1.96.0
+          rustup toolchain install 1.96.1 --profile minimal
+          rustup default 1.96.1
 
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
@@ -59,9 +59,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ matrix.os }}-rust-1.96.0-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ${{ matrix.os }}-rust-1.96.1-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ matrix.os }}-rust-1.96.0-cargo-
+            ${{ matrix.os }}-rust-1.96.1-cargo-
 
       - name: Run tests
         run: cargo test --locked
@@ -74,9 +74,16 @@ jobs:
 
       # The generated protocol and browser client are platform-independent, so
       # one runner is enough to catch a drifted checked-in artifact.
-      - name: Install JavaScript dependencies
+      - name: Check terminal engines and Expo after bundling the Web workspace
         if: runner.os == 'Linux'
-        run: bun install --frozen-lockfile
+        run: |
+          bun install --frozen-lockfile
+          bun scripts/bundle-web.ts "$RUNNER_TEMP/launcher-web-ui"
+          bun scripts/check-workspace-deps.mjs
+          android_sha=$(sha256sum resources/terminal/android-vt.tar.gz | cut -d' ' -f1)
+          grep -Fq "$android_sha" node_modules/expo-libghostty/android/CMakeLists.txt
+          cd apps/mobile
+          EXPO_OFFLINE=1 bun run expo install --check
 
       - name: Check generated protocol, SDK, Web and mobile clients
         if: runner.os == 'Linux'
@@ -88,3 +95,11 @@ jobs:
           bun run --filter @launcher/web test
           bun run --filter @launcher/mobile typecheck
           bun run --filter @launcher/mobile test
+
+      - name: Check the workspace with current stable Rust
+        if: runner.os == 'Linux'
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/launcher-stable
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo +stable check --locked --workspace --all-targets
