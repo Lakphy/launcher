@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.4.8]
+
+- Fix a terminal memory issue when clearing scrollback on macOS, iOS, Android and the web. On macOS and iOS, terminal programs can no longer read or overwrite the clipboard, and Launcher asks before pasting text that could run commands immediately.
+- Keep the scrollbar stable when resizing a long conversation and limit the work needed to display complex math.
+- Update local database storage, secure daemon connections and agent integrations. Existing conversations and settings are preserved.
+
 ## [0.4.7]
 
 - Hide Git controls in ordinary folders and clear saved worktree choices when a folder has no Git checkout. Folders containing repositories still offer change review for those repositories.
