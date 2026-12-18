@@ -16,6 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.4.7]
+
 - Hide Git controls in ordinary folders and clear saved worktree choices when a folder has no Git checkout. Folders containing repositories still offer change review for those repositories.
 
 ## [0.4.6]
