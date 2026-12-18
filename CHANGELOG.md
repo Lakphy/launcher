@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.4.9]
+
+- Redesign the Quota page with smooth curves, multi-series gradient fills, clock-aligned axis ticks, an interactive crosshair with X/Y axis pointer badges, segmented time-range controls, and interactive series cards showing both exact reset times and remaining countdowns.
+- Widen the new-task Git repository card to match the composer, expand repository lists directly without inner scrollboxes, and support persistent repository pinning in both the greeting and right sidebar.
+- Move the right sidebar's quick-open tools into a compact horizontal row above the Git repository card and remove the redundant daemon terminal finder footer.
+
 ## [0.4.8]
 
 - Fix a terminal memory issue when clearing scrollback on macOS, iOS, Android and the web. On macOS and iOS, terminal programs can no longer read or overwrite the clipboard, and Launcher asks before pasting text that could run commands immediately.
