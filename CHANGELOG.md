@@ -16,7 +16,10 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.4.6]
+
 - Remove automatic Git snapshots, per-turn file summaries, and the option to edit a previous message and roll back its changes. Tasks can run in ordinary folders without a Git warning. Git review and conversation forks remain available.
+- Protect pending saves when quitting Launcher. When the desktop app manages the daemon, it keeps local recovery copies of unsaved input and file edits if it cannot confirm a save.
 
 ## [0.4.5]
 
