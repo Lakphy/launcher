@@ -222,7 +222,7 @@ impl Launcher {
         // any provider. While preparation is still running, a reused runtime
         // could only be draining leftovers of a settled turn — output landing
         // in the new turn then would attribute stale text to it.
-        if self.submission_preparations.contains(&session_id) {
+        if self.submission_preparations.contains_key(&session_id) {
             return false;
         }
         self.state

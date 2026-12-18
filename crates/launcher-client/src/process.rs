@@ -20,9 +20,9 @@ use launcher_protocol::{
     ResponsePayload,
 };
 const START_TIMEOUT: Duration = Duration::from_secs(15);
+// Allow 300ms for socket shutdown before SIGTERM, 100ms for the listener
+// poll, 250ms for pending saves and 250ms for PTYs, with 100ms to spare.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
-// Leave time for the socket to flush, and for the daemon's 100ms listener
-// poll and 250ms PTY grace period if the socket never delivers Shutdown.
 #[cfg(unix)]
 const SOCKET_SHUTDOWN_GRACE: Duration = Duration::from_millis(300);
 const REBUILD_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -342,6 +342,12 @@ impl ExecutableStamp {
     }
 }
 
+enum SettingsUpdate {
+    Save,
+    // Ordered behind prior saves, including a request already on the wire.
+    Flush(smol::channel::Sender<()>),
+}
+
 struct SupervisorInner {
     executable: Option<PathBuf>,
     target: Mutex<DaemonTarget>,
@@ -349,7 +355,7 @@ struct SupervisorInner {
     restart: Mutex<()>,
     settings: Mutex<DaemonSettings>,
     persisted_settings: Mutex<Option<DaemonSettings>>,
-    settings_updates: Sender<DaemonSettings>,
+    settings_updates: Sender<SettingsUpdate>,
     client_updates: Mutex<Vec<Sender<DaemonClient>>>,
     running: AtomicBool,
     paused: AtomicBool,
@@ -475,15 +481,16 @@ impl DaemonSupervisor {
         settings: DaemonSettings,
     ) -> anyhow::Result<Self> {
         let (settings_updates, settings_update_rx) = unbounded();
+        // Only a managed child needs the initial migration write. Remote
+        // settings (including the offline placeholder) start out unedited.
+        let persisted = executable.is_none().then(|| settings.clone());
         let inner = Arc::new(SupervisorInner {
             executable,
             target: Mutex::new(target),
             exposure: Mutex::new(exposure),
             restart: Mutex::new(()),
             settings: Mutex::new(settings),
-            // The desktop sends one normalized snapshot after it has migrated
-            // the legacy combined settings document into app.json.
-            persisted_settings: Mutex::new(None),
+            persisted_settings: Mutex::new(persisted),
             settings_updates,
             client_updates: Mutex::new(Vec::new()),
             running: AtomicBool::new(true),
@@ -565,7 +572,7 @@ impl DaemonSupervisor {
         let Some(saved) = self.inner.persisted_settings.try_lock() else {
             return true;
         };
-        saved.as_ref().is_some_and(|value| *value != *desired)
+        saved.as_ref() != Some(&*desired)
     }
 
     pub fn pause_for_update(&self) -> bool {
@@ -656,18 +663,54 @@ impl DaemonSupervisor {
         {
             return Ok(());
         }
-        *desired = settings.clone();
+        *desired = settings;
         self.inner
             .settings_updates
-            .send(settings)
+            .send(SettingsUpdate::Save)
             .map_err(|_| anyhow::anyhow!("launcher-daemon settings writer is closed"))
+    }
+
+    /// Wait for edits already submitted by settings controls. Never create
+    /// a write from the UI's copy, which can still be an offline placeholder.
+    pub fn flush_settings_on_quit(&self) -> impl Future<Output = anyhow::Result<()>> + use<> {
+        // The last window (and its supervisor) can disappear before GPUI
+        // polls this future. The settings writer owns only a Weak reference.
+        let keep_alive = self.clone();
+        let (reply, done) = smol::channel::bounded(1);
+        let _ = self
+            .inner
+            .settings_updates
+            .send(SettingsUpdate::Flush(reply));
+        async move {
+            let result = smol::future::race(
+                async {
+                    done.recv()
+                        .await
+                        .context("launcher-daemon settings writer stopped")
+                },
+                async {
+                    smol::Timer::after(Duration::from_millis(150)).await;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "daemon settings not acknowledged before quit",
+                    )
+                    .into())
+                },
+            )
+            .await;
+            // Releasing the last managed child can wait for process teardown.
+            smol::unblock(move || drop(keep_alive)).detach();
+            result
+        }
     }
 
     /// Record a settings snapshot observed from the daemon (e.g. saved by another
     /// client) so a subsequent local daemon restart does not overwrite it with an
     /// older cached copy.
     pub fn sync_observed_settings(&self, settings: DaemonSettings) {
-        *self.inner.settings.lock() = settings.clone();
+        // A queued Save must not see a new desired value with an old ACK.
+        let mut desired = self.inner.settings.lock();
+        *desired = settings.clone();
         *self.inner.persisted_settings.lock() = Some(settings);
     }
 }
@@ -783,7 +826,7 @@ fn monitor_external(weak: std::sync::Weak<SupervisorInner>) {
                 {
                     let mut desired = inner.settings.lock();
                     let mut persisted = inner.persisted_settings.lock();
-                    if persisted.as_ref().is_none_or(|saved| saved == &*desired) {
+                    if persisted.as_ref() == Some(&*desired) {
                         *desired = settings.clone();
                     }
                     *persisted = Some(settings);
@@ -955,9 +998,8 @@ fn replace_local_daemon(
 }
 
 fn queue_settings_refresh(inner: &SupervisorInner) {
-    let settings = inner.settings.lock().clone();
     *inner.persisted_settings.lock() = None;
-    let _ = inner.settings_updates.send(settings);
+    let _ = inner.settings_updates.send(SettingsUpdate::Save);
 }
 
 fn read_settings(client: &DaemonClient) -> anyhow::Result<DaemonSettings> {
@@ -969,11 +1011,12 @@ fn read_settings(client: &DaemonClient) -> anyhow::Result<DaemonSettings> {
 
 fn persist_settings(
     weak_inner: std::sync::Weak<SupervisorInner>,
-    updates: Receiver<DaemonSettings>,
+    updates: Receiver<SettingsUpdate>,
 ) {
-    while let Ok(mut settings) = updates.recv() {
-        while let Ok(newer) = updates.try_recv() {
-            settings = newer;
+    while let Ok(update) = updates.recv() {
+        if let SettingsUpdate::Flush(reply) = update {
+            let _ = reply.try_send(());
+            continue;
         }
         loop {
             let Some(inner) = weak_inner.upgrade() else {
@@ -982,11 +1025,18 @@ fn persist_settings(
             if !inner.running.load(Ordering::Acquire) {
                 return;
             }
-            let desired = inner.settings.lock().clone();
-            if desired != settings {
-                settings = desired;
-            }
-            let client = inner.target.lock().client();
+            let (client, settings) = {
+                let target = inner.target.lock();
+                let desired = inner.settings.lock();
+                let mut saved = inner.persisted_settings.lock();
+                if saved.as_ref() == Some(&*desired) {
+                    break;
+                }
+                // A revert to the last saved value is still pending while
+                // this request can change that value, even if its ACK is lost.
+                *saved = None;
+                (target.client(), desired.clone())
+            };
             let result = client.request(
                 Uuid::nil(),
                 Uuid::nil(),
@@ -996,7 +1046,12 @@ fn persist_settings(
             );
             match result {
                 Ok(ResponsePayload::Ack) => {
-                    *inner.persisted_settings.lock() = Some(settings);
+                    let target = inner.target.lock();
+                    if target.client().same_connection(&client) {
+                        *inner.persisted_settings.lock() = Some(settings);
+                    } else {
+                        continue;
+                    }
                     break;
                 }
                 Ok(_) => {
@@ -1179,6 +1234,8 @@ mod tests {
         }
         assert_eq!(daemon.connection_error(), Some(ProbeError::Authentication));
         assert!(daemon.client().is_disconnected());
+        assert!(daemon.update_settings(DaemonSettings::default()).is_err());
+        smol::block_on(daemon.flush_settings_on_quit()).unwrap();
         assert!(updates.try_recv().is_err());
         daemon.resume_connection();
         let mut ws = accept();
@@ -1191,8 +1248,17 @@ mod tests {
         let request: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(request["command"]["type"], "getSettings");
         assert!(updates.try_recv().is_err());
-        ws.send(Message::Text(json!({"type":"response","requestId":request["requestId"],
-            "outcome":{"status":"ok","payload":{"type":"settings","settings":DaemonSettings::default()}}}).to_string().into())).unwrap();
+        let remote = DaemonSettings {
+            computer_use_enabled: true,
+            ..DaemonSettings::default()
+        };
+        ws.send(Message::Text(
+            json!({"type":"response","requestId":request["requestId"],
+            "outcome":{"status":"ok","payload":{"type":"settings","settings":remote}}})
+            .to_string()
+            .into(),
+        ))
+        .unwrap();
         assert!(
             updates
                 .recv_timeout(Duration::from_secs(3))
@@ -1200,6 +1266,88 @@ mod tests {
                 .same_connection(&daemon.client())
         );
         assert_eq!(daemon.connection_error(), None);
+        // The desktop may quit before consuming the first settings refresh.
+        // A write of the placeholder would hang here: this peer sends no ACK.
+        smol::block_on(daemon.flush_settings_on_quit()).unwrap();
+        assert_eq!(daemon.settings(), remote);
+        assert!(!daemon.has_pending_settings());
+    }
+
+    #[test]
+    fn quit_waits_for_a_pending_settings_revert_without_resending_it() {
+        use serde_json::{Value, json};
+        use tungstenite::Message;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let connect =
+            std::thread::spawn(move || DaemonSupervisor::connect(&address, "test".into()));
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut ws = tungstenite::accept(tcp).unwrap();
+        let _hello = ws.read().unwrap();
+        ws.send(Message::text(
+            json!({"type":"hello","protocolVersion":9,"daemonVersion":"test"}).to_string(),
+        ))
+        .unwrap();
+        let read = |ws: &mut tungstenite::WebSocket<std::net::TcpStream>| -> Value {
+            serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap()
+        };
+        let reply = |request: &Value, payload: Value| {
+            Message::text(
+                json!({"type":"response","requestId":request["requestId"],
+                "outcome":{"status":"ok","payload":payload}})
+                .to_string(),
+            )
+        };
+        let initial = read(&mut ws);
+        assert_eq!(initial["command"]["type"], "getSettings");
+        let baseline = DaemonSettings::default();
+        ws.send(reply(
+            &initial,
+            json!({"type":"settings","settings":baseline}),
+        ))
+        .unwrap();
+        let daemon = connect.join().unwrap().unwrap();
+        let edited = DaemonSettings {
+            computer_use_enabled: true,
+            ..baseline.clone()
+        };
+        daemon.update_settings(edited.clone()).unwrap();
+        let first = read(&mut ws);
+        assert_eq!(first["command"]["settings"], json!(edited));
+        daemon.update_settings(baseline.clone()).unwrap();
+        assert!(daemon.has_pending_settings());
+        ws.send(reply(&first, json!({"type":"ack"}))).unwrap();
+        let last = read(&mut ws);
+        assert_eq!(last["command"]["settings"], json!(baseline));
+
+        // The final request is on the wire, still unacknowledged. A timeout
+        // can release the quit hook but must not dispatch a second write.
+        let error = smol::block_on(daemon.flush_settings_on_quit()).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(daemon.has_pending_settings());
+        let done = daemon.flush_settings_on_quit();
+        ws.send(reply(&last, json!({"type":"ack"}))).unwrap();
+        smol::block_on(done).unwrap();
+        assert!(!daemon.has_pending_settings());
+        assert_eq!(daemon.settings(), baseline);
+
+        // GPUI drops the window after collecting quit futures. Even if
+        // the first ACK arrives afterwards the final value must still send.
+        daemon.update_settings(edited.clone()).unwrap();
+        let first = read(&mut ws);
+        assert_eq!(first["command"]["settings"], json!(edited));
+        daemon.update_settings(baseline.clone()).unwrap();
+        let done = daemon.flush_settings_on_quit();
+        drop(daemon);
+        ws.send(reply(&first, json!({"type":"ack"}))).unwrap();
+        let last = read(&mut ws);
+        assert_eq!(last["command"]["settings"], json!(baseline));
+        ws.send(reply(&last, json!({"type":"ack"}))).unwrap();
+        smol::block_on(done).unwrap();
     }
 
     #[test]

@@ -21,30 +21,82 @@ impl DirtySessions {
     }
 }
 
+#[derive(Default)]
+struct PreferenceWriter {
+    closing: AtomicBool,
+    writer: Mutex<()>,
+}
+
 struct Preferences {
-    settings: (PathBuf, AppSettings),
+    settings: Option<(PathBuf, AppSettings)>,
     state: (PathBuf, AppState),
-    finalized: Arc<Mutex<bool>>,
+    catalog_loaded: bool,
+    writes: Arc<PreferenceWriter>,
 }
 
 impl Preferences {
-    // Only the background writer and the final quit flush use this lock.
-    // A stalled RPC must not prevent writing the window frame on quit.
-    fn write(self, final_flush: bool) -> io::Result<()> {
-        let mut finalized = self.finalized.lock();
-        if !*finalized {
-            write_json_atomically(&self.settings.0, &self.settings.1)?;
-            write_json_atomically(&self.state.0, &self.state.1)?;
-            *finalized = final_flush;
+    fn write(mut self) -> io::Result<()> {
+        let _writer = self.writes.writer.lock();
+        let current = || !self.writes.closing.load(Ordering::Acquire);
+        if !current() {
+            return Ok(());
         }
-        Ok(())
+        let settings = match self.settings {
+            Some((path, settings)) => write_json_if_current(&path, &settings, current),
+            None => Ok(()),
+        };
+        // An older write stuck syncing app.json must never start publishing
+        // stale state.json after the quit snapshot has been staged.
+        if !current() {
+            return settings;
+        }
+        preserve_selection(&mut self.state, self.catalog_loaded);
+        settings.and(write_json_if_current(&self.state.0, &self.state.1, current))
     }
+
+    fn finish(mut self) -> impl Future<Output = io::Result<()>> {
+        // Don't serialize two sync_all calls inside GPUI's quit budget. Publish
+        // complete restart candidates before waiting for a prior writer or
+        // remote ACK. Dropping the quit future only stops waiting for them.
+        self.writes.closing.store(true, Ordering::Release);
+        let writes = self.writes.clone();
+        let settings = quit_worker(move || match self.settings {
+            Some((path, settings)) => finish_file(&path, &settings, &writes),
+            None => Err(io::Error::other(
+                "not overwriting unreadable desktop settings",
+            )),
+        });
+        let window = quit_worker(move || {
+            preserve_selection(&mut self.state, self.catalog_loaded);
+            finish_file(&self.state.0, &self.state.1, &self.writes)
+        });
+        async move { settings.await.and(window.await) }
+    }
+}
+
+// Offline placeholders cannot tell which sessions were deleted or read.
+fn preserve_selection((path, state): &mut (PathBuf, AppState), catalog_loaded: bool) {
+    if !catalog_loaded && let Some(old) = read_app_state_file(path) {
+        state.selected_project = old.selected_project;
+        state.selected_session = old.selected_session;
+        state.unread_sessions = old.unread_sessions;
+    }
+}
+
+fn finish_file(path: &Path, value: &impl Serialize, writes: &PreferenceWriter) -> io::Result<()> {
+    let staged = path.with_extension("json.quit");
+    write_quit_recovery(&staged, value)?;
+    let _writer = writes.writer.lock();
+    fs::rename(staged, path)
 }
 
 struct Patch {
     projects: Vec<Project>,
     sessions: Vec<AgentSession>,
     generations: HashMap<Uuid, u64>,
+    // Nonempty only when a final local queue recovery file depends on
+    // proof that these particular messages survived the daemon's merge.
+    confirm_queue: HashSet<(Uuid, Uuid)>,
 }
 
 impl Patch {
@@ -61,16 +113,19 @@ impl Patch {
             projects: state.projects.clone(),
             sessions,
             generations,
+            confirm_queue: HashSet::new(),
         }
     }
 
     fn send(self, daemon: &DaemonSupervisor) -> io::Result<HashMap<Uuid, u64>> {
         let client = daemon.client();
-        let compact = client
-            .daemon_info()
-            .capabilities
-            .iter()
-            .any(|c| c == "compactTaskAck");
+        let mut unconfirmed = self.confirm_queue;
+        let compact = unconfirmed.is_empty()
+            && client
+                .daemon_info()
+                .capabilities
+                .iter()
+                .any(|c| c == "compactTaskAck");
         let response = client
             .request(
                 Uuid::nil(),
@@ -86,7 +141,28 @@ impl Patch {
             .map_err(to_io_error)?;
         match response {
             ResponsePayload::Ack if compact => Ok(self.generations),
-            ResponsePayload::TaskStateSaved { .. } => Ok(self.generations),
+            ResponsePayload::TaskStateSaved { sessions } => {
+                for session in sessions {
+                    if unconfirmed.is_empty() {
+                        break;
+                    }
+                    for item in session.queued_messages {
+                        unconfirmed.remove(&(session.id, item.id));
+                    }
+                    // A queued prompt may already have become a user turn.
+                    if !unconfirmed.is_empty() {
+                        for message in session.messages {
+                            if message.role == launcher_protocol::model::MessageRole::User {
+                                unconfirmed.remove(&(session.id, message.id));
+                            }
+                        }
+                    }
+                }
+                if !unconfirmed.is_empty() {
+                    return Err(io::Error::other("queued messages missing from final save"));
+                }
+                Ok(self.generations)
+            }
             _ => Err(io::Error::other("invalid task-save acknowledgement")),
         }
     }
@@ -111,7 +187,7 @@ impl Batch {
     fn execute(self, daemon: &DaemonSupervisor) -> Receipt {
         let mut receipt = Receipt::default();
         if let Some(prefs) = self.preferences
-            && let Err(error) = prefs.write(false)
+            && let Err(error) = prefs.write()
         {
             receipt.preferences_failed = true;
             receipt.error = Some(error);
@@ -154,7 +230,7 @@ pub(super) struct SaveQueue {
     wake: Option<smol::channel::Sender<()>>,
     in_flight: Option<smol::channel::Receiver<Receipt>>,
     preferences: bool,
-    preferences_finalized: Arc<Mutex<bool>>,
+    preference_writes: Arc<PreferenceWriter>,
     tasks: bool,
     removals: HashSet<Uuid>,
     // A catalog read that started before our ACK may arrive after it. Keep
@@ -187,7 +263,7 @@ impl SaveQueue {
             wake: None,
             in_flight: None,
             preferences: false,
-            preferences_finalized: Arc::default(),
+            preference_writes: Arc::default(),
             tasks: false,
             removals: HashSet::new(),
             committed: HashMap::new(),
@@ -269,9 +345,11 @@ impl StateStore {
         let loaded = self.task_state_loaded.load(Ordering::Acquire);
         Batch {
             preferences: preferences.then(|| Preferences {
-                settings: (self.app_settings_path.clone(), state.app_settings()),
+                settings: (!self.settings_read_failed.load(Ordering::Acquire))
+                    .then(|| (self.app_settings_path.clone(), state.app_settings())),
                 state: (self.app_state_path.clone(), state.app_state()),
-                finalized: self.saves.preferences_finalized.clone(),
+                catalog_loaded: loaded,
+                writes: self.saves.preference_writes.clone(),
             }),
             patch: (tasks && loaded).then(|| Patch::capture(state)),
             removals: if loaded {
@@ -364,39 +442,121 @@ impl StateStore {
                 .is_none_or(|ack| *ack < started)
     }
 
+    /// For edits that have no acknowledged daemon representation at all
+    /// (e.g. a steer still waiting for its provider). Never replay these.
+    pub fn save_inputs_on_quit<T: Serialize + Send + 'static>(
+        &self,
+        inputs: T,
+    ) -> impl Future<Output = io::Result<()>> + use<T> {
+        let path = self.local_recovery_path();
+        quit_worker(move || {
+            if let Some(path) = path {
+                write_quit_recovery(&path, &inputs)?;
+                launcher_diagnostics::Event::new("input.recovery_saved").emit();
+            }
+            Ok(())
+        })
+    }
+
+    fn local_recovery_path(&self) -> Option<PathBuf> {
+        (!self.daemon.is_remote()).then(|| {
+            self.path
+                .with_file_name("input-recovery")
+                .join(format!("{}.json", Uuid::new_v4()))
+        })
+    }
+
     /// The same writer runs the final snapshot behind any older request. The
     /// quit hook has a short deadline and never waits synchronously for RPC.
     pub fn flush_on_quit(
         &self,
         state: &PersistedState,
     ) -> impl Future<Output = io::Result<()>> + use<> {
+        let saved = self.finish_saves(state, self.local_recovery_path());
+        smol::future::race(saved, async {
+            // Leave room inside GPUI's 200ms shutdown timeout.
+            smol::Timer::after(Duration::from_millis(150)).await;
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "desktop save not acknowledged before quit",
+            ))
+        })
+    }
+
+    fn finish_saves(
+        &self,
+        state: &PersistedState,
+        recovery: Option<PathBuf>,
+    ) -> impl Future<Output = io::Result<()>> + use<> {
         let mut batch = self.capture_batch(state, true, true);
         let preferences = batch
             .preferences
             .take()
-            .expect("requested final preferences");
+            .expect("requested final preferences")
+            .finish();
+        // Enqueue consumes the composer's draft immediately. If an earlier
+        // task RPC stalls, this last batch may never reach the daemon. Keep
+        // only the outstanding queue entries, never the entire transcript.
+        let backup = recovery.and_then(|path| {
+            let queued = state
+                .sessions
+                .iter()
+                .filter(|session| {
+                    state.dirty_sessions.versions.contains_key(&session.id)
+                        && !session.queued_messages.is_empty()
+                })
+                .map(|s| (s.id, s.queued_messages.clone()))
+                .collect::<BTreeMap<_, _>>();
+            if queued.is_empty() {
+                return None;
+            }
+            if let Some(patch) = &mut batch.patch {
+                for (&id, messages) in &queued {
+                    patch
+                        .confirm_queue
+                        .extend(messages.iter().map(|m| (id, m.id)));
+                }
+            }
+            Some(quit_worker(move || {
+                write_quit_recovery(&path, &queued)?;
+                Ok(path)
+            }))
+        });
         let submitted = self.saves.submit(batch);
+        // Follow late acknowledgements even after the UI has stopped waiting.
+        let (tx, done) = smol::channel::bounded(1);
+        smol::spawn(async move {
+            let receipt = match submitted {
+                Ok(rx) => rx
+                    .recv()
+                    .await
+                    .map_err(|_| io::Error::other("desktop task writer stopped")),
+                Err(error) => Err(error),
+            };
+            if let Some(backup) = backup {
+                let saved = receipt
+                    .as_ref()
+                    .is_ok_and(|r| !r.patch_failed && !r.generations.is_empty());
+                match backup.await {
+                    Ok(path) if saved => {
+                        if let Err(error) = smol::unblock(move || fs::remove_file(path)).await {
+                            launcher_diagnostics::failed("input.recovery_cleanup_failed", &error);
+                        }
+                    }
+                    Ok(_) => launcher_diagnostics::Event::new("input.recovery_saved").emit(),
+                    Err(error) => launcher_diagnostics::failed("input.recovery_failed", &error),
+                }
+            }
+            let _ = tx.try_send(receipt.and_then(|r| r.error.map_or(Ok(()), Err)));
+        })
+        .detach();
         async move {
-            smol::future::race(
-                async {
-                    let local = smol::unblock(move || preferences.write(true)).await;
-                    let rx = submitted?;
-                    let receipt = rx
-                        .recv()
-                        .await
-                        .map_err(|_| io::Error::other("desktop task writer stopped"))?;
-                    local.and(receipt.error.map_or(Ok(()), Err))
-                },
-                async {
-                    // Leave room inside GPUI's 200ms shutdown timeout.
-                    smol::Timer::after(Duration::from_millis(150)).await;
-                    Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "desktop save not acknowledged before quit",
-                    ))
-                },
-            )
-            .await
+            let local = preferences.await;
+            let remote = done
+                .recv()
+                .await
+                .map_err(|_| io::Error::other("desktop task writer stopped"))?;
+            local.and(remote)
         }
     }
 }

@@ -246,15 +246,201 @@ fn quit_flush_has_a_deadline_and_follows_the_in_flight_write() {
         store.save_tasks(state).unwrap();
         let _ = peer.next();
         state.session_mut(state.sessions[0].id).unwrap().title = "final".into();
+        // Model a previous preferences write stuck in sync_all. It must not
+        // prevent either final file from becoming recoverable on restart.
+        let held = store.saves.preference_writes.writer.lock();
+        state.sidebar_width = 411.;
+        state.ui_font_size = 19.;
         let result = smol::block_on(store.flush_on_quit(state));
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
-        assert!(store.app_state_path.is_file());
+        assert!(peer.requests.is_empty());
+        // An RPC timeout isn't a completion notification for local I/O.
+        let staged = |path: &Path| path.with_extension("json.quit");
+        wait_until(|| {
+            staged(&store.app_state_path).is_file() && staged(&store.app_settings_path).is_file()
+        });
+        drop(held);
+        wait_until(|| store.app_state_path.is_file() && store.app_settings_path.is_file());
+        let restored = store.external_startup();
+        assert_eq!(restored.sidebar_width, 411.);
+        assert_eq!(restored.ui_font_size, 19.);
         peer.ack();
         let Command::SaveTaskState { sessions, .. } = peer.next().command else {
             panic!()
         };
         assert_eq!(sessions[0].title, "final");
         peer.ack();
+    });
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    let end = Instant::now() + WAIT;
+    while !ready() {
+        assert!(Instant::now() < end, "local save did not complete");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn quitting_before_the_catalog_arrives_keeps_selection_and_unread() {
+    with_peer(true, |store, peer, state| {
+        let id = state.sessions[0].id;
+        state.unread_sessions.insert(id);
+        store.write_app_state(&state.app_state()).unwrap();
+        let mut offline = store.external_startup();
+        assert!(offline.sessions.is_empty());
+        offline.sidebar_width = 377.;
+        smol::block_on(store.finish_saves(&offline, None)).unwrap();
+        let restored = store.external_startup();
+        assert_eq!(restored.selected_session, Some(id));
+        assert!(restored.unread_sessions.contains(&id));
+        assert_eq!(restored.sidebar_width, 377.);
+        assert!(peer.requests.is_empty());
+    });
+}
+
+#[test]
+fn failing_to_write_settings_still_saves_the_window_state() {
+    with_peer(true, |store, _, state| {
+        fs::create_dir(&store.app_settings_path).unwrap();
+        state.sidebar_width = 361.;
+        assert!(smol::block_on(store.finish_saves(state, None)).is_err());
+        assert_eq!(
+            read_app_state_file(&store.app_state_path)
+                .unwrap()
+                .sidebar_width,
+            361.
+        );
+    });
+}
+
+#[test]
+fn interrupted_preference_sync_recovers_complete_files_only() {
+    with_peer(true, |store, _, state| {
+        let staged_state = store.app_state_path.with_extension("json.quit");
+        let staged_settings = store.app_settings_path.with_extension("json.quit");
+        store.write_app_settings(&state.app_settings()).unwrap();
+        store.write_app_state(&state.app_state()).unwrap();
+        state.ui_font_size = 18.;
+        state.sidebar_width = 366.;
+        write_quit_recovery(&staged_settings, &state.app_settings()).unwrap();
+        write_quit_recovery(&staged_state, &state.app_state()).unwrap();
+        let restored = store.external_startup();
+        assert_eq!(restored.sidebar_width, 366.);
+        assert_eq!(restored.ui_font_size, 18.);
+        assert!(!staged_state.exists() && !staged_settings.exists());
+        fs::write(&staged_state, b"{").unwrap();
+        fs::write(&staged_settings, b"{}").unwrap();
+        let restored = store.external_startup();
+        assert_eq!(restored.sidebar_width, 366.);
+        assert_eq!(restored.ui_font_size, 18.);
+        assert_eq!(restored.daemon_exposure.token, state.daemon_exposure.token);
+    });
+}
+
+#[test]
+fn a_superseded_writer_cannot_publish_over_the_last_good_snapshot() {
+    with_peer(true, |store, _, state| {
+        state.sidebar_width = 321.;
+        store.write_app_state(&state.app_state()).unwrap();
+        state.sidebar_width = 402.;
+        write_json_if_current(&store.app_state_path, &state.app_state(), || false).unwrap();
+        assert_eq!(store.external_startup().sidebar_width, 321.);
+        assert!(!store.app_state_path.with_extension("json.tmp").exists());
+    });
+}
+
+#[test]
+fn unreadable_settings_are_not_replaced_with_offline_defaults() {
+    with_peer(true, |store, _, _| {
+        fs::write(&store.app_settings_path, b"unreadable").unwrap();
+        let state = store.external_startup();
+        assert!(smol::block_on(store.finish_saves(&state, None)).is_err());
+        assert_eq!(fs::read(&store.app_settings_path).unwrap(), b"unreadable");
+        assert!(!store.app_settings_path.with_extension("json.quit").exists());
+    });
+}
+
+#[test]
+fn queued_input_survives_a_stalled_writer_until_the_final_ack() {
+    with_peer(true, |store, peer, state| {
+        store.protect_catalog(state, Instant::now(), true);
+        store.save_tasks(state).unwrap();
+        let _ = peer.next();
+        let id = state.sessions[0].id;
+        let message = launcher_protocol::model::QueuedMessage::new("last follow-up");
+        state
+            .session_mut(id)
+            .unwrap()
+            .queued_messages
+            .push(message.clone());
+        let path = store
+            .path
+            .with_file_name("input-recovery")
+            .join("queue.json");
+        let flushed = store.finish_saves(state, Some(path.clone()));
+        wait_until(|| path.is_file());
+        let bytes = fs::read(&path).unwrap();
+        let expected = BTreeMap::from([(id, vec![message])]);
+        assert_eq!(bytes, serde_json::to_vec_pretty(&expected).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        }
+        peer.ack();
+        let Command::SaveTaskState { sessions, .. } = peer.next().command else {
+            panic!()
+        };
+        assert_eq!(sessions[0].queued_messages[0].id, expected[&id][0].id);
+        assert!(path.exists());
+        peer.answer(ResponseOutcome::Ok {
+            payload: ResponsePayload::TaskStateSaved { sessions },
+        });
+        smol::block_on(flushed).unwrap();
+        assert!(!path.exists());
+    });
+}
+
+#[test]
+fn a_successful_merge_that_omits_our_queue_keeps_the_manual_copy() {
+    with_peer(true, |store, peer, state| {
+        store.protect_catalog(state, Instant::now(), true);
+        state.sessions[0]
+            .queued_messages
+            .push(launcher_protocol::model::QueuedMessage::new("unconfirmed"));
+        let path = store
+            .path
+            .with_file_name("input-recovery")
+            .join("queue.json");
+        let flushed = store.finish_saves(state, Some(path.clone()));
+        assert!(matches!(
+            peer.next().command,
+            Command::SaveTaskState {
+                compact_ack: None,
+                ..
+            }
+        ));
+        peer.answer(ResponseOutcome::Ok {
+            payload: ResponsePayload::TaskStateSaved { sessions: vec![] },
+        });
+        assert!(smol::block_on(flushed).is_err());
+        assert!(fs::read_to_string(path).unwrap().contains("unconfirmed"));
+    });
+}
+
+#[test]
+fn external_daemon_never_creates_a_desktop_input_copy() {
+    with_peer(true, |store, _, state| {
+        assert!(store.daemon.is_remote());
+        state.sessions[0]
+            .queued_messages
+            .push(launcher_protocol::model::QueuedMessage::new(
+                "external queue",
+            ));
+        smol::block_on(store.save_inputs_on_quit("private edit")).unwrap();
+        smol::block_on(store.finish_saves(state, store.local_recovery_path())).unwrap();
+        assert!(!store.path.with_file_name("input-recovery").exists());
     });
 }
 
@@ -552,13 +738,15 @@ fn draft_quit_recovers_only_unsaved_text_while_an_older_request_is_stalled() {
         );
         let mut expected = ComposerDrafts::default();
         expected.set(key, draft("inside debounce window"));
-        let saved: ComposerDrafts = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let saved: ComposerDrafts = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved, expected);
         reply_to_draft(peer);
         assert_eq!(draft_changes(peer).len(), 2);
+        assert!(path.exists(), "the older ACK cannot cover the final edit");
         reply_to_draft(peer);
         first.join().unwrap().unwrap();
         assert!(writer.saved_through(2));
+        assert!(!path.exists());
     });
 }
 
@@ -609,7 +797,7 @@ fn acknowledged_draft_quit_and_deletion_only_failures_leave_no_recovery_files() 
         smol::block_on(writer.flush_on_quit(drafts, 1)).unwrap();
         let _ = draft_changes(peer);
         assert!(writer.saved_through(1));
-        assert!(!directory.exists());
+        assert!(!directory.exists() || fs::read_dir(&directory).unwrap().next().is_none());
         peer.replies
             .send(Some(ResponseOutcome::Error {
                 error: RpcError {
@@ -619,6 +807,42 @@ fn acknowledged_draft_quit_and_deletion_only_failures_leave_no_recovery_files() 
             .unwrap();
         assert!(smol::block_on(writer.flush_on_quit(ComposerDrafts::default(), 2)).is_err());
         assert_eq!(draft_changes(peer)[0].draft, None);
-        assert!(!directory.exists());
+        assert!(!directory.exists() || fs::read_dir(&directory).unwrap().next().is_none());
+    });
+}
+
+#[test]
+fn dropping_the_quit_waiter_does_not_cancel_draft_submission_or_recovery() {
+    with_peer(true, |store, peer, _| {
+        let mut writer = ComposerDraftStore::remote(store.daemon.clone());
+        let directory = store.path.with_file_name("draft-recovery");
+        writer.recovery_directory = Some(directory.clone());
+        let key = ComposerDraftKey::NewSession(Uuid::new_v4());
+        let mut drafts = ComposerDrafts::default();
+        drafts.set(key, draft("inside debounce"));
+
+        // GPUI can run out of time before it polls all of its quit futures.
+        drop(writer.flush_on_quit(drafts.clone(), 1));
+        assert_eq!(draft_changes(peer)[0].draft.as_ref(), drafts.get(key));
+        let deadline = Instant::now() + WAIT;
+        let path = loop {
+            if let Ok(mut entries) = fs::read_dir(&directory)
+                && let Some(Ok(entry)) = entries.next()
+                && entry.path().extension().is_some_and(|ext| ext == "json")
+            {
+                break entry.path();
+            }
+            assert!(Instant::now() < deadline, "no recovery while ACK is held");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let saved: ComposerDrafts = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, drafts);
+
+        reply_to_draft(peer);
+        let deadline = Instant::now() + WAIT;
+        while !writer.saved_through(1) || path.exists() {
+            assert!(Instant::now() < deadline, "late ACK left an obsolete copy");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     });
 }

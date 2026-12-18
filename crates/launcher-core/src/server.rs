@@ -28,9 +28,12 @@ use crate::protocol::{
     ResponsePayload, RpcError, SequencedEvent, ServerMessage, WireDriverEvent,
 };
 
-// The listener alone observes the external shutdown flag. Connections sleep
+// The listener polls the external shutdown flag. Connections sleep
 // until socket I/O, an outbound message or closure of their queue wakes them.
 const SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+// The desktop can force-stop its child after one second. Leave time for
+// the 300ms socket grace, listener poll, and 250ms PTY shutdown grace.
+const SHUTDOWN_SAVE_GRACE: Duration = Duration::from_millis(250);
 
 const MAX_CONNECTIONS: usize = 64;
 // Match the native client's pre-subscription event window. Byte limits apply
@@ -330,14 +333,17 @@ impl EventSink {
         }
     }
 
-    pub(crate) fn has_prompt_owner(&self) -> bool {
+    pub(crate) fn can_resume_queue(&self) -> bool {
         let state = self.hub.state.lock();
-        state
-            .prompt_owners
-            .get(&self.session_id)
-            .is_some_and(|(runtime, owner)| {
-                *runtime == self.runtime_id && state.subscribers.contains_key(owner)
-            })
+        // Disconnecting every client during shutdown must not start another
+        // provider turn while accepted writes are still being committed.
+        !self.hub.shutdown.load(Ordering::Acquire)
+            && !state
+                .prompt_owners
+                .get(&self.session_id)
+                .is_some_and(|(runtime, owner)| {
+                    *runtime == self.runtime_id && state.subscribers.contains_key(owner)
+                })
     }
 
     pub(crate) fn next_cursor(&self) -> Option<crate::model::RuntimeEventCursor> {
@@ -676,6 +682,7 @@ impl From<&AgentSession> for SessionCatalogEntry {
 
 struct Hub {
     epoch: Uuid,
+    shutdown: Arc<AtomicBool>,
     discovery_generation: AtomicUsize,
     state: Mutex<HubState>,
 }
@@ -684,6 +691,7 @@ impl Default for Hub {
     fn default() -> Self {
         Self {
             epoch: Uuid::new_v4(),
+            shutdown: Arc::default(),
             discovery_generation: AtomicUsize::default(),
             state: Mutex::new(HubState::default()),
         }
@@ -1070,7 +1078,10 @@ pub fn serve(
 ) -> anyhow::Result<()> {
     let listener =
         smol::Async::new(listener).context("could not configure launcher-daemon listener")?;
-    let hub = Arc::new(Hub::default());
+    let hub = Arc::new(Hub {
+        shutdown: shutdown.clone(),
+        ..Hub::default()
+    });
     let dispatcher = Arc::new(RequestDispatcher::new(backend.clone(), hub.clone())?);
     let managed = options
         .identity
@@ -1124,6 +1135,9 @@ pub fn serve(
     }
     hub.disconnect_all();
     drop(active_connections);
+    if !dispatcher.finish_saves(SHUTDOWN_SAVE_GRACE) {
+        launcher_diagnostics::Event::new("daemon.save_drain_timeout").emit();
+    }
     backend.shutdown();
     Ok(())
 }
@@ -4545,6 +4559,28 @@ mod tests {
         let dispatcher = RequestDispatcher::new(backend, Arc::new(Hub::default())).unwrap();
         drop(dispatcher);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn shutdown_does_not_turn_owner_disconnect_into_an_offline_submission() {
+        let hub = Arc::new(Hub::default());
+        let (outgoing, _responses) = test_outbox();
+        let (owner, _) = hub.subscribe(&[], outgoing);
+        let mut sink = hub.event_sink(Uuid::new_v4(), Uuid::new_v4());
+        sink.subscriber_id = Some(owner);
+        sink.is_prompt_request = true;
+        sink.begin_runtime().commit();
+        sink.claim_prompt_owner();
+        assert!(!sink.can_resume_queue());
+
+        drop(Subscription {
+            id: owner,
+            hub: &hub,
+        });
+        assert!(sink.can_resume_queue());
+        hub.shutdown.store(true, Ordering::Release);
+        hub.disconnect_all();
+        assert!(!sink.can_resume_queue());
     }
 
     #[test]

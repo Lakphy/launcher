@@ -2021,7 +2021,7 @@ impl Launcher {
         } else if let Some(stage) = session.and_then(|session| {
             turn_progress_stage(
                 session,
-                self.submission_preparations.contains(&session.id),
+                self.submission_preparations.contains_key(&session.id),
                 self.selected_runtime()
                     .and_then(|runtime| runtime.stream_phase),
             )

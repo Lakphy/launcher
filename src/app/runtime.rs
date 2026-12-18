@@ -1417,9 +1417,9 @@ impl Launcher {
         let Some(settings) = latest else {
             return false;
         };
-        if self.daemon.is_remote() && self.daemon.has_pending_settings() {
-            // A reconnect may read the server immediately before the queued
-            // settings writer receives its ACK. Keep the local edit until then.
+        if self.daemon.has_pending_settings() {
+            // A reconnect or the echo of an earlier toggle can precede
+            // the latest write's ACK. Keep the local edit until then.
             return false;
         }
         let providers_changed = self.state.disabled_providers != settings.disabled_providers
@@ -2360,7 +2360,7 @@ impl Launcher {
             |id| self.runtimes.contains_key(&id),
             |id| {
                 self.session_has_live_background_work(id)
-                    || self.submission_preparations.contains(&id)
+                    || self.submission_preparations.contains_key(&id)
                     || self.response_fork_preparations.contains_key(&id)
                     || self.promptless_runtime_starts.contains(&id)
                     || self.runtime_attach_pending.contains(&id)
@@ -2720,12 +2720,22 @@ impl Launcher {
     }
 
     pub(super) fn save(&mut self) {
-        self.last_stream_save = Instant::now();
-        let daemon_error = self
+        self.save_state(None);
+    }
+
+    // A task or window save must never publish a stale copy of the
+    // daemon's settings, especially before the first remote refresh.
+    pub(super) fn save_with_daemon_settings(&mut self) {
+        let error = self
             .daemon
             .update_settings(self.state.daemon_settings())
-            .err()
-            .map(|error| error.to_string());
+            .err();
+        self.save_state(error);
+    }
+
+    fn save_state(&mut self, settings_error: Option<anyhow::Error>) {
+        self.last_stream_save = Instant::now();
+        let daemon_error = settings_error.map(|error| error.to_string());
         let app_error = self
             .store
             .save(&self.state)
@@ -2951,7 +2961,7 @@ impl Launcher {
     ) {
         if self.response_fork_preparations.contains_key(&session_id)
             || self.promptless_runtime_starts.contains(&session_id)
-            || self.submission_preparations.contains(&session_id)
+            || self.submission_preparations.contains_key(&session_id)
         {
             self.show_toast(tr!("session.response_cannot_fork"));
             cx.notify();
@@ -3275,7 +3285,7 @@ impl Launcher {
         if self
             .message_edit
             .as_ref()
-            .is_some_and(|edit| self.submission_preparations.contains(&edit.session_id))
+            .is_some_and(|edit| self.submission_preparations.contains_key(&edit.session_id))
         {
             return;
         }
@@ -3309,7 +3319,7 @@ impl Launcher {
         let Some(edit) = self.message_edit.clone() else {
             return;
         };
-        if self.submission_preparations.contains(&edit.session_id) {
+        if self.submission_preparations.contains_key(&edit.session_id) {
             return;
         }
         // Keyboard submission clears ComposerInput after emitting its event.
@@ -3523,7 +3533,8 @@ impl Launcher {
         };
         self.message_edit = None;
         self.clear_session_unread(session_id);
-        self.submission_preparations.insert(session_id);
+        self.submission_preparations
+            .insert(session_id, submission.clone());
         self.hide_toast();
         self.remeasure_transcript_message(edited_message_index);
         cx.notify();
@@ -3587,7 +3598,7 @@ impl Launcher {
     ) {
         let session_id = edit.session_id;
         let turn_count = edit.turn_count;
-        if !self.submission_preparations.remove(&session_id) {
+        if self.submission_preparations.remove(&session_id).is_none() {
             return;
         }
         let selected = self.state.selected_session == Some(session_id);
@@ -3957,7 +3968,7 @@ impl Launcher {
     pub(super) fn start_goal_runtime(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
         if self.runtimes.contains_key(&session_id)
             || self.promptless_runtime_starts.contains(&session_id)
-            || self.submission_preparations.contains(&session_id)
+            || self.submission_preparations.contains_key(&session_id)
         {
             // An installed or installing runtime picks the queue up when the
             // install path drains pending goal operations.
@@ -4490,7 +4501,8 @@ impl Launcher {
             None
         };
         self.clear_session_unread(session_id);
-        self.submission_preparations.insert(session_id);
+        self.submission_preparations
+            .insert(session_id, submission.clone());
         motion::note_task_progress(cx);
         if selected {
             self.activities_expanded.clear();
@@ -4551,7 +4563,7 @@ impl Launcher {
         prepared: anyhow::Result<PreparedSubmission>,
         cx: &mut Context<Self>,
     ) {
-        if !self.submission_preparations.contains(&session_id) {
+        if !self.submission_preparations.contains_key(&session_id) {
             return;
         }
         let selected = self.state.selected_session == Some(session_id);

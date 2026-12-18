@@ -1608,7 +1608,7 @@ impl Launcher {
         } else {
             self.state.provider_binary_overrides.insert(provider, text);
         }
-        self.save();
+        self.save_with_daemon_settings();
         self.refresh_provider_detection(Some(provider));
         self.refresh_composer_sources(cx);
         self.ensure_provider_inspection(provider, true, cx);
@@ -1663,7 +1663,7 @@ impl Launcher {
                 }
             }
         }
-        self.save();
+        self.save_with_daemon_settings();
         self.sync_quota_availability(cx);
         cx.notify();
     }
@@ -1918,7 +1918,7 @@ impl Launcher {
 
     fn set_computer_use_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.state.computer_use_enabled = enabled;
-        self.save();
+        self.save_with_daemon_settings();
         if enabled {
             self.request_computer_permissions(true, cx);
         }
@@ -1962,7 +1962,7 @@ impl Launcher {
         self.state
             .computer_use_allowed_apps
             .retain(|grant| grant.key() != key);
-        self.save();
+        self.save_with_daemon_settings();
         cx.notify();
     }
 

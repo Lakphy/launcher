@@ -1,5 +1,6 @@
 //! Desktop-owned preferences and RPC proxies for daemon-owned task state.
 
+mod draft_quit;
 mod saves;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -126,7 +127,7 @@ struct ComposerDraftSaveState {
     // A conflicting draft is recoverable on the daemon host. Continue
     // updating its recovery file until the conflict clears.
     conflicts: HashMap<ComposerDraftKey, Uuid>,
-    quit: Option<smol::channel::Sender<io::Result<()>>>,
+    quit: Option<draft_quit::Quit>,
 }
 
 impl ComposerDraftSaveState {
@@ -211,15 +212,16 @@ impl ComposerDraftStore {
         &self,
         mut drafts: Arc<ComposerDrafts>,
         mut generation: u64,
-        quit: Option<smol::channel::Sender<io::Result<()>>>,
+        quit: Option<draft_quit::Quit>,
     ) -> io::Result<()> {
         let mut state = self.save_state.lock();
         if generation < state.requested {
             return Ok(());
         }
         state.requested = generation;
-        if quit.is_some() {
-            state.quit = quit;
+        if let Some(mut quit) = quit {
+            quit.start_recovery(self, &state, drafts.clone(), generation);
+            state.quit = Some(quit);
         }
         if state.writing {
             state.pending = Some((drafts, generation));
@@ -293,8 +295,11 @@ impl ComposerDraftStore {
                     Ok(())
                 }
             });
-            if let Some(reply) = state.quit.take() {
-                let _ = reply.try_send(result);
+            if let Some(quit) = state.quit.take() {
+                // Conflict replies also confirm the host saved the text.
+                let saved = state.acknowledged >= generation;
+                drop(state);
+                quit.complete(result, saved);
                 return Ok(());
             }
             return result;
@@ -376,37 +381,6 @@ impl ComposerDraftStore {
             .into()),
         }
     }
-
-    pub async fn flush_on_quit(&self, drafts: ComposerDrafts, generation: u64) -> io::Result<()> {
-        let drafts = Arc::new(drafts);
-        let store = self.clone();
-        let final_drafts = drafts.clone();
-        let result = smol::future::race(
-            async move {
-                let (reply, rx) = smol::channel::bounded(1);
-                smol::unblock(move || store.submit(final_drafts, generation, Some(reply))).await?;
-                rx.recv()
-                    .await
-                    .map_err(|_| io::Error::other("draft writer stopped"))?
-            },
-            async {
-                // Reserve time for a local copy inside GPUI's 200ms quit window.
-                smol::Timer::after(std::time::Duration::from_millis(100)).await;
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "draft save not acknowledged before quit",
-                ))
-            },
-        )
-        .await;
-        if result.is_err()
-            && let Some(directory) = self.recovery_directory.clone()
-        {
-            let state = self.save_state.clone();
-            smol::unblock(move || write_draft_recovery(&state, &drafts, &directory)).await?;
-        }
-        result
-    }
 }
 
 fn draft_keys(drafts: &ComposerDrafts) -> impl Iterator<Item = ComposerDraftKey> {
@@ -424,29 +398,48 @@ fn draft_keys(drafts: &ComposerDrafts) -> impl Iterator<Item = ComposerDraftKey>
         )
 }
 
-fn write_draft_recovery(
-    state: &Mutex<ComposerDraftSaveState>,
-    drafts: &ComposerDrafts,
-    directory: &Path,
-) -> io::Result<()> {
-    // Never replay this automatically. A late ACK or another client may have
-    // changed or consumed the draft by the time the desktop starts again.
-    let mut recovery = ComposerDrafts::default();
-    let state = state.lock();
-    for key in draft_keys(drafts) {
-        if let Some(draft) = drafts.get(key)
-            && (state.unconfirmed.contains_key(&key) || state.snapshot.get(key) != Some(draft))
-        {
-            recovery.set(key, draft.clone());
-        }
+/// Start immediately, outside the blocking pool that may itself be waiting
+/// on the daemon. Dropping the GPUI waiter must not cancel a local save.
+fn quit_worker<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> impl Future<Output = io::Result<T>> + 'static {
+    let (tx, rx) = smol::channel::bounded(1);
+    let started = std::thread::Builder::new()
+        .name("launcher-quit-save".into())
+        .spawn(move || {
+            let _ = tx.try_send(work());
+        });
+    async move {
+        started?;
+        rx.recv()
+            .await
+            .map_err(|_| io::Error::other("quit writer stopped"))?
     }
-    drop(state);
-    if !recovery.sessions.is_empty() || !recovery.new_sessions.is_empty() {
-        let path = directory.join(format!("{}.json", Uuid::new_v4()));
-        write_json_atomically(&path, &recovery)?;
-        launcher_diagnostics::Event::new("draft.recovery_saved").emit();
+}
+
+/// A quit recovery copy must be visible even if GPUI ends the process while
+/// sync_all is still waiting on disk. Only publish a complete, private file.
+/// This protects a normal process exit, not a power loss before the sync.
+fn write_quit_recovery(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let data = serde_json::to_vec_pretty(value).map_err(to_io_error)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
     }
-    Ok(())
+    let temporary = path.with_file_name(format!(".{}.tmp", Uuid::new_v4()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&temporary)?;
+    if let Err(error) = file
+        .write_all(&data)
+        .and_then(|_| fs::rename(&temporary, path))
+    {
+        drop(file);
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    file.sync_all()
 }
 
 /// Last observed main-window frame in logical pixels. GPUI window bounds are
@@ -1014,11 +1007,46 @@ fn read_app_state_file(path: &Path) -> Option<AppState> {
     (app_state.app_state_version == APP_STATE_VERSION).then_some(app_state)
 }
 
+// A completed quit snapshot can outlive the process between publication
+// and sync_all. Only restore complete, owned preference documents. Never
+// replace a newer hand edit, follow a symbolic link or replay a task here.
+fn recover_preference(path: &Path, valid: impl FnOnce(&[u8]) -> bool) -> io::Result<()> {
+    let staged = path.with_extension("json.quit");
+    let metadata = match fs::symlink_metadata(&staged) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !valid(&fs::read(&staged)?) {
+        return Ok(());
+    }
+    if let Ok(current) = fs::symlink_metadata(path) {
+        if !current.is_file() {
+            return Ok(());
+        }
+        if current.modified()? > metadata.modified()? {
+            return fs::remove_file(staged);
+        }
+    }
+    fs::rename(staged, path)
+}
+
+fn load_app_state(path: &Path) -> Option<AppState> {
+    if let Err(error) = recover_preference(path, |bytes| {
+        serde_json::from_slice::<AppState>(bytes)
+            .is_ok_and(|s| s.app_state_version == APP_STATE_VERSION)
+    }) {
+        launcher_diagnostics::failed("state.recovery_failed", &error);
+    }
+    read_app_state_file(path)
+}
+
 /// Read the last persisted window frame ahead of the full state load. The
 /// main window opens before the daemon connection and `StateStore` exist, and
 /// `WindowOptions` needs its frame at `open_window` time.
 pub fn load_window_state() -> Option<PersistedWindowState> {
-    read_app_state_file(&default_app_state_path())?.window_state
+    load_app_state(&default_app_state_path())?.window_state
 }
 
 fn default_legacy_settings_paths() -> Vec<PathBuf> {
@@ -1029,13 +1057,33 @@ fn default_legacy_settings_paths() -> Vec<PathBuf> {
     }
 }
 
+// Both structs have serde defaults. Deserializing alone would silently
+// generate a new listener token for a partial document such as "{}".
+fn has_saved_token(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|value| {
+        value
+            .get("daemon_exposure")
+            .and_then(|daemon| daemon.get("token"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|token| !token.trim().is_empty())
+    })
+}
+
 fn read_app_settings_source(
     app_settings_path: &Path,
     legacy_settings_paths: &[PathBuf],
 ) -> io::Result<Option<(Vec<u8>, bool)>> {
+    let recovered = recover_preference(app_settings_path, |bytes| {
+        has_saved_token(bytes) && serde_json::from_slice::<AppSettings>(bytes).is_ok()
+    });
     match fs::read(app_settings_path) {
-        Ok(bytes) => return Ok(Some((bytes, true))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(bytes) => {
+            if let Err(error) = recovered {
+                launcher_diagnostics::failed("settings.recovery_failed", &error);
+            }
+            return Ok(Some((bytes, true)));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => recovered?,
         Err(error) => return Err(error),
     }
     for path in legacy_settings_paths {
@@ -1057,15 +1105,7 @@ pub fn load_or_create_app_settings() -> io::Result<AppSettings> {
     let loaded_from_primary = source.as_ref().is_some_and(|(_, primary)| *primary);
     let token_was_persisted = source
         .as_ref()
-        .and_then(|(bytes, _)| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-        .and_then(|value| {
-            value
-                .get("daemon_exposure")
-                .and_then(|daemon| daemon.get("token"))
-                .and_then(serde_json::Value::as_str)
-                .map(|token| !token.trim().is_empty())
-        })
-        .unwrap_or(false);
+        .is_some_and(|(bytes, _)| has_saved_token(bytes));
     let mut settings: AppSettings = source
         .map(|(bytes, _)| serde_json::from_slice::<AppSettings>(&bytes).map_err(to_io_error))
         .transpose()?
@@ -1090,6 +1130,7 @@ pub struct StateStore {
     /// after a transient RPC failure must never turn the next ordinary save
     /// into a destructive replacement of the daemon database.
     task_state_loaded: AtomicBool,
+    settings_read_failed: AtomicBool,
     saves: saves::SaveQueue,
 }
 
@@ -1120,6 +1161,7 @@ impl StateStore {
             daemon,
             remote_default_cwd: Mutex::new(None),
             task_state_loaded: AtomicBool::new(false),
+            settings_read_failed: AtomicBool::new(false),
         }
     }
 
@@ -1193,10 +1235,15 @@ impl StateStore {
     /// A placeholder must never create a project using the desktop's cwd.
     pub fn external_startup(&self) -> PersistedState {
         let mut state = PersistedState::empty();
-        if let Ok(Some(settings)) = self.read_app_settings() {
-            state.apply_app_settings(settings);
+        match self.read_app_settings() {
+            Ok(Some(settings)) => state.apply_app_settings(settings),
+            Ok(None) => {}
+            Err(error) => {
+                self.settings_read_failed.store(true, Ordering::Release);
+                launcher_diagnostics::failed("settings.load_failed", &error);
+            }
         }
-        if let Some(selection) = read_app_state_file(&self.app_state_path) {
+        if let Some(selection) = load_app_state(&self.app_state_path) {
             state.apply_app_state(selection);
         }
         state
@@ -1210,8 +1257,17 @@ impl StateStore {
                 self.task_state_loaded.store(true, Ordering::Release);
                 state
             }
-            Err(_) if cwd.parent().is_none() => PersistedState::empty(),
-            Err(_) => PersistedState::fresh(cwd),
+            Err(_) => {
+                // A failed catalog request must not reset the local listener
+                // token, window settings or preferences on the next save.
+                let mut state = self.external_startup();
+                if cwd.parent().is_some() {
+                    let project = Project::from_path(cwd);
+                    state.selected_project = Some(project.id);
+                    state.projects.push(project);
+                }
+                state
+            }
         };
         if state.projects.is_empty()
             && let Some(cwd) = self.remote_default_cwd.lock().clone()
@@ -1269,7 +1325,7 @@ impl StateStore {
         if let Some(settings) = self.read_app_settings()? {
             state.apply_app_settings(settings);
         }
-        let app_state = read_app_state_file(&self.app_state_path);
+        let app_state = load_app_state(&self.app_state_path);
         let app_state_missing = app_state.is_none();
         if let Some(app_state) = app_state {
             state.apply_app_state(app_state);
@@ -1354,6 +1410,14 @@ pub fn hydrate_session(
 }
 
 fn write_json_atomically(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    write_json_if_current(path, value, || true)
+}
+
+fn write_json_if_current(
+    path: &Path,
+    value: &impl Serialize,
+    current: impl FnOnce() -> bool,
+) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1366,6 +1430,12 @@ fn write_json_atomically(path: &Path, value: &impl Serialize) -> io::Result<()> 
     let mut file = options.open(&temporary)?;
     file.write_all(&data)?;
     file.sync_all()?;
+    // A slow older preference write can acquire a later mtime than the
+    // final snapshot. Never let it look like a subsequent user edit.
+    if !current() {
+        drop(file);
+        return fs::remove_file(temporary);
+    }
     fs::rename(&temporary, path)?;
     #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;

@@ -27,6 +27,10 @@ pub(super) struct RequestDispatcher {
     backend: Arc<dyn Backend>,
     hub: Arc<Hub>,
     admission: Mutex<Admission>,
+    // Each accepted save keeps one sender until its backend operation
+    // finishes. This lock is independent of maintenance's backend checks.
+    save_permit: Mutex<Option<crossbeam_channel::Sender<()>>>,
+    saves_done: crossbeam_channel::Receiver<()>,
     started: std::sync::Once,
     quick: Pool,
     persistence: Pool,
@@ -54,10 +58,13 @@ impl Drop for Transfer<'_> {
 
 impl RequestDispatcher {
     pub(super) fn new(backend: Arc<dyn Backend>, hub: Arc<Hub>) -> io::Result<Self> {
+        let (save_permit, saves_done) = crossbeam_channel::bounded(0);
         Ok(Self {
             backend,
             hub,
             admission: Mutex::default(),
+            save_permit: Mutex::new(Some(save_permit)),
+            saves_done,
             started: std::sync::Once::new(),
             quick: Pool::new("quick", 2, 128, 8 * MIB)?,
             persistence: Pool::new("persistence", 1, 64, 64 * MIB)?,
@@ -65,6 +72,17 @@ impl RequestDispatcher {
             background: Pool::new("background", BACKGROUND_WORKERS, 64, 64 * MIB)?,
             runtime: Pool::new("runtime", 4, 256, 64 * MIB)?,
         })
+    }
+
+    // No worker ever sends on this channel. Dropping the last permit wakes
+    // the listener even after a panic or a lost connection. All saves share
+    // one deadline, regardless of queue length or the order they complete.
+    pub(super) fn finish_saves(&self, grace: Duration) -> bool {
+        drop(self.save_permit.lock().take());
+        matches!(
+            self.saves_done.recv_timeout(grace),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        )
     }
 
     // Managed instances start schedulers only after the manager commits
@@ -169,35 +187,40 @@ impl RequestDispatcher {
         bytes: usize,
     ) -> Result<(), &'static str> {
         let admission = self.admission.lock();
+        if self.hub.shutdown.load(Ordering::Acquire) {
+            return Err("service is shutting down");
+        }
         if admission.closed {
             return Err("service is in maintenance");
         }
         let serial = command_targets_runtime(&request.command).then_some(request.session_id);
-        let pool = if serial.is_some() {
-            &self.runtime
-        } else if matches!(request.command, Command::SaveTaskState { .. }) {
-            &self.persistence
-        } else if matches!(
-            request.command,
-            Command::SaveComposerDrafts { .. }
-                | Command::ApplyComposerDraftChanges { .. }
-                | Command::CompareComposerDraftChanges { .. }
-        ) {
+        let (pool, save) = match request.command {
+            Command::SaveTaskState { .. } => (&self.persistence, true),
             // Task saves can be waiting on a Git checkpoint. Draft writes
             // have their own ordering and must keep progressing during it.
-            &self.drafts
-        } else if matches!(
-            request.command,
+            Command::SaveComposerDrafts { .. }
+            | Command::ApplyComposerDraftChanges { .. }
+            | Command::CompareComposerDraftChanges { .. } => (&self.drafts, true),
+            Command::RemoveSession => (&self.runtime, true),
+            Command::UpdateSettings { .. } => (&self.background, true),
+            _ if serial.is_some() => (&self.runtime, false),
             // A stuck installer can occupy every background worker.
             Command::CancelProviderUpdate { .. }
-                | Command::GetSettings
-                | Command::HydrateSession { .. }
-                | Command::LoadTaskState
-                | Command::LoadComposerDrafts
-        ) {
-            &self.quick
+            | Command::GetSettings
+            | Command::HydrateSession { .. }
+            | Command::LoadTaskState
+            | Command::LoadComposerDrafts => (&self.quick, false),
+            _ => (&self.background, false),
+        };
+        let save_permit = if save {
+            Some(
+                self.save_permit
+                    .lock()
+                    .clone()
+                    .ok_or("service is shutting down")?,
+            )
         } else {
-            &self.background
+            None
         };
         let scan = match &request.command {
             Command::Workspace {
@@ -213,6 +236,7 @@ impl RequestDispatcher {
             }),
         };
         let job = Box::new(Job {
+            _save_permit: save_permit,
             queued: Instant::now(),
             scan,
             request,
@@ -274,6 +298,7 @@ struct Follower {
 }
 
 struct Job {
+    _save_permit: Option<crossbeam_channel::Sender<()>>,
     queued: Instant,
     scan: Option<SharedJob>,
     request: Request,
@@ -605,8 +630,64 @@ mod tests {
         saving.recv_timeout(Duration::from_secs(2)).unwrap();
         dispatch(Command::ApplyComposerDraftChanges { changes: vec![] });
         let result = saved.recv_timeout(Duration::from_secs(2));
+        assert!(!dispatcher.finish_saves(Duration::ZERO));
         resume.send(()).unwrap();
         result.expect("draft write queued behind a slow task save");
+        assert!(dispatcher.finish_saves(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn shutdown_waits_for_queued_drafts_after_disconnect_but_not_a_stalled_read() {
+        struct Held(crossbeam_channel::Sender<(Uuid, crossbeam_channel::Sender<()>)>);
+
+        impl Backend for Held {
+            fn handle(&self, request: Request, _: EventSink) -> anyhow::Result<ResponsePayload> {
+                let (release, wait) = crossbeam_channel::bounded(1);
+                self.0.send((request.request_id, release))?;
+                wait.recv_timeout(Duration::from_secs(10))?;
+                Ok(ResponsePayload::Ack)
+            }
+        }
+
+        let (started, events) = crossbeam_channel::unbounded();
+        let dispatcher = RequestDispatcher::new(Arc::new(Held(started)), Arc::default()).unwrap();
+        let (outgoing, replies) = Outbox::bounded(4);
+        let dispatch = |command| {
+            let request_id = Uuid::new_v4();
+            dispatcher.dispatch(
+                Request {
+                    request_id,
+                    session_id: Uuid::nil(),
+                    runtime_id: Uuid::nil(),
+                    command,
+                },
+                outgoing.clone(),
+                0,
+                128,
+            )?;
+            Ok::<_, &'static str>(request_id)
+        };
+        let started = |expected| {
+            let (id, release) = events.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(id, expected);
+            release
+        };
+        let read = started(dispatch(Command::LoadComposerDrafts).unwrap());
+        let first =
+            started(dispatch(Command::ApplyComposerDraftChanges { changes: vec![] }).unwrap());
+        let second_id = dispatch(Command::CompareComposerDraftChanges { changes: vec![] }).unwrap();
+        drop(replies);
+
+        // Seal admission with a zero budget. The second write still counts
+        // before it starts, even though no connection can receive its ACK.
+        assert!(!dispatcher.finish_saves(Duration::ZERO));
+        assert!(dispatch(Command::ApplyComposerDraftChanges { changes: vec![] }).is_err());
+        first.send(()).unwrap();
+        let second = started(second_id);
+        assert!(!dispatcher.finish_saves(Duration::ZERO));
+        second.send(()).unwrap();
+        assert!(dispatcher.finish_saves(Duration::from_secs(2)));
+        read.send(()).unwrap();
     }
 
     #[test]
@@ -614,6 +695,7 @@ mod tests {
         let backend = Arc::new(Recorder::default());
         let (outgoing, _replies) = Outbox::bounded(4);
         let job = |queued| Job {
+            _save_permit: None,
             queued,
             scan: None,
             request: Request {
@@ -662,6 +744,7 @@ mod tests {
         let send = |request_id, command, bytes| {
             assert!(
                 pool.submit(Box::new(Job {
+                    _save_permit: None,
                     queued: Instant::now(),
                     scan: None,
                     request: Request {

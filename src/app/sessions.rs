@@ -878,7 +878,7 @@ impl Launcher {
 
     fn selected_escape_stop_target(&self) -> Option<EscapeStopTarget> {
         let session = self.selected_session()?;
-        (!self.submission_preparations.contains(&session.id) && session.status.is_busy())
+        (!self.submission_preparations.contains_key(&session.id) && session.status.is_busy())
             .then(|| EscapeStopTarget::for_session(session))
     }
 
@@ -1231,7 +1231,7 @@ impl Launcher {
         // composer deliberately shows a spinner rather than Stop until the
         // provider runtime exists, and the keyboard action follows the same
         // boundary.
-        if self.submission_preparations.contains(&session_id) {
+        if self.submission_preparations.contains_key(&session_id) {
             return;
         }
         let retain_runtime = self
@@ -1566,7 +1566,7 @@ impl Launcher {
                     .any(|existing| existing.key() == grant.key())
                 {
                     self.state.computer_use_allowed_apps.push(grant);
-                    self.save();
+                    self.save_with_daemon_settings();
                 }
             }
             runtime.driver.run_computer_tool(pending.request);

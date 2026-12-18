@@ -829,7 +829,7 @@ impl Authority {
         // A v9 client drains its own queue while online. Even if the owner
         // already left, check for an exit or a new autonomous turn that may
         // have arrived during the Git checkpoint before claiming a prompt.
-        if success && queued.is_some() && (!provider_checked || sink.has_prompt_owner()) {
+        if success && queued.is_some() && (!provider_checked || !sink.can_resume_queue()) {
             return Ok(true);
         }
         if success
@@ -841,6 +841,10 @@ impl Authority {
         {
             crate::checkpoint::capture_turn_start(&cwd, id, count + 1)?;
             gate.with_upgraded(|_| {
+                // Shutdown may have started while Git or a reader held us up.
+                if !sink.can_resume_queue() {
+                    return Ok(());
+                }
                 self.submit(
                     id,
                     rid,
@@ -852,6 +856,7 @@ impl Authority {
                     },
                     sink,
                 )
+                .map(|_| ())
             })?;
         }
         Ok(false)
@@ -875,7 +880,7 @@ impl Authority {
         loop {
             // Check on every iteration. A busy stream of background frames
             // may never time out, and an exit may be queued behind them.
-            if waiting_for_owner && !sink.has_prompt_owner() {
+            if waiting_for_owner && sink.can_resume_queue() {
                 waiting_for_owner = false;
                 before_wake = Some(receiver.len());
             }

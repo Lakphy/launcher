@@ -3472,7 +3472,7 @@ impl Launcher {
             }
         }
         let preparing = session.is_some_and(|session| {
-            self.submission_preparations.contains(&session.id)
+            self.submission_preparations.contains_key(&session.id)
                 || self.response_fork_preparations.contains_key(&session.id)
         });
         let submit_action =

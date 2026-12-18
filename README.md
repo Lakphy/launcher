@@ -124,6 +124,21 @@ replay because the daemon may have saved the edit after the timeout. Delete
 the recovery file once you have retrieved the text. Desktops connected to
 an externally managed daemon skip this local copy.
 
+For the desktop-managed daemon, also check `input-recovery/` beside the
+database after quitting with pending input. Its private JSON files can contain
+queued messages whose IDs could not be confirmed, prompts still being prepared,
+unconfirmed steering messages, unfinished message edits, or unsaved file buffers
+from open and parked tasks. Compare them with the current conversation and
+files before copying anything back. A late save may already have succeeded.
+Launcher never submits these copies or writes them into a checkout automatically.
+Delete the copies after recovering your work. They contain plaintext and can
+include sensitive file contents. External daemon connections skip these copies.
+
+The desktop restores complete interrupted preference saves from `app.json.quit`
+and `state.json.quit` beside the corresponding local files at startup. A slow
+disk or an unavailable daemon can still prevent the last changes from reaching
+storage before process exit. Wait for important saves to finish before quitting.
+
 For a failed task, start with `provider.error`, `provider.turn_failed` and
 `rpc.failed`. Match the session and runtime UUIDs across events. A timed-out
 client request and a slow or failed daemon operation also share a request UUID

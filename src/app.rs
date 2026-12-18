@@ -430,7 +430,7 @@ enum RemoteImageState {
 /// transcript syntax; provider-specific command syntax resolves only at the
 /// transport boundary. Presentation metadata keeps appended attachment
 /// mentions out of the user bubble.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 struct ComposerSubmission {
     queued_message_id: Option<Uuid>,
     prompt: String,
@@ -1465,7 +1465,7 @@ pub struct Launcher {
     /// edited past message still rewinding its workspace and provider. The
     /// session is busy immediately, while the composer draws a spinner until
     /// the non-cancellable preparation is complete.
-    submission_preparations: HashSet<Uuid>,
+    submission_preparations: HashMap<Uuid, ComposerSubmission>,
     /// First Escape press for the current turn. A matching second press stops
     /// the response; otherwise this returns to the ordinary Stop icon after a
     /// short timeout.
@@ -1802,6 +1802,7 @@ mod image_preview;
 mod project_picker;
 mod provider_editors;
 mod provider_page;
+mod quit;
 mod quota;
 mod render;
 mod repository_card;
@@ -2645,10 +2646,11 @@ impl Launcher {
                     this.composer_draft_save_generation =
                         this.composer_draft_save_generation.saturating_add(1);
                     let generation = this.composer_draft_save_generation;
-                    let store = this.composer_draft_store.clone();
-                    let drafts = this.composer_drafts.clone();
+                    let flush = this
+                        .composer_draft_store
+                        .flush_on_quit(this.composer_drafts.clone(), generation);
                     async move {
-                        if let Err(error) = store.flush_on_quit(drafts, generation).await {
+                        if let Err(error) = flush.await {
                             launcher_diagnostics::failed("draft.save_failed", &error);
                         }
                     }
@@ -2656,13 +2658,28 @@ impl Launcher {
             })
             .detach();
 
-            // Keep the task writer's deadline independent of the draft writer.
+            // GPUI waits for these concurrently. Fence intentional settings
+            // changes without sending the UI's potentially stale snapshot.
+            let settings = daemon.clone();
+            App::on_app_quit(cx, move |_| {
+                let flush = settings.flush_settings_on_quit();
+                async move {
+                    if let Err(error) = flush.await {
+                        launcher_diagnostics::failed("settings.save_failed", error.root_cause());
+                    }
+                }
+            })
+            .detach();
+
             let root = cx.entity();
             App::on_app_quit(cx, move |cx| {
-                let flush = root.update(cx, |this, _| {
-                    let _ = this.daemon.update_settings(this.state.daemon_settings());
-                    this.store.flush_on_quit(&this.state)
-                });
+                root.update(cx, |this, cx| this.recover_unsaved_inputs_on_quit(cx))
+            })
+            .detach();
+
+            let root = cx.entity();
+            App::on_app_quit(cx, move |cx| {
+                let flush = root.update(cx, |this, _| this.store.flush_on_quit(&this.state));
                 async move {
                     if let Err(error) = flush.await {
                         launcher_diagnostics::failed("state.save_failed", &error);
@@ -3069,7 +3086,7 @@ impl Launcher {
                 runtime_attach_misses: HashMap::new(),
                 background_work: HashMap::new(),
                 last_background_work_tick: Instant::now(),
-                submission_preparations: HashSet::new(),
+                submission_preparations: HashMap::new(),
                 escape_stop_confirmation: EscapeStopConfirmation::default(),
                 response_fork_preparations: HashMap::new(),
                 pending_queue_drains: Vec::new(),
