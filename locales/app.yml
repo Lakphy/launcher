@@ -674,6 +674,10 @@ repositories.failed:
   en: "Could not read Git status"
 repositories.refresh:
   en: "Refresh repositories"
+repositories.pin:
+  en: "Pin repository to top"
+repositories.unpin:
+  en: "Unpin repository"
 onboarding.open_project_to_begin:
   en: Open a project to begin
 onboarding.description:
@@ -2443,6 +2447,34 @@ quota.last_hour:
   en: "Past hour"
 quota.last_hours:
   en: "Past %{count} hours"
+quota.range_1h:
+  en: "1H"
+quota.range_6h:
+  en: "6H"
+quota.range_24h:
+  en: "24H"
+quota.range_7d:
+  en: "7D"
+quota.range_custom_short:
+  en: "Custom"
+quota.low_high:
+  en: "Low %{min} · High %{max}"
+quota.series_hidden:
+  en: "Hidden"
+quota.click_to_toggle:
+  en: "Click a metric card to show or hide its series"
+quota.reset_both:
+  en: "Resets %{when} · %{remaining} left"
+quota.remaining_minutes:
+  en: "%{minutes}m"
+quota.remaining_hours:
+  en: "%{hours}h"
+quota.remaining_hours_minutes:
+  en: "%{hours}h %{minutes}m"
+quota.remaining_days:
+  en: "%{days}d"
+quota.remaining_days_hours:
+  en: "%{days}d %{hours}h"
 quota.custom_range:
   en: "Custom range…"
 quota.range_start:

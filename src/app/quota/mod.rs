@@ -3,12 +3,14 @@
 mod model;
 mod plot;
 
+use std::collections::HashSet;
+
 use super::*;
-use crate::usage::{QuotaSample, reset_label};
+use crate::usage::QuotaSample;
 
 use self::model::{
     QuotaAnchor, QuotaRange, QuotaView, format_local_datetime, local_stamp, ordered_quota_tabs,
-    parse_custom_range, quota_tab_target,
+    parse_custom_range, quota_reset_summary, quota_tab_target,
 };
 use self::plot::{QuotaPlot, series_color, series_key};
 
@@ -23,6 +25,8 @@ pub(super) struct QuotaPage {
     history: Option<QuotaView>,
     error: Option<String>,
     generation: u64,
+    hidden_series: HashSet<String>,
+    hovered_series: Option<String>,
     refresh_focus: FocusHandle,
     tab_focus: Vec<FocusHandle>,
 }
@@ -39,6 +43,8 @@ impl QuotaPage {
             history: None,
             error: None,
             generation: 0,
+            hidden_series: HashSet::new(),
+            hovered_series: None,
             refresh_focus: cx.focus_handle(),
             tab_focus: ProviderKind::ALL
                 .iter()
@@ -78,6 +84,8 @@ impl Launcher {
             self.quota_page.samples = None;
             self.quota_page.history = None;
             self.quota_page.error = None;
+            self.quota_page.hidden_series.clear();
+            self.quota_page.hovered_series = None;
         }
         self.load_quota_history_for(provider, cx);
     }
@@ -93,6 +101,8 @@ impl Launcher {
             self.quota_page.samples = None;
             self.quota_page.history = None;
             self.quota_page.error = None;
+            self.quota_page.hidden_series.clear();
+            self.quota_page.hovered_series = None;
             return true;
         }
         self.quota_page.manual_provider = self
@@ -111,6 +121,8 @@ impl Launcher {
         self.quota_page.samples = None;
         self.quota_page.history = None;
         self.quota_page.error = None;
+        self.quota_page.hidden_series.clear();
+        self.quota_page.hovered_series = None;
         true
     }
 
@@ -288,6 +300,31 @@ impl Launcher {
             self.set_quota_range(range, cx);
         } else {
             editor.invalid = true;
+            cx.notify();
+        }
+    }
+
+    fn toggle_quota_series(&mut self, key: String, total_series: usize, cx: &mut Context<Self>) {
+        if total_series <= 1 {
+            return;
+        }
+        if !self.quota_page.hidden_series.remove(&key) {
+            // Keep at least one series visible so the chart never becomes blank.
+            let visible_count = total_series.saturating_sub(self.quota_page.hidden_series.len());
+            if visible_count <= 1 {
+                return;
+            }
+            if self.quota_page.hovered_series.as_deref() == Some(key.as_str()) {
+                self.quota_page.hovered_series = None;
+            }
+            self.quota_page.hidden_series.insert(key);
+        }
+        cx.notify();
+    }
+
+    fn set_hovered_quota_series(&mut self, key: Option<String>, cx: &mut Context<Self>) {
+        if self.quota_page.hovered_series != key {
+            self.quota_page.hovered_series = key;
             cx.notify();
         }
     }
@@ -491,6 +528,20 @@ impl Launcher {
         let selected_pending = self.plan_usage_pending.contains_key(&provider);
         let provider_view = matches!(self.active_page, Some(AppPage::Provider(_)));
         let refresh_disabled = provider_view && !self.provider_enabled(provider);
+        let refresh_glyph: AnyElement = if selected_pending {
+            motion::spin(icon(
+                "icons/loader-circle.svg",
+                tokens::size::ICON_SM,
+                theme.text_secondary,
+            ))
+        } else {
+            icon(
+                "icons/rotate-cw.svg",
+                tokens::size::ICON_SM,
+                theme.text_secondary,
+            )
+            .into_any_element()
+        };
         let refresh = button(
             "quota-refresh",
             ButtonVariant::Secondary,
@@ -500,11 +551,7 @@ impl Launcher {
         )
         .track_focus(&self.quota_page.refresh_focus)
         .tab_stop(true)
-        .child(icon(
-            "icons/rotate-cw.svg",
-            tokens::size::ICON_SM,
-            theme.text_secondary,
-        ))
+        .child(refresh_glyph)
         .child(if selected_pending {
             tr!("quota.refreshing")
         } else {
@@ -523,42 +570,45 @@ impl Launcher {
             })
         });
         let selected = self.quota_page.range;
-        let weak = cx.entity().downgrade();
-        let handle = self.menu_handle("quota-range", cx);
-        let range_menu = dropdown_menu(
-            MenuChip::new("quota-range")
-                .label(selected.label())
-                .outlined()
-                .height(px(28.))
-                .background(theme.surface)
-                .selected(handle.is_open())
-                .w(px(138.))
-                .justify_between(),
-            "quota-range-menu",
-            &handle,
-            MenuAlign::BelowRight,
-            move |_| {
-                let mut items: Vec<_> = QuotaRange::CHOICES
-                    .into_iter()
-                    .map(|range| {
-                        let weak = weak.clone();
-                        MenuItem::new(range.label(), move |_, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.set_quota_range(range, cx);
-                            });
-                        })
-                        .selected(range == selected)
-                    })
-                    .collect();
-                let weak = weak.clone();
-                items.push(
-                    MenuItem::new(tr!("quota.custom_range"), move |window, cx| {
-                        let _ = weak.update(cx, |this, cx| this.edit_quota_range(window, cx));
-                    })
-                    .selected(matches!(selected, QuotaRange::Custom { .. })),
-                );
-                items
-            },
+        let custom_open = self.quota_page.range_editor.is_some();
+        let custom_selected = custom_open || matches!(selected, QuotaRange::Custom { .. });
+        let seg_count = QuotaRange::CHOICES.len() + 1;
+        let mut range_bar = segmented::group(&theme);
+        for (index, range) in QuotaRange::CHOICES.into_iter().enumerate() {
+            let is_selected = !custom_open && selected == range;
+            range_bar = range_bar.child(
+                segmented::item(
+                    SharedString::from(format!("quota-range-{index}")),
+                    index,
+                    seg_count,
+                    is_selected,
+                    false,
+                    &theme,
+                )
+                .child(range.short_label())
+                .on_activation(cx, move |this, _, cx| {
+                    this.set_quota_range(range, cx);
+                }),
+            );
+        }
+        range_bar = range_bar.child(
+            segmented::item(
+                "quota-range-custom",
+                QuotaRange::CHOICES.len(),
+                seg_count,
+                custom_selected,
+                false,
+                &theme,
+            )
+            .child(tr!("quota.range_custom_short"))
+            .on_activation(cx, |this, window, cx| {
+                if this.quota_page.range_editor.is_some() {
+                    this.quota_page.range_editor = None;
+                    cx.notify();
+                } else {
+                    this.edit_quota_range(window, cx);
+                }
+            }),
         );
         let plan_label = self
             .plan_usage
@@ -580,26 +630,36 @@ impl Launcher {
                         .child(provider.display_name()),
                 )
             })
-            .children(
-                plan_label
-                    .map(|label| div().text_size(tokens::font::subhead()).child(label.clone())),
-            );
-        let chart_height = (f32::from(window.viewport_size().height) * 0.44).clamp(265., 480.);
+            .children(plan_label.map(|label| {
+                div()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(theme.overlay)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_size(tokens::font::caption())
+                    .line_height(tokens::font::caption_line())
+                    .text_color(theme.text_secondary)
+                    .child(label.clone())
+            }));
+        let chart_height = (f32::from(window.viewport_size().height) * 0.44).clamp(270., 460.);
         let mut page = div()
             .when(!show_provider_title, |el| el.tab_group())
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(16.))
+            .gap(px(14.))
             .text_size(tokens::font::subhead())
             .text_color(theme.text_secondary)
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(10.))
                     .child(title)
-                    .child(range_menu)
+                    .child(range_bar)
                     .child(refresh),
             );
         if let Some(editor) = &self.quota_page.range_editor {
@@ -610,13 +670,13 @@ impl Launcher {
                     .gap(tokens::space::xs())
                     .child(
                         div()
-                            .text_size(tokens::font::subhead())
+                            .text_size(tokens::font::caption())
                             .text_color(theme.text_secondary)
                             .child(label),
                     )
                     .child(
                         TextField::new(id, input.clone())
-                            .w(px(160.0))
+                            .w(px(164.0))
                             .invalid(editor.invalid),
                     )
             };
@@ -626,13 +686,15 @@ impl Launcher {
                     .flex_wrap()
                     .items_end()
                     .gap(px(10.))
-                    .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(tokens::radius::md())
+                    .bg(theme.composer)
+                    .border_1()
+                    .border_color(theme.border)
+                    .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                         if e.keystroke.key == "escape" {
                             this.quota_page.range_editor = None;
-                            window.focus(
-                                this.menu_handle("quota-range", cx).trigger_focus_handle(),
-                                cx,
-                            );
                             cx.notify();
                             cx.stop_propagation();
                         }
@@ -664,11 +726,16 @@ impl Launcher {
                 );
             }
         } else if let QuotaRange::Custom { start, end } = selected {
-            page = page.child(format!(
-                "{} – {}",
-                format_local_datetime(start, "%Y-%m-%d %H:%M"),
-                format_local_datetime(end, "%Y-%m-%d %H:%M")
-            ));
+            page = page.child(
+                div()
+                    .text_size(tokens::font::caption())
+                    .text_color(theme.text_tertiary)
+                    .child(format!(
+                        "{} – {}",
+                        format_local_datetime(start, "%Y-%m-%d %H:%M"),
+                        format_local_datetime(end, "%Y-%m-%d %H:%M")
+                    )),
+            );
         }
         // Account state can change while older observations are still available.
         if let Some(status) = self.quota_status(provider) {
@@ -687,39 +754,214 @@ impl Launcher {
             let history = &view.history;
             let now = Utc::now().timestamp();
             if !history.observations.is_empty() {
-                let mut legend = div().flex().flex_wrap().gap_x(px(24.)).gap_y(px(12.));
-                for series in &history.series {
-                    let latest = series.points.last().expect("series has readings");
-                    let mut stamp = tr!("quota.measured", time = local_stamp(latest.at));
-                    if let Some(reset) = series.reset.filter(|t| *t > now) {
-                        stamp.push_str(" · ");
-                        stamp.push_str(&reset_label(reset, now));
+                let total_series = history.series.len();
+                let mut visible_mask = 0u64;
+                for (idx, series) in history.series.iter().enumerate() {
+                    if idx < 64 && !self.quota_page.hidden_series.contains(&series.key) {
+                        visible_mask |= 1u64 << idx;
                     }
+                }
+                if visible_mask == 0 && total_series > 0 {
+                    visible_mask = u64::MAX;
+                }
+                let focused_series = self
+                    .quota_page
+                    .hovered_series
+                    .as_deref()
+                    .and_then(|key| {
+                        history
+                            .series
+                            .iter()
+                            .position(|s| s.key == key && !self.quota_page.hidden_series.contains(&s.key))
+                    });
+
+                let latest_measured_at = history.observations.last().map(|obs| obs.at);
+                let mut legend = div().w_full().flex().flex_wrap().gap(px(10.));
+                for (idx, series) in history.series.iter().enumerate() {
+                    let latest = series.points.last().expect("series has readings");
+                    let reset_caption = series
+                        .reset
+                        .filter(|t| *t > now)
+                        .map(|reset| quota_reset_summary(reset, now));
                     let style = series.style_index;
                     let ink = series_color(style, theme);
+                    let is_hidden = idx < 64 && (visible_mask & (1u64 << idx)) == 0;
+                    let is_focused = focused_series == Some(idx);
+                    let can_toggle = total_series > 1;
+                    let delta = latest.value - series.first_value;
+                    let delta_badge = series.formatted_delta(delta).map(|text| {
+                        let (fg, bg) = if delta > 0. {
+                            (theme.success, theme.success_soft())
+                        } else {
+                            (theme.text_secondary, theme.overlay)
+                        };
+                        div()
+                            .flex_none()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(bg)
+                            .text_size(sp(10.5))
+                            .line_height(sp(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .child(text)
+                    });
+                    let (obs_min, obs_max) = series.observed_bounds;
+                    let range_whisper = ((obs_max - obs_min).abs()
+                        >= if series.currency.is_some() { 0.01 } else { 1.0 })
+                    .then(|| {
+                        tr!(
+                            "quota.low_high",
+                            min = series.formatted_compact(obs_min),
+                            max = series.formatted_compact(obs_max)
+                        )
+                    });
+                    let progress_bar = series.currency.is_none().then(|| {
+                        let ratio = (latest.value as f32 / 100.).clamp(0., 1.);
+                        div()
+                            .w_full()
+                            .h(px(3.5))
+                            .rounded_full()
+                            .bg(theme.overlay_strong)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(ratio))
+                                    .rounded_full()
+                                    .bg(if is_hidden { theme.text_ghost } else { ink }),
+                            )
+                    });
+                    let card_key_toggle = series.key.clone();
+                    let card_key_hover = series.key.clone();
+                    let tile_bg = theme.inset;
+                    let border_col = if is_focused {
+                        ink.opacity(if theme.is_dark { 0.55 } else { 0.48 })
+                    } else {
+                        theme.border
+                    };
                     legend = legend.child(
                         div()
+                            .id(("quota-series-card", idx))
+                            .flex_1()
+                            .min_w(px(196.))
+                            .px(px(13.))
+                            .py(px(10.))
+                            .rounded(tokens::radius::md())
+                            .bg(tile_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .when(can_toggle, |el| {
+                                el.tab_index(0)
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .focus_visible(|s| s.border_color(theme.accent))
+                                    .on_activation(cx, move |this, _, cx| {
+                                        this.toggle_quota_series(
+                                            card_key_toggle.clone(),
+                                            total_series,
+                                            cx,
+                                        );
+                                    })
+                            })
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                let next = if *hovered {
+                                    Some(card_key_hover.clone())
+                                } else if this.quota_page.hovered_series.as_deref()
+                                    == Some(card_key_hover.as_str())
+                                {
+                                    None
+                                } else {
+                                    return;
+                                };
+                                this.set_hovered_quota_series(next, cx);
+                            }))
+                            .when(is_hidden, |el| el.opacity(0.48))
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
+                            .gap(px(6.))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(7.))
-                                    .child(series_key(style, ink))
-                                    .child(series.label.clone()),
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.))
+                                            .child(series_key(
+                                                style,
+                                                if is_hidden { theme.text_ghost } else { ink },
+                                                tile_bg,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.text_secondary)
+                                                    .child(series.label.clone()),
+                                            ),
+                                    )
+                                    .children(if is_hidden {
+                                        Some(
+                                            div()
+                                                .flex_none()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(theme.overlay)
+                                                .text_size(sp(10.5))
+                                                .line_height(sp(14.))
+                                                .text_color(theme.text_tertiary)
+                                                .child(tr!("quota.series_hidden")),
+                                        )
+                                    } else {
+                                        delta_badge
+                                    }),
                             )
                             .child(
                                 div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(tokens::font::page_title())
-                                    .text_color(theme.text)
-                                    .child(series.formatted(latest.value)),
+                                    .flex()
+                                    .items_baseline()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(tokens::font::page_title())
+                                            .line_height(tokens::font::page_title_line())
+                                            .text_color(theme.text)
+                                            .child(series.formatted(latest.value)),
+                                    )
+                                    .children(range_whisper.map(|text| {
+                                        div()
+                                            .text_size(tokens::font::caption())
+                                            .text_color(theme.text_tertiary)
+                                            .child(text)
+                                    })),
                             )
-                            .child(div().text_size(tokens::font::caption()).child(stamp)),
+                            .children(progress_bar)
+                            .children(reset_caption.map(|text| {
+                                div()
+                                    .text_size(tokens::font::caption())
+                                    .line_height(tokens::font::caption_line())
+                                    .text_color(theme.text_tertiary)
+                                    .child(text)
+                            })),
                     );
                 }
+
+                let footer_note = match latest_measured_at {
+                    Some(at) => format!(
+                        "{} · {}",
+                        tr!("quota.measured", time = local_stamp(at)),
+                        tr!("quota.legend")
+                    ),
+                    None => tr!("quota.legend"),
+                };
                 page = page.child(
                     div()
                         .w_full()
@@ -733,21 +975,36 @@ impl Launcher {
                         .px(px(18.))
                         .py(px(16.))
                         .child(legend.pb(px(14.)).border_b_1().border_color(theme.border))
-                        .child(QuotaPlot {
-                            history: Arc::clone(history),
-                            ticks: view.ticks.clone(),
-                            start: view.start,
-                            end: view.end,
-                            height: chart_height,
-                            theme,
-                            provider,
-                        })
+                        .child(
+                            div().pt(px(8.)).child(QuotaPlot {
+                                history: Arc::clone(history),
+                                ticks: view.ticks.clone(),
+                                start: view.start,
+                                end: view.end,
+                                height: chart_height,
+                                theme,
+                                provider,
+                                visible_mask,
+                                focused_series,
+                            }),
+                        )
                         .child(
                             div()
                                 .mt(px(10.))
+                                .pt(px(10.))
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
                                 .text_size(tokens::font::caption())
-                                .text_color(theme.text_secondary)
-                                .child(tr!("quota.legend")),
+                                .text_color(theme.text_tertiary)
+                                .child(footer_note)
+                                .when(total_series > 1, |el| {
+                                    el.child(tr!("quota.click_to_toggle"))
+                                }),
                         ),
                 );
             } else if let Some(anchor) = &view.anchor {
@@ -793,7 +1050,8 @@ fn quota_skeleton(theme: &Theme) -> AnyElement {
 }
 
 fn render_anchor_card(anchor: &QuotaAnchor, now: i64, theme: Theme) -> impl IntoElement {
-    let mut metrics = div().flex().flex_wrap().gap_x(px(24.)).gap_y(px(12.));
+    let tile_bg = theme.inset;
+    let mut metrics = div().w_full().flex().flex_wrap().gap(px(10.));
     let mut style = 0usize;
     for lane in &anchor.usage.windows {
         let ink = series_color(style, theme);
@@ -801,28 +1059,62 @@ fn render_anchor_card(anchor: &QuotaAnchor, now: i64, theme: Theme) -> impl Into
         let subtitle = lane
             .resets_at
             .filter(|t| *t > now)
-            .map(|reset| reset_label(reset, now));
+            .map(|reset| quota_reset_summary(reset, now));
         metrics = metrics.child(
             div()
+                .flex_1()
+                .min_w(px(188.))
+                .px(px(13.))
+                .py(px(10.))
+                .rounded(tokens::radius::md())
+                .bg(tile_bg)
+                .border_1()
+                .border_color(theme.border)
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(px(6.))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(7.))
-                        .child(series_key(style, ink))
-                        .child(lane.display_label()),
+                        .child(series_key(style, ink, tile_bg))
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_secondary)
+                                .child(lane.display_label()),
+                        ),
                 )
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(tokens::font::page_title())
+                        .line_height(tokens::font::page_title_line())
                         .text_color(theme.text)
                         .child(format!("{remaining:.0}%")),
                 )
-                .children(subtitle.map(|s| div().text_size(tokens::font::caption()).child(s))),
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(3.5))
+                        .rounded_full()
+                        .bg(theme.overlay_strong)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative((remaining as f32 / 100.).clamp(0., 1.)))
+                                .rounded_full()
+                                .bg(ink),
+                        ),
+                )
+                .children(subtitle.map(|s| {
+                    div()
+                        .text_size(tokens::font::caption())
+                        .text_color(theme.text_tertiary)
+                        .child(s)
+                })),
         );
         style += 1;
     }
@@ -830,21 +1122,36 @@ fn render_anchor_card(anchor: &QuotaAnchor, now: i64, theme: Theme) -> impl Into
         let ink = series_color(style, theme);
         metrics = metrics.child(
             div()
+                .flex_1()
+                .min_w(px(188.))
+                .px(px(13.))
+                .py(px(10.))
+                .rounded(tokens::radius::md())
+                .bg(tile_bg)
+                .border_1()
+                .border_color(theme.border)
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(px(6.))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(7.))
-                        .child(series_key(style, ink))
-                        .child(balance.display_label()),
+                        .child(series_key(style, ink, tile_bg))
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_secondary)
+                                .child(balance.display_label()),
+                        ),
                 )
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(tokens::font::page_title())
+                        .line_height(tokens::font::page_title_line())
                         .text_color(theme.text)
                         .child(format!("{:.2} {}", balance.remaining, balance.display_unit())),
                 ),

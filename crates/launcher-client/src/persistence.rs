@@ -558,6 +558,8 @@ struct AppState {
     window_state: Option<PersistedWindowState>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     unread_sessions: HashSet<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pinned_repositories: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -616,6 +618,8 @@ pub struct PersistedState {
     pub window_state: Option<PersistedWindowState>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub unread_sessions: HashSet<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_repositories: Vec<PathBuf>,
     #[serde(default = "default_computer_use_enabled")]
     pub computer_use_enabled: bool,
     #[serde(default)]
@@ -677,6 +681,7 @@ impl PersistedState {
             markdown_preview: false,
             window_state: None,
             unread_sessions: HashSet::new(),
+            pinned_repositories: Vec::new(),
             computer_use_enabled: false,
             computer_use_allowed_apps: Vec::new(),
             disabled_providers: Vec::new(),
@@ -820,6 +825,7 @@ impl PersistedState {
             markdown_preview: self.markdown_preview,
             window_state: self.window_state,
             unread_sessions: self.persistable_unread_sessions(),
+            pinned_repositories: self.pinned_repositories.clone(),
         }
     }
 
@@ -853,6 +859,7 @@ impl PersistedState {
         self.markdown_preview = app_state.markdown_preview;
         self.window_state = app_state.window_state;
         self.unread_sessions = app_state.unread_sessions;
+        self.pinned_repositories = app_state.pinned_repositories;
     }
 
     fn persistable_unread_sessions(&self) -> HashSet<Uuid> {

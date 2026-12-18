@@ -36,7 +36,7 @@ impl CardSite {
     }
 
     fn visible_rows(self, height: f32, count: usize) -> usize {
-        // Reserve space for the composer, quick actions, or active tool.
+        // Reserve space for the active tool pane when opened as a drawer.
         let (reserve, limit) = match self {
             Self::Greeting => (356.0, 4),
             Self::Overview => (444.0, 4),
@@ -45,6 +45,10 @@ impl CardSite {
         (((height - reserve) / 62.0) as usize)
             .clamp(1, limit)
             .min(count)
+    }
+
+    fn expands_inline(self) -> bool {
+        matches!(self, Self::Greeting | Self::Overview)
     }
 }
 
@@ -176,6 +180,103 @@ struct Row {
     status: Option<RepoStatus>,
 }
 
+struct DisplayRow {
+    row_index: usize,
+    pinned: bool,
+    display_name: SharedString,
+    depth: usize,
+    continuations: u8,
+}
+
+/// Orders pinned repositories ahead of unpinned ones while keeping tree guide
+/// lines valid: pinned repositories render flat with their workspace-relative
+/// label, and any unpinned child whose ancestor was pinned out promotes cleanly
+/// instead of showing a dangling branch line.
+fn ordered_display_rows(rows: &[Row], pinned: &[PathBuf]) -> Vec<DisplayRow> {
+    let mut pinned_indices = Vec::new();
+    let mut is_pinned = vec![false; rows.len()];
+    for path in pinned {
+        if let Some(idx) = rows.iter().position(|row| &row.root == path)
+            && !is_pinned[idx]
+        {
+            is_pinned[idx] = true;
+            pinned_indices.push(idx);
+        }
+    }
+
+    if pinned_indices.is_empty() {
+        return rows
+            .iter()
+            .enumerate()
+            .map(|(row_index, row)| DisplayRow {
+                row_index,
+                pinned: false,
+                display_name: row.name.clone(),
+                depth: row.depth,
+                continuations: row.continuations,
+            })
+            .collect();
+    }
+
+    let mut result = Vec::with_capacity(rows.len());
+    for row_index in pinned_indices {
+        let row = &rows[row_index];
+        result.push(DisplayRow {
+            row_index,
+            pinned: true,
+            display_name: row.label.clone(),
+            depth: 0,
+            continuations: 0,
+        });
+    }
+
+    let unpinned_start = result.len();
+    let mut ancestors = Vec::<&Path>::new();
+    for (row_index, row) in rows.iter().enumerate() {
+        if is_pinned[row_index] {
+            continue;
+        }
+        while ancestors
+            .last()
+            .is_some_and(|parent| !row.root.starts_with(parent))
+        {
+            ancestors.pop();
+        }
+        let depth = ancestors.len();
+        let display_name = if let Some(parent) = ancestors.last() {
+            row.root
+                .strip_prefix(parent)
+                .ok()
+                .filter(|relative| !relative.as_os_str().is_empty())
+                .map(|relative| SharedString::from(relative.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| row.name.clone())
+        } else if row.depth > 0 {
+            row.label.clone()
+        } else {
+            row.name.clone()
+        };
+        result.push(DisplayRow {
+            row_index,
+            pinned: false,
+            display_name,
+            depth,
+            continuations: 0,
+        });
+        ancestors.push(row.root.as_path());
+    }
+
+    let mut guides = 0u8;
+    for entry in result[unpinned_start..].iter_mut().rev() {
+        let depth = entry.depth.min(3);
+        guides &= (1 << depth) - 1;
+        entry.continuations = guides;
+        if depth > 0 {
+            guides |= 1 << (depth - 1);
+        }
+    }
+    result
+}
+
 impl Snapshot {
     /// An incomplete scan can just mean an unreadable subdirectory or a
     /// time limit. It is only useful to surface once we have found a checkout.
@@ -277,6 +378,21 @@ fn tree_rows(cwd: &Path, entries: Vec<Repository>) -> Vec<Row> {
 }
 
 impl Launcher {
+    pub(super) fn toggle_pinned_repository(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .state
+            .pinned_repositories
+            .iter()
+            .position(|path| path == &root)
+        {
+            self.state.pinned_repositories.remove(index);
+        } else {
+            self.state.pinned_repositories.push(root);
+        }
+        self.save();
+        cx.notify();
+    }
+
     /// Review can target an explicitly discovered child repository even when
     /// the task folder has no branch or worktree of its own.
     pub(super) fn can_review_workspace(&self) -> bool {
@@ -489,8 +605,7 @@ impl Launcher {
         let mut container = div()
             .w_full()
             .when(site == CardSite::Greeting, |el| {
-                el.mt(sp(20.0))
-                    .max_w(sp(if single { 412.0 } else { 468.0 }))
+                el.mt(sp(20.0)).max_w(px(CONTENT_MAX_WIDTH))
             })
             .when(site != CardSite::Greeting, |el| el.flex_none())
             .flex()
@@ -584,85 +699,240 @@ impl Launcher {
                     .child(refresh),
             );
             if !collapsed {
-                let slot = self.repository_card.slot_mut(site);
+                let display_rows =
+                    Arc::new(ordered_display_rows(&snapshot.rows, &self.state.pinned_repositories));
+                let pinned_count = display_rows.iter().filter(|entry| entry.pinned).count();
                 let row_height = sp(62.0).to_pixels(rem).ceil();
-                if slot.list.item_count() != count || slot.row_height != row_height {
-                    slot.list.reset_with_uniform_height(count, row_height);
-                    slot.row_height = row_height;
-                }
-                let visible = site.visible_rows(
-                    f32::from(window.viewport_size().height) / f32::from(sp(1.0).to_pixels(rem)),
-                    count,
-                );
-                let list_state = slot.list.clone();
-                let slot_focus = slot.focus.clone();
-                let slot_scrollbar = slot.scrollbar.clone();
-                let data = snapshot.clone();
-                let launcher = cx.entity().downgrade();
-                let height = row_height * visible as f32;
-                let rows = div()
-                    .id(SharedString::from(format!("{prefix}-repository-tree")))
-                    .relative()
-                    .w_full()
-                    .min_h_0()
-                    .h(height)
-                    .rounded_b(tokens::radius::md())
-                    .when(count > visible && site == CardSite::Overview, |el| {
-                        el.on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                    })
-                    .when(count > 1, |el| {
-                        el.track_focus(&slot_focus)
-                            .tab_index(0)
-                            .tab_stop(true)
-                            .focus_visible(|style| style.bg(theme.overlay))
-                            .on_key_down(cx.listener(
-                                move |this, event: &KeyDownEvent, window, cx| {
-                                    let list = &this.repository_card.slot(site).list;
-                                    if event.keystroke.modifiers.modified() {
-                                        return;
-                                    }
-                                    match event.keystroke.key.as_str() {
-                                        "up" => list.scroll_by(-row_height),
-                                        "down" => list.scroll_by(row_height),
-                                        "pageup" => list.scroll_by(-height),
-                                        "pagedown" => list.scroll_by(height),
-                                        "home" => list.scroll_to(ListOffset::default()),
-                                        "end" => list.scroll_to_end(),
-                                        "escape" => window.focus(&this.composer_focus(cx), cx),
-                                        _ => return,
-                                    }
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                },
-                            ))
-                    })
-                    .child(
-                        list(list_state.clone(), move |index, _, cx| {
-                            let Some(row) = data.rows.get(index) else {
-                                return div().into_any_element();
-                            };
-                            let controls = row.status.as_ref().and_then(|status| {
-                                launcher
-                                    .update(cx, |this, cx| {
-                                        this.repository_controls(
-                                            site, row, status, index, compact, theme, cx,
-                                        )
-                                    })
-                                    .ok()
-                            });
-                            repository_row(prefix, row, index, row_height, compact, controls, theme)
+                let build_pin = |this: &Self,
+                                 row: &Row,
+                                 pinned: bool,
+                                 display_index: usize,
+                                 cx: &mut Context<Self>| {
+                    let root = row.root.clone();
+                    let focus = this.transcript_control_focus(
+                        format!("{prefix}-repository-pin-{display_index}"),
+                        cx,
+                    );
+                    let tip = if pinned {
+                        tr!("repositories.unpin")
+                    } else {
+                        tr!("repositories.pin")
+                    };
+                    let glyph_color = if pinned {
+                        theme.favorite
+                    } else {
+                        theme.text_ghost
+                    };
+                    div()
+                        .id(SharedString::from(format!(
+                            "{prefix}-repository-pin-{display_index}"
+                        )))
+                        .track_focus(&focus)
+                        .tab_index(0)
+                        .tab_stop(true)
+                        .flex_none()
+                        .size(sp(23.0))
+                        .rounded(tokens::radius::sm())
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .when(pinned, |el| el.bg(theme.overlay))
+                        .hover(|style| style.bg(theme.overlay_strong))
+                        .active(|style| style.bg(theme.overlay_strong))
+                        .focus_visible(|style| style.border_color(theme.accent))
+                        .tooltip(Tooltip::text(tip))
+                        .child(icon("icons/pin.svg", 13.0, glyph_color))
+                        .on_activation(cx, move |this, _, cx| {
+                            this.toggle_pinned_repository(root.clone(), cx);
                         })
-                        .size_full(),
-                    )
-                    .when(count > 1, |el| {
-                        el.child(scrollbar::edge_fade(
-                            list_state.clone(),
-                            scrollbar::FadeEdge::Bottom,
-                            theme.surface,
-                        ))
-                        .child(scrollbar::vertical(&list_state, &slot_scrollbar))
-                    });
-                container = container.child(rows);
+                };
+
+                if site.expands_inline() {
+                    let mut rows = div()
+                        .id(SharedString::from(format!("{prefix}-repository-tree")))
+                        .w_full()
+                        .flex()
+                        .flex_col();
+                    for (display_index, entry) in display_rows.iter().enumerate() {
+                        let row = &snapshot.rows[entry.row_index];
+                        let controls = row.status.as_ref().map(|status| {
+                            self.repository_controls(
+                                site,
+                                row,
+                                status,
+                                display_index,
+                                compact,
+                                theme,
+                                cx,
+                            )
+                        });
+                        let pin = (count > 1)
+                            .then(|| build_pin(self, row, entry.pinned, display_index, cx));
+                        let group_break = pinned_count > 0 && display_index == pinned_count;
+                        rows = rows.child(repository_row(
+                            prefix,
+                            row,
+                            entry,
+                            display_index,
+                            row_height,
+                            compact,
+                            group_break,
+                            controls,
+                            pin,
+                            theme,
+                        ));
+                    }
+                    container = container.child(rows);
+                } else {
+                    let slot = self.repository_card.slot_mut(site);
+                    if slot.list.item_count() != count || slot.row_height != row_height {
+                        slot.list.reset_with_uniform_height(count, row_height);
+                        slot.row_height = row_height;
+                    }
+                    let visible = site.visible_rows(
+                        f32::from(window.viewport_size().height) / f32::from(sp(1.0).to_pixels(rem)),
+                        count,
+                    );
+                    let list_state = slot.list.clone();
+                    let slot_focus = slot.focus.clone();
+                    let slot_scrollbar = slot.scrollbar.clone();
+                    let data = snapshot.clone();
+                    let ordered = Arc::clone(&display_rows);
+                    let launcher = cx.entity().downgrade();
+                    let height = row_height * visible as f32;
+                    let rows = div()
+                        .id(SharedString::from(format!("{prefix}-repository-tree")))
+                        .relative()
+                        .w_full()
+                        .min_h_0()
+                        .h(height)
+                        .rounded_b(tokens::radius::md())
+                        .when(count > 1, |el| {
+                            el.track_focus(&slot_focus)
+                                .tab_index(0)
+                                .tab_stop(true)
+                                .focus_visible(|style| style.bg(theme.overlay))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, window, cx| {
+                                        let list = &this.repository_card.slot(site).list;
+                                        if event.keystroke.modifiers.modified() {
+                                            return;
+                                        }
+                                        match event.keystroke.key.as_str() {
+                                            "up" => list.scroll_by(-row_height),
+                                            "down" => list.scroll_by(row_height),
+                                            "pageup" => list.scroll_by(-height),
+                                            "pagedown" => list.scroll_by(height),
+                                            "home" => list.scroll_to(ListOffset::default()),
+                                            "end" => list.scroll_to_end(),
+                                            "escape" => window.focus(&this.composer_focus(cx), cx),
+                                            _ => return,
+                                        }
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    },
+                                ))
+                        })
+                        .child(
+                            list(list_state.clone(), move |display_index, _, cx| {
+                                let Some(entry) = ordered.get(display_index) else {
+                                    return div().into_any_element();
+                                };
+                                let Some(row) = data.rows.get(entry.row_index) else {
+                                    return div().into_any_element();
+                                };
+                                let (controls, pin) = launcher
+                                    .update(cx, |this, cx| {
+                                        let controls = row.status.as_ref().map(|status| {
+                                            this.repository_controls(
+                                                site,
+                                                row,
+                                                status,
+                                                display_index,
+                                                compact,
+                                                theme,
+                                                cx,
+                                            )
+                                        });
+                                        let pin = (count > 1).then(|| {
+                                            let root = row.root.clone();
+                                            let focus = this.transcript_control_focus(
+                                                format!("{prefix}-repository-pin-{display_index}"),
+                                                cx,
+                                            );
+                                            let tip = if entry.pinned {
+                                                tr!("repositories.unpin")
+                                            } else {
+                                                tr!("repositories.pin")
+                                            };
+                                            let glyph_color = if entry.pinned {
+                                                theme.favorite
+                                            } else {
+                                                theme.text_ghost
+                                            };
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "{prefix}-repository-pin-{display_index}"
+                                                )))
+                                                .track_focus(&focus)
+                                                .tab_index(0)
+                                                .tab_stop(true)
+                                                .flex_none()
+                                                .size(sp(23.0))
+                                                .rounded(tokens::radius::sm())
+                                                .border_1()
+                                                .border_color(gpui::transparent_black())
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .when(entry.pinned, |el| el.bg(theme.overlay))
+                                                .hover(|style| style.bg(theme.overlay_strong))
+                                                .active(|style| style.bg(theme.overlay_strong))
+                                                .focus_visible(|style| {
+                                                    style.border_color(theme.accent)
+                                                })
+                                                .tooltip(Tooltip::text(tip))
+                                                .child(icon("icons/pin.svg", 13.0, glyph_color))
+                                                .on_activation(cx, move |this, _, cx| {
+                                                    this.toggle_pinned_repository(
+                                                        root.clone(),
+                                                        cx,
+                                                    );
+                                                })
+                                        });
+                                        (controls, pin)
+                                    })
+                                    .unwrap_or((None, None));
+                                let group_break = pinned_count > 0 && display_index == pinned_count;
+                                repository_row(
+                                    prefix,
+                                    row,
+                                    entry,
+                                    display_index,
+                                    row_height,
+                                    compact,
+                                    group_break,
+                                    controls,
+                                    pin,
+                                    theme,
+                                )
+                            })
+                            .size_full(),
+                        )
+                        .when(count > 1, |el| {
+                            el.child(scrollbar::edge_fade(
+                                list_state.clone(),
+                                scrollbar::FadeEdge::Bottom,
+                                theme.surface,
+                            ))
+                            .child(scrollbar::vertical(&list_state, &slot_scrollbar))
+                        });
+                    container = container.child(rows);
+                }
             }
         }
         Some(container.into_any_element())
@@ -712,17 +982,21 @@ fn branch_label(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn repository_row(
     prefix: &'static str,
     row: &Row,
+    entry: &DisplayRow,
     index: usize,
     height: Pixels,
     compact: bool,
+    group_break: bool,
     controls: Option<actions::RowControls>,
+    pin: Option<Stateful<Div>>,
     theme: Theme,
 ) -> AnyElement {
     let step = if compact { 9.0 } else { 14.0 };
-    let depth = row.depth.min(3);
+    let depth = entry.depth.min(3);
     let indent = step * depth as f32;
     let mut body = div()
         .id(SharedString::from(format!("{prefix}-repository-{index}")))
@@ -739,16 +1013,24 @@ fn repository_row(
                 div()
                     .absolute()
                     .top_0()
-                    .left(sp(14.0 + indent))
-                    .right(sp(14.0))
+                    .left(if group_break {
+                        sp(0.0)
+                    } else {
+                        sp(14.0 + indent)
+                    })
+                    .right(if group_break { sp(0.0) } else { sp(14.0) })
                     .h(px(1.0))
-                    .bg(theme.border),
+                    .bg(if group_break {
+                        theme.border_strong
+                    } else {
+                        theme.border
+                    }),
             )
         });
 
     for level in 0..depth {
         let x = sp(15.0 + step * level as f32);
-        if row.continuations & (1 << level) != 0 {
+        if entry.continuations & (1 << level) != 0 {
             body = body.child(
                 div()
                     .absolute()
@@ -780,13 +1062,13 @@ fn repository_row(
         .items_center()
         .gap(sp(6.0))
         .min_w_0()
-        .w(gpui::relative(if compact { 0.43 } else { 0.39 }))
+        .w(gpui::relative(if compact { 0.40 } else { 0.37 }))
         .pl(sp(indent))
         .text_color(theme.text)
         .font_weight(FontWeight::SEMIBOLD)
         .tooltip(Tooltip::text(row.path.clone()))
         .child(icon("icons/folder.svg", 14.0, theme.text_tertiary))
-        .child(div().min_w_0().truncate().child(row.name.clone()));
+        .child(div().min_w_0().truncate().child(entry.display_name.clone()));
     let line = div()
         .flex()
         .w_full()
@@ -797,7 +1079,8 @@ fn repository_row(
         body = body
             .child(
                 line.child(branch_label(prefix, index, status, !compact, theme).justify_end())
-                    .child(controls.remote),
+                    .child(controls.remote)
+                    .children(pin),
             )
             .child(metrics(
                 prefix,
@@ -809,11 +1092,13 @@ fn repository_row(
                 theme,
             ));
     } else {
-        body = body.child(line).child(
-            div()
-                .text_color(theme.warning)
-                .child(tr_cow!("repositories.failed")),
-        );
+        body = body
+            .child(line.child(div().flex_1()).children(pin))
+            .child(
+                div()
+                    .text_color(theme.warning)
+                    .child(tr_cow!("repositories.failed")),
+            );
     }
     body.into_any_element()
 }
@@ -1035,6 +1320,38 @@ mod tests {
             tree.iter().map(|row| row.continuations).collect::<Vec<_>>(),
             [0, 1, 1, 1, 0]
         );
+    }
+
+    #[test]
+    fn pinned_repositories_move_to_top_without_dangling_tree_guides() {
+        let tree = rows(
+            "app",
+            &[
+                "app",
+                "app/api",
+                "app/api/vendor/core",
+                "app/frontend/core",
+            ],
+        );
+        let ordered = ordered_display_rows(
+            &tree,
+            &[PathBuf::from("app/frontend/core"), PathBuf::from("app/api")],
+        );
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|r| (r.pinned, r.display_name.as_ref(), r.depth, r.continuations))
+                .collect::<Vec<_>>(),
+            vec![
+                (true, "frontend/core", 0, 0),
+                (true, "api", 0, 0),
+                (false, "app", 0, 0),
+                (false, "api/vendor/core", 1, 0),
+            ]
+        );
+        assert!(CardSite::Greeting.expands_inline());
+        assert!(CardSite::Overview.expands_inline());
+        assert!(!CardSite::Tool.expands_inline());
     }
 
     #[test]

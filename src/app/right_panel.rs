@@ -3310,7 +3310,7 @@ impl Launcher {
         &self,
         repositories: Option<AnyElement>,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Div {
         let theme = Theme::current(cx);
         let project = self.selected_project().filter(|p| !p.is_projectless());
         let workspace = project.map(|project| {
@@ -3374,18 +3374,16 @@ impl Launcher {
                 .child(copy)
         });
 
-        // One vertical list keeps the hit targets and descriptions intact at
-        // the narrowest width. Terminal and browser ids belong to an actual
-        // open action, never to a render of the workspace.
+        // One horizontal row of equal-width tiles keeps all quick actions
+        // compact above the expanded Git card without crowding narrow panels.
+        // Terminal and browser ids belong to an actual open action, never to a
+        // render of the workspace.
         let tools = div()
             .w_full()
             .flex_none()
-            .rounded(tokens::radius::md())
-            .border_1()
-            .border_color(theme.border_strong)
             .flex()
-            .flex_col()
-            .p(px(4.0))
+            .items_stretch()
+            .gap(sp(8.0))
             .children(
                 PanelTool::available(self.can_review_workspace())
                     .map(|(index, tool)| self.render_right_panel_tool(tool, index, cx)),
@@ -3398,7 +3396,6 @@ impl Launcher {
             .flex_col()
             .gap(sp(18.0))
             .children(workspace)
-            .children(repositories)
             .child(
                 div()
                     .w_full()
@@ -3415,26 +3412,31 @@ impl Launcher {
                             .child(tr_cow!("right_panel.quick_access")),
                     )
                     .child(tools),
-            );
-
-        #[cfg(launcher_ghostty)]
-        let content = content.children(
-            self.selected_workspace_path()
-                .map(|cwd| self.render_daemon_terminals(cwd.to_owned(), true, cx)),
-        );
+            )
+            .children(repositories);
 
         div()
-            .id("right-panel-chooser")
             .flex_1()
             .min_h_0()
             .w_full()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .items_center()
-            .px(tokens::space::lg())
-            .py(tokens::space::xl())
-            .child(content)
+            .relative()
+            .child(
+                div()
+                    .id("right-panel-chooser")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.right_panel_chooser_scroll)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .px(tokens::space::lg())
+                    .py(tokens::space::xl())
+                    .child(content),
+            )
+            .child(scrollbar::vertical(
+                &self.right_panel_chooser_scroll,
+                &self.right_panel_chooser_scrollbar,
+            ))
     }
 
     fn render_right_panel_tool(
@@ -3448,72 +3450,49 @@ impl Launcher {
         let focus = self.transcript_control_focus(format!("panel-tool-{index}"), cx);
         div()
             .id(("workspace-tool", index))
-            .relative()
             .track_focus(&focus)
             .tab_index(0)
             .tab_stop(true)
-            .w_full()
-            .flex_none()
-            .px(sp(10.0))
+            .flex_1()
+            .min_w_0()
+            .px(sp(8.0))
             .py(sp(10.0))
-            .rounded(tokens::radius::sm())
+            .rounded(tokens::radius::md())
             .border_1()
-            .border_color(gpui::transparent_black())
+            .border_color(theme.border_strong)
+            .bg(theme.surface)
             .flex()
+            .flex_col()
             .items_center()
-            .gap(sp(11.0))
+            .justify_center()
+            .gap(sp(6.0))
             .cursor_pointer()
             .hover(|style| style.bg(theme.overlay))
             .active(|style| style.bg(theme.overlay_strong))
             .focus_visible(|style| style.border_color(theme.accent).bg(theme.overlay))
-            .when(index > 0, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(-1.0))
-                        .left(sp(52.0))
-                        .right(sp(10.0))
-                        .h(px(1.0))
-                        .bg(theme.border),
-                )
-            })
+            .tooltip(Tooltip::text(description))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(sp(30.0))
+                    .size(sp(28.0))
                     .rounded(tokens::radius::sm())
                     .flex_none()
                     .bg(theme.overlay)
-                    .child(icon(glyph, 16.0, theme.text_secondary)),
+                    .child(icon(glyph, 15.0, theme.text_secondary)),
             )
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(sp(2.0))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(tokens::font::body())
-                            .line_height(tokens::font::body_line())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .whitespace_normal()
-                            .text_size(tokens::font::subhead())
-                            .line_height(tokens::font::subhead_line())
-                            .text_color(theme.text_tertiary)
-                            .child(description),
-                    ),
+                    .w_full()
+                    .truncate()
+                    .text_center()
+                    .text_size(tokens::font::subhead())
+                    .line_height(tokens::font::subhead_line())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(title),
             )
-            .child(icon("icons/chevron-right.svg", 13.0, theme.text_ghost))
             .on_activation(cx, move |this, _, cx| {
                 this.open_right_panel_surface(tool.open(), cx);
             })

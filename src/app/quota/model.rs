@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone as _};
+use chrono::{DateTime, Datelike as _, Local, NaiveDate, NaiveDateTime, TimeZone as _, Timelike as _};
 use gpui::SharedString;
 
 use crate::model::ProviderKind;
@@ -34,11 +34,13 @@ impl QuotaRange {
         }
     }
 
-    pub(super) fn label(self) -> String {
+    pub(super) fn short_label(self) -> String {
         match self {
-            Self::Week => tr!("usage.last_7_days"),
-            Self::Custom { .. } => tr!("quota.custom_range"),
-            Self::Hours(1) => tr!("quota.last_hour"),
+            Self::Hours(1) => tr!("quota.range_1h"),
+            Self::Hours(6) => tr!("quota.range_6h"),
+            Self::Hours(24) => tr!("quota.range_24h"),
+            Self::Week => tr!("quota.range_7d"),
+            Self::Custom { .. } => tr!("quota.range_custom_short"),
             Self::Hours(count) => tr!("quota.last_hours", count = count),
         }
     }
@@ -66,7 +68,7 @@ impl QuotaRange {
         });
         QuotaView {
             history: Arc::new(prepare_history(visible, cadence)),
-            ticks: time_labels(start, end),
+            ticks: time_ticks(start, end),
             resets,
             anchor,
             start,
@@ -107,13 +109,76 @@ pub(super) fn local_stamp(at: i64) -> String {
     format_local_datetime(at, "%m-%d %H:%M")
 }
 
+/// Formats both the exact local reset time and the remaining countdown for a
+/// quota card (e.g. `17:15 重置 · 还有 1 小时 11 分钟` or
+/// `12月20日 23:43 重置 · 还有 2 天 7 小时`).
+pub(super) fn quota_reset_summary(resets_at: i64, now: i64) -> String {
+    let delta = (resets_at - now).max(1);
+    let total_minutes = (delta + 59) / 60;
+    let remaining = if total_minutes < 60 {
+        tr!("quota.remaining_minutes", minutes = total_minutes)
+    } else if total_minutes < 24 * 60 {
+        let hours = total_minutes / 60;
+        let minutes = total_minutes % 60;
+        if minutes == 0 {
+            tr!("quota.remaining_hours", hours = hours)
+        } else {
+            tr!(
+                "quota.remaining_hours_minutes",
+                hours = hours,
+                minutes = minutes
+            )
+        }
+    } else {
+        let days = total_minutes / (24 * 60);
+        let hours = (total_minutes % (24 * 60)) / 60;
+        if hours == 0 {
+            tr!("quota.remaining_days", days = days)
+        } else {
+            tr!("quota.remaining_days_hours", days = days, hours = hours)
+        }
+    };
+    let when = match (
+        DateTime::from_timestamp(resets_at, 0).map(|t| t.with_timezone(&Local)),
+        DateTime::from_timestamp(now, 0).map(|t| t.with_timezone(&Local)),
+    ) {
+        (Some(reset_dt), Some(now_dt)) if reset_dt.date_naive() == now_dt.date_naive() => {
+            reset_dt.format("%H:%M").to_string()
+        }
+        (Some(reset_dt), _) if crate::i18n::uses_east_asian_date_format() => {
+            format!(
+                "{}月{}日 {}",
+                reset_dt.month(),
+                reset_dt.day(),
+                reset_dt.format("%H:%M")
+            )
+        }
+        (Some(reset_dt), _) => reset_dt.format("%b %-d %H:%M").to_string(),
+        _ => String::new(),
+    };
+    if when.is_empty() {
+        remaining
+    } else {
+        tr!("quota.reset_both", when = when, remaining = remaining)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TimeTick {
+    pub(super) at: i64,
+    pub(super) label: SharedString,
+    /// Marks local midnight / date boundaries so intraday axes can emphasize
+    /// day transitions the way ECharts' time axis does.
+    pub(super) emphasized: bool,
+}
+
 pub(super) struct QuotaAnchor {
     pub(super) at: i64,
     pub(super) usage: PlanUsage,
 }
 
 pub(super) struct QuotaView {
-    pub(super) ticks: Arc<[SharedString]>,
+    pub(super) ticks: Arc<[TimeTick]>,
     pub(super) resets: Option<(i64, Vec<BankedResets>)>,
     pub(super) anchor: Option<QuotaAnchor>,
     pub(super) history: Arc<QuotaHistory>,
@@ -126,6 +191,7 @@ pub(super) struct QuotaHistory {
     pub(super) axes: Vec<QuotaAxis>,
     // Full observations survive the line simplification used for painting.
     pub(super) observations: Vec<Observation>,
+    pub(super) gap_threshold_secs: i64,
 }
 
 pub(super) struct Observation {
@@ -137,25 +203,42 @@ pub(super) struct QuotaAxis {
     pub(super) currency: Option<String>,
     pub(super) min: f64,
     pub(super) max: f64,
+    pub(super) ticks: Vec<f64>,
 }
 
 impl QuotaAxis {
     pub(super) fn height_fraction(&self, value: f64) -> f64 {
-        (value - self.min) / (self.max - self.min)
+        let span = self.max - self.min;
+        if span <= 0. {
+            0.
+        } else {
+            ((value - self.min) / span).clamp(0., 1.)
+        }
     }
 
-    pub(super) fn tick(&self, step: usize) -> String {
-        let value = self.min + (self.max - self.min) * step as f64 / 4.;
+    pub(super) fn format_tick(&self, value: f64) -> String {
+        let value = if value.abs() < 1e-9 { 0. } else { value };
         if self.currency.is_none() {
             return format!("{value:.0}%");
         }
-        let step_size = (self.max - self.min) / 4.;
-        let precision = (1. - step_size.log10().floor()).clamp(0., 8.) as usize;
-        format!("{value:.precision$}")
+        let intervals = self.ticks.len().saturating_sub(1).max(1) as f64;
+        let step = ((self.max - self.min) / intervals).abs().max(1e-9);
+        let precision = if step >= 1. && (step - step.round()).abs() < 1e-6 {
+            0
+        } else {
+            (1. - step.log10().floor()).clamp(0., 6.) as usize
+        };
+        let raw = format!("{value:.precision$}");
+        if precision > 0 && raw.contains('.') {
+            raw.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            raw
+        }
     }
 }
 
 pub(super) struct Series {
+    pub(super) key: String,
     pub(super) style_index: usize,
     pub(super) axis: usize,
     pub(super) label: String,
@@ -163,6 +246,9 @@ pub(super) struct Series {
     pub(super) points: Vec<Reading>,
     pub(super) reset: Option<i64>,
     pub(super) bounds: (f64, f64),
+    pub(super) observed_bounds: (f64, f64),
+    pub(super) first_value: f64,
+    pub(super) raw_point_count: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -170,8 +256,6 @@ pub(super) struct Reading {
     pub(super) at: i64,
     pub(super) value: f64,
     pub(super) gap: bool,
-    // Axis fractions per second within this uninterrupted run.
-    pub(super) slope: f32,
 }
 
 impl Series {
@@ -181,9 +265,67 @@ impl Series {
             None => format!("{value:.0}%"),
         }
     }
+
+    pub(super) fn formatted_compact(&self, value: f64) -> String {
+        match &self.currency {
+            Some(unit) => {
+                let raw = format!("{value:.2}");
+                let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+                format!("{trimmed} {unit}")
+            }
+            None => format!("{value:.0}%"),
+        }
+    }
+
+    pub(super) fn formatted_delta(&self, delta: f64) -> Option<String> {
+        let epsilon = if self.currency.is_some() { 0.005 } else { 0.5 };
+        if delta.abs() < epsilon {
+            return None;
+        }
+        let sign = if delta > 0. { "+" } else { "−" };
+        let abs = delta.abs();
+        Some(match &self.currency {
+            Some(unit) => {
+                let raw = format!("{abs:.2}");
+                let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+                format!("{sign}{trimmed} {unit}")
+            }
+            None => format!("{sign}{abs:.0}%"),
+        })
+    }
+}
+
+fn nice_axis_bounds(raw_min: f64, raw_max: f64, target_steps: usize) -> (f64, f64, Vec<f64>) {
+    if !raw_min.is_finite() || !raw_max.is_finite() || raw_max <= raw_min {
+        let min = if raw_min.is_finite() { raw_min } else { 0. };
+        let max = min + 1.;
+        let ticks = (0..=4).map(|i| min + i as f64 * 0.25).collect();
+        return (min, max, ticks);
+    }
+    let raw_step = (raw_max - raw_min) / target_steps.max(1) as f64;
+    let magnitude = 10.0_f64.powf(raw_step.log10().floor());
+    let normalized = raw_step / magnitude;
+    let step = if normalized <= 1.0 {
+        1.0
+    } else if normalized <= 2.0 {
+        2.0
+    } else if normalized <= 2.5 {
+        2.5
+    } else if normalized <= 5.0 {
+        5.0
+    } else {
+        10.0
+    } * magnitude;
+    let min = (raw_min / step).floor() * step;
+    let max = (raw_max / step).ceil() * step;
+    let count = ((max - min) / step).round().clamp(1., 8.) as usize;
+    let ticks = (0..=count).map(|i| min + step * i as f64).collect();
+    (min, max, ticks)
 }
 
 pub(super) fn prepare_history(samples: &[QuotaSample], cadence: Duration) -> QuotaHistory {
+    let cadence_secs = cadence.as_secs() as i64;
+    let gap_threshold_secs = cadence_secs + (cadence_secs / 4).max(75);
     let mut series = Vec::<Series>::new();
     let mut observations = Vec::with_capacity(samples.len());
     let mut previous = HashMap::<String, (usize, usize)>::new();
@@ -195,8 +337,9 @@ pub(super) fn prepare_history(samples: &[QuotaSample], cadence: Duration) -> Quo
                 if !value.is_finite() {
                     return;
                 }
-                let entry = previous.entry(id).or_insert_with(|| {
+                let entry = previous.entry(id.clone()).or_insert_with(|| {
                     series.push(Series {
+                        key: id,
                         style_index: series.len(),
                         axis: 0,
                         label: label.clone(),
@@ -205,6 +348,9 @@ pub(super) fn prepare_history(samples: &[QuotaSample], cadence: Duration) -> Quo
                         } else {
                             (0., 100.)
                         },
+                        observed_bounds: (value, value),
+                        first_value: value,
+                        raw_point_count: 0,
                         currency,
                         points: Vec::new(),
                         reset,
@@ -216,9 +362,14 @@ pub(super) fn prepare_history(samples: &[QuotaSample], cadence: Duration) -> Quo
                 lane.label = label;
                 lane.reset = reset;
                 lane.bounds = (lane.bounds.0.min(value), lane.bounds.1.max(value));
+                lane.observed_bounds = (
+                    lane.observed_bounds.0.min(value),
+                    lane.observed_bounds.1.max(value),
+                );
+                lane.raw_point_count += 1;
                 let points = &mut lane.points;
                 let gap = points.last().is_some_and(|p| {
-                    index > entry.1 + 1 || sample.at - p.at > cadence.as_secs() as i64 + 75
+                    index > entry.1 + 1 || sample.at - p.at > gap_threshold_secs
                 });
                 // A week of unchanged readings paints as one horizontal segment.
                 // Keep both endpoints, including either side of every gap.
@@ -234,7 +385,6 @@ pub(super) fn prepare_history(samples: &[QuotaSample], cadence: Duration) -> Quo
                     at: sample.at,
                     value,
                     gap,
-                    slope: 0.,
                 });
                 entry.1 = index;
             };
@@ -248,7 +398,7 @@ pub(super) fn prepare_history(samples: &[QuotaSample], cadence: Duration) -> Quo
                 format!("limit:{id}"),
                 lane.display_label(),
                 None,
-                100. - lane.percent,
+                (100. - lane.percent).clamp(0., 100.),
                 lane.resets_at,
             );
         }
@@ -277,6 +427,7 @@ pub(super) fn prepare_history(samples: &[QuotaSample], cadence: Duration) -> Quo
             currency: None,
             min: 0.,
             max: 100.,
+            ticks: vec![0., 25., 50., 75., 100.],
         });
     }
     for lane in &mut series {
@@ -287,6 +438,7 @@ pub(super) fn prepare_history(samples: &[QuotaSample], cadence: Duration) -> Quo
                     currency: lane.currency.clone(),
                     min: 0.,
                     max: 0.,
+                    ticks: Vec::new(),
                 });
                 axes.len() - 1
             }
@@ -296,29 +448,11 @@ pub(super) fn prepare_history(samples: &[QuotaSample], cadence: Duration) -> Quo
         axis.max = axis.max.max(lane.bounds.1);
     }
     for axis in &mut axes {
-        if axis.min == axis.max {
-            axis.max = axis.min + 1.;
-        }
-    }
-    // Cache shape-preserving tangents with the samples. Restart at every gap
-    // so a missing interval can never bend an adjacent measured segment.
-    for lane in &mut series {
-        let axis = &axes[lane.axis];
-        for run in lane.points.chunk_by_mut(|_, next| !next.gap) {
-            if run.len() < 3 {
-                continue;
-            }
-            let start = run[0].at;
-            let points: Vec<_> = run
-                .iter()
-                .map(|p| ((p.at - start) as f32, axis.height_fraction(p.value) as f32))
-                .collect();
-            for (reading, slope) in run
-                .iter_mut()
-                .zip(super::super::usage_page::monotone_tangents(&points))
-            {
-                reading.slope = slope;
-            }
+        if axis.currency.is_some() {
+            let (min, max, ticks) = nice_axis_bounds(axis.min, axis.max, 4);
+            axis.min = min;
+            axis.max = max;
+            axis.ticks = ticks;
         }
     }
     let mut sorted_index = vec![0; series.len()];
@@ -334,21 +468,98 @@ pub(super) fn prepare_history(samples: &[QuotaSample], cadence: Duration) -> Quo
         series,
         axes,
         observations,
+        gap_threshold_secs,
     }
 }
 
-pub(super) fn time_labels(start: i64, end: i64) -> Arc<[SharedString]> {
+/// Calendar- and clock-aligned X-axis ticks in the user's local timezone,
+/// matching ECharts' time-axis formatting (date labels at local midnight,
+/// round clock marks intraday).
+pub(super) fn time_ticks(start: i64, end: i64) -> Arc<[TimeTick]> {
     let span = (end - start).max(1);
+    let mut ticks = Vec::new();
+    if let Some(start_dt) = DateTime::from_timestamp(start, 0).map(|t| t.with_timezone(&Local)) {
+        if span > 259_200 {
+            let day_step = ((span / 86_400) / 8).max(1);
+            let mut date = start_dt.date_naive();
+            if start_dt.num_seconds_from_midnight() > 0 {
+                if let Some(next) = date.succ_opt() {
+                    date = next;
+                }
+            }
+            while let Some(naive) = date.and_hms_opt(0, 0, 0) {
+                let Some(local) = Local.from_local_datetime(&naive).earliest() else {
+                    break;
+                };
+                let at = local.timestamp();
+                if at > end {
+                    break;
+                }
+                if at >= start {
+                    ticks.push(TimeTick {
+                        at,
+                        label: date.format("%m-%d").to_string().into(),
+                        emphasized: false,
+                    });
+                }
+                let Some(next) = date.checked_add_days(chrono::Days::new(day_step as u64)) else {
+                    break;
+                };
+                date = next;
+            }
+        } else {
+            let (step_secs, time_fmt, mark_midnight) = match span {
+                0..=180 => (30_i64, "%H:%M:%S", false),
+                181..=600 => (60, "%H:%M", false),
+                601..=4_500 => (600, "%H:%M", false),
+                4_501..=25_200 => (3_600, "%H:%M", true),
+                25_201..=54_000 => (7_200, "%H:%M", true),
+                54_001..=108_000 => (14_400, "%H:%M", true),
+                _ => (43_200, "%H:%M", true),
+            };
+            let secs_since_midnight = start_dt.num_seconds_from_midnight() as i64;
+            let rem = secs_since_midnight % step_secs;
+            let mut at = if rem == 0 {
+                start
+            } else {
+                start + (step_secs - rem)
+            };
+            while at <= end {
+                if let Some(dt) = DateTime::from_timestamp(at, 0).map(|t| t.with_timezone(&Local)) {
+                    let is_midnight = mark_midnight && dt.hour() == 0 && dt.minute() == 0;
+                    let label = if is_midnight {
+                        dt.format("%m-%d").to_string()
+                    } else {
+                        dt.format(time_fmt).to_string()
+                    };
+                    ticks.push(TimeTick {
+                        at,
+                        label: label.into(),
+                        emphasized: is_midnight,
+                    });
+                }
+                at += step_secs;
+            }
+        }
+    }
+    if ticks.len() >= 2 {
+        return ticks.into();
+    }
+    // Fallback for narrow custom ranges that do not straddle two aligned marks.
     let (format, divisions) = match span {
-        0..=599 => ("%H:%M:%S", 8),
-        600..=86_399 => ("%H:%M", 8),
-        86_400..=259_199 => ("%m-%d %H:%M", 8),
-        _ => ("%m-%d", (span / 86400).clamp(1, 8)),
+        0..=599 => ("%H:%M:%S", 6),
+        600..=86_399 => ("%H:%M", 6),
+        86_400..=259_199 => ("%m-%d %H:%M", 6),
+        _ => ("%m-%d", (span / 86_400).clamp(2, 7)),
     };
     (0..=divisions)
         .map(|i| {
             let at = start + span * i / divisions;
-            format_local_datetime(at, format).into()
+            TimeTick {
+                at,
+                label: format_local_datetime(at, format).into(),
+                emphasized: false,
+            }
         })
         .collect()
 }
@@ -386,6 +597,17 @@ pub(super) fn quota_tab_target(
 mod tests {
     use super::*;
     use crate::usage::{PlanBalance, PlanUsage, PlanWindow};
+
+    #[test]
+    fn quota_reset_summary_shows_both_clock_time_and_remaining_duration() {
+        let now = 1_797_580_800; // 2026-12-18 16:00:00 +08:00
+        let short = quota_reset_summary(now + 71 * 60, now);
+        assert!(short.contains(':'));
+        assert!(short.contains('·'));
+        let long = quota_reset_summary(now + (2 * 24 + 7) * 3600, now);
+        assert!(long.contains(':'));
+        assert!(long.contains('·'));
+    }
 
     #[test]
     fn quota_tabs_prioritize_observations_without_changing_focus_ids() {
@@ -622,13 +844,17 @@ mod tests {
             .collect();
         assert_eq!(usd[0].axis, usd[1].axis);
         let dollars = &history.axes[usd[0].axis];
-        assert_eq!((dollars.min, dollars.max), (-100., 2500.));
+        assert!(dollars.min <= -100. && dollars.max >= 2500.);
+        assert!(dollars.ticks.len() >= 4);
         let euros = history
             .axes
             .iter()
             .find(|a| a.currency.as_deref() == Some("EUR"))
             .unwrap();
         assert_eq!(euros.height_fraction(0.), 0.);
-        assert_ne!(euros.tick(0), euros.tick(1));
+        assert_ne!(
+            euros.format_tick(euros.ticks[0]),
+            euros.format_tick(euros.ticks[1])
+        );
     }
 }

@@ -334,7 +334,7 @@ impl Launcher {
                 let width = self.chat_viewport_width(window);
                 let repositories = self.render_repository_card(
                     repository_card::CardSite::Greeting,
-                    width - 2.0 * tokens::space::LG,
+                    (width - 2.0 * tokens::space::XL).min(CONTENT_MAX_WIDTH),
                     window,
                     cx,
                 );

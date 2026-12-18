@@ -2110,17 +2110,35 @@ impl Launcher {
 
         div()
             .flex_1()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .px(tokens::space::lg())
             .min_h_0()
-            .overflow_hidden()
-            .pb(px(52.0))
-            .child(icon("icons/sparkle.svg", 20.0, theme.accent))
-            .child(headline)
-            .children(repositories)
+            .w_full()
+            .relative()
+            .child(
+                div()
+                    .id("empty-state-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.empty_state_scroll)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_h_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .px(tokens::space::xl())
+                            .pt(px(28.0))
+                            .pb(px(36.0))
+                            .child(icon("icons/sparkle.svg", 20.0, theme.accent))
+                            .child(headline)
+                            .children(repositories),
+                    ),
+            )
+            .child(scrollbar::vertical(
+                &self.empty_state_scroll,
+                &self.empty_state_scrollbar,
+            ))
     }
 }
 
