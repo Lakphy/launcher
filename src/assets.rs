@@ -205,7 +205,6 @@ const ICONS: &[(&str, &[u8])] = icons![
     "regex",
     "replace",
     "replace-all",
-    "rewind",
     "rotate-cw",
     "search",
     "server",

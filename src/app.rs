@@ -19,7 +19,6 @@ use gpui::{
 };
 use uuid::Uuid;
 
-use crate::checkpoint;
 use crate::composer_complete::{FileEntry, SlashCommand};
 use crate::computer_use::{
     ComputerPermissions, ComputerTarget, ComputerUsePhase, ComputerUseState,
@@ -31,12 +30,12 @@ use crate::input::{ComposerAttachmentPaste, ComposerEvent, ComposerInput, InputE
 use crate::md;
 use crate::model::{
     ActivityItem, ActivityKind, AgentSession, BackgroundWorkEvent, BackgroundWorkItem,
-    BackgroundWorkKey, BackgroundWorkKind, BackgroundWorkStatus, Checkpoint, CheckpointStatus,
-    ContextUsage, DriverEvent, FavoriteModel, Message, MessageAttachment, MessageRole,
-    PendingPermission, Project, ProviderKind, ProviderModel, ProviderProbe, ProviderResumeCursor,
-    ProviderSessionHistory, ProviderSessionSummary, QueuedMessage, ReasoningBlock, RuntimeMode,
-    SessionStatus, SessionWorkspace, TranscriptBlock, TurnStatus, UserInputAnswer,
-    UserInputQuestion, unix_time, unix_time_millis,
+    BackgroundWorkKey, BackgroundWorkKind, BackgroundWorkStatus, ContextUsage, DriverEvent,
+    FavoriteModel, Message, MessageAttachment, MessageRole, PendingPermission, Project,
+    ProviderKind, ProviderModel, ProviderProbe, ProviderResumeCursor, ProviderSessionHistory,
+    ProviderSessionSummary, QueuedMessage, ReasoningBlock, RuntimeMode, SessionStatus,
+    SessionWorkspace, TranscriptBlock, TurnStatus, UserInputAnswer, UserInputQuestion, unix_time,
+    unix_time_millis,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -641,22 +640,9 @@ enum RightPanelSurface {
     File(String),
 }
 
-/// A turn whose checkpoint still has to be captured.
-struct PendingCheckpointCapture {
-    session_id: Uuid,
-    turn_count: usize,
-    project_path: PathBuf,
-}
-
-/// Sessions between accepting a submission and handing it to a provider.
-///
-/// Worktree creation and the pre-turn checkpoint both run off the UI thread,
-/// but neither operation has a safe interrupt contract. Keeping this separate
-/// from [`SessionStatus`] lets the composer distinguish that non-cancellable
-/// preparation window from a connecting provider that can already be stopped.
+/// Workspace and provider prepared off the UI thread for an accepted submission.
 struct PreparedSubmission {
     workspace: SessionWorkspace,
-    checkpoint_warning: Option<String>,
     /// `None` reuses an already-live runtime. `Some` contains the result of a
     /// provider process start performed on the background executor.
     driver: Option<anyhow::Result<PreparedDriver>>,
@@ -941,20 +927,9 @@ fn traits_choice(theme: Theme, label: String, is_default: bool, selected: bool) 
 }
 
 #[derive(Clone, Copy, Debug)]
-struct UserMessageAction {
-    session_id: Uuid,
-    /// The prompt that opened the turn. A turn can hold several user messages
-    /// once a steer lands in it, and only the opening one is a rewind
-    /// boundary, so this is what the editor and the rewind both address.
-    message_id: Uuid,
-    turn_count: usize,
-}
-
-#[derive(Clone, Copy, Debug)]
 enum PendingWindowCommand {
     OpenCommitDialog(Option<Uuid>),
     OpenBranchPicker(Option<Uuid>),
-    BeginRewind(UserMessageAction),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -963,17 +938,6 @@ struct AssistantMessageAction {
     turn_count: usize,
     enabled: bool,
     preparing: bool,
-}
-
-#[derive(Clone)]
-struct MessageEdit {
-    session_id: Uuid,
-    /// Identifies the edited bubble outright. Matching by turn alone would
-    /// open this one input on every user message the turn holds.
-    message_id: Uuid,
-    turn_count: usize,
-    input: Entity<ComposerInput>,
-    attachments: Vec<MessageAttachment>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1461,25 +1425,20 @@ pub struct Launcher {
     /// when the resident transport reconnects.
     background_work: HashMap<Uuid, BackgroundWorkRegistry>,
     last_background_work_tick: Instant,
-    /// Accepted submissions still creating their workspace/checkpoint, or an
-    /// edited past message still rewinding its workspace and provider. The
-    /// session is busy immediately, while the composer draws a spinner until
-    /// the non-cancellable preparation is complete.
+    /// Accepted submissions preparing their workspace and provider. Show a
+    /// spinner while this non-cancellable background work is in progress.
     submission_preparations: HashMap<Uuid, ComposerSubmission>,
     /// First Escape press for the current turn. A matching second press stops
     /// the response; otherwise this returns to the ordinary Stop icon after a
     /// short timeout.
     escape_stop_confirmation: EscapeStopConfirmation,
     /// Response fork target per source session while its provider-native
-    /// branch and Git checkpoint refs are being prepared off the UI thread.
+    /// branch is being prepared off the UI thread.
     /// A source can have only one in flight because Pi temporarily changes
     /// its resident session while producing a branch.
     response_fork_preparations: HashMap<Uuid, usize>,
-    /// Sessions whose just-settled turn should start the next queued
-    /// follow-up. The request stays here until the ending checkpoint lands, so
-    /// the next provider cannot edit the worktree while that snapshot is still
-    /// being collected; it then reuses the runtime after the event drain has
-    /// re-inserted it.
+    /// Start queued follow-ups after the event drain returns the runtime
+    /// to the session map so the next turn can reuse it.
     pending_queue_drains: Vec<Uuid>,
     stream_state_dirty: bool,
     last_stream_save: Instant,
@@ -1490,9 +1449,6 @@ pub struct Launcher {
     expanded_activity_items: HashMap<Uuid, bool>,
     /// Settled turns whose folded work the user has reopened.
     expanded_turns: HashSet<Uuid>,
-    /// Per-response file cards the user expanded beyond their three-file
-    /// preview. Runtime-only, like the other transcript disclosures.
-    expanded_changed_files: HashSet<Uuid>,
     /// Stable focus identities for controls inside virtualized transcript and
     /// diff rows. Recreating a handle on every row build would drop keyboard
     /// focus whenever GPUI re-renders the list.
@@ -1627,7 +1583,6 @@ pub struct Launcher {
     copied_message_generation: u64,
     copied_activity_feedback: HashMap<(Uuid, ActivityDisclosureSectionKind), u64>,
     copied_activity_generation: u64,
-    message_edit: Option<MessageEdit>,
     transcript_rows: ListState,
     /// Active turns use top alignment so row remeasurement cannot invoke the
     /// bottom-aligned list's implicit pin and displace the sent-message anchor.
@@ -1681,27 +1636,6 @@ pub struct Launcher {
     /// separate virtual-list rows, so GPUI's ancestor-scoped `group_hover`
     /// cannot reveal them when a sibling response row is hovered.
     hovered_response_row: Option<(Uuid, TranscriptRowKind)>,
-    /// Checkpoint-ref existence per (session, retained turn count), filled by
-    /// `prefetch_checkpoint_refs` on the background executor. Rows read only
-    /// this cache: resolving a ref forks a `git` subprocess, which must stay
-    /// off the frame path.
-    checkpoint_ref_cache: RefCell<HashMap<(Uuid, usize), bool>>,
-    /// Bumped whenever checkpoint refs may have changed. A prefetch launched
-    /// under an older generation is stale and discarded on arrival.
-    checkpoint_ref_generation: Cell<u64>,
-    /// The (session, generation) the latest scheduled prefetch covers.
-    checkpoint_ref_prefetch: Cell<Option<(Uuid, u64)>>,
-    /// Turn checkpoints asked for but not started yet.
-    ///
-    /// `capture_turn` is upwards of ten `git` invocations, one of them a
-    /// `git add -A` over the whole worktree, and the driver-event drain that
-    /// asks for it shares the UI thread with rendering. Requests queue here and
-    /// `start_pending_checkpoint_captures` runs them on the background executor.
-    pending_checkpoint_captures: Vec<PendingCheckpointCapture>,
-    /// The (session, turn) captures currently running, so a repeated request —
-    /// a turn that finishes while its own capture is still going — does not
-    /// fork a second `git add -A` over the same worktree.
-    checkpoint_captures_in_flight: HashSet<(Uuid, usize)>,
     /// Clock for the idle-session sweep, so the check costs one comparison per
     /// frame instead of a scan.
     last_idle_session_sweep: Instant,
@@ -2274,11 +2208,6 @@ impl Launcher {
         }
         let initial_sidebar_width = if sidebar_visible { sidebar_width } else { 0.0 };
         crate::theme::apply_theme_preference(state.theme, window, cx);
-        let project_paths = state
-            .projects
-            .iter()
-            .map(|project| (project.id, project.path.clone()))
-            .collect::<HashMap<_, _>>();
         let mut startup_live_session_ids = state
             .sessions
             .iter()
@@ -2295,7 +2224,6 @@ impl Launcher {
         {
             startup_live_session_ids.push(selected);
         }
-        let mut interrupted_turn_checkpoints = Vec::new();
         for session in &mut state.sessions {
             session.migrate_legacy_state();
             // A provider runtime belongs to the daemon and may still be
@@ -2308,33 +2236,13 @@ impl Launcher {
             if session.status != SessionStatus::Idle {
                 session.status = SessionStatus::Idle;
             }
-            let interrupted_turn = if let Some(turn) = session
+            if let Some(turn) = session
                 .turns
                 .last_mut()
                 .filter(|turn| turn.status == TurnStatus::Running)
             {
                 turn.status = TurnStatus::Interrupted;
                 turn.completed_at = Some(unix_time());
-                Some(turn.turn_count)
-            } else {
-                None
-            };
-            // A crash mid-turn leaves work in the tree worth checkpointing, but
-            // one `capture_turn` per interrupted session is upwards of ten
-            // `git` invocations each — paid here, before the window has drawn
-            // once. Queue them and let the first frames go out first.
-            if let Some(turn_count) = interrupted_turn
-                && let Some(project_path) = session
-                    .workspace
-                    .path()
-                    .map(std::path::Path::to_path_buf)
-                    .or_else(|| project_paths.get(&session.project_id).cloned())
-            {
-                interrupted_turn_checkpoints.push(PendingCheckpointCapture {
-                    session_id: session.id,
-                    turn_count,
-                    project_path,
-                });
             }
             for message in &mut session.messages {
                 message.streaming = false;
@@ -3095,7 +3003,6 @@ impl Launcher {
                 activities_expanded: HashMap::new(),
                 expanded_activity_items: HashMap::new(),
                 expanded_turns: HashSet::new(),
-                expanded_changed_files: HashSet::new(),
                 transcript_control_focuses: RefCell::new(HashMap::new()),
                 session_navigation,
                 session_rename: None,
@@ -3195,7 +3102,6 @@ impl Launcher {
                 copied_message_generation: 0,
                 copied_activity_feedback: HashMap::new(),
                 copied_activity_generation: 0,
-                message_edit: None,
                 transcript_rows,
                 anchored_transcript_rows,
                 sidebar_list_state,
@@ -3216,11 +3122,6 @@ impl Launcher {
                 sent_prompts_fingerprint: Cell::new(None),
                 queued_previews: RefCell::new(Vec::new()),
                 hovered_response_row: None,
-                checkpoint_ref_cache: RefCell::new(HashMap::new()),
-                checkpoint_ref_generation: Cell::new(0),
-                checkpoint_ref_prefetch: Cell::new(None),
-                pending_checkpoint_captures: interrupted_turn_checkpoints,
-                checkpoint_captures_in_flight: HashSet::new(),
                 last_idle_session_sweep: Instant::now(),
                 transcript_anchor: Cell::new(None),
                 transcript_anchor_end_space: Rc::new(Cell::new(Pixels::ZERO)),
@@ -3288,7 +3189,6 @@ impl Launcher {
             for session_id in startup_live_session_ids {
                 this.start_runtime_attachment(session_id, cx);
             }
-            this.start_pending_checkpoint_captures(cx);
             // The autocomplete indexes prefetch alongside, so typing `/` or
             // `@` into the very first prompt already has data to draw.
             this.refresh_composer_sources(cx);

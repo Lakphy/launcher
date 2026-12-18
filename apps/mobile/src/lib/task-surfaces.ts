@@ -1,4 +1,4 @@
-import type { AgentSession, ReviewDiffSource } from "@launcher/client";
+import type { ReviewDiffSource } from "@launcher/client";
 
 export interface ReviewPatchFile {
   key: string;
@@ -6,26 +6,7 @@ export interface ReviewPatchFile {
   patch: string;
 }
 
-export function latestReviewTurnSource(
-  session: AgentSession,
-): ReviewDiffSource | null {
-  for (let index = session.turns.length - 1; index >= 0; index -= 1) {
-    const turn = session.turns[index]!;
-    if (turn.turn_count > 0 && turn.checkpoint?.status === "ready") {
-      return {
-        lastTurn: {
-          session_id: session.id,
-          turn_id: turn.id,
-          turn_count: turn.turn_count,
-        },
-      };
-    }
-  }
-  return null;
-}
-
 export function reviewDiffSourceLabel(source: ReviewDiffSource): string {
-  if (typeof source === "object") return `Turn ${source.lastTurn.turn_count}`;
   return {
     uncommitted: "Uncommitted",
     unstaged: "Unstaged",

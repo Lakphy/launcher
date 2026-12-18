@@ -2211,12 +2211,6 @@ impl DriverControl for AcpDriver {
             .try_send(CommandMessage::Options(options))
             .is_ok()
     }
-
-    fn rollback(&self, _turns: usize) -> anyhow::Result<Option<ProviderResumeCursor>> {
-        Err(anyhow!(
-            "conversation rollback is not supported by this provider transport"
-        ))
-    }
 }
 
 impl Drop for AcpDriver {

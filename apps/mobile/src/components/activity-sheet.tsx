@@ -122,8 +122,7 @@ export function ActivitySheetHost({
     sheet.current?.present();
   }, [progress, target]);
 
-  // A rewind can drop the turn the open group belongs to; close rather than
-  // leave an empty sheet up.
+  // Close a stale sheet if the refreshed transcript lacks its activity group.
   useEffect(() => {
     if (target && !block) sheet.current?.dismiss();
   }, [block, target]);

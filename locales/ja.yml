@@ -366,10 +366,6 @@ session.fork_task: タスクをフォーク
 session.fork_task_title: タスクをフォーク
 session.forking_task: タスクをフォーク中…
 session.forking_task_title: タスクをフォーク中…
-session.revert_to_here: ここまで戻す
-session.revert_to_here_title: ここまで戻す
-session.reverting_message: メッセージを戻しています…
-session.reverting_message_title: メッセージを戻しています…
 
 time.yesterday_at: 昨日 %{time}
 time.weekday_at: "%{weekday} %{time}"
@@ -636,15 +632,12 @@ commands.skills_description: このプロバイダーで検出されたスキル
 commands.mcp_description: このプロバイダーの MCP サーバーを表示
 commands.settings_description: 現在のプロバイダー設定を開く
 commands.fork_description: 最新の応答から会話をフォーク
-commands.rewind_description: 前のターンまで巻き戻して編集
 commands.mode_switched: アクセスモードを %{mode} に変更しました
 commands.invalid_mode: 不明なアクセスモード「%{value}」（ask / edits / auto / full を指定）
 commands.effort_switched: 推論強度を %{effort} に変更しました
 commands.effort_unavailable: 現在のモデルには推論強度オプションがありません
 commands.invalid_effort: "不明な推論強度「%{value}」（利用可能: %{options}）"
 commands.nothing_to_fork: フォークできる完了済みターンがありません
-commands.nothing_to_rewind: 巻き戻せるターンがありません
-commands.invalid_rewind: 無効なターン数「%{value}」（正の整数を指定してください）
 commands.rename_usage: "使い方: /rename <新しいタイトル>"
 commands.renamed: セッション名を「%{title}」に変更しました
 commands.branch_unavailable: このワークスペースでは Git ブランチ切り替えを利用できません
@@ -712,8 +705,6 @@ branches.checked_out_elsewhere: 別のワークツリーでチェックアウト
 workspace.work_in: 作業場所
 workspace.local: ローカル
 workspace.new_worktree: 新しいワークツリー
-workspace.no_rollback: Git 作業ツリーが見つかりません。このターンのファイル変更は Launcher で元に戻せません。送信前に重要なファイルをこのフォルダの外にコピーしてください。
-workspace.rollback_retry: メッセージは未送信です。必要なファイルをバックアップし、元に戻せないことを確認して再送してください。
 workspace.workspace: ワークスペース
 workspace.worktree: ワークツリー
 
@@ -740,8 +731,6 @@ errors.save_projectless_migration: "プロジェクトなしタスクの移行�
 errors.move_projectless_task: "以前のルート直下のプロジェクトなしタスクを ~/.launcher/projects 内に移動できませんでした：%{error}"
 errors.remote_host_path: このパスはデーモンホスト上にあるため、デスクトップアプリでは開けません
 errors.change_branch: "ブランチを変更できませんでした：%{error}"
-errors.capture_pre_turn_checkpoint: "ターン開始前のチェックポイントを取得できませんでした：%{error}"
-errors.capture_turn_checkpoint: "ターンのチェックポイントを取得できませんでした：%{error}"
 errors.draft_conflict: "新しい下書きを保持しました。競合した未送信のテキストはデーモン側の draft-recovery/ に保存されます。"
 errors.save_local_state: "ローカルの状態を保存できませんでした：%{error}"
 errors.task_project_not_found: タスクのプロジェクトが見つかりませんでした
@@ -752,22 +741,14 @@ errors.provider_native_thread_cursor_unavailable: "%{provider} のネイティ�
 errors.provider_launcher_task_unavailable: "%{provider} の Launcher タスクは利用できません"
 errors.provider_not_installed: "%{provider} はインストールされていません"
 errors.provider_not_found: "%{provider} はインストールされていないか、見つかりませんでした"
-errors.claude_fork_checkpoint_missing: Claude からフォーク用チェックポイントが返されませんでした
-errors.claude_turn_checkpoint_unavailable: "そのターンの Claude ネイティブチェックポイントは利用できません：%{error}"
 errors.provider_session_file_unavailable: "%{provider} のネイティブセッションファイルは利用できません"
-errors.provider_turn_branching_unsupported: "%{provider} は特定のターンでの巻き戻しや分岐ができません"
+errors.provider_turn_branching_unsupported: "%{provider} は特定のターンでの分岐ができません"
 errors.fork_task: "タスクをフォークできませんでした：%{error}"
-errors.create_rewind_snapshot: "巻き戻し用の安全スナップショットを作成できませんでした：%{error}"
-errors.restore_checkpoint: "チェックポイントを復元できませんでした：%{error}"
-errors.restore_checkpoint_and_safety: "チェックポイントの復元に失敗し（%{error}）、安全スナップショットの復元にも失敗しました（%{restore_error}）。復旧用 ref は %{safety_ref} に保持されています"
-errors.rollback_rejected_workspace_restored: "プロバイダーがロールバックを拒否したため、ワークスペースを復元しました：%{error}"
-errors.rollback_and_safety_failed: "プロバイダーのロールバックに失敗し（%{error}）、安全スナップショットも復元できませんでした（%{restore_error}）。復旧用 ref は %{safety_ref} に保持されています"
 errors.no_session_selected: タスクが選択されていません
 errors.session_not_found: タスクが見つかりません
 errors.task_not_found: タスクが見つかりません
 errors.task_not_loaded: このタスクは読み込まれていません
 errors.task_already_forking: このタスクはすでにフォーク中です
-errors.task_already_rewinding: このタスクはすでに巻き戻し中です
 errors.no_live_runtime: このタスクには実行中のエージェントがありません
 errors.unexpected_daemon_response: "デーモンから %{expected} が返るはずでしたが、%{actual} を受信しました"
 errors.daemon_disconnected: launcher-daemonに接続されていません
@@ -775,7 +756,6 @@ errors.path_outside_workspace: このパスはデーモンホスト上の現在�
 errors.rename_task: "タスクの名前を変更できませんでした：%{error}"
 errors.remove_task: "タスクを削除できませんでした：%{error}"
 errors.save_draft: "下書きを保存できませんでした：%{error}"
-errors.rewind_task: "タスクを巻き戻せませんでした：%{error}"
 errors.project_not_found: プロジェクトが見つかりません
 errors.prepare_task_project_not_found: タスクを準備できませんでした：プロジェクトが見つかりません
 errors.store_pasted_image: "ペーストした画像を添付できませんでした：%{error}"
@@ -819,18 +799,7 @@ session.response_unavailable: その回答は利用できなくなりました
 session.response_cannot_fork: その回答からは現在タスクをフォークできません
 session.response_fork_in_progress: フォーク元のタスクを削除する前に、タスクのフォークが完了するまでお待ちください
 session.response_cannot_copy: その回答を新しいタスクにコピーできませんでした
-session.forked_with_checkpoint_warning: "タスクをフォークしましたが、一部の Git チェックポイントをコピーできませんでした：%{error}"
 session.forked_from_response: この回答からタスクをフォークしました
-session.message_not_editable: そのメッセージは現在編集できません
-session.edited_message_empty: 編集したメッセージを空にはできません
-session.message_unavailable: そのメッセージは利用できなくなりました
-session.select_before_rewind: 会話を巻き戻す前にタスクを選択してください
-session.stop_before_rewind: 会話を巻き戻す前に現在のターンを停止してください
-session.provider_cannot_rewind: "%{provider} はまだネイティブの会話を安全にロールバックできません"
-session.pre_turn_checkpoint_missing: メッセージのターン開始前の Git チェックポイントがありません
-session.rewind_title: "%{title}（巻き戻し）"
-session.rewound: タスクをターン %{turn} の前まで巻き戻しました
-session.rewound_with_stale_refs: "タスクをターン %{turn} の前まで巻き戻しましたが、古い ref が残っています：%{error}"
 
 right_panel.overview: "ワークスペースの概要"
 right_panel.quick_access: "クイックアクセス"
@@ -1015,8 +984,6 @@ diff.review_push: "%{repo} の現在のブランチをプッシュ"
 diff.no_changes: 変更はありません
 diff.no_changes_description: このソースにはレビューするファイル変更がありません
 diff.filter_files: ファイルを絞り込む…
-diff.source_last_turn: 前回のターン
-diff.source_turn: ターン %{turn}
 diff.source_uncommitted: 未コミット
 diff.source_unstaged: 未ステージ
 diff.source_staged: ステージ済み
@@ -1126,16 +1093,9 @@ transcript.waiting_tool: ツールの結果を待機中
 transcript.waiting_input: 入力を待っています
 transcript.thinking: 思考中
 transcript.thought_for: 思考時間 %{duration}
-transcript.changed_file: "%{count} 個のファイルを変更"
-transcript.changed_files: "%{count} 個のファイルを変更"
-transcript.review_changes: レビュー
-transcript.show_more_files: "さらに %{count} 個のファイルを表示"
-transcript.show_fewer_files: 表示するファイルを減らす
-transcript.showing_first_files: "%{total} 個中、先頭 %{count} 個を表示"
 transcript.scroll_to_bottom: 一番下へスクロール
 transcript.conversation_turns: 会話ターン
 transcript.turn_label: "ターン %{number}：%{prompt}"
-transcript.edit_message: メッセージを編集
 
 duration.second: "%{count} 秒"
 duration.seconds: "%{count} 秒"
@@ -1349,7 +1309,6 @@ provider_page.capabilities_title: 機能と環境
 provider_page.config_dir_label: 設定ディレクトリ
 provider_page.cap_model_discovery: モデル自動検出
 provider_page.cap_fork: 会話のフォーク
-provider_page.cap_rollback: ターンの巻き戻し
 provider_page.cap_usage_history: 使用履歴の集計
 provider_page.cap_quota: 利用枠の監視
 provider_page.cap_mcp: MCP サーバー

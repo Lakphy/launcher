@@ -1,11 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type { AgentSession } from "@launcher/client";
 
-import {
-  latestReviewTurnSource,
-  parseNumstat,
-  splitReviewPatch,
-} from "./task-surfaces";
+import { parseNumstat, splitReviewPatch } from "./task-surfaces";
 
 describe("task surface presentation", () => {
   test("splits a multi-file review patch and keeps deleted file names", () => {
@@ -30,19 +25,6 @@ diff --git a/src/gone.ts b/src/gone.ts
       files: 2,
       additions: 3,
       deletions: 1,
-    });
-  });
-
-  test("selects the latest ready checkpoint for last-turn review", () => {
-    const session = {
-      id: "session",
-      turns: [
-        { id: "one", turn_count: 1, checkpoint: { status: "ready" } },
-        { id: "two", turn_count: 2, checkpoint: { status: "failed" } },
-      ],
-    } as AgentSession;
-    expect(latestReviewTurnSource(session)).toEqual({
-      lastTurn: { session_id: "session", turn_id: "one", turn_count: 1 },
     });
   });
 });

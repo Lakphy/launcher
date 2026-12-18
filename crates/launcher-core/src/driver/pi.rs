@@ -165,10 +165,6 @@ enum CommandMessage {
     Cancel,
     CancelExtensionRequest(String),
     Options(SessionOptions),
-    Rollback {
-        turns: usize,
-        response: Sender<Result<ProviderResumeCursor, String>>,
-    },
     Fork {
         turns_to_remove: usize,
         response: Sender<Result<ProviderResumeCursor, String>>,
@@ -490,7 +486,7 @@ impl PiDriver {
                         return;
                     }
                 };
-                let Some(mut cursor) = cursor_from_state(flavor, &state) else {
+                let Some(cursor) = cursor_from_state(flavor, &state) else {
                     let _ = writer_events.send(DriverEvent::Error(tr!(
                         "errors.provider_no_session_id",
                         provider = flavor.display_name()
@@ -747,23 +743,6 @@ impl PiDriver {
                                 break;
                             }
                         }
-                        CommandMessage::Rollback { turns, response } => {
-                            let result = fork_pi_session(
-                                flavor,
-                                &mut stdin,
-                                &writer_pending,
-                                &mut next_request_id,
-                                &binary,
-                                &cwd,
-                                &cursor,
-                                turns,
-                                false,
-                            );
-                            if let Ok(next_cursor) = &result {
-                                cursor = next_cursor.clone();
-                            }
-                            let _ = response.send(result);
-                        }
                         CommandMessage::Fork {
                             turns_to_remove,
                             response,
@@ -777,7 +756,6 @@ impl PiDriver {
                                 &cwd,
                                 &cursor,
                                 turns_to_remove,
-                                true,
                             );
                             let _ = response.send(result);
                         }
@@ -917,34 +895,6 @@ impl DriverControl for PiDriver {
             return false;
         }
         self.commands.send(CommandMessage::Options(options)).is_ok()
-    }
-
-    fn rollback(&self, turns: usize) -> anyhow::Result<Option<ProviderResumeCursor>> {
-        if turns == 0 {
-            return Ok(None);
-        }
-        let (response_tx, response_rx) = bounded(1);
-        self.commands
-            .send(CommandMessage::Rollback {
-                turns,
-                response: response_tx,
-            })
-            .with_context(|| {
-                format!(
-                    "{} driver stopped before rollback",
-                    self.flavor.display_name()
-                )
-            })?;
-        response_rx
-            .recv_timeout(Duration::from_secs(60))
-            .with_context(|| {
-                format!(
-                    "timed out waiting for {} conversation rollback",
-                    self.flavor.display_name()
-                )
-            })?
-            .map(Some)
-            .map_err(anyhow::Error::msg)
     }
 
     fn fork(&self, turns_to_remove: usize) -> anyhow::Result<ProviderResumeCursor> {
@@ -1330,7 +1280,6 @@ fn fork_pi_session(
     cwd: &Path,
     original_cursor: &ProviderResumeCursor,
     turns_to_remove: usize,
-    restore_original: bool,
 ) -> Result<ProviderResumeCursor, String> {
     let name = flavor.display_name();
     let messages = send_request(
@@ -1368,37 +1317,35 @@ fn fork_pi_session(
     let fork_cursor = cursor_from_state(flavor, &fork_state)
         .ok_or_else(|| format!("{name} did not report the forked session cursor"))?;
 
-    if restore_original {
-        let session_file = flavor
-            .session_file_from_cursor(original_cursor)
-            .ok_or_else(|| format!("{name}'s original session file is unavailable"))?;
-        let switched = send_request(
-            stdin,
-            pending,
-            next_request_id,
-            json!({
-                "type": "switch_session",
-                "sessionPath": session_file
-            }),
-        )?;
-        if switched.pointer("/data/cancelled").and_then(Value::as_bool) == Some(true) {
-            return Err(format!(
-                "{name} could not return to the source session after forking"
-            ));
-        }
-        let restored_state = send_request(
-            stdin,
-            pending,
-            next_request_id,
-            json!({"type": "get_state"}),
-        )?;
-        let restored_cursor = cursor_from_state(flavor, &restored_state)
-            .ok_or_else(|| format!("{name} did not report the restored source session"))?;
-        if restored_cursor.native_id() != original_cursor.native_id() {
-            return Err(format!(
-                "{name} returned to the wrong source session after forking"
-            ));
-        }
+    let session_file = flavor
+        .session_file_from_cursor(original_cursor)
+        .ok_or_else(|| format!("{name}'s original session file is unavailable"))?;
+    let switched = send_request(
+        stdin,
+        pending,
+        next_request_id,
+        json!({
+            "type": "switch_session",
+            "sessionPath": session_file
+        }),
+    )?;
+    if switched.pointer("/data/cancelled").and_then(Value::as_bool) == Some(true) {
+        return Err(format!(
+            "{name} could not return to the source session after forking"
+        ));
+    }
+    let restored_state = send_request(
+        stdin,
+        pending,
+        next_request_id,
+        json!({"type": "get_state"}),
+    )?;
+    let restored_cursor = cursor_from_state(flavor, &restored_state)
+        .ok_or_else(|| format!("{name} did not report the restored source session"))?;
+    if restored_cursor.native_id() != original_cursor.native_id() {
+        return Err(format!(
+            "{name} returned to the wrong source session after forking"
+        ));
     }
 
     Ok(fork_cursor)

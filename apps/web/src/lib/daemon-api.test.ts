@@ -14,8 +14,6 @@ import {
   applyComposerDraftChanges,
   beginTurn,
   browseDaemonDirectory,
-  captureTurnCheckpoint,
-  captureTurnStart,
   collectWorkspaceDiff,
   commitWorkspace,
   createProject,
@@ -102,7 +100,7 @@ describe('daemon Git operations', () => {
     ])
   })
 
-  test('scopes diffs and their cache keys to a checkout except for workspace turn checkpoints', async () => {
+  test('scopes diffs and their cache keys to a checkout', async () => {
     const { client, operations } = workspaceDaemon((op) => {
       if (op.type !== 'collectReviewDiff') throw new Error('unexpected operation')
       return {
@@ -113,22 +111,17 @@ describe('daemon Git operations', () => {
         },
       }
     })
-    const source = { lastTurn: { session_id: 's', turn_id: 't', turn_count: 1 } }
     const result = await collectWorkspaceDiff(client, cwd, 'uncommitted', repository)
     expect(result).toMatchObject({ stagedPaths: ['both'], unstagedPaths: ['both'] })
-    await collectWorkspaceDiff(client, cwd, source, repository)
     await collectWorkspaceDiff(client, cwd, 'staged')
     expect(operations).toEqual([
       { type: 'collectReviewDiff', cwd, repository, source: 'uncommitted' },
-      { type: 'collectReviewDiff', cwd, source },
       { type: 'collectReviewDiff', cwd, source: 'staged' },
     ])
     const root = daemonKeys.workspaceDiffRoot('host', cwd)
     const base = daemonKeys.workspaceDiff('host', cwd, 'staged')
     expect(base).toEqual([...root, JSON.stringify('staged')])
     expect(daemonKeys.workspaceDiff('host', cwd, 'staged', repository)).toEqual([...base, repository])
-    expect(daemonKeys.workspaceDiff('host', cwd, source, repository))
-      .toEqual(daemonKeys.workspaceDiff('host', cwd, source))
   })
 
   test('uses literal checkout-relative filenames and sends fetch/pull to the selected root', async () => {
@@ -289,68 +282,6 @@ describe('browseDaemonDirectory', () => {
   })
 })
 
-describe('turn checkpoints', () => {
-  test('distinguishes an unavailable starting ref from a captured one', async () => {
-    for (const value of [false, true]) {
-      const { client } = workspaceDaemon(() => ({ type: 'bool', value }))
-      await expect(captureTurnStart(client, '/srv/launcher', 'session', 1)).resolves.toBe(value)
-    }
-  })
-
-  test('accepts legacy starting checkpoint acknowledgements without assuming success', async () => {
-    let command: unknown
-    const client = {
-      request: async (next: unknown) => {
-        command = next
-        return { type: 'workspace', result: { type: 'ack' } }
-      },
-    } as unknown as LauncherClient
-
-    await expect(captureTurnStart(client, '/srv/launcher', 'session', 2)).resolves.toBeUndefined()
-    expect(command).toEqual({
-      type: 'workspace',
-      operation: {
-        type: 'captureTurnStart',
-        cwd: '/srv/launcher',
-        session_id: 'session',
-        turn_count: 2,
-        report_available: true,
-      },
-    })
-  })
-
-  test('returns the ending checkpoint captured by the daemon', async () => {
-    let command: unknown
-    const checkpoint = {
-      turn_count: 2,
-      git_ref: 'refs/launcher/session-session-turn-2',
-      status: 'ready' as const,
-      files: [],
-      additions: 0,
-      deletions: 0,
-      created_at: 1,
-    }
-    const client = {
-      request: async (next: unknown) => {
-        command = next
-        return { type: 'workspace', result: { type: 'checkpoint', checkpoint } }
-      },
-    } as unknown as LauncherClient
-
-    await expect(captureTurnCheckpoint(client, '/srv/launcher', 'session', 2))
-      .resolves.toEqual(checkpoint)
-    expect(command).toEqual({
-      type: 'workspace',
-      operation: {
-        type: 'captureTurn',
-        cwd: '/srv/launcher',
-        session_id: 'session',
-        turn_count: 2,
-      },
-    })
-  })
-})
-
 describe('probeProvider', () => {
   test('can detect an executable without starting model or version discovery', async () => {
     let command: unknown
@@ -486,7 +417,7 @@ describe('persistProject', () => {
 })
 
 describe('persistSession', () => {
-  test('checkpoints one session without reloading or replacing the catalog', async () => {
+  test('saves one session without reloading or replacing the catalog', async () => {
     const saved = createSession('project', 'codex', false)
     const commands: unknown[] = []
     const client = {

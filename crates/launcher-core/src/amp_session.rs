@@ -141,7 +141,6 @@ fn history_from_export(export: &Value) -> anyhow::Result<ProviderSessionHistory>
                 provider_resume_at: None,
                 started_at: at,
                 completed_at: Some(at),
-                checkpoint: None,
             });
             if let Some(text) = message_text(&native) {
                 let mut message = Message::new_for_turn(MessageRole::User, text, turn_id);
@@ -477,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_checkpoint_beyond_the_exported_thread() {
+    fn rejects_a_fork_beyond_the_exported_thread() {
         let error = retain_through_turn(&[prompt(1, "one")], 2).unwrap_err();
         assert!(error.to_string().contains("only 1 native turns"));
     }

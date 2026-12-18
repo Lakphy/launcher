@@ -131,7 +131,6 @@ fn start_import_turn(history: &mut ProviderSessionHistory, timestamp: u64) -> Uu
         provider_resume_at: None,
         started_at: timestamp,
         completed_at: None,
-        checkpoint: None,
     });
     id
 }

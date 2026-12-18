@@ -363,9 +363,6 @@ impl Launcher {
             .iter()
             .find(|project| project.id == project_id)
             .is_some_and(Project::is_projectless);
-        let project_path = self
-            .workspace_path_for_session(&self.state.sessions[index])
-            .map(std::path::Path::to_path_buf);
         let was_selected = self.state.selected_session == Some(session_id);
         self.submission_preparations.remove(&session_id);
         self.promptless_runtime_starts.remove(&session_id);
@@ -405,19 +402,6 @@ impl Launcher {
                 self.state.selected_project = None;
             }
         }
-        if let Some(project_path) = project_path {
-            let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
-            cx.background_executor()
-                .spawn(async move {
-                    let _ =
-                        workspace.request(launcher_client::WorkspaceOperation::DeleteSessionRefs {
-                            cwd: project_path,
-                            session_id,
-                        });
-                })
-                .detach();
-        }
-        self.invalidate_checkpoint_refs();
 
         if was_selected {
             self.state.selected_session = None;
@@ -849,10 +833,6 @@ impl Launcher {
             cx.notify();
             return;
         }
-        if self.message_edit.is_some() {
-            self.cancel_message_edit(window, cx);
-            return;
-        }
         let Some(target) = self.selected_escape_stop_target() else {
             self.cancel_turn(cx);
             return;
@@ -886,7 +866,6 @@ impl Launcher {
         self.activities_expanded.clear();
         self.clear_expanded_activities();
         self.expanded_turns.clear();
-        self.expanded_changed_files.clear();
         self.transcript_control_focuses.borrow_mut().clear();
         self.user_message_viewports.borrow_mut().clear();
         self.hovered_response_row = None;
@@ -944,7 +923,6 @@ impl Launcher {
         self.reasoning_window_starts.borrow_mut().clear();
         self.activity_scroll_viewports.borrow_mut().clear();
         self.menus.borrow_mut().clear();
-        self.message_edit = None;
         self.hide_toast();
         self.navigation_rail_reset_generation
             .set(self.navigation_rail_reset_generation.get().wrapping_add(1));
@@ -1227,7 +1205,7 @@ impl Launcher {
         let Some(session_id) = self.state.selected_session else {
             return;
         };
-        // Worktree/checkpoint preparation has no safe interrupt contract. The
+        // Workspace and provider preparation cannot be interrupted safely. The
         // composer deliberately shows a spinner rather than Stop until the
         // provider runtime exists, and the keyboard action follows the same
         // boundary.
@@ -1299,10 +1277,6 @@ impl Launcher {
                 }
             }
             self.finish_active_turn(session_id, TurnStatus::Interrupted);
-        }
-        if has_active_turn {
-            self.capture_latest_turn_checkpoint_for(session_id);
-            self.start_pending_checkpoint_captures(cx);
         }
         if let Some(previous_kinds) = previous_kinds.as_deref() {
             self.splice_active_transcript_rows_after_visibility_change(previous_kinds);

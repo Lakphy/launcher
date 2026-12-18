@@ -300,13 +300,6 @@ impl DriverControl for DeepSeekDriver {
             .is_ok()
     }
 
-    fn rollback(&self, turns: usize) -> anyhow::Result<Option<ProviderResumeCursor>> {
-        if turns == 0 {
-            return Ok(None);
-        }
-        self.fork(turns).map(Some)
-    }
-
     fn fork(&self, turns_to_remove: usize) -> anyhow::Result<ProviderResumeCursor> {
         let server = self
             .server

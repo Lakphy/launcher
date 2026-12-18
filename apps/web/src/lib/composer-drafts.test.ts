@@ -136,19 +136,19 @@ describe('composer drafts', () => {
     expect(drafts.sessions?.task?.text).toBe('unsent')
   })
 
-  test('a paused send keeps edits and attachments entered during preflight on its own key', () => {
+  test('a failed send keeps edits and attachments entered during submission on its own key', () => {
     const latest = {
       'session:pending': draft('typed later'),
       'new:project': draft('second blank task'),
       'session:other': draft('unrelated'),
     }
-    const restore = { type: 'restore', pausedSessionId: 'pending' } as const
+    const restore = { type: 'restore' } as const
     const existing = mergeDeferredDraft(latest, {}, { type: 'session', sessionId: 'pending' }, draft('unsent'), restore)
     expect(existing.text).toBe('unsent\n\ntyped later')
     expect(existing.attachments.map((item) => item.name)).toEqual(['unsent', 'typed later'])
     const blank = mergeDeferredDraft(latest, {}, { type: 'newSession', projectId: 'project' }, draft('unsent'), restore)
-    expect(blank.text).toBe('unsent\n\ntyped later\n\nsecond blank task')
-    expect(blank.attachments.map((item) => item.name)).toEqual(['unsent', 'typed later', 'second blank task'])
+    expect(blank.text).toBe('unsent\n\nsecond blank task')
+    expect(blank.attachments.map((item) => item.name)).toEqual(['unsent', 'second blank task'])
     expect(latest['session:other']).toEqual(draft('unrelated'))
   })
 

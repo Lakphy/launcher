@@ -1,7 +1,6 @@
 import type {
   AgentSession,
   AgentTurn,
-  Checkpoint,
   Message,
   Project,
   ProviderKind,
@@ -74,8 +73,7 @@ export type TranscriptRow =
       label: string;
       expanded: boolean;
       topGap: number;
-    }
-  | { kind: 'changed'; key: string; turnId: string | null; checkpoint: Checkpoint; topGap: number };
+    };
 
 /** Spacing tokens: first row, message boundaries, tool boundaries,
  * sibling markdown blocks of one message. */
@@ -205,8 +203,7 @@ export function contextPercent(session: AgentSession): number | null {
  * Locator for one tool group, as handed to the activity sheet. Every stream
  * commit deep-clones the session, so the sheet keeps this rather than the
  * block and re-resolves it against the freshest session on each render. The
- * index is a hint checked against the anchor; a block that moved (a rewind
- * dropped an earlier turn) is found again by its anchor.
+ * index hint is checked against the anchor in case a block has moved.
  */
 export interface ActivityGroupTarget {
   blockIndex: number;
@@ -235,8 +232,7 @@ export function findActivityBlock(
 export type TranscriptPipelineRow =
   | { kind: 'message'; key: string; turnId: string | null; message: Message; footerTimestamp: number | null }
   | { kind: 'activities'; key: string; turnId: string | null; block: TranscriptBlock; blockIndex: number; live: boolean }
-  | { kind: 'fold'; key: string; turnId: string | null; turn: AgentTurn; label: string; expanded: boolean }
-  | { kind: 'changed'; key: string; turnId: string | null; checkpoint: Checkpoint };
+  | { kind: 'fold'; key: string; turnId: string | null; turn: AgentTurn; label: string; expanded: boolean };
 
 interface TaggedRow {
   row: TranscriptPipelineRow;
@@ -272,12 +268,9 @@ export function buildTranscriptPipeline(
 
   const tagged: TaggedRow[] = [];
   const foldableByTurn = new Map<string, TaggedRow[]>();
-  const lastRowByTurn = new Map<string, TaggedRow>();
   const tag = (item: TaggedRow) => {
     tagged.push(item);
-    if (!item.turnId) return;
-    lastRowByTurn.set(item.turnId, item);
-    if (!item.foldable) return;
+    if (!item.turnId || !item.foldable) return;
     const bucket = foldableByTurn.get(item.turnId);
     if (bucket) bucket.push(item);
     else foldableByTurn.set(item.turnId, [item]);
@@ -354,12 +347,6 @@ export function buildTranscriptPipeline(
       }
     } else if (item.turnId && expandedFolds.has(item.turnId)) {
       rows.push(item.row);
-    }
-    if (item.turnId && lastRowByTurn.get(item.turnId) === item) {
-      const turn = turnsById.get(item.turnId);
-      if (turn && turn.status !== 'running' && turn.checkpoint?.files.length) {
-        rows.push({ kind: 'changed', key: `changed:${turn.id}`, turnId: turn.id, checkpoint: turn.checkpoint });
-      }
     }
   }
   for (const [turnId, row] of answerRowByTurn) {

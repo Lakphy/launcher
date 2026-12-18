@@ -330,7 +330,7 @@ fn assemble_slash_commands_with_options(
     }
     commands.extend(cli_commands);
     // Provider-native capabilities bridged by Launcher (e.g. mode, effort,
-    // fork, rewind, rename, diff, mcp, skills) join as `Builtin (bridged: true)`
+    // fork, rename, diff, mcp, skills) join as `Builtin (bridged: true)`
     // so they appear under the native `built-in` scope while automatically
     // yielding to any provider-native CLI command (`bridged: false`) or
     // Project/User/Skill command with the same name.
@@ -386,13 +386,6 @@ fn provider_bridged_builtin_commands(provider: ProviderKind) -> Vec<SlashCommand
     }
     if provider.supports_conversation_fork() {
         list.push(bridged_builtin_cmd("fork", "commands.fork_description", None));
-    }
-    if provider.supports_conversation_rollback() {
-        list.push(bridged_builtin_cmd(
-            "rewind",
-            "commands.rewind_description",
-            Some("[turns]"),
-        ));
     }
     if provider.supports_mcp() {
         list.push(bridged_builtin_cmd("mcp", "commands.mcp_description", None));
@@ -1420,7 +1413,7 @@ mod tests {
         assert_eq!(find("resume").scope, CommandScope::Launcher);
         assert_eq!(find("model").scope, CommandScope::Launcher);
         // Agent-native bridged capabilities show as Builtin (`bridged: true`).
-        for name in ["new", "mode", "effort", "rename", "diff", "usage", "quota", "skills", "mcp", "fork", "rewind"] {
+        for name in ["new", "mode", "effort", "rename", "diff", "usage", "quota", "skills", "mcp", "fork"] {
             let cmd = find(name);
             assert_eq!(cmd.scope, CommandScope::Builtin, "/{name} should be Builtin");
             assert!(cmd.bridged, "/{name} should be marked bridged");

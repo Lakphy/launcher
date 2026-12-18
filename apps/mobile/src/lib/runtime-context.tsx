@@ -237,17 +237,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       .catch(() => session)
       .then(() => persistSession(client, session))
       .then((saved) => {
-        // The reply describes the snapshot that was saved. Runtime events
-        // committed while it was in flight are newer than that snapshot, so
-        // once the cache has moved on keep it and take only what the daemon
-        // owns — turn checkpoints — from the reply.
+        // A late save must never replace newer runtime events.
         if (cacheGenerations.current.get(session.id) === generation) {
           writeSessionCache(saved);
-        } else {
-          const latest = queryClient.getQueryData<AgentSession>(
-            daemonKeys.session(profileId, session.id),
-          );
-          if (latest) writeSessionCache(withDaemonCheckpoints(latest, saved));
         }
         return saved;
       });
@@ -256,7 +248,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       if (persistTails.current.get(session.id) === operation) persistTails.current.delete(session.id);
     }).catch(() => {});
     return operation;
-  }, [daemon.activeProfile?.id, daemon.client, queryClient, writeSessionCache]);
+  }, [daemon.activeProfile?.id, daemon.client, writeSessionCache]);
 
   const schedulePersist = useCallback((sessionId: string) => {
     const profileId = daemon.activeProfile?.id;
@@ -1089,22 +1081,4 @@ function removeKey<T>(record: Record<string, T | undefined>, key: string): Recor
 
 function errorMessage(cause: unknown): string {
   return cause instanceof Error && cause.message.trim() ? cause.message : String(cause);
-}
-
-/** The daemon captures ending checkpoints itself, so a reply's checkpoint for
- * a turn is the one part of it that can be newer than the local cache. */
-function withDaemonCheckpoints(latest: AgentSession, saved: AgentSession): AgentSession {
-  let changed = false;
-  const turns = latest.turns.map((turn) => {
-    const stored = saved.turns.find((candidate) => candidate.turn_count === turn.turn_count);
-    if (
-      !stored?.checkpoint
-      || JSON.stringify(stored.checkpoint) === JSON.stringify(turn.checkpoint)
-    ) {
-      return turn;
-    }
-    changed = true;
-    return { ...turn, checkpoint: stored.checkpoint };
-  });
-  return changed ? { ...latest, turns } : latest;
 }

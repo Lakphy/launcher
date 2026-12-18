@@ -56,7 +56,6 @@ import {
 import { useDaemon } from "@/lib/daemon-context";
 import { sessionCwd } from "@/lib/mobile-runtime";
 import {
-  latestReviewTurnSource,
   parseNumstat,
   reviewDiffSourceLabel,
   splitReviewPatch,
@@ -177,7 +176,7 @@ function SurfaceBody({
       />
     );
   }
-  return <ReviewSurface root={root} session={session} />;
+  return <ReviewSurface key={session.id} root={root} />;
 }
 
 function SurfaceHeader({
@@ -604,32 +603,20 @@ function FilesSurface({ root }: { root: string | null }) {
   );
 }
 
-const STANDARD_REVIEW_SOURCES: Array<{
-  id: Exclude<ReviewDiffSource, object>;
-  source: Exclude<ReviewDiffSource, object>;
-}> = [
-  { id: "uncommitted", source: "uncommitted" },
-  { id: "unstaged", source: "unstaged" },
-  { id: "staged", source: "staged" },
-  { id: "committed", source: "committed" },
-  { id: "branch", source: "branch" },
+const REVIEW_SOURCES: ReviewDiffSource[] = [
+  "uncommitted",
+  "unstaged",
+  "staged",
+  "committed",
+  "branch",
 ];
 
-function ReviewSurface({
-  root,
-  session,
-}: {
-  root: string | null;
-  session: AgentSession;
-}) {
+function ReviewSurface({ root }: { root: string | null }) {
   const daemon = useDaemon();
   const theme = useTheme();
   const insets = useSafeAreaInsets();
   const profileId = daemon.activeProfile?.id ?? "disconnected";
-  const lastTurn = useMemo(() => latestReviewTurnSource(session), [session]);
   const [source, setSource] = useState<ReviewDiffSource>("uncommitted");
-
-  useEffect(() => setSource("uncommitted"), [session.id]);
 
   const diff = useQuery({
     queryKey: daemonKeys.workspaceDiff(profileId, root ?? "none", source),
@@ -650,25 +637,12 @@ function ReviewSurface({
     [diff.data?.numstat],
   );
   const actions = useMemo<MenuAction[]>(
-    () => [
-      ...(lastTurn
-        ? [
-            {
-              id: "last-turn",
-              title: reviewDiffSourceLabel(lastTurn),
-              image: "clock.arrow.circlepath" as const,
-              state:
-                typeof source === "object" ? ("on" as const) : ("off" as const),
-            },
-          ]
-        : []),
-      ...STANDARD_REVIEW_SOURCES.map((item) => ({
-        id: item.id,
-        title: reviewDiffSourceLabel(item.source),
-        state: source === item.source ? ("on" as const) : ("off" as const),
-      })),
-    ],
-    [lastTurn, source],
+    () => REVIEW_SOURCES.map((item) => ({
+      id: item,
+      title: reviewDiffSourceLabel(item),
+      state: source === item ? ("on" as const) : ("off" as const),
+    })),
+    [source],
   );
 
   if (!root) {
@@ -701,14 +675,8 @@ function ReviewSurface({
         <MenuView
           actions={actions}
           onPressAction={({ nativeEvent }) => {
-            if (nativeEvent.event === "last-turn" && lastTurn) {
-              setSource(lastTurn);
-              return;
-            }
-            const item = STANDARD_REVIEW_SOURCES.find(
-              (choice) => choice.id === nativeEvent.event,
-            );
-            if (item) setSource(item.source);
+            const item = REVIEW_SOURCES.find((choice) => choice === nativeEvent.event);
+            if (item) setSource(item);
           }}
         >
           <View

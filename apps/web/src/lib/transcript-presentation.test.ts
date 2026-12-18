@@ -17,7 +17,6 @@ import {
   shouldVirtualizeActivityText,
   turnAnswerStart,
   turnFoldLabel,
-  userMessageRewindTurnCount,
   formatMessageTime,
   formatWorkingElapsed,
 } from './transcript-presentation'
@@ -232,22 +231,6 @@ describe('desktop transcript language', () => {
     session.turns[0]!.completed_at = null
     expect(assistantResponseFooters(session).size).toBe(0)
   })
-
-  test('offers prior-message rewind only from a daemon checkpoint and resumable provider', () => {
-    const session = transcriptSession()
-    session.provider_cursor = { provider: 'codex', threadId: 'thread' }
-    const firstMessage = session.messages[0]!
-
-    expect(userMessageRewindTurnCount(session, firstMessage, new Set([0]))).toBe(1)
-    expect(userMessageRewindTurnCount(session, firstMessage, new Set())).toBeNull()
-
-    session.provider_cursor = null
-    expect(userMessageRewindTurnCount(session, firstMessage, new Set([0]))).toBeNull()
-
-    session.provider_cursor = { provider: 'codex', threadId: 'thread' }
-    session.status = 'working'
-    expect(userMessageRewindTurnCount(session, firstMessage, new Set([0]))).toBeNull()
-  })
 })
 
 function transcriptSession(): AgentSession {
@@ -308,7 +291,6 @@ function turn(
     provider_turn_started: true,
     started_at: startedAt,
     completed_at: completedAt,
-    checkpoint: null,
   }
 }
 

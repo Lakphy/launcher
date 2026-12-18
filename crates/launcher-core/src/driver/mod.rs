@@ -63,7 +63,7 @@ impl DriverEventSink for Sender<DriverEvent> {
     }
 }
 
-/// Cold fork and rollback obtain their result through the synchronous driver
+/// Cold forks obtain their result through the synchronous driver
 /// RPC. No transcript subscriber exists to drain a startup event stream.
 pub(crate) fn detached_events() -> DriverEventSender {
     DriverEventSender { target: None }
@@ -172,10 +172,6 @@ impl DriverHandle {
         self.inner.apply_options(options)
     }
 
-    pub fn rollback(&self, turns: usize) -> anyhow::Result<Option<ProviderResumeCursor>> {
-        self.inner.rollback(turns)
-    }
-
     pub fn fork(&self, turns_to_remove: usize) -> anyhow::Result<ProviderResumeCursor> {
         self.inner.fork(turns_to_remove)
     }
@@ -211,7 +207,6 @@ pub trait DriverControl: Send + Sync {
     fn apply_options(&self, _options: SessionOptions) -> bool {
         false
     }
-    fn rollback(&self, turns: usize) -> anyhow::Result<Option<ProviderResumeCursor>>;
     fn fork(&self, _turns_to_remove: usize) -> anyhow::Result<ProviderResumeCursor> {
         anyhow::bail!("conversation forking is not supported by this provider transport")
     }

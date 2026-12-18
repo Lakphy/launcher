@@ -122,7 +122,7 @@ fn wire_model(model: Option<&str>, context_window: Option<&str>) -> Option<Strin
 /// whole run and an interrupted one showing it forever. One look after five
 /// seconds catches it, with a second as insurance; a schedule that runs dry
 /// re-arms on the next prompt, and the turn-end pass still owns later
-/// retitles and the rewind cursor.
+/// retitles and the resume cursor.
 fn start_claude_title_refresh(
     title_refresh: &super::title_refresh::NativeTitleRefresh,
     session_id: &str,
@@ -194,7 +194,7 @@ impl ClaudeDriver {
             None => (None, None),
         };
         // Claude accepts a caller-chosen session id, so the cursor exists before
-        // the first turn does and a rewind has something to point at.
+        // the first turn does and a fork can refer to it.
         let session_id = resume_session_id
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -237,7 +237,7 @@ impl ClaudeDriver {
         let stdout = output.watch(stdout);
         let stderr = output.watch(stderr);
 
-        // The cursor is known up front, so a rewind can address this session
+        // The cursor is known up front, so a fork can address this session
         // before it has produced anything.
         let _ = events.send(DriverEvent::Connected {
             provider_cursor: Some(ProviderResumeCursor::Claude {
@@ -580,12 +580,6 @@ impl DriverControl for ClaudeDriver {
             return false;
         }
         self.commands.send(CommandMessage::Options(options)).is_ok()
-    }
-
-    fn rollback(&self, _turns: usize) -> anyhow::Result<Option<ProviderResumeCursor>> {
-        Err(anyhow!(
-            "conversation rollback is not supported by this provider transport"
-        ))
     }
 }
 
@@ -1579,7 +1573,7 @@ fn handle_message(
             if !*turn_active.lock() {
                 return;
             }
-            // Claude writes its generated title and rewind checkpoint to the
+            // Claude writes its generated title and message ID to the
             // same native transcript as the turn settles. Read it once, ahead
             // of TurnFinished, so that event's forced save includes both.
             if let Ok(metadata) = crate::claude_session::session_metadata(session_id) {
@@ -2626,7 +2620,7 @@ mod tests {
         let result = json!({"type":"result","is_error":false,"stop_reason":"end_turn"});
 
         handle_message(&result, "s", &events, &commands, &turn, true, &mut state);
-        // The checkpoint read is best-effort; the turn must settle regardless.
+        // The message ID lookup is best-effort; the turn must settle regardless.
         let settled = std::iter::from_fn(|| event_rx.try_recv().ok())
             .filter(|event| matches!(event, DriverEvent::TurnFinished { .. }))
             .count();

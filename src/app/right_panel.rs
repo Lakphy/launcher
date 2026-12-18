@@ -11,8 +11,7 @@ use review_actions::FileActionSite;
 const TAB_SCROLL_FADE_WIDTH: f32 = 24.0;
 const REVIEW_DIFF_FILE_HEADER_HEIGHT: f32 = 36.0;
 
-/// A review belongs to a particular checkout inside a task. Turn refs always
-/// use the original workspace and its path scope, including subdirectory tasks.
+/// A review belongs to a particular checkout inside a task.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct ReviewTarget {
     workspace: PathBuf,
@@ -22,27 +21,10 @@ pub(super) struct ReviewTarget {
 
 impl ReviewTarget {
     fn new(workspace: PathBuf, repository: Option<PathBuf>, source: ReviewDiffSource) -> Self {
-        let repository =
-            repository.filter(|_| !matches!(source, ReviewDiffSource::LastTurn { .. }));
         Self {
             workspace,
             repository,
             source,
-        }
-    }
-
-    fn supports_checkpoints(&self) -> bool {
-        self.repository
-            .as_ref()
-            .is_none_or(|root| self.workspace.starts_with(root))
-    }
-
-    fn for_repository(&self, root: &Path) -> ReviewDiffSource {
-        match self.source {
-            ReviewDiffSource::LastTurn { .. } if !self.workspace.starts_with(root) => {
-                ReviewDiffSource::Uncommitted
-            }
-            source => source,
         }
     }
 }
@@ -1943,28 +1925,15 @@ mod tests {
     }
 
     #[test]
-    fn review_targets_separate_checkouts_and_keep_turns_scoped_to_the_task() {
-        let turn = ReviewDiffSource::LastTurn {
-            session_id: Uuid::new_v4(),
-            turn_id: Uuid::new_v4(),
-            turn_count: 1,
-        };
-        let task = ReviewTarget::new("project".into(), Some("project/child".into()), turn);
-        assert_eq!(task.repository, None);
-        assert_eq!(
-            task.for_repository(Path::new("project/child")),
-            ReviewDiffSource::Uncommitted
-        );
-        assert_eq!(task.for_repository(Path::new("project")), turn);
+    fn review_targets_separate_checkouts() {
         let staged = ReviewTarget::new(
             "project".into(),
             Some("project/child".into()),
             ReviewDiffSource::Staged,
         );
-        assert!(!staged.supports_checkpoints());
         assert_eq!(
-            staged.for_repository(Path::new("project")),
-            ReviewDiffSource::Staged
+            staged.repository.as_deref(),
+            Some(Path::new("project/child"))
         );
         assert_ne!(
             staged,
@@ -2390,26 +2359,6 @@ impl Launcher {
         } else {
             self.open_right_panel_surface(RightPanelSurface::new_terminal(), cx);
         }
-    }
-
-    pub(super) fn open_turn_diff(&mut self, turn_id: Uuid, cx: &mut Context<Self>) {
-        let Some((session_id, turn_count)) = self.selected_session().and_then(|session| {
-            session
-                .turns
-                .iter()
-                .find(|turn| turn.id == turn_id)
-                .map(|turn| (session.id, turn.turn_count))
-        }) else {
-            return;
-        };
-        self.set_right_panel_diff_source(
-            ReviewDiffSource::LastTurn {
-                session_id,
-                turn_id,
-                turn_count,
-            },
-            cx,
-        );
     }
 
     fn open_right_panel_file(&mut self, relative_path: String, cx: &mut Context<Self>) {
@@ -4544,11 +4493,6 @@ impl Launcher {
     ) -> AnyElement {
         let theme = Theme::current(cx);
         let selected = self.right_panel_diff_target.source;
-        let latest_turn = self
-            .right_panel_diff_target
-            .supports_checkpoints()
-            .then(|| self.latest_review_turn_source())
-            .flatten();
         let narrow = panel_width < 660.0;
         let compact = panel_width < 410.0;
         let mut publish = self.review_publish_controls(compact, cx);
@@ -4564,7 +4508,7 @@ impl Launcher {
             picker_width,
             cx,
         );
-        let source_label = self.review_diff_source_label(selected);
+        let source_label = Self::review_diff_source_label(selected);
         let weak = cx.entity().downgrade();
         let handle = self.menu_handle("right-panel-diff-source", cx);
         let source = dropdown_menu(
@@ -4577,51 +4521,21 @@ impl Launcher {
             &handle,
             MenuAlign::BelowLeft,
             move |_| {
-                let mut items = Vec::new();
-                let last_turn_source = latest_turn.unwrap_or_default();
-                let last_turn_weak = weak.clone();
-                items.push(
-                    MenuItem::new(tr!("diff.source_last_turn"), move |_, cx| {
-                        let _ = last_turn_weak.update(cx, |this, cx| {
-                            this.set_right_panel_diff_source(last_turn_source, cx)
-                        });
+                let choice = |source| {
+                    let weak = weak.clone();
+                    MenuItem::new(Self::review_diff_source_label(source), move |_, cx| {
+                        let _ = weak.update(cx, |this, cx| this.change_review_source(source, cx));
                     })
-                    .selected(latest_turn == Some(selected))
-                    .disabled(latest_turn.is_none()),
-                );
-                items.push(MenuItem::Separator);
-                for (choice, label) in [
-                    (
-                        ReviewDiffSource::Uncommitted,
-                        tr!("diff.source_uncommitted"),
-                    ),
-                    (ReviewDiffSource::Unstaged, tr!("diff.source_unstaged")),
-                    (ReviewDiffSource::Staged, tr!("diff.source_staged")),
-                ] {
-                    let choice_weak = weak.clone();
-                    items.push(
-                        MenuItem::new(label, move |_, cx| {
-                            let _ = choice_weak
-                                .update(cx, |this, cx| this.change_review_source(choice, cx));
-                        })
-                        .selected(choice == selected),
-                    );
-                }
-                items.push(MenuItem::Separator);
-                for (choice, label) in [
-                    (ReviewDiffSource::Committed, tr!("diff.source_committed")),
-                    (ReviewDiffSource::Branch, tr!("diff.source_branch")),
-                ] {
-                    let choice_weak = weak.clone();
-                    items.push(
-                        MenuItem::new(label, move |_, cx| {
-                            let _ = choice_weak
-                                .update(cx, |this, cx| this.change_review_source(choice, cx));
-                        })
-                        .selected(choice == selected),
-                    );
-                }
-                items
+                    .selected(source == selected)
+                };
+                vec![
+                    choice(ReviewDiffSource::Uncommitted),
+                    choice(ReviewDiffSource::Unstaged),
+                    choice(ReviewDiffSource::Staged),
+                    MenuItem::Separator,
+                    choice(ReviewDiffSource::Committed),
+                    choice(ReviewDiffSource::Branch),
+                ]
             },
         );
 
@@ -5575,36 +5489,8 @@ impl Launcher {
         }
     }
 
-    fn latest_review_turn_source(&self) -> Option<ReviewDiffSource> {
-        let session = self.selected_session()?;
-        session
-            .turns
-            .iter()
-            .rev()
-            .find(|turn| {
-                turn.turn_count > 0
-                    && turn
-                        .checkpoint
-                        .as_ref()
-                        .is_some_and(|checkpoint| checkpoint.status == CheckpointStatus::Ready)
-            })
-            .map(|turn| ReviewDiffSource::LastTurn {
-                session_id: session.id,
-                turn_id: turn.id,
-                turn_count: turn.turn_count,
-            })
-    }
-
-    fn review_diff_source_label(&self, source: ReviewDiffSource) -> String {
+    fn review_diff_source_label(source: ReviewDiffSource) -> String {
         match source {
-            ReviewDiffSource::LastTurn { .. }
-                if self.latest_review_turn_source() == Some(source) =>
-            {
-                tr!("diff.source_last_turn")
-            }
-            ReviewDiffSource::LastTurn { turn_count, .. } => {
-                tr!("diff.source_turn", turn = turn_count)
-            }
             ReviewDiffSource::Uncommitted => tr!("diff.source_uncommitted"),
             ReviewDiffSource::Unstaged => tr!("diff.source_unstaged"),
             ReviewDiffSource::Staged => tr!("diff.source_staged"),
@@ -5613,7 +5499,7 @@ impl Launcher {
         }
     }
 
-    /// Commands in the transcript and title bar refer to the task itself.
+    /// Task-level review commands target the default repository.
     pub(super) fn set_right_panel_diff_source(
         &mut self,
         source: ReviewDiffSource,
@@ -5627,8 +5513,7 @@ impl Launcher {
     }
 
     pub(super) fn select_review_repository(&mut self, repository: PathBuf, cx: &mut Context<Self>) {
-        let source = self.right_panel_diff_target.for_repository(&repository);
-        self.open_review(Some(repository), source, cx);
+        self.open_review(Some(repository), self.right_panel_diff_target.source, cx);
     }
 
     pub(super) fn open_review(
@@ -5691,9 +5576,6 @@ impl Launcher {
         if !matches!(
             self.active_right_panel_surface(),
             Some(RightPanelSurface::Diff)
-        ) || matches!(
-            self.right_panel_diff_target.source,
-            ReviewDiffSource::LastTurn { .. }
         ) {
             return;
         }
@@ -5722,7 +5604,6 @@ impl Launcher {
             target = ReviewTarget::new(project_path.clone(), None, ReviewDiffSource::Uncommitted);
         }
         if target.repository.is_none()
-            && !matches!(target.source, ReviewDiffSource::LastTurn { .. })
             && self.selected_project().is_some_and(|p| !p.is_projectless())
         {
             self.request_repository_snapshot(&project_path, cx);
@@ -5763,11 +5644,13 @@ impl Launcher {
                             launcher_client::WorkspaceOperation::CollectReviewDiff {
                                 cwd: project_path,
                                 repository,
-                                source: crate::review_diff::wire_source(source),
+                                source,
                             },
                         )? {
-                            launcher_client::WorkspaceResult::ReviewDiff { data } => {
-                                Ok(crate::review_diff::parse_collected(source, &data))
+                            launcher_client::WorkspaceResult::ReviewDiff { data }
+                                if data.source == source =>
+                            {
+                                Ok(crate::review_diff::parse_collected(&data))
                             }
                             _ => anyhow::bail!("the daemon returned an invalid diff response"),
                         }

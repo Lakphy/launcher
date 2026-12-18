@@ -50,7 +50,7 @@ import {
 } from '@/hooks/use-daemon-data'
 import { invalidateGitQueries, useGitOperation } from '@/hooks/use-git-operation'
 import { importDaemonPathAttachment, importFiles } from '@/lib/attachments'
-import { MissingRollbackNotice, type DeferredDraftEdit } from '@/lib/composer-drafts'
+import type { DeferredDraftEdit } from '@/lib/composer-drafts'
 import {
   checkoutWorkspaceBranch,
   daemonKeys,
@@ -304,15 +304,6 @@ const styles = stylex.create({
   },
   cardDragOver: {
     borderColor: colors.accent,
-  },
-  rollbackNotice: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 8,
-    paddingInline: 14,
-    paddingBottom: 8,
-    color: colors.textSecondary,
-    fontSize: fonts.subhead,
   },
   attachmentsStrip: {
     paddingInline: 12,
@@ -955,10 +946,7 @@ export function Composer({
         await onSubmit(draftText, attachmentsToSend, providerPromptOverride)
       }
     } catch (cause) {
-      onDraftChange(draftText, attachmentsToSend, {
-        type: 'restore',
-        pausedSessionId: cause instanceof MissingRollbackNotice ? session.id : undefined,
-      })
+      onDraftChange(draftText, attachmentsToSend, { type: 'restore' })
       toast.error(cause instanceof Error ? cause.message : String(cause))
     } finally {
       setSubmitting(false)
@@ -1299,12 +1287,6 @@ export function Composer({
           onDragLeave={() => setDragOver(false)}
           onDrop={handleDrop}
         >
-          {!projectless && session.workspace?.kind !== 'newWorktree' && branchSnapshot === null ? (
-            <div role="status" {...stylex.props(styles.rollbackNotice)}>
-              <LauncherIcon name="alert" size="sm" />
-              <span>{t('workspace.no_rollback')}</span>
-            </div>
-          ) : null}
           {draftAttachments.length > 0 ? (
             <div {...stylex.props(styles.attachmentsStrip)}>
               {draftAttachments.map((att, idx) => (

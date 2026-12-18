@@ -103,15 +103,6 @@ async function exercise(client: LauncherClient, other: LauncherClient) {
   );
 
   const beforeFetch = head(nested);
-  const checkpoint = { cwd: nested, git_ref: "refs/launcher/web-git-test" };
-  assert.deepEqual(await client.request({
-    type: "workspace",
-    operation: { type: "captureRef", ...checkpoint },
-  }), { type: "workspace", result: { type: "ack" } });
-  assert.equal(git(nested, "rev-parse", `${checkpoint.git_ref}^{tree}`), git(nested, "write-tree"));
-  assert.equal(git(workspace, "write-tree"), parentIndex);
-  console.log("PASS checkpoint capture ignores the daemon's inherited Git directory and index");
-
   writeFileSync(join(peer, "incoming.txt"), "incoming\n");
   git(peer, "add", ".");
   git(peer, "commit", "-qm", "Incoming");
@@ -259,17 +250,13 @@ done
     ]);
     await assert.rejects(checkoutWorkspaceBranch(other, nested, "wrong-branch", true, nested), /already in progress/);
     await assert.rejects(setReviewFileStaged(other, workspace, nested, file, false), /already in progress/);
-    await assert.rejects(other.request({
-      type: "workspace",
-      operation: { type: "restoreRef", ...checkpoint },
-    }), /already in progress/);
   } finally {
     writeFileSync(resume, "");
     await publishing;
     rmSync(hook);
   }
   assert.equal(git(nested, "branch", "--show-current"), "main");
-  console.log("PASS checkout, index writes and checkpoint restore blocked during another client's commit and push");
+  console.log("PASS checkout and index writes blocked during another client's commit and push");
   assert.equal(git(origin, "show", `HEAD:${file}`), "worktree only");
   assert.equal((await status()).uncommitted, 0);
 

@@ -251,9 +251,6 @@ pub enum Command {
     ApplyOptions {
         options: WireSessionOptions,
     },
-    Rollback {
-        turns: usize,
-    },
     Fork {
         turns_to_remove: usize,
     },
@@ -475,19 +472,9 @@ pub enum Command {
     /// Fork a persisted task through one completed provider turn.
     ///
     /// This is intentionally a daemon-owned operation: provider-native
-    /// conversation state, Git checkpoint refs, and SQLite all live on the
+    /// conversation state and SQLite both live on the
     /// daemon host and must move together for remote clients.
     ForkSessionFromResponse {
-        turn_count: usize,
-        /// Reject a stale edit if another device has already changed the tail.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        expected_tail_id: Option<Uuid>,
-    },
-    /// Restore a task and its provider conversation to immediately before a
-    /// prior user message. The client can then submit the edited replacement
-    /// as an ordinary new turn.
-    RewindSessionToMessage {
         turn_count: usize,
         /// Reject a stale edit if another device has already changed the tail.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -834,11 +821,6 @@ pub enum ResponsePayload {
     },
     SessionForked {
         session: AgentSession,
-        checkpoint_warning: Option<String>,
-    },
-    SessionRewound {
-        session: AgentSession,
-        cleanup_warning: Option<String>,
     },
     Workspace {
         result: WorkspaceResult,
@@ -919,19 +901,6 @@ mod tests {
 
         assert_eq!(json["type"], "forkSessionFromResponse");
         assert_eq!(json["turnCount"], 7);
-        assert_eq!(PROTOCOL_VERSION, 9);
-    }
-
-    #[test]
-    fn message_rewind_command_uses_stable_camel_case_fields() {
-        let json = serde_json::to_value(Command::RewindSessionToMessage {
-            turn_count: 4,
-            expected_tail_id: None,
-        })
-        .unwrap();
-
-        assert_eq!(json["type"], "rewindSessionToMessage");
-        assert_eq!(json["turnCount"], 4);
         assert_eq!(PROTOCOL_VERSION, 9);
     }
 

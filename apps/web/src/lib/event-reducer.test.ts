@@ -327,7 +327,6 @@ function runningSession(): AgentSession {
         provider_turn_started: false,
         started_at: 100,
         completed_at: null,
-        checkpoint: null,
       },
     ],
   }

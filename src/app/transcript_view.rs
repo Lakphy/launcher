@@ -3,11 +3,6 @@ use super::*;
 use base64::Engine as _;
 use gpui::{List, ScrollDelta};
 
-const CHANGED_FILES_PREVIEW_LIMIT: usize = 3;
-/// Keep one virtualized transcript row bounded even when a generator touches
-/// hundreds of files. The full immutable list remains one click away in the
-/// right panel.
-const CHANGED_FILES_EXPANDED_LIMIT: usize = 12;
 /// An expanded edit stays one transcript row tall; past this the diff scrolls
 /// in place, the same as long command output.
 const ACTIVITY_DIFF_MAX_HEIGHT: f32 = 400.0;
@@ -257,7 +252,6 @@ impl Launcher {
         chat_viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.prefetch_checkpoint_refs(cx);
         self.sync_transcript_rows();
         self.sync_transcript_layout_width(window);
         self.apply_pending_transcript_search_reveal(window, cx);
@@ -1123,126 +1117,6 @@ impl Launcher {
         cx.notify();
     }
 
-    /// A single transcript row, self-centered to the content column so the
-    /// list can measure it at its true wrap width. Current-turn reasoning and
-    /// activity blocks are anchored at the exact boundary between assistant
-    /// text segments where their provider events arrived.
-    pub(super) fn user_message_action_for_message(
-        &self,
-        message_index: usize,
-    ) -> Option<UserMessageAction> {
-        let session = self.selected_session()?;
-        let message = session.messages.get(message_index)?;
-        if message.role != MessageRole::User
-            || !matches!(session.status, SessionStatus::Idle | SessionStatus::Failed)
-        {
-            return None;
-        }
-        let turn_id = message.turn_id?;
-        self.ensure_transcript_index();
-        let index = self.transcript_index.borrow();
-        let turn_ix = *index.turn_by_id.get(&turn_id)?;
-        let turn = session.turns.get(turn_ix)?;
-        if !session.provider.supports_conversation_rollback() {
-            return None;
-        }
-        // A steer joins the running turn as another user message. Rewinding
-        // restores the turn's checkpoint and resubmits the prompt that opened
-        // it, so only that prompt can carry the affordance.
-        if !message_opens_turn(&session.messages, message_index) {
-            return None;
-        }
-        let retained_turn_count = turn.turn_count.saturating_sub(1);
-        // Cache only — the ref lives in git, and this runs for every visible
-        // user message on every frame. `prefetch_checkpoint_refs` fills the
-        // cache off-thread and notifies.
-        if !self
-            .checkpoint_ref_cache
-            .borrow()
-            .get(&(session.id, retained_turn_count))
-            .copied()
-            .unwrap_or(false)
-        {
-            return None;
-        }
-        let has_provider_turns_after = index
-            .last_provider_started_turn_index
-            .is_some_and(|last| last >= retained_turn_count);
-        if has_provider_turns_after && session.provider_cursor.is_none() {
-            return None;
-        }
-        Some(UserMessageAction {
-            session_id: session.id,
-            message_id: message.id,
-            turn_count: turn.turn_count,
-        })
-    }
-
-    /// Forget cached checkpoint-ref existence after refs changed. The next
-    /// transcript frame schedules a fresh background prefetch.
-    pub(super) fn invalidate_checkpoint_refs(&self) {
-        self.checkpoint_ref_cache.borrow_mut().clear();
-        self.checkpoint_ref_generation
-            .set(self.checkpoint_ref_generation.get().wrapping_add(1));
-    }
-
-    /// Resolve the selected session's checkpoint refs on the background
-    /// executor — one `git for-each-ref` per session per invalidation — and
-    /// cache which retained turn counts have one. The rewind affordance
-    /// appears once the result lands and notifies.
-    fn prefetch_checkpoint_refs(&self, cx: &mut Context<Self>) {
-        let Some(session) = self.selected_session() else {
-            return;
-        };
-        let generation = self.checkpoint_ref_generation.get();
-        if self.checkpoint_ref_prefetch.get() == Some((session.id, generation)) {
-            return;
-        }
-        let Some(project_path) = self
-            .workspace_path_for_session(session)
-            .map(std::path::Path::to_path_buf)
-        else {
-            return;
-        };
-        let session_id = session.id;
-        let retained_turn_counts = session
-            .turns
-            .iter()
-            .map(|turn| turn.turn_count.saturating_sub(1))
-            .collect::<Vec<_>>();
-        self.checkpoint_ref_prefetch
-            .set(Some((session_id, generation)));
-        let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
-        cx.spawn(async move |this, cx| {
-            let existing = cx
-                .background_executor()
-                .spawn(async move {
-                    match workspace.request(launcher_client::WorkspaceOperation::SessionTurnRefs {
-                        cwd: project_path,
-                        session_id,
-                    }) {
-                        Ok(launcher_client::WorkspaceResult::TurnRefs { turn_counts }) => {
-                            turn_counts.into_iter().collect::<HashSet<_>>()
-                        }
-                        Ok(_) | Err(_) => HashSet::new(),
-                    }
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.checkpoint_ref_generation.get() != generation {
-                    return;
-                }
-                let mut cache = this.checkpoint_ref_cache.borrow_mut();
-                for turn_count in retained_turn_counts {
-                    cache.insert((session_id, turn_count), existing.contains(&turn_count));
-                }
-                drop(cache);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     pub(super) fn assistant_message_action_for_message(
         &self,
         message_index: usize,
@@ -1355,6 +1229,8 @@ impl Launcher {
         handle
     }
 
+    /// A single transcript row, centered to the content column so the
+    /// list can measure it at its true wrap width.
     pub(super) fn transcript_row(
         &mut self,
         index: usize,
@@ -1398,7 +1274,6 @@ impl Launcher {
             TranscriptRowKind::TurnBlock(_)
             | TranscriptRowKind::TurnFold(_)
             | TranscriptRowKind::ResponseFooter(_, _)
-            | TranscriptRowKind::ChangedFiles(_)
             | TranscriptRowKind::WorkingIndicator => false,
         };
         let inner = match kind {
@@ -1411,19 +1286,6 @@ impl Launcher {
                         self.assistant_response_footer_cached(message_index);
                     let assistant_message_action =
                         self.assistant_message_action_for_message(message_index);
-                    let user_message_action = self.user_message_action_for_message(message_index);
-                    let message_edit_input = user_message_action.and_then(|action| {
-                        self.message_edit
-                            .as_ref()
-                            .filter(|edit| {
-                                edit.session_id == action.session_id
-                                    && edit.message_id == action.message_id
-                            })
-                            .map(|edit| {
-                                let focused = edit.input.read(cx).is_visually_focused(window, cx);
-                                (edit.input.clone(), focused)
-                            })
-                    });
                     let attachment_menus = (0..message.attachments.len())
                         .map(|index| {
                             self.menu_handle(
@@ -1533,28 +1395,23 @@ impl Launcher {
                             view.set_text(message.visible_content(), message.streaming);
                             &*view
                         });
-                    let rendered = render_message(
-                        MessageRender {
-                            theme: &theme,
-                            message,
-                            assistant_footer_copy_content,
-                            assistant_footer_time,
-                            copied,
-                            assistant_message_action,
-                            user_message_action,
-                            user_message_viewport: user_message_viewport.as_ref(),
-                            message_edit_input,
-                            attachment_menus,
-                            attachment_images,
-                            attachments_can_reveal,
-                            markdown: view,
-                            ctx: &ctx,
-                            menu,
-                            launcher,
-                            composer,
-                        },
-                        cx,
-                    );
+                    let rendered = render_message(MessageRender {
+                        theme: &theme,
+                        message,
+                        assistant_footer_copy_content,
+                        assistant_footer_time,
+                        copied,
+                        assistant_message_action,
+                        user_message_viewport: user_message_viewport.as_ref(),
+                        attachment_menus,
+                        attachment_images,
+                        attachments_can_reveal,
+                        markdown: view,
+                        ctx: &ctx,
+                        menu,
+                        launcher,
+                        composer,
+                    });
                     if animate_streaming && view.is_some_and(MarkdownView::is_fading) {
                         // Advance the dissolve from the shared pulse clock,
                         // not `request_animation_frame`: chunks land every
@@ -1583,9 +1440,6 @@ impl Launcher {
             TranscriptRowKind::ResponseFooter(turn_id, message_index) => {
                 self.render_response_footer_row(turn_id, message_index, &theme, cx)
             }
-            TranscriptRowKind::ChangedFiles(turn_id) => self
-                .render_changed_files_row(turn_id, &theme, cx)
-                .unwrap_or_else(|| div().into_any_element()),
             TranscriptRowKind::WorkingIndicator => self.render_working_indicator_row(&theme),
         };
         let mut row = div()
@@ -1638,7 +1492,6 @@ impl Launcher {
         let Some(message) = self
             .selected_session()
             .and_then(|session| session.messages.get(message_index))
-            .cloned()
         else {
             return div().into_any_element();
         };
@@ -1652,20 +1505,13 @@ impl Launcher {
             .hovered_response_row
             .is_some_and(|(hovered_turn_id, _)| hovered_turn_id == turn_id);
         let group_name = SharedString::from(format!("assistant-response-footer-{turn_id}"));
-        let mut column = div()
+        div()
             .w_full()
             .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .group(group_name.clone());
-        if let Some(changed_files) = self.render_changed_files_row(turn_id, theme, cx) {
-            column = column.child(div().w_full().mb(px(3.0)).child(changed_files));
-        }
-        column
+            .group(group_name.clone())
             .child(render_message_footer(
                 theme,
-                &message,
+                message,
                 footer_time.unwrap_or(message.created_at),
                 copy_content,
                 copied,
@@ -1673,283 +1519,9 @@ impl Launcher {
                 force_visible,
                 false,
                 action,
-                None,
                 cx.entity().downgrade(),
             ))
             .into_any_element()
-    }
-
-    pub(super) fn toggle_changed_files(
-        &mut self,
-        turn_id: Uuid,
-        expanded: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.pin_transcript_for_disclosure();
-        if expanded {
-            self.expanded_changed_files.remove(&turn_id);
-        } else {
-            self.expanded_changed_files.insert(turn_id);
-        }
-        self.remeasure_changed_files(turn_id);
-        cx.notify();
-    }
-
-    /// The immutable file delta captured when a response settles. Small
-    /// summaries stay useful at a glance; larger ones disclose in place and
-    /// always offer the complete per-turn list in the right panel.
-    fn render_changed_files_row(
-        &self,
-        turn_id: Uuid,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let Some(checkpoint) = self
-            .selected_session()
-            .and_then(|session| session.turns.iter().find(|turn| turn.id == turn_id))
-            .and_then(|turn| turn.checkpoint.as_ref())
-            .filter(|checkpoint| checkpoint.status == CheckpointStatus::Ready)
-            .filter(|checkpoint| !checkpoint.files.is_empty())
-        else {
-            return None;
-        };
-
-        let files = checkpoint.files.as_slice();
-        let additions = checkpoint.additions;
-        let deletions = checkpoint.deletions;
-        let expanded = self.expanded_changed_files.contains(&turn_id);
-        let visible_limit = if expanded {
-            CHANGED_FILES_EXPANDED_LIMIT
-        } else {
-            CHANGED_FILES_PREVIEW_LIMIT
-        };
-        let visible_count = files.len().min(visible_limit);
-        let can_expand = files.len() > CHANGED_FILES_PREVIEW_LIMIT;
-        let clipped = expanded && files.len() > CHANGED_FILES_EXPANDED_LIMIT;
-
-        let review_focus =
-            self.transcript_control_focus(format!("changed-files-review-{turn_id}"), cx);
-        let review = button(
-            SharedString::from(format!("changed-files-review-{turn_id}")),
-            ButtonVariant::Secondary,
-            ButtonSize::Md,
-            false,
-            &theme,
-        )
-        .track_focus(&review_focus)
-        .child(icon(
-            "icons/file-diff.svg",
-            tokens::size::ICON_SM,
-            theme.text_tertiary,
-        ))
-        .child(tr_cow!("transcript.review_changes"))
-        .on_activation(cx, move |this, _, cx| {
-            this.open_turn_diff(turn_id, cx);
-        });
-
-        let title = if files.len() == 1 {
-            tr!("transcript.changed_file", count = files.len())
-        } else {
-            tr!("transcript.changed_files", count = files.len())
-        };
-        let mut card = div()
-            .id(SharedString::from(format!("changed-files-card-{turn_id}")))
-            .w_full()
-            .min_w_0()
-            .rounded(tokens::radius::lg())
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.surface)
-            .tab_index(0)
-            .tab_group()
-            .tab_stop(false)
-            .overflow_hidden()
-            .child(
-                div()
-                    .min_h(px(56.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .flex()
-                    .items_center()
-                    .gap(tokens::space::md())
-                    .child(
-                        div()
-                            .size(px(32.0))
-                            .flex_none()
-                            .rounded(tokens::radius::sm())
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.inset)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(
-                                "icons/file-diff.svg",
-                                tokens::size::ICON_MD,
-                                theme.text_tertiary,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(tokens::font::headline())
-                                    .line_height(tokens::font::headline_line())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text)
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(tokens::font::subhead())
-                                    .line_height(tokens::font::subhead_line())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(
-                                        div()
-                                            .text_color(theme.success)
-                                            .child(format!("+{additions}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(theme.danger)
-                                            .child(format!("-{deletions}")),
-                                    ),
-                            ),
-                    )
-                    .child(review),
-            );
-
-        let mut file_rows = div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .border_t_1()
-            .border_color(theme.border);
-        for file in files.iter().take(visible_count) {
-            file_rows = file_rows.child(
-                div()
-                    .h(px(34.0))
-                    .px(px(14.0))
-                    .flex()
-                    .items_center()
-                    .gap(tokens::space::sm())
-                    .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "changed-file-path-{turn_id}-{}",
-                                file.path
-                            )))
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_size(tokens::font::body())
-                            .text_color(theme.text)
-                            .tooltip(Tooltip::text(file.path.clone()))
-                            .child(file.path.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(tokens::font::subhead())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.success)
-                            .child(format!("+{}", file.additions)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(tokens::font::subhead())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.danger)
-                            .child(format!("-{}", file.deletions)),
-                    ),
-            );
-        }
-        card = card.child(file_rows);
-
-        if can_expand {
-            let toggle_focus =
-                self.transcript_control_focus(format!("changed-files-toggle-{turn_id}"), cx);
-            let label = if expanded {
-                tr!("transcript.show_fewer_files")
-            } else {
-                tr!(
-                    "transcript.show_more_files",
-                    count = files.len() - CHANGED_FILES_PREVIEW_LIMIT
-                )
-            };
-            let toggle_bottom_radius = px(tokens::radius::concentric(tokens::radius::LG, 1.0));
-            card = card.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "changed-files-toggle-{turn_id}"
-                    )))
-                    .track_focus(&toggle_focus)
-                    .tab_index(0)
-                    .h(px(36.0))
-                    .px(px(14.0))
-                    .rounded_b(toggle_bottom_radius)
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .cursor_pointer()
-                    .text_size(tokens::font::body())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text)
-                    .focus_visible(|style| style.bg(theme.overlay_strong))
-                    .hover(|style| style.bg(theme.overlay))
-                    .active(|style| style.bg(theme.overlay_strong))
-                    .child(SharedString::from(label))
-                    .when(clipped, |row| {
-                        row.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::NORMAL)
-                                .text_size(tokens::font::subhead())
-                                .text_color(theme.text_tertiary)
-                                .child(tr!(
-                                    "transcript.showing_first_files",
-                                    count = CHANGED_FILES_EXPANDED_LIMIT,
-                                    total = files.len()
-                                )),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .child(icon(
-                        if expanded {
-                            "icons/chevron-down.svg"
-                        } else {
-                            "icons/chevron-right.svg"
-                        },
-                        tokens::size::ICON_XS,
-                        theme.text_tertiary,
-                    ))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_changed_files(turn_id, expanded, cx);
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.toggle_changed_files(turn_id, expanded, cx);
-                            cx.stop_propagation();
-                        }
-                    })),
-            );
-        }
-
-        Some(card.into_any_element())
     }
 
     /// Settled reasoning, tool activity, and interim assistant commentary are

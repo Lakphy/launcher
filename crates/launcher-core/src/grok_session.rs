@@ -447,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_checkpoint_beyond_groks_history() {
+    fn rejects_a_fork_beyond_groks_history() {
         let error = truncate_at_turn(
             &[json!({"type":"user","prompt_index":0})],
             2,

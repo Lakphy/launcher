@@ -716,14 +716,6 @@ session.forking_task:
   en: Forking task…
 session.forking_task_title:
   en: Forking Task…
-session.revert_to_here:
-  en: Revert to here
-session.revert_to_here_title:
-  en: Revert to Here
-session.reverting_message:
-  en: Reverting message…
-session.reverting_message_title:
-  en: Reverting Message…
 
 time.yesterday_at:
   en: Yesterday %{time}
@@ -1241,8 +1233,6 @@ commands.settings_description:
   en: Open settings for the current provider
 commands.fork_description:
   en: Fork the conversation from the latest response
-commands.rewind_description:
-  en: Rewind and edit a previous turn
 commands.mode_switched:
   en: "Access mode set to %{mode}"
 commands.invalid_mode:
@@ -1255,10 +1245,6 @@ commands.invalid_effort:
   en: "Unknown effort \"%{value}\" (available: %{options})"
 commands.nothing_to_fork:
   en: No completed turn to fork yet
-commands.nothing_to_rewind:
-  en: No turn available to rewind
-commands.invalid_rewind:
-  en: "Invalid turn count \"%{value}\" (pass a positive number)"
 commands.rename_usage:
   en: "Usage: /rename <new title>"
 commands.renamed:
@@ -1392,10 +1378,6 @@ workspace.local:
   en: Local
 workspace.new_worktree:
   en: New worktree
-workspace.no_rollback:
-  en: No Git working tree found. Launcher can’t undo file changes here. Copy important files outside this folder before sending.
-workspace.rollback_retry:
-  en: Message not sent. Back up any files you need, then send again to continue without rollback.
 workspace.workspace:
   en: workspace
 workspace.worktree:
@@ -1444,10 +1426,6 @@ errors.remote_host_path:
   en: This path belongs to the daemon host and cannot be opened by the desktop
 errors.change_branch:
   en: "Could not change branch: %{error}"
-errors.capture_pre_turn_checkpoint:
-  en: "Could not capture the pre-turn checkpoint: %{error}"
-errors.capture_turn_checkpoint:
-  en: "Could not capture the turn checkpoint: %{error}"
 errors.draft_conflict:
   en: "A newer draft was preserved. Any conflicting unsent text is in draft-recovery/ on the daemon host."
 errors.save_local_state:
@@ -1468,26 +1446,12 @@ errors.provider_not_installed:
   en: "%{provider} is not installed"
 errors.provider_not_found:
   en: "%{provider} is not installed or could not be found"
-errors.claude_fork_checkpoint_missing:
-  en: Claude omitted the fork checkpoint
-errors.claude_turn_checkpoint_unavailable:
-  en: "Claude's native checkpoint for that turn is unavailable: %{error}"
 errors.provider_session_file_unavailable:
   en: "%{provider}'s native session file is unavailable"
 errors.provider_turn_branching_unsupported:
-  en: "%{provider} cannot rewind or branch a conversation at a turn"
+  en: "%{provider} cannot fork a conversation at a specific turn"
 errors.fork_task:
   en: "Could not fork the task: %{error}"
-errors.create_rewind_snapshot:
-  en: "Could not create a rewind safety snapshot: %{error}"
-errors.restore_checkpoint:
-  en: "Could not restore the checkpoint: %{error}"
-errors.restore_checkpoint_and_safety:
-  en: "Checkpoint restore failed (%{error}); safety restore also failed (%{restore_error}). Recovery ref retained at %{safety_ref}"
-errors.rollback_rejected_workspace_restored:
-  en: "The provider rejected the rollback, so the workspace was restored: %{error}"
-errors.rollback_and_safety_failed:
-  en: "Provider rollback failed (%{error}) and the safety snapshot could not be restored (%{restore_error}). Recovery ref retained at %{safety_ref}"
 errors.no_session_selected:
   en: No session selected
 errors.session_not_found:
@@ -1498,8 +1462,6 @@ errors.task_not_loaded:
   en: This task is not loaded
 errors.task_already_forking:
   en: This task is already being forked
-errors.task_already_rewinding:
-  en: This task is already being rewound
 errors.no_live_runtime:
   en: This task has no live runtime
 errors.unexpected_daemon_response:
@@ -1514,8 +1476,6 @@ errors.remove_task:
   en: "Could not remove the task: %{error}"
 errors.save_draft:
   en: "Could not save the draft: %{error}"
-errors.rewind_task:
-  en: "Could not rewind the task: %{error}"
 errors.project_not_found:
   en: Project not found
 errors.prepare_task_project_not_found:
@@ -1601,30 +1561,8 @@ session.response_fork_in_progress:
   en: Wait for the task fork to finish before removing its source task
 session.response_cannot_copy:
   en: That response could not be copied into a new task
-session.forked_with_checkpoint_warning:
-  en: "Forked task; some Git checkpoints could not be copied: %{error}"
 session.forked_from_response:
   en: Forked task from this response
-session.message_not_editable:
-  en: That message is not editable right now
-session.edited_message_empty:
-  en: The edited message cannot be empty
-session.message_unavailable:
-  en: That message is no longer available
-session.select_before_rewind:
-  en: Select the task before rewinding its conversation
-session.stop_before_rewind:
-  en: Stop the current turn before rewinding the conversation
-session.provider_cannot_rewind:
-  en: "%{provider} cannot safely roll back its native conversation yet"
-session.pre_turn_checkpoint_missing:
-  en: The message's pre-turn Git checkpoint is missing
-session.rewind_title:
-  en: "%{title} (rewind)"
-session.rewound:
-  en: Rewound to before turn %{turn}
-session.rewound_with_stale_refs:
-  en: "Rewound to before turn %{turn}; stale refs remain: %{error}"
 
 right_panel.overview:
   en: "Workspace overview"
@@ -1987,10 +1925,6 @@ diff.no_changes_description:
   en: This source has no file changes to review
 diff.filter_files:
   en: Filter files…
-diff.source_last_turn:
-  en: Last Turn
-diff.source_turn:
-  en: Turn %{turn}
 diff.source_uncommitted:
   en: Uncommitted
 diff.source_unstaged:
@@ -2206,26 +2140,12 @@ transcript.thinking:
   en: Thinking
 transcript.thought_for:
   en: Thought for %{duration}
-transcript.changed_file:
-  en: Changed %{count} file
-transcript.changed_files:
-  en: Changed %{count} files
-transcript.review_changes:
-  en: Review
-transcript.show_more_files:
-  en: Show %{count} more files
-transcript.show_fewer_files:
-  en: Show fewer files
-transcript.showing_first_files:
-  en: Showing first %{count} of %{total}
 transcript.scroll_to_bottom:
   en: Scroll to bottom
 transcript.conversation_turns:
   en: Conversation turns
 transcript.turn_label:
   en: "Turn %{number}: %{prompt}"
-transcript.edit_message:
-  en: Edit message
 
 duration.second:
   en: "%{count} second"
@@ -2648,8 +2568,6 @@ provider_page.cap_model_discovery:
   en: Live model discovery
 provider_page.cap_fork:
   en: Conversation fork
-provider_page.cap_rollback:
-  en: Turn rollback
 provider_page.cap_usage_history:
   en: Usage history
 provider_page.cap_quota:

@@ -370,21 +370,6 @@ impl DriverControl for RemoteDriverControl {
         )
     }
 
-    fn rollback(&self, turns: usize) -> anyhow::Result<Option<ProviderResumeCursor>> {
-        let client = self.client.lock().clone();
-        match client.request(
-            self.session_id,
-            self.runtime_id,
-            launcher_client::Command::Rollback { turns },
-        )? {
-            launcher_client::ResponsePayload::Cursor { cursor } => cursor
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(Into::into),
-            _ => anyhow::bail!("launcher-daemon returned an invalid rollback response"),
-        }
-    }
-
     fn fork(&self, turns_to_remove: usize) -> anyhow::Result<ProviderResumeCursor> {
         let client = self.client.lock().clone();
         match client.request(

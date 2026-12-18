@@ -30,6 +30,8 @@ impl Head {
 }
 
 pub(super) fn head(db: &Connection, session_id: Uuid) -> io::Result<Head> {
+    // Include legacy history edits when protecting a stored session from
+    // stale client projections after an upgrade.
     db.query_row(
         "SELECT revision,last_committed_seq,earliest_seq,write_mode,deleted_revision IS NOT NULL,active_turn_id,queue_length,
                 coalesce((SELECT CASE WHEN e.kind='snapshot' AND json_extract(e.payload,'$.queueEdited')=1 THEN 2 ELSE 1 END
@@ -265,7 +267,7 @@ pub(super) fn record(
     )
     .map_err(to_io_error)?;
     // Keep a short replay tail. The current projection is always a complete
-    // checkpoint; deleted transcripts leave no stale payload in this journal.
+    // snapshot. Deleted transcripts leave no stale payload in this journal.
     let floor = if deleted || compact {
         sequence
     } else {
@@ -283,25 +285,14 @@ pub(super) fn record(
         deleted_revision=excluded.deleted_revision,queue_length=excluded.queue_length",
         params![key,revision,sequence,floor,mode,active,deleted.then_some(revision),queued]).map_err(to_io_error)?;
     if let Some(operation) = change.and_then(|c| c.operation) {
-        if matches!(kind, "fork" | "rewind") {
+        if kind == "fork" {
             // A provider request has already crossed the external boundary.
             // Its result, new catalog rows and durable replay head must all
-            // commit before a successful response or cleanup of safety refs.
+            // commit before a successful response.
             let session = session
                 .ok_or_else(|| io::Error::other("history operation missing its projection"))?
                 .clone();
-            let reply = if kind == "fork" {
-                ResponsePayload::SessionForked {
-                    session,
-                    checkpoint_warning: serde_json::from_str(change.map_or("null", |c| c.payload))
-                        .map_err(to_io_error)?,
-                }
-            } else {
-                ResponsePayload::SessionRewound {
-                    session,
-                    cleanup_warning: None,
-                }
-            };
+            let reply = ResponsePayload::SessionForked { session };
             let result = serde_json::to_string(&reply).map_err(to_io_error)?;
             let updated=db.execute(
                 "UPDATE operations SET phase='completed',result=?1,committed_revision=?2
@@ -370,18 +361,6 @@ impl StateStore {
         self.with_db(|db| head(db, id))
     }
 
-    pub(crate) fn prompt_recorded(&self, session: Uuid, turn: Uuid) -> io::Result<bool> {
-        self.with_db(|db| {
-            db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM operations
-                 WHERE session_id=?1 AND turn_id=?2 AND kind='prompt')",
-                params![session.to_string(), turn.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(to_io_error)
-        })
-    }
-
     /// Older snapshots cannot restore an explicitly removed or dispatched
     /// entry. A client that wants to resubmit creates a new queue identity.
     pub(crate) fn discard_retired_queue(&self, session: &mut AgentSession) -> io::Result<bool> {
@@ -443,11 +422,7 @@ impl StateStore {
         })
     }
 
-    pub(crate) fn begin_external(
-        &self,
-        op: &Operation,
-        safety_ref: Option<&str>,
-    ) -> io::Result<()> {
+    pub(crate) fn begin_external(&self, op: &Operation) -> io::Result<()> {
         self.with_storage(|storage| {
             let db = &storage.connection;
             // Legacy request adapters can allocate a fresh RPC ID when
@@ -465,13 +440,7 @@ impl StateStore {
                     "matching external operation requires review before retrying",
                 ));
             }
-            op.insert(
-                db,
-                head(db, op.session_id)?.revision,
-                "pending",
-                safety_ref,
-                None,
-            )?;
+            op.insert(db, head(db, op.session_id)?.revision, "pending", None, None)?;
             // A failed cleanup of an earlier preflight rejection may have
             // used this ID without ever recording an intent.
             storage.failed_completions.remove(&op.id);

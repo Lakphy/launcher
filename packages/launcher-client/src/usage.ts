@@ -89,10 +89,6 @@ export function providerCommand(provider: ProviderKind): string {
   }
 }
 
-export function supportsConversationRollback(provider: ProviderKind): boolean {
-  return provider !== "kimi" && provider !== "fx";
-}
-
 export function supportsConversationFork(provider: ProviderKind): boolean {
   return provider !== "kimi" && provider !== "fx";
 }

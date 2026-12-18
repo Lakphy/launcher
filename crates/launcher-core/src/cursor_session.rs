@@ -36,7 +36,7 @@ pub fn fork_session_at_turn(
 }
 
 /// Antigravity ACP does not expose a turn-aware `session/fork` yet, so preserve
-/// branch and rewind semantics by starting a fresh session seeded with
+/// branching by starting a fresh session seeded with
 /// Launcher's retained visible conversation.
 pub fn fork_antigravity_session_at_turn(
     session: &AgentSession,

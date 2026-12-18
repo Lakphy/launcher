@@ -61,9 +61,7 @@ impl Key {
 pub(crate) fn invalidates(command: &Command) -> bool {
     match command {
         Command::Workspace { operation } => operation.is_mutation(),
-        Command::UpdateProviderClient { .. }
-        | Command::RefreshProviderModels { .. }
-        | Command::RewindSessionToMessage { .. } => true,
+        Command::UpdateProviderClient { .. } | Command::RefreshProviderModels { .. } => true,
         _ => false,
     }
 }

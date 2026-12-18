@@ -77,7 +77,7 @@ A runtime — and with it that session's provider process — is dropped when:
 | The user stops a turn, **Codex and Amp only** | [src/app/sessions.rs:3](../src/app/sessions.rs#L3) |
 | The provider changes, or an option changes that the transport cannot apply in session | `apply_session_options`, [src/app/runtime.rs](../src/app/runtime.rs) |
 | The session is deleted | [src/app/sessions.rs:178](../src/app/sessions.rs#L178) |
-| A rewind or branch leaves the driver on a stale native session | [src/app/runtime.rs](../src/app/runtime.rs) |
+| A Pi or Oh My Pi fork fails to restore the original session | [src/app/runtime.rs](../src/app/runtime.rs) |
 | The driver reports `ProcessExited` (the handler returns `false`, so the runtime is not reinserted) | [src/app/streaming.rs:352](../src/app/streaming.rs#L352) |
 | Nobody has touched the session for 30 minutes | `reap_idle_sessions`, [src/app/runtime.rs](../src/app/runtime.rs) |
 | Launcher quits | `cx.quit()` |
@@ -165,18 +165,17 @@ stops a turn, and the short-lived server that backs a Grok fork.
 | Model discovery | yes | yes | yes | no (fixed) | no (modes) | yes | yes | yes | yes | yes | yes |
 | Computer Use | yes | yes | no (ships its own) | no | no | no | no | no | yes | yes | no |
 | Restricted to Full access | no | yes | yes | no | yes | no | no | no | no | no | no |
-| Rewind and branch at a turn | yes | yes | yes | yes | yes | yes | yes | **no** | yes | yes | **no** |
+| Fork from a response | yes | yes | yes | yes | yes | yes | yes | **no** | yes | yes | **no** |
 
 Kimi Code's steering is the transport's, not a probed policy: the ACP driver
 sends the second `session/prompt` for every agent it drives, but Kimi's
 superseded-prompt behaviour has not been observed against a live turn the way
 Cursor's and Grok's were.
 
-Every provider now holds a session across turns. That was not true when this
-document was first written: five of the seven spawned a process per prompt, and
-everything stateful — resume, rewind, branch, approvals — had to be reconstructed
-from a session id, an on-disk transcript, or a side-channel. In each case the CLI
-turned out to already serve a session protocol; nobody had looked.
+Every provider holds a session across turns. A conversation fork copies history
+through the selected response into a new task. Both tasks use the same workspace
+with its current files. Queued follow-ups stay with the original task
+([`fork_through_turn`](../crates/launcher-protocol/src/model.rs#L1546)).
 
 ---
 
@@ -240,10 +239,10 @@ resolves the pending steer to `SteerAccepted`, or to `SteerRejected` with the
 CLI's reason when the expected turn no longer matches — the server-side check
 that makes Codex the one provider whose steer cannot race a settling turn.
 
-**Rewind** — `thread/rollback {threadId, numTurns}`, in place; the cursor is
-unchanged. **Branch** — `thread/fork {threadId, lastTurnId}` returns a new
-thread id. Both are synchronous from the UI's perspective: the command carries a
-response channel and blocks up to 15 s.
+**Branch** — Launcher sends `thread/fork` with `threadId` and `lastTurnId` to a
+[short-lived app-server](../crates/launcher-core/src/codex_session.rs#L144).
+It waits for that process to exit before returning the new thread ID so a
+new driver can immediately resume the fork.
 
 **Citations** — Codex marks web citations with private-use characters
 (`U+E200`/`U+E201`/`U+E202`). They are buffered across deltas and rewritten into
@@ -345,22 +344,17 @@ requests to a `Permission` event.
 **Steer** — `{"type": "steer", "message": …}`; the request acknowledgment
 resolves to `SteerAccepted` or `SteerRejected`.
 
-**Rewind and branch** — both go through `get_fork_messages` → `fork {entryId}`
-(`get_branch_messages` → `branch` on Oh My Pi), or `clone` when nothing is
-removed, then `get_state`
-([pi.rs:996](../crates/launcher-core/src/driver/pi.rs#L996)). Rewind adopts the fork
-as the session's new cursor. Branch additionally `switch_session`es back to the
-source file and verifies it landed on the right session; if that restore fails
-the runtime is dropped, because the RPC process may still be sitting on the fork
-([runtime.rs](../src/app/runtime.rs)).
+**Branch** — Pi uses `get_fork_messages` and `fork {entryId}`. Oh My Pi uses
+`get_branch_messages` and `branch`. The [driver](../crates/launcher-core/src/driver/pi.rs#L1274)
+reads the fork's cursor with `get_state`, calls `switch_session` to return to the
+source file and verifies the restored session ID. On failure,
+[Launcher](../src/app/runtime.rs) drops the runtime so the next prompt can
+resume from the source cursor.
 
-**Copying a whole session differs.** Removing no turns is a plain copy, which Pi
-performs in place. Oh My Pi only copies at launch, so Launcher shells out to a
-throwaway `omp --mode rpc --yolo --fork <session file>` and reads the new cursor
-off it ([pi.rs:1108](../crates/launcher-core/src/driver/pi.rs#L1108)). That is the
-better shape anyway: the out-of-process copy never moves the live session, so
-unlike the in-place path it needs no restore afterwards and cannot strand the
-RPC process on the fork.
+**Copying a whole session** — Pi uses `clone` in the resident process and
+then switches back to the source. Oh My Pi copies at launch, so Launcher runs
+[`omp --mode rpc --yolo --fork <session file>`](../crates/launcher-core/src/driver/pi.rs#L1383)
+in a separate process and reads the new cursor there.
 
 **Models** — a separate `pi --mode rpc --no-session --no-skills
 --no-prompt-templates --no-context-files` process answering
@@ -437,21 +431,13 @@ was probed the same way and behaves differently — see its section.
 models keeps the session. The permission posture is a launch flag and still
 restarts.
 
-**Native checkpoints** — after each turn Launcher reads Claude's own transcript at
-`$CLAUDE_CONFIG_DIR/projects/**/<session>.jsonl`, walks the `parentUuid` chain to
-find the active branch, and records the latest message uuid as the turn's
-`provider_resume_at` ([claude_session.rs](../crates/launcher-core/src/claude_session.rs)). That
-per-turn checkpoint is what makes rewind and branch possible. Because Claude
-accepts a caller-chosen `--session-id`, the cursor exists before the first turn
-does.
-
-**Rewind and branch** — `claude_session::fork_session_at` rewrites the JSONL
-transcript into a *new* session file, truncated at the checkpoint and re-keyed
-with fresh uuids; the returned id map is applied to Launcher's retained turns.
-Rewinding to turn zero clears the cursor and starts clean. The CLI also exposes
-`--fork-session` (with `--resume`), which likely replaces this hand-rolled
-rewrite — unverified, and the reason it is still hand-rolled is that the flag was
-found after the fork code was written.
+**Branch** — When a turn settles, Launcher reads Claude's transcript in
+`$CLAUDE_CONFIG_DIR/projects/**/<session>.jsonl` and records the latest message
+UUID as the turn's `provider_resume_at`. To fork at a selected response,
+[`claude_session::fork_session_at`](../crates/launcher-core/src/claude_session.rs#L41)
+copies the active transcript through that message into a new session file.
+It assigns fresh UUIDs and remaps the parent chain. Launcher applies the same
+ID mapping to the retained turns in the new task.
 
 **Models** — the sessionless SDK `initialize` control response publishes the
 same account- and configuration-aware list used by `/model`, including custom
@@ -601,15 +587,13 @@ by each field's own `key`.
 
 **Cancel** — `POST /api/session/{id}/interrupt`.
 
-**Rewind and branch** — `POST /api/session/{id}/fork` with `{before}` naming
-the user message that opens the first removed turn, or no `before` to copy the
-whole history. A user message is not a turn: a steer is stored as a `user`
-message of its own, so turns are delimited by the `idle` transcript messages
-the service writes whenever an execution settles, OpenCode's own rule in
-`session/diff.ts`. History imported from OpenCode 1 carries no markers; there
-a message joined the running turn when the step before it handed back to
-tools, or had not completed yet when the message was written. Live rewinds,
-cold task forks and transcript import all count turns this way
+**Branch** — Launcher sends `POST /api/session/{id}/fork` with `before` set to
+the user message that opens the first excluded turn. Omitting `before` copies
+the whole history. A steer creates another `user` message in the same turn,
+so forks and transcript imports use the service's `idle` markers to identify
+turn boundaries. For OpenCode 1 history without markers, a message joins the
+running turn when the preceding step handed control back to tools or had yet
+to complete when the message was written
 ([opencode_session.rs](../crates/launcher-core/src/opencode_session.rs)).
 
 **OpenCode 1 history** — OpenCode 2's first start imports OpenCode 1 sessions
@@ -818,21 +802,16 @@ Fx allows only one active prompt per connection, so its driver does not
 advertise steering. Follow-ups remain in Launcher's queue and start after the
 current prompt settles.
 
-**Rewind and branch** — unchanged and still out of band: Grok forks through its
-own ACP server plus on-disk truncation
-([grok_session.rs](../crates/launcher-core/src/grok_session.rs)), Cursor re-seeds a
-fresh session ([cursor_session.rs](../crates/launcher-core/src/cursor_session.rs)).
+**Branch** — Grok forks through its own ACP server and truncates the new
+session on disk ([grok_session.rs](../crates/launcher-core/src/grok_session.rs)).
+Cursor and Antigravity seed a fresh session with the retained history
+([cursor_session.rs](../crates/launcher-core/src/cursor_session.rs),
+[runtime.rs](../src/app/runtime.rs)).
 
-**Kimi Code and Fx have neither, deliberately.** Kimi advertises a `fork` session
-capability, but `session/fork` takes only `{sessionId, cwd}` and copies the
-whole conversation — there is no turn count, so "drop the last N turns" cannot
-be expressed. Fx exposes no turn-aware fork or truncation method.
-`ProviderKind::supports_conversation_fork` and
-`supports_conversation_rollback` are therefore false for both, which hides the
-rewind and branch affordances rather than offering a control that would silently
-keep history the user asked to discard. The daemon and desktop match arms for it
-exist only to keep the matches exhaustive; reaching them means the UI gate was
-bypassed. Restoring these depends on Kimi accepting a truncation point.
+**Kimi Code and Fx** — Kimi's `session/fork` takes only `{sessionId, cwd}`
+and copies the whole conversation. Fx also lacks a way to fork at a specific
+turn. `ProviderKind::supports_conversation_fork` returns false for both,
+so the UI hides this action.
 
 **Computer Use** — Grok's isolated `GROK_HOME` and `--rules` setup is transport
 independent, so the ACP session reuses the same builder the headless driver used.
@@ -879,9 +858,9 @@ persisted with the session and is what makes a Launcher task outlive its process
 | Oh My Pi | `session_id`, `session_file` | same, plus `--fork <file>` for a whole-session copy |
 | Claude | `session_id`, `resume_at` | `resume_at` is the transcript message uuid used for forking |
 | Amp | `thread_id`, `fork_context` | `fork_context` is the seeded history for a branch |
-| Antigravity | `session_id`, `fork_context` | `session/resume`; `fork_context` seeds a fresh session for rewind/branch |
+| Antigravity | `session_id`, `fork_context` | `session/resume` and a seeded history for a branch |
 | Cursor | `session_id`, `fork_context` | id is empty until a seeded branch streams one |
-| Fx | `session_id` | `session/resume`; no fork or rewind, see above |
+| Fx | `session_id` | `session/resume` only |
 | OpenCode | `session_id`, `directory` | `GET /api/session/{id}` / service fork; `directory` is the workspace string the service stored |
 | Grok | `session_id` | `--resume` / ACP fork |
 | Kimi Code | `session_id` | `session/resume`; no fork, see above |
@@ -923,23 +902,18 @@ What the long-lived session buys, and what Launcher pays for not having it:
 | Interrupt | `session/cancel`, `query.interrupt()` (plus `stopTask()` for runaway subagents) | Protocol interrupt everywhere except Amp, which has none and is stopped outright |
 | Change model mid-session | `capabilities.sessionModelSwitch: "in-session"` → `session/set_model`, `query.setModel()` | Every transport keeps the session except Amp, whose mode is a launch argument |
 | Mid-turn prompt | Queued into the live agent loop as a **steer**, same turn | Steered into the live turn on every provider (`⌘↩`); plain `Enter` queues a visible, editable follow-up instead |
-| Native rollback | `rollbackThread` on the adapter contract | Codex/Pi natively; the rest emulated out-of-band by the `*_session.rs` helpers |
 | Idle cleanup | `ProviderSessionReaper` stops sessions idle 30 min, swept every 5 min, skipping threads with an active turn | same, on the same thresholds |
 
-The adapter contract itself is wider than `DriverControl`:
-`startSession` / `sendTurn` / `interruptTurn` / `respondToRequest` /
-`respondToUserInput` / `stopSession` / `listSessions` / `hasSession` /
-`readThread` / `rollbackThread` / `stopAll` / `streamEvents`, plus a declared
+The adapter contract includes `startSession`, `sendTurn`, `interruptTurn`,
+`respondToRequest`, `respondToUserInput`, `stopSession`, `listSessions`,
+`hasSession`, `readThread`, `stopAll` and `streamEvents`, plus a declared
 `capabilities` record. Launcher's equivalent surface is split between
 `DriverControl` and the out-of-band `*_session.rs` helpers, which is why
 capabilities like "can this provider fork?" live on `ProviderKind` rather than on
 the driver that would have to implement them.
 
-Note the parts that are *not* a gap. Launcher's Codex path is the same app-server
-protocol against the same methods. Both projects normalize provider events into
-one canonical activity/event stream that the UI consumes provider-agnostically.
-Both keep a per-session resume cursor and both had to special-case Claude's
-transcript uuid as a rewind checkpoint.
+Launcher and T3 Code both use the Codex app-server protocol, normalize provider
+events for the UI and keep a resume cursor for each session.
 
 ## Adding a provider
 
@@ -976,12 +950,10 @@ transcript uuid as a rewind checkpoint.
 6. Add an `#[ignore]`d integration test that drives the real provider through the
    driver, as `acp.rs` and `opencode.rs` do. It is the only check that catches a
    transport wired to nothing.
-7. Implement rewind and branch, or emulate them the way Claude, Amp, Cursor,
-   OpenCode and Grok do. Native truncation is preferable; seeding a fresh session
-   with retained history is the fallback. If the provider offers neither — Kimi's
-   fork takes no turn count — answer the capability predicates with false and let
-   the UI hide the affordance. A control that silently keeps history the user
-   asked to discard is worse than one that is not there.
+7. Check whether the provider can fork through a selected response. Use a
+   native fork when available or seed a fresh session with the retained
+   history. If neither is possible, return false from
+   `ProviderKind::supports_conversation_fork` so the UI hides this action.
 8. **Do not trust a clean stop reason.** Probe what the provider does when the
    turn cannot run at all: an expired plan, a spent quota, a rejected key. Kimi
    reports `end_turn` with no content and no error, and the real message is only

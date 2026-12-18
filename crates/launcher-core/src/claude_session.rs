@@ -540,7 +540,6 @@ fn provider_session_history_in(
                 provider_resume_at: native_id.map(str::to_owned),
                 started_at: timestamp,
                 completed_at: Some(timestamp),
-                checkpoint: None,
             });
             if let Some(content) = message_text(entry) {
                 let mut message = Message::new_for_turn(MessageRole::User, content, turn_id);
@@ -679,7 +678,7 @@ fn message_id_for_turn_in(
     provider_turn_count: usize,
 ) -> anyhow::Result<String> {
     if provider_turn_count == 0 {
-        bail!("Claude has no native turn at that checkpoint");
+        bail!("Claude has no native turn at that position");
     }
     let entries = read_entries(&find_session_file(projects_directory, session_id)?)?;
     let mut turn_points = Vec::new();
@@ -698,7 +697,7 @@ fn message_id_for_turn_in(
     turn_points
         .get(provider_turn_count - 1)
         .cloned()
-        .ok_or_else(|| anyhow!("Claude's message checkpoint for that turn was not found"))
+        .ok_or_else(|| anyhow!("Claude's message ID for that turn was not found"))
 }
 
 fn is_user_prompt(entry: &Map<String, Value>) -> bool {
@@ -730,7 +729,7 @@ fn fork_session_at_in(
     title: &str,
 ) -> anyhow::Result<ForkedClaudeSession> {
     Uuid::parse_str(session_id).context("Claude returned an invalid session ID")?;
-    Uuid::parse_str(up_to_message_id).context("Claude returned an invalid message checkpoint")?;
+    Uuid::parse_str(up_to_message_id).context("Claude returned an invalid message ID")?;
     let source_path = find_session_file(projects_directory, session_id)?;
     let raw_entries = read_entries(&source_path)?;
     let mut replacements = Vec::new();
@@ -748,11 +747,11 @@ fn fork_session_at_in(
         .iter()
         .position(|entry| entry.get("uuid").and_then(Value::as_str) == Some(up_to_message_id))
         .ok_or_else(|| {
-            anyhow!("Claude message checkpoint {up_to_message_id} is missing from the session")
+            anyhow!("Claude message {up_to_message_id} is missing from the session")
         })?;
     transcript.truncate(cutoff + 1);
     if transcript.is_empty() {
-        bail!("Claude session {session_id} has no messages to rewind");
+        bail!("Claude session {session_id} has no messages to fork");
     }
 
     let message_ids = transcript
@@ -788,7 +787,7 @@ fn fork_session_at_in(
         .copied()
         .collect::<Vec<_>>();
     if writable.is_empty() {
-        bail!("Claude session {session_id} has no messages to rewind");
+        bail!("Claude session {session_id} has no messages to fork");
     }
 
     let forked_session_id = Uuid::new_v4().to_string();
@@ -861,7 +860,7 @@ fn fork_session_at_in(
     output.push(json!({
         "type": "custom-title",
         "sessionId": forked_session_id,
-        "customTitle": if title.trim().is_empty() { "Launcher rewind" } else { title.trim() },
+        "customTitle": if title.trim().is_empty() { "Launcher fork" } else { title.trim() },
         "uuid": Uuid::new_v4().to_string(),
         "timestamp": now,
     }));
@@ -1058,7 +1057,7 @@ mod tests {
     fn forks_through_message_and_remaps_the_parent_chain() {
         let (root, source) = fixture();
         let projects = root.join("projects");
-        let fork = fork_session_at_in(&projects, SESSION, ASSISTANT_TWO, "Rewound task")
+        let fork = fork_session_at_in(&projects, SESSION, ASSISTANT_TWO, "Forked task")
             .expect("fork succeeds");
         let fork_path = source
             .parent()
@@ -1097,7 +1096,7 @@ mod tests {
             entry.get("type").and_then(Value::as_str) == Some("content-replacement")
         }));
         assert!(entries.iter().any(|entry| {
-            entry.get("customTitle").and_then(Value::as_str) == Some("Rewound task")
+            entry.get("customTitle").and_then(Value::as_str) == Some("Forked task")
         }));
         assert!(
             !fs::read_to_string(source)

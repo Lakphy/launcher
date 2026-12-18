@@ -2,7 +2,6 @@ import type {
   AgentSession,
   AgentInvocation,
   BranchSnapshot,
-  Checkpoint,
   CommitSnapshot,
   ComposerDraftChange,
   ComposerDrafts,
@@ -41,12 +40,6 @@ export type TaskState = Extract<ResponsePayload, { type: 'taskState' }>
 export type DaemonDirectory = Extract<WorkspaceResult, { type: 'directory' }>
 export type WorkspaceRepositories = Extract<WorkspaceResult, { type: 'repositories' }>
 
-// A turn checkpoint belongs to the original workspace, even if the review
-// panel was showing a nested checkout immediately before it was opened.
-function diffRepository(source: ReviewDiffSource, repository?: string | null) {
-  return typeof source === 'string' ? repository : null
-}
-
 export const daemonKeys = {
   taskState: (address: string) => ['daemon', address, 'task-state'] as const,
   composerDrafts: (address: string) => ['daemon', address, 'composer-drafts'] as const,
@@ -79,10 +72,6 @@ export const daemonKeys = {
     ['daemon', address, 'workspace', cwd] as const,
   workspaceRepositories: (address: string, cwd: string) =>
     ['daemon', address, 'workspace-repositories', cwd] as const,
-  sessionTurnRefsRoot: (address: string) =>
-    ['daemon', address, 'session-turn-refs'] as const,
-  sessionTurnRefs: (address: string, cwd: string, sessionId: string) =>
-    [...daemonKeys.sessionTurnRefsRoot(address), cwd, sessionId] as const,
   composerSources: (address: string) => ['daemon', address, 'composer-sources'] as const,
   composerFiles: (address: string, cwd: string) =>
     [...daemonKeys.composerSources(address), 'files', cwd] as const,
@@ -108,9 +97,8 @@ export const daemonKeys = {
     source: ReviewDiffSource = 'uncommitted',
     repository?: string | null,
   ) => {
-    const root = diffRepository(source, repository)
     const key = [...daemonKeys.workspaceDiffRoot(address, cwd), JSON.stringify(source)] as const
-    return root == null ? key : [...key, root] as const
+    return repository == null ? key : [...key, repository] as const
   },
 }
 
@@ -504,7 +492,7 @@ export async function persistSession(
   project?: Project,
 ): Promise<AgentSession> {
   // The daemon merges these keyed records in place. Sending only the changed
-  // session keeps streaming checkpoints to one small RPC and cannot reorder
+  // session keeps streaming saves to one small RPC and cannot reorder
   // projects or overwrite another client's catalog.
   const response = expectResponse(
     await client.request({
@@ -610,60 +598,6 @@ export async function inspectWorkspaceRepositories(
   return result
 }
 
-export async function listSessionTurnRefs(
-  client: LauncherClient,
-  cwd: string,
-  sessionId: string,
-): Promise<number[]> {
-  const result = await workspaceRequest(client, {
-    type: 'sessionTurnRefs',
-    cwd,
-    session_id: sessionId,
-  })
-  if (result.type !== 'turnRefs') {
-    throw new Error('The daemon returned an unexpected checkpoint response')
-  }
-  return result.turn_counts
-}
-
-export async function captureTurnStart(
-  client: LauncherClient,
-  cwd: string,
-  sessionId: string,
-  turnCount: number,
-): Promise<boolean | undefined> {
-  const result = await workspaceRequest(client, {
-    type: 'captureTurnStart',
-    cwd,
-    session_id: sessionId,
-    turn_count: turnCount,
-    report_available: true,
-  })
-  if (result.type === 'bool') return result.value
-  // A legacy Ack does not tell us whether a ref was created.
-  if (result.type !== 'ack') {
-    throw new Error('The daemon returned an unexpected checkpoint response')
-  }
-}
-
-export async function captureTurnCheckpoint(
-  client: LauncherClient,
-  cwd: string,
-  sessionId: string,
-  turnCount: number,
-): Promise<Checkpoint> {
-  const result = await workspaceRequest(client, {
-    type: 'captureTurn',
-    cwd,
-    session_id: sessionId,
-    turn_count: turnCount,
-  })
-  if (result.type !== 'checkpoint') {
-    throw new Error('The daemon returned an unexpected checkpoint response')
-  }
-  return result.checkpoint
-}
-
 export async function listComposerFiles(
   client: LauncherClient,
   root: string,
@@ -718,12 +652,11 @@ export async function collectWorkspaceDiff(
   source: ReviewDiffSource = 'uncommitted',
   repository?: string | null,
 ): Promise<ReviewDiffData> {
-  const root = diffRepository(source, repository)
   const result = await workspaceRequest(client, {
     type: 'collectReviewDiff',
     cwd,
     source,
-    ...(root != null ? { repository: root } : {}),
+    ...(repository != null ? { repository } : {}),
   })
   if (result.type !== 'reviewDiff') throw new Error('The daemon returned an unexpected diff response')
   return result.data
@@ -1065,7 +998,6 @@ export function beginTurn(
         provider_resume_at: null,
         started_at: now,
         completed_at: null,
-        checkpoint: null,
       },
     ],
   }
@@ -1089,16 +1021,6 @@ export async function renameSessionRuntime(
   expectResponse(
     await client.request({ type: 'renameSession', title }, sessionId, runtimeId),
     'ack',
-  )
-}
-
-export async function deleteSessionRefs(
-  client: LauncherClient,
-  cwd: string,
-  sessionId: string,
-): Promise<void> {
-  await workspaceRequest(client, { type: 'deleteSessionRefs', cwd, session_id: sessionId }).catch(
-    () => {},
   )
 }
 

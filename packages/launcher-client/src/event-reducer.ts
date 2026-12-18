@@ -219,7 +219,6 @@ function applyEventToDraft(
           provider_resume_at: null,
           started_at: clock.nowSeconds(),
           completed_at: null,
-          checkpoint: null,
         })
         draft.clonedTurns.add(nextIndex)
         session.status = 'working'
@@ -457,7 +456,6 @@ function adoptSubmittedPrompt(
     provider_resume_at: null,
     started_at: now,
     completed_at: null,
-    checkpoint: null,
   })
   draft.clonedTurns.add(turnIdx)
   const msgIdx = session.messages.length

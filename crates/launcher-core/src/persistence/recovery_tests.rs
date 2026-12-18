@@ -723,13 +723,13 @@ fn failed_external_completion_can_be_reviewed_without_restarting_or_repeating_wo
         let op = journal::Operation::new(
             Uuid::new_v4(),
             id,
-            &Command::RewindSessionToMessage {
+            &Command::ForkSessionFromResponse {
                 turn_count,
                 expected_tail_id: None,
             },
         )
         .unwrap();
-        store.begin_external(&op, None).unwrap();
+        store.begin_external(&op).unwrap();
         op
     };
     let failed = start(1);
@@ -1182,82 +1182,6 @@ fn a_failed_queue_removal_does_not_retire_live_entries() {
 }
 
 #[test]
-fn first_turn_rewind_stays_empty_after_reopen_and_stale_v9_save() {
-    let tmp = Scratch::new();
-    let mut state = tmp.state();
-    let stale = state.sessions[0].clone();
-    let id = stale.id;
-    let command = Command::RewindSessionToMessage {
-        turn_count: 1,
-        expected_tail_id: stale.turns.last().map(|t| t.id),
-    };
-    let op = journal::Operation::new(Uuid::new_v4(), id, &command).unwrap();
-    {
-        let store = tmp.store();
-        store.save(&mut state).unwrap();
-        let mut empty = stale.clone();
-        empty.truncate_after_turn(0);
-        empty.provider_cursor = None;
-        assert!(!empty.has_started());
-        let projects = state.projects.clone();
-        store
-            .begin_external(&op, Some("refs/launcher/test-safety"))
-            .unwrap();
-        let repeated = journal::Operation::new(Uuid::new_v4(), id, &command).unwrap();
-        assert!(store.begin_external(&repeated, None).is_err());
-        store
-            .update_with_change(
-                &mut state,
-                projects,
-                vec![empty],
-                None,
-                Some(&journal::Change {
-                    session_id: id,
-                    expected: None,
-                    payload: "null",
-                    kind: "rewind",
-                    operation: Some(&op),
-                    terminal: false,
-                }),
-            )
-            .unwrap();
-        assert!(store.session_head(id).unwrap().daemon);
-        store.save(&mut state).unwrap();
-    }
-    with_clients(&tmp, |a, b| {
-        let response = a
-            .request(
-                Uuid::nil(),
-                Uuid::nil(),
-                Command::SaveTaskState {
-                    projects: vec![],
-                    live_session_ids: vec![id],
-                    sessions: vec![stale.clone()],
-                    compact_ack: None,
-                },
-            )
-            .unwrap();
-        assert!(
-            matches!(response,ResponsePayload::TaskStateSaved{sessions} if sessions.len()==1 && sessions[0].messages.is_empty())
-        );
-        let fresh = b
-            .request(id, Uuid::nil(), Command::HydrateSession { session_id: id })
-            .unwrap();
-        assert!(
-            matches!(fresh,ResponsePayload::Session{session:Some(s)} if s.turns.is_empty()&&s.messages.is_empty())
-        );
-    });
-    let store = tmp.store();
-    let mut state = store.load().unwrap();
-    assert_eq!(state.sessions.len(), 1);
-    store.hydrate(&mut state.sessions[0]).unwrap();
-    assert!(state.sessions[0].messages.is_empty());
-    assert!(
-        matches!(store.replay_operation(&op).unwrap(), Some(ResponsePayload::SessionRewound{session,..}) if session.messages.is_empty())
-    );
-}
-
-#[test]
 fn deleting_a_fork_retires_its_response_without_repeating_the_provider_call() {
     let tmp = Scratch::new();
     let mut state = tmp.state();
@@ -1279,7 +1203,9 @@ fn deleting_a_fork_retires_its_response_without_repeating_the_provider_call() {
         expected_tail_id: None,
     };
     let op = journal::Operation::new(Uuid::new_v4(), source.id, &command).unwrap();
-    store.begin_external(&op, None).unwrap();
+    store.begin_external(&op).unwrap();
+    let repeated = journal::Operation::new(Uuid::new_v4(), source.id, &command).unwrap();
+    assert!(store.begin_external(&repeated).is_err());
     let projects = state.projects.clone();
     store
         .update_with_change(
@@ -1290,7 +1216,7 @@ fn deleting_a_fork_retires_its_response_without_repeating_the_provider_call() {
             Some(&journal::Change {
                 session_id: id,
                 expected: None,
-                payload: r#""checkpoint warning""#,
+                payload: "{}",
                 kind: "fork",
                 operation: Some(&op),
                 terminal: false,
@@ -1299,7 +1225,7 @@ fn deleting_a_fork_retires_its_response_without_repeating_the_provider_call() {
         .unwrap();
     assert!(store.session_head(id).unwrap().daemon);
     assert!(
-        matches!(store.replay_operation(&op).unwrap(),Some(ResponsePayload::SessionForked{session,checkpoint_warning:Some(warning)}) if session.id==id && warning=="checkpoint warning")
+        matches!(store.replay_operation(&op).unwrap(),Some(ResponsePayload::SessionForked{session}) if session.id==id)
     );
     store
         .update_sessions(&mut state, projects, vec![], Some(id))

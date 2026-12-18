@@ -150,18 +150,9 @@ struct QueueObservations {
     sessions: HashMap<Uuid, ObservedQueue>,
     ids: usize,
     files: HashMap<std::path::PathBuf, String>,
-    checkpoints: HashMap<(Uuid, Uuid), CheckpointRead>,
 }
 
 type ObservedQueue = (Vec<Uuid>, Option<crate::daemon::QueueVersion>);
-
-// A completed turn may be readable before Git has produced its checkpoint.
-// Coalesce concurrent reads, even when publication races response encoding.
-#[derive(Default)]
-struct CheckpointRead {
-    encoding: usize,
-    refresh: Option<Utf8Bytes>,
-}
 
 /// Retire a failed generation, including when a worker unwinds. Errors
 /// before the switch must never retire the previous generation.
@@ -179,14 +170,6 @@ impl Drop for RuntimeStart {
             sink.hub.end_runtime(sink.session_id, Some(sink.runtime_id));
         }
     }
-}
-
-fn missing_checkpoint(session: &AgentSession) -> Option<(Uuid, Uuid)> {
-    session
-        .turns
-        .last()
-        .filter(|t| t.status != crate::model::TurnStatus::Running && t.checkpoint.is_none())
-        .map(|t| (session.id, t.id))
 }
 
 impl QueueObservations {
@@ -217,51 +200,6 @@ impl EventSink {
         self.hub
             .begin_runtime(self.session_id, self.runtime_id, self.subscriber_id);
         RuntimeStart(Some(self.clone()))
-    }
-
-    pub(crate) fn reading_checkpoint(&self, session: &AgentSession) {
-        if let Some(key) = missing_checkpoint(session)
-            && let Some(window) = self.observed.upgrade()
-        {
-            let mut window = window.lock();
-            // Older imported sessions may never receive a checkpoint.
-            if window.checkpoints.len() >= 4096 && !window.checkpoints.contains_key(&key) {
-                window.checkpoints.retain(|_, read| read.encoding != 0);
-            }
-            window.checkpoints.entry(key).or_default().encoding += 1;
-        }
-    }
-
-    pub(crate) fn checkpoint_published(&self, session: Uuid, turn: Uuid) {
-        let mut state = self.hub.state.lock();
-        let revision = state.task_state_revision.saturating_add(1);
-        let key = (session, turn);
-        let mut changed = false;
-        for outgoing in state.subscribers.values() {
-            let mut window = outgoing.observed.lock();
-            let Some(read) = window.checkpoints.get_mut(&key) else {
-                continue;
-            };
-            // This is not a replay gap. A forced resync can discard approval
-            // requests from a queued turn that starts just after publication.
-            changed = true;
-            let message = ServerMessage::TaskStateChanged {
-                revision,
-                session_ids: vec![session],
-            };
-            let text = serde_json::to_string(&message)
-                .expect("checkpoint refresh")
-                .into();
-            if read.encoding == 0 {
-                window.checkpoints.remove(&key);
-                outgoing.enqueue(text);
-            } else {
-                read.refresh = Some(text);
-            }
-        }
-        if changed {
-            state.task_state_revision = revision;
-        }
     }
 
     pub(crate) fn update_progress(
@@ -1323,7 +1261,6 @@ fn handle_connection(
                 "conditionalDrafts".into(),
                 "workspaceReceipts".into(),
                 "versionedFiles".into(),
-                "readCheckpoint".into(),
                 "pagedResume".into(),
                 "sessionHeads".into(),
                 "resyncRequired".into(),
@@ -1449,12 +1386,38 @@ fn handle_connection(
                 Ok(ClientMessage::Hello { .. } | ClientMessage::ResumePage { .. }) => {}
                 Err(error) => {
                     launcher_diagnostics::Event::new("connection.invalid_message").emit();
-                    eprintln!("launcher-daemon ignored invalid message: {error}");
+                    if let Some(request_id) = unsupported_request_id(&text) {
+                        enqueue_response(
+                            &outgoing,
+                            request_id,
+                            ResponseOutcome::Error {
+                                error: RpcError {
+                                    message: "Unsupported request. Check the client and daemon versions.".into(),
+                                },
+                            },
+                        );
+                    } else {
+                        eprintln!("launcher-daemon ignored invalid message: {error}");
+                    }
                 }
             },
         }
     }
     Ok(())
+}
+
+// Older clients may still send retired commands before each prompt. Fail
+// those requests promptly without dispatching them or decoding their payload.
+fn unsupported_request_id(text: &str) -> Option<Uuid> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Envelope<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        request_id: Uuid,
+    }
+    let envelope: Envelope<'_> = serde_json::from_str(text).ok()?;
+    (envelope.kind == "request" && !envelope.request_id.is_nil()).then_some(envelope.request_id)
 }
 
 pub(crate) fn validate_handshake(
@@ -1541,10 +1504,8 @@ fn command_targets_runtime(command: &Command) -> bool {
             | Command::RunComputerTool { .. }
             | Command::RejectComputerTool { .. }
             | Command::ApplyOptions { .. }
-            | Command::Rollback { .. }
             | Command::Fork { .. }
             | Command::ForkSessionFromResponse { .. }
-            | Command::RewindSessionToMessage { .. }
             | Command::CloseSession
             | Command::RemoveSession
     ) || terminal_command(command)
@@ -1594,9 +1555,7 @@ fn durable_operation(command: &Command) -> bool {
             | Command::Cancel
             | Command::Respond { .. }
             | Command::RespondUserInput { .. }
-            | Command::Rollback { .. }
             | Command::Fork { .. }
-            | Command::RewindSessionToMessage { .. }
             | Command::ForkSessionFromResponse { .. }
     )
 }
@@ -1626,7 +1585,7 @@ fn process_request(
     // the addressed generation unless the operation invalidates the session.
     let closes_runtime = match request.command {
         Command::CloseSession => Some(Some(runtime_id)),
-        Command::RemoveSession | Command::RewindSessionToMessage { .. } => Some(None),
+        Command::RemoveSession => Some(None),
         _ => None,
     };
     let updates_settings = matches!(&request.command, Command::UpdateSettings { .. });
@@ -1806,13 +1765,7 @@ fn process_request(
             (
                 TaskCatalogAction::Changed,
                 ResponseOutcome::Ok {
-                    payload: ResponsePayload::SessionForked { session, .. },
-                },
-            )
-            | (
-                TaskCatalogAction::Changed,
-                ResponseOutcome::Ok {
-                    payload: ResponsePayload::SessionRewound { session, .. },
+                    payload: ResponsePayload::SessionForked { session },
                 },
             ) => hub.task_session_upserted(source_subscriber_id, session),
             (TaskCatalogAction::Changed, ResponseOutcome::Ok { .. }) => {
@@ -1897,15 +1850,6 @@ impl QueuedFrame {
 }
 
 fn enqueue_response(outgoing: &Outbox, request_id: Uuid, outcome: ResponseOutcome) {
-    let snapshot = match &outcome {
-        ResponseOutcome::Ok {
-            payload:
-                ResponsePayload::Session {
-                    session: Some(session),
-                },
-        } => missing_checkpoint(session),
-        _ => None,
-    };
     let message = ServerMessage::Response {
         request_id,
         outcome,
@@ -1927,20 +1871,6 @@ fn enqueue_response(outgoing: &Outbox, request_id: Uuid, outcome: ResponseOutcom
             outgoing.messages.close();
         }
     }
-    if let Some(key) = snapshot {
-        let mut window = outgoing.observed.lock();
-        if let Some(read) = window.checkpoints.get_mut(&key)
-            && read.encoding != 0
-        {
-            read.encoding -= 1;
-            if read.encoding == 0
-                && let Some(text) = read.refresh.take()
-            {
-                window.checkpoints.remove(&key);
-                outgoing.enqueue(text);
-            }
-        }
-    }
 }
 
 fn task_catalog_action(command: &Command) -> TaskCatalogAction {
@@ -1954,9 +1884,9 @@ fn task_catalog_action(command: &Command) -> TaskCatalogAction {
             projects: projects.clone(),
             compact_ack: *compact_ack == Some(true),
         },
-        Command::RemoveSession
-        | Command::ForkSessionFromResponse { .. }
-        | Command::RewindSessionToMessage { .. } => TaskCatalogAction::Changed,
+        Command::RemoveSession | Command::ForkSessionFromResponse { .. } => {
+            TaskCatalogAction::Changed
+        }
         _ => TaskCatalogAction::None,
     }
 }
@@ -2039,47 +1969,6 @@ mod tests {
     fn test_outbox() -> (Outbox, TestMessages) {
         let (tx, rx) = Outbox::bounded(128);
         (tx, TestMessages(rx))
-    }
-
-    #[test]
-    fn checkpoint_refresh_follows_all_incomplete_snapshots_and_only_reaches_the_reader() {
-        let hub = Arc::new(Hub::default());
-        let (other, unrelated) = test_outbox();
-        hub.subscribe(&[], other);
-        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
-        let turn = session.begin_turn("offline");
-        session.finish_active_turn(crate::model::TurnStatus::Completed);
-        for modern in [false, true] {
-            let (mut outgoing, rx) = test_outbox();
-            outgoing.resumable = modern;
-            hub.subscribe(&[], outgoing.clone());
-            let mut reader = hub.event_sink(session.id, Uuid::nil());
-            reader.observed = Arc::downgrade(&outgoing.observed);
-            reader.reading_checkpoint(&session);
-            reader.reading_checkpoint(&session);
-            reader.checkpoint_published(session.id, turn);
-            for _ in 0..2 {
-                enqueue_response(
-                    &outgoing,
-                    Uuid::new_v4(),
-                    ResponseOutcome::Ok {
-                        payload: ResponsePayload::Session {
-                            session: Some(session.clone()),
-                        },
-                    },
-                );
-                assert!(matches!(
-                    decode(rx.0.try_recv().unwrap()),
-                    ServerMessage::Response { .. }
-                ));
-            }
-            assert!(matches!(decode(rx.0.try_recv().unwrap()),
-                ServerMessage::TaskStateChanged { session_ids, .. } if session_ids == [session.id]
-            ));
-            reader.checkpoint_published(session.id, turn);
-            assert!(rx.0.is_empty());
-            assert!(unrelated.0.is_empty());
-        }
     }
 
     #[test]
@@ -2493,11 +2382,11 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, session_id);
 
-        // Streaming checkpoints update transcript detail and `updated_at`,
+        // Streaming saves update transcript detail and `updated_at`,
         // but do not change anything rendered in another client's task
         // catalog. They must not trigger a list reload for every stream save.
-        let mut checkpoint = sessions[0].clone();
-        checkpoint.updated_at = checkpoint.updated_at.saturating_add(1);
+        let mut updated = sessions[0].clone();
+        updated.updated_at = updated.updated_at.saturating_add(1);
         let receipt = source
             .request(
                 Uuid::nil(),
@@ -2506,7 +2395,7 @@ mod tests {
                     compact_ack: Some(true),
                     projects: Vec::new(),
                     live_session_ids: vec![session_id],
-                    sessions: vec![checkpoint],
+                    sessions: vec![updated],
                 },
             )
             .unwrap();
@@ -3057,7 +2946,6 @@ mod tests {
                 "conditionalDrafts",
                 "workspaceReceipts",
                 "versionedFiles",
-                "readCheckpoint",
                 "pagedResume",
                 "sessionHeads",
                 "resyncRequired",
@@ -4080,6 +3968,23 @@ mod tests {
             String::from_utf8_lossy(&output)
         );
         output
+    }
+
+    #[test]
+    fn retired_commands_can_be_rejected_without_timing_out_an_older_client() {
+        let id = Uuid::new_v4();
+        let mut frame = json!({
+            "type": "request", "requestId": id,
+            "sessionId": Uuid::new_v4(), "runtimeId": Uuid::nil(),
+            "command": {"type": "workspace", "operation": {
+                "type": "captureTurnStart", "cwd": "/tmp",
+                "session_id": Uuid::new_v4(), "turn_count": 1
+            }}
+        });
+        assert!(serde_json::from_value::<ClientMessage>(frame.clone()).is_err());
+        assert_eq!(unsupported_request_id(&frame.to_string()), Some(id));
+        frame["requestId"] = json!(Uuid::nil());
+        assert_eq!(unsupported_request_id(&frame.to_string()), None);
     }
 
     #[test]

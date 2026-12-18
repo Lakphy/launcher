@@ -3,10 +3,8 @@ import type {
   ActivityFileChange,
   ActivityItem,
   AgentSession,
-  Checkpoint,
   Message,
   MessageAttachment,
-  ReviewDiffSource,
 } from '@launcher/client'
 import { activitiesForBlock } from '@launcher/client/event-reducer'
 import {
@@ -22,7 +20,6 @@ import {
   formatWorkingElapsed,
   reasoningTitle,
   turnAnswerStart,
-  userMessageRewindTurnCount,
 } from '@launcher/client/transcript-presentation'
 import { supportsConversationFork } from '@launcher/client/usage'
 import {
@@ -32,7 +29,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent,
 } from 'react'
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso'
 import { useCopyFeedback } from '@/hooks/use-copy-feedback'
@@ -52,11 +48,9 @@ import { ImagePreview } from './image-preview'
 import { FileTypeIcon, LauncherIcon, type LauncherIconName } from './launcher-icon'
 import { MarkdownView, TranscriptLinkContext } from './markdown-view'
 import {
-  Button,
   ContextMenuSurface,
   IconButton,
   PulseDot,
-  TextArea,
   TextField,
   WorkingWaveDots,
   type ActionMenuSection,
@@ -161,23 +155,6 @@ const styles = stylex.create({
     paddingInline: 14,
     maxHeight: 400,
     overflowY: 'auto',
-  },
-  editBubble: {
-    width: 'min(540px, 100%)',
-    borderRadius: radii.lg,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.inputBorderFocus,
-    backgroundColor: colors.composer,
-    padding: 10,
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 8,
-  },
-  editActions: {
-    display: 'flex',
-    justifyContent: 'flex-end',
-    gap: 6,
   },
   assistantCol: {
     display: 'flex',
@@ -437,98 +414,6 @@ const styles = stylex.create({
     fontFamily: fonts.mono,
     fontSize: fonts.caption,
   },
-  changedCard: {
-    borderRadius: radii.lg,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.border,
-    backgroundColor: colors.surface,
-    overflow: 'hidden',
-  },
-  changedHead: {
-    minHeight: 56,
-    paddingInline: 14,
-    paddingBlock: 10,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-  },
-  changedHeadLeft: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 10,
-    minWidth: 0,
-  },
-  changedIconBox: {
-    width: 32,
-    height: 32,
-    borderRadius: radii.sm,
-    backgroundColor: colors.overlay,
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    color: colors.textSecondary,
-    flexShrink: 0,
-  },
-  changedTitle: {
-    fontSize: fonts.body,
-    lineHeight: fonts.bodyLine,
-    fontWeight: 600,
-    color: colors.text,
-  },
-  changedFileRow: {
-    height: 34,
-    paddingInline: 14,
-    borderTopWidth: 1,
-    borderTopStyle: 'solid',
-    borderTopColor: colors.border,
-    display: 'flex',
-    alignItems: 'center',
-    gap: 8,
-    width: '100%',
-    backgroundColor: {
-      default: 'transparent',
-      ':hover': colors.overlay,
-    },
-    cursor: 'pointer',
-    textAlign: 'left',
-    transitionProperty: 'background-color',
-    transitionDuration: '120ms',
-  },
-  changedFilePath: {
-    flex: 1,
-    minWidth: 0,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    fontFamily: fonts.mono,
-    fontSize: fonts.subhead,
-    color: colors.textSecondary,
-  },
-  changedToggle: {
-    height: 36,
-    width: '100%',
-    borderTopWidth: 1,
-    borderTopStyle: 'solid',
-    borderTopColor: colors.border,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 4,
-    fontSize: fonts.subhead,
-    color: {
-      default: colors.textTertiary,
-      ':hover': colors.text,
-    },
-    backgroundColor: {
-      default: 'transparent',
-      ':hover': colors.overlay,
-    },
-    cursor: 'pointer',
-    transitionProperty: 'background-color, color',
-    transitionDuration: '120ms',
-  },
   workingRow: {
     height: 22,
     display: 'flex',
@@ -683,8 +568,7 @@ type TranscriptItem =
       kind: 'message'
       key: string
       message: Message
-      turnCount: number | null
-      isFinalResponse: boolean
+      forkTurnCount: number | null
       footer: { content: string; timestamp: number } | null
     }
   | {
@@ -699,13 +583,6 @@ type TranscriptItem =
       durationSeconds: number
       interrupted: boolean
       expanded: boolean
-    }
-  | {
-      kind: 'changedFiles'
-      key: string
-      checkpoint: Checkpoint
-      turnId: string
-      turnCount: number
     }
 
 interface NavTurn {
@@ -733,7 +610,6 @@ function buildTranscriptItems(
   const turnById = new Map(session.turns.map((turn) => [turn.id, turn]))
   const responseFooters = assistantResponseFooters(session)
   const lastAssistantByTurn = new Map<string, string>()
-  const lastMessageIdxByTurn = new Map<string, number>()
 
   // Compute Desktop's `turnAnswerStart` boundary for each settled turn so
   // interim assistant messages preceding later tool calls fold together with
@@ -749,7 +625,6 @@ function buildTranscriptItems(
     }
     const msg = session.messages[i]
     if (msg?.turn_id) {
-      lastMessageIdxByTurn.set(msg.turn_id, i)
       if (msg.role === 'assistant') {
         lastAssistantByTurn.set(msg.turn_id, msg.id)
         const list = turnRows.get(msg.turn_id) ?? []
@@ -775,22 +650,6 @@ function buildTranscriptItems(
   }
 
   const foldedTurnsEmitted = new Set<string>()
-  const changedFilesEmitted = new Set<string>()
-
-  const emitChangedFiles = (turnId: string | null) => {
-    if (!turnId || changedFilesEmitted.has(turnId)) return
-    const turn = turnById.get(turnId)
-    if (turn?.checkpoint?.status === 'ready' && turn.checkpoint.files.length > 0) {
-      changedFilesEmitted.add(turnId)
-      items.push({
-        kind: 'changedFiles',
-        key: `changed:${turn.id}`,
-        checkpoint: turn.checkpoint,
-        turnId: turn.id,
-        turnCount: turn.turn_count,
-      })
-    }
-  }
 
   const emitBlocksAt = (afterIndex: number) => {
     const groups = blocksByAfter.get(afterIndex)
@@ -834,13 +693,14 @@ function buildTranscriptItems(
     })
   }
 
+  const canFork =
+    supportsConversationFork(session.provider) &&
+    (session.status === 'idle' || session.status === 'failed') &&
+    session.provider_cursor?.provider === session.provider
+
   emitBlocksAt(0)
   session.messages.forEach((msg, idx) => {
     const turn = msg.turn_id ? turnById.get(msg.turn_id) : undefined
-    const isFinalResponse =
-      msg.role === 'assistant' &&
-      (!msg.turn_id || lastAssistantByTurn.get(msg.turn_id) === msg.id)
-
     if (foldedInterimMessageIndexes.has(idx) && turn) {
       if (!foldedTurnsEmitted.has(turn.id)) {
         foldedTurnsEmitted.add(turn.id)
@@ -863,23 +723,12 @@ function buildTranscriptItems(
       kind: 'message',
       key: `msg:${msg.id}`,
       message: msg,
-      turnCount: turn?.turn_count ?? null,
-      isFinalResponse,
+      forkTurnCount: canFork && turn?.provider_turn_started && msg.role === 'assistant' &&
+        lastAssistantByTurn.get(turn.id) === msg.id ? turn.turn_count : null,
       footer,
     })
 
     emitBlocksAt(idx + 1)
-
-    // Place ChangedFilesCard AFTER the final assistant response (or at the end of a tool-only turn).
-    if (isFinalResponse && turn) {
-      emitChangedFiles(turn.id)
-    } else if (
-      turn &&
-      !lastAssistantByTurn.has(turn.id) &&
-      lastMessageIdxByTurn.get(turn.id) === idx
-    ) {
-      emitChangedFiles(turn.id)
-    }
   })
 
   return items
@@ -911,32 +760,26 @@ function transcriptNavigationTurns(items: readonly TranscriptItem[]): NavTurn[] 
 export interface TranscriptProps {
   session: AgentSession
   cwd: string | null
-  turnRefs: number[]
   backgroundWork: BackgroundWorkItem[]
   findOpen: boolean
   onCloseFind: () => void
   onOpenLink: (target: TranscriptLinkRoute) => void
-  onOpenDiff: (source: ReviewDiffSource) => void
   onOpenFile: (path: string) => void
   onOpenBackgroundWork: (item: BackgroundWorkItem) => void
   onCopyToComposer: (text: string) => void
-  onRewindMessage: (turnCount: number, prompt: string, attachments?: MessageAttachment[]) => Promise<void>
   onForkFromResponse: (turnCount: number) => Promise<void>
 }
 
 export const Transcript = memo(function Transcript({
   session,
   cwd,
-  turnRefs,
   backgroundWork,
   findOpen,
   onCloseFind,
   onOpenLink,
-  onOpenDiff,
   onOpenFile,
   onOpenBackgroundWork,
   onCopyToComposer,
-  onRewindMessage,
   onForkFromResponse,
 }: TranscriptProps) {
   const { t } = useI18n()
@@ -944,7 +787,6 @@ export const Transcript = memo(function Transcript({
   const findInputRef = useRef<HTMLInputElement>(null)
   const [expandedFolds, setExpandedFolds] = useState<Set<string>>(() => new Set())
   const [atBottom, setAtBottom] = useState(true)
-  const [editingTurn, setEditingTurn] = useState<{ turnCount: number; text: string; attachments: MessageAttachment[] } | null>(null)
   const [previewImage, setPreviewImage] = useState<{ src: string; alt: string } | null>(null)
   const [findQuery, setFindQuery] = useState('')
   const [activeMatchIdx, setActiveMatchIdx] = useState(0)
@@ -1035,7 +877,6 @@ export const Transcript = memo(function Transcript({
     })
   }, [])
 
-  const turnRefSet = useMemo(() => new Set(turnRefs), [turnRefs])
   const lastTurn = session.turns.at(-1)
   const workingElapsed =
     isWorking && lastTurn ? Math.max(0, nowSeconds - lastTurn.started_at) : 0
@@ -1149,18 +990,9 @@ export const Transcript = memo(function Transcript({
                 >
                   <TranscriptRow
                     item={item}
-                    session={session}
-                    turnRefSet={turnRefSet}
+                    sessionId={session.id}
                     backgroundWork={backgroundWork}
-                    editingTurn={editingTurn}
-                    onStartEdit={setEditingTurn}
-                    onCancelEdit={() => setEditingTurn(null)}
-                    onSubmitEdit={async (turnCount, text, attachments) => {
-                      setEditingTurn(null)
-                      await onRewindMessage(turnCount, text, attachments)
-                    }}
                     onToggleFold={toggleFold}
-                    onOpenDiff={onOpenDiff}
                     onOpenFile={onOpenFile}
                     onOpenBackgroundWork={onOpenBackgroundWork}
                     onPreviewImage={(src, alt) => setPreviewImage({ src, alt })}
@@ -1248,15 +1080,9 @@ export const Transcript = memo(function Transcript({
 
 const TranscriptRow = memo(function TranscriptRow({
   item,
-  session,
-  turnRefSet,
+  sessionId,
   backgroundWork,
-  editingTurn,
-  onStartEdit,
-  onCancelEdit,
-  onSubmitEdit,
   onToggleFold,
-  onOpenDiff,
   onOpenFile,
   onOpenBackgroundWork,
   onPreviewImage,
@@ -1264,15 +1090,9 @@ const TranscriptRow = memo(function TranscriptRow({
   onForkFromResponse,
 }: {
   item: TranscriptItem
-  session: AgentSession
-  turnRefSet: Set<number>
+  sessionId: string
   backgroundWork: BackgroundWorkItem[]
-  editingTurn: { turnCount: number; text: string; attachments: MessageAttachment[] } | null
-  onStartEdit: (edit: { turnCount: number; text: string; attachments: MessageAttachment[] }) => void
-  onCancelEdit: () => void
-  onSubmitEdit: (turnCount: number, text: string, attachments: MessageAttachment[]) => Promise<void>
   onToggleFold: (turnId: string) => void
-  onOpenDiff: (source: ReviewDiffSource) => void
   onOpenFile: (path: string) => void
   onOpenBackgroundWork: (item: BackgroundWorkItem) => void
   onPreviewImage: (src: string, alt: string) => void
@@ -1302,19 +1122,6 @@ const TranscriptRow = memo(function TranscriptRow({
     )
   }
 
-  if (item.kind === 'changedFiles') {
-    return (
-      <ChangedFilesCard
-        checkpoint={item.checkpoint}
-        sessionId={session.id}
-        turnId={item.turnId}
-        turnCount={item.turnCount}
-        onOpenDiff={onOpenDiff}
-        onOpenFile={onOpenFile}
-      />
-    )
-  }
-
   if (item.kind === 'activities') {
     return (
       <ActivityGroup
@@ -1327,72 +1134,32 @@ const TranscriptRow = memo(function TranscriptRow({
     )
   }
 
-  if (item.kind === 'message') {
-    const rewindTurn = userMessageRewindTurnCount(session, item.message, turnRefSet)
-    const turn = item.message.turn_id
-      ? session.turns.find((candidate) => candidate.id === item.message.turn_id)
-      : undefined
-    const canFork =
-      item.message.role === 'assistant' &&
-      item.isFinalResponse &&
-      item.turnCount !== null &&
-      turn?.provider_turn_started === true &&
-      supportsConversationFork(session.provider) &&
-      (session.status === 'idle' || session.status === 'failed') &&
-      session.provider_cursor?.provider === session.provider
-    return (
-      <MessageRow
-        message={item.message}
-        sessionId={session.id}
-        turnCount={item.turnCount}
-        footer={item.footer ?? null}
-        canRewind={rewindTurn !== null}
-        canFork={canFork}
-        editing={
-          editingTurn !== null &&
-          item.message.role === 'user' &&
-          item.turnCount === editingTurn.turnCount
-            ? editingTurn
-            : null
-        }
-        onStartEdit={onStartEdit}
-        onCancelEdit={onCancelEdit}
-        onSubmitEdit={onSubmitEdit}
-        onPreviewImage={onPreviewImage}
-        onCopyToComposer={onCopyToComposer}
-        onForkFromResponse={onForkFromResponse}
-      />
-    )
-  }
-
-  return null
+  return (
+    <MessageRow
+      message={item.message}
+      sessionId={sessionId}
+      forkTurnCount={item.forkTurnCount}
+      footer={item.footer}
+      onPreviewImage={onPreviewImage}
+      onCopyToComposer={onCopyToComposer}
+      onForkFromResponse={onForkFromResponse}
+    />
+  )
 })
 
 const MessageRow = memo(function MessageRow({
   message,
   sessionId,
-  turnCount,
+  forkTurnCount,
   footer,
-  canRewind,
-  canFork,
-  editing,
-  onStartEdit,
-  onCancelEdit,
-  onSubmitEdit,
   onPreviewImage,
   onCopyToComposer,
   onForkFromResponse,
 }: {
   message: Message
   sessionId: string
-  turnCount: number | null
+  forkTurnCount: number | null
   footer: { content: string; timestamp: number } | null
-  canRewind: boolean
-  canFork: boolean
-  editing: { turnCount: number; text: string; attachments: MessageAttachment[] } | null
-  onStartEdit: (edit: { turnCount: number; text: string; attachments: MessageAttachment[] }) => void
-  onCancelEdit: () => void
-  onSubmitEdit: (turnCount: number, text: string, attachments: MessageAttachment[]) => Promise<void>
   onPreviewImage: (src: string, alt: string) => void
   onCopyToComposer: (text: string) => void
   onForkFromResponse: (turnCount: number) => Promise<void>
@@ -1400,15 +1167,7 @@ const MessageRow = memo(function MessageRow({
   const { t, locale } = useI18n()
   const { copied, copyText } = useCopyFeedback()
   const [hovered, setHovered] = useState(false)
-  const [draftState, setDraftState] = useState<{ turnCount: number; text: string } | null>(null)
-  const draft = editing
-    ? draftState?.turnCount === editing.turnCount
-      ? draftState.text
-      : editing.text
-    : ''
-  const setDraft = (next: string) => {
-    if (editing) setDraftState({ turnCount: editing.turnCount, text: next })
-  }
+  const [renderNow] = useState(() => new Date())
   const text = message.display_content ?? message.content
 
   if (message.role === 'system') {
@@ -1419,7 +1178,6 @@ const MessageRow = memo(function MessageRow({
     )
   }
 
-  const [renderNow] = useState(() => new Date())
   const timeStr = formatMessageTime(
     footer?.timestamp ?? message.created_at,
     renderNow,
@@ -1447,7 +1205,7 @@ const MessageRow = memo(function MessageRow({
               },
             ]
           : []),
-        ...(message.role === 'user' && !canRewind
+        ...(message.role === 'user'
           ? [
               {
                 id: 'copy-composer',
@@ -1457,28 +1215,13 @@ const MessageRow = memo(function MessageRow({
               },
             ]
           : []),
-        ...(message.role === 'user' && turnCount !== null && canRewind
-          ? [
-              {
-                id: 'rewind',
-                label: t('transcript.rewind_here'),
-                icon: 'rewind' as LauncherIconName,
-                onSelect: () =>
-                  onStartEdit({
-                    turnCount,
-                    text,
-                    attachments: message.attachments ?? [],
-                  }),
-              },
-            ]
-          : []),
-        ...(canFork && turnCount !== null
+        ...(forkTurnCount !== null
           ? [
               {
                 id: 'fork',
                 label: t('transcript.fork_task'),
                 icon: 'fork' as LauncherIconName,
-                onSelect: () => void onForkFromResponse(turnCount),
+                onSelect: () => void onForkFromResponse(forkTurnCount),
               },
             ]
           : []),
@@ -1487,45 +1230,6 @@ const MessageRow = memo(function MessageRow({
   ]
 
   if (message.role === 'user') {
-    if (editing) {
-      const canSendEdit = Boolean(draft.trim() || editing.attachments.length > 0)
-      const handleEditKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-          e.preventDefault()
-          if (canSendEdit) void onSubmitEdit(editing.turnCount, draft, editing.attachments)
-        } else if (e.key === 'Escape') {
-          e.preventDefault()
-          onCancelEdit()
-        }
-      }
-      return (
-        <div {...stylex.props(styles.userCol)}>
-          <div {...stylex.props(styles.editBubble)}>
-            <TextArea
-              rows={3}
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={handleEditKey}
-              autoFocus
-            />
-            <div {...stylex.props(styles.editActions)}>
-              <Button variant="ghost" size="sm" onClick={onCancelEdit}>
-                {t('actions.cancel')}
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={!canSendEdit}
-                onClick={() => void onSubmitEdit(editing.turnCount, draft, editing.attachments)}
-              >
-                {t('actions.send')}
-              </Button>
-            </div>
-          </div>
-        </div>
-      )
-    }
-
     return (
       <ContextMenuSurface sections={contextSections}>
         <div
@@ -1560,20 +1264,6 @@ const MessageRow = memo(function MessageRow({
               aria-label={t('actions.copy')}
               onClick={() => void copyText(text)}
             />
-            {turnCount !== null && canRewind ? (
-              <IconButton
-                icon="rewind"
-                size="sm"
-                aria-label={t('transcript.rewind_here')}
-                onClick={() =>
-                  onStartEdit({
-                    turnCount,
-                    text,
-                    attachments: message.attachments ?? [],
-                  })
-                }
-              />
-            ) : null}
           </div>
         </div>
       </ContextMenuSurface>
@@ -1596,12 +1286,12 @@ const MessageRow = memo(function MessageRow({
               aria-label={t('actions.copy')}
               onClick={() => void copyText(copyValue)}
             />
-            {canFork && turnCount !== null ? (
+            {forkTurnCount !== null ? (
               <IconButton
                 icon="fork"
                 size="sm"
                 aria-label={t('transcript.fork_task')}
-                onClick={() => void onForkFromResponse(turnCount)}
+                onClick={() => void onForkFromResponse(forkTurnCount)}
               />
             ) : null}
             <span {...stylex.props(styles.timestamp)}>{timeStr}</span>
@@ -1966,112 +1656,6 @@ function InlineFileDiff({
             )
           })}
         </div>
-      ) : null}
-    </div>
-  )
-}
-
-function ChangedFilesCard({
-  checkpoint,
-  sessionId,
-  turnId,
-  turnCount,
-  onOpenDiff,
-  onOpenFile,
-}: {
-  checkpoint: Checkpoint
-  sessionId: string
-  turnId: string
-  turnCount: number
-  onOpenDiff: (source: ReviewDiffSource) => void
-  onOpenFile: (path: string) => void
-}) {
-  const { t } = useI18n()
-  const [expanded, setExpanded] = useState(false)
-  const rawFiles = checkpoint.files
-  const files = rawFiles ?? []
-  const visible = expanded ? files.slice(0, 12) : files.slice(0, 3)
-  const totals = useMemo(() => {
-    let added = 0
-    let removed = 0
-    for (const f of rawFiles ?? []) {
-      added += f.additions
-      removed += f.deletions
-    }
-    return { added, removed }
-  }, [rawFiles])
-
-  if (files.length === 0) return null
-
-  return (
-    <div {...stylex.props(styles.changedCard)}>
-      <div {...stylex.props(styles.changedHead)}>
-        <div {...stylex.props(styles.changedHeadLeft)}>
-          <span {...stylex.props(styles.changedIconBox)}>
-            <LauncherIcon name="fileDiff" size="md" />
-          </span>
-          <div>
-            <div {...stylex.props(styles.changedTitle)}>
-              {t('transcript.changed_files', { count: files.length })}
-            </div>
-            <div style={{ display: 'inline-flex', gap: 6 }}>
-              {totals.added > 0 ? (
-                <span {...stylex.props(styles.statAdd)}>+{totals.added}</span>
-              ) : null}
-              {totals.removed > 0 ? (
-                <span {...stylex.props(styles.statDel)}>-{totals.removed}</span>
-              ) : null}
-            </div>
-          </div>
-        </div>
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() =>
-            onOpenDiff({
-              lastTurn: {
-                session_id: sessionId,
-                turn_id: turnId,
-                turn_count: turnCount,
-              },
-            })
-          }
-        >
-          {t('transcript.review_changes')}
-        </Button>
-      </div>
-
-      {visible.map((file) => (
-        <button
-          key={file.path}
-          type="button"
-          onClick={() => onOpenFile(file.path)}
-          {...stylex.props(styles.changedFileRow)}
-        >
-          <FileTypeIcon path={file.path} size="xs" />
-          <span {...stylex.props(styles.changedFilePath)}>{file.path}</span>
-          {file.additions > 0 ? (
-            <span {...stylex.props(styles.statAdd)}>+{file.additions}</span>
-          ) : null}
-          {file.deletions > 0 ? (
-            <span {...stylex.props(styles.statDel)}>-{file.deletions}</span>
-          ) : null}
-        </button>
-      ))}
-
-      {files.length > 3 ? (
-        <button
-          type="button"
-          onClick={() => setExpanded((prev) => !prev)}
-          {...stylex.props(styles.changedToggle)}
-        >
-          <span>
-            {expanded
-              ? t('actions.show_less')
-              : t('transcript.show_more_files', { count: files.length - 3 })}
-          </span>
-          <LauncherIcon name={expanded ? 'chevronUp' : 'chevronDown'} size="xs" />
-        </button>
       ) : null}
     </div>
   )

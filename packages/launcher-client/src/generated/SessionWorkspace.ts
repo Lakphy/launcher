@@ -5,6 +5,6 @@
  *
  * Drafts may carry [`Self::NewWorktree`] until their first prompt. Launcher then
  * creates the Git worktree and replaces it with [`Self::Worktree`] before any
- * checkpoint or provider process can observe the task.
+ * provider process can observe the task.
  */
 export type SessionWorkspace = { "kind": "local" } | { "kind": "newWorktree", baseBranch?: string | null, } | { "kind": "worktree", path: string, branch: string, };

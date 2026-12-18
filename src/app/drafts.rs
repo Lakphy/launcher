@@ -207,8 +207,8 @@ impl Launcher {
         cx.notify();
     }
 
-    /// A preflight warning can arrive after typing resumed or the user
-    /// selected another task. Restore to the original draft, not the new UI.
+    /// Workspace setup can fail after typing resumed or the user selected
+    /// another task. Merge the submission back into its original draft.
     pub(super) fn restore_paused_submission(
         &mut self,
         session_id: Uuid,

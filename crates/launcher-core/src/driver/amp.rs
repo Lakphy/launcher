@@ -383,12 +383,6 @@ impl DriverControl for AmpDriver {
         // Mode, effort and tier are all launch arguments.
         false
     }
-
-    fn rollback(&self, _turns: usize) -> anyhow::Result<Option<ProviderResumeCursor>> {
-        Err(anyhow!(
-            "conversation rollback is not supported by this provider transport"
-        ))
-    }
 }
 
 impl Drop for AmpDriver {

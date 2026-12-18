@@ -11,22 +11,21 @@ use super::{
     append_text_delta_to_session, assistant_response_footer, assistant_response_footer_index,
     assistant_response_footer_time, compact_driver_error, disclosure_leading_space, fenced_code,
     fitted_file_tree_width, fitted_panel_widths, folded_transcript_row_kinds,
-    format_worked_duration, format_working_elapsed, maintain_transcript_anchor, message_opens_turn,
+    format_worked_duration, format_working_elapsed, maintain_transcript_anchor,
     message_starts_followup_turn, navigation_preview_snippet, navigation_rail_fade_visibility,
     navigation_rail_height, navigation_rail_scale, paused_toast_duration, pop_stream_batch,
-    push_transcript_activity, response_footer_message_index, response_row_turn_id,
-    session_accepts_turn_output, session_is_reapable, should_refresh_branch_after_activity,
-    should_show_navigation_rail, should_show_scroll_to_bottom, task_id_from_notification_tag,
-    task_notification_tag, transcript_anchor_end_space, transcript_navigation_turns,
-    transcript_rests_at_tail, transcript_row_kinds, transcript_row_splice,
-    transcript_rows_fingerprint, widened_panel_width_for_file_editor,
-    widened_panel_width_for_review,
+    push_transcript_activity, response_row_turn_id, session_accepts_turn_output,
+    session_is_reapable, should_refresh_branch_after_activity, should_show_navigation_rail,
+    should_show_scroll_to_bottom, task_id_from_notification_tag, task_notification_tag,
+    transcript_anchor_end_space, transcript_navigation_turns, transcript_rests_at_tail,
+    transcript_row_kinds, transcript_row_splice, transcript_rows_fingerprint,
+    widened_panel_width_for_file_editor, widened_panel_width_for_review,
 };
 use crate::git_branch::BranchEntry;
 use crate::model::{
-    ActivityItem, ActivityKind, AgentSession, Checkpoint, CheckpointFile, CheckpointStatus,
-    DriverEvent, Message, MessageRole, ProviderKind, ReasoningBlock, RuntimeEventCursor,
-    SessionStatus, TranscriptBlock, TurnStatus, UserInputOption, UserInputQuestion,
+    ActivityItem, ActivityKind, AgentSession, DriverEvent, Message, MessageRole, ProviderKind,
+    ReasoningBlock, RuntimeEventCursor, SessionStatus, TranscriptBlock, TurnStatus,
+    UserInputOption, UserInputQuestion,
 };
 
 #[test]
@@ -73,23 +72,6 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
-
-fn attach_changed_files(session: &mut AgentSession, files: Vec<CheckpointFile>) {
-    let turn = session.turns.last_mut().expect("the test has a turn");
-    turn.checkpoint = Some(Checkpoint {
-        turn_count: turn.turn_count,
-        git_ref: format!("refs/launcher/test-turn-{}", turn.turn_count),
-        status: CheckpointStatus::Ready,
-        files,
-        additions: 0,
-        deletions: 0,
-        created_at: 1,
-    });
-    turn.checkpoint
-        .as_mut()
-        .expect("checkpoint was just attached")
-        .refresh_totals();
-}
 
 #[test]
 fn remote_task_catalog_adds_web_tasks_without_replacing_hydrated_detail() {
@@ -729,27 +711,6 @@ fn only_later_user_messages_start_followup_turns() {
 }
 
 #[test]
-fn only_the_turn_opening_prompt_is_a_rewind_boundary() {
-    let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
-    session.begin_turn("first prompt");
-    session.push_message(MessageRole::Assistant, "working on it");
-    // A steer the provider folded into the live turn.
-    session.push_user_message_with_presentation("actually, also this", None, Vec::new());
-    session.push_message(MessageRole::Assistant, "answer");
-    session.finish_active_turn(TurnStatus::Interrupted);
-    session.begin_turn("second prompt");
-
-    assert!(message_opens_turn(&session.messages, 0));
-    assert!(!message_opens_turn(&session.messages, 1));
-    assert!(
-        !message_opens_turn(&session.messages, 2),
-        "a steer shares the turn's checkpoint, so it cannot be rewound to on its own"
-    );
-    assert!(!message_opens_turn(&session.messages, 3));
-    assert!(message_opens_turn(&session.messages, 4));
-}
-
-#[test]
 fn fenced_code_collects_all_blocks_without_languages() {
     let markdown = "Before\n```rust\nfn main() {}\n```\nAfter\n```\ncargo test\n```";
     assert_eq!(
@@ -1106,19 +1067,11 @@ fn row_kinds_and_row_count_describe_the_same_rows() {
 }
 
 #[test]
-fn changed_files_attach_to_the_response_footer() {
+fn settled_response_footer_stays_before_the_next_prompt() {
     let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
     let first_turn = session.begin_turn("Build it");
     session.push_message(MessageRole::Assistant, "Done.");
     session.finish_active_turn(TurnStatus::Completed);
-    attach_changed_files(
-        &mut session,
-        vec![CheckpointFile {
-            path: "src/app.rs".into(),
-            additions: 12,
-            deletions: 3,
-        }],
-    );
 
     session.begin_turn("One more thing");
     session.status = SessionStatus::Connecting;
@@ -1132,9 +1085,8 @@ fn changed_files_attach_to_the_response_footer() {
             Message(2),
             WorkingIndicator,
         ],
-        "the footer containing the card must remain before the next prompt"
+        "the response footer must remain before the next prompt"
     );
-    assert_eq!(response_footer_message_index(&session, first_turn), Some(1));
 }
 
 #[test]
@@ -1161,7 +1113,6 @@ fn response_hover_owns_every_response_row_but_not_the_prompt() {
         TurnFold(turn_id),
         Message(1),
         ResponseFooter(turn_id, 1),
-        ChangedFiles(turn_id),
     ] {
         assert_eq!(response_row_turn_id(&session, row), Some(turn_id));
     }
@@ -1169,7 +1120,7 @@ fn response_hover_owns_every_response_row_but_not_the_prompt() {
 }
 
 #[test]
-fn changed_files_remain_visible_when_an_interrupted_turn_has_no_answer() {
+fn interrupted_tool_only_turn_retains_activity_without_a_response_footer() {
     let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
     let turn_id = session.begin_turn("Make the change");
     session.transcript_blocks.push(TranscriptBlock {
@@ -1185,112 +1136,14 @@ fn changed_files_remain_visible_when_an_interrupted_turn_has_no_answer() {
     });
     session.push_message(MessageRole::Assistant, "");
     session.finish_active_turn(TurnStatus::Interrupted);
-    attach_changed_files(
-        &mut session,
-        vec![CheckpointFile {
-            path: "src/lib.rs".into(),
-            additions: 1,
-            deletions: 0,
-        }],
-    );
 
     assert_eq!(
         folded_transcript_row_kinds(&session, &HashSet::new()),
-        vec![Message(0), TurnFold(turn_id), ChangedFiles(turn_id)]
+        vec![Message(0), TurnFold(turn_id)]
     );
     assert_eq!(
         folded_transcript_row_kinds(&session, &HashSet::from([turn_id])),
-        vec![
-            Message(0),
-            TurnFold(turn_id),
-            TurnBlock(0),
-            Message(1),
-            ChangedFiles(turn_id),
-        ]
-    );
-    assert_eq!(response_footer_message_index(&session, turn_id), None);
-}
-
-#[test]
-fn changed_files_surface_appears_only_for_a_ready_nonempty_checkpoint() {
-    let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
-    let turn_id = session.begin_turn("Build it");
-    session.push_message(MessageRole::Assistant, "Done.");
-    session.finish_active_turn(TurnStatus::Completed);
-
-    attach_changed_files(&mut session, Vec::new());
-    assert!(
-        !folded_transcript_row_kinds(&session, &HashSet::new()).contains(&ChangedFiles(turn_id))
-    );
-
-    attach_changed_files(
-        &mut session,
-        vec![CheckpointFile {
-            path: "src/main.rs".into(),
-            additions: 2,
-            deletions: 1,
-        }],
-    );
-    assert_eq!(response_footer_message_index(&session, turn_id), Some(1));
-    assert!(
-        !folded_transcript_row_kinds(&session, &HashSet::new()).contains(&ChangedFiles(turn_id)),
-        "a response with visible text hosts the card inside its footer"
-    );
-    session.turns[0]
-        .checkpoint
-        .as_mut()
-        .expect("checkpoint")
-        .status = CheckpointStatus::Unavailable;
-    assert!(
-        !folded_transcript_row_kinds(&session, &HashSet::new()).contains(&ChangedFiles(turn_id))
-    );
-    assert_eq!(response_footer_message_index(&session, turn_id), Some(1));
-}
-
-#[test]
-fn checkpoint_completion_invalidates_the_cached_transcript_rows() {
-    let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
-    let turn_id = session.begin_turn("Build it");
-    session.push_message(MessageRole::Assistant, "Done.");
-    session.finish_active_turn(TurnStatus::Completed);
-    let before = transcript_rows_fingerprint(&session, &HashSet::new());
-
-    attach_changed_files(
-        &mut session,
-        vec![CheckpointFile {
-            path: "src/main.rs".into(),
-            additions: 2,
-            deletions: 1,
-        }],
-    );
-
-    assert_ne!(
-        transcript_rows_fingerprint(&session, &HashSet::new()),
-        before
-    );
-    assert_eq!(response_footer_message_index(&session, turn_id), Some(1));
-    assert!(
-        !folded_transcript_row_kinds(&session, &HashSet::new()).contains(&ChangedFiles(turn_id)),
-        "checkpoint completion changes the existing footer row's height"
-    );
-}
-
-#[test]
-fn an_inline_checkpoint_keeps_followup_row_identity() {
-    let turn_id = Uuid::new_v4();
-    let previous = vec![
-        Message(0),
-        Message(1),
-        ResponseFooter(turn_id, 1),
-        Message(2),
-        WorkingIndicator,
-    ];
-    let with_checkpoint = previous.clone();
-
-    assert_eq!(
-        transcript_row_splice(&previous, &with_checkpoint),
-        None,
-        "the card remeasures its footer instead of shifting the following prompt"
+        vec![Message(0), TurnFold(turn_id), TurnBlock(0), Message(1),]
     );
 }
 

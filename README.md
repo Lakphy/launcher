@@ -56,7 +56,8 @@ structured protocol and session continuity.
 - Keep projects and independent agent sessions in one native app.
 - Switch models, reasoning effort, and access modes from a shared interface.
 - Queue or steer follow-up messages while an agent is working.
-- Rewind Git-backed tasks with conversation-aware checkpoints.
+- Fork a conversation from an earlier response on supported providers.
+  Both tasks share the current workspace.
 - Store app state locally, with no Launcher account or remote service required.
 
 ## Architecture
@@ -127,9 +128,9 @@ an externally managed daemon skip this local copy.
 For the desktop-managed daemon, also check `input-recovery/` beside the
 database after quitting with pending input. Its private JSON files can contain
 queued messages whose IDs could not be confirmed, prompts still being prepared,
-unconfirmed steering messages, unfinished message edits, or unsaved file buffers
-from open and parked tasks. Compare them with the current conversation and
-files before copying anything back. A late save may already have succeeded.
+unconfirmed steering messages, or unsaved file buffers from open and parked
+tasks. Compare them with the current conversation and files before copying
+anything back. A late save may already have succeeded.
 Launcher never submits these copies or writes them into a checkout automatically.
 Delete the copies after recovering your work. They contain plaintext and can
 include sensitive file contents. External daemon connections skip these copies.

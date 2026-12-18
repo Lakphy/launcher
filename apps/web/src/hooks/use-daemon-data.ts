@@ -8,7 +8,6 @@ import {
   hydrateSession,
   inspectProvider,
   inspectWorkspaceBranches,
-  listSessionTurnRefs,
   listComposerFiles,
   loadComposerDrafts,
   loadDaemonSettings,
@@ -50,23 +49,6 @@ export function useWorkspaceBranches(cwd: string | undefined, observeOnly = fals
     queryFn: () => inspectWorkspaceBranches(requireClient(client), cwd!),
     enabled: !observeOnly && phase === 'connected' && Boolean(client && config && cwd),
     refetchOnWindowFocus: true,
-    staleTime: 5_000,
-  })
-}
-
-export function useSessionTurnRefs(
-  cwd: string | undefined,
-  sessionId: string | undefined,
-) {
-  const { client, config, phase } = useDaemon()
-  return useQuery({
-    queryKey: daemonKeys.sessionTurnRefs(
-      config?.address ?? 'disconnected',
-      cwd ?? 'none',
-      sessionId ?? 'none',
-    ),
-    queryFn: () => listSessionTurnRefs(requireClient(client), cwd!, sessionId!),
-    enabled: phase === 'connected' && Boolean(client && config && cwd && sessionId),
     staleTime: 5_000,
   })
 }

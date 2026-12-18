@@ -2606,12 +2606,6 @@ impl Launcher {
                     let _ = crate::ui::menu::open_popover(&handle, MenuAlign::AboveLeft, window, cx);
                 });
             }
-            PendingWindowCommand::BeginRewind(action) => {
-                if self.state.selected_session != Some(action.session_id) {
-                    return;
-                }
-                self.begin_message_edit(action, window, cx);
-            }
         }
     }
 
@@ -2917,59 +2911,6 @@ impl Launcher {
                     self.show_warning_toast(tr!("commands.nothing_to_fork"));
                     cx.notify();
                 }
-            }
-            LauncherSlashCommand::Rewind(arg) => {
-                let steps = match arg.as_deref() {
-                    None => 1usize,
-                    Some(raw) => match raw.parse::<usize>().ok().filter(|n| *n > 0) {
-                        Some(count) => count,
-                        None => {
-                            self.emit_slash_command_event("rewind", true);
-                            self.show_warning_toast(tr!("commands.invalid_rewind", value = raw));
-                            cx.notify();
-                            return true;
-                        }
-                    },
-                };
-                let action = self.selected_session().and_then(|session| {
-                    if !session.provider.supports_conversation_rollback()
-                        || session.is_busy()
-                        || session.turns.is_empty()
-                    {
-                        return None;
-                    }
-                    let user_turns: Vec<_> = session
-                        .turns
-                        .iter()
-                        .filter_map(|turn| {
-                            session
-                                .messages
-                                .iter()
-                                .find(|message| {
-                                    message.turn_id == Some(turn.id)
-                                        && message.role == MessageRole::User
-                                })
-                                .map(|message| UserMessageAction {
-                                    session_id: session.id,
-                                    message_id: message.id,
-                                    turn_count: turn.turn_count,
-                                })
-                        })
-                        .collect();
-                    if user_turns.is_empty() {
-                        return None;
-                    }
-                    let target_index = user_turns.len().saturating_sub(steps);
-                    user_turns.get(target_index).copied()
-                });
-                if let Some(action) = action {
-                    self.emit_slash_command_event("rewind", false);
-                    self.pending_window_command = Some(PendingWindowCommand::BeginRewind(action));
-                } else {
-                    self.emit_slash_command_event("rewind", true);
-                    self.show_warning_toast(tr!("commands.nothing_to_rewind"));
-                }
-                cx.notify();
             }
             LauncherSlashCommand::Rename(title) => {
                 let title = title.trim();
@@ -3443,20 +3384,6 @@ impl Launcher {
         )
     }
 
-    /// Only a resolved negative answer from this exact workspace counts.
-    /// In particular, a loading branch picker is not evidence of missing Git.
-    pub(super) fn show_rollback_notice(&self) -> bool {
-        let Some(project) = self.selected_project() else {
-            return false;
-        };
-        let path = match self.selected_session().map(|s| &s.workspace) {
-            Some(SessionWorkspace::Local) if !project.is_projectless() => &project.path,
-            Some(SessionWorkspace::Worktree { path, .. }) => path,
-            _ => return false,
-        };
-        matches!(self.branch_snapshots.peek(path).as_deref(), Some(Ok(None)))
-    }
-
     pub(super) fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
         let session = self.selected_session();
@@ -3562,30 +3489,6 @@ impl Launcher {
                         }))
                 })
                 .children(autocomplete)
-                .when(self.show_rollback_notice(), |card| {
-                    card.child(
-                        div()
-                            .px(px(14.0))
-                            .pb(tokens::space::sm())
-                            .flex()
-                            .items_center()
-                            .gap(tokens::space::sm())
-                            .child(icon(
-                                "icons/alert.svg",
-                                tokens::size::ICON_MD,
-                                theme.warning,
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(tokens::font::subhead())
-                                    .line_height(tokens::font::subhead_line())
-                                    .text_color(theme.text_secondary)
-                                    .child(tr!("workspace.no_rollback")),
-                            ),
-                    )
-                })
                 .when(!self.composer_attachments.is_empty(), |card| {
                     card.child(self.render_composer_attachments(cx))
                 })

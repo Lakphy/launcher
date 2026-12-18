@@ -48,7 +48,6 @@ describe('desktop sidebar presentation', () => {
         provider_turn_started: true,
         started_at: 100,
         completed_at: null,
-        checkpoint: null,
       }],
     })
     expect(sessionTimeLabel(live, 165)).toBe('Working for 1m 5s')

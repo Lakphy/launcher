@@ -38,7 +38,7 @@
 | 用户操作 | 已有共同能力 | 还需对齐 |
 | --- | --- | --- |
 | 会话管理与对话 | 新建、切换、改名、删除、导入提供商历史、搜索、模型与推理设置、目标、排队、运行中追加、停止、审批、多步提问 | Web 缺桌面端的 DeepSeek 首次发送前 Agent 预设选择。两端均需依据提供商能力显示操作 |
-| 分叉与编辑回退 | 都调用 daemon 的分叉和回退操作 | Web 会忽略返回的检查点或清理警告，桌面会提示。应明确说明“哪些已完成、哪些还需核对” |
+| 会话分叉 | 提供商支持时，两端都能从指定回复创建新会话。两个会话共享当前工作区，文件保持现状 | 桌面还可用 `/fork` 从最近一轮创建会话 |
 | 输入框草稿 | 均支持保存到主机、上传附件 | Web 保存错误可能静默，慢上传完成时可能拿旧草稿覆盖新输入。两端都需要可见的同步和冲突状态 |
 | 斜杠命令 | 支持常用任务、文件、终端、提交等快捷操作 | 同名命令存在不同语义，见下文。保留提供商原生命令的优先级 |
 | 搜索、未读与提醒 | 全局任务和内容检索、会话内搜索、运行状态 | 桌面可逐处定位命中，Web 按消息行定位。桌面有未读与折叠组提示，Web 有等待、失败图标和条件式结束通知 |
@@ -48,17 +48,17 @@
 | 设备与异常处理 | CLI 已有配对、设备撤销、令牌轮换、待核对操作及处理入口 | 两个图形端均缺完整入口。待核对操作展示原始结果与核对方式，禁止把“确认已处理”做成重新执行 |
 | Computer Use | 正式构建禁用 | 桌面调试构建有实验性授权与预览。Web 启动运行时明确关闭。建议继续保留边界 |
 
-**证据**　[桌面命令解析](../crates/launcher-client/src/composer_complete.rs#L150) · [Web 命令分派](../apps/web/src/components/launcher-app.tsx#L1492) · [桌面预设](../src/app/composer.rs#L2088) · [Web 启动选项](../apps/web/src/lib/runtime-context.tsx#L777) · [Web 分叉和回退](../apps/web/src/components/launcher-app.tsx#L1391) · [Web 会话查找](../apps/web/src/components/transcript.tsx#L982) · [桌面搜索](../src/app/transcript_search.rs#L190) · [桌面更新](../src/app/service.rs#L310) · [Web 更新](../apps/web/src/components/settings-view.tsx#L376) · [CLI 操作](../crates/launcher-daemon/src/cli/main.rs#L30) · [Computer Use 构建限制](../crates/launcher-protocol/src/computer_use.rs#L5)
+**证据**　[桌面命令解析](../crates/launcher-client/src/composer_complete.rs#L149) · [Web 命令分派](../apps/web/src/components/launcher-app.tsx#L1606) · [桌面预设](../src/app/composer.rs#L2088) · [Web 启动选项](../apps/web/src/lib/runtime-context.tsx#L777) · [Web 会话分叉](../apps/web/src/lib/runtime-context.tsx#L1358) · [Web 会话查找](../apps/web/src/components/transcript.tsx#L982) · [桌面搜索](../src/app/transcript_search.rs#L190) · [桌面更新](../src/app/service.rs#L310) · [Web 更新](../apps/web/src/components/settings-view.tsx#L376) · [CLI 操作](../crates/launcher-daemon/src/cli/main.rs#L30) · [Computer Use 构建限制](../crates/launcher-protocol/src/computer_use.rs#L5)
 
-两端的 Launcher 本地 `/branch` 均打开分支选择器，分支差异可在 Diff 的来源菜单查看。Web 的 `/branch`、`/diff` 和 `/commit` 尊重同名提供商命令与项目模板。桌面还处理 `/mode`、`/effort`、`/fork`、`/rewind`、`/skills` 和 `/mcp`，Web 缺相应本地分派。`/settings`、`/usage`、`/quota` 在两端的目标页面也不同。共用命令清单应声明来源、参数、是否由客户端处理、不可用原因及跳转目标，避免把本地命令当作提示词发送或截获同名的提供商命令。
+两端的 Launcher 本地 `/branch` 均打开分支选择器，分支差异可在 Diff 的来源菜单查看。Web 的 `/branch`、`/diff` 和 `/commit` 尊重同名提供商命令与项目模板。桌面还处理 `/mode`、`/effort`、`/fork`、`/skills` 和 `/mcp`，Web 缺相应本地分派。`/settings`、`/usage`、`/quota` 在两端的目标页面也不同。共用命令清单应声明来源、参数、是否由客户端处理、不可用原因及跳转目标，避免把本地命令当作提示词发送或截获同名的提供商命令。
 
 ### Git 操作对齐结果
 
 - [桌面客户端](../crates/launcher-client/src/client.rs)与 [Web](../apps/web/src/lib/daemon-api.ts) 通过同一套工作区协议请求 [daemon](../crates/launcher-core/src/workspace.rs) 执行 Git 操作。浏览器打开 Diff 后按需查询仓库列表，可看到每个仓库的分支、与上游相比的领先和落后提交数，以及已暂存和未暂存文件数。选中的仓库消失时必须重新选择，写操作不会回退到父仓库。旧 daemon 仅返回分支信息时，保留原工作区 Diff 和普通提交入口。
-- 在“未提交”中，文件行旁的 `+` 暂存整个文件，`−` 取消暂存且保留工作区改动。部分暂存的文件同时提供两项操作。“已暂存”和“未暂存”各提供对应操作。分支、已提交和轮次快照只用于查看差异。轮次快照使用原任务目录。
+- 在“未提交”中，文件行旁的 `+` 暂存整个文件，`−` 取消暂存且保留工作区改动。部分暂存的文件同时提供两项操作。“已暂存”和“未暂存”各提供对应操作。“分支”和“已提交”只用于查看差异。
 - Web 审阅页的提交、提交并推送、单独推送及自动生成提交信息始终指向所选仓库。生成和提交只读取暂存区。当前显示已选仓库的 Diff 时，Web 的任务提交按钮与本地 `/commit` 也沿用该目标。普通工作区入口仍可选择包含未暂存改动。daemon 明确返回“提交成功但推送失败”后，重试只会推送。
 - Fetch 更新跟踪引用。Pull 要求工作区干净、已设置上游且能快进。Web 切换分支或 Pull 前检查本客户端各会话在目标目录下尚未保存的编辑。切换工作树后，已有编辑仍绑定原目录。
-- [daemon 的写锁](../crates/launcher-core/src/repo_sync.rs)按 Git 公共目录区分仓库，覆盖同一进程的不同连接和关联工作树。暂存、取消暂存、切分支、创建工作树、Fetch、Pull、提交、推送和恢复检查点等操作遇到并发写入时会明确报忙。提交并推送期间持续持锁。[会话回退](../crates/launcher-core/src/daemon.rs)也遵守这把锁。
+- [daemon 的写锁](../crates/launcher-core/src/repo_sync.rs)按 Git 公共目录区分仓库，覆盖同一进程的不同连接和关联工作树。暂存、取消暂存、切分支、创建工作树、Fetch、Pull、提交和推送等操作遇到并发写入时会明确报忙。提交并推送期间持续持锁。
 - [提交与推送](../crates/launcher-core/src/git_commit.rs)在锁内核对确认时的仓库、分支、HEAD、暂存内容和推送目标。即使另一端换入行数相同的暂存内容，也需要重新确认。协议中的版本摘要为可选字段，旧端缺少该字段时无法进行这项校验。普通提交勾选“包含未暂存改动”时会纳入执行时磁盘上的改动，摘要不覆盖未暂存文件的全部内容。终端、外部工具及其他 daemon 进程不受本进程写锁约束。
 - 用 [Web Git 集成脚本](../scripts/test-web-git.ts) 从浏览器同款 SDK 经两条 WebSocket 连接调用本机 release daemon，在独立 HOME、父子仓库和本地裸上游验证仓库隔离、部分暂存、重命名、生成消息的输入范围、Pull 限制、过期确认、并发写入和推送重试。生成消息使用本地测试替身。Web 组件通过非视觉交互测试，测试仓库不连接外部 Git 服务。
 
@@ -83,7 +83,7 @@ R3、R4 记录改造前的复现结果。新版由 [daemon 终端注册表](../c
 ### 源码能看到、尚未用界面复现的风险
 
 - **文件编辑。** [Web 右栏](../apps/web/src/components/right-panel.tsx)在打开 Diff 时保留已修改文件的编辑内容。Git 刷新后若发现磁盘内容与编辑基线不一致，会提示保留本地内容并阻止直接覆盖。跨设备写入仍需服务端版本校验，见 R1。
-- **输入框和操作结果。** [Web 草稿](../apps/web/src/components/launcher-app.tsx#L914)保存失败被静默忽略，[附件导入完成](../apps/web/src/components/composer.tsx#L1637)可能基于过时文本更新草稿。[分叉](../apps/web/src/lib/runtime-context.tsx#L1441)和[回退](../apps/web/src/lib/runtime-context.tsx#L1501)返回的警告没有传达到界面。建议按编辑代次记录保存结果，发送失败保留输入，警告显示受影响的会话与工作区。
+- **输入框和操作结果。** [Web 草稿](../apps/web/src/components/launcher-app.tsx#L914)保存失败被静默忽略，[附件导入完成](../apps/web/src/components/composer.tsx#L1637)可能基于过时文本更新草稿。建议按编辑代次记录保存结果，发送失败保留输入，警告显示受影响的会话与工作区。
 - **工作树目标。** [桌面项目配置](../src/app/provider_page.rs#L454)取当前会话工作目录。[Web 已计算活动目录](../apps/web/src/components/launcher-app.tsx#L483)，但[设置页](../apps/web/src/components/launcher-app.tsx#L1313)传入主项目路径，[Skill 和 MCP 编辑器](../apps/web/src/components/provider-settings-page.tsx#L774)沿用此值。独立工作树可能写错位置。建议默认当前工作树，主仓与全局作为明确选项，编辑期间锁定并显示目标路径。
 - **升级和切换前保护。** [桌面检查](../src/app/service.rs#L87)、[Web 输入框检查](../apps/web/src/components/launcher-app.tsx#L401)和[运行时检查](../apps/web/src/lib/runtime-context.tsx#L1544)没有显式覆盖全部右栏未保存文件。发起端先处理本地修改。另一端发起升级时，任何已断开设备上的编辑也必须能独立恢复。
 
@@ -101,7 +101,7 @@ R3、R4 记录改造前的复现结果。新版由 [daemon 终端注册表](../c
 
 | 顺序 | 交付 | 验收场景 |
 | --- | --- | --- |
-| P0 保护现有工作 | 文件草稿独立于标签、保存代次、文件版本检查、设置字段级更新、配置目标一致、退出终端回收、分叉回退警告 | A/B 从旧版同时保存，不能静默覆盖。切换标签或保存中输入，内容仍在。工作树写入不影响主仓。已退出终端不阻塞预约 |
+| P0 保护现有工作 | 文件草稿独立于标签、保存代次、文件版本检查、设置字段级更新、配置目标一致、退出终端回收 | A/B 从旧版同时保存，不能静默覆盖。切换标签或保存中输入，内容仍在。工作树写入不影响主仓。已退出终端不阻塞预约 |
 | P1 桌面远程工作 | 主机选择、主机目录与附件选择器、远程终端、恢复和输入接管；保留本地模式 | 新设备从连接到添加项目、打开终端全程无需设置环境变量。断线重连保持同一 PID 和 shell 状态。两端争用只允许一位输入者 |
 | P2 Web 开发流程 | 其余命令行为、预设、逐处搜索和未读提示 | 在两端完成同一任务，检查命令行为与失败提示。Git 回归保留独立集成测试 |
 | P3 共同管理 | 设备配对与撤销、待核对操作、统一升级确认与阻塞定位 | 另一端能查看预约来源和阻塞项，取消后不切换。失效设备断开。核对不确定结果不会重发外部命令 |

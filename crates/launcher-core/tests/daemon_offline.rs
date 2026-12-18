@@ -8,7 +8,7 @@ use launcher_core::{
 };
 use launcher_protocol::{
     ClientMessage, Command, PROTOCOL_VERSION, Request, ResponseOutcome, ResponsePayload,
-    SequencedEvent, ServerMessage, WireDriverStartOptions, WorkspaceOperation, WorkspaceResult,
+    SequencedEvent, ServerMessage, WireDriverStartOptions,
     model::{AgentSession, Project, ProviderKind, QueuedMessage, SessionStatus},
 };
 use rusqlite::{Connection, OpenFlags};
@@ -72,25 +72,11 @@ while IFS= read -r request; do
 done
 "#;
 
-// A checkpoint that cannot finish until the client has recovered its
-// transcript. A missing release (or killing the process on timeout) fails
-// the test, so a faster CI host cannot accidentally hide a lock regression.
-const CHECKPOINT_GIT: &str = r#"#!/bin/bash
-[[ "$*" == *"rev-parse --is-inside-work-tree"* ]] || exit 128
-if [[ -f fail-once ]]; then
-  printf 'probe\n' >> probes
-  if [[ ! -f failed ]]; then : > failed; exit 128; fi
-elif [[ -d .git ]]; then
-  : > probing
-  for ((i=0; i<500; i++)); do
-    [[ -f release ]] && break
-    [[ -f probing ]] || exit 1
-    /bin/sleep 0.02
-  done
-  [[ -f release ]] || exit 1
-  : > released
-fi
-printf 'false\n'
+// A queued turn must work in a project with Git metadata even when Git is
+// unavailable. Record attempts as well as failed commands so retries are visible.
+const UNEXPECTED_GIT: &str = r#"#!/bin/bash
+printf '%s\n' "$*" >> "$HOME/git-invocations"
+exit 128
 "#;
 
 struct Wire {
@@ -210,7 +196,6 @@ fn offline_turn() -> Result<()> {
     if std::env::var_os("LAUNCHER_OFFLINE_TEST_CHILD").is_some() {
         let root = std::env::current_dir()?;
         run_fixture(&root, Scenario::Single)?;
-        run_fixture(&root, Scenario::CheckpointInProgress)?;
         run_fixture(&root, Scenario::OfflineApproval)?;
         run_fixture(&root, Scenario::DelayedQueue)?;
         run_fixture(&root, Scenario::Unseeded)?;
@@ -221,7 +206,7 @@ fn offline_turn() -> Result<()> {
     let root = std::env::temp_dir().join(format!("launcher-offline-{}", Uuid::new_v4()));
     fs::create_dir(&root)?;
     let git = root.join("git");
-    fs::write(&git, CHECKPOINT_GIT)?;
+    fs::write(&git, UNEXPECTED_GIT)?;
     fs::set_permissions(&git, fs::Permissions::from_mode(0o700))?;
     let status = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", "offline_turn", "--nocapture"])
@@ -233,7 +218,12 @@ fn offline_turn() -> Result<()> {
         .env("PATH", &root)
         .env("TMPDIR", &root)
         .status();
+    let git_invocations = fs::read_to_string(root.join("git-invocations")).unwrap_or_default();
     fs::remove_dir_all(&root)?;
+    ensure!(
+        git_invocations.is_empty(),
+        "unexpected Git commands during provider turns: {git_invocations}"
+    );
     ensure!(status?.success(), "offline daemon fixture failed");
     Ok(())
 }
@@ -241,7 +231,6 @@ fn offline_turn() -> Result<()> {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Scenario {
     Single,
-    CheckpointInProgress,
     OfflineApproval,
     DelayedQueue,
     Unseeded,
@@ -262,15 +251,11 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
     let dir = root.join(format!("offline-{}", Uuid::new_v4()));
     fs::create_dir_all(&dir)?;
     let dir = dir.canonicalize()?;
-    let blocked = scenario == Scenario::CheckpointInProgress;
     if scenario == Scenario::OfflineApproval {
         fs::write(dir.join("approval"), b"")?;
     }
-    if blocked || scenario == Scenario::Queued {
-        fs::create_dir(dir.join(".git"))?;
-    }
     if scenario == Scenario::Queued {
-        fs::write(dir.join("fail-once"), b"")?;
+        fs::create_dir(dir.join(".git"))?;
     }
     let binary = dir.join("fixture-codex");
     fs::write(&binary, FAKE)?;
@@ -332,18 +317,6 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
             };
             ensure!(sessions.len() == 1 && sessions[0].messages.len() == 1);
         }
-        let capture_start = || Command::Workspace {
-            operation: WorkspaceOperation::CaptureTurnStart {
-                cwd: dir.clone(),
-                session_id: sid,
-                turn_count: 1,
-                report_available: Some(true),
-            },
-        };
-        if scenario == Scenario::Single {
-            // A saved draft turn is allowed to capture its baseline.
-            first.request(Uuid::nil(), Uuid::nil(), capture_start())?;
-        }
         let options = WireDriverStartOptions {
             provider: "codex".into(),
             binary,
@@ -395,10 +368,6 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
                     ResponsePayload::Ack
                 ));
             }
-            let stale = observer
-                .request(Uuid::nil(), Uuid::nil(), capture_start())
-                .unwrap_err();
-            ensure!(stale.to_string().contains("accepted turn"));
             Some(observer)
         } else {
             None
@@ -602,10 +571,7 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
         let reader = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         loop {
             let completed: usize = reader.query_row("SELECT count(*) FROM operations WHERE kind='prompt' AND phase='completed' AND session_id=?1", [sid.to_string()], |r|r.get(0))?;
-            if completed == expected_turns
-                && dir.join("emitted").exists()
-                && (!blocked || dir.join("probing").exists())
-            {
+            if completed == expected_turns && dir.join("emitted").exists() {
                 break;
             }
             ensure!(
@@ -672,33 +638,6 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
             "offline live projection was not durable"
         );
         ensure!(hydrated.queued_messages.is_empty());
-        if blocked {
-            // SessionHead is still a write barrier. Only the read-only
-            // AttachSession and HydrateSession can pass the in-flight capture.
-            ensure!(hydrated.turns[0].checkpoint.is_none());
-            fs::write(dir.join("release"), b"")?;
-            ensure!(matches!(
-                second.read().context("waiting for the saved checkpoint")?,
-                ServerMessage::TaskStateChanged { session_ids, .. } if session_ids == [sid]
-            ));
-            let ResponsePayload::Session {
-                session: Some(refreshed),
-            } = second.request(
-                sid,
-                Uuid::nil(),
-                Command::HydrateSession { session_id: sid },
-            )?
-            else {
-                bail!("missing refreshed session")
-            };
-            ensure!(refreshed.turns[0].checkpoint.is_some());
-            ensure!(refreshed.runtime_event_cursor == hydrated.runtime_event_cursor);
-            second.request(sid, rid, Command::SessionHead)?;
-            ensure!(
-                dir.join("released").exists(),
-                "checkpoint timed out during reconnect"
-            );
-        }
         if queue {
             ensure!(
                 hydrated.messages[2].id == follow_up.id
@@ -773,25 +712,6 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
                 second.request(sid, Uuid::nil(), save(queued))?,
                 ResponsePayload::Ack
             ));
-            // Reading the saved checkpoint must not mark another client's
-            // freshly queued follow-up as observed by this connection.
-            let lookup = |turn_id| Command::Workspace {
-                operation: WorkspaceOperation::ReadCheckpoint {
-                    session_id: sid,
-                    turn_id,
-                },
-            };
-            ensure!(matches!(
-                other.request(Uuid::nil(), Uuid::nil(), lookup(turn))?,
-                ResponsePayload::Workspace { result: WorkspaceResult::Checkpoint { checkpoint } }
-                    if checkpoint.turn_count == 1
-            ));
-            ensure!(matches!(
-                other.request(Uuid::nil(), Uuid::nil(), lookup(Uuid::new_v4()))?,
-                ResponsePayload::Workspace {
-                    result: WorkspaceResult::Ack
-                }
-            ));
             older.updated_at += 2;
             for _ in 0..2 {
                 ensure!(matches!(
@@ -841,10 +761,6 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
             bail!("no session head")
         };
         ensure!(revision > 0);
-        if scenario == Scenario::Queued {
-            // Two ending checkpoints, one starting checkpoint and one retry.
-            ensure!(fs::read_to_string(dir.join("probes"))?.lines().count() == 4);
-        }
         let mut edited = hydrated;
         edited.title = "committed title".to_string();
         let edit = Command::CommitSession {
@@ -866,15 +782,11 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
     })();
     if let Err(error) = &probe {
         eprintln!(
-            "offline {scenario:?}: {error:#} (submitted={}, disconnected={}, emitted={}, probing={})",
+            "offline {scenario:?}: {error:#} (submitted={}, disconnected={}, emitted={})",
             dir.join("submissions").exists(),
             dir.join("disconnected").exists(),
             dir.join("emitted").exists(),
-            dir.join("probing").exists(),
         );
-        if blocked {
-            let _ = fs::write(dir.join("release"), b"");
-        }
     }
     shutdown.store(true, Ordering::Release);
     server

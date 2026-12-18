@@ -80,7 +80,6 @@ export function beginTurn(
         provider_resume_at: null,
         started_at: now,
         completed_at: null,
-        checkpoint: null,
       },
     ],
   };

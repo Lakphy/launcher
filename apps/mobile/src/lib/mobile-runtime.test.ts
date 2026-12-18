@@ -195,7 +195,6 @@ describe('mobile runtime projection', () => {
         provider_resume_at: null,
         started_at: 10,
         completed_at: null,
-        checkpoint: null,
       }],
     }))).toBe(true);
     expect(sessionIsRunning(session({
@@ -208,7 +207,6 @@ describe('mobile runtime projection', () => {
         provider_resume_at: null,
         started_at: 10,
         completed_at: 20,
-        checkpoint: null,
       }],
     }))).toBe(false);
   });

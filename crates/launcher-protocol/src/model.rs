@@ -115,27 +115,7 @@ impl ProviderKind {
         }
     }
 
-    /// Kimi Code and Fx are deliberately absent from this list and from
-    /// [`Self::supports_conversation_fork`]. Kimi's ACP `session/fork` copies a
-    /// whole session and takes no turn count, while Fx exposes no turn-aware
-    /// fork or truncation method. Neither can reproduce Launcher's "drop the last N
-    /// turns" semantics without corrupting history.
-    pub fn supports_conversation_rollback(self) -> bool {
-        matches!(
-            self,
-            Self::Amp
-                | Self::Antigravity
-                | Self::Claude
-                | Self::Codex
-                | Self::Cursor
-                | Self::DeepSeek
-                | Self::OpenCode
-                | Self::Grok
-                | Self::OhMyPi
-                | Self::Pi
-        )
-    }
-
+    /// Only providers that can fork at a specific turn are supported.
     pub fn supports_conversation_fork(self) -> bool {
         matches!(
             self,
@@ -658,7 +638,7 @@ pub struct Project {
 ///
 /// Drafts may carry [`Self::NewWorktree`] until their first prompt. Launcher then
 /// creates the Git worktree and replaces it with [`Self::Worktree`] before any
-/// checkpoint or provider process can observe the task.
+/// provider process can observe the task.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
 #[serde(
     rename_all = "camelCase",
@@ -808,49 +788,6 @@ pub enum TurnStatus {
     Interrupted,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub enum CheckpointStatus {
-    Ready,
-    Unavailable,
-    Error,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
-pub struct CheckpointFile {
-    pub path: String,
-    pub additions: u64,
-    pub deletions: u64,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
-pub struct Checkpoint {
-    pub turn_count: usize,
-    pub git_ref: String,
-    pub status: CheckpointStatus,
-    #[serde(default)]
-    pub files: Vec<CheckpointFile>,
-    /// Cached once at capture time so a visible transcript row never walks a
-    /// potentially huge file list on every frame.
-    #[serde(default)]
-    pub additions: u64,
-    #[serde(default)]
-    pub deletions: u64,
-    pub created_at: u64,
-}
-
-impl Checkpoint {
-    pub fn refresh_totals(&mut self) {
-        self.additions = self.files.iter().map(|file| file.additions).sum();
-        self.deletions = self.files.iter().map(|file| file.deletions).sum();
-    }
-
-    pub fn totals_are_current(&self) -> bool {
-        self.additions == self.files.iter().map(|file| file.additions).sum::<u64>()
-            && self.deletions == self.files.iter().map(|file| file.deletions).sum::<u64>()
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 pub struct AgentTurn {
     pub id: Uuid,
@@ -862,8 +799,6 @@ pub struct AgentTurn {
     pub provider_resume_at: Option<String>,
     pub started_at: u64,
     pub completed_at: Option<u64>,
-    #[serde(default)]
-    pub checkpoint: Option<Checkpoint>,
 }
 
 /// How full the provider's context window is, from the latest main-thread
@@ -1320,15 +1255,6 @@ impl AgentSession {
             }
         }
 
-        // Checkpoints written before cached totals were added still have the
-        // complete file list. Backfill once on load rather than making every
-        // transcript frame rediscover the same totals.
-        for turn in &mut self.turns {
-            if let Some(checkpoint) = turn.checkpoint.as_mut() {
-                checkpoint.refresh_totals();
-            }
-        }
-
         if !self.turns.is_empty()
             || !self
                 .messages
@@ -1372,7 +1298,6 @@ impl AgentSession {
                 provider_resume_at: None,
                 started_at,
                 completed_at: Some(completed_at),
-                checkpoint: None,
             });
         }
     }
@@ -1398,7 +1323,6 @@ impl AgentSession {
             provider_resume_at: None,
             started_at: now,
             completed_at: None,
-            checkpoint: None,
         });
         self.messages.push(
             Message::new_for_turn(MessageRole::User, prompt, id)
@@ -1425,7 +1349,6 @@ impl AgentSession {
             provider_resume_at: None,
             started_at: now,
             completed_at: None,
-            checkpoint: None,
         });
         self.last_reply_at = Some(now);
         self.updated_at = now;
@@ -1472,7 +1395,6 @@ impl AgentSession {
             provider_resume_at: None,
             started_at: now,
             completed_at: None,
-            checkpoint: None,
         });
         let mut prompt = Message::new_for_turn(MessageRole::User, message, turn_id);
         prompt.id = message_id;
@@ -4207,7 +4129,7 @@ mod tests {
     }
 
     #[test]
-    fn native_conversation_actions_include_every_provider() {
+    fn turn_fork_support_depends_on_provider() {
         for provider in [
             ProviderKind::Amp,
             ProviderKind::Antigravity,
@@ -4220,11 +4142,9 @@ mod tests {
             ProviderKind::Pi,
         ] {
             assert!(provider.supports_conversation_fork());
-            assert!(provider.supports_conversation_rollback());
         }
         for provider in [ProviderKind::Fx, ProviderKind::Kimi] {
             assert!(!provider.supports_conversation_fork());
-            assert!(!provider.supports_conversation_rollback());
         }
     }
 
@@ -4627,7 +4547,7 @@ mod tests {
     }
 
     #[test]
-    fn native_rollback_count_ignores_turns_that_never_reached_the_provider() {
+    fn fork_trim_count_ignores_turns_that_never_reached_the_provider() {
         let project = Project::from_path(PathBuf::from("/tmp/launcher"));
         let mut session = AgentSession::new(project.id, ProviderKind::Codex);
 
@@ -4852,44 +4772,21 @@ mod tests {
     }
 
     #[test]
-    fn legacy_checkpoint_totals_are_backfilled_from_the_file_summary() {
-        let project = Project::from_path(PathBuf::from("/tmp/launcher"));
-        let mut session = AgentSession::new(project.id, ProviderKind::Codex);
-        session.begin_turn("Build it");
+    fn legacy_turn_snapshots_are_ignored_without_losing_messages() {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        let id = session.begin_turn("Build it");
         session.finish_active_turn(TurnStatus::Completed);
-        let mut serialized = serde_json::to_value(Checkpoint {
-            turn_count: 1,
-            git_ref: "refs/launcher/test".into(),
-            status: CheckpointStatus::Ready,
-            files: vec![
-                CheckpointFile {
-                    path: "src/app.rs".into(),
-                    additions: 7,
-                    deletions: 2,
-                },
-                CheckpointFile {
-                    path: "src/model.rs".into(),
-                    additions: 3,
-                    deletions: 5,
-                },
-            ],
-            additions: 10,
-            deletions: 7,
-            created_at: 1,
-        })
-        .unwrap();
-        let object = serialized.as_object_mut().unwrap();
-        object.remove("additions");
-        object.remove("deletions");
-        let checkpoint: Checkpoint = serde_json::from_value(serialized).unwrap();
-        assert_eq!((checkpoint.additions, checkpoint.deletions), (0, 0));
-        session.turns[0].checkpoint = Some(checkpoint);
+        let mut stored = serde_json::to_value(&session).unwrap();
+        stored["turns"][0]["checkpoint"] = serde_json::json!({
+            "status": "ready", "turn_count": 1, "git_ref": "refs/launcher/test",
+            "files": [{"path": "old.txt", "additions": 1, "deletions": 0}], "created_at": 1
+        });
 
-        session.migrate_legacy_state();
-
-        let checkpoint = session.turns[0].checkpoint.as_ref().unwrap();
-        assert_eq!((checkpoint.additions, checkpoint.deletions), (10, 7));
-        assert!(checkpoint.totals_are_current());
+        let loaded: AgentSession = serde_json::from_value(stored).unwrap();
+        assert_eq!(loaded.messages[0].content, "Build it");
+        assert_eq!(loaded.turns[0].id, id);
+        let saved = serde_json::to_value(loaded).unwrap();
+        assert!(saved["turns"][0].get("checkpoint").is_none());
     }
 
     #[test]

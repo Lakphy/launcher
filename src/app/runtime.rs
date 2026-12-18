@@ -1,29 +1,5 @@
 use super::*;
 
-fn workspace_ack(
-    workspace: &launcher_client::WorkspaceClient,
-    operation: launcher_client::WorkspaceOperation,
-) -> anyhow::Result<()> {
-    match workspace.request(operation)? {
-        launcher_client::WorkspaceResult::Ack => Ok(()),
-        _ => anyhow::bail!("the daemon returned an invalid workspace response"),
-    }
-}
-
-fn workspace_has_ref(
-    workspace: &launcher_client::WorkspaceClient,
-    cwd: &Path,
-    git_ref: &str,
-) -> anyhow::Result<bool> {
-    match workspace.request(launcher_client::WorkspaceOperation::HasRef {
-        cwd: cwd.to_path_buf(),
-        git_ref: git_ref.to_owned(),
-    })? {
-        launcher_client::WorkspaceResult::Bool { value } => Ok(value),
-        _ => anyhow::bail!("the daemon returned an invalid checkpoint response"),
-    }
-}
-
 fn start_driver(mut request: DriverStartRequest, cwd: PathBuf) -> anyhow::Result<PreparedDriver> {
     request.options.cwd = cwd;
     let (event_tx, events) = driver::event_channel(request.event_wake);
@@ -178,56 +154,6 @@ fn reconcile_challenges(
     } else {
         true
     }
-}
-
-// A reconnect can read a completed turn while Git is still working.
-// Wait only for the saved checkpoint. A second CaptureTurn could include
-// files from the next turn, and a full hydration would observe its queue.
-fn read_published_checkpoint(
-    client: &launcher_client::DaemonClient,
-    session_id: Uuid,
-    turn_id: Uuid,
-) -> anyhow::Result<Option<Checkpoint>> {
-    use launcher_client::{Command, ResponsePayload, WorkspaceOperation, WorkspaceResult};
-    if !client
-        .daemon_info()
-        .capabilities
-        .iter()
-        .any(|c| c == "readCheckpoint")
-    {
-        return Ok(None);
-    }
-    let ResponsePayload::Workspace {
-        result: WorkspaceResult::Checkpoint { checkpoint },
-    } = client.request(
-        Uuid::nil(),
-        Uuid::nil(),
-        Command::Workspace {
-            operation: WorkspaceOperation::ReadCheckpoint {
-                session_id,
-                turn_id,
-            },
-        },
-    )?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(checkpoint))
-}
-
-fn merge_published_checkpoint(
-    session: &mut AgentSession,
-    turn_id: Uuid,
-    checkpoint: Checkpoint,
-) -> bool {
-    let Some(turn) = session.turns.iter_mut().rev().find(|t| t.id == turn_id) else {
-        return false;
-    };
-    if turn.turn_count != checkpoint.turn_count || turn.checkpoint.is_some() {
-        return false;
-    }
-    turn.checkpoint = Some(checkpoint);
-    true
 }
 
 fn load_remote_task_state(
@@ -438,39 +364,6 @@ pub(super) fn merge_remote_session_catalog(
     removed
 }
 
-/// A prompt raced discovery, or the checkout disappeared after inspection.
-/// Return the draft before starting a provider so the user can back up files.
-#[derive(Debug)]
-struct MissingRollbackNotice(PathBuf);
-
-impl std::fmt::Display for MissingRollbackNotice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&tr!("workspace.rollback_retry"))
-    }
-}
-
-fn pre_turn_checkpoint_warning(
-    response: anyhow::Result<launcher_client::WorkspaceResult>,
-    path: &Path,
-    needs_notice: bool,
-) -> anyhow::Result<Option<String>> {
-    use launcher_client::WorkspaceResult;
-    let error = match response {
-        Ok(WorkspaceResult::Bool { value: false }) if needs_notice => {
-            anyhow::bail!(MissingRollbackNotice(path.to_owned()));
-        }
-        // Ack is the only response older daemons can send. The composer's
-        // branch query still warns before submission in that case.
-        Ok(WorkspaceResult::Bool { .. } | WorkspaceResult::Ack) => return Ok(None),
-        Ok(_) => anyhow::anyhow!("the daemon returned an invalid checkpoint response"),
-        Err(error) => error,
-    };
-    Ok(Some(tr!(
-        "errors.capture_pre_turn_checkpoint",
-        error = error
-    )))
-}
-
 /// Perform every blocking operation between accepting a submission and
 /// starting its provider. This function is called only from the background
 /// executor; the UI thread owns applying the returned workspace afterward.
@@ -481,8 +374,6 @@ fn prepare_submission(
     driver_start: Option<anyhow::Result<DriverStartRequest>>,
     session_id: Uuid,
     prompt: &str,
-    turn_count: usize,
-    needs_rollback_notice: bool,
 ) -> anyhow::Result<PreparedSubmission> {
     let workspace = match workspace {
         SessionWorkspace::NewWorktree { base_branch } => {
@@ -510,20 +401,6 @@ fn prepare_submission(
     };
     let project_path = workspace.path().unwrap_or(&project.path);
 
-    // Every turn gets its own immutable starting snapshot. Reusing the prior
-    // response's ending ref would attribute branch switches or terminal edits
-    // made between turns to the next response.
-    let checkpoint_warning = pre_turn_checkpoint_warning(
-        workspace_client.request(launcher_client::WorkspaceOperation::CaptureTurnStart {
-            cwd: project_path.to_path_buf(),
-            session_id,
-            turn_count,
-            report_available: Some(true),
-        }),
-        project_path,
-        needs_rollback_notice,
-    )?;
-
     // Process startup can synchronously resolve executables, bind sockets,
     // and spawn children. It belongs behind the same animated preparation
     // boundary as Git work, otherwise the last spinner frame visibly freezes
@@ -532,399 +409,7 @@ fn prepare_submission(
         request.and_then(|request| start_driver(request, project_path.to_path_buf()))
     });
 
-    Ok(PreparedSubmission {
-        workspace,
-        checkpoint_warning,
-        driver,
-    })
-}
-
-/// Everything a past-message resend needs after the UI accepts it.
-///
-/// The request owns only thread-safe snapshots. Git, provider RPCs, process
-/// startup, and native transcript reads all happen in
-/// [`perform_message_rewind`] on the background executor.
-struct MessageRewindRequest {
-    workspace_client: launcher_client::WorkspaceClient,
-    session_id: Uuid,
-    provider: ProviderKind,
-    provider_cursor: Option<ProviderResumeCursor>,
-    session_title: String,
-    /// Cursor has no native branch API, so its background helper needs the
-    /// retained visible transcript. Other providers avoid cloning a long task
-    /// on the click path entirely.
-    cursor_source: Option<AgentSession>,
-    project_path: PathBuf,
-    retained_turn_count: usize,
-    previous_turn_count: usize,
-    rollback_turns: usize,
-    provider_turn_count: usize,
-    provider_resume_at: Option<String>,
-    binary: Option<PathBuf>,
-    driver: Option<DriverHandle>,
-    driver_start: Option<DriverStartRequest>,
-}
-
-struct PreparedMessageRewind {
-    authoritative: Option<AgentSession>,
-    provider_rewind_cursor: Option<ProviderResumeCursor>,
-    claude_fork: Option<launcher_client::provider_session::ProviderSessionFork>,
-    prepared_driver: Option<PreparedDriver>,
-    reset_native_session: bool,
-    cleanup_error: Option<String>,
-}
-
-fn perform_message_rewind(
-    mut request: MessageRewindRequest,
-) -> Result<PreparedMessageRewind, String> {
-    let session_id = request.session_id;
-    let turn_start_ref =
-        checkpoint::turn_start_ref(session_id, request.retained_turn_count.saturating_add(1));
-    let retained_ref = checkpoint::checkpoint_ref(session_id, request.retained_turn_count);
-    let restore_ref = if workspace_has_ref(
-        &request.workspace_client,
-        &request.project_path,
-        &turn_start_ref,
-    )
-    .map_err(|error| error.to_string())?
-    {
-        turn_start_ref
-    } else {
-        retained_ref
-    };
-    if !workspace_has_ref(
-        &request.workspace_client,
-        &request.project_path,
-        &restore_ref,
-    )
-    .map_err(|error| error.to_string())?
-    {
-        return Err(tr!("session.pre_turn_checkpoint_missing"));
-    }
-
-    let safety_ref = format!(
-        "refs/launcher/revert-backup-{session_id}-{}",
-        Uuid::new_v4()
-    );
-    workspace_ack(
-        &request.workspace_client,
-        launcher_client::WorkspaceOperation::CaptureRef {
-            cwd: request.project_path.clone(),
-            git_ref: safety_ref.clone(),
-        },
-    )
-    .map_err(|error| tr!("errors.create_rewind_snapshot", error = error))?;
-    if let Err(error) = workspace_ack(
-        &request.workspace_client,
-        launcher_client::WorkspaceOperation::RestoreRef {
-            cwd: request.project_path.clone(),
-            git_ref: restore_ref.clone(),
-        },
-    ) {
-        return Err(
-            match workspace_ack(
-                &request.workspace_client,
-                launcher_client::WorkspaceOperation::RestoreRef {
-                    cwd: request.project_path.clone(),
-                    git_ref: safety_ref.clone(),
-                },
-            ) {
-                Ok(()) => {
-                    let _ = workspace_ack(
-                        &request.workspace_client,
-                        launcher_client::WorkspaceOperation::DeleteRef {
-                            cwd: request.project_path.clone(),
-                            git_ref: safety_ref.clone(),
-                        },
-                    );
-                    tr!("errors.restore_checkpoint", error = error)
-                }
-                Err(restore_error) => tr!(
-                    "errors.restore_checkpoint_and_safety",
-                    error = error,
-                    restore_error = restore_error,
-                    safety_ref = safety_ref
-                ),
-            },
-        );
-    }
-
-    let provider_rewind = perform_provider_rewind(&mut request);
-    let (provider_rewind_cursor, claude_fork, prepared_driver) = match provider_rewind {
-        Ok(rewind) => rewind,
-        Err(error) => {
-            return Err(
-                match workspace_ack(
-                    &request.workspace_client,
-                    launcher_client::WorkspaceOperation::RestoreRef {
-                        cwd: request.project_path.clone(),
-                        git_ref: safety_ref.clone(),
-                    },
-                ) {
-                    Ok(()) => {
-                        let _ = workspace_ack(
-                            &request.workspace_client,
-                            launcher_client::WorkspaceOperation::DeleteRef {
-                                cwd: request.project_path.clone(),
-                                git_ref: safety_ref.clone(),
-                            },
-                        );
-                        tr!("errors.rollback_rejected_workspace_restored", error = error)
-                    }
-                    Err(restore_error) => tr!(
-                        "errors.rollback_and_safety_failed",
-                        error = error,
-                        restore_error = restore_error,
-                        safety_ref = safety_ref
-                    ),
-                },
-            );
-        }
-    };
-
-    let _ = workspace_ack(
-        &request.workspace_client,
-        launcher_client::WorkspaceOperation::DeleteRef {
-            cwd: request.project_path.clone(),
-            git_ref: safety_ref,
-        },
-    );
-    let cleanup_error = workspace_ack(
-        &request.workspace_client,
-        launcher_client::WorkspaceOperation::DeleteTurnRefsAfter {
-            cwd: request.project_path.clone(),
-            session_id,
-            retained_turn_count: request.retained_turn_count,
-            previous_turn_count: request.previous_turn_count,
-        },
-    )
-    .err()
-    .map(|error| error.to_string());
-
-    Ok(PreparedMessageRewind {
-        authoritative: None,
-        provider_rewind_cursor,
-        claude_fork,
-        prepared_driver,
-        reset_native_session: request.rollback_turns > 0
-            && request.retained_turn_count == 0
-            && matches!(
-                request.provider,
-                ProviderKind::Antigravity
-                    | ProviderKind::Claude
-                    | ProviderKind::Cursor
-                    | ProviderKind::Grok
-            ),
-        cleanup_error,
-    })
-}
-
-type ProviderRewindResult = (
-    Option<ProviderResumeCursor>,
-    Option<launcher_client::provider_session::ProviderSessionFork>,
-    Option<PreparedDriver>,
-);
-
-fn perform_provider_rewind(
-    request: &mut MessageRewindRequest,
-) -> anyhow::Result<ProviderRewindResult> {
-    let provider = request.provider;
-    let reset_native_session = request.rollback_turns > 0
-        && request.retained_turn_count == 0
-        && matches!(
-            provider,
-            ProviderKind::Antigravity
-                | ProviderKind::Claude
-                | ProviderKind::Cursor
-                | ProviderKind::Grok
-        );
-    if request.rollback_turns == 0 || reset_native_session {
-        return Ok((None, None, None));
-    }
-
-    match provider {
-        ProviderKind::Claude => {
-            let Some(ProviderResumeCursor::Claude {
-                session_id: native_session_id,
-                ..
-            }) = request.provider_cursor.as_ref()
-            else {
-                anyhow::bail!(tr!(
-                    "errors.provider_native_cursor_unavailable",
-                    provider = "Claude"
-                ));
-            };
-            let fork = request.workspace_client.fork_provider_session(
-                launcher_client::provider_session::ProviderSessionForkRequest::Claude {
-                    session_id: native_session_id.clone(),
-                    resume_at: request.provider_resume_at.clone(),
-                    turn_count: request.provider_turn_count,
-                    title: tr!(
-                        "session.rewind_title",
-                        title = request.session_title.as_str()
-                    ),
-                },
-            )?;
-            Ok((None, Some(fork), None))
-        }
-        ProviderKind::OpenCode => {
-            let cursor = if let Some(driver) = request.driver.as_ref() {
-                driver.rollback(request.rollback_turns)?.ok_or_else(|| {
-                    anyhow::anyhow!("OpenCode returned no cursor for the rewound session")
-                })?
-            } else {
-                let Some(ProviderResumeCursor::OpenCode {
-                    session_id: native_session_id,
-                    ..
-                }) = request.provider_cursor.as_ref()
-                else {
-                    anyhow::bail!(tr!(
-                        "errors.provider_native_cursor_unavailable",
-                        provider = "OpenCode"
-                    ));
-                };
-                let binary = request.binary.as_deref().ok_or_else(|| {
-                    anyhow::anyhow!(tr!("errors.provider_not_found", provider = "OpenCode"))
-                })?;
-                request
-                    .workspace_client
-                    .fork_provider_session(
-                        launcher_client::provider_session::ProviderSessionForkRequest::OpenCode {
-                            binary: binary.to_owned(),
-                            session_id: native_session_id.clone(),
-                            turn_count: request.provider_turn_count,
-                        },
-                    )?
-                    .cursor
-            };
-            Ok((Some(cursor), None, None))
-        }
-        ProviderKind::Amp => {
-            let Some(ProviderResumeCursor::Amp {
-                thread_id: native_thread_id,
-                fork_context,
-            }) = request.provider_cursor.as_ref()
-            else {
-                anyhow::bail!(tr!(
-                    "errors.provider_native_thread_cursor_unavailable",
-                    provider = "Amp"
-                ));
-            };
-            let binary = request.binary.as_deref().ok_or_else(|| {
-                anyhow::anyhow!(tr!("errors.provider_not_found", provider = "Amp"))
-            })?;
-            let cursor = request
-                .workspace_client
-                .fork_provider_session(
-                    launcher_client::provider_session::ProviderSessionForkRequest::Amp {
-                        binary: binary.to_owned(),
-                        cwd: request.project_path.clone(),
-                        thread_id: native_thread_id.clone(),
-                        fork_context: fork_context.clone(),
-                        turn_count: request.provider_turn_count,
-                    },
-                )?
-                .cursor;
-            Ok((Some(cursor), None, None))
-        }
-        ProviderKind::Antigravity => {
-            let source = request.cursor_source.as_ref().ok_or_else(|| {
-                anyhow::anyhow!(tr!(
-                    "errors.provider_launcher_task_unavailable",
-                    provider = "Antigravity"
-                ))
-            })?;
-            Ok((
-                Some(
-                    request
-                        .workspace_client
-                        .fork_provider_session(
-                            launcher_client::provider_session::ProviderSessionForkRequest::Antigravity {
-                                source: source.clone(),
-                                turn_count: request.retained_turn_count,
-                            },
-                        )?
-                        .cursor,
-                ),
-                None,
-                None,
-            ))
-        }
-        ProviderKind::Cursor => {
-            let source = request.cursor_source.as_ref().ok_or_else(|| {
-                anyhow::anyhow!(tr!(
-                    "errors.provider_launcher_task_unavailable",
-                    provider = "Cursor"
-                ))
-            })?;
-            Ok((
-                Some(
-                    request
-                        .workspace_client
-                        .fork_provider_session(
-                            launcher_client::provider_session::ProviderSessionForkRequest::Cursor {
-                                source: source.clone(),
-                                turn_count: request.retained_turn_count,
-                            },
-                        )?
-                        .cursor,
-                ),
-                None,
-                None,
-            ))
-        }
-        ProviderKind::Grok => {
-            let Some(ProviderResumeCursor::Grok {
-                session_id: native_session_id,
-            }) = request.provider_cursor.as_ref()
-            else {
-                anyhow::bail!(tr!(
-                    "errors.provider_native_cursor_unavailable",
-                    provider = "Grok"
-                ));
-            };
-            let binary = request.binary.as_deref().ok_or_else(|| {
-                anyhow::anyhow!(tr!("errors.provider_not_found", provider = "Grok Build"))
-            })?;
-            let cursor = request
-                .workspace_client
-                .fork_provider_session(
-                    launcher_client::provider_session::ProviderSessionForkRequest::Grok {
-                        binary: binary.to_owned(),
-                        cwd: request.project_path.clone(),
-                        session_id: native_session_id.clone(),
-                        turn_count: request.provider_turn_count,
-                    },
-                )?
-                .cursor;
-            Ok((Some(cursor), None, None))
-        }
-        ProviderKind::Codex | ProviderKind::DeepSeek | ProviderKind::OhMyPi | ProviderKind::Pi => {
-            let mut prepared_driver = None;
-            let driver = if let Some(driver) = request.driver.as_ref() {
-                driver.clone()
-            } else {
-                let start = request.driver_start.take().ok_or_else(|| {
-                    anyhow::anyhow!(tr!(
-                        "errors.provider_not_found",
-                        provider = provider.display_name()
-                    ))
-                })?;
-                let prepared = start_driver(start, request.project_path.clone())?;
-                let driver = prepared.handle.clone();
-                prepared_driver = Some(prepared);
-                driver
-            };
-            let cursor = driver.rollback(request.rollback_turns)?;
-            Ok((cursor, None, prepared_driver))
-        }
-        // Unreachable through the UI, which hides rewinding for providers that
-        // answer `supports_conversation_rollback` with false.
-        ProviderKind::Fx | ProviderKind::Kimi => Err(anyhow::anyhow!(tr!(
-            "errors.provider_turn_branching_unsupported",
-            provider = provider.display_name()
-        ))),
-    }
+    Ok(PreparedSubmission { workspace, driver })
 }
 
 /// Everything a response fork needs after the click has been accepted.
@@ -932,7 +417,7 @@ fn perform_provider_rewind(
 /// The session is a point-in-time snapshot: provider branching may take long
 /// enough for the user to navigate elsewhere, but the resulting task must
 /// still end at the response they chose. Provider RPCs, process startup,
-/// native transcript I/O, and Git ref copying are all performed by
+/// and native transcript I/O are performed by
 /// [`perform_response_fork`] on the background executor.
 struct ResponseForkRequest {
     workspace_client: launcher_client::WorkspaceClient,
@@ -981,7 +466,6 @@ struct PreparedResponseFork {
     committed: bool,
     forked: AgentSession,
     prepared_driver: Option<PreparedDriver>,
-    checkpoint_warning: Option<String>,
 }
 
 type ProviderForkResult = (
@@ -1251,29 +735,10 @@ fn perform_response_fork(mut request: ResponseForkRequest) -> Result<PreparedRes
         }
     }
 
-    let fork_id = forked.id;
-    for turn in &mut forked.turns {
-        if let Some(checkpoint) = turn.checkpoint.as_mut() {
-            checkpoint.git_ref = checkpoint::checkpoint_ref(fork_id, checkpoint.turn_count);
-        }
-    }
-    let checkpoint_warning = workspace_ack(
-        &request.workspace_client,
-        launcher_client::WorkspaceOperation::CopySessionRefs {
-            cwd: request.source_workspace_path.clone(),
-            source_session_id: request.source.id,
-            target_session_id: fork_id,
-            through_turn_count: request.turn_count,
-        },
-    )
-    .err()
-    .map(|error| error.to_string());
-
     Ok(PreparedResponseFork {
         committed: false,
         forked,
         prepared_driver,
-        checkpoint_warning,
     })
 }
 
@@ -1646,7 +1111,6 @@ impl Launcher {
                         self.user_input_answer
                             .update(cx, |input, cx| input.clear(cx));
                     }
-                    self.refresh_recovered_checkpoint(full.id, cx);
                 }
             }
         }
@@ -1814,7 +1278,6 @@ impl Launcher {
                         self.state.sessions[index] = session;
                     }
                     self.install_prepared_driver(session_id, prepared);
-                    self.refresh_recovered_checkpoint(session_id, cx);
                     if self.state.selected_session == Some(session_id) {
                         self.reset_visible_state();
                         self.reset_transcript_rows(self.transcript_row_count());
@@ -1856,92 +1319,19 @@ impl Launcher {
         }
     }
 
-    fn refresh_recovered_checkpoint(&self, session_id: Uuid, cx: &mut Context<Self>) {
-        let Some(turn) = self
-            .state
-            .sessions
-            .iter()
-            .find(|s| s.id == session_id)
-            .and_then(|s| s.turns.last())
-            .filter(|t| t.status != TurnStatus::Running && t.checkpoint.is_none())
-        else {
-            return;
-        };
-        if self.checkpoint_capture_pending(session_id, turn.turn_count) {
-            return;
-        }
-        let turn_id = turn.id;
-        let daemon = self.daemon.clone();
-        cx.spawn(async move |launcher, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let client = daemon.client();
-                    let result = read_published_checkpoint(&client, session_id, turn_id);
-                    (client, result)
-                })
-                .await;
-            let (client, Ok(Some(checkpoint))) = result else {
-                return;
-            };
-            let _ = launcher.update(cx, |launcher, cx| {
-                if client.is_disconnected() {
-                    return;
-                }
-                let previous = launcher.snapshot_selected_transcript_rows(session_id);
-                // Do not dirty the transcript or replace later live events.
-                if let Some(session) = launcher
-                    .state
-                    .sessions
-                    .iter_mut()
-                    .find(|s| s.id == session_id)
-                    && merge_published_checkpoint(session, turn_id, checkpoint)
-                {
-                    launcher.invalidate_checkpoint_refs();
-                    if let Some(previous) = previous {
-                        launcher.splice_transcript_rows_after_visibility_change(&previous);
-                        launcher.remeasure_changed_files(turn_id);
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
     fn interrupt_orphaned_runtime(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
-        let project_paths = self
-            .state
-            .projects
-            .iter()
-            .map(|project| (project.id, project.path.clone()))
-            .collect::<HashMap<_, _>>();
-        let mut checkpoint = None;
         if let Some(session) = self.state.session_mut(session_id) {
             if !session.status.is_busy() {
                 return;
             }
             session.status = SessionStatus::Idle;
-            let interrupted_turn_count = session
+            if let Some(turn) = session
                 .turns
                 .last_mut()
                 .filter(|turn| turn.status == TurnStatus::Running)
-                .map(|turn| {
-                    turn.status = TurnStatus::Interrupted;
-                    turn.completed_at = Some(unix_time());
-                    turn.turn_count
-                });
-            if let Some(turn_count) = interrupted_turn_count {
-                let project_path = session
-                    .workspace
-                    .path()
-                    .map(Path::to_path_buf)
-                    .or_else(|| project_paths.get(&session.project_id).cloned());
-                checkpoint = project_path.map(|project_path| PendingCheckpointCapture {
-                    session_id,
-                    turn_count,
-                    project_path,
-                });
+            {
+                turn.status = TurnStatus::Interrupted;
+                turn.completed_at = Some(unix_time());
             }
             for message in &mut session.messages {
                 message.streaming = false;
@@ -1960,10 +1350,6 @@ impl Launcher {
             session
                 .transcript_blocks
                 .retain(|block| !block.activities.is_empty());
-        }
-        if let Some(checkpoint) = checkpoint {
-            self.pending_checkpoint_captures.push(checkpoint);
-            self.start_pending_checkpoint_captures(cx);
         }
         if self.state.selected_session == Some(session_id) {
             self.reset_visible_state();
@@ -2754,195 +2140,7 @@ impl Launcher {
         }
     }
 
-    fn checkpoint_capture_pending(&self, session_id: Uuid, turn_count: usize) -> bool {
-        self.checkpoint_captures_in_flight
-            .contains(&(session_id, turn_count))
-            || self
-                .pending_checkpoint_captures
-                .iter()
-                .any(|capture| capture.session_id == session_id && capture.turn_count == turn_count)
-    }
-
-    fn ending_checkpoint_pending(&self, session_id: Uuid) -> bool {
-        self.state
-            .sessions
-            .iter()
-            .find(|session| session.id == session_id)
-            .and_then(|session| session.turns.last())
-            .filter(|turn| turn.status != TurnStatus::Running)
-            .is_some_and(|turn| self.checkpoint_capture_pending(session_id, turn.turn_count))
-    }
-
-    fn defer_queue_drain(&mut self, session_id: Uuid) {
-        if !self.pending_queue_drains.contains(&session_id) {
-            self.pending_queue_drains.push(session_id);
-        }
-    }
-
-    /// Queues the newest finished turn's checkpoint for capture.
-    ///
-    /// Bookkeeping only. The capture itself is upwards of ten `git`
-    /// invocations, one of them a `git add -A` over the whole worktree, and the
-    /// hottest caller is the driver-event drain that shares the UI thread with
-    /// rendering — so the work belongs to
-    /// [`Self::start_pending_checkpoint_captures`], which every caller that
-    /// holds a `Context` runs straight after queueing.
-    pub(super) fn capture_latest_turn_checkpoint_for(&mut self, session_id: Uuid) {
-        let Some((session, turn_count)) = self
-            .state
-            .sessions
-            .iter()
-            .find(|session| session.id == session_id)
-            .and_then(|session| {
-                session
-                    .turns
-                    .last()
-                    .filter(|turn| turn.status != TurnStatus::Running)
-                    .map(|turn| (session, turn.turn_count))
-            })
-        else {
-            return;
-        };
-        if self.checkpoint_capture_pending(session_id, turn_count) {
-            return;
-        }
-        let Some(project_path) = self
-            .workspace_path_for_session(session)
-            .map(std::path::Path::to_path_buf)
-        else {
-            return;
-        };
-        self.pending_checkpoint_captures
-            .push(PendingCheckpointCapture {
-                session_id,
-                turn_count,
-                project_path,
-            });
-    }
-
-    /// Runs queued turn checkpoints on the background executor.
-    ///
-    /// A capture lands a frame or many later, and the turn it belongs to may be
-    /// gone by then, so the result is matched back by turn count rather than
-    /// position. Nothing on screen waits for it: the transcript's rewind
-    /// affordance appears when `invalidate_checkpoint_refs` prompts the next
-    /// prefetch to notice the new ref.
-    pub(super) fn start_pending_checkpoint_captures(&mut self, cx: &mut Context<Self>) {
-        for request in std::mem::take(&mut self.pending_checkpoint_captures) {
-            let PendingCheckpointCapture {
-                session_id,
-                turn_count,
-                project_path,
-            } = request;
-            if !self
-                .checkpoint_captures_in_flight
-                .insert((session_id, turn_count))
-            {
-                continue;
-            }
-            let workspace = launcher_client::WorkspaceClient::supervised(&self.daemon);
-            cx.spawn(async move |launcher, cx| {
-                let captured = cx
-                    .background_executor()
-                    .spawn({
-                        let project_path = project_path.clone();
-                        async move {
-                            match workspace.request(
-                                launcher_client::WorkspaceOperation::CaptureTurn {
-                                    cwd: project_path,
-                                    session_id,
-                                    turn_count,
-                                },
-                            )? {
-                                launcher_client::WorkspaceResult::Checkpoint { checkpoint } => {
-                                    Ok(checkpoint)
-                                }
-                                _ => anyhow::bail!(
-                                    "the daemon returned an invalid checkpoint response"
-                                ),
-                            }
-                        }
-                    })
-                    .await;
-                launcher
-                    .update(cx, |launcher, cx| {
-                        launcher
-                            .checkpoint_captures_in_flight
-                            .remove(&(session_id, turn_count));
-                        let selected = launcher.state.selected_session == Some(session_id);
-                        if selected {
-                            launcher.sync_transcript_rows();
-                        }
-                        let previous_kinds = if selected {
-                            launcher.transcript_row_kinds.borrow().clone()
-                        } else {
-                            Vec::new()
-                        };
-                        let checkpoint = match captured {
-                            Ok(checkpoint) => checkpoint,
-                            Err(error) => {
-                                launcher.show_toast(tr!(
-                                    "errors.capture_turn_checkpoint",
-                                    error = error
-                                ));
-                                Checkpoint {
-                                    turn_count,
-                                    git_ref: checkpoint::checkpoint_ref(session_id, turn_count),
-                                    status: CheckpointStatus::Error,
-                                    files: Vec::new(),
-                                    additions: 0,
-                                    deletions: 0,
-                                    created_at: unix_time(),
-                                }
-                            }
-                        };
-                        launcher.invalidate_checkpoint_refs();
-                        let mut attached_turn_id = None;
-                        if let Some(session) = launcher.state.session_mut(session_id)
-                            && let Some(turn) = session
-                                .turns
-                                .iter_mut()
-                                .find(|turn| turn.turn_count == turn_count)
-                        {
-                            turn.checkpoint = Some(checkpoint);
-                            attached_turn_id = Some(turn.id);
-                        }
-                        if let Some(turn_id) = attached_turn_id
-                            && selected
-                        {
-                            // Reconcile a standalone card by row identity, then
-                            // remeasure the terminal response when the card is
-                            // hosted inline before its footer.
-                            launcher
-                                .splice_transcript_rows_after_visibility_change(&previous_kinds);
-                            launcher.remeasure_changed_files(turn_id);
-                        }
-                        let resume_queue = launcher.pending_queue_drains.contains(&session_id);
-                        if resume_queue {
-                            launcher.pending_queue_drains.retain(|id| *id != session_id);
-                            launcher.drain_queued_message(session_id, cx);
-                        }
-                        cx.notify();
-                        if attached_turn_id.is_some() {
-                            // Let the new transcript row paint before SQLite work.
-                            // Without this save, a checkpoint that lands after the
-                            // turn's final stream save can disappear on relaunch.
-                            cx.spawn(async move |launcher, cx| {
-                                cx.background_executor().timer(STREAM_FRAME_INTERVAL).await;
-                                let _ = launcher
-                                    .update(cx, |launcher, _| launcher.save_task_projection());
-                            })
-                            .detach();
-                        }
-                    })
-                    .ok();
-            })
-            .detach();
-        }
-    }
-
-    // A daemon which owns the transcript must own its provider and
-    // checkpoint changes as one operation. Keep the local path for older v9.
+    // Keep provider and transcript forks together on the daemon when supported.
     fn history_authority(&self) -> Option<launcher_client::DaemonClient> {
         let client = self.daemon.client();
         client
@@ -3009,15 +2207,15 @@ impl Launcher {
                                 expected_tail_id,
                             },
                         ) {
-                            Ok(launcher_client::ResponsePayload::SessionForked {
-                                session,
-                                checkpoint_warning,
-                            }) if session.id != session_id => Ok(PreparedResponseFork {
-                                committed: true,
-                                forked: session,
-                                prepared_driver: None,
-                                checkpoint_warning,
-                            }),
+                            Ok(launcher_client::ResponsePayload::SessionForked { session })
+                                if session.id != session_id =>
+                            {
+                                Ok(PreparedResponseFork {
+                                    committed: true,
+                                    forked: session,
+                                    prepared_driver: None,
+                                })
+                            }
                             Ok(_) => Err(tr!("session.response_unavailable")),
                             Err(e) => Err(e.to_string()),
                         }
@@ -3146,7 +2344,6 @@ impl Launcher {
             committed,
             forked,
             prepared_driver,
-            checkpoint_warning,
         } = match result {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -3170,7 +2367,6 @@ impl Launcher {
         {
             self.install_prepared_driver(session_id, prepared);
         }
-        self.invalidate_checkpoint_refs();
 
         let fork_id = forked.id;
         if committed {
@@ -3187,573 +2383,8 @@ impl Launcher {
         }
         self.select_session(fork_id, cx);
         self.drain_queued_message(session_id, cx);
-        match checkpoint_warning {
-            Some(error) => self
-                .show_warning_toast(tr!("session.forked_with_checkpoint_warning", error = error)),
-            None => self.show_success_toast(tr!("session.forked_from_response")),
-        }
+        self.show_success_toast(tr!("session.forked_from_response"));
         cx.notify();
-    }
-
-    pub(super) fn begin_message_edit(
-        &mut self,
-        action: UserMessageAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let UserMessageAction {
-            session_id,
-            message_id,
-            turn_count,
-        } = action;
-        if self.active_page.is_some() || self.state.selected_session != Some(session_id) {
-            return;
-        }
-        let Some((message_index, initial_message, attachments)) = self
-            .state
-            .sessions
-            .iter()
-            .find(|session| {
-                session.id == session_id
-                    && session.provider.supports_conversation_rollback()
-                    && matches!(session.status, SessionStatus::Idle | SessionStatus::Failed)
-            })
-            .and_then(|session| {
-                let turn = session
-                    .turns
-                    .iter()
-                    .find(|turn| turn.turn_count == turn_count)?;
-                session
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, message)| {
-                        (message.id == message_id
-                            && message.turn_id == Some(turn.id)
-                            && message.role == MessageRole::User)
-                            .then(|| {
-                                (
-                                    index,
-                                    message.visible_content().to_owned(),
-                                    message.attachments.clone(),
-                                )
-                            })
-                    })
-            })
-        else {
-            self.show_default_toast(tr!("session.message_not_editable"));
-            cx.notify();
-            return;
-        };
-
-        let input = cx.new(|cx| ComposerInput::new(window, cx).padding_x(px(12.0), cx));
-        input.update(cx, |input, cx| input.set_content(initial_message, cx));
-        cx.subscribe(
-            &input,
-            |this: &mut Self, _, event: &ComposerEvent, cx| match event {
-                ComposerEvent::Submit(prompt) => {
-                    this.submit_message_edit_prompt(prompt.clone(), cx)
-                }
-                // An edited past message resubmits from that point; there is
-                // no running turn for it to steer.
-                ComposerEvent::SubmitSteer(prompt) => {
-                    this.submit_message_edit_prompt(prompt.clone(), cx)
-                }
-                ComposerEvent::SteerQueued => {}
-                ComposerEvent::Edited => cx.notify(),
-                ComposerEvent::Focus => {}
-                ComposerEvent::BackspaceOnEmpty => {}
-            },
-        )
-        .detach();
-        self.message_edit = Some(MessageEdit {
-            session_id,
-            message_id,
-            turn_count,
-            input: input.clone(),
-            attachments,
-        });
-        self.hide_toast();
-        self.remeasure_transcript_message(message_index);
-        self.reveal_transcript_message(message_index);
-        let focus_handle = input.read(cx).focus();
-        window.focus(&focus_handle, cx);
-        cx.notify();
-    }
-
-    pub(super) fn cancel_message_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .message_edit
-            .as_ref()
-            .is_some_and(|edit| self.submission_preparations.contains_key(&edit.session_id))
-        {
-            return;
-        }
-        let Some(edit) = self.message_edit.take() else {
-            return;
-        };
-        let message_index = self.selected_session().and_then(|session| {
-            session
-                .messages
-                .iter()
-                .position(|message| message.id == edit.message_id)
-        });
-        if let Some(message_index) = message_index {
-            self.remeasure_transcript_message(message_index);
-        }
-        let focus_handle = self.composer_focus(cx);
-        window.focus(&focus_handle, cx);
-        cx.notify();
-    }
-
-    pub(super) fn submit_message_edit(&mut self, cx: &mut Context<Self>) {
-        let prompt = self
-            .message_edit
-            .as_ref()
-            .map(|edit| edit.input.read(cx).content(cx).to_owned())
-            .unwrap_or_default();
-        self.submit_message_edit_prompt(prompt, cx);
-    }
-
-    fn submit_message_edit_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
-        let Some(edit) = self.message_edit.clone() else {
-            return;
-        };
-        if self.submission_preparations.contains_key(&edit.session_id) {
-            return;
-        }
-        // Keyboard submission clears ComposerInput after emitting its event.
-        // Use the event's captured value rather than rereading the field; the
-        // button path enters here with its own pre-clear content as well.
-        let prompt = prompt.trim().to_owned();
-        if prompt.is_empty() && edit.attachments.is_empty() {
-            self.show_warning_toast(tr!("session.edited_message_empty"));
-            cx.notify();
-            return;
-        }
-        let mentions = edit
-            .attachments
-            .iter()
-            .map(|attachment| attachment.mention.clone())
-            .collect::<Vec<_>>();
-        let provider_prompt = composer::merged_submission(&prompt, &mentions)
-            .expect("edited text or retained attachments always form a submission");
-        let display_content = (!edit.attachments.is_empty()).then_some(prompt);
-        self.start_message_rewind(
-            edit.clone(),
-            ComposerSubmission {
-                queued_message_id: None,
-                prompt: provider_prompt,
-                display_content,
-                attachments: edit.attachments,
-            },
-            cx,
-        );
-    }
-
-    fn start_message_rewind(
-        &mut self,
-        edit: MessageEdit,
-        submission: ComposerSubmission,
-        cx: &mut Context<Self>,
-    ) {
-        let session_id = edit.session_id;
-        let turn_count = edit.turn_count;
-        let retained_turn_count = turn_count.saturating_sub(1);
-        let Some(source) = self
-            .state
-            .sessions
-            .iter()
-            .find(|session| session.id == session_id)
-            .filter(|session| {
-                session
-                    .turns
-                    .iter()
-                    .any(|turn| turn.turn_count == turn_count)
-            })
-        else {
-            self.show_toast(tr!("session.message_unavailable"));
-            cx.notify();
-            return;
-        };
-        if self.state.selected_session != Some(session_id) {
-            self.show_warning_toast(tr!("session.select_before_rewind"));
-            cx.notify();
-            return;
-        }
-        if self.promptless_runtime_starts.contains(&session_id)
-            || !matches!(source.status, SessionStatus::Idle | SessionStatus::Failed)
-        {
-            self.show_warning_toast(tr!("session.stop_before_rewind"));
-            cx.notify();
-            return;
-        }
-        let rollback_turns = source.provider_turns_after(retained_turn_count);
-        if !source.provider.supports_conversation_rollback()
-            || (rollback_turns > 0 && source.provider_cursor.is_none())
-        {
-            self.show_toast(tr!(
-                "session.provider_cannot_rewind",
-                provider = source.provider.display_name()
-            ));
-            cx.notify();
-            return;
-        }
-        let Some(project_path) = self
-            .workspace_path_for_session(&source)
-            .map(std::path::Path::to_path_buf)
-        else {
-            self.show_toast(tr!("errors.task_project_not_found"));
-            cx.notify();
-            return;
-        };
-        let authority = self.history_authority();
-        let expected_tail_id = source.turns.last().map(|turn| turn.id);
-        let provider_turn_count = source
-            .turns
-            .iter()
-            .take(retained_turn_count)
-            .filter(|turn| turn.provider_turn_started)
-            .count();
-        let provider_resume_at = retained_turn_count
-            .checked_sub(1)
-            .and_then(|index| source.turns.get(index))
-            .and_then(|turn| turn.provider_resume_at.clone());
-        let driver = self
-            .runtimes
-            .get(&session_id)
-            .map(|runtime| runtime.driver.clone());
-        let needs_binary = authority.is_none()
-            && rollback_turns > 0
-            && (matches!(source.provider, ProviderKind::Amp)
-                || (source.provider == ProviderKind::OpenCode && driver.is_none())
-                || (source.provider == ProviderKind::Grok && retained_turn_count > 0));
-        let binary = needs_binary
-            .then(|| {
-                self.probes
-                    .iter()
-                    .find(|probe| probe.provider == source.provider)
-                    .and_then(|probe| probe.path.clone())
-            })
-            .flatten();
-        if needs_binary && binary.is_none() {
-            self.show_toast(tr!(
-                "errors.provider_not_found",
-                provider = source.provider.display_name()
-            ));
-            cx.notify();
-            return;
-        }
-        let driver_start = if authority.is_none()
-            && rollback_turns > 0
-            && matches!(
-                source.provider,
-                ProviderKind::Codex
-                    | ProviderKind::DeepSeek
-                    | ProviderKind::OhMyPi
-                    | ProviderKind::Pi
-            )
-            && driver.is_none()
-        {
-            match self.driver_start_request_for_session(&source, project_path.clone()) {
-                Ok(request) => Some(request),
-                Err(error) => {
-                    self.show_toast(error.to_string());
-                    cx.notify();
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        let previous_status = source.status;
-        let previous_turn_count = source.turns.len();
-        let provider = source.provider;
-        let provider_cursor = source.provider_cursor.clone();
-        let session_title = source.display_title().to_owned();
-        let cursor_source = matches!(provider, ProviderKind::Antigravity | ProviderKind::Cursor)
-            .then(|| source.clone());
-        let edited_message_id = edit.message_id;
-        let Some(edited_message_index) = source
-            .turns
-            .iter()
-            .find(|turn| turn.turn_count == turn_count)
-            .and_then(|turn| {
-                source.messages.iter().position(|message| {
-                    message.id == edited_message_id
-                        && message.turn_id == Some(turn.id)
-                        && message.role == MessageRole::User
-                })
-            })
-        else {
-            self.show_toast(tr!("session.message_unavailable"));
-            cx.notify();
-            return;
-        };
-        let request = MessageRewindRequest {
-            workspace_client: launcher_client::WorkspaceClient::supervised(&self.daemon),
-            session_id,
-            provider,
-            provider_cursor,
-            session_title,
-            cursor_source,
-            previous_turn_count,
-            project_path,
-            retained_turn_count,
-            rollback_turns,
-            provider_turn_count,
-            provider_resume_at,
-            binary,
-            driver,
-            driver_start,
-        };
-
-        // Optimistically leave edit mode and show the replacement bubble at
-        // accept time. The main composer switches to its non-cancellable
-        // spinner while every Git, process, native transcript, and provider
-        // operation runs off the UI thread. Failure restores both the original
-        // bubble and this edit input.
-        let original_message = self.state.session_mut(session_id).and_then(|session| {
-            let message = session
-                .messages
-                .iter_mut()
-                .find(|message| message.id == edited_message_id)?;
-            let original = message.clone();
-            message.content = submission.prompt.clone();
-            message.display_content = submission.display_content.clone();
-            message.attachments = submission.attachments.clone();
-            session.status = SessionStatus::Connecting;
-            session.updated_at = unix_time();
-            Some(original)
-        });
-        let Some(original_message) = original_message else {
-            self.show_toast(tr!("session.message_unavailable"));
-            cx.notify();
-            return;
-        };
-        self.message_edit = None;
-        self.clear_session_unread(session_id);
-        self.submission_preparations
-            .insert(session_id, submission.clone());
-        self.hide_toast();
-        self.remeasure_transcript_message(edited_message_index);
-        cx.notify();
-
-        cx.spawn(async move |launcher, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    if let Some(client) = authority {
-                        match client.request(
-                            session_id,
-                            Uuid::nil(),
-                            launcher_client::Command::RewindSessionToMessage {
-                                turn_count,
-                                expected_tail_id,
-                            },
-                        ) {
-                            Ok(launcher_client::ResponsePayload::SessionRewound {
-                                session,
-                                cleanup_warning,
-                            }) if session.id == session_id => Ok(PreparedMessageRewind {
-                                authoritative: Some(session),
-                                prepared_driver: None,
-                                provider_rewind_cursor: None,
-                                claude_fork: None,
-                                reset_native_session: false,
-                                cleanup_error: cleanup_warning,
-                            }),
-                            Ok(_) => Err(tr!("session.message_unavailable")),
-                            Err(e) => Err(e.to_string()),
-                        }
-                    } else {
-                        perform_message_rewind(request)
-                    }
-                })
-                .await;
-            let _ = launcher.update(cx, move |launcher, cx| {
-                launcher.finish_message_rewind(
-                    edit,
-                    submission,
-                    edited_message_id,
-                    original_message,
-                    previous_status,
-                    result,
-                    cx,
-                );
-            });
-        })
-        .detach();
-    }
-
-    fn finish_message_rewind(
-        &mut self,
-        edit: MessageEdit,
-        submission: ComposerSubmission,
-        edited_message_id: Uuid,
-        original_message: Message,
-        previous_status: SessionStatus,
-        result: Result<PreparedMessageRewind, String>,
-        cx: &mut Context<Self>,
-    ) {
-        let session_id = edit.session_id;
-        let turn_count = edit.turn_count;
-        if self.submission_preparations.remove(&session_id).is_none() {
-            return;
-        }
-        let selected = self.state.selected_session == Some(session_id);
-        let prepared = match result {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                if let Some(session) = self.state.session_mut(session_id) {
-                    if let Some(message) = session
-                        .messages
-                        .iter_mut()
-                        .find(|message| message.id == edited_message_id)
-                    {
-                        *message = original_message;
-                    }
-                    if session.status == SessionStatus::Connecting {
-                        session.status = previous_status;
-                    }
-                }
-                if selected && self.message_edit.is_none() {
-                    self.message_edit = Some(edit.clone());
-                }
-                if selected
-                    && let Some(message_index) = self.selected_session().and_then(|session| {
-                        session
-                            .messages
-                            .iter()
-                            .position(|message| message.id == edited_message_id)
-                    })
-                {
-                    self.remeasure_transcript_message(message_index);
-                }
-                self.show_toast(error);
-                cx.notify();
-                return;
-            }
-        };
-        let PreparedMessageRewind {
-            authoritative,
-            provider_rewind_cursor,
-            claude_fork,
-            mut prepared_driver,
-            reset_native_session,
-            cleanup_error,
-        } = prepared;
-        let retained_turn_count = turn_count.saturating_sub(1);
-        let Some(provider) = self
-            .state
-            .sessions
-            .iter()
-            .find(|session| session.id == session_id)
-            .map(|session| session.provider)
-        else {
-            return;
-        };
-        if selected {
-            self.sync_transcript_rows();
-        }
-        let previous_kinds = if selected {
-            self.transcript_row_kinds.borrow().clone()
-        } else {
-            Vec::new()
-        };
-        let remote_rewind = authoritative.is_some();
-        if let Some(restored) = authoritative {
-            // The server has already truncated and persisted the projection.
-            // Re-running the legacy edit would erase remapped provider cursors.
-            if let Some(session) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
-                *session = restored;
-            }
-        } else if let Some(session) = self.state.session_mut(session_id) {
-            if let Some(fork) = &claude_fork {
-                for turn in session.turns.iter_mut().take(retained_turn_count) {
-                    if let Some(remapped) = turn
-                        .provider_resume_at
-                        .as_ref()
-                        .and_then(|message_id| fork.message_ids.get(message_id))
-                        .cloned()
-                    {
-                        turn.provider_resume_at = Some(remapped);
-                    }
-                }
-                session.provider_cursor = Some(fork.cursor.clone());
-            } else if reset_native_session {
-                session.provider_cursor = None;
-            } else if let Some(cursor) = provider_rewind_cursor.clone() {
-                session.provider_cursor = Some(cursor);
-            }
-            session.truncate_after_turn(retained_turn_count);
-            session.status = SessionStatus::Idle;
-        }
-
-        if let Some(prepared) = prepared_driver.as_mut() {
-            // Startup announces the source cursor before a cold driver-backed
-            // rollback finishes. It is stale now; do not let it overwrite the
-            // rewound cursor after this driver is installed.
-            while prepared.events.try_recv().is_ok() {}
-        }
-        if let Some(prepared) = prepared_driver {
-            self.install_prepared_driver(session_id, prepared);
-        }
-        if remote_rewind
-            || claude_fork.is_some()
-            || reset_native_session
-            || (matches!(
-                provider,
-                ProviderKind::Amp
-                    | ProviderKind::Antigravity
-                    | ProviderKind::Cursor
-                    | ProviderKind::DeepSeek
-                    | ProviderKind::OpenCode
-                    | ProviderKind::Grok
-            ) && provider_rewind_cursor.is_some())
-        {
-            // Headless drivers retain their original native session ID. Recreate
-            // them lazily so the next prompt resumes the fork instead.
-            if let Some(runtime) = self.runtimes.remove(&session_id) {
-                runtime.driver.close();
-            }
-            self.mark_background_work_lost(session_id);
-        } else if let Some(runtime) = self.runtimes.get_mut(&session_id) {
-            runtime
-                .pending_events
-                .retain(|event| matches!(event, DriverEvent::BackgroundWork(_)));
-            runtime.stream_remeasure_pending = false;
-            runtime.stream_phase = None;
-            runtime.pending_permission = None;
-            runtime.pending_user_input = None;
-            runtime.pending_computer_approval = None;
-        }
-        self.invalidate_checkpoint_refs();
-        if self
-            .message_edit
-            .as_ref()
-            .is_some_and(|current| current.session_id == session_id)
-        {
-            self.message_edit = None;
-        }
-        if selected {
-            self.activities_expanded.clear();
-            self.clear_expanded_activities();
-            self.expanded_turns.clear();
-            self.expanded_changed_files.clear();
-            self.transcript_control_focuses.borrow_mut().clear();
-            self.splice_transcript_rows_after_visibility_change(&previous_kinds);
-            self.show_toast(match cleanup_error {
-                None => tr!("session.rewound", turn = turn_count),
-                Some(error) => tr!(
-                    "session.rewound_with_stale_refs",
-                    turn = turn_count,
-                    error = error
-                ),
-            });
-        }
-        cx.notify();
-        self.submit_submission_for_session(session_id, submission, cx);
     }
 
     /// Resolves the turn options a driver should run with, dropping a reasoning
@@ -3985,7 +2616,6 @@ impl Launcher {
         };
         let project_id = session.project_id;
         let workspace = session.workspace.clone();
-        let next_turn_count = session.turns.len() + 1;
         let provisional_cwd = self
             .workspace_path_for_session(session)
             .map(Path::to_path_buf)
@@ -4033,8 +2663,6 @@ impl Launcher {
                         Some(driver_start),
                         session_id,
                         &naming_prompt,
-                        next_turn_count,
-                        false,
                     )
                 })
                 .await;
@@ -4068,11 +2696,7 @@ impl Launcher {
                 return;
             }
         };
-        let PreparedSubmission {
-            workspace,
-            checkpoint_warning: _,
-            driver,
-        } = prepared;
+        let PreparedSubmission { workspace, driver } = prepared;
         if !self
             .state
             .sessions
@@ -4183,13 +2807,14 @@ impl Launcher {
             self.steer_composer_submission(submission, cx);
             return;
         }
-        if session.is_busy() {
+        let session_id = session.id;
+        if session.is_busy() || self.defer_until_events_drained(session_id) {
             // While the agent is working, Enter queues a follow-up instead of
             // refusing the message. The queue drains once the turn settles.
-            self.enqueue_follow_up_submission(session.id, submission, cx);
+            self.enqueue_follow_up_submission(session_id, submission, cx);
             return;
         }
-        self.submit_submission_for_session(session.id, submission, cx);
+        self.submit_submission_for_session(session_id, submission, cx);
     }
 
     /// Deliver a steering message into the running turn. Providers without a
@@ -4359,6 +2984,27 @@ impl Launcher {
         self.steer_queued_message(session_id, message_id, cx);
     }
 
+    fn defer_queue_drain(&mut self, session_id: Uuid) {
+        if !self.pending_queue_drains.contains(&session_id) {
+            self.pending_queue_drains.push(session_id);
+        }
+    }
+
+    // The frame budget can expire immediately after TurnFinished. Handle
+    // buffered steer replies, remote prompts and process exits in order
+    // before reusing that runtime. The event pump schedules the next batch.
+    fn defer_until_events_drained(&mut self, session_id: Uuid) -> bool {
+        if self
+            .runtimes
+            .get(&session_id)
+            .is_some_and(|runtime| has_buffered_turn_events(&runtime.pending_events))
+        {
+            self.defer_queue_drain(session_id);
+            return true;
+        }
+        false
+    }
+
     /// Start the next queued follow-up as a fresh turn. Only called once a
     /// settled turn has been fully closed, so the session is Idle.
     fn drain_queued_message(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
@@ -4375,10 +3021,10 @@ impl Launcher {
         };
         if session.is_busy()
             || session.queued_messages.is_empty()
-            || self.ending_checkpoint_pending(session_id)
             // Messages parked behind a promptless provider start stay
             // queued until that runtime installs.
             || self.promptless_runtime_starts.contains(&session_id)
+            || self.defer_until_events_drained(session_id)
         {
             return;
         }
@@ -4414,11 +3060,6 @@ impl Launcher {
         else {
             return;
         };
-        if self.ending_checkpoint_pending(session_id) {
-            self.enqueue_follow_up_submission(session_id, submission, cx);
-            self.defer_queue_drain(session_id);
-            return;
-        }
         // A goal or restart already owns this session's next runtime.
         if self.promptless_runtime_starts.contains(&session_id) {
             self.enqueue_follow_up_submission(session_id, submission, cx);
@@ -4431,7 +3072,6 @@ impl Launcher {
         }
         let prompt = submission.prompt.clone();
         let human_prompt = submission.human_prompt();
-        let next_turn_count = session.turns.len() + 1;
         let project_id = session.project_id;
         let workspace = session.workspace.clone();
         let driver_start = (!self.runtimes.contains_key(&session_id)).then(|| {
@@ -4453,22 +3093,8 @@ impl Launcher {
             cx.notify();
             return;
         };
-        // Keep the normal send path when the user already had the warning
-        // in view. Queued work and private projectless chats run unattended.
-        let needs_rollback_notice = selected
-            && submission.queued_message_id.is_none()
-            && !project.is_projectless()
-            && !matches!(workspace, SessionWorkspace::NewWorktree { .. })
-            && !self.show_rollback_notice();
-        // Busy is visible before any Git work begins. The separate transient
-        // set keeps this non-cancellable phase visually distinct from a
-        // connecting provider, whose runtime already has a working Stop path.
-        //
-        // The turn also begins now, not once preparation settles: the sent
-        // message and its working indicator belong in the transcript the
-        // moment the submission is accepted — a first prompt otherwise leaves
-        // the empty state on screen for as long as a `git add -A` takes.
-        // Preparation failure unwinds the turn and restores the prompt.
+        // Publish the prompt immediately, even if a new worktree or provider
+        // still needs to start. A worktree failure restores the draft.
         if selected {
             self.sync_transcript_rows();
         }
@@ -4508,9 +3134,7 @@ impl Launcher {
             self.activities_expanded.clear();
             self.clear_expanded_activities();
             self.expanded_turns.clear();
-            self.expanded_changed_files.clear();
             self.transcript_control_focuses.borrow_mut().clear();
-            self.message_edit = None;
             self.hide_toast();
             self.transcript_anchor.set(transcript_anchor);
             // Provisional reservation: the anchored list has no measured
@@ -4531,7 +3155,19 @@ impl Launcher {
         }
         cx.notify();
 
-        let preparation_prompt = human_prompt;
+        // A running provider in an existing workspace needs no background preparation.
+        if driver_start.is_none() && !matches!(workspace, SessionWorkspace::NewWorktree { .. }) {
+            self.finish_submission_preparation(
+                session_id,
+                submission,
+                Ok(PreparedSubmission {
+                    workspace,
+                    driver: None,
+                }),
+                cx,
+            );
+            return;
+        }
         let workspace_client = launcher_client::WorkspaceClient::supervised(&self.daemon);
         cx.spawn(async move |launcher, cx| {
             let prepared = cx
@@ -4543,9 +3179,7 @@ impl Launcher {
                         workspace,
                         driver_start,
                         session_id,
-                        &preparation_prompt,
-                        next_turn_count,
-                        needs_rollback_notice,
+                        &human_prompt,
                     )
                 })
                 .await;
@@ -4590,15 +3224,6 @@ impl Launcher {
                     }
                     session.status = SessionStatus::Idle;
                 }
-                let notice = error.downcast_ref::<MissingRollbackNotice>();
-                if let Some(MissingRollbackNotice(path)) = notice {
-                    // Capture supersedes an older or still-pending branch
-                    // query. Publish the notice without another scan.
-                    self.branch_snapshots.invalidate(path);
-                    if let Query::Missing(token) = self.branch_snapshots.read(path) {
-                        self.branch_snapshots.fulfill(token, Ok(None));
-                    }
-                }
                 if selected {
                     if self
                         .transcript_anchor
@@ -4611,18 +3236,13 @@ impl Launcher {
                     self.splice_transcript_rows_after_visibility_change(&previous_kinds);
                 }
                 self.restore_paused_submission(session_id, submission, cx);
-                if notice.is_some() {
-                    self.show_warning_toast(error.to_string());
-                } else {
-                    self.show_toast(tr!("errors.create_worktree", error = error));
-                }
+                self.show_toast(tr!("errors.create_worktree", error = error));
                 cx.notify();
                 return;
             }
         };
         let PreparedSubmission {
             workspace,
-            checkpoint_warning,
             driver: prepared_driver,
         } = prepared;
         // The turn began at accept time; it must still be the untouched one
@@ -4665,24 +3285,13 @@ impl Launcher {
             Some(Ok(prepared)) => Ok(self.install_prepared_driver(session_id, prepared)),
             Some(Err(error)) => Err(error),
         };
-        self.invalidate_checkpoint_refs();
         if let Some(runtime) = self.runtimes.get_mut(&session_id) {
-            runtime
-                .pending_events
-                .retain(|event| matches!(event, DriverEvent::BackgroundWork(_)));
-            runtime.pending_steers.clear();
             runtime.stream_remeasure_pending = false;
             runtime.stream_phase = None;
             runtime.pending_permission = None;
             runtime.pending_user_input = None;
             runtime.pending_computer_approval = None;
             runtime.last_active_at = Instant::now();
-        }
-        // The transcript already shows the turn — the prompt message, its
-        // anchor, and the working indicator all landed at accept time. Only
-        // preparation's own output surfaces here.
-        if selected && let Some(warning) = checkpoint_warning {
-            self.show_warning_toast(warning);
         }
         let provider = self
             .state
@@ -4707,11 +3316,9 @@ impl Launcher {
             .find(|session| session.id == session_id)
             .map(submitted_prompt_identity)
             .unwrap_or((None, None));
-        let mut failed_to_start = false;
         match driver {
             Ok(driver) => driver.prompt(driver_prompt, turn_id, message_id),
             Err(error) => {
-                failed_to_start = true;
                 let message = tr!("errors.start_agent", error = error);
                 if let Some(session) = self.state.session_mut(session_id) {
                     session.status = SessionStatus::Failed;
@@ -4724,10 +3331,6 @@ impl Launcher {
         // cancel or a settled startup failure. The next frame must therefore
         // show Stop (or Send after failure), never the preparation spinner.
         self.submission_preparations.remove(&session_id);
-        if failed_to_start {
-            self.capture_latest_turn_checkpoint_for(session_id);
-            self.start_pending_checkpoint_captures(cx);
-        }
         cx.notify();
         // Persist on the next frame boundary. Saving is intentionally after
         // the spinner-to-Stop paint: SQLite or blob externalization must not
@@ -4785,9 +3388,6 @@ impl Launcher {
             self.refresh_composer_sources(cx);
         }
         self.maybe_refresh_background_work(cx);
-        // A finished turn asks for a checkpoint from a handler with no
-        // `Context`; this is where that `git` work leaves the UI thread.
-        self.start_pending_checkpoint_captures(cx);
         timer.stage("workspace_refresh");
         timer.finish(started.elapsed());
 
@@ -4964,11 +3564,7 @@ impl Launcher {
         if !self.pending_queue_drains.is_empty() {
             let drains = std::mem::take(&mut self.pending_queue_drains);
             for session_id in drains {
-                if self.ending_checkpoint_pending(session_id) {
-                    self.defer_queue_drain(session_id);
-                } else {
-                    self.drain_queued_message(session_id, cx);
-                }
+                self.drain_queued_message(session_id, cx);
             }
             changed = true;
         }
@@ -5000,6 +3596,15 @@ impl Launcher {
             }
         }
     }
+}
+
+fn has_buffered_turn_events(events: &VecDeque<DriverEvent>) -> bool {
+    events.iter().any(|event| {
+        !matches!(
+            event,
+            DriverEvent::BackgroundWork(_) | DriverEvent::RuntimeEventCursorAdvanced(_)
+        )
+    })
 }
 
 // Leave excess payloads in the receiver until the next stream frame. Keep
@@ -5075,38 +3680,24 @@ impl DrainTimer {
 }
 
 #[cfg(test)]
-mod checkpoint_notice_tests {
+mod queue_tests {
     use super::*;
-    use launcher_client::WorkspaceResult;
 
     #[test]
-    fn only_unannounced_missing_rollback_pauses_submission() {
-        let path = Path::new("/remote/project");
-        let missing = || Ok(WorkspaceResult::Bool { value: false });
-        let pause = pre_turn_checkpoint_warning(missing(), path, true).unwrap_err();
-        assert_eq!(
-            pause.downcast_ref::<MissingRollbackNotice>().unwrap().0,
-            path
-        );
-        assert!(
-            pre_turn_checkpoint_warning(missing(), path, false)
-                .unwrap()
-                .is_none()
-        );
-        for result in [WorkspaceResult::Bool { value: true }, WorkspaceResult::Ack] {
-            assert!(
-                pre_turn_checkpoint_warning(Ok(result), path, true)
-                    .unwrap()
-                    .is_none()
-            );
-        }
-        let error = anyhow::anyhow!("snapshot failed");
-        assert!(
-            pre_turn_checkpoint_warning(Err(error), path, true)
-                .unwrap()
-                .unwrap()
-                .contains("snapshot failed")
-        );
+    fn a_queued_prompt_waits_for_steer_replies_and_exit_but_not_background_work() {
+        let mut events = VecDeque::from([
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::ReconcileLive { items: vec![] }),
+            DriverEvent::SteerRejected {
+                message: "follow-up".into(),
+                reason: "turn ended".into(),
+            },
+            DriverEvent::ProcessExited,
+        ]);
+        assert!(has_buffered_turn_events(&events));
+        events.pop_back();
+        assert!(has_buffered_turn_events(&events));
+        events.pop_back();
+        assert!(!has_buffered_turn_events(&events));
     }
 }
 
@@ -5326,50 +3917,6 @@ mod save_catalog_tests {
         assert!(input.as_ref().unwrap().custom_answers.is_empty());
         assert!(reconcile_challenges(&mut permission, &mut input, vec![]));
         assert!(input.is_none());
-    }
-
-    #[test]
-    fn late_checkpoint_preserves_the_next_turn_and_its_pending_approval() {
-        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
-        let first = session.begin_turn("before reconnect");
-        session.finish_active_turn(TurnStatus::Completed);
-        let checkpoint = Checkpoint {
-            turn_count: session.turns[0].turn_count,
-            git_ref: "refs/launcher/checkpoint".into(),
-            status: CheckpointStatus::Ready,
-            files: Vec::new(),
-            additions: 1,
-            deletions: 0,
-            created_at: unix_time(),
-        };
-        let second = session.begin_turn("queued follow-up");
-        session.status = SessionStatus::Waiting;
-        let cursor = crate::model::RuntimeEventCursor {
-            runtime_id: Uuid::new_v4(),
-            epoch: Uuid::new_v4(),
-            sequence: 17,
-        };
-        session.runtime_event_cursor = Some(cursor);
-        assert!(!merge_published_checkpoint(
-            &mut session,
-            Uuid::new_v4(),
-            checkpoint.clone()
-        ));
-        assert!(merge_published_checkpoint(
-            &mut session,
-            first,
-            checkpoint.clone()
-        ));
-        assert!(!merge_published_checkpoint(
-            &mut session,
-            first,
-            checkpoint.clone()
-        ));
-        assert_eq!(session.turns[0].checkpoint, Some(checkpoint));
-        assert!(session.turns[1].checkpoint.is_none());
-        assert_eq!(session.active_turn_id(), Some(second));
-        assert_eq!(session.status, SessionStatus::Waiting);
-        assert_eq!(session.runtime_event_cursor, Some(cursor));
     }
 
     #[test]

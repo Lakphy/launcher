@@ -136,15 +136,15 @@ Launcher writes when it forks a session — and it wins by being later in the fi
 
 Launcher reads it on two paths:
 
-- [`start_claude_title_refresh`](../crates/launcher-core/src/driver/claude.rs#L124),
+- [`start_claude_title_refresh`](../crates/launcher-core/src/driver/claude.rs#L126),
   armed from the writer thread on **every prompt**, polling at `5s, 10s` —
   attempts land at 5s and 15s, since each delay is slept before its lookup.
   The ~2.9s write is already there on the first look; the second is insurance
   for a slow start.
-- The turn-end read at [claude.rs:1295](../crates/launcher-core/src/driver/claude.rs#L1295),
-  on the `result` message, deduplicated against `last_auto_title`. This one
-  also carries the rewind cursor, and it is what picks up a *later* retitle,
-  since the poll latches after its first success.
+- On the [`result` message](../crates/launcher-core/src/driver/claude.rs#L1579),
+  Launcher reads the title and the latest message ID together. It compares
+  the title with `last_auto_title` to catch later renames after polling stops.
+  The message ID lets Launcher fork the conversation at this response.
 
 The turn-end read used to be the only path. Because Claude settles `result`
 only when the whole turn is done, an agentic first turn showed the truncated

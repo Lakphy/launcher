@@ -1555,10 +1555,6 @@ impl Launcher {
                 provider.supports_conversation_fork(),
             ),
             (
-                tr!("provider_page.cap_rollback"),
-                provider.supports_conversation_rollback(),
-            ),
-            (
                 tr!("provider_page.cap_usage_history"),
                 provider.supports_usage_history(),
             ),

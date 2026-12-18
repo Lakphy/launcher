@@ -1,4 +1,4 @@
-import type { Repository, RepoStatus, ReviewDiffData, ReviewDiffSource } from '@launcher/client'
+import type { Repository, RepoStatus, ReviewDiffData } from '@launcher/client'
 import { mergeReviewDiffFiles, type ReviewDiffFileShape } from './right-panel-state'
 
 function directory(path: string) {
@@ -19,10 +19,7 @@ export function reviewRepository(
   entries: readonly Repository[],
   cwd: string,
   selected: string | undefined,
-  source: ReviewDiffSource,
 ) {
-  // A checkpoint belongs only to the checkout containing the original task.
-  if (typeof source !== 'string') return entries.find((row) => containsWorkspace(row.root, cwd))
   if (selected) return entries.find((row) => row.root === selected)
   return entries.find((row) => containsWorkspace(row.root, cwd))
     ?? entries.find((row) => row.status)

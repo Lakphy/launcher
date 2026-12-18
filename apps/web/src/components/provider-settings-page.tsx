@@ -13,7 +13,6 @@ import {
   providerCommand,
   supportsComputerUse,
   supportsConversationFork,
-  supportsConversationRollback,
   supportsMcp,
   supportsModelDiscovery,
   supportsUsageHistory,
@@ -1156,13 +1155,6 @@ export function ProviderSettingsPage({
                             size="xs"
                           />
                           <span>{t('session.fork_task')}</span>
-                        </span>
-                        <span {...stylex.props(styles.pill)}>
-                          <LauncherIcon
-                            name={supportsConversationRollback(provider) ? 'check' : 'x'}
-                            size="xs"
-                          />
-                          <span>{t('session.revert_to_here')}</span>
                         </span>
                         <span {...stylex.props(styles.pill)}>
                           <LauncherIcon

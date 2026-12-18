@@ -25,7 +25,7 @@ const MAX_TRANSFER_REQUESTS = 64;
 // Keep aligned with WorkspaceOperation::is_mutation in launcher-protocol.
 const TRACKED_WRITES = new Set([
   "checkoutBranch", "writeTextFile", "commit", "push", "setReviewFileStaged",
-  "reviewCommit", "reviewPush", "fetch", "pull", "restoreRef", "createWorktree",
+  "reviewCommit", "reviewPush", "fetch", "pull", "createWorktree",
 ]);
 // Uploads are mostly ASCII base64. Bound the serialized strings retained by
 // the queue (UTF-16 code units), including the in-flight request.

@@ -30,21 +30,16 @@ pub(super) struct TranscriptIndex {
     pub(super) running_turns: HashSet<Uuid>,
     pub(super) footer_message_by_turn: HashMap<Uuid, usize>,
     pub(super) first_user_message: Option<usize>,
-    pub(super) last_provider_started_turn_index: Option<usize>,
 }
 
 impl TranscriptIndex {
     fn build(session: &AgentSession) -> Self {
         let mut turn_by_id = HashMap::with_capacity(session.turns.len());
         let mut running_turns = HashSet::new();
-        let mut last_provider_started_turn_index = None;
         for (index, turn) in session.turns.iter().enumerate() {
             turn_by_id.insert(turn.id, index);
             if turn.status == TurnStatus::Running {
                 running_turns.insert(turn.id);
-            }
-            if turn.provider_turn_started {
-                last_provider_started_turn_index = Some(index);
             }
         }
 
@@ -69,7 +64,6 @@ impl TranscriptIndex {
             running_turns,
             footer_message_by_turn,
             first_user_message,
-            last_provider_started_turn_index,
         }
     }
 }
@@ -172,7 +166,7 @@ impl Launcher {
     /// redo per frame. Every input the extraction reads is settled under an
     /// unchanged [`transcript_rows_fingerprint`]: prompts are immutable once
     /// sent, a response snippet is read only after its turn stopped running,
-    /// and completions, rewinds, and refolds all move the fingerprint.
+    /// and completions and refolds both move the fingerprint.
     pub(super) fn navigation_turns_for_current_rows(&self) -> Rc<Vec<TranscriptNavigationTurn>> {
         let fingerprint = self.transcript_row_kinds_fingerprint.get();
         if self.transcript_navigation_turns_fingerprint.get() != fingerprint {
@@ -476,31 +470,6 @@ impl Launcher {
         self.remeasure_transcript_row(TranscriptRowKind::TurnBlock(block_index));
     }
 
-    pub(super) fn remeasure_transcript_message(&self, message_index: usize) {
-        self.remeasure_transcript_row(TranscriptRowKind::Message(message_index));
-    }
-
-    pub(super) fn reveal_transcript_message(&self, message_index: usize) {
-        self.sync_transcript_rows();
-        let row = self
-            .transcript_row_kinds
-            .borrow()
-            .iter()
-            .position(|kind| *kind == TranscriptRowKind::Message(message_index));
-        if let Some(row) = row {
-            self.active_transcript_rows().scroll_to_reveal_item(row);
-        }
-    }
-
-    pub(super) fn remeasure_changed_files(&self, turn_id: Uuid) {
-        let target = self
-            .selected_session()
-            .and_then(|session| response_footer_message_index(session, turn_id))
-            .map(|message_index| TranscriptRowKind::ResponseFooter(turn_id, message_index))
-            .unwrap_or(TranscriptRowKind::ChangedFiles(turn_id));
-        self.remeasure_transcript_row(target);
-    }
-
     fn remeasure_transcript_row(&self, target: TranscriptRowKind) {
         self.sync_transcript_rows();
         let row = self
@@ -525,10 +494,6 @@ pub(super) enum TranscriptRowKind {
     /// row rather than part of an assistant message so tool activity that
     /// follows the last text segment can never strand the footer mid-response.
     ResponseFooter(Uuid, usize),
-    /// Immutable file stats captured between this turn's pre- and post-turn
-    /// checkpoints. Responses with a footer render this inside that row; the
-    /// standalone row remains for tool-only turns with nothing to copy.
-    ChangedFiles(Uuid),
     /// The live turn's footer — pulsing dots plus "Working for Ns". Present
     /// from the moment the prompt lands until the turn settles, so a provider
     /// that has not produced a chunk yet still shows visible progress, and a
@@ -774,7 +739,6 @@ pub(super) fn assistant_response_footer(
                 TranscriptRowKind::TurnBlock(_)
                 | TranscriptRowKind::TurnFold(_)
                 | TranscriptRowKind::ResponseFooter(_, _)
-                | TranscriptRowKind::ChangedFiles(_)
                 | TranscriptRowKind::WorkingIndicator => None,
             })
             .filter(|part| !part.content.trim().is_empty())
@@ -800,17 +764,6 @@ pub(super) fn assistant_response_footer_time(
             .and_then(|turn| turn.completed_at)
     });
     Some(completed_at.unwrap_or(message.created_at))
-}
-
-/// The assistant message whose content and identity back a settled turn's
-/// footer row. Blank/tool-only turns have no copy action and therefore no
-/// footer row.
-pub(super) fn response_footer_message_index(
-    session: &AgentSession,
-    turn_id: Uuid,
-) -> Option<usize> {
-    let rows = turn_rows(session, turn_id);
-    response_footer_message_index_from_rows(session, &rows)
 }
 
 pub(super) fn transcript_row_splice(
@@ -998,12 +951,6 @@ pub(super) fn transcript_rows_fingerprint(
     for turn in &session.turns {
         hash = mix_uuid(hash, turn.id);
         hash = mix(hash, turn.status as u64);
-        hash = mix(
-            hash,
-            turn.checkpoint.as_ref().is_some_and(|checkpoint| {
-                checkpoint.status == CheckpointStatus::Ready && !checkpoint.files.is_empty()
-            }) as u64,
-        );
     }
 
     // A set has no stable iteration order, so combine its members with an
@@ -1121,45 +1068,6 @@ pub(super) fn folded_transcript_row_kinds(
         rows.push(TranscriptRowKind::WorkingIndicator);
     }
 
-    // A response with copyable assistant text renders its file summary inside
-    // the footer row. Only turns without a footer need a standalone row;
-    // derive its insertion point from the already-folded rows so it lands
-    // after the visible `Worked for …` disclosure and before the next prompt.
-    let changed_turns = session
-        .turns
-        .iter()
-        .filter(|turn| {
-            turn.status != TurnStatus::Running
-                && turn.checkpoint.as_ref().is_some_and(|checkpoint| {
-                    checkpoint.status == CheckpointStatus::Ready && !checkpoint.files.is_empty()
-                })
-                && !response_footers.contains_key(&turn.id)
-        })
-        .map(|turn| turn.id)
-        .collect::<HashSet<_>>();
-    if !changed_turns.is_empty() {
-        let mut last_row_by_turn = HashMap::new();
-        for (index, row) in rows.iter().copied().enumerate() {
-            if let Some(turn_id) = row_turn_id(session, row)
-                && changed_turns.contains(&turn_id)
-            {
-                last_row_by_turn.insert(turn_id, index);
-            }
-        }
-        let changed_after_row = last_row_by_turn
-            .into_iter()
-            .map(|(turn_id, index)| (index, turn_id))
-            .collect::<HashMap<_, _>>();
-        let mut with_changes = Vec::with_capacity(rows.len() + changed_after_row.len());
-        for (index, row) in rows.into_iter().enumerate() {
-            with_changes.push(row);
-            if let Some(turn_id) = changed_after_row.get(&index).copied() {
-                with_changes.push(TranscriptRowKind::ChangedFiles(turn_id));
-            }
-        }
-        rows = with_changes;
-    }
-
     // Footer actions belong to the response as a whole, not to whichever text
     // message happened to arrive last. Insert one after the turn's final
     // visible row, which may be answer text, tool activity, or a collapsed work
@@ -1241,7 +1149,6 @@ fn response_footer_message_index_from_rows(
         TranscriptRowKind::TurnBlock(_)
         | TranscriptRowKind::TurnFold(_)
         | TranscriptRowKind::ResponseFooter(_, _)
-        | TranscriptRowKind::ChangedFiles(_)
         | TranscriptRowKind::WorkingIndicator => None,
     })?;
     let message = session.messages.get(message_index)?;
@@ -1255,7 +1162,6 @@ fn response_footer_message_index_from_rows(
             TranscriptRowKind::TurnBlock(_)
             | TranscriptRowKind::TurnFold(_)
             | TranscriptRowKind::ResponseFooter(_, _)
-            | TranscriptRowKind::ChangedFiles(_)
             | TranscriptRowKind::WorkingIndicator => None,
         })
         .any(|message| !message.content.trim().is_empty())
@@ -1278,7 +1184,6 @@ fn turn_answer_start(session: &AgentSession, turn_rows: &[TranscriptRowKind]) ->
         TranscriptRowKind::TurnBlock(_)
         | TranscriptRowKind::TurnFold(_)
         | TranscriptRowKind::ResponseFooter(_, _)
-        | TranscriptRowKind::ChangedFiles(_)
         | TranscriptRowKind::WorkingIndicator => false,
     };
     let Some(last_text) = turn_rows.iter().rposition(is_answer_text) else {
@@ -1296,7 +1201,6 @@ fn row_turn_id(session: &AgentSession, row: TranscriptRowKind) -> Option<Uuid> {
         TranscriptRowKind::TurnBlock(index) => session.transcript_blocks.get(index)?.turn_id,
         TranscriptRowKind::TurnFold(turn_id) => Some(turn_id),
         TranscriptRowKind::ResponseFooter(turn_id, _) => Some(turn_id),
-        TranscriptRowKind::ChangedFiles(turn_id) => Some(turn_id),
         TranscriptRowKind::WorkingIndicator => None,
     }
 }
@@ -1316,8 +1220,7 @@ pub(super) fn response_row_turn_id(session: &AgentSession, row: TranscriptRowKin
         TranscriptRowKind::WorkingIndicator => None,
         TranscriptRowKind::TurnBlock(_)
         | TranscriptRowKind::TurnFold(_)
-        | TranscriptRowKind::ResponseFooter(_, _)
-        | TranscriptRowKind::ChangedFiles(_) => row_turn_id(session, row),
+        | TranscriptRowKind::ResponseFooter(_, _) => row_turn_id(session, row),
     }
 }
 
@@ -1407,28 +1310,6 @@ pub(super) fn format_working_elapsed(seconds: u64) -> String {
             }
         }
     }
-}
-
-/// Whether this user message is the prompt that opened its turn.
-///
-/// A steer accepted mid-turn joins the running turn as another user message,
-/// so a turn can hold several. Only the opening prompt is a rewind boundary —
-/// checkpoints and provider rollback are per turn, not per message. Messages
-/// of a turn are contiguous, so this walks back only while the turn id holds
-/// rather than scanning the session, which a per-frame row builder must avoid.
-pub(super) fn message_opens_turn(messages: &[Message], message_index: usize) -> bool {
-    let Some(turn_id) = messages
-        .get(message_index)
-        .filter(|message| message.role == MessageRole::User)
-        .and_then(|message| message.turn_id)
-    else {
-        return false;
-    };
-    !messages[..message_index]
-        .iter()
-        .rev()
-        .take_while(|earlier| earlier.turn_id == Some(turn_id))
-        .any(|earlier| earlier.role == MessageRole::User)
 }
 
 #[cfg(test)]

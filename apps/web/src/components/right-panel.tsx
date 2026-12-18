@@ -2,7 +2,6 @@ import * as stylex from '@stylexjs/stylex'
 import {
   listTerminals,
   supportsTerminalSessions,
-  type AgentSession,
   type ReviewDiffSource,
   type TerminalInfo,
   type TerminalTarget,
@@ -33,14 +32,10 @@ import {
   writeWorkspaceTextFile,
 } from '@/lib/daemon-api'
 import { useDaemon } from '@/lib/daemon-context'
-import { containsWorkspace, repositoryLabel, reviewFiles, reviewRepository, syncFailure } from '@/lib/git-review'
+import { repositoryLabel, reviewFiles, reviewRepository, syncFailure } from '@/lib/git-review'
 import { backgroundStatusKey, useI18n } from '@/lib/i18n'
 import { useMacLikePlatform } from '@/lib/platform'
-import {
-  latestReviewTurnSource,
-  reviewDiffSourceLabel,
-  sameReviewDiffSource,
-} from '@/lib/review-diff'
+import { reviewDiffSourceLabel } from '@/lib/review-diff'
 import {
   tabNavigationIndex,
   treeNavigationAction,
@@ -377,7 +372,6 @@ type SavedFileEdit = { edit: FileEdit; version: string | null }
 export interface RightPanelProps {
   width: number
   cwd: string
-  session?: AgentSession | null
   active?: boolean
   tabs: RightPanelTab[]
   activeTabId: string | null
@@ -396,7 +390,6 @@ export interface RightPanelProps {
 export function RightPanel({
   width,
   cwd,
-  session = null,
   active = true,
   tabs,
   activeTabId,
@@ -427,7 +420,6 @@ export function RightPanel({
   useRegisterEdits(client, edits)
   const tabRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0] ?? null
-  const latestTurnSource = useMemo(() => latestReviewTurnSource(session), [session])
 
   const updateEdit = useCallback((path: string, edit: FileEdit | null, saved?: SavedFileEdit) => {
     setEdits((prev) => {
@@ -532,7 +524,7 @@ export function RightPanel({
               tab.kind === 'files'
                 ? tab.selectedPath?.split('/').at(-1) ?? t('right_panel.files')
                 : tab.kind === 'diff'
-                  ? reviewDiffSourceLabel(tab.source, latestTurnSource, t)
+                  ? reviewDiffSourceLabel(tab.source, t)
                   : tab.kind === 'terminal'
                     ? tab.title || t('right_panel.terminal')
                     : bgItem?.title || t('right_panel.background')
@@ -662,7 +654,6 @@ export function RightPanel({
             cwd={cwd}
             source={activeTab.source}
             selected={activeTab.workspace === cwd ? activeTab.repository : undefined}
-            latestTurnSource={latestTurnSource}
             onTargetChange={(source, repository) => onUpdateTab(activeTab.id, { source, repository, workspace: cwd })}
             onPublish={onPublish}
           />
@@ -1197,14 +1188,15 @@ function parseNumstatTotals(numstat: string): { additions: number; deletions: nu
   return { additions, deletions }
 }
 
+const REVIEW_SOURCES: ReviewDiffSource[] = ['uncommitted', 'unstaged', 'staged', 'committed', 'branch']
+
 function DiffSurface({
-  active, cwd, source, selected, latestTurnSource, onTargetChange, onPublish,
+  active, cwd, source, selected, onTargetChange, onPublish,
 }: {
   active: boolean
   cwd: string
   source: ReviewDiffSource
   selected?: string
-  latestTurnSource: ReviewDiffSource | null
   onTargetChange: (source: ReviewDiffSource, repository?: string) => void
   onPublish: RightPanelProps['onPublish']
 }) {
@@ -1221,30 +1213,28 @@ function DiffSurface({
     refetchOnWindowFocus: true,
     retry: false,
   })
-  const current = reviewRepository(repos.data?.entries ?? [], cwd, selected, source)
+  const current = reviewRepository(repos.data?.entries ?? [], cwd, selected)
   const root = current?.root
-  const checkpoint = typeof source === 'object'
-  const missing = Boolean(selected && !root && !checkpoint)
-  const repository = checkpoint ? undefined : root
+  const missing = Boolean(selected && !root)
   const { busy, run } = useGitOperation(client, root)
   const unsaved = useUnsavedFiles(client, root)
   // Pin even the default checkout. If it disappears a refresh must never
   // switch the target of a pending action to another checkout.
   useEffect(() => {
-    if (active && repository && !selected && !repos.isFetching && !repos.isError) {
-      onTargetChange(source, repository)
+    if (active && root && !selected && !repos.isFetching && !repos.isError) {
+      onTargetChange(source, root)
     }
-  }, [active, repository, selected, repos.isFetching, repos.isError, onTargetChange, source])
+  }, [active, root, selected, repos.isFetching, repos.isError, onTargetChange, source])
 
   const diffRef = useRef<CodeDiffSurfaceHandle>(null)
   const [parsed, setParsed] = useState<{ patch: string; files: DiffSurfaceFile[] } | null>(null)
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null)
   const [filter, setFilter] = useState('')
   const [treeWidth, setTreeWidth] = useState(220)
-  const readable = checkpoint || Boolean(root) || (repos.data === null && !selected)
+  const readable = Boolean(root) || (repos.data === null && !selected)
   const diffQuery = useQuery({
-    queryKey: daemonKeys.workspaceDiff(address, cwd, source, repository),
-    queryFn: () => collectWorkspaceDiff(client!, cwd, source, repository),
+    queryKey: daemonKeys.workspaceDiff(address, cwd, source, root),
+    queryFn: () => collectWorkspaceDiff(client!, cwd, source, root),
     enabled: connected && readable,
     staleTime: 5_000,
     refetchOnWindowFocus: true,
@@ -1287,7 +1277,6 @@ function DiffSurface({
     }
   }
 
-  const turnSource = !root || containsWorkspace(root, cwd) ? latestTurnSource : null
   const totals = useMemo(
     () => parseNumstatTotals(diffQuery.data?.numstat ?? ''),
     [diffQuery.data?.numstat],
@@ -1299,20 +1288,14 @@ function DiffSurface({
     return files.filter((f) => f.path.toLowerCase().includes(q))
   }, [files, filter])
 
-  const sourceOptions: ReviewDiffSource[] = useMemo(() => {
-    const list: ReviewDiffSource[] = ['uncommitted', 'unstaged', 'staged', 'committed', 'branch']
-    if (turnSource) list.unshift(turnSource)
-    return list
-  }, [turnSource])
-
   const sourceMenu: ActionMenuSection[] = [
     {
-      items: sourceOptions.map((kind) => ({
-        id: typeof kind === 'string' ? kind : `turn-${kind.lastTurn.turn_count}`,
-        label: reviewDiffSourceLabel(kind, latestTurnSource, t),
-        selected: sameReviewDiffSource(source, kind),
+      items: REVIEW_SOURCES.map((kind) => ({
+        id: kind,
+        label: reviewDiffSourceLabel(kind, t),
+        selected: source === kind,
         onSelect: () => {
-          onTargetChange(kind, typeof kind === 'string' ? selected ?? root : undefined)
+          onTargetChange(kind, selected ?? root)
           setSelectedFileId(null)
         },
       })),
@@ -1330,8 +1313,7 @@ function DiffSurface({
           unsaved={unsaved}
           disabled={disabled}
           onSelect={(next) => {
-            const nextSource = checkpoint && !containsWorkspace(next, cwd) ? 'uncommitted' : source
-            onTargetChange(nextSource, typeof nextSource === 'string' ? next : undefined)
+            onTargetChange(source, next)
             setSelectedFileId(null)
             setFilter('')
           }}
@@ -1347,7 +1329,7 @@ function DiffSurface({
             trigger={
               <MenuChip outlined>
                 <LauncherIcon name="fileDiff" size="xs" />
-                <span>{reviewDiffSourceLabel(source, latestTurnSource, t)}</span>
+                <span>{reviewDiffSourceLabel(source, t)}</span>
                 <LauncherIcon name="chevronDown" size="xs" />
               </MenuChip>
             }

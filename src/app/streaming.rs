@@ -441,9 +441,8 @@ impl Launcher {
                 }
             }
             DriverEvent::BackgroundWork(event) => {
-                // Background work is session state, not turn output. It must
-                // survive a settled or rewound turn and therefore bypasses
-                // `accepts_turn_output` deliberately.
+                // Background work belongs to the session and can outlive
+                // the current turn, so it bypasses `accepts_turn_output`.
                 self.handle_background_work_event(session_id, event);
             }
             DriverEvent::Permission {
@@ -603,8 +602,7 @@ impl Launcher {
                 context_tokens,
                 context_window,
             } => {
-                // Meta about the conversation, not turn output: it applies
-                // even while a rewound or cancelled turn's tail drains.
+                // Conversation usage still applies while a cancelled turn drains.
                 if let Some(session) = self.state.session_mut(session_id) {
                     let usage = session.context_usage.get_or_insert(ContextUsage::default());
                     if let Some(tokens) = context_tokens {
@@ -718,7 +716,6 @@ impl Launcher {
                 }
                 runtime.computer_use_previews.clear();
                 runtime.driver.refresh_background_work();
-                self.capture_latest_turn_checkpoint_for(session_id);
                 if allow_queue_drain && success {
                     // Start the next queued follow-up once the runtime has
                     // been re-inserted so the same process is reused.
@@ -806,11 +803,8 @@ impl Launcher {
                     && self
                         .finish_active_turn(session_id, TurnStatus::Failed)
                         .is_some();
-                if finished_turn {
-                    if self.state.selected_session == Some(session_id) {
-                        self.workspace_queries_stale = true;
-                    }
-                    self.capture_latest_turn_checkpoint_for(session_id);
+                if finished_turn && self.state.selected_session == Some(session_id) {
+                    self.workspace_queries_stale = true;
                 }
                 if let Some(previous_kinds) = previous_kinds.as_deref() {
                     self.splice_active_transcript_rows_after_visibility_change(previous_kinds);

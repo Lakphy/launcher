@@ -27,8 +27,8 @@ use crate::attachments::AttachmentStore;
 use crate::computer_use::{ComputerTarget, ComputerUsePhase, ComputerUseState};
 use crate::driver::{self, DriverHandle, DriverStartOptions, SessionOptions};
 use crate::model::{
-    ActivityKind, AgentSession, Checkpoint, CheckpointStatus, DriverEvent, PermissionOption,
-    ProviderKind, ProviderResumeCursor, SessionStatus,
+    ActivityKind, AgentSession, DriverEvent, PermissionOption, ProviderKind, ProviderResumeCursor,
+    SessionStatus,
 };
 use crate::persistence::{
     ComposerDraftChange, ComposerDraftStore, ComposerDraftTarget, PersistedState, StateStore,
@@ -41,7 +41,7 @@ use launcher_protocol::provider_session::{ProviderSessionFork, ProviderSessionFo
 /// Hydration is a cache: consumers reload a released session from the store on
 /// demand. Without a cap, a daemon that lives for days adopts the transcript
 /// of every session its clients have touched — SaveTaskState pushes, hydrate
-/// requests, forks, checkpoints — and resident memory grows without bound.
+/// requests, forks — and resident memory grows without bound.
 const RESIDENT_TRANSCRIPT_WINDOW: usize = 24;
 
 /// Releases resident transcripts beyond the recency window after a save.
@@ -147,104 +147,6 @@ impl LauncherBackend {
         }
         ensure_shell_environment();
         crate::terminal::DaemonTerminal::open(cwd, cols, rows, events)
-    }
-}
-
-impl Authority {
-    /// Capture and persist one ending checkpoint exactly once per daemon.
-    /// Desktop and Web may observe the same turn completion concurrently; a
-    /// per-turn lock prevents both clients from running the expensive Git
-    /// snapshot while leaving unrelated tasks independent.
-    fn capture_turn_checkpoint(
-        &self,
-        cwd: PathBuf,
-        session_id: Uuid,
-        turn_count: usize,
-        events: Option<&EventSink>,
-    ) -> anyhow::Result<Checkpoint> {
-        let mut timer = crate::checkpoint::CaptureTimer::new(session_id, turn_count);
-        let key = (cwd.clone(), session_id, turn_count);
-        let capture_lock = {
-            let mut locks = self.checkpoint_capture_locks.lock();
-            // Completed turns should not retain a path and mutex forever.
-            locks.retain(|_, lock| lock.strong_count() > 0);
-            locks.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
-                let lock = Arc::new(Mutex::new(()));
-                locks.insert(key, Arc::downgrade(&lock));
-                lock
-            })
-        };
-        let _capture = capture_lock.lock();
-
-        let mut turn_id = None;
-        {
-            let mut state = self.task_state.lock();
-            if let Some(index) = state
-                .sessions
-                .iter()
-                .position(|session| session.id == session_id)
-            {
-                self.task_store.hydrate(&mut state.sessions[index])?;
-                let turn = state.sessions[index]
-                    .turns
-                    .iter()
-                    .find(|turn| turn.turn_count == turn_count);
-                turn_id = turn.map(|turn| turn.id);
-                if let Some(checkpoint) =
-                    turn.and_then(|turn| turn.checkpoint.as_ref())
-                        .filter(|checkpoint| {
-                            matches!(
-                                checkpoint.status,
-                                CheckpointStatus::Ready | CheckpointStatus::Unavailable
-                            )
-                        })
-                {
-                    return Ok(checkpoint.clone());
-                }
-            }
-        }
-
-        timer.stage("lock_and_hydrate", None);
-        let pending = turn_id.and_then(|id| {
-            self.pending_checkpoints
-                .lock()
-                .get(&(session_id, id))
-                .cloned()
-        });
-        let checkpoint = match pending {
-            Some(checkpoint) => checkpoint,
-            None => crate::checkpoint::capture_turn(&cwd, session_id, turn_count)?,
-        };
-        let mut timer = crate::checkpoint::CaptureTimer::new(session_id, turn_count);
-        let mut state = self.task_state.lock();
-        if let Some(index) = state
-            .sessions
-            .iter()
-            .position(|session| session.id == session_id)
-        {
-            self.task_store.hydrate(&mut state.sessions[index])?;
-            if let Some(turn_index) = state.sessions[index].turns.iter().position(|turn| {
-                turn.turn_count == turn_count && turn_id.is_none_or(|id| turn.id == id)
-            }) {
-                let key = (session_id, state.sessions[index].turns[turn_index].id);
-                if let Err(error) = self.task_store.save_checkpoint(
-                    &mut state,
-                    index,
-                    turn_index,
-                    checkpoint.clone(),
-                ) {
-                    self.pending_checkpoints.lock().insert(key, checkpoint);
-                    return Err(error).context("could not persist the captured checkpoint");
-                }
-                self.pending_checkpoints.lock().remove(&key);
-                drop(state);
-                if let Some(events) = events {
-                    events.checkpoint_published(session_id, key.1);
-                }
-            }
-        }
-        timer.stage("persist", Some(checkpoint.files.len()));
-        Ok(checkpoint)
     }
 }
 
@@ -685,7 +587,6 @@ impl LauncherBackend {
                     }
                 }
                 let removed_session_ids = self.tasks.removed_session_ids.lock();
-                let mut confirmed_checkpoints = Vec::new();
                 let mut late_queues = Vec::new();
                 let mut updates = Vec::with_capacity(sessions.len());
                 let mut saved_ids = Vec::with_capacity(sessions.len());
@@ -757,10 +658,8 @@ impl LauncherBackend {
                                 );
                             }
                             if head.daemon {
-                                // A task save can wait behind the ending Git
-                                // checkpoint. Wake that same worker if it has
-                                // already finished with an empty queue. Never
-                                // start an old queue from a new runtime.
+                                // A task save can arrive after the worker finished
+                                // with an empty queue. Wake only the same runtime.
                                 let late = existing.queued_messages.is_empty()
                                     && queued_during_latest_turn(existing, &incoming)
                                     && existing.turns.last().is_some_and(|t| {
@@ -780,15 +679,6 @@ impl LauncherBackend {
                                     confirmed_edit,
                                 ) {
                                     Some(changed) => incoming = changed,
-                                    None if self
-                                        .tasks
-                                        .pending_checkpoints
-                                        .lock()
-                                        .keys()
-                                        .any(|(id, _)| *id == existing.id) =>
-                                    {
-                                        incoming = existing.clone()
-                                    }
                                     None => {
                                         saved_ids.push(existing.id);
                                         continue;
@@ -810,24 +700,10 @@ impl LauncherBackend {
                                 let mut merged = existing.clone();
                                 merge_stale_session_metadata(&mut merged, incoming);
                                 incoming = merged;
-                            } else {
-                                preserve_daemon_checkpoints(existing, &mut incoming);
                             }
                         }
                     } else if !incoming.detail_loaded {
                         continue;
-                    }
-                    if incoming.detail_loaded {
-                        let pending = self.tasks.pending_checkpoints.lock();
-                        if !pending.is_empty() {
-                            for turn in &mut incoming.turns {
-                                let key = (incoming.id, turn.id);
-                                if let Some(checkpoint) = pending.get(&key) {
-                                    turn.checkpoint = Some(checkpoint.clone());
-                                    confirmed_checkpoints.push(key);
-                                }
-                            }
-                        }
                     }
                     saved_ids.push(incoming.id);
                     updates.push(incoming);
@@ -841,12 +717,6 @@ impl LauncherBackend {
                 )?;
                 for (id, turn_id) in late_queues {
                     self.tasks.wake_queue(id, turn_id);
-                }
-                if !confirmed_checkpoints.is_empty() {
-                    let mut pending = self.tasks.pending_checkpoints.lock();
-                    for key in confirmed_checkpoints {
-                        pending.remove(&key);
-                    }
                 }
                 let sessions = saved_ids
                     .into_iter()
@@ -900,28 +770,8 @@ impl LauncherBackend {
                 Ok(ResponsePayload::TaskStateSaved { sessions })
             }
             Command::RemoveSession => {
-                let session_cwd = {
+                {
                     let mut state = self.tasks.task_state.lock();
-                    let session = state.sessions.iter().find(|s| s.id == session_id);
-                    let mut hydrated;
-                    let cwd = if let Some(session) = session {
-                        let session = if session.detail_loaded {
-                            session
-                        } else {
-                            hydrated = session.clone();
-                            self.tasks.task_store.hydrate(&mut hydrated)?;
-                            &hydrated
-                        };
-                        session.workspace.path().map(Path::to_owned).or_else(|| {
-                            state
-                                .projects
-                                .iter()
-                                .find(|p| p.id == session.project_id)
-                                .map(|p| p.path.clone())
-                        })
-                    } else {
-                        None
-                    };
                     let projects = state.projects.clone();
                     self.tasks.task_store.update_sessions(
                         &mut state,
@@ -930,12 +780,7 @@ impl LauncherBackend {
                         Some(session_id),
                     )?;
                     self.tasks.removed_session_ids.lock().insert(session_id);
-                    self.tasks
-                        .pending_checkpoints
-                        .lock()
-                        .retain(|(id, _), _| *id != session_id);
-                    cwd
-                };
+                }
                 let removed = self.tasks.sessions.lock().remove(&session_id);
                 self.tasks.forget(session_id);
                 events.remember_queue(session_id, Vec::new(), None);
@@ -946,12 +791,6 @@ impl LauncherBackend {
                         target: ComposerDraftTarget::Session { session_id },
                         draft: None,
                     }]);
-                if let Some(cwd) = session_cwd {
-                    let _ = crate::workspace::execute(WorkspaceOperation::DeleteSessionRefs {
-                        cwd,
-                        session_id,
-                    });
-                }
                 let sweep = self.tasks.task_store.blob_sweep();
                 let _ = std::thread::Builder::new()
                     .name("launcher-remove-session-sweep".into())
@@ -969,11 +808,6 @@ impl LauncherBackend {
                     .find(|session| session.id == session_id)
                 {
                     self.tasks.task_store.hydrate(session)?;
-                    // Register under the same lock as save_checkpoint, so a
-                    // concurrent publish can't pass this snapshot unnoticed.
-                    if !request.request_id.is_nil() {
-                        events.reading_checkpoint(session);
-                    }
                     Some(session.clone())
                 } else {
                     None
@@ -1205,49 +1039,21 @@ impl LauncherBackend {
                 self.tasks.task_store.blob_sweep()();
                 Ok(ResponsePayload::Ack)
             }
-            ref cmd @ (Command::ForkSessionFromResponse { .. }
-            | Command::RewindSessionToMessage { .. }) => {
+            ref cmd @ Command::ForkSessionFromResponse {
+                turn_count,
+                expected_tail_id,
+            } => {
                 let op = Operation::new(request.request_id, session_id, cmd)?;
                 if let Some(prior) = self.tasks.task_store.replay_operation(&op)? {
                     return Ok(prior);
                 }
-                let result = match cmd {
-                    Command::ForkSessionFromResponse {
-                        turn_count,
-                        expected_tail_id,
-                    } => self
-                        .fork_session_from_response(session_id, *turn_count, *expected_tail_id, &op)
-                        .map(
-                            |(session, checkpoint_warning)| ResponsePayload::SessionForked {
-                                session,
-                                checkpoint_warning,
-                            },
-                        ),
-                    Command::RewindSessionToMessage {
-                        turn_count,
-                        expected_tail_id,
-                    } => self
-                        .rewind_session_to_message(session_id, *turn_count, *expected_tail_id, &op)
-                        .map(
-                            |(session, cleanup_warning)| ResponsePayload::SessionRewound {
-                                session,
-                                cleanup_warning,
-                            },
-                        ),
-                    _ => unreachable!(),
-                };
-                // Successful results are committed atomically by
-                // publish_session_change. Only post-commit Git cleanup may
-                // produce a further warning. Never retry the provider here.
-                match &result {
-                    Err(_) => self.tasks.task_store.finish_external(&op, None)?,
-                    Ok(
-                        reply @ ResponsePayload::SessionRewound {
-                            cleanup_warning: Some(_),
-                            ..
-                        },
-                    ) => self.tasks.task_store.finish_external(&op, Some(reply))?,
-                    _ => {}
+                // A successful fork and its replay receipt commit together.
+                // An ambiguous failure must not replay the provider request.
+                let result = self
+                    .fork_session_from_response(session_id, turn_count, expected_tail_id, &op)
+                    .map(|session| ResponsePayload::SessionForked { session });
+                if result.is_err() {
+                    self.tasks.task_store.finish_external(&op, None)?;
                 }
                 result
             }
@@ -1256,88 +1062,9 @@ impl LauncherBackend {
                     result: fork_provider_session(request)?,
                 })
             }
-            Command::Workspace {
-                operation:
-                    WorkspaceOperation::CaptureTurn {
-                        cwd,
-                        session_id,
-                        turn_count,
-                    },
-            } => Ok(ResponsePayload::Workspace {
-                result: WorkspaceResult::Checkpoint {
-                    checkpoint: self.tasks.capture_turn_checkpoint(
-                        cwd,
-                        session_id,
-                        turn_count,
-                        Some(&events),
-                    )?,
-                },
+            Command::Workspace { operation } => Ok(ResponsePayload::Workspace {
+                result: crate::workspace::execute_for_client(operation, Some(&events))?,
             }),
-            Command::Workspace {
-                operation:
-                    WorkspaceOperation::ReadCheckpoint {
-                        session_id,
-                        turn_id,
-                    },
-            } => {
-                // A second hydration would also acknowledge newly queued
-                // messages that the reconnecting client has never displayed.
-                let mut state = self.tasks.task_state.lock();
-                let mut result = WorkspaceResult::Ack;
-                if let Some(session) = state.sessions.iter_mut().find(|s| s.id == session_id) {
-                    let resident = session.detail_loaded;
-                    self.tasks.task_store.hydrate(session)?;
-                    if let Some(checkpoint) = session
-                        .turns
-                        .iter()
-                        .rev()
-                        .find(|turn| turn.id == turn_id)
-                        .and_then(|turn| turn.checkpoint.clone())
-                    {
-                        result = WorkspaceResult::Checkpoint { checkpoint };
-                    }
-                    if !resident {
-                        session.release_transcript();
-                    }
-                }
-                Ok(ResponsePayload::Workspace { result })
-            }
-            Command::Workspace { operation } => {
-                if let WorkspaceOperation::CaptureTurnStart {
-                    session_id,
-                    turn_count,
-                    ..
-                } = &operation
-                {
-                    // A reconnect can enqueue a capture while the offline
-                    // worker is starting the same turn. Once accepted, its
-                    // pre-prompt snapshot must never include provider edits.
-                    // A client may have saved a provisional turn before Prompt.
-                    let mut state = self.tasks.task_state.lock();
-                    if let Some(session) = state.sessions.iter_mut().find(|s| s.id == *session_id) {
-                        let resident = session.detail_loaded;
-                        self.tasks.task_store.hydrate(session)?;
-                        let turn = session
-                            .turns
-                            .iter()
-                            .rev()
-                            .find(|t| t.turn_count == *turn_count)
-                            .map(|t| (t.id, t.provider_turn_started));
-                        if !resident {
-                            session.release_transcript();
-                        }
-                        if let Some((id, started)) = turn
-                            && (started
-                                || self.tasks.task_store.prompt_recorded(*session_id, id)?)
-                        {
-                            bail!("cannot replace the starting checkpoint of an accepted turn");
-                        }
-                    }
-                }
-                Ok(ResponsePayload::Workspace {
-                    result: crate::workspace::execute_for_client(operation, Some(&events))?,
-                })
-            }
             command @ (Command::OpenTerminal { .. }
             | Command::CreateTerminal { .. }
             | Command::ListTerminals { .. }
@@ -1431,7 +1158,6 @@ impl LauncherBackend {
             Command::Cancel
             | Command::Respond { .. }
             | Command::RespondUserInput { .. }
-            | Command::Rollback { .. }
             | Command::Fork { .. } => {
                 let (response, reveal) = self.tasks.control(
                     session_id,
@@ -1830,34 +1556,11 @@ fn merge_stale_session_metadata(existing: &mut AgentSession, incoming: AgentSess
     }
 }
 
-/// Ending checkpoints are produced and stored by the daemon. A second client
-/// may still save a projection created just before capture completed; never
-/// let that stale projection erase the canonical Git snapshot.
-fn preserve_daemon_checkpoints(existing: &AgentSession, incoming: &mut AgentSession) {
-    for turn in &mut incoming.turns {
-        let Some(checkpoint) = existing
-            .turns
-            .iter()
-            .find(|candidate| candidate.turn_count == turn.turn_count)
-            .and_then(|candidate| candidate.checkpoint.as_ref())
-            .filter(|checkpoint| {
-                matches!(
-                    checkpoint.status,
-                    CheckpointStatus::Ready | CheckpointStatus::Unavailable
-                )
-            })
-        else {
-            continue;
-        };
-        turn.checkpoint = Some(checkpoint.clone());
-    }
-}
-
 impl LauncherBackend {
     /// Fork a response using only daemon-host state.
     ///
     /// A browser must never reconstruct or persist this operation itself:
-    /// provider-native sessions, checkpoint refs, and the task database all
+    /// provider-native sessions and the task database both
     /// belong to the daemon and may be on another machine.
     fn fork_session_from_response(
         &self,
@@ -1865,7 +1568,7 @@ impl LauncherBackend {
         turn_count: usize,
         expected_tail_id: Option<Uuid>,
         operation: &Operation,
-    ) -> anyhow::Result<(AgentSession, Option<String>)> {
+    ) -> anyhow::Result<AgentSession> {
         let (source, cwd, fork_title) = {
             let mut state = self.tasks.task_state.lock();
             let source_index = state
@@ -1904,7 +1607,7 @@ impl LauncherBackend {
             .filter(|turn| turn.provider_turn_started)
             .count();
         let turns_to_remove = source.provider_turns_after(turn_count);
-        self.tasks.task_store.begin_external(operation, None)?;
+        self.tasks.task_store.begin_external(operation)?;
         let (provider_cursor, message_ids) = self.fork_provider_response(
             &source,
             &cwd,
@@ -1926,247 +1629,44 @@ impl LauncherBackend {
             }
         }
 
-        let fork_id = forked.id;
-        for turn in &mut forked.turns {
-            if let Some(checkpoint) = turn.checkpoint.as_mut() {
-                checkpoint.git_ref =
-                    crate::checkpoint::checkpoint_ref(fork_id, checkpoint.turn_count);
-            }
-        }
-        let checkpoint_warning =
-            crate::checkpoint::copy_session_refs(&cwd, source.id, fork_id, turn_count)
-                .err()
-                .map(|error| error.to_string());
-
-        // Provider state can already exist. Retain its copied refs on a
-        // failed commit and do not replay the provider fork automatically.
-        self.publish_session_change(&source, &mut forked, operation, checkpoint_warning.as_deref()).with_context(|| format!(
-            "could not persist fork {fork_id}; check the provider fork and retained Git refs before trying again"
-        ))?;
-        Ok((forked, checkpoint_warning))
+        self.publish_fork(&source, &forked, operation)
+            .with_context(|| {
+                format!(
+                    "could not persist fork {}. Check the provider fork before trying again",
+                    forked.id
+                )
+            })?;
+        Ok(forked)
     }
 
-    fn publish_session_change(
+    fn publish_fork(
         &self,
         source: &AgentSession,
-        changed: &mut AgentSession,
+        forked: &AgentSession,
         operation: &Operation,
-        checkpoint_warning: Option<&str>,
     ) -> anyhow::Result<()> {
         let pinned = self.tasks.sessions.lock().keys().copied().collect();
         let mut state = self.tasks.task_state.lock();
-        let current = state
-            .sessions
-            .iter_mut()
-            .find(|s| s.id == source.id)
-            .context("the source task was removed during the operation")?;
-        if changed.id == source.id {
-            self.tasks.task_store.hydrate(current)?;
-            // Provider operations run without the catalog lock. A second
-            // client may have submitted a new turn or edited the queue.
-            if current.updated_at != source.updated_at
-                || current.status != source.status
-                || current.runtime_event_cursor != source.runtime_event_cursor
-                || current.provider_cursor != source.provider_cursor
-                || current.title != source.title
-                || current
-                    .turns
-                    .iter()
-                    .map(|t| t.id)
-                    .ne(source.turns.iter().map(|t| t.id))
-                || current
-                    .queued_messages
-                    .iter()
-                    .map(|m| m.id)
-                    .ne(source.queued_messages.iter().map(|m| m.id))
-            {
-                bail!("the source task changed while it was being rewound");
-            }
-            preserve_daemon_checkpoints(current, changed);
+        if !state.sessions.iter().any(|s| s.id == source.id) {
+            bail!("the source task was removed during the fork");
         }
         let projects = state.projects.clone();
-        let warning = serde_json::to_string(&checkpoint_warning)?;
         self.tasks.task_store.update_with_change(
             &mut state,
             projects,
-            vec![changed.clone()],
+            vec![forked.clone()],
             None,
             Some(&crate::persistence::journal::Change {
-                session_id: changed.id,
+                session_id: forked.id,
                 expected: None,
-                payload: &warning,
-                kind: if changed.id == source.id {
-                    "rewind"
-                } else {
-                    "fork"
-                },
+                payload: "{}",
+                kind: "fork",
                 operation: Some(operation),
                 terminal: false,
             }),
         )?;
         trim_resident_transcripts(&mut state, &pinned);
         Ok(())
-    }
-
-    /// Restore the daemon-host worktree, provider conversation, and stored
-    /// transcript to immediately before one user turn.
-    fn rewind_session_to_message(
-        &self,
-        session_id: Uuid,
-        turn_count: usize,
-        expected_tail_id: Option<Uuid>,
-        operation: &Operation,
-    ) -> anyhow::Result<(AgentSession, Option<String>)> {
-        let (source, cwd) = {
-            let mut state = self.tasks.task_state.lock();
-            let source_index = state
-                .sessions
-                .iter()
-                .position(|session| session.id == session_id)
-                .ok_or_else(|| anyhow!("the task is unavailable"))?;
-            self.tasks
-                .task_store
-                .hydrate(&mut state.sessions[source_index])
-                .context("could not load the task")?;
-            let source = state.sessions[source_index].clone();
-            let project = state
-                .projects
-                .iter()
-                .find(|project| project.id == source.project_id)
-                .ok_or_else(|| anyhow!("the task project is unavailable"))?;
-            let cwd = source.workspace.path().unwrap_or(&project.path).to_owned();
-            (source, cwd)
-        };
-        validate_history_tail(&source, expected_tail_id)?;
-        validate_message_rewind(&source, turn_count)?;
-
-        // Resolve the executable before touching the worktree. Even native
-        // transcript operations are immediately followed by a replacement
-        // prompt, so accepting a rewind that cannot resume would strand the
-        // user at a provider state the UI cannot continue.
-        let binary = self.provider_binary(source.provider)?;
-        let retained_turn_count = turn_count.saturating_sub(1);
-        let rollback_turns = source.provider_turns_after(retained_turn_count);
-        let provider_turn_count = source
-            .turns
-            .iter()
-            .take(retained_turn_count)
-            .filter(|turn| turn.provider_turn_started)
-            .count();
-        let provider_resume_at = retained_turn_count
-            .checked_sub(1)
-            .and_then(|index| source.turns.get(index))
-            .and_then(|turn| turn.provider_resume_at.clone());
-
-        // Keep other clients from staging, checking out, or committing while
-        // rewind replaces the index and working tree. Hold the permit through
-        // publication and any restoration of the safety snapshot.
-        let root = crate::repo_sync::root(&cwd)?;
-        let _write = crate::repo_sync::Checkout::open(&root)?.begin_write()?;
-        let turn_start_ref = crate::checkpoint::turn_start_ref(session_id, turn_count);
-        let retained_ref = crate::checkpoint::checkpoint_ref(session_id, retained_turn_count);
-        let restore_ref = if crate::checkpoint::try_has_ref(&cwd, &turn_start_ref)? {
-            turn_start_ref
-        } else {
-            retained_ref
-        };
-        if !crate::checkpoint::try_has_ref(&cwd, &restore_ref)? {
-            bail!("the checkpoint before this message is unavailable");
-        }
-
-        let safety_ref = format!(
-            "refs/launcher/revert-backup-{session_id}-{}",
-            Uuid::new_v4()
-        );
-        self.tasks
-            .task_store
-            .begin_external(operation, Some(&safety_ref))?;
-        crate::checkpoint::capture_ref(&cwd, &safety_ref)
-            .context("could not create a rewind safety snapshot")?;
-        if let Err(error) = crate::checkpoint::restore_ref(&cwd, &restore_ref) {
-            return Err(restore_rewind_safety(
-                &cwd,
-                &safety_ref,
-                "could not restore the selected checkpoint",
-                error,
-            ));
-        }
-
-        let provider_rewind = self.rewind_provider_response(
-            &source,
-            &cwd,
-            &binary,
-            retained_turn_count,
-            rollback_turns,
-            provider_turn_count,
-            provider_resume_at,
-        );
-        let (provider_cursor, message_ids, reset_native_session) = match provider_rewind {
-            Ok(result) => result,
-            Err(error) => {
-                return Err(restore_rewind_safety(
-                    &cwd,
-                    &safety_ref,
-                    "the provider rejected the rewind",
-                    error,
-                ));
-            }
-        };
-
-        // Every provider resumes from the newly stored cursor on the next
-        // prompt. Dropping a resident source driver also prevents its late
-        // events from racing the rewound transcript.
-        let removed = self.tasks.sessions.lock().remove(&session_id);
-        self.tasks.forget(session_id);
-        drop(removed);
-
-        let mut rewound = source.clone();
-        if !message_ids.is_empty() {
-            for turn in rewound.turns.iter_mut().take(retained_turn_count) {
-                if let Some(remapped) = turn
-                    .provider_resume_at
-                    .as_ref()
-                    .and_then(|message_id| message_ids.get(message_id))
-                    .cloned()
-                {
-                    turn.provider_resume_at = Some(remapped);
-                }
-            }
-        }
-        if reset_native_session {
-            rewound.provider_cursor = None;
-        } else if let Some(cursor) = provider_cursor {
-            rewound.provider_cursor = Some(cursor);
-        }
-        rewound.truncate_after_turn(retained_turn_count);
-        rewound.status = SessionStatus::Idle;
-        self.publish_rewind(&source, rewound, &cwd, &safety_ref, operation)
-    }
-
-    fn publish_rewind(
-        &self,
-        source: &AgentSession,
-        mut rewound: AgentSession,
-        cwd: &Path,
-        safety_ref: &str,
-        operation: &Operation,
-    ) -> anyhow::Result<(AgentSession, Option<String>)> {
-        // The provider and working tree have changed already. A failed
-        // database commit must preserve both the previous projection and
-        // every ref needed for reconciliation. Never repeat provider rollback.
-        self.publish_session_change(source, &mut rewound, operation, None).with_context(|| format!(
-            "could not persist rewind; check provider and worktree before retrying, safety snapshot retained at {safety_ref}"
-        ))?;
-        let cleanup_warning = crate::checkpoint::delete_turn_refs_after(
-            cwd,
-            source.id,
-            rewound.turns.len(),
-            source.turns.len(),
-        )
-        .and_then(|()| crate::checkpoint::delete_ref(cwd, safety_ref))
-        .err()
-        .map(|error| format!("{error}; safety snapshot retained at {safety_ref}"));
-        Ok((rewound, cleanup_warning))
     }
 
     fn fork_provider_response(
@@ -2357,166 +1857,6 @@ impl LauncherBackend {
         driver.fork(turns_to_remove)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn rewind_provider_response(
-        &self,
-        source: &AgentSession,
-        cwd: &Path,
-        binary: &Path,
-        retained_turn_count: usize,
-        rollback_turns: usize,
-        provider_turn_count: usize,
-        provider_resume_at: Option<String>,
-    ) -> anyhow::Result<(Option<ProviderResumeCursor>, HashMap<String, String>, bool)> {
-        if rollback_turns == 0 {
-            return Ok((None, HashMap::new(), false));
-        }
-        let reset_native_session = retained_turn_count == 0
-            && matches!(
-                source.provider,
-                ProviderKind::Antigravity
-                    | ProviderKind::Claude
-                    | ProviderKind::Cursor
-                    | ProviderKind::Grok
-            );
-        if reset_native_session {
-            return Ok((None, HashMap::new(), true));
-        }
-
-        match source.provider {
-            ProviderKind::Claude => {
-                let Some(ProviderResumeCursor::Claude { session_id, .. }) =
-                    source.provider_cursor.as_ref()
-                else {
-                    bail!("Claude's native session is unavailable");
-                };
-                let fork = fork_provider_session(ProviderSessionForkRequest::Claude {
-                    session_id: session_id.clone(),
-                    resume_at: provider_resume_at,
-                    turn_count: provider_turn_count,
-                    title: format!("{} (rewind)", source.display_title()),
-                })?;
-                Ok((Some(fork.cursor), fork.message_ids, false))
-            }
-            ProviderKind::OpenCode => {
-                let cursor = if let Some(driver) = self.history_driver(source.id) {
-                    driver
-                        .rollback(rollback_turns)?
-                        .ok_or_else(|| anyhow!("OpenCode returned no rewound-session cursor"))?
-                } else {
-                    let Some(ProviderResumeCursor::OpenCode { session_id, .. }) =
-                        source.provider_cursor.as_ref()
-                    else {
-                        bail!("OpenCode's native session is unavailable");
-                    };
-                    fork_provider_session(ProviderSessionForkRequest::OpenCode {
-                        binary: binary.to_owned(),
-                        session_id: session_id.clone(),
-                        turn_count: provider_turn_count,
-                    })?
-                    .cursor
-                };
-                Ok((Some(cursor), HashMap::new(), false))
-            }
-            ProviderKind::Amp => {
-                let Some(ProviderResumeCursor::Amp {
-                    thread_id,
-                    fork_context,
-                }) = source.provider_cursor.as_ref()
-                else {
-                    bail!("Amp's native thread is unavailable");
-                };
-                let cursor = fork_provider_session(ProviderSessionForkRequest::Amp {
-                    binary: binary.to_owned(),
-                    cwd: cwd.to_owned(),
-                    thread_id: thread_id.clone(),
-                    fork_context: fork_context.clone(),
-                    turn_count: provider_turn_count,
-                })?
-                .cursor;
-                Ok((Some(cursor), HashMap::new(), false))
-            }
-            ProviderKind::Antigravity => {
-                let cursor = fork_provider_session(ProviderSessionForkRequest::Antigravity {
-                    source: source.clone(),
-                    turn_count: retained_turn_count,
-                })?
-                .cursor;
-                Ok((Some(cursor), HashMap::new(), false))
-            }
-            ProviderKind::Cursor => {
-                let cursor = fork_provider_session(ProviderSessionForkRequest::Cursor {
-                    source: source.clone(),
-                    turn_count: retained_turn_count,
-                })?
-                .cursor;
-                Ok((Some(cursor), HashMap::new(), false))
-            }
-            ProviderKind::Grok => {
-                let Some(ProviderResumeCursor::Grok { session_id }) =
-                    source.provider_cursor.as_ref()
-                else {
-                    bail!("Grok Build's native session is unavailable");
-                };
-                let cursor = fork_provider_session(ProviderSessionForkRequest::Grok {
-                    binary: binary.to_owned(),
-                    cwd: cwd.to_owned(),
-                    session_id: session_id.clone(),
-                    turn_count: provider_turn_count,
-                })?
-                .cursor;
-                Ok((Some(cursor), HashMap::new(), false))
-            }
-            ProviderKind::Codex
-            | ProviderKind::DeepSeek
-            | ProviderKind::OhMyPi
-            | ProviderKind::Pi => Ok((
-                self.rollback_response_with_driver(source, cwd, binary, rollback_turns)?,
-                HashMap::new(),
-                false,
-            )),
-            // Unreachable through the UI, which hides rewinding for providers
-            // that answer `supports_conversation_rollback` with false.
-            ProviderKind::Fx | ProviderKind::Kimi => {
-                bail!(
-                    "{} cannot rewind a conversation to a turn",
-                    source.provider.display_name()
-                )
-            }
-        }
-    }
-
-    fn rollback_response_with_driver(
-        &self,
-        source: &AgentSession,
-        cwd: &Path,
-        binary: &Path,
-        rollback_turns: usize,
-    ) -> anyhow::Result<Option<ProviderResumeCursor>> {
-        if let Some(driver) = self.history_driver(source.id) {
-            return driver.rollback(rollback_turns);
-        }
-
-        let event_sender = driver::detached_events();
-        let driver = driver::start_local(
-            source.provider,
-            DriverStartOptions {
-                binary: binary.to_owned(),
-                cwd: cwd.to_owned(),
-                mode: source.runtime_mode,
-                model: source.model.clone(),
-                reasoning_effort: source.reasoning_effort.clone(),
-                service_tier: source.service_tier.clone(),
-                context_window: source.context_window.clone(),
-                agent_preset: source.agent_preset.clone(),
-                computer_use_enabled: false,
-                provider_cursor: source.provider_cursor.clone(),
-            },
-            event_sender,
-        )?;
-        driver.rollback(rollback_turns)
-    }
-
     fn provider_binary(&self, provider: ProviderKind) -> anyhow::Result<PathBuf> {
         ensure_shell_environment();
         let settings = self.settings.get();
@@ -2537,45 +1877,6 @@ fn validate_history_tail(source: &AgentSession, expected: Option<Uuid>) -> anyho
         bail!("session history changed on another client; refresh before editing");
     }
     Ok(())
-}
-
-fn validate_message_rewind(source: &AgentSession, turn_count: usize) -> anyhow::Result<()> {
-    if !matches!(source.status, SessionStatus::Idle | SessionStatus::Failed) {
-        bail!("stop the task before editing a prior message");
-    }
-    let Some(turn) = source
-        .turns
-        .iter()
-        .find(|turn| turn.turn_count == turn_count)
-    else {
-        bail!("the selected message is unavailable");
-    };
-    if !source.messages.iter().any(|message| {
-        message.turn_id == Some(turn.id) && message.role == crate::model::MessageRole::User
-    }) {
-        bail!("the selected user message is unavailable");
-    }
-    let rollback_turns = source.provider_turns_after(turn_count.saturating_sub(1));
-    if rollback_turns > 0 && source.provider_cursor.is_none() {
-        bail!("the provider conversation is unavailable");
-    }
-    Ok(())
-}
-
-fn restore_rewind_safety(
-    cwd: &Path,
-    safety_ref: &str,
-    context: &str,
-    error: anyhow::Error,
-) -> anyhow::Error {
-    match crate::checkpoint::restore_ref(cwd, safety_ref) {
-        Ok(()) => anyhow!(
-            "{context}: {error}; the original worktree was restored, safety snapshot retained at {safety_ref}"
-        ),
-        Err(restore_error) => anyhow!(
-            "{context}: {error}; restoring the safety snapshot also failed: {restore_error}; snapshot: {safety_ref}"
-        ),
-    }
 }
 
 fn validate_response_fork(source: &AgentSession, turn_count: usize) -> anyhow::Result<()> {
@@ -2768,13 +2069,6 @@ fn handle_driver_command(
                 }),
             });
         }
-        Command::Rollback { turns } => {
-            let cursor = driver
-                .rollback(turns)?
-                .map(serde_json::to_value)
-                .transpose()?;
-            return Ok(ResponsePayload::Cursor { cursor });
-        }
         Command::Fork { turns_to_remove } => {
             let cursor = Some(serde_json::to_value(driver.fork(turns_to_remove)?)?);
             return Ok(ResponsePayload::Cursor { cursor });
@@ -2822,7 +2116,6 @@ fn handle_driver_command(
         | Command::ReadAttachment { .. }
         | Command::SweepBlobs
         | Command::ForkSessionFromResponse { .. }
-        | Command::RewindSessionToMessage { .. }
         | Command::ForkProviderSession { .. }
         | Command::Workspace { .. }
         | Command::OpenTerminal { .. }
@@ -3298,30 +2591,17 @@ mod tests {
     }
 
     #[test]
-    fn failed_publication_retains_checkpoint_and_rewind_safety_until_commit() {
-        use crate::checkpoint::{capture_ref, checkpoint_ref, has_ref};
+    fn failed_fork_publication_keeps_the_source_and_retries_only_the_database_write() {
         use crate::model::TurnStatus;
         let dir = std::env::temp_dir().join(format!("launcher-publish-{}", Uuid::new_v4()));
-        let cwd = dir.join("synthetic-repo");
-        std::fs::create_dir_all(&cwd).unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .args(["init", "-q"])
-                .current_dir(&cwd)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let file = cwd.join("file");
-        std::fs::write(&file, "original").unwrap();
-        let mut state = PersistedState::fresh(cwd.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = PersistedState::fresh(dir.clone());
         let source = &mut state.sessions[0];
         let id = source.id;
         source.begin_turn("first");
         source.finish_active_turn(TurnStatus::Completed);
         source.begin_turn("second");
         source.finish_active_turn(TurnStatus::Completed);
-        let turn_id = source.turns[1].id;
         let db = dir.join("app.db");
         StateStore::daemon(db.clone()).save(&mut state).unwrap();
         let backend = LauncherBackend::new(
@@ -3333,35 +2613,8 @@ mod tests {
         let fail = "CREATE TRIGGER reject_insert BEFORE INSERT ON session_details
                     BEGIN SELECT RAISE(ABORT, 'disk error'); END;";
         sql.execute_batch(fail).unwrap();
-        assert!(
-            backend
-                .tasks
-                .capture_turn_checkpoint(cwd.clone(), id, 2, None)
-                .is_err()
-        );
-        assert!(
-            backend.tasks.task_state.lock().sessions[0].turns[1]
-                .checkpoint
-                .is_none()
-        );
-        let pending = backend.tasks.pending_checkpoints.lock()[&(id, turn_id)].clone();
-        assert!(has_ref(&cwd, &pending.git_ref));
-        std::fs::write(&file, "later work").unwrap();
-        sql.execute_batch("DROP TRIGGER reject_insert").unwrap();
-        let checkpoint = backend
-            .tasks
-            .capture_turn_checkpoint(cwd.clone(), id, 2, None)
-            .unwrap();
-        assert_eq!(checkpoint, pending);
-        let saved = std::process::Command::new("git")
-            .current_dir(&cwd)
-            .args(["show", &format!("{}:file", checkpoint.git_ref)])
-            .output()
-            .unwrap();
-        assert_eq!(saved.stdout, b"original");
-
-        let source = backend.tasks.task_state.lock().sessions[0].clone();
-        let mut fork = source
+        let source = &state.sessions[0];
+        let fork = source
             .fork_through_turn(
                 1,
                 ProviderResumeCursor::Codex {
@@ -3370,10 +2623,6 @@ mod tests {
                 "fork",
             )
             .unwrap();
-        let safety = "refs/launcher/revert-backup-test";
-        capture_ref(&cwd, safety).unwrap();
-        let mut rewound = source.clone();
-        rewound.truncate_after_turn(1);
         let fork_op = Operation::new(
             Uuid::new_v4(),
             id,
@@ -3383,78 +2632,42 @@ mod tests {
             },
         )
         .unwrap();
-        let rewind_op = Operation::new(
-            Uuid::new_v4(),
-            id,
-            &Command::RewindSessionToMessage {
-                turn_count: 2,
-                expected_tail_id: None,
-            },
-        )
-        .unwrap();
-        backend
-            .tasks
-            .task_store
-            .begin_external(&fork_op, None)
-            .unwrap();
-        backend
-            .tasks
-            .task_store
-            .begin_external(&rewind_op, Some(safety))
-            .unwrap();
-        sql.execute_batch(fail).unwrap();
-        assert!(
-            backend
-                .publish_session_change(&source, &mut fork, &fork_op, None)
-                .is_err()
-        );
+        backend.tasks.task_store.begin_external(&fork_op).unwrap();
+        assert!(backend.publish_fork(source, &fork, &fork_op).is_err());
         assert_eq!(backend.tasks.task_state.lock().sessions.len(), 1);
-        let error = backend
-            .publish_rewind(&source, rewound.clone(), &cwd, safety, &rewind_op)
-            .unwrap_err();
-        assert!(error.to_string().contains(safety));
-        assert!(has_ref(&cwd, safety));
-        assert!(has_ref(&cwd, &checkpoint_ref(id, 2)));
-        assert_eq!(backend.tasks.task_state.lock().sessions[0].turns.len(), 2);
         sql.execute_batch("DROP TRIGGER reject_insert").unwrap();
         // A failed operation-result write must roll back the already
-        // staged message rows and history head, and preserve the safety ref.
+        // staged message rows and history head.
         sql.execute_batch(
             "CREATE TRIGGER reject_result BEFORE UPDATE OF phase ON operations
             WHEN NEW.phase='completed' BEGIN SELECT RAISE(ABORT, 'disk error'); END;",
         )
         .unwrap();
-        let before = backend.tasks.task_store.session_head(id).unwrap().revision;
-        assert!(
-            backend
-                .publish_rewind(&source, rewound.clone(), &cwd, safety, &rewind_op)
-                .is_err()
-        );
-        assert!(has_ref(&cwd, safety));
-        assert!(has_ref(&cwd, &checkpoint_ref(id, 2)));
+        assert!(backend.publish_fork(source, &fork, &fork_op).is_err());
         assert_eq!(
-            backend.tasks.task_store.session_head(id).unwrap().revision,
-            before
+            backend
+                .tasks
+                .task_store
+                .session_head(fork.id)
+                .unwrap()
+                .revision,
+            0
         );
-        assert_eq!(backend.tasks.task_state.lock().sessions[0].turns.len(), 2);
+        assert_eq!(backend.tasks.task_state.lock().sessions.len(), 1);
         sql.execute_batch("DROP TRIGGER reject_result").unwrap();
-        // Retry only the database publication, never the provider or worktree.
-        let (_, warning) = backend
-            .publish_rewind(&source, rewound, &cwd, safety, &rewind_op)
-            .unwrap();
-        assert!(warning.is_none());
-        assert!(!has_ref(&cwd, safety));
-        assert!(!has_ref(&cwd, &checkpoint_ref(id, 2)));
+        backend.publish_fork(source, &fork, &fork_op).unwrap();
         drop(sql);
         drop(backend);
         let reopened = StateStore::daemon(db);
         let mut restored = reopened.load().unwrap();
-        reopened.hydrate(&mut restored.sessions[0]).unwrap();
-        assert_eq!(restored.sessions.len(), 1);
-        assert_eq!(restored.sessions[0].turns.len(), 1);
-        assert!(reopened.session_head(id).unwrap().daemon);
+        assert_eq!(restored.sessions.len(), 2);
+        for session in &mut restored.sessions {
+            reopened.hydrate(session).unwrap();
+            assert_eq!(session.turns.len(), if session.id == id { 2 } else { 1 });
+        }
+        assert!(reopened.session_head(fork.id).unwrap().daemon);
         assert!(
-            matches!(reopened.replay_operation(&rewind_op).unwrap(),Some(ResponsePayload::SessionRewound{session,..}) if session.turns.len()==1)
+            matches!(reopened.replay_operation(&fork_op).unwrap(),Some(ResponsePayload::SessionForked{session}) if session.id == fork.id && session.turns.len()==1)
         );
         drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
@@ -3532,32 +2745,6 @@ mod tests {
     }
 
     #[test]
-    fn client_projection_cannot_replace_a_daemon_checkpoint() {
-        let mut existing = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
-        existing.begin_turn("change it");
-        existing.finish_active_turn(crate::model::TurnStatus::Completed);
-        let checkpoint = Checkpoint {
-            turn_count: 1,
-            git_ref: "refs/launcher/canonical".into(),
-            status: CheckpointStatus::Ready,
-            files: Vec::new(),
-            additions: 0,
-            deletions: 0,
-            created_at: 1,
-        };
-        existing.turns[0].checkpoint = Some(checkpoint.clone());
-
-        let mut incoming = existing.clone();
-        incoming.turns[0].checkpoint = Some(Checkpoint {
-            git_ref: "refs/launcher/stale-client".into(),
-            ..checkpoint.clone()
-        });
-        preserve_daemon_checkpoints(&existing, &mut incoming);
-
-        assert_eq!(incoming.turns[0].checkpoint.as_ref(), Some(&checkpoint));
-    }
-
-    #[test]
     fn response_fork_titles_follow_one_numbered_sequence() {
         assert_eq!(
             next_response_fork_title("Fix the bug", ["Fix the bug"]),
@@ -3574,34 +2761,6 @@ mod tests {
             next_response_fork_title("Plan (2026)", ["Plan (2026)"]),
             "Plan (2026) (2)"
         );
-    }
-
-    #[test]
-    fn message_rewind_requires_a_settled_user_turn_and_provider_cursor() {
-        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
-        session.begin_turn("change it");
-        session.mark_active_turn_provider_started();
-        session.provider_cursor = Some(ProviderResumeCursor::Codex {
-            thread_id: "thread".into(),
-        });
-        session.finish_active_turn(crate::model::TurnStatus::Completed);
-
-        assert!(validate_history_tail(&session, None).is_ok());
-        assert!(validate_history_tail(&session, Some(session.turns[0].id)).is_ok());
-        assert!(validate_history_tail(&session, Some(Uuid::new_v4())).is_err());
-        assert!(validate_message_rewind(&session, 1).is_ok());
-
-        let mut busy = session.clone();
-        busy.status = SessionStatus::Working;
-        assert!(validate_message_rewind(&busy, 1).is_err());
-
-        let mut missing_cursor = session.clone();
-        missing_cursor.provider_cursor = None;
-        assert!(validate_message_rewind(&missing_cursor, 1).is_err());
-
-        let mut missing_message = session;
-        missing_message.messages.clear();
-        assert!(validate_message_rewind(&missing_message, 1).is_err());
     }
 
     #[test]

@@ -26,13 +26,9 @@ import {
 import { toast } from '@ui-sdk/react/toast'
 import { useDaemon } from './daemon-context'
 import { translate, useI18n } from './i18n'
-import { isProjectlessProject } from './project-presentation'
-import { MissingRollbackNotice } from './composer-drafts'
 import {
   attachSession as attachDaemonSession,
   beginTurn,
-  captureTurnCheckpoint,
-  captureTurnStart,
   daemonKeys,
   hydrateSession,
   loadDaemonSettings,
@@ -148,7 +144,6 @@ interface RuntimeContextValue {
   userInputs: Record<string, PendingUserInput | undefined>
   backgroundWork: Record<string, BackgroundWorkItem[]>
   responseForks: Record<string, number | undefined>
-  messageRewinds: Record<string, number | undefined>
   attachSession: (session: AgentSession) => Promise<boolean>
   sendPrompt: (
     session: AgentSession,
@@ -156,7 +151,6 @@ interface RuntimeContextValue {
     attachments?: MessageAttachment[],
     providerPromptOverride?: string,
     queuedMessageId?: string,
-    rollbackNoticeCwd?: string,
   ) => Promise<void>
   steerPrompt: (
     session: AgentSession,
@@ -179,13 +173,7 @@ interface RuntimeContextValue {
   forkSessionFromResponse: (
     session: AgentSession,
     turnCount: number,
-  ) => Promise<{ session: AgentSession; checkpointWarning: string | null }>
-  rewindSessionToMessage: (
-    session: AgentSession,
-    turnCount: number,
-    prompt: string,
-    attachments?: MessageAttachment[],
-  ) => Promise<{ session: AgentSession; cleanupWarning: string | null }>
+  ) => Promise<AgentSession>
   saveSession: (session: AgentSession, project?: Project) => Promise<AgentSession>
 }
 
@@ -200,7 +188,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const entries = useRef(new Map<string, RuntimeEntry>())
   const attachRequests = useRef(new Map<string, Promise<boolean>>())
   const persistenceTails = useRef(new Map<string, Promise<AgentSession>>())
-  const checkpointCaptures = useRef(new Map<string, Promise<AgentSession>>())
+  const settlingTurns = useRef(new Map<string, Promise<AgentSession>>())
   const projectionPersistTimers = useRef(new Map<string, number>())
   const saveGenerations = useRef(new Map<string, number>())
   const sendPromptRef = useRef<RuntimeContextValue['sendPrompt'] | null>(null)
@@ -217,7 +205,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     >(),
   )
   const responseForksInFlight = useRef(new Map<string, number>())
-  const messageRewindsInFlight = useRef(new Map<string, number>())
   const restartRequests = useRef(new Set<ProviderKind>())
   const [restartingProviders, setRestartingProviders] = useState<ReadonlySet<ProviderKind>>(new Set())
   const [runtimes, setRuntimes] = useState<Record<string, RuntimeSummary>>({})
@@ -229,7 +216,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   >({})
   const [backgroundWork, setBackgroundWork] = useState<Record<string, BackgroundWorkItem[]>>({})
   const [responseForks, setResponseForks] = useState<Record<string, number | undefined>>({})
-  const [messageRewinds, setMessageRewinds] = useState<Record<string, number | undefined>>({})
 
   const cacheSession = useCallback(
     (session: AgentSession, project?: Project, streamingOnly = false) => {
@@ -387,81 +373,24 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     [client, config, phase, queryClient, cacheSession, persistOrdered, removeRuntime],
   )
 
-  const finalizeSettledTurn = useCallback(
-    async (settled: AgentSession): Promise<AgentSession> => {
-      if (!client || !config) {
-        throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
-      }
-
-      let saved = await persistOrdered(settled)
-      cacheSession(saved)
-      const turn = [...saved.turns]
-        .reverse()
-        .find((candidate) => candidate.status !== 'running' && !candidate.checkpoint)
-      if (!turn) return saved
-
-      const taskState = queryClient.getQueryData<TaskState>(
-        daemonKeys.taskState(config.address),
-      ) ?? await loadTaskState(client)
-      const project = taskState.projects.find((candidate) => candidate.id === saved.project_id)
-      if (!project) return saved
-
-      let checkpoint: NonNullable<AgentSession['turns'][number]['checkpoint']>
-      try {
-        checkpoint = await captureTurnCheckpoint(
-          client,
-          sessionCwd(saved, project),
-          saved.id,
-          turn.turn_count,
-        )
-      } catch (error) {
-        toast.error(translate(localeRef.current, 'errors.capture_turn_checkpoint', {
-          error: errorMessage(error),
-        }))
-        checkpoint = {
-          turn_count: turn.turn_count,
-          git_ref: `refs/launcher/session-${saved.id}-turn-${turn.turn_count}`,
-          status: 'error',
-          files: [],
-          additions: 0,
-          deletions: 0,
-          created_at: Math.floor(Date.now() / 1_000),
-        }
-      }
-
-      const latest = queryClient.getQueryData<AgentSession>(
-        daemonKeys.session(config.address, saved.id),
-      ) ?? saved
-      if (!latest.turns.some((candidate) => candidate.turn_count === turn.turn_count)) {
-        return latest
-      }
-      saved = {
-        ...latest,
-        turns: latest.turns.map((candidate) => candidate.turn_count === turn.turn_count
-          ? { ...candidate, checkpoint }
-          : candidate),
-      }
-      cacheSession(saved)
-      return persistOrdered(saved)
-    },
-    [client, config, queryClient, cacheSession, persistOrdered],
-  )
-
   const finishSettledTurn = useCallback(
     (settled: AgentSession) => {
-      if (checkpointCaptures.current.has(settled.id)) return
-      const operation = finalizeSettledTurn(settled)
-      checkpointCaptures.current.set(settled.id, operation)
+      if (!config || settlingTurns.current.has(settled.id)) return
+      const key = daemonKeys.session(config.address, settled.id)
+      const snapshot = queryClient.getQueryData<AgentSession>(key)
+      const operation = persistOrdered(settled)
+      settlingTurns.current.set(settled.id, operation)
       void operation
         .then(async (saved) => {
-          if (checkpointCaptures.current.get(saved.id) !== operation) return
-          // Release the checkpoint gate before starting the queued turn. The
-          // next send must become a real turn instead of queueing itself again.
-          checkpointCaptures.current.delete(saved.id)
-          if (!config || saved.status !== 'idle') return
-          const latest = queryClient.getQueryData<AgentSession>(
-            daemonKeys.session(config.address, saved.id),
-          ) ?? saved
+          if (settlingTurns.current.get(saved.id) !== operation) return
+          // Let the next queued turn start once the completed turn is saved.
+          settlingTurns.current.delete(saved.id)
+          // Accept the daemon's merged queue unless a newer edit or runtime
+          // event has already replaced the saved projection.
+          const current = queryClient.getQueryData<AgentSession>(key)
+          if (current === snapshot) cacheSession(saved)
+          const latest = current === snapshot ? saved : current
+          if (saved.status !== 'idle' || latest?.status !== 'idle') return
           const nextQueued = latest.queued_messages?.[0]
           if (!nextQueued) return
           // Persist the queue removal and the submitted message together.
@@ -475,12 +404,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         })
         .catch((error) => toast.error(errorMessage(error)))
         .finally(() => {
-          if (checkpointCaptures.current.get(settled.id) === operation) {
-            checkpointCaptures.current.delete(settled.id)
+          if (settlingTurns.current.get(settled.id) === operation) {
+            settlingTurns.current.delete(settled.id)
           }
         })
     },
-    [config, queryClient, finalizeSettledTurn],
+    [config, queryClient, persistOrdered, cacheSession],
   )
 
   const subscribe = useCallback(
@@ -698,9 +627,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
               queryKey: ['daemon', config.address, 'workspace-diff'],
             }),
             queryClient.invalidateQueries({
-              queryKey: daemonKeys.sessionTurnRefsRoot(config.address),
-            }),
-            queryClient.invalidateQueries({
               queryKey: daemonKeys.composerSources(config.address),
             }),
           ])
@@ -875,7 +801,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             !['idle', 'failed'].includes(session.status) ||
             session.turns.at(-1)?.status === 'running' ||
             attachRequests.current.has(session.id) || saveGenerations.current.has(session.id) ||
-            responseForksInFlight.current.has(session.id) || messageRewindsInFlight.current.has(session.id) ||
+            responseForksInFlight.current.has(session.id) ||
             liveWork.current[session.id]?.some((item) => isLiveBackgroundStatus(item.status))
           ) {
             toast.error(translate(language, 'models.restart_busy', { provider: name }))
@@ -923,7 +849,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       attachments: MessageAttachment[] = [],
       providerPromptOverride?: string,
       queuedMessageId?: string,
-      rollbackNoticeCwd?: string,
     ) => {
       if (!client || !config || phase !== 'connected') {
         throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
@@ -943,7 +868,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       ) ?? inputSession
       if (queuedMessageId && (currentSession.status !== 'idle' ||
         currentSession.queued_messages?.[0]?.id !== queuedMessageId ||
-        checkpointCaptures.current.has(currentSession.id))) return
+        settlingTurns.current.has(currentSession.id))) return
       if (currentSession.status === 'background' && steerPromptRef.current) {
         await steerPromptRef.current(currentSession, prompt, attachments, providerPrompt)
         return
@@ -952,7 +877,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         currentSession.status === 'connecting' ||
         currentSession.status === 'working' ||
         currentSession.status === 'waiting' ||
-        checkpointCaptures.current.has(currentSession.id)
+        settlingTurns.current.has(currentSession.id)
       ) {
         const queued = queueSubmission(currentSession, prompt, providerPrompt, attachments)
         cacheSession(queued)
@@ -964,9 +889,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         await attachSession(currentSession)
       }
 
-      const catalogKey = daemonKeys.taskState(config.address)
-      const listed = queryClient.getQueryData<TaskState>(catalogKey)?.sessions
-        .some((item) => item.id === currentSession.id)
       let session = beginTurn(currentSession, prompt, attachments, queuedMessageId)
       cacheSession(session)
       // The ids ride along with the prompt so every other client attached to
@@ -1021,50 +943,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           project,
           prompt || attachments[0]?.name || 'task',
         )
-        const turnCount = session.turns.at(-1)?.turn_count
-        if (turnCount !== undefined) {
-          const cwd = sessionCwd(session, project)
-          let available: boolean | undefined
-          try {
-            available = await captureTurnStart(client, cwd, session.id, turnCount)
-          } catch (error) {
-            toast.error(translate(localeRef.current, 'errors.capture_pre_turn_checkpoint', {
-              error: errorMessage(error),
-            }))
-          }
-          if (
-            available === false && !queuedMessageId &&
-            currentSession.workspace?.kind !== 'newWorktree' &&
-            !isProjectlessProject(project, state.projectlessRoot) &&
-            rollbackNoticeCwd !== cwd
-          ) {
-            // Discovery lost the race or the checkout vanished. Return the
-            // unsent draft and let the user make a backup before retrying.
-            const key = daemonKeys.workspace(config.address, cwd)
-            await queryClient.cancelQueries({ queryKey: key, exact: true })
-            queryClient.setQueryData(key, null)
-            throw new MissingRollbackNotice(translate(localeRef.current, 'workspace.rollback_retry'))
-          }
-        }
         session = await persistOrdered(session)
         cacheSession(session)
       } catch (error) {
-        if (error instanceof MissingRollbackNotice && listed === false) {
-          // Restore the project-scoped composer. Keeping an optimistic row
-          // here would leave the editor pointing at a non-existent session.
-          // Blank tasks keep their project and model in the editor. A stale
-          // cache entry would override changes made before retrying.
-          queryClient.removeQueries({
-            queryKey: daemonKeys.session(config.address, currentSession.id),
-            exact: true,
-          })
-          queryClient.setQueryData<TaskState>(catalogKey, (state) => state && ({
-            ...state,
-            sessions: state.sessions.filter((item) => item.id !== currentSession.id),
-          }))
-        } else {
-          cacheSession(currentSession)
-        }
+        cacheSession(currentSession)
         throw error
       }
 
@@ -1182,7 +1064,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             provider_resume_at: null,
             started_at: now,
             completed_at: null,
-            checkpoint: null,
           })
           window.setTimeout(() => {
             const cached = queryClient.getQueryData<AgentSession>(
@@ -1359,11 +1240,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         await client.request({ type: 'closeSession' }, sessionId, runtime.runtimeId)
         removeRuntime(sessionId)
       }
+      settlingTurns.current.delete(sessionId)
       const pendingPersistence = persistenceTails.current.get(sessionId)
       if (pendingPersistence) await pendingPersistence.catch(() => undefined)
-      const pendingCheckpoint = checkpointCaptures.current.get(sessionId)
-      checkpointCaptures.current.delete(sessionId)
-      if (pendingCheckpoint) await pendingCheckpoint.catch(() => undefined)
       persistenceTails.current.delete(sessionId)
       saveGenerations.current.delete(sessionId)
       pendingSteers.current.delete(sessionId)
@@ -1503,79 +1382,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         await queryClient.invalidateQueries({
           queryKey: daemonKeys.taskState(config.address),
         })
-        return {
-          session: response.session,
-          checkpointWarning: response.checkpointWarning,
-        }
+        return response.session
       } finally {
         responseForksInFlight.current.delete(session.id)
         setResponseForks((current) => removeRecordKey(current, session.id))
       }
     },
     [client, config, phase, queryClient, cacheSession],
-  )
-
-  const rewindSessionToMessage = useCallback(
-    async (
-      session: AgentSession,
-      turnCount: number,
-      prompt: string,
-      attachments: MessageAttachment[] = [],
-    ) => {
-      if (!client || !config || phase !== 'connected') {
-        throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
-      }
-      if (messageRewindsInFlight.current.has(session.id)) {
-        throw new Error(translate(localeRef.current, 'errors.task_already_rewinding'))
-      }
-      messageRewindsInFlight.current.set(session.id, turnCount)
-      setMessageRewinds((current) => ({ ...current, [session.id]: turnCount }))
-      try {
-        const pendingPersistence = persistenceTails.current.get(session.id)
-        if (pendingPersistence) await pendingPersistence
-        const runtime = entries.current.get(session.id)
-        const response = await client.request(
-          { type: 'rewindSessionToMessage', turnCount, expectedTailId: session.turns.at(-1)?.id },
-          session.id,
-          runtime?.runtimeId,
-        )
-        if (response.type !== 'sessionRewound') {
-          throw new Error(translate(localeRef.current, 'errors.unexpected_daemon_response', {
-            expected: 'sessionRewound',
-            actual: response.type,
-          }))
-        }
-
-        removeRuntime(session.id)
-        cacheSession(response.session)
-        void Promise.all([
-          queryClient.invalidateQueries({
-            queryKey: daemonKeys.sessionTurnRefsRoot(config.address),
-          }),
-          queryClient.invalidateQueries({
-            queryKey: ['daemon', config.address, 'workspace'],
-          }),
-          queryClient.invalidateQueries({
-            queryKey: ['daemon', config.address, 'workspace-repositories'],
-          }),
-          queryClient.invalidateQueries({
-            queryKey: ['daemon', config.address, 'workspace-tree'],
-          }),
-          queryClient.invalidateQueries({
-            queryKey: ['daemon', config.address, 'workspace-diff'],
-          }),
-        ]).catch(() => {})
-        await sendPrompt(response.session, prompt, attachments)
-        return {
-          session: response.session,
-          cleanupWarning: response.cleanupWarning,
-        }
-      } finally {
-        messageRewindsInFlight.current.delete(session.id)
-        setMessageRewinds((current) => removeRecordKey(current, session.id))
-      }
-    },
-    [client, config, phase, queryClient, cacheSession, removeRuntime, sendPrompt],
   )
 
   // Poll daemon background work while any live process/subagent exists.
@@ -1612,9 +1425,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   }, [client, phase, hasLiveBackgroundWork, backgroundWork, refreshBackgroundWork])
 
   useEffect(() => client?.service?.registerSaveGuard(() =>
-    !persistenceTails.current.size && !checkpointCaptures.current.size &&
+    !persistenceTails.current.size && !settlingTurns.current.size &&
     !projectionPersistTimers.current.size && !responseForksInFlight.current.size &&
-    !messageRewindsInFlight.current.size && !restartRequests.current.size &&
+    !restartRequests.current.size &&
     ![...pendingSteers.current.values()].some((steers) => steers.length > 0)
   ), [client])
 
@@ -1645,17 +1458,15 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     persistTimers.clear()
     attachRequests.current.clear()
     persistenceTails.current.clear()
-    checkpointCaptures.current.clear()
+    settlingTurns.current.clear()
     saveGenerations.current.clear()
     pendingSteers.current.clear()
     responseForksInFlight.current.clear()
-    messageRewindsInFlight.current.clear()
     setRuntimes({})
     setPermissions({})
     setUserInputs({})
     setBackgroundWork({})
     setResponseForks({})
-    setMessageRewinds({})
     return () => {
       for (const timer of persistTimers.values()) {
         window.clearTimeout(timer)
@@ -1675,7 +1486,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       userInputs,
       backgroundWork,
       responseForks,
-      messageRewinds,
       attachSession,
       sendPrompt,
       sendGoalOperation,
@@ -1688,7 +1498,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       refreshBackgroundWork,
       stopBackgroundWork,
       forkSessionFromResponse,
-      rewindSessionToMessage,
       saveSession,
     }),
     [
@@ -1699,7 +1508,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       userInputs,
       backgroundWork,
       responseForks,
-      messageRewinds,
       attachSession,
       sendPrompt,
       sendGoalOperation,
@@ -1712,7 +1520,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       refreshBackgroundWork,
       stopBackgroundWork,
       forkSessionFromResponse,
-      rewindSessionToMessage,
       saveSession,
     ],
   )

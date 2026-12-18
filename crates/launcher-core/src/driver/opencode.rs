@@ -734,13 +734,6 @@ impl DriverControl for OpenCodeDriver {
         answer.recv_timeout(OPTIONS_TIMEOUT).unwrap_or(false)
     }
 
-    fn rollback(&self, turns: usize) -> anyhow::Result<Option<ProviderResumeCursor>> {
-        if turns == 0 {
-            return Ok(None);
-        }
-        self.fork(turns).map(Some)
-    }
-
     fn fork(&self, turns_to_remove: usize) -> anyhow::Result<ProviderResumeCursor> {
         let (reply, answer) = bounded(1);
         self.commands
@@ -1881,7 +1874,7 @@ fn handle_event(
             );
             let _ = events.send(DriverEvent::RichActivity(item));
         }
-        // Driver state only: the revert edge is what the rollback path reads,
+        // Driver state only: the revert edge is what the fork path reads,
         // and it is not transcript content.
         "session.revert.staged" | "session.revert.cleared" | "session.revert.committed" => {}
         "session.deleted" => {
@@ -3944,7 +3937,7 @@ mod tests {
             original[..1],
             "the fork drops the steered turn whole"
         );
-        // A rewind with no live driver counts the same turns.
+        // A fork with no live driver counts the same turns.
         let ProviderResumeCursor::OpenCode {
             session_id: cold_fork_id,
             ..

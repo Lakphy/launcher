@@ -3,11 +3,11 @@
 //! so the provider channel cannot create a cycle with the owning backend.
 use super::*;
 use crate::model::{
-    BackgroundWorkEvent, BackgroundWorkKey, BackgroundWorkKind, MessageRole, Project, QueuedMessage,
+    BackgroundWorkEvent, BackgroundWorkKey, BackgroundWorkKind, MessageRole, Project,
 };
 use crate::persistence::journal::{Change, Operation};
 use launcher_protocol::SequencedEvent;
-use parking_lot::{RwLock, RwLockUpgradableReadGuard, RwLockWriteGuard};
+use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -25,8 +25,6 @@ pub(super) struct Authority {
     pub task_store: StateStore,
     pub task_state: Mutex<PersistedState>,
     pub removed_session_ids: Mutex<HashSet<Uuid>>,
-    pub checkpoint_capture_locks: Mutex<HashMap<(PathBuf, Uuid, usize), Weak<Mutex<()>>>>,
-    pub pending_checkpoints: Mutex<HashMap<(Uuid, Uuid), Checkpoint>>,
     gates: Mutex<HashMap<Uuid, Weak<RwLock<()>>>>,
     seeds: Mutex<HashMap<Uuid, Seed>>,
     background: Mutex<HashMap<Uuid, HashSet<BackgroundWorkKey>>>,
@@ -99,8 +97,6 @@ impl Authority {
             task_state: Mutex::new(state),
             removed_session_ids: Mutex::new(removed),
             sessions: Mutex::default(),
-            pending_checkpoints: Mutex::default(),
-            checkpoint_capture_locks: Mutex::default(),
             gates: Mutex::default(),
             seeds: Mutex::default(),
             background: Mutex::default(),
@@ -126,7 +122,6 @@ impl Authority {
 
     pub fn with_session_access<T>(&self, request: Request, run: impl FnOnce(Request) -> T) -> T {
         // Reconnection needs the last published runtime and transcript.
-        // Neither depends on Git finishing the checkpoint for that turn.
         // Other requests (including SessionHead barriers) keep write ordering.
         let snapshot = match &request.command {
             Command::AttachSession => Some(request.session_id),
@@ -138,19 +133,8 @@ impl Authority {
             let _read = gate.read();
             return run(request);
         }
-        if let Command::Workspace {
-            operation:
-                WorkspaceOperation::CaptureTurn { session_id, .. }
-                | WorkspaceOperation::CaptureTurnStart { session_id, .. }
-                | WorkspaceOperation::ReadCheckpoint { session_id, .. },
-        } = &request.command
-        {
-            let gate = self.gate(*session_id);
-            let _checkpoint = gate.upgradable_read();
-            return run(request);
-        }
         if let Command::SaveTaskState { sessions, .. } = &request.command {
-            // Reserve in ID order first. Waiting on a slow checkpoint in
+            // Reserve in ID order first. Waiting for another writer in
             // one session must not block readers of the rest of the batch.
             let mut ids = sessions.iter().map(|s| s.id).collect::<Vec<_>>();
             ids.sort_unstable();
@@ -195,7 +179,6 @@ impl Authority {
                 "pendingWrites",
                 self.writing.load(Ordering::Acquire) + self.stalled.lock().len(),
             ),
-            ("pendingCheckpoints", self.pending_checkpoints.lock().len()),
             ("needsReview", review),
         ]
     }
@@ -347,7 +330,6 @@ impl Authority {
             {
                 bail!("the runtime owns this session; hydrate the latest snapshot")
             }
-            preserve_daemon_checkpoints(current, &mut session);
         }
         let projects = state.projects.clone();
         let observed = queue_ids(&session);
@@ -458,7 +440,7 @@ impl Authority {
                 .find(|s| s.id == id)
                 .and_then(AgentSession::active_turn_id);
         }
-        self.task_store.begin_external(&op, None)?;
+        self.task_store.begin_external(&op)?;
         let mut reveal = None;
         let result = (|| -> anyhow::Result<_> {
             let response = handle_driver_command(&driver, command)?;
@@ -781,84 +763,54 @@ impl Authority {
         }
     }
 
-    fn finish_turn(
+    // The caller holds the session write gate across the queue check and
+    // submission so a client save cannot claim the same queued prompt.
+    fn resume_queue(
         &self,
-        gate: &mut RwLockUpgradableReadGuard<'_, ()>,
         id: Uuid,
         rid: Uuid,
         sink: &EventSink,
-        success: bool,
         provider_checked: bool,
     ) -> anyhow::Result<bool> {
-        let pending = {
+        // An online v9 client drains its own queue. After it disconnects,
+        // process pending provider frames before taking over the next prompt.
+        let ready = provider_checked && sink.can_resume_queue();
+        let (message_id, content) = {
             let state = self.task_state.lock();
-            state.sessions.iter().find(|s| s.id == id).and_then(|s| {
-                let last = s.turns.last()?;
-                if last.status == crate::model::TurnStatus::Running {
-                    return None;
-                }
-                let cwd = s.workspace.path().map(Path::to_owned).or_else(|| {
-                    state
-                        .projects
-                        .iter()
-                        .find(|p| p.id == s.project_id)
-                        .map(|p| p.path.clone())
-                })?;
-                Some((
-                    cwd,
-                    last.turn_count,
-                    if last.status == crate::model::TurnStatus::Completed
-                        && !s.queued_messages.is_empty()
-                        && self
-                            .seeds
-                            .lock()
-                            .get(&id)
-                            .is_some_and(|seed| seed.completed_turn == Some(last.id))
-                    {
-                        s.queued_messages.first().cloned()
-                    } else {
-                        None
-                    },
-                ))
-            })
+            let Some(session) = state.sessions.iter().find(|s| s.id == id) else {
+                return Ok(false);
+            };
+            let (Some(last), Some(message)) =
+                (session.turns.last(), session.queued_messages.first())
+            else {
+                return Ok(false);
+            };
+            if last.status != crate::model::TurnStatus::Completed
+                || self
+                    .seeds
+                    .lock()
+                    .get(&id)
+                    .and_then(|seed| seed.completed_turn)
+                    != Some(last.id)
+            {
+                return Ok(false);
+            }
+            if !ready {
+                return Ok(true);
+            }
+            (message.id, message.content.clone())
         };
-        let Some((cwd, count, queued)) = pending else {
-            return Ok(false);
-        };
-        self.capture_turn_checkpoint(cwd.clone(), id, count, Some(sink))?;
-        // A v9 client drains its own queue while online. Even if the owner
-        // already left, check for an exit or a new autonomous turn that may
-        // have arrived during the Git checkpoint before claiming a prompt.
-        if success && queued.is_some() && (!provider_checked || !sink.can_resume_queue()) {
-            return Ok(true);
-        }
-        if success
-            && let Some(QueuedMessage {
-                id: message_id,
-                content,
-                ..
-            }) = queued
-        {
-            crate::checkpoint::capture_turn_start(&cwd, id, count + 1)?;
-            gate.with_upgraded(|_| {
-                // Shutdown may have started while Git or a reader held us up.
-                if !sink.can_resume_queue() {
-                    return Ok(());
-                }
-                self.submit(
-                    id,
-                    rid,
-                    message_id,
-                    &Command::Prompt {
-                        prompt: content,
-                        turn_id: Some(Uuid::new_v4()),
-                        message_id: Some(message_id),
-                    },
-                    sink,
-                )
-                .map(|_| ())
-            })?;
-        }
+        self.submit(
+            id,
+            rid,
+            message_id,
+            &Command::Prompt {
+                prompt: content,
+                turn_id: Some(Uuid::new_v4()),
+                message_id: Some(message_id),
+            },
+            sink,
+        )?;
         Ok(false)
     }
 
@@ -934,7 +886,7 @@ impl Authority {
                 }
             }
             let gate = tasks.gate(id);
-            let guard = gate.write();
+            let _guard = gate.write();
             if tasks.driver(id, rid).is_none() || sink.next_cursor().is_none() {
                 return;
             }
@@ -1008,19 +960,16 @@ impl Authority {
                 _ => None,
             };
             if let Some(success) = completed {
-                // The transaction and its replay frames are now visible.
-                // Downgrade atomically: a save, rewind or new turn must never
-                // slip between the finished turn and its queued successor.
-                let mut checkpoint = RwLockWriteGuard::downgrade_to_upgradable(guard);
-                waiting_for_owner = tasks
-                    .finish_turn(&mut checkpoint, id, rid, &sink, success, owner_check)
-                    .unwrap_or_else(|error| {
-                        let _ = sink.send(WireDriverEvent::new(
-                            "error",
-                            Value::String(format!("could not finalize task: {error}")),
-                        ));
-                        false
-                    });
+                waiting_for_owner = success
+                    && tasks
+                        .resume_queue(id, rid, &sink, owner_check)
+                        .unwrap_or_else(|error| {
+                            let _ = sink.send(WireDriverEvent::new(
+                                "error",
+                                Value::String(format!("could not finalize task: {error}")),
+                            ));
+                            false
+                        });
             }
         }
     }
@@ -1045,9 +994,6 @@ mod tests {
         }
         fn cancel(&self) {
             self.cancellations.fetch_add(1, Ordering::SeqCst);
-        }
-        fn rollback(&self, _: usize) -> anyhow::Result<Option<ProviderResumeCursor>> {
-            unreachable!()
         }
     }
 
@@ -1123,7 +1069,7 @@ mod tests {
     }
 
     #[test]
-    fn saving_a_batch_waits_for_checkpoints_without_blocking_reconnects() -> anyhow::Result<()> {
+    fn a_batch_waiting_for_another_writer_allows_reconnects() -> anyhow::Result<()> {
         let root = std::env::temp_dir().join(format!("launcher-gates-{}", Uuid::new_v4()));
         fs::create_dir(&root)?;
         let backend = LauncherBackend::new(
@@ -1149,7 +1095,7 @@ mod tests {
             },
         };
         std::thread::scope(|scope| {
-            let capture = second.upgradable_read();
+            let reservation = second.upgradable_read();
             scope.spawn(|| {
                 tasks.with_session_access(request, |_| {
                     assert!(first.try_read().is_none());
@@ -1167,7 +1113,7 @@ mod tests {
             assert!(first.try_read().is_some());
             assert!(second.try_read().is_some());
             assert!(first.try_write().is_none());
-            drop(capture);
+            drop(reservation);
         });
         drop(backend);
         fs::remove_dir_all(root)?;

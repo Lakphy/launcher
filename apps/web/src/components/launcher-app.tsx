@@ -27,7 +27,6 @@ import {
   useProviderDetections,
   useProviderProbes,
   useSession,
-  useSessionTurnRefs,
   useTaskState,
   useWorkspaceBranches,
 } from '@/hooks/use-daemon-data'
@@ -536,11 +535,6 @@ export function LauncherApp() {
   const branchSnapshot = useWorkspaceBranches(activeCwd ?? undefined, true).data
   const hasUnsavedFiles = useUnsavedFiles(client, branchSnapshot?.repository ?? activeCwd)
 
-  const turnRefsQuery = useSessionTurnRefs(
-    activeCwd ?? undefined,
-    activeSession?.id ?? undefined,
-  )
-
   const { attachSession } = runtime
   useEffect(() => {
     if (!effectiveDraftSession && activeSession && !implicitBlankSession) {
@@ -694,7 +688,7 @@ export function LauncherApp() {
             [effectiveSessionId]: {
               tabs: existing.tabs.map((item) => {
                 if (item.id !== reusable.id) return item
-                if (item.kind === 'diff' && tab.kind === 'diff' && typeof tab.source === 'string') {
+                if (item.kind === 'diff' && tab.kind === 'diff') {
                   return { ...item, source: tab.source }
                 }
                 return { ...tab, id: reusable.id }
@@ -1029,9 +1023,6 @@ export function LauncherApp() {
       const cacheKey = daemonKeys.composerDrafts(config?.address ?? 'disconnected')
       const cached = queryClient.getQueryData<ComposerDrafts>(cacheKey) ?? {}
       const merged = mergeDeferredDraft(latestDrafts.current, cached, activeDraftTarget, draft, edit)
-      if (edit.type === 'restore' && edit.pausedSessionId && activeDraftTarget.type === 'newSession') {
-        updateDraft({ type: 'session', sessionId: edit.pausedSessionId }, { text: '', attachments: [] }, cached)
-      }
       updateDraft(activeDraftTarget, merged, cached)
     },
     [activeDraftTarget, updateDraft, config?.address, queryClient],
@@ -1063,7 +1054,7 @@ export function LauncherApp() {
       )
       const selected = tab.workspace === activeCwd ? tab.repository : undefined
       if (overview !== null || selected || repository) {
-        const row = reviewRepository(overview?.entries ?? [], activeCwd, selected, tab.source)
+        const row = reviewRepository(overview?.entries ?? [], activeCwd, selected)
         if (!row?.status || (repository && repository !== row.root)) {
           toast.error(t(overview === undefined ? 'diff.loading' : 'repositories.unavailable'))
           return
@@ -1508,32 +1499,22 @@ export function LauncherApp() {
                       key={activeSession.id}
                       session={activeSession}
                       cwd={activeCwd}
-                      turnRefs={turnRefsQuery.data ?? []}
                       backgroundWork={sessionBgWork}
                       findOpen={findOpen}
                       onCloseFind={() => setFindOpen(false)}
                       onOpenLink={handleOpenTranscriptLink}
-                      onOpenDiff={handleOpenDiff}
                       onOpenFile={handleOpenFile}
                       onOpenBackgroundWork={handleOpenBackgroundWork}
                       onCopyToComposer={(text) => {
                         updateActiveDraft(text, activeDraft.attachments)
                         composerRef.current?.focus()
                       }}
-                      onRewindMessage={async (turnCount, prompt, attachments) => {
-                        await runtime.rewindSessionToMessage(
-                          activeSession,
-                          turnCount,
-                          prompt,
-                          attachments,
-                        )
-                      }}
                       onForkFromResponse={async (turnCount) => {
                         const forked = await runtime.forkSessionFromResponse(
                           activeSession,
                           turnCount,
                         )
-                        handleSelectSession(forked.session.id)
+                        handleSelectSession(forked.id)
                       }}
                     />
                   )}
@@ -1572,8 +1553,6 @@ export function LauncherApp() {
                           prompt,
                           attachments,
                           providerPromptOverride,
-                          undefined,
-                          branchSnapshot === null ? activeCwd : undefined,
                         )
                       }}
                       onSteer={async (prompt, attachments, providerPromptOverride) => {
@@ -1736,7 +1715,6 @@ export function LauncherApp() {
                 key={config?.address}
                 width={clampedWidths.rightPanel || rightPanelWidth}
                 cwd={panelCwd}
-                session={targetSession}
                 active={visible}
                 onPublish={(root, pushOnly) => {
                   if (visible && panelCwd === activeCwd) openCommit(root, pushOnly)

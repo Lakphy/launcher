@@ -241,7 +241,6 @@ pub(super) fn render_message_footer(
     force_visible: bool,
     align_right: bool,
     assistant_message_action: Option<AssistantMessageAction>,
-    user_message_action: Option<UserMessageAction>,
     launcher: gpui::WeakEntity<Launcher>,
 ) -> AnyElement {
     let theme = *theme;
@@ -306,7 +305,7 @@ pub(super) fn render_message_footer(
     } else {
         footer = footer.child(copy_button);
         if let Some(action) = assistant_message_action {
-            let fork_launcher = launcher.clone();
+            let fork_launcher = launcher;
             let fork_icon = if action.preparing {
                 motion::spin(icon("icons/loader-circle.svg", 14.0, footer_color))
             } else {
@@ -350,31 +349,6 @@ pub(super) fn render_message_footer(
         footer = footer.child(timestamp);
     }
 
-    if let Some(action) = user_message_action {
-        let edit_launcher = launcher;
-        footer = footer.child(
-            div()
-                .id(SharedString::from(format!(
-                    "user-message-action-{message_id}"
-                )))
-                .size(tokens::size::toolbar_button())
-                .rounded(tokens::radius::sm())
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|element| element.bg(theme.overlay))
-                .active(|element| element.bg(theme.overlay_strong))
-                .child(icon("icons/rewind.svg", tokens::size::ICON_SM, footer_color))
-                .tooltip(Tooltip::text(tr_cow!("session.revert_to_here")))
-                .on_click(move |_, window, cx| {
-                    let _ = edit_launcher.update(cx, |this, cx| {
-                        this.begin_message_edit(action, window, cx);
-                    });
-                }),
-        );
-    }
-
     footer.into_any_element()
 }
 
@@ -387,9 +361,7 @@ pub(super) struct MessageRender<'a> {
     pub(super) assistant_footer_time: Option<u64>,
     pub(super) copied: bool,
     pub(super) assistant_message_action: Option<AssistantMessageAction>,
-    pub(super) user_message_action: Option<UserMessageAction>,
     pub(super) user_message_viewport: Option<&'a UserMessageScrollViewport>,
-    pub(super) message_edit_input: Option<(Entity<ComposerInput>, bool)>,
     pub(super) attachment_menus: Vec<ContextMenuHandle>,
     pub(super) attachment_images: Vec<Option<Arc<gpui::Image>>>,
     /// Captured from the selected daemon before the virtualized row is built.
@@ -578,7 +550,7 @@ fn render_markdown_message_body<'a>(
         })
 }
 
-pub(super) fn render_message(params: MessageRender, cx: &mut App) -> AnyElement {
+pub(super) fn render_message(params: MessageRender) -> AnyElement {
     let MessageRender {
         theme,
         message,
@@ -586,9 +558,7 @@ pub(super) fn render_message(params: MessageRender, cx: &mut App) -> AnyElement 
         assistant_footer_time,
         copied,
         assistant_message_action,
-        user_message_action,
         user_message_viewport,
-        message_edit_input,
         attachment_menus,
         attachment_images,
         attachments_can_reveal,
@@ -630,233 +600,138 @@ pub(super) fn render_message(params: MessageRender, cx: &mut App) -> AnyElement 
             ) {
                 column = column.child(attachments);
             }
-            if let Some((edit_input, edit_focused)) = message_edit_input {
-                let can_submit = !edit_input.read(cx).content(cx).trim().is_empty()
-                    || !message.attachments.is_empty();
-                let cancel_launcher = launcher.clone();
-                let submit_launcher = launcher.clone();
+            if !content.trim().is_empty() {
+                let body = render_markdown_message_body(&content, markdown, theme, ctx);
                 column = column.child(
                     div()
-                        .w_full()
+                        .id(SharedString::from(format!(
+                            "user-message-bubble-{message_id}"
+                        )))
                         .max_w(px(540.0))
+                        .max_h(px(USER_MESSAGE_MAX_HEIGHT))
+                        .min_w_0()
+                        .relative()
+                        .overflow_hidden()
                         .rounded(tokens::radius::lg())
                         .border_1()
-                        .border_color(if edit_focused {
-                            theme.input_border_focus
-                        } else {
-                            theme.border
-                        })
-                        .when(!edit_focused, |card| {
-                            card.hover(|style| style.border_color(theme.border_strong))
-                        })
-                        .bg(theme.composer)
-                        .pt(px(9.0))
-                        .pb(px(8.0))
-                        .child(edit_input)
+                        .border_color(theme.bubble)
+                        .bg(theme.bubble)
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .text_size(crate::theme::sp(14.0))
+                        .line_height(crate::theme::sp(23.0))
                         .child(
                             div()
-                                .mt(px(7.0))
-                                .px(tokens::space::md())
-                                .flex()
-                                .justify_end()
-                                .gap(px(6.0))
+                                .min_w_0()
+                                .relative()
+                                .max_h(px(USER_MESSAGE_VIEWPORT_MAX_HEIGHT))
+                                .overflow_hidden()
                                 .child(
                                     div()
                                         .id(SharedString::from(format!(
-                                            "cancel-message-edit-{message_id}"
+                                            "user-message-scroll-{message_id}"
                                         )))
-                                        .h(tokens::size::control_md())
-                                        .px(px(10.0))
-                                        .rounded(tokens::radius::sm())
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .bg(theme.overlay)
-                                        .flex()
-                                        .items_center()
-                                        .text_size(tokens::font::body())
-                                        .text_color(theme.text_secondary)
-                                        .cursor_pointer()
-                                        .hover(|element| element.bg(theme.overlay_strong))
-                                        .child(tr_cow!("common.cancel"))
-                                        .on_click(move |_, window, cx| {
-                                            let _ = cancel_launcher.update(cx, |this, cx| {
-                                                this.cancel_message_edit(window, cx);
-                                            });
-                                        }),
+                                        .min_w_0()
+                                        .max_h(px(USER_MESSAGE_VIEWPORT_MAX_HEIGHT))
+                                        .when_some(user_message_viewport, |body, viewport| {
+                                            let wheel_scroll = viewport.scroll_handle.clone();
+                                            body.overflow_y_scroll()
+                                                .track_scroll(&viewport.scroll_handle)
+                                                .on_scroll_wheel(move |_, _, cx| {
+                                                    contain_scroll(&wheel_scroll, cx);
+                                                })
+                                        })
+                                        .child(body),
                                 )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "submit-message-edit-{message_id}"
-                                        )))
-                                        .h(tokens::size::control_md())
-                                        .px(px(12.0))
-                                        .rounded(tokens::radius::sm())
-                                        .bg(if can_submit {
-                                            theme.inverse
-                                        } else {
-                                            theme.overlay_strong
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .text_size(tokens::font::body())
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if can_submit {
-                                            theme.on_inverse
-                                        } else {
-                                            theme.text_ghost
-                                        })
-                                        .when(can_submit, |element| {
-                                            element
-                                                .cursor_pointer()
-                                                .hover(|element| element.opacity(0.9))
-                                        })
-                                        .child(tr_cow!("common.send"))
-                                        .on_click(move |_, _, cx| {
-                                            if can_submit {
-                                                let _ = submit_launcher.update(cx, |this, cx| {
-                                                    this.submit_message_edit(cx);
-                                                });
-                                            }
-                                        }),
-                                ),
-                        ),
-                );
-            } else {
-                if !content.trim().is_empty() {
-                    let body = render_markdown_message_body(&content, markdown, theme, ctx);
-                    column = column.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "user-message-bubble-{message_id}"
-                            )))
-                            .max_w(px(540.0))
-                            .max_h(px(USER_MESSAGE_MAX_HEIGHT))
-                            .min_w_0()
-                            .relative()
-                            .overflow_hidden()
-                            .rounded(tokens::radius::lg())
-                            .border_1()
-                            .border_color(theme.bubble)
-                            .bg(theme.bubble)
-                            .px(px(16.0))
-                            .py(px(10.0))
-                            .text_size(crate::theme::sp(14.0))
-                            .line_height(crate::theme::sp(23.0))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .relative()
-                                    .max_h(px(USER_MESSAGE_VIEWPORT_MAX_HEIGHT))
-                                    .overflow_hidden()
+                                // Keep the fades inside the bubble's padding so
+                                // square fade quads cannot paint over its rounded corners.
+                                .when_some(user_message_viewport, |body, viewport| {
+                                    body.child(scrollbar::edge_fade(
+                                        viewport.scroll_handle.clone(),
+                                        scrollbar::FadeEdge::Top,
+                                        theme.bubble,
+                                    ))
                                     .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "user-message-scroll-{message_id}"
-                                            )))
-                                            .min_w_0()
-                                            .max_h(px(USER_MESSAGE_VIEWPORT_MAX_HEIGHT))
-                                            .when_some(user_message_viewport, |body, viewport| {
-                                                let wheel_scroll = viewport.scroll_handle.clone();
-                                                body.overflow_y_scroll()
-                                                    .track_scroll(&viewport.scroll_handle)
-                                                    .on_scroll_wheel(move |_, _, cx| {
-                                                        contain_scroll(&wheel_scroll, cx);
-                                                    })
-                                            })
-                                            .child(body),
-                                    )
-                                    // Keep the fades inside the bubble's padding so
-                                    // square fade quads cannot paint over its rounded corners.
-                                    .when_some(user_message_viewport, |body, viewport| {
-                                        body.child(scrollbar::edge_fade(
+                                        scrollbar::edge_fade(
                                             viewport.scroll_handle.clone(),
-                                            scrollbar::FadeEdge::Top,
+                                            scrollbar::FadeEdge::Bottom,
                                             theme.bubble,
-                                        ))
-                                        .child(
-                                            scrollbar::edge_fade(
-                                                viewport.scroll_handle.clone(),
-                                                scrollbar::FadeEdge::Bottom,
-                                                theme.bubble,
-                                            ),
-                                        )
-                                    }),
-                            )
-                            .when_some(user_message_viewport, |bubble, viewport| {
-                                let key_scroll = viewport.scroll_handle.clone();
-                                let key_menu = menu.clone();
-                                let key_owner = launcher.entity_id();
-                                bubble
-                                    .track_focus(menu.trigger_focus_handle())
-                                    .tab_group()
-                                    .tab_index(0)
-                                    .focus_visible(|style| style.border_color(theme.accent))
-                                    .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                                        if event.keystroke.key == "f10"
-                                            && event.keystroke.modifiers.shift
-                                        {
-                                            key_menu.open_context_menu(window, cx);
-                                            cx.stop_propagation();
-                                            return;
-                                        }
-                                        let modifiers = &event.keystroke.modifiers;
-                                        if modifiers.control
-                                            || modifiers.alt
-                                            || modifiers.platform
-                                            || (modifiers.shift && event.keystroke.key != "space")
-                                        {
-                                            return;
-                                        }
-                                        let max_offset = key_scroll.max_offset().y;
-                                        if max_offset <= px(0.5) {
-                                            return;
-                                        }
-                                        let offset = key_scroll.offset();
-                                        let page = key_scroll.bounds().size.height * 0.9;
-                                        let next = match event.keystroke.key.as_str() {
-                                            "up" => offset.y + px(40.0),
-                                            "down" => offset.y - px(40.0),
-                                            "pageup" => offset.y + page,
-                                            "pagedown" => offset.y - page,
-                                            "home" => Pixels::ZERO,
-                                            "end" => -max_offset,
-                                            "space" if modifiers.shift => offset.y + page,
-                                            "space" => offset.y - page,
-                                            _ => return,
-                                        }
-                                        .clamp(-max_offset, Pixels::ZERO);
-                                        if next != offset.y {
-                                            key_scroll.set_offset(point(offset.x, next));
-                                            cx.notify(key_owner);
-                                        }
-                                        cx.stop_propagation();
-                                    })
-                                    .child(
-                                        scrollbar::vertical(
-                                            &viewport.scroll_handle,
-                                            &viewport.scrollbar,
-                                        )
-                                        .top(px(8.0))
-                                        .bottom(px(8.0)),
+                                        ),
                                     )
-                            }),
-                    );
-                }
-                column = column.child(render_message_footer(
-                    theme,
-                    message,
-                    message.created_at,
-                    SharedString::from(content.clone()),
-                    copied,
-                    group_name,
-                    false,
-                    true,
-                    None,
-                    user_message_action,
-                    launcher.clone(),
-                ));
+                                }),
+                        )
+                        .when_some(user_message_viewport, |bubble, viewport| {
+                            let key_scroll = viewport.scroll_handle.clone();
+                            let key_menu = menu.clone();
+                            let key_owner = launcher.entity_id();
+                            bubble
+                                .track_focus(menu.trigger_focus_handle())
+                                .tab_group()
+                                .tab_index(0)
+                                .focus_visible(|style| style.border_color(theme.accent))
+                                .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                                    if event.keystroke.key == "f10"
+                                        && event.keystroke.modifiers.shift
+                                    {
+                                        key_menu.open_context_menu(window, cx);
+                                        cx.stop_propagation();
+                                        return;
+                                    }
+                                    let modifiers = &event.keystroke.modifiers;
+                                    if modifiers.control
+                                        || modifiers.alt
+                                        || modifiers.platform
+                                        || (modifiers.shift && event.keystroke.key != "space")
+                                    {
+                                        return;
+                                    }
+                                    let max_offset = key_scroll.max_offset().y;
+                                    if max_offset <= px(0.5) {
+                                        return;
+                                    }
+                                    let offset = key_scroll.offset();
+                                    let page = key_scroll.bounds().size.height * 0.9;
+                                    let next = match event.keystroke.key.as_str() {
+                                        "up" => offset.y + px(40.0),
+                                        "down" => offset.y - px(40.0),
+                                        "pageup" => offset.y + page,
+                                        "pagedown" => offset.y - page,
+                                        "home" => Pixels::ZERO,
+                                        "end" => -max_offset,
+                                        "space" if modifiers.shift => offset.y + page,
+                                        "space" => offset.y - page,
+                                        _ => return,
+                                    }
+                                    .clamp(-max_offset, Pixels::ZERO);
+                                    if next != offset.y {
+                                        key_scroll.set_offset(point(offset.x, next));
+                                        cx.notify(key_owner);
+                                    }
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    scrollbar::vertical(
+                                        &viewport.scroll_handle,
+                                        &viewport.scrollbar,
+                                    )
+                                    .top(px(8.0))
+                                    .bottom(px(8.0)),
+                                )
+                        }),
+                );
             }
+            column = column.child(render_message_footer(
+                theme,
+                message,
+                message.created_at,
+                SharedString::from(content.clone()),
+                copied,
+                group_name,
+                false,
+                true,
+                None,
+                launcher.clone(),
+            ));
             column
         }
         MessageRole::Assistant => {
@@ -887,7 +762,6 @@ pub(super) fn render_message(params: MessageRender, cx: &mut App) -> AnyElement 
                     false,
                     false,
                     assistant_message_action,
-                    None,
                     launcher.clone(),
                 ));
             }
@@ -916,16 +790,14 @@ pub(super) fn render_message(params: MessageRender, cx: &mut App) -> AnyElement 
         element.id(message_id),
         SharedString::from(format!("message-menu-{message_id}")),
         &menu,
-        move |cx| {
+        move |_| {
             message_menu_items(
                 &menu_copy_content,
                 role,
-                user_message_action,
                 assistant_message_action,
                 &selection,
                 &composer,
                 &launcher,
-                cx,
             )
         },
     )
@@ -933,16 +805,13 @@ pub(super) fn render_message(params: MessageRender, cx: &mut App) -> AnyElement 
 
 /// The message row's context menu. Rebuilt on each open, so availability checks
 /// here always reflect the current session state.
-#[allow(clippy::too_many_arguments)]
 fn message_menu_items(
     content: &str,
     role: MessageRole,
-    user_message_action: Option<UserMessageAction>,
     assistant_message_action: Option<AssistantMessageAction>,
     selection: &TranscriptSelection,
     composer: &Entity<ComposerInput>,
     launcher: &gpui::WeakEntity<Launcher>,
-    _cx: &mut App,
 ) -> Vec<MenuItem> {
     let mut items = Vec::new();
 
@@ -960,7 +829,7 @@ fn message_menu_items(
         },
     ));
 
-    if role == MessageRole::User && user_message_action.is_none() {
+    if role == MessageRole::User {
         let composer = composer.clone();
         let edit_content = content.to_owned();
         items.push(MenuItem::new(
@@ -979,19 +848,6 @@ fn message_menu_items(
         items.push(MenuItem::new(tr!("common.copy_code"), move |_, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
         }));
-    }
-
-    if let Some(action) = user_message_action {
-        let launcher = launcher.clone();
-        items.push(MenuItem::Separator);
-        items.push(
-            MenuItem::new(tr!("session.revert_to_here_title"), move |window, cx| {
-                let _ = launcher.update(cx, |this, cx| {
-                    this.begin_message_edit(action, window, cx);
-                });
-            })
-            .icon("icons/rewind.svg"),
-        );
     }
 
     if let Some(action) = assistant_message_action {

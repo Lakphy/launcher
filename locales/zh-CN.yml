@@ -350,10 +350,6 @@ session.fork_task: 从此处派生任务
 session.fork_task_title: 从此处派生任务
 session.forking_task: 正在派生任务…
 session.forking_task_title: 正在派生任务…
-session.revert_to_here: 回退到这里
-session.revert_to_here_title: 回退到这里
-session.reverting_message: 正在回退消息…
-session.reverting_message_title: 正在回退消息…
 time.yesterday_at: 昨天 %{time}
 time.weekday_at: "%{weekday} %{time}"
 time.date_at: "%{month}月%{day}日 %{time}"
@@ -608,15 +604,12 @@ commands.skills_description: 查看当前服务商识别到的技能
 commands.mcp_description: 查看当前服务商配置的 MCP 服务器
 commands.settings_description: 打开当前服务商设置页
 commands.fork_description: 从最新一条回复分叉出新会话
-commands.rewind_description: 回退并重新编辑之前的对话轮次
 commands.mode_switched: 访问模式已切换为 %{mode}
 commands.invalid_mode: 未知访问模式「%{value}」（可选 ask、edits、auto 或 full）
 commands.effort_switched: 推理强度已切换为 %{effort}
 commands.effort_unavailable: 当前模型不提供推理强度选项
 commands.invalid_effort: 未知推理强度「%{value}」（可选：%{options}）
 commands.nothing_to_fork: 当前还没有可分叉的对话轮次
-commands.nothing_to_rewind: 当前没有可回退的对话轮次
-commands.invalid_rewind: 无效的回退轮次「%{value}」（请输入正整数）
 commands.rename_usage: 用法：/rename <新标题>
 commands.renamed: 会话已重命名为「%{title}」
 commands.branch_unavailable: 当前工作区不可切换 Git 分支
@@ -682,8 +675,6 @@ branches.checked_out_elsewhere: 已在另一个工作树中检出
 workspace.work_in: 工作位置
 workspace.local: 本地
 workspace.new_worktree: 新建工作树
-workspace.no_rollback: 未检测到 Git 工作区，Launcher 无法回滚本轮文件改动。发送前请将重要文件备份到此目录之外。
-workspace.rollback_retry: 消息尚未发送。请先备份重要文件，再次发送即可在无法回滚的情况下继续。
 workspace.workspace: 工作区
 workspace.worktree: 工作树
 terminal.starting: 正在启动终端…
@@ -706,8 +697,6 @@ errors.save_projectless_migration: "无法保存无项目任务的迁移结果�
 errors.move_projectless_task: "无法将旧的根目录无项目任务移至 ~/.launcher/projects：%{error}"
 errors.remote_host_path: 此路径属于守护进程主机，无法在桌面应用中打开
 errors.change_branch: "无法切换分支：%{error}"
-errors.capture_pre_turn_checkpoint: "无法创建任务开始前的检查点：%{error}"
-errors.capture_turn_checkpoint: "无法创建本轮任务的检查点：%{error}"
 errors.draft_conflict: "已保留较新的草稿。发生冲突的未发送文字保存在后台主机的 draft-recovery/ 目录。"
 errors.save_local_state: "无法保存本地状态：%{error}"
 errors.task_project_not_found: 找不到该任务所属的项目
@@ -718,22 +707,14 @@ errors.provider_native_thread_cursor_unavailable: "%{provider} 的原生线程�
 errors.provider_launcher_task_unavailable: "%{provider} 对应的 Launcher 任务不可用"
 errors.provider_not_installed: "尚未安装 %{provider}"
 errors.provider_not_found: "尚未安装 %{provider}，或无法找到该程序"
-errors.claude_fork_checkpoint_missing: Claude 未返回派生任务所需的检查点
-errors.claude_turn_checkpoint_unavailable: "Claude 中该轮任务的原生检查点不可用：%{error}"
 errors.provider_session_file_unavailable: "%{provider} 的原生会话文件不可用"
-errors.provider_turn_branching_unsupported: "%{provider} 无法在指定轮次回退或分支对话"
+errors.provider_turn_branching_unsupported: "%{provider} 无法从指定轮次派生对话"
 errors.fork_task: "无法派生任务：%{error}"
-errors.create_rewind_snapshot: "无法创建回退前的安全快照：%{error}"
-errors.restore_checkpoint: "无法恢复检查点：%{error}"
-errors.restore_checkpoint_and_safety: "检查点恢复失败（%{error}），安全快照也未能恢复（%{restore_error}）。恢复引用已保留在 %{safety_ref}"
-errors.rollback_rejected_workspace_restored: "服务商拒绝回退，工作区已恢复：%{error}"
-errors.rollback_and_safety_failed: "服务商回退失败（%{error}），安全快照也未能恢复（%{restore_error}）。恢复引用已保留在 %{safety_ref}"
 errors.no_session_selected: 尚未选择任务
 errors.session_not_found: 找不到任务
 errors.task_not_found: 找不到任务
 errors.task_not_loaded: 此任务尚未加载
 errors.task_already_forking: 此任务正在派生
-errors.task_already_rewinding: 此任务正在回退
 errors.no_live_runtime: 此任务没有正在运行的智能体
 errors.unexpected_daemon_response: "预期守护进程返回 %{expected}，实际收到 %{actual}"
 errors.daemon_disconnected: launcher-daemon未连接
@@ -741,7 +722,6 @@ errors.path_outside_workspace: 此路径位于守护进程主机上的当前工�
 errors.rename_task: "无法重命名任务：%{error}"
 errors.remove_task: "无法移除任务：%{error}"
 errors.save_draft: "无法保存草稿：%{error}"
-errors.rewind_task: "无法回退任务：%{error}"
 errors.project_not_found: 找不到项目
 errors.prepare_task_project_not_found: 无法准备任务：找不到项目
 errors.store_pasted_image: "无法添加粘贴的图片：%{error}"
@@ -784,18 +764,7 @@ session.response_unavailable: 该回复已不可用
 session.response_cannot_fork: 目前无法从该回复派生任务
 session.response_fork_in_progress: 请等待任务派生完成后再移除原任务
 session.response_cannot_copy: 无法将该回复复制到新任务中
-session.forked_with_checkpoint_warning: "任务已派生，但部分 Git 检查点未能复制：%{error}"
 session.forked_from_response: 已从该回复派生新任务
-session.message_not_editable: 目前无法编辑该消息
-session.edited_message_empty: 编辑后的消息不能为空
-session.message_unavailable: 该消息已不可用
-session.select_before_rewind: 请先选择该任务，再回退对话
-session.stop_before_rewind: 请先停止当前这一轮，再回退对话
-session.provider_cannot_rewind: "%{provider} 目前还无法安全回退原生会话"
-session.pre_turn_checkpoint_missing: 缺少该消息发送前的 Git 检查点
-session.rewind_title: "%{title}（回退）"
-session.rewound: 已回退到第 %{turn} 轮任务之前
-session.rewound_with_stale_refs: "已回退到第 %{turn} 轮任务之前，但仍有过期引用：%{error}"
 right_panel.overview: "工作区概览"
 right_panel.quick_access: "快捷打开"
 right_panel.copy_path: "复制工作区路径"
@@ -973,8 +942,6 @@ diff.review_push: "推送 %{repo} 的当前分支"
 diff.no_changes: 没有更改
 diff.no_changes_description: 此来源没有可审阅的文件更改
 diff.filter_files: 筛选文件…
-diff.source_last_turn: 上一轮
-diff.source_turn: 第 %{turn} 轮
 diff.source_uncommitted: 未提交
 diff.source_unstaged: 未暂存
 diff.source_staged: 已暂存
@@ -1078,16 +1045,9 @@ transcript.waiting_tool: 等待工具返回结果
 transcript.waiting_input: 等待你的操作
 transcript.thinking: 正在思考
 transcript.thought_for: 思考用时 %{duration}
-transcript.changed_file: 更改了 %{count} 个文件
-transcript.changed_files: 更改了 %{count} 个文件
-transcript.review_changes: 审阅
-transcript.show_more_files: 再显示 %{count} 个文件
-transcript.show_fewer_files: 收起文件列表
-transcript.showing_first_files: 仅显示前 %{count}/%{total} 个
 transcript.scroll_to_bottom: 滚动到底部
 transcript.conversation_turns: 对话轮次
 transcript.turn_label: "第 %{number} 轮：%{prompt}"
-transcript.edit_message: 编辑消息
 duration.second: "%{count} 秒"
 duration.seconds: "%{count} 秒"
 duration.minute: "%{count} 分钟"
@@ -1298,7 +1258,6 @@ provider_page.capabilities_title: 平台能力与环境
 provider_page.config_dir_label: 配置目录
 provider_page.cap_model_discovery: 动态模型发现
 provider_page.cap_fork: 会话派生
-provider_page.cap_rollback: 对话回退
 provider_page.cap_usage_history: 用量历史统计
 provider_page.cap_quota: 额度监控
 provider_page.cap_mcp: MCP 服务器

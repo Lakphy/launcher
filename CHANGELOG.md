@@ -16,6 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Remove automatic Git snapshots, per-turn file summaries, and the option to edit a previous message and roll back its changes. Tasks can run in ordinary folders without a Git warning. Git review and conversation forks remain available.
+
 ## [0.4.5]
 
 - Keep queued follow-ups when a task finishes during a save or fails to start. Cancelled messages stay cancelled after disconnecting.

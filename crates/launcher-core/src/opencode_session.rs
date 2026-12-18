@@ -223,7 +223,6 @@ fn history_from_messages(messages: &[MessageInfo]) -> ProviderSessionHistory {
                         provider_resume_at: None,
                         started_at: 0,
                         completed_at: Some(0),
-                        checkpoint: None,
                     });
                     turn_id = Some(id);
                 }
@@ -288,7 +287,7 @@ fn retain_recent_messages(history: &mut ProviderSessionHistory, limit: usize) {
 
 /// Branches a cold session, keeping its first `retained_turns` native turns.
 ///
-/// Attach-only, like everything else here: rewinding an imported task after a
+/// Attach-only, like everything else here: forking an imported task after a
 /// relaunch must not start the daemon.
 pub fn fork_session_at_turn(
     binary: &Path,
@@ -932,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn rollback_count_is_converted_to_the_retained_native_prefix() {
+    fn fork_trim_count_is_converted_to_the_retained_native_prefix() {
         assert_eq!(retained_turn_count(4, 1).unwrap(), 3);
         assert_eq!(retained_turn_count(4, 4).unwrap(), 0);
         assert!(retained_turn_count(4, 5).is_err());

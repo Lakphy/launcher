@@ -196,8 +196,8 @@ impl RequestDispatcher {
         let serial = command_targets_runtime(&request.command).then_some(request.session_id);
         let (pool, save) = match request.command {
             Command::SaveTaskState { .. } => (&self.persistence, true),
-            // Task saves can be waiting on a Git checkpoint. Draft writes
-            // have their own ordering and must keep progressing during it.
+            // Draft writes have their own ordering and must keep progressing
+            // while a task save is waiting for its session.
             Command::SaveComposerDrafts { .. }
             | Command::ApplyComposerDraftChanges { .. }
             | Command::CompareComposerDraftChanges { .. } => (&self.drafts, true),
@@ -574,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn task_save_waiting_on_a_checkpoint_does_not_block_draft_writes() {
+    fn a_slow_task_save_does_not_block_draft_writes() {
         struct Saving {
             started: crossbeam_channel::Sender<()>,
             release: crossbeam_channel::Receiver<()>,

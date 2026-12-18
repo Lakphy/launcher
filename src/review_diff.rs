@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use uuid::Uuid;
+pub use launcher_client::workspace::ReviewDiffSource as Source;
 
 use crate::md::highlight::{Carry, Lang, Token, lang_for_tag, tokenize_line};
 
@@ -23,21 +23,6 @@ const MAX_RENDERED_DIFF_LINES: usize = 50_000;
 /// Minified/generated lines can produce millions of spans from one row.
 /// Retain their exact text but omit expensive paint-only highlighting.
 const MAX_HIGHLIGHT_LINE_BYTES: usize = 64 * 1024;
-
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub enum Source {
-    LastTurn {
-        session_id: Uuid,
-        turn_id: Uuid,
-        turn_count: usize,
-    },
-    #[default]
-    Uncommitted,
-    Unstaged,
-    Staged,
-    Committed,
-    Branch,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileStatus {
@@ -332,10 +317,8 @@ fn push_gap(replacement: &mut Vec<Line>, file_index: usize, gap: Gap) {
 /// Turn daemon-captured Git output into render-ready rows. Parsing and syntax
 /// tokenization remain client-side presentation work; no path is resolved and
 /// no subprocess is started here.
-pub fn parse_collected(
-    source: Source,
-    data: &launcher_client::workspace::ReviewDiffData,
-) -> Snapshot {
+pub fn parse_collected(data: &launcher_client::workspace::ReviewDiffData) -> Snapshot {
+    let source = data.source;
     let mut snapshot = parse(source, &data.numstat, &data.patch, data.complete_context);
     snapshot.truncated |= !data.complete_context;
     let staged: HashSet<_> = data.staged_paths.iter().collect();
@@ -437,25 +420,6 @@ pub fn from_file_changes_limited(
         }
     }
     parse_limited(Source::default(), &numstat, &patch, false, limit)
-}
-
-pub fn wire_source(source: Source) -> launcher_client::workspace::ReviewDiffSource {
-    match source {
-        Source::LastTurn {
-            session_id,
-            turn_id,
-            turn_count,
-        } => launcher_client::workspace::ReviewDiffSource::LastTurn {
-            session_id,
-            turn_id,
-            turn_count,
-        },
-        Source::Uncommitted => launcher_client::workspace::ReviewDiffSource::Uncommitted,
-        Source::Unstaged => launcher_client::workspace::ReviewDiffSource::Unstaged,
-        Source::Staged => launcher_client::workspace::ReviewDiffSource::Staged,
-        Source::Committed => launcher_client::workspace::ReviewDiffSource::Committed,
-        Source::Branch => launcher_client::workspace::ReviewDiffSource::Branch,
-    }
 }
 
 fn parse(source: Source, numstat: &str, patch: &str, complete_context: bool) -> Snapshot {
@@ -957,16 +921,17 @@ mod tests {
 
     #[test]
     fn staging_actions_follow_the_index_and_source_including_partial_changes() {
-        let data = launcher_client::workspace::ReviewDiffData {
-            source: wire_source(Source::Uncommitted),
+        let mut data = launcher_client::workspace::ReviewDiffData {
+            source: Source::Uncommitted,
             numstat: "1\t0\tfirst\n1\t0\tsecond\n2\t0\t\"part\\tial\"\n1\t0\tunknown\n".to_owned(),
             patch: String::new(),
             complete_context: true,
             staged_paths: vec!["first".into(), "part\tial".into()],
             unstaged_paths: vec!["second".into(), "part\tial".into()],
         };
-        let flags = |source| {
-            parse_collected(source, &data)
+        let mut flags = |source| {
+            data.source = source;
+            parse_collected(&data)
                 .files
                 .into_iter()
                 .map(|f| (f.staging.staged, f.staging.unstaged))
@@ -986,15 +951,15 @@ mod tests {
 
     #[test]
     fn cancelled_index_edits_remain_actionable_once_without_a_combined_patch() {
-        let data = launcher_client::workspace::ReviewDiffData {
-            source: wire_source(Source::Uncommitted),
+        let mut data = launcher_client::workspace::ReviewDiffData {
+            source: Source::Uncommitted,
             numstat: String::new(),
             patch: String::new(),
             complete_context: true,
             staged_paths: vec!["same\tfile".into(), "lossy\u{fffd}".into()],
             unstaged_paths: vec!["same\tfile".into()],
         };
-        let snapshot = parse_collected(Source::Uncommitted, &data);
+        let snapshot = parse_collected(&data);
         assert_eq!(snapshot.files.len(), 2);
         assert_eq!(snapshot.files[0].path, "same\tfile");
         assert_eq!(
@@ -1005,7 +970,8 @@ mod tests {
             }
         );
         assert_eq!(snapshot.files[1].staging, Staging::default());
-        assert!(parse_collected(Source::Branch, &data).files.is_empty());
+        data.source = Source::Branch;
+        assert!(parse_collected(&data).files.is_empty());
     }
 
     #[test]

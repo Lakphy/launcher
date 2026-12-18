@@ -123,7 +123,6 @@ pub enum LauncherSlashCommand {
     Mode(Option<String>),
     Effort(Option<String>),
     Fork,
-    Rewind(Option<String>),
     Rename(String),
     Diff,
     Files,
@@ -145,7 +144,7 @@ pub enum LauncherSlashCommand {
 /// and Skill entries always take precedence and are never intercepted here.
 ///
 /// When `from_autocomplete` is `true`, argument-taking commands (`mode`,
-/// `effort`, `rewind`, `rename`, `name`) return `None` so accepting the popup
+/// `effort`, `rename`, `name`) return `None` so accepting the popup
 /// row inserts `/cmd ` into the composer instead of firing prematurely.
 pub fn parse_launcher_slash_command(
     prompt: &str,
@@ -187,9 +186,6 @@ pub fn parse_launcher_slash_command(
             (!args.is_empty()).then(|| args.to_owned()),
         )),
         "effort" if !from_autocomplete => Some(LauncherSlashCommand::Effort(
-            (!args.is_empty()).then(|| args.to_owned()),
-        )),
-        "rewind" if !from_autocomplete => Some(LauncherSlashCommand::Rewind(
             (!args.is_empty()).then(|| args.to_owned()),
         )),
         "rename" | "name" if !from_autocomplete => {
@@ -535,7 +531,6 @@ mod tests {
             bridged_command("effort"),
             bridged_command("rename"),
             bridged_command("name"),
-            bridged_command("rewind"),
             bridged_command("diff"),
             bridged_command("mcp"),
             command("files", CommandScope::Launcher),
@@ -589,10 +584,6 @@ mod tests {
         assert_eq!(
             parse_launcher_slash_command("/name Pi session", &commands, false),
             Some(LauncherSlashCommand::Rename("Pi session".into()))
-        );
-        assert_eq!(
-            parse_launcher_slash_command("/rewind 2", &commands, false),
-            Some(LauncherSlashCommand::Rewind(Some("2".into())))
         );
     }
 

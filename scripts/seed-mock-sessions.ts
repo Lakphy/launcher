@@ -142,7 +142,7 @@ const PROMPTS = [
   "can we cache the markdown parse between frames instead of reparsing",
   "session switching drops a frame or two, find out where the time goes",
   "make the activity disclosure animate open without janking the list",
-  "the checkpoint row runs git on the ui thread somewhere, track it down",
+  "the branch selector runs git on the ui thread somewhere, track it down",
   "add a setting for the transcript font size and make it live-update",
   "long code blocks inside assistant messages should get a copy button",
   "measure how much time we spend in text shaping for a 2000 message session",
@@ -170,7 +170,7 @@ const SENTENCES = [
   "Each frame walked the full transcript to compute anchors, which is fine at fifty messages and ruinous at five thousand.",
   "I hoisted that into a cache refreshed once per frame and keyed it on the fingerprint the fold already computes.",
   "The measurement pass shapes text twice: once for the height query and once for paint, and neither result was retained.",
-  "Nothing here needs the filesystem, but the checkpoint affordance was reaching for `git` before the background prefetch had landed.",
+  "Nothing here needs the filesystem, but the branch selector was reaching for `git` before the background prefetch had landed.",
   "Because the list is virtualized, only the visible window matters — the trap is any per-frame work that iterates the whole collection anyway.",
   "Deserializing the detail blob dominates session switching once a transcript passes a few megabytes.",
   "I kept the allocation out of the hot path by reusing the buffer between rows rather than collecting into a fresh vector.",
@@ -829,21 +829,6 @@ function buildSession(
       provider_turn_started: true,
       started_at: startedAt,
       completed_at: clock,
-      checkpoint: chance(random, 0.7)
-        ? {
-            turn_count: turnIndex + 1,
-            // No such ref exists, so the rewind affordance stays hidden —
-            // `prefetch_checkpoint_refs` only offers it for refs git resolves.
-            git_ref: `refs/launcher/session-${sessionId}-turn-${turnIndex + 1}`,
-            status: "ready",
-            files: Array.from({ length: int(random, 0, 5) }, () => ({
-              path: pick(random, FILES),
-              additions: int(random, 1, 300),
-              deletions: int(random, 0, 120),
-            })),
-            created_at: clock,
-          }
-        : null,
     });
     clock += int(random, 20, 900);
   }

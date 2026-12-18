@@ -1,4 +1,4 @@
-import type { AgentSession, Checkpoint, Message } from '@launcher/client';
+import type { AgentSession, Message } from '@launcher/client';
 import { formatMessageTime } from '@launcher/client/transcript-presentation';
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
@@ -15,7 +15,7 @@ import {
   type VeilRegistry,
 } from '@/components/md-block-row';
 import { useRowAnchor } from '@/components/transcript-anchor';
-import { MonoFont, Radius } from '@/constants/theme';
+import { Radius } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import type { TranscriptRow } from '@/lib/session-presentation';
 import type { MarkdownStyles } from '@/md/render';
@@ -90,8 +90,6 @@ export const TranscriptRowView = memo(function TranscriptRowView({
           onToggle={onToggleFold}
         />
       );
-    case 'changed':
-      return <ChangedFilesCard checkpoint={row.checkpoint} />;
   }
 });
 
@@ -173,58 +171,6 @@ function UserBubbleInner({ message }: { message: Message }) {
           <Text selectable style={[styles.userText, { color: theme.text }]}>{content}</Text>
         </Pressable>
       ) : null}
-    </View>
-  );
-}
-
-function ChangedFilesCard({ checkpoint }: { checkpoint: Checkpoint }) {
-  const theme = useTheme();
-  const keepTop = useRowAnchor();
-  const [open, setOpen] = useState(false);
-  return (
-    <View style={[styles.changedCard, { backgroundColor: theme.surface, borderColor: theme.border }]}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ expanded: open }}
-        onPress={() => keepTop(() => setOpen((value) => !value))}
-        style={({ pressed }) => [styles.changedHeader, { opacity: pressed ? 0.6 : 1 }]}>
-        <AppSymbol
-          name={{ ios: 'plusminus', android: 'difference', web: 'difference' }}
-          size={13}
-          tintColor={theme.textSecondary}
-        />
-        <Text style={[styles.changedTitle, { color: theme.textSecondary }]}>
-          {checkpoint.files.length} file{checkpoint.files.length === 1 ? '' : 's'} changed
-        </Text>
-        <Text style={styles.changedStats}>
-          <Text style={{ color: theme.success }}>+{checkpoint.additions}</Text>
-          <Text style={{ color: theme.textGhost }}> </Text>
-          <Text style={{ color: theme.danger }}>−{checkpoint.deletions}</Text>
-        </Text>
-        <AppSymbol
-          name={open
-            ? { ios: 'chevron.up', android: 'keyboard_arrow_up', web: 'keyboard_arrow_up' }
-            : { ios: 'chevron.down', android: 'keyboard_arrow_down', web: 'keyboard_arrow_down' }}
-          size={11}
-          tintColor={theme.textGhost}
-        />
-      </Pressable>
-      {open && (
-        <View style={[styles.changedFiles, { borderTopColor: theme.border }]}>
-          {checkpoint.files.map((file) => (
-            <View key={file.path} style={styles.changedFileRow}>
-              <Text numberOfLines={1} style={[styles.changedFilePath, { color: theme.text }]}>
-                {file.path}
-              </Text>
-              <Text style={styles.changedStats}>
-                <Text style={{ color: theme.success }}>+{file.additions}</Text>
-                <Text style={{ color: theme.textGhost }}> </Text>
-                <Text style={{ color: theme.danger }}>−{file.deletions}</Text>
-              </Text>
-            </View>
-          ))}
-        </View>
-      )}
     </View>
   );
 }
@@ -345,28 +291,6 @@ const styles = StyleSheet.create({
   },
   foldLine: { flex: 1, height: StyleSheet.hairlineWidth },
   foldLabel: { flexShrink: 1, fontSize: 12, fontWeight: '500' },
-  changedCard: {
-    borderRadius: Radius.medium,
-    borderWidth: StyleSheet.hairlineWidth,
-    overflow: 'hidden',
-  },
-  changedHeader: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: 8,
-    minHeight: 40,
-    paddingHorizontal: 11,
-  },
-  changedTitle: { flex: 1, fontSize: 12.5, fontWeight: '600' },
-  changedStats: { fontSize: 11.5, fontVariant: ['tabular-nums'], fontWeight: '600' },
-  changedFiles: {
-    borderTopWidth: StyleSheet.hairlineWidth,
-    gap: 6,
-    paddingHorizontal: 11,
-    paddingVertical: 9,
-  },
-  changedFileRow: { alignItems: 'center', flexDirection: 'row', gap: 8 },
-  changedFilePath: { flex: 1, fontFamily: MonoFont, fontSize: 11 },
   workingStrip: {
     alignItems: 'center',
     flexDirection: 'row',

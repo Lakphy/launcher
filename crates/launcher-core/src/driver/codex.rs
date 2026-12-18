@@ -56,10 +56,6 @@ enum CommandMessage {
         request_id: String,
         answers: Vec<UserInputAnswer>,
     },
-    Rollback {
-        turns: usize,
-        response: Sender<Result<(), String>>,
-    },
     PrepareFork {
         turns_to_remove: usize,
         response: Sender<Result<(String, String), String>>,
@@ -292,10 +288,6 @@ impl CodexDriver {
         let thread_id = Arc::new(Mutex::new(None::<String>));
         let turn_id = Arc::new(Mutex::new(None::<String>));
         let turn_ids = Arc::new(Mutex::new(Vec::<String>::new()));
-        let pending_rollbacks = Arc::new(Mutex::new(HashMap::<
-            u64,
-            (usize, Sender<Result<(), String>>),
-        >::new()));
         let pending_steers = Arc::new(Mutex::new(HashMap::<u64, String>::new()));
         let background_rpcs = Arc::new(Mutex::new(BackgroundRpcState::default()));
         let goal_rpcs = Arc::new(Mutex::new(GoalRpcState::default()));
@@ -309,7 +301,6 @@ impl CodexDriver {
         let writer_thread_id = thread_id.clone();
         let writer_turn_id = turn_id.clone();
         let writer_turn_ids = turn_ids.clone();
-        let writer_pending_rollbacks = pending_rollbacks.clone();
         let writer_pending_steers = pending_steers.clone();
         let writer_background_rpcs = background_rpcs.clone();
         let writer_goal_rpcs = goal_rpcs.clone();
@@ -601,34 +592,6 @@ impl CodexDriver {
                                 "result": {"answers": answers}
                             })
                         }
-                        CommandMessage::Rollback { turns, response } => {
-                            let Some(thread_id) = wait_for_thread_id(&writer_thread_id) else {
-                                let _ = response
-                                    .send(Err("Codex did not finish opening its thread.".into()));
-                                continue;
-                            };
-                            next_request_id += 1;
-                            let request_id = next_request_id;
-                            writer_pending_rollbacks
-                                .lock()
-                                .insert(request_id, (turns, response));
-                            let message = json!({
-                                "method": "thread/rollback",
-                                "id": request_id,
-                                "params": {
-                                    "threadId": thread_id,
-                                    "numTurns": turns
-                                }
-                            });
-                            if let Err(error) = write_json_line(&mut stdin, &message)
-                                && let Some((_, response)) =
-                                    writer_pending_rollbacks.lock().remove(&request_id)
-                            {
-                                let _ = response
-                                    .send(Err(format!("Codex transport write failed: {error}")));
-                            }
-                            continue;
-                        }
                         CommandMessage::PrepareFork {
                             turns_to_remove,
                             response,
@@ -863,7 +826,6 @@ impl CodexDriver {
         let reader_thread_id = thread_id.clone();
         let reader_turn_id = turn_id.clone();
         let reader_turn_ids = turn_ids.clone();
-        let reader_pending_rollbacks = pending_rollbacks.clone();
         let reader_pending_steers = pending_steers.clone();
         let reader_background_rpcs = background_rpcs.clone();
         let reader_goal_rpcs = goal_rpcs.clone();
@@ -892,7 +854,6 @@ impl CodexDriver {
                                         &reader_thread_id,
                                         &reader_turn_id,
                                         &reader_turn_ids,
-                                        &reader_pending_rollbacks,
                                         &reader_pending_steers,
                                         &reader_background_rpcs,
                                         &reader_goal_rpcs,
@@ -1192,24 +1153,6 @@ impl DriverControl for CodexDriver {
             return false;
         }
         self.commands.send(CommandMessage::Options(options)).is_ok()
-    }
-
-    fn rollback(&self, turns: usize) -> anyhow::Result<Option<ProviderResumeCursor>> {
-        if turns == 0 {
-            return Ok(None);
-        }
-        let (response_tx, response_rx) = bounded(1);
-        self.commands
-            .send(CommandMessage::Rollback {
-                turns,
-                response: response_tx,
-            })
-            .context("Codex driver stopped before rollback")?;
-        response_rx
-            .recv_timeout(Duration::from_secs(15))
-            .context("timed out waiting for Codex conversation rollback")?
-            .map_err(anyhow::Error::msg)?;
-        Ok(None)
     }
 
     fn fork(&self, turns_to_remove: usize) -> anyhow::Result<ProviderResumeCursor> {
@@ -1834,7 +1777,6 @@ fn handle_codex_message(
     thread_id: &Mutex<Option<String>>,
     turn_id: &Mutex<Option<String>>,
     turn_ids: &Mutex<Vec<String>>,
-    pending_rollbacks: &Mutex<HashMap<u64, (usize, Sender<Result<(), String>>)>>,
     pending_steers: &Mutex<HashMap<u64, String>>,
     background_rpcs: &Mutex<BackgroundRpcState>,
     goal_rpcs: &Mutex<GoalRpcState>,
@@ -1930,23 +1872,6 @@ fn handle_codex_message(
         } else {
             let _ = events.send(DriverEvent::SteerAccepted { message });
         }
-        return;
-    }
-
-    if is_response
-        && let Some(id) = value.get("id").and_then(Value::as_u64)
-        && id != 1
-        && let Some((turns, response)) = pending_rollbacks.lock().remove(&id)
-    {
-        let result = value
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .map_or_else(|| Ok(()), |error| Err(error.to_owned()));
-        if result.is_ok() {
-            let retained = turn_ids.lock().len().saturating_sub(turns);
-            turn_ids.lock().truncate(retained);
-        }
-        let _ = response.send(result);
         return;
     }
 
@@ -3257,7 +3182,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
         thread_id: Mutex<Option<String>>,
         turn_id: Mutex<Option<String>>,
         turn_ids: Mutex<Vec<String>>,
-        rollbacks: Mutex<HashMap<u64, (usize, Sender<Result<(), String>>)>>,
         steers: Mutex<HashMap<u64, String>>,
         background: Mutex<BackgroundRpcState>,
         goals: Mutex<GoalRpcState>,
@@ -3275,7 +3199,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
                 thread_id: Mutex::new(Some("thread-1".to_owned())),
                 turn_id: Mutex::new(None),
                 turn_ids: Mutex::new(Vec::new()),
-                rollbacks: Mutex::new(HashMap::new()),
                 steers: Mutex::new(HashMap::new()),
                 background: Mutex::new(BackgroundRpcState::default()),
                 goals: Mutex::new(GoalRpcState::default()),
@@ -3296,7 +3219,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
                 &self.thread_id,
                 &self.turn_id,
                 &self.turn_ids,
-                &self.rollbacks,
                 &self.steers,
                 &self.background,
                 &self.goals,
@@ -3798,7 +3720,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
         let thread_id = Mutex::new(None);
         let turn_id = Mutex::new(None);
         let turn_ids = Mutex::new(Vec::new());
-        let pending_rollbacks = Mutex::new(HashMap::new());
         let pending_steers = Mutex::new(HashMap::new());
         let background_rpcs = Mutex::new(BackgroundRpcState::default());
         let goal_rpcs = Mutex::new(GoalRpcState::default());
@@ -3811,7 +3732,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
                 &thread_id,
                 &turn_id,
                 &turn_ids,
-                &pending_rollbacks,
                 &pending_steers,
                 &background_rpcs,
                 &goal_rpcs,
@@ -3861,85 +3781,12 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
     }
 
     #[test]
-    fn rollback_rpc_responses_are_routed_to_the_waiting_request() {
-        let thread_id = Mutex::new(Some("thread-1".to_owned()));
-        let turn_id = Mutex::new(None);
-        let turn_ids = Mutex::new(vec!["turn-1".to_owned(), "turn-2".to_owned()]);
-        let pending_rollbacks = Mutex::new(HashMap::new());
-        let pending_steers = Mutex::new(HashMap::new());
-        let background_rpcs = Mutex::new(BackgroundRpcState::default());
-        let goal_rpcs = Mutex::new(GoalRpcState::default());
-        let (goal_commands, _goal_command_rx) = unbounded();
-        let (response_tx, response_rx) = bounded(1);
-        pending_rollbacks.lock().insert(42, (1, response_tx));
-        let (event_tx, event_rx) = unbounded();
-        let mut stream_state = CodexStreamState::default();
-
-        handle_codex_message(
-            json!({"id": 42, "result": {}}),
-            &thread_id,
-            &turn_id,
-            &turn_ids,
-            &pending_rollbacks,
-            &pending_steers,
-            &background_rpcs,
-            &goal_rpcs,
-            &goal_commands,
-            &event_tx,
-            &mut stream_state,
-        );
-
-        assert_eq!(response_rx.recv().unwrap(), Ok(()));
-        assert!(pending_rollbacks.lock().is_empty());
-        assert_eq!(*turn_ids.lock(), vec!["turn-1".to_owned()]);
-        assert!(event_rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn rollback_rpc_errors_are_returned_without_becoming_stream_errors() {
-        let thread_id = Mutex::new(Some("thread-1".to_owned()));
-        let turn_id = Mutex::new(None);
-        let turn_ids = Mutex::new(vec!["turn-1".to_owned()]);
-        let pending_rollbacks = Mutex::new(HashMap::new());
-        let pending_steers = Mutex::new(HashMap::new());
-        let background_rpcs = Mutex::new(BackgroundRpcState::default());
-        let goal_rpcs = Mutex::new(GoalRpcState::default());
-        let (goal_commands, _goal_command_rx) = unbounded();
-        let (response_tx, response_rx) = bounded(1);
-        pending_rollbacks.lock().insert(43, (1, response_tx));
-        let (event_tx, event_rx) = unbounded();
-        let mut stream_state = CodexStreamState::default();
-
-        handle_codex_message(
-            json!({"id": 43, "error": {"message": "cannot roll back"}}),
-            &thread_id,
-            &turn_id,
-            &turn_ids,
-            &pending_rollbacks,
-            &pending_steers,
-            &background_rpcs,
-            &goal_rpcs,
-            &goal_commands,
-            &event_tx,
-            &mut stream_state,
-        );
-
-        assert_eq!(
-            response_rx.recv().unwrap(),
-            Err("cannot roll back".to_owned())
-        );
-        assert_eq!(*turn_ids.lock(), vec!["turn-1".to_owned()]);
-        assert!(event_rx.try_recv().is_err());
-    }
-
-    #[test]
     fn reasoning_parts_are_separated_from_each_other() {
         // Codex numbers reasoning parts but sends no separator with the deltas, so
         // appending them verbatim runs the headers together as `**one****two**`.
         let thread_id = Mutex::new(Some("thread-1".to_owned()));
         let turn_id = Mutex::new(Some("turn-1".to_owned()));
         let turn_ids = Mutex::new(vec!["turn-1".to_owned()]);
-        let pending_rollbacks = Mutex::new(HashMap::new());
         let pending_steers = Mutex::new(HashMap::new());
         let background_rpcs = Mutex::new(BackgroundRpcState::default());
         let goal_rpcs = Mutex::new(GoalRpcState::default());
@@ -3967,7 +3814,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
                 &thread_id,
                 &turn_id,
                 &turn_ids,
-                &pending_rollbacks,
                 &pending_steers,
                 &background_rpcs,
                 &goal_rpcs,
@@ -3996,7 +3842,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
         let thread_id = Mutex::new(Some("thread-1".to_owned()));
         let turn_id = Mutex::new(Some("turn-9".to_owned()));
         let turn_ids = Mutex::new(vec!["turn-9".to_owned()]);
-        let pending_rollbacks = Mutex::new(HashMap::new());
         let pending_steers = Mutex::new(HashMap::new());
         let background_rpcs = Mutex::new(BackgroundRpcState::default());
         let goal_rpcs = Mutex::new(GoalRpcState::default());
@@ -4012,7 +3857,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
             &thread_id,
             &turn_id,
             &turn_ids,
-            &pending_rollbacks,
             &pending_steers,
             &background_rpcs,
             &goal_rpcs,
@@ -4036,7 +3880,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
         let thread_id = Mutex::new(Some("thread-1".to_owned()));
         let turn_id = Mutex::new(Some("turn-9".to_owned()));
         let turn_ids = Mutex::new(vec!["turn-9".to_owned()]);
-        let pending_rollbacks = Mutex::new(HashMap::new());
         let pending_steers = Mutex::new(HashMap::new());
         let background_rpcs = Mutex::new(BackgroundRpcState::default());
         let goal_rpcs = Mutex::new(GoalRpcState::default());
@@ -4050,7 +3893,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
             &thread_id,
             &turn_id,
             &turn_ids,
-            &pending_rollbacks,
             &pending_steers,
             &background_rpcs,
             &goal_rpcs,
@@ -4102,7 +3944,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
         let thread_id = Mutex::new(Some("thread-1".to_owned()));
         let turn_id = Mutex::new(None);
         let turn_ids = Mutex::new(Vec::new());
-        let pending_rollbacks = Mutex::new(HashMap::new());
         let pending_steers = Mutex::new(HashMap::new());
         let background_rpcs = Mutex::new(BackgroundRpcState::default());
         let goal_rpcs = Mutex::new(GoalRpcState::default());
@@ -4124,7 +3965,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
             &thread_id,
             &turn_id,
             &turn_ids,
-            &pending_rollbacks,
             &pending_steers,
             &background_rpcs,
             &goal_rpcs,
@@ -4212,7 +4052,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
         let thread_id = Mutex::new(Some("thread-1".to_owned()));
         let turn_id = Mutex::new(Some("turn-9".to_owned()));
         let turn_ids = Mutex::new(vec!["turn-9".to_owned()]);
-        let pending_rollbacks = Mutex::new(HashMap::new());
         let pending_steers = Mutex::new(HashMap::new());
         let background_rpcs = Mutex::new(BackgroundRpcState::default());
         let goal_rpcs = Mutex::new(GoalRpcState::default());
@@ -4232,7 +4071,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
                 &thread_id,
                 &turn_id,
                 &turn_ids,
-                &pending_rollbacks,
                 &pending_steers,
                 &background_rpcs,
                 &goal_rpcs,
@@ -4621,7 +4459,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
         let thread_id = Mutex::new(Some("thread-1".to_owned()));
         let turn_id = Mutex::new(None);
         let turn_ids = Mutex::new(Vec::new());
-        let pending_rollbacks = Mutex::new(HashMap::new());
         let pending_steers = Mutex::new(HashMap::new());
         let background_rpcs = Mutex::new(BackgroundRpcState::default());
         let goal_rpcs = Mutex::new(GoalRpcState::default());
@@ -4654,7 +4491,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
                 &thread_id,
                 &turn_id,
                 &turn_ids,
-                &pending_rollbacks,
                 &pending_steers,
                 &background_rpcs,
                 &goal_rpcs,
@@ -4685,7 +4521,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
         let thread_id = Mutex::new(Some("thread-1".to_owned()));
         let turn_id = Mutex::new(None);
         let turn_ids = Mutex::new(Vec::new());
-        let pending_rollbacks = Mutex::new(HashMap::new());
         let pending_steers = Mutex::new(HashMap::new());
         let background_rpcs = Mutex::new(BackgroundRpcState::default());
         let goal_rpcs = Mutex::new(GoalRpcState::default());
@@ -4709,7 +4544,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
             &thread_id,
             &turn_id,
             &turn_ids,
-            &pending_rollbacks,
             &pending_steers,
             &background_rpcs,
             &goal_rpcs,
@@ -4729,7 +4563,6 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
             &thread_id,
             &turn_id,
             &turn_ids,
-            &pending_rollbacks,
             &pending_steers,
             &background_rpcs,
             &goal_rpcs,

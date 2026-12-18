@@ -177,22 +177,13 @@ describe('mobile session presentation', () => {
     expect(activities.live).toBe(true);
   });
 
-  test('emits a changed-files card after a checkpointed turn', () => {
+  test('a completed response ends with the assistant message', () => {
     const current = session({
       turns: [turn({
         id: 'turn',
         status: 'completed',
         started_at: 10,
         completed_at: 70,
-        checkpoint: {
-          turn_count: 1,
-          git_ref: 'refs/launcher/x',
-          status: 'ready',
-          files: [{ path: 'src/a.ts', additions: 3, deletions: 1 }],
-          additions: 3,
-          deletions: 1,
-          created_at: 70,
-        },
       })],
       messages: [
         { id: 'user', turn_id: 'turn', role: 'user', content: 'go', created_at: 1, streaming: false },
@@ -203,7 +194,6 @@ describe('mobile session presentation', () => {
     expect(buildTranscriptRows(current).map((row) => row.kind)).toEqual([
       'user',
       'md',
-      'changed',
     ]);
   });
 
@@ -296,7 +286,7 @@ describe('activity sheet locator', () => {
     const second = activityBlock(1, 'turn');
     const current = session({ transcript_blocks: [first, second] });
     expect(findActivityBlock(current, { blockIndex: 1, turnId: 'turn', afterMessage: 1 })).toBe(second);
-    // A rewind dropped a block in front: the hint is stale, the anchor is not.
+    // The block index changed but the anchor still resolves.
     expect(findActivityBlock(current, { blockIndex: 1, turnId: 'turn', afterMessage: 0 })).toBe(first);
     expect(findActivityBlock(current, { blockIndex: 0, turnId: 'other', afterMessage: 0 })).toBeNull();
   });
@@ -337,7 +327,6 @@ function turn(overrides: Partial<AgentTurn> & Pick<AgentTurn, 'id' | 'status'>):
     provider_resume_at: null,
     started_at: 1,
     completed_at: 2,
-    checkpoint: null,
     ...overrides,
   };
 }

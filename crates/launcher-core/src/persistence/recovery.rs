@@ -134,29 +134,6 @@ impl StateStore {
             .collect()
     }
 
-    /// Saving a capture can fail after Git has already published the ref.
-    /// Undo just this field, without copying the rest of the transcript.
-    pub(crate) fn save_checkpoint(
-        &self,
-        state: &mut PersistedState,
-        session_index: usize,
-        turn_index: usize,
-        checkpoint: crate::model::Checkpoint,
-    ) -> io::Result<()> {
-        let session = &mut state.sessions[session_index];
-        let id = session.id;
-        let previous = session.turns[turn_index].checkpoint.replace(checkpoint);
-        let marked = state.dirty_sessions.insert(id);
-        if let Err(error) = self.save(state) {
-            state.sessions[session_index].turns[turn_index].checkpoint = previous;
-            if marked {
-                state.dirty_sessions.remove(&id);
-            }
-            return Err(error);
-        }
-        Ok(())
-    }
-
     /// Export the untouched rows from before any repair as one JSON document
     /// per affected session. The caller owns the destination and its privacy.
     /// Raw detail and attachment strings can be restored byte-for-byte even

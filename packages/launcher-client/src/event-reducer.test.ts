@@ -106,7 +106,6 @@ describe('promptSubmitted', () => {
           provider_resume_at: null,
           started_at: 150,
           completed_at: null,
-          checkpoint: null,
         },
       ],
     }
@@ -233,7 +232,6 @@ function idleSession(): AgentSession {
         provider_resume_at: null,
         started_at: 100,
         completed_at: 110,
-        checkpoint: null,
       },
     ],
   }
@@ -271,7 +269,6 @@ function runningSession(): AgentSession {
         provider_resume_at: null,
         started_at: 100,
         completed_at: null,
-        checkpoint: null,
       },
     ],
   }

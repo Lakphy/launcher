@@ -315,7 +315,6 @@ fn parse_session_history(response: &Value) -> ProviderSessionHistory {
             provider_resume_at: None,
             started_at,
             completed_at,
-            checkpoint: None,
         });
 
         for item in native_turn
@@ -369,7 +368,7 @@ fn retain_recent_messages(history: &mut ProviderSessionHistory, visible_turn_lim
 }
 
 /// Load the complete native turn sequence so Launcher's provider turn counts stay
-/// aligned for later fork and rollback operations. Only recent display text is
+/// aligned for later forks. Only recent display text is
 /// retained; Codex remains authoritative for the full conversation context.
 pub fn provider_session_history(
     binary: &Path,

@@ -8,12 +8,10 @@ import type {
 import type { QueryClient } from '@tanstack/react-query'
 export { ComposerDraftWriter } from '@launcher/client'
 
-export class MissingRollbackNotice extends Error {}
-
 export type DraftInput = { text: string; attachments: MessageAttachment[] }
 export type DeferredDraftEdit =
   | { type: 'appendAttachments' }
-  | { type: 'restore'; pausedSessionId?: string }
+  | { type: 'restore' }
 
 /** An upload or failed send can finish after more typing, navigation or
  * even a save. Resolve the original key against the latest local edit or,
@@ -25,23 +23,14 @@ export function mergeDeferredDraft(
   draft: DraftInput,
   edit: DeferredDraftEdit,
 ): DraftInput {
-  const current = (key: ComposerDraftTarget): DraftInput => {
-    const saved = local[composerDraftId(key)] ?? composerDraftFor(cached, key)
-    return { text: saved.text ?? '', attachments: saved.attachments ?? [] }
-  }
-  const latest = current(target)
+  const saved = local[composerDraftId(target)] ?? composerDraftFor(cached, target)
+  const latest = { text: saved.text ?? '', attachments: saved.attachments ?? [] }
   if (edit.type === 'appendAttachments') {
     return { text: latest.text, attachments: [...latest.attachments, ...draft.attachments] }
   }
-  // The first optimistic turn temporarily moves typing from a project's
-  // blank draft to a session. Restore both slots in chronological order.
-  const pending = edit.pausedSessionId && target.type === 'newSession'
-    ? current({ type: 'session', sessionId: edit.pausedSessionId })
-    : undefined
-  const parts = [draft, pending, latest]
   return {
-    text: parts.map((part) => part?.text).filter(Boolean).join('\n\n'),
-    attachments: parts.flatMap((part) => part?.attachments ?? []),
+    text: [draft.text, latest.text].filter(Boolean).join('\n\n'),
+    attachments: [...draft.attachments, ...latest.attachments],
   }
 }
 

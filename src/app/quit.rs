@@ -15,7 +15,6 @@ struct UnsavedInputs {
     preparing: HashMap<Uuid, ComposerSubmission>,
     submitted: HashMap<Uuid, Message>,
     steering: HashMap<Uuid, VecDeque<ComposerSubmission>>,
-    editing: Option<(Uuid, Uuid, String)>,
     files: Vec<UnsavedFile>,
 }
 
@@ -24,7 +23,6 @@ impl UnsavedInputs {
         self.preparing.is_empty()
             && self.submitted.is_empty()
             && self.steering.is_empty()
-            && self.editing.is_none()
             && self.files.is_empty()
     }
 
@@ -84,18 +82,6 @@ impl Launcher {
                     ..Default::default()
                 };
                 inputs.capture_submissions(&self.state.sessions);
-                if let Some(edit) = &self.message_edit {
-                    let text = edit.input.read(cx).content(cx);
-                    let original = self
-                        .state
-                        .sessions
-                        .iter()
-                        .find(|s| s.id == edit.session_id)
-                        .and_then(|s| s.messages.iter().find(|m| m.id == edit.message_id));
-                    if original.is_none_or(|m| m.visible_content() != text) {
-                        inputs.editing = Some((edit.session_id, edit.message_id, text.to_owned()));
-                    }
-                }
                 inputs.capture_editors(
                     self.state.selected_session,
                     &self.right_panel_file_editors,

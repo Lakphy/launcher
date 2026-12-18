@@ -15,22 +15,19 @@ const status = {
 }
 const root: Repository = { root: '/project', status }
 const child: Repository = { root: '/project/packages/lib', status }
-const turn = { lastTurn: { session_id: 's', turn_id: 't', turn_count: 1 } } as const
 
 test('keeps the selected checkout even with a parent or an unavailable status', () => {
-  expect(reviewRepository([child, root], '/project/src', undefined, 'uncommitted')).toBe(root)
-  expect(reviewRepository([root, child], '/project', child.root, 'staged')).toBe(child)
-  expect(reviewRepository([root], '/project', child.root, 'staged')).toBeUndefined()
-  expect(reviewRepository([child], '/project', undefined, 'branch')).toBe(child)
-  expect(reviewRepository([{ ...root, status: null }, child], '/project', undefined, 'branch')?.root)
+  expect(reviewRepository([child, root], '/project/src', undefined)).toBe(root)
+  expect(reviewRepository([root, child], '/project', child.root)).toBe(child)
+  expect(reviewRepository([root], '/project', child.root)).toBeUndefined()
+  expect(reviewRepository([child], '/project', undefined)).toBe(child)
+  expect(reviewRepository([{ ...root, status: null }, child], '/project', undefined)?.root)
     .toBe(root.root)
   expect(repositoryLabel('/project/', child.root)).toBe('packages/lib')
   expect(repositoryLabel('/project/src', root.root)).toBe('project')
 })
 
-test('checkpoint actions cannot silently target a child or a similarly named directory', () => {
-  expect(reviewRepository([root, child], '/project', child.root, turn)).toBe(root)
-  expect(reviewRepository([child], '/project', undefined, turn)).toBeUndefined()
+test('workspace membership respects path boundaries', () => {
   expect(containsWorkspace('/project', '/project-backup')).toBe(false)
   expect(containsWorkspace('/project/', '/project/src')).toBe(true)
 })
@@ -59,7 +56,7 @@ test('partial staging offers both actions even for an empty HEAD-to-worktree dif
     .toEqual([['same.ts', true, true], ['cancelled.ts', true, true]])
   expect(reviewFiles([], data('staged'))).toMatchObject([{ canStage: false, canUnstage: true }])
   expect(reviewFiles([], data('unstaged'))).toMatchObject([{ canStage: true, canUnstage: false }])
-  for (const source of ['branch', 'committed', turn] as const) {
+  for (const source of ['branch', 'committed'] as const) {
     expect(reviewFiles([], data(source))).toMatchObject([{ canStage: false, canUnstage: false }])
   }
 })

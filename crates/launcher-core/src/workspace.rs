@@ -28,16 +28,8 @@ pub(crate) fn execute_for_client(
     operation: WorkspaceOperation,
     client: Option<&crate::server::EventSink>,
 ) -> anyhow::Result<WorkspaceResult> {
-    // Worktree creation acquires its own guard alongside its Git deadline.
-    let _write = match &operation {
-        WorkspaceOperation::RestoreRef { cwd, .. } => {
-            Some(Checkout::open(&repo_sync::root(cwd)?)?.begin_write()?)
-        }
-        _ => None,
-    };
     Ok(match operation {
         WorkspaceOperation::AwaitMutation { .. } => bail!("mutation receipts require a daemon"),
-        WorkspaceOperation::ReadCheckpoint { .. } => bail!("stored checkpoints require a daemon"),
         WorkspaceOperation::ListTree {
             root,
             expanded_paths,
@@ -259,80 +251,6 @@ pub(crate) fn execute_for_client(
         }
         WorkspaceOperation::Pull { cwd } => {
             crate::repo_sync::pull(&cwd)?;
-            WorkspaceResult::Ack
-        }
-        WorkspaceOperation::CaptureTurnStart {
-            cwd,
-            session_id,
-            turn_count,
-            report_available,
-        } => {
-            let available = crate::checkpoint::capture_turn_start(&cwd, session_id, turn_count)?;
-            if report_available == Some(true) {
-                WorkspaceResult::Bool { value: available }
-            } else {
-                WorkspaceResult::Ack
-            }
-        }
-        WorkspaceOperation::CaptureTurn {
-            cwd,
-            session_id,
-            turn_count,
-        } => WorkspaceResult::Checkpoint {
-            checkpoint: crate::checkpoint::capture_turn(&cwd, session_id, turn_count)?,
-        },
-        WorkspaceOperation::CaptureRef { cwd, git_ref } => {
-            crate::checkpoint::capture_ref(&cwd, &git_ref)?;
-            WorkspaceResult::Ack
-        }
-        WorkspaceOperation::RestoreRef { cwd, git_ref } => {
-            crate::checkpoint::restore_ref(&cwd, &git_ref)?;
-            WorkspaceResult::Ack
-        }
-        WorkspaceOperation::HasRef { cwd, git_ref } => WorkspaceResult::Bool {
-            value: crate::checkpoint::try_has_ref(&cwd, &git_ref)?,
-        },
-        WorkspaceOperation::SessionTurnRefs { cwd, session_id } => {
-            let mut turn_counts = crate::checkpoint::try_session_turn_refs(&cwd, session_id)?
-                .into_iter()
-                .collect::<Vec<_>>();
-            turn_counts.sort_unstable();
-            WorkspaceResult::TurnRefs { turn_counts }
-        }
-        WorkspaceOperation::DeleteRef { cwd, git_ref } => {
-            crate::checkpoint::delete_ref(&cwd, &git_ref)?;
-            WorkspaceResult::Ack
-        }
-        WorkspaceOperation::DeleteTurnRefsAfter {
-            cwd,
-            session_id,
-            retained_turn_count,
-            previous_turn_count,
-        } => {
-            crate::checkpoint::delete_turn_refs_after(
-                &cwd,
-                session_id,
-                retained_turn_count,
-                previous_turn_count,
-            )?;
-            WorkspaceResult::Ack
-        }
-        WorkspaceOperation::DeleteSessionRefs { cwd, session_id } => {
-            crate::checkpoint::delete_all_session_refs(&cwd, session_id)?;
-            WorkspaceResult::Ack
-        }
-        WorkspaceOperation::CopySessionRefs {
-            cwd,
-            source_session_id,
-            target_session_id,
-            through_turn_count,
-        } => {
-            crate::checkpoint::copy_session_refs(
-                &cwd,
-                source_session_id,
-                target_session_id,
-                through_turn_count,
-            )?;
             WorkspaceResult::Ack
         }
         WorkspaceOperation::CollectReviewDiff {
@@ -700,31 +618,11 @@ fn resolve_diff_range(
     source: ReviewDiffSource,
     deadline: Instant,
 ) -> anyhow::Result<DiffRange> {
-    let head = match resolve(cwd, &["HEAD"], deadline)? {
+    let head = match resolve_head(cwd, deadline)? {
         Some(head) => head,
         None => empty_tree(cwd, deadline)?,
     };
     Ok(match source {
-        ReviewDiffSource::LastTurn {
-            session_id,
-            turn_count,
-            ..
-        } => {
-            if turn_count == 0 {
-                bail!("the first checkpoint is a baseline, not a completed turn");
-            }
-            let diff_base_ref = crate::checkpoint::turn_diff_base_ref(session_id, turn_count);
-            let start_ref = crate::checkpoint::turn_start_ref(session_id, turn_count);
-            let legacy_ref = crate::checkpoint::checkpoint_ref(session_id, turn_count - 1);
-            let to_ref = crate::checkpoint::checkpoint_ref(session_id, turn_count);
-            DiffRange {
-                index_tree: None,
-                from: resolve(cwd, &[&diff_base_ref, &start_ref, &legacy_ref], deadline)?
-                    .ok_or_else(|| anyhow!("the turn's starting checkpoint is unavailable"))?,
-                to: resolve(cwd, &[&to_ref], deadline)?
-                    .ok_or_else(|| anyhow!("the turn's ending checkpoint is unavailable"))?,
-            }
-        }
         ReviewDiffSource::Uncommitted | ReviewDiffSource::Unstaged | ReviewDiffSource::Staged => {
             local_review_range(cwd, source, head, deadline)?
         }
@@ -753,7 +651,7 @@ fn branch_base(cwd: &Path, deadline: Instant) -> anyhow::Result<String> {
     let Some(snapshot) = crate::git_branch::inspect_until(cwd, deadline)? else {
         bail!("the workspace is not a Git repository");
     };
-    let Some(head) = resolve(cwd, &["HEAD"], deadline)? else {
+    let Some(head) = resolve_head(cwd, deadline)? else {
         return empty_tree(cwd, deadline);
     };
     let current = snapshot.current.as_deref();
@@ -950,21 +848,16 @@ fn ensure_repository(cwd: &Path, deadline: Instant) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn resolve(cwd: &Path, revisions: &[&str], deadline: Instant) -> anyhow::Result<Option<String>> {
-    for revision in revisions {
-        let (status, output) = crate::repo_status::output(
-            crate::repo_status::git(cwd).args([
-                "rev-parse",
-                "--verify",
-                &format!("{revision}^{{commit}}"),
-            ]),
-            deadline,
-        )?;
-        if status.success() && !output.trim_ascii().is_empty() {
-            return Ok(Some(String::from_utf8(output)?.trim().to_owned()));
-        }
+fn resolve_head(cwd: &Path, deadline: Instant) -> anyhow::Result<Option<String>> {
+    let (status, output) = crate::repo_status::output(
+        crate::repo_status::git(cwd).args(["rev-parse", "--verify", "HEAD^{commit}"]),
+        deadline,
+    )?;
+    if status.success() && !output.trim_ascii().is_empty() {
+        Ok(Some(String::from_utf8(output)?.trim().to_owned()))
+    } else {
+        Ok(None)
     }
-    Ok(None)
 }
 
 fn git<I, S>(cwd: &Path, args: I, deadline: Instant) -> anyhow::Result<String>
@@ -1018,58 +911,6 @@ mod tests {
             ],
         );
         root
-    }
-
-    #[test]
-    fn turn_start_reports_missing_worktree_before_edits_and_keeps_legacy_ack() {
-        use crate::checkpoint::{capture_turn, has_ref, turn_start_ref};
-        use crate::model::CheckpointStatus;
-        let root = std::env::temp_dir().join(format!("launcher-no-git-{}", Uuid::new_v4()));
-        let cwd = root.join("project");
-        fs::create_dir_all(&cwd).unwrap();
-        let file = cwd.join("existing.txt");
-        fs::write(&file, "original").unwrap();
-        let session_id = Uuid::new_v4();
-        let capture = |cwd: &Path| {
-            execute(WorkspaceOperation::CaptureTurnStart {
-                cwd: cwd.to_owned(),
-                session_id,
-                turn_count: 1,
-                report_available: Some(true),
-            })
-            .unwrap()
-        };
-        let legacy = serde_json::from_value(serde_json::json!({
-            "type": "captureTurnStart", "cwd": cwd, "session_id": session_id, "turn_count": 1,
-        }))
-        .unwrap();
-        assert!(matches!(execute(legacy).unwrap(), WorkspaceResult::Ack));
-        assert!(matches!(
-            capture(&cwd),
-            WorkspaceResult::Bool { value: false }
-        ));
-        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
-        assert!(!cwd.join(".git").exists());
-        fs::write(&file, "edited").unwrap();
-        assert_eq!(
-            capture_turn(&cwd, session_id, 1).unwrap().status,
-            CheckpointStatus::Unavailable
-        );
-
-        // A subdirectory of an unborn checkout is valid, its Git metadata
-        // directory is not, even though rev-parse exits successfully there.
-        git_ok(&root, &["init", "-b", "main"]);
-        assert!(matches!(
-            capture(&root.join(".git")),
-            WorkspaceResult::Bool { value: false }
-        ));
-        assert!(matches!(
-            capture(&cwd),
-            WorkspaceResult::Bool { value: true }
-        ));
-        assert!(has_ref(&cwd, &turn_start_ref(session_id, 1)));
-        assert_eq!(fs::read_to_string(&file).unwrap(), "edited");
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1322,13 +1163,6 @@ mod tests {
                 |args: &[&str]| git(&root, args, Instant::now() + Duration::from_secs(10)).unwrap();
             let review = collect(&root, ReviewDiffSource::Uncommitted);
             assert_listing(&review.numstat);
-            let checkpoint = crate::checkpoint::capture_turn(&root, Uuid::new_v4(), 0).unwrap();
-            assert_listing(&listing(&[
-                "ls-tree",
-                "-r",
-                "--name-only",
-                &checkpoint.git_ref,
-            ]));
             Checkout::open(&root).unwrap().add_changes(".").unwrap();
             assert_listing(&listing(&["ls-files", "--cached"]));
             Ok(())
@@ -1413,7 +1247,7 @@ mod tests {
         };
         for error in [
             ensure_repository(cwd, deadline).unwrap_err(),
-            resolve(cwd, &["HEAD"], deadline).unwrap_err(),
+            resolve_head(cwd, deadline).unwrap_err(),
             changed_names(cwd, "HEAD", "HEAD", deadline).unwrap_err(),
             review_patch(cwd, &range, 512, deadline).unwrap_err(),
         ] {
@@ -1426,9 +1260,18 @@ mod tests {
         let root = repository();
         let file = root.join("src/lib.rs");
         fs::write(&file, "same\n".repeat(5000)).unwrap();
-        let from = crate::checkpoint::capture_worktree_commit(&root).unwrap();
+        let worktree = || {
+            resolve_diff_range(
+                &root,
+                ReviewDiffSource::Uncommitted,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+            .to
+        };
+        let from = worktree();
         fs::write(&file, format!("{}changed\n", "same\n".repeat(5000))).unwrap();
-        let to = crate::checkpoint::capture_worktree_commit(&root).unwrap();
+        let to = worktree();
         let (patch, full) = review_patch(
             &root,
             &DiffRange {
@@ -1442,7 +1285,7 @@ mod tests {
         .unwrap();
         assert!(!full && patch.contains("+changed") && patch.len() <= 512);
         fs::write(&file, "新内容\n".repeat(5000)).unwrap();
-        let to = crate::checkpoint::capture_worktree_commit(&root).unwrap();
+        let to = worktree();
         let (patch, full) = review_patch(
             &root,
             &DiffRange {
@@ -1788,93 +1631,5 @@ mod tests {
         assert!(!root.join("invoked").exists());
         assert!(!root.join(".git/index").exists());
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn last_turn_uses_captured_checkpoints_not_the_live_worktree() {
-        let root = repository();
-        let session_id = Uuid::new_v4();
-        crate::checkpoint::capture_turn(&root, session_id, 0).unwrap();
-        fs::write(
-            root.join("src/lib.rs"),
-            "fn baseline() {}\nfn from_turn() {}\n",
-        )
-        .unwrap();
-        crate::checkpoint::capture_turn(&root, session_id, 1).unwrap();
-        fs::write(
-            root.join("src/lib.rs"),
-            "fn baseline() {}\nfn from_turn() {}\nfn after_turn() {}\n",
-        )
-        .unwrap();
-
-        let data = collect(
-            &root,
-            ReviewDiffSource::LastTurn {
-                session_id,
-                turn_id: Uuid::new_v4(),
-                turn_count: 1,
-            },
-        );
-        assert_eq!(numstat_summary(&data.numstat), (1, 1, 0));
-        assert!(data.patch.contains("from_turn"));
-        assert!(!data.patch.contains("after_turn"));
-        fs::remove_dir_all(root).ok();
-    }
-
-    #[test]
-    fn last_turn_review_uses_the_branch_aware_diff_base() {
-        let root = repository();
-        git_ok(&root, &["switch", "-c", "feature"]);
-        fs::write(root.join("feature-only.rs"), "fn feature() {}\n").unwrap();
-        git_ok(&root, &["add", "feature-only.rs"]);
-        git_ok(
-            &root,
-            &[
-                "-c",
-                "user.name=Launcher Tests",
-                "-c",
-                "user.email=launcher@example.com",
-                "commit",
-                "-m",
-                "feature baseline",
-            ],
-        );
-        git_ok(&root, &["switch", "main"]);
-        fs::write(root.join("main-only.rs"), "fn main_only() {}\n").unwrap();
-        git_ok(&root, &["add", "main-only.rs"]);
-        git_ok(
-            &root,
-            &[
-                "-c",
-                "user.name=Launcher Tests",
-                "-c",
-                "user.email=launcher@example.com",
-                "commit",
-                "-m",
-                "main baseline",
-            ],
-        );
-
-        let session_id = Uuid::new_v4();
-        crate::checkpoint::capture_turn_start(&root, session_id, 1).unwrap();
-        git_ok(&root, &["switch", "feature"]);
-        fs::write(
-            root.join("src/lib.rs"),
-            "fn baseline() {}\nfn from_turn() {}\n",
-        )
-        .unwrap();
-        crate::checkpoint::capture_turn(&root, session_id, 1).unwrap();
-
-        let data = collect(
-            &root,
-            ReviewDiffSource::LastTurn {
-                session_id,
-                turn_id: Uuid::new_v4(),
-                turn_count: 1,
-            },
-        );
-        assert_eq!(numstat_summary(&data.numstat), (1, 1, 0));
-        assert!(data.numstat.ends_with("\tsrc/lib.rs\n"));
-        fs::remove_dir_all(root).ok();
     }
 }

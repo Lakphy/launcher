@@ -6,16 +6,12 @@ use uuid::Uuid;
 
 use crate::composer::{FileEntry, SlashCommand};
 use crate::git::{AgentInvocation, BranchSnapshot, CommitSnapshot, CreatedWorktree, Repository};
-use crate::model::{Checkpoint, ProviderKind};
+use crate::model::ProviderKind;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub enum ReviewDiffSource {
-    LastTurn {
-        session_id: Uuid,
-        turn_id: Uuid,
-        turn_count: usize,
-    },
+    #[default]
     Uncommitted,
     Unstaged,
     Staged,
@@ -205,78 +201,11 @@ pub enum WorkspaceOperation {
         #[ts(type = "string")]
         cwd: PathBuf,
     },
-    CaptureTurnStart {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        session_id: Uuid,
-        turn_count: usize,
-        /// Request Bool indicating whether a rollback point was created.
-        /// Older daemons ignore this flag and only return Ack.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        report_available: Option<bool>,
-    },
-    CaptureTurn {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        session_id: Uuid,
-        turn_count: usize,
-    },
-    /// Wait for a pending capture, then return its stored checkpoint or Ack.
-    /// Never run Git or acknowledge queue entries. Requires readCheckpoint.
-    ReadCheckpoint {
-        session_id: Uuid,
-        turn_id: Uuid,
-    },
-    CaptureRef {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        git_ref: String,
-    },
-    RestoreRef {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        git_ref: String,
-    },
-    HasRef {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        git_ref: String,
-    },
-    SessionTurnRefs {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        session_id: Uuid,
-    },
-    DeleteRef {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        git_ref: String,
-    },
-    DeleteTurnRefsAfter {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        session_id: Uuid,
-        retained_turn_count: usize,
-        previous_turn_count: usize,
-    },
-    DeleteSessionRefs {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        session_id: Uuid,
-    },
-    CopySessionRefs {
-        #[ts(type = "string")]
-        cwd: PathBuf,
-        source_session_id: Uuid,
-        target_session_id: Uuid,
-        through_turn_count: usize,
-    },
     CollectReviewDiff {
         #[ts(type = "string")]
         cwd: PathBuf,
         /// A discovered checkout to review in full. Omit for workspace-relative
-        /// diffs, including turn checkpoints.
+        /// diffs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         repository: Option<PathBuf>,
@@ -286,7 +215,6 @@ pub enum WorkspaceOperation {
 
 impl WorkspaceOperation {
     /// User-visible writes can outlive the connection that submitted them.
-    /// Internal turn checkpoints retain their own recovery protocol.
     pub fn is_mutation(&self) -> bool {
         matches!(
             self,
@@ -299,7 +227,6 @@ impl WorkspaceOperation {
                 | Self::ReviewPush { .. }
                 | Self::Fetch { .. }
                 | Self::Pull { .. }
-                | Self::RestoreRef { .. }
                 | Self::CreateWorktree { .. }
         )
     }
@@ -360,15 +287,6 @@ pub enum WorkspaceResult {
     },
     CommitMessage {
         message: String,
-    },
-    Checkpoint {
-        checkpoint: Checkpoint,
-    },
-    Bool {
-        value: bool,
-    },
-    TurnRefs {
-        turn_counts: Vec<usize>,
     },
     ReviewDiff {
         data: ReviewDiffData,

@@ -646,11 +646,6 @@ impl PersistedState {
 
     fn migrate_loaded(&mut self) {
         for session in &mut self.sessions {
-            let checkpoint_totals_current = session.turns.iter().all(|turn| {
-                turn.checkpoint
-                    .as_ref()
-                    .is_none_or(crate::model::Checkpoint::totals_are_current)
-            });
             let before = (
                 session.turns.len(),
                 session.last_reply_at,
@@ -659,13 +654,12 @@ impl PersistedState {
             session.migrate_legacy_state();
             session.backfill_last_reply_at();
             // Migration rewrote this session, so the stored row is stale.
-            if !checkpoint_totals_current
-                || before
-                    != (
-                        session.turns.len(),
-                        session.last_reply_at,
-                        session.provider_cursor.is_some(),
-                    )
+            if before
+                != (
+                    session.turns.len(),
+                    session.last_reply_at,
+                    session.provider_cursor.is_some(),
+                )
             {
                 self.dirty_sessions.insert(session.id);
             }
@@ -1566,24 +1560,18 @@ impl StateStore {
         let mut written_messages = Vec::new();
         for session in &mut state.sessions {
             if !session.has_started() {
-                // Rewinding the first turn can deliberately leave no messages
-                // or provider cursor. It is still an acknowledged task. Keep
-                // its empty projection until an explicit removal; a legacy
-                // snapshot must not be able to resurrect the old transcript.
-                let rewound =
-                    change.is_some_and(|c| c.session_id == session.id && c.kind == "rewind");
-                if !rewound {
-                    if self.desktop_files || !storage.persisted_sessions.contains(&session.id) {
-                        continue;
-                    }
-                    if !journal::head(&transaction, session.id)?.daemon {
-                        // A legacy projection became a blank draft again.
-                        // Retire removed IDs while the previous detail still
-                        // exists and clear the head without a tombstone.
-                        journal::record_queue_removals(&transaction, session)?;
-                        journal::record(&transaction, session.id, Some(session), None)?;
-                        continue;
-                    }
+                // Preserve a daemon-owned projection even if it was saved
+                // without messages or a provider cursor by an older client.
+                if self.desktop_files || !storage.persisted_sessions.contains(&session.id) {
+                    continue;
+                }
+                if !journal::head(&transaction, session.id)?.daemon {
+                    // A legacy projection became a blank draft again.
+                    // Retire removed IDs while the previous detail still
+                    // exists and clear the head without a tombstone.
+                    journal::record_queue_removals(&transaction, session)?;
+                    journal::record(&transaction, session.id, Some(session), None)?;
+                    continue;
                 }
             }
             live.insert(session.id);
@@ -1612,7 +1600,7 @@ impl StateStore {
             if !self.desktop_files
                 && change
                     .filter(|c| c.session_id == session.id)
-                    .is_none_or(|c| matches!(c.kind, "prompt" | "snapshot" | "rewind"))
+                    .is_none_or(|c| matches!(c.kind, "prompt" | "snapshot"))
             {
                 journal::record_queue_removals(&transaction, session)?;
             }
@@ -1886,8 +1874,8 @@ fn write_messages(
     let session_id = session.id.to_string();
     let mut current = HashMap::with_capacity(session.messages.len());
     // A provider batch can finish or extend the prior tail and append new
-    // messages. Everything before that tail is immutable. Client snapshots,
-    // rewinds and prompt edits still compare every column, even at equal length.
+    // messages. Everything before that tail is immutable. Client snapshots
+    // still compare every column, even at equal length.
     let stable_prefix = if append_only {
         written.map_or(0, |rows| rows.len().saturating_sub(1))
     } else {

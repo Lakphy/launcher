@@ -276,7 +276,6 @@ fn history_from_updates(provider: ProviderKind, updates: &[Value]) -> ProviderSe
                     provider_resume_at: None,
                     started_at: 0,
                     completed_at: Some(0),
-                    checkpoint: None,
                 });
                 history
                     .messages
