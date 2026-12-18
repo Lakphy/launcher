@@ -17,6 +17,7 @@ import {
   detectComposerTrigger,
   expandedComposerSubmission,
   isFastModeToggleSubmission,
+  isLocalGitCommand,
   isLocalGitSubmission,
   mergeComposerCommands,
   parseGoalSubmission,
@@ -46,7 +47,7 @@ import {
 import {
   useComposerCommands,
   useComposerFiles,
-  useWorkspaceBranches,
+  type useWorkspaceGitAccess,
 } from '@/hooks/use-daemon-data'
 import { invalidateGitQueries, useGitOperation } from '@/hooks/use-git-operation'
 import { importDaemonPathAttachment, importFiles } from '@/lib/attachments'
@@ -69,7 +70,7 @@ import {
   fetchCachedAttachmentImage,
   getCachedImageUrl,
 } from '@/lib/image-cache'
-import { isProjectlessProject, projectDisplayName } from '@/lib/project-presentation'
+import { projectDisplayName } from '@/lib/project-presentation'
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
 import { DaemonFilePicker } from './daemon-file-picker'
 import { GoalDialog } from './goal-dialog'
@@ -585,6 +586,7 @@ export interface ComposerProps {
   projects: Project[]
   projectlessRoot?: string | null
   cwd: string
+  git: ReturnType<typeof useWorkspaceGitAccess>
   settings: DaemonSettings | undefined
   probes: Partial<Record<ProviderKind, ProviderProbeWithVersion>>
   draftText: string
@@ -629,6 +631,7 @@ export function Composer({
   projects,
   projectlessRoot = null,
   cwd,
+  git: { branches: branchesQuery, canReview, outsideCheckout },
   settings,
   probes,
   draftText,
@@ -680,12 +683,10 @@ export function Composer({
     search: string
   } | null>(null)
 
-  const projectless = isProjectlessProject(project, projectlessRoot)
-  const branchesQuery = useWorkspaceBranches(projectless ? undefined : cwd)
   const branchSnapshot = branchesQuery.data
+  const hasCheckout = Boolean(branchSnapshot)
   const { busy: gitBusy, run: runGit } = useGitOperation(client, branchSnapshot?.repository ?? cwd)
-  const branchDisabled = phase !== 'connected' || !client || !config || !branchSnapshot ||
-    projectless || gitBusy || isRunning
+  const branchDisabled = phase !== 'connected' || !client || !config || !hasCheckout || gitBusy || isRunning
   const branchPopoverOpen = branchPicker?.sessionId === session.id && branchPicker.cwd === cwd &&
     branchPicker.connectionCount === connectionCount
   const branchSearch = branchPopoverOpen ? branchPicker.search : ''
@@ -742,12 +743,17 @@ export function Composer({
     [commandsQuery.data, session.available_commands],
   )
 
+  // Preserve provider commands with the same name, and keep the full catalog
+  // for handling explicitly typed local commands without forwarding them.
+  const suggestions = useMemo(() => hasCheckout ? mergedCommands : mergedCommands.filter(
+    (command) => !isLocalGitCommand(command) || (command.name === 'diff' && canReview),
+  ), [hasCheckout, mergedCommands, canReview])
   const acKey = acTrigger ? `${acTrigger.kind}:${acTrigger.start}:${acTrigger.query}` : ''
   const acItems = useMemo<ComposerAutocompleteRow[]>(() => {
     if (!acTrigger || acDismissedKey === acKey) return []
     const files: FileEntry[] = filesQuery.data ?? []
-    return composerAutocompleteRows(acTrigger, mergedCommands, files).slice(0, 30)
-  }, [acTrigger, acDismissedKey, acKey, filesQuery.data, mergedCommands])
+    return composerAutocompleteRows(acTrigger, suggestions, files).slice(0, 30)
+  }, [acTrigger, acDismissedKey, acKey, filesQuery.data, suggestions])
 
   const acIndex = acState.key === acKey ? acState.index : 0
   const setAcIndex = (updater: number | ((prev: number) => number)) =>
@@ -794,6 +800,10 @@ export function Composer({
         return true
       }
       if (!isLocalGitSubmission(prompt, mergedCommands)) return false
+      if (!(name === 'diff' ? canReview : hasCheckout)) {
+        toast(t('commands.git_unavailable'))
+        return true
+      }
       if (name === 'branch') {
         if (branchDisabled) {
           toast(t(gitBusy ? 'repositories.busy' : 'commands.branch_unavailable'))
@@ -1106,6 +1116,9 @@ export function Composer({
 
   const rawBranches = branchSnapshot?.branches
   const isPlannedNewWorktree = session.workspace?.kind === 'newWorktree'
+  // While detection is pending or failed, keep an explicit way to cancel a
+  // previous plan without offering to create a new worktree.
+  const showWorkspaceMenu = hasCheckout || (isPlannedNewWorktree && !outsideCheckout)
   const needsSave = hasUnsavedFiles && !isPlannedNewWorktree
   const checkoutDisabled = branchDisabled || needsSave || branchesQuery.isFetching || branchesQuery.isError
   const currentBranch = session.workspace?.kind === 'newWorktree'
@@ -1576,7 +1589,7 @@ export function Composer({
               </div>
             </FloatingPopover>
 
-            {!providerLocked && !isRunning && session.workspace?.kind !== 'worktree' ? (
+            {showWorkspaceMenu && !providerLocked && !isRunning && session.workspace?.kind !== 'worktree' ? (
               <ActionMenu
                 side="top"
                 sections={[
@@ -1586,15 +1599,15 @@ export function Composer({
                         id: 'local',
                         label: t('workspace.local'),
                         icon: 'laptop',
-                        selected: session.workspace?.kind !== 'newWorktree',
+                        selected: !isPlannedNewWorktree,
                         onSelect: () => onUpdateSession({ workspace: { kind: 'local' } }),
                       },
                       {
                         id: 'worktree',
                         label: t('workspace.new_worktree'),
                         icon: 'gitBranch',
-                        selected: session.workspace?.kind === 'newWorktree',
-                        disabled: projectless,
+                        selected: isPlannedNewWorktree,
+                        disabled: !hasCheckout,
                         onSelect: () => onUpdateSession({ workspace: { kind: 'newWorktree' } }),
                       },
                     ],
@@ -1603,11 +1616,11 @@ export function Composer({
                 trigger={
                   <MenuChip>
                     <LauncherIcon
-                      name={session.workspace?.kind === 'newWorktree' ? 'gitBranch' : 'laptop'}
+                      name={isPlannedNewWorktree ? 'gitBranch' : 'laptop'}
                       size="xs"
                     />
                     <span>
-                      {session.workspace?.kind === 'newWorktree'
+                      {isPlannedNewWorktree
                         ? t('workspace.new_worktree')
                         : t('workspace.local')}
                     </span>
@@ -1616,7 +1629,7 @@ export function Composer({
               />
             ) : null}
 
-            {!projectless && branchSnapshot ? (
+            {branchSnapshot ? (
               <FloatingPopover
                 open={branchPopoverOpen}
                 onOpenChange={setBranchPopoverOpen}

@@ -1,11 +1,13 @@
 import { describe, expect, test } from 'bun:test';
-import type { AgentSession, MessageAttachment, Project, SequencedEvent } from '@launcher/client';
+import type { AgentSession, BranchSnapshot, MessageAttachment, Project, SequencedEvent } from '@launcher/client';
 
 import {
   applySessionOptions,
   beginTurn,
   createSession,
   createResumedSession,
+  gitWorkspacePath,
+  newTaskWorkspace,
   queueSubmission,
   requestPanelKey,
   runtimeEventAlreadyApplied,
@@ -14,6 +16,49 @@ import {
   sessionIsRunning,
   shouldApplyRuntimeEvent,
 } from './mobile-runtime';
+
+describe('mobile workspace selection', () => {
+  const project: Project = { id: 'p', name: 'Launcher', path: '/launcher', created_at: 1 };
+  const worktree = { projectId: project.id, baseBranch: 'release' };
+  const snapshot: BranchSnapshot = {
+    repository: project.path, current: 'main', default_branch: 'main', detached_head: null,
+    branches: [{ name: 'release', checked_out_elsewhere: false }], additions: 0, deletions: 0,
+  };
+  const local = { isolated: false, baseBranch: null, waiting: false };
+
+  test('a plain folder or project switch discards both isolation and its base branch', () => {
+    expect(newTaskWorkspace(project.id, worktree, null)).toEqual(local);
+    expect(newTaskWorkspace('other', worktree, undefined)).toEqual(local);
+    expect(newTaskWorkspace('other', worktree, snapshot)).toEqual(local);
+  });
+
+  test('only an isolated task waits for Git detection and keeps its requested base branch', () => {
+    expect(newTaskWorkspace(project.id, null, undefined)).toEqual(local);
+    expect(newTaskWorkspace(project.id, worktree, undefined)).toEqual({
+      isolated: true, baseBranch: 'release', waiting: true,
+    });
+    const choice = newTaskWorkspace(project.id, worktree, snapshot);
+    expect(choice.waiting).toBe(false);
+    const created = createSession(project.id, 'codex', choice.isolated, {
+      nowSeconds: () => 50,
+      randomUUID: () => 'new-session',
+    }, choice);
+    expect(created.workspace).toEqual({ kind: 'newWorktree', baseBranch: 'release' });
+  });
+
+  test('avoids probing placeholders and projectless folders, and reviews the actual checkout', () => {
+    expect(gitWorkspacePath(undefined, null)).toBeNull();
+    expect(gitWorkspacePath({ ...project, name: 'No project' }, null)).toBeNull();
+    expect(gitWorkspacePath({ ...project, path: '/scratch/task' }, '/scratch/')).toBeNull();
+    expect(gitWorkspacePath(project, '/launch')).toBe(project.path);
+    expect(gitWorkspacePath(project, null, session({
+      workspace: { kind: 'newWorktree', baseBranch: null },
+    }))).toBeNull();
+    expect(gitWorkspacePath(project, null, session({
+      workspace: { kind: 'worktree', path: '/elsewhere', branch: 'release' },
+    }))).toBe('/elsewhere');
+  });
+});
 
 describe('mobile runtime projection', () => {
   test('a replacement approval or question gets independent button and form state', () => {

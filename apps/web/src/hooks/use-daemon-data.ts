@@ -7,13 +7,14 @@ import {
   discoverComposerCommands,
   hydrateSession,
   inspectProvider,
-  inspectWorkspaceBranches,
+  inspectWorkspaceRepositories,
   listComposerFiles,
   loadComposerDrafts,
   loadDaemonSettings,
   loadTaskState,
   loadUsageHistory,
   probeProvider,
+  workspaceBranchQuery,
 } from '@/lib/daemon-api'
 import {
   browserProviderProbeStorage,
@@ -45,12 +46,34 @@ export function useComposerDrafts() {
 export function useWorkspaceBranches(cwd: string | undefined, observeOnly = false) {
   const { client, config, phase } = useDaemon()
   return useQuery({
-    queryKey: daemonKeys.workspace(config?.address ?? 'disconnected', cwd ?? 'none'),
-    queryFn: () => inspectWorkspaceBranches(requireClient(client), cwd!),
+    ...workspaceBranchQuery(client!, config?.address ?? 'disconnected', cwd ?? 'none'),
     enabled: !observeOnly && phase === 'connected' && Boolean(client && config && cwd),
     refetchOnWindowFocus: true,
-    staleTime: 5_000,
   })
+}
+
+export function useWorkspaceRepositories(cwd: string | undefined, enabled: boolean) {
+  const { client, config, phase } = useDaemon()
+  return useQuery({
+    queryKey: daemonKeys.workspaceRepositories(config?.address ?? 'disconnected', cwd ?? 'none'),
+    queryFn: () => inspectWorkspaceRepositories(requireClient(client), cwd!),
+    enabled: enabled && phase === 'connected' && Boolean(client && config && cwd),
+    staleTime: 5_000,
+    refetchOnWindowFocus: true,
+    retry: false,
+  })
+}
+
+export function useWorkspaceGitAccess(cwd: string | undefined) {
+  // Only search for nested repositories after the active folder itself
+  // has been ruled out as a checkout.
+  const branches = useWorkspaceBranches(cwd)
+  const branchSnapshot = branches.data
+  const outsideCheckout = branchSnapshot === null && branches.isSuccess && branches.fetchStatus === 'idle'
+  const repositories = useWorkspaceRepositories(cwd, outsideCheckout)
+  const canReview = Boolean(cwd && (branchSnapshot ||
+    (branchSnapshot === null && repositories.data?.entries.length)))
+  return { branches, canReview, outsideCheckout }
 }
 
 export function useComposerFiles(cwd: string | undefined) {

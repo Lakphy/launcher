@@ -1251,6 +1251,8 @@ commands.renamed:
   en: "Session renamed to \"%{title}\""
 commands.branch_unavailable:
   en: Git branch switching is not available in this workspace
+commands.git_unavailable:
+  en: No Git repository is available for this command in the current workspace
 
 goal.title:
   en: Goal

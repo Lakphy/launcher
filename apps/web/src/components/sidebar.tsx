@@ -436,7 +436,7 @@ export interface SidebarProps {
   onRefreshProviders?: () => void
 }
 
-// Observe the composer's cached branch. Sidebar rows never initiate Git
+// Observe the active workspace's cached branch. Sidebar rows never initiate Git
 // requests and never save a possibly stale session just to change a label.
 function WorkspaceDetail({ session, path, fallback }: {
   session: AgentSession
@@ -448,7 +448,7 @@ function WorkspaceDetail({ session, path, fallback }: {
   const { data } = useWorkspaceBranches(cwd, true)
   let branch = data?.current ?? data?.detached_head
   if (data === undefined) branch = workspace?.kind === 'worktree' ? workspace.branch : fallback
-  if (workspace?.kind === 'newWorktree') branch = workspace.baseBranch ?? data?.default_branch ?? branch
+  if (data !== null && workspace?.kind === 'newWorktree') branch = workspace.baseBranch ?? data?.default_branch ?? branch
   const detail = branch ?? PROVIDERS.find((p) => p.id === session.provider)?.shortName ?? session.provider
   return (
     <>

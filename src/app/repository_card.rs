@@ -177,6 +177,12 @@ struct Row {
 }
 
 impl Snapshot {
+    /// An incomplete scan can just mean an unreadable subdirectory or a
+    /// time limit. It is only useful to surface once we have found a checkout.
+    fn has_repositories(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
     fn index_of(&self, root: &Path) -> Option<usize> {
         self.rows
             .binary_search_by(|row| row.root.as_path().cmp(root))
@@ -204,7 +210,10 @@ impl Snapshot {
             },
             // A daemon predating recursive branch inspection still serves
             // the regular picker. Leave the optional overview out in that case.
-            Ok(WorkspaceResult::Branches { .. }) => Self::default(),
+            Ok(WorkspaceResult::Branches { snapshot }) => Self {
+                rows: vec![],
+                incomplete: snapshot.is_some(),
+            },
             _ => Self {
                 rows: vec![],
                 incomplete: true,
@@ -268,6 +277,16 @@ fn tree_rows(cwd: &Path, entries: Vec<Repository>) -> Vec<Row> {
 }
 
 impl Launcher {
+    /// Review can target an explicitly discovered child repository even when
+    /// the task folder has no branch or worktree of its own.
+    pub(super) fn can_review_workspace(&self) -> bool {
+        self.workspace_has_checkout()
+            || self
+                .selected_workspace_path()
+                .and_then(|path| self.repository_card.snapshot(path))
+                .is_some_and(|snapshot| snapshot.has_repositories())
+    }
+
     /// Revealing details after using a terminal should pick up changes that
     /// didn't produce an agent activity. Don't restart an in-flight scan.
     pub(super) fn refresh_revealed_repositories(&mut self) {
@@ -323,8 +342,9 @@ impl Launcher {
                                 == Some(path.as_path())
                         {
                             if let Some(result) = this.repository_card.queries.peek(&path) {
+                                let empty = !result.incomplete && !result.has_repositories();
                                 this.show_repository_snapshot(&path, result);
-                                this.review_repositories_ready(&path, cx);
+                                this.review_repositories_ready(&path, empty, cx);
                             }
                             cx.notify();
                         }
@@ -365,10 +385,10 @@ impl Launcher {
         // workspace's tree (including when switching to a projectless draft).
         let card = &self.repository_card;
         let snapshot = card.snapshot(&path)?.clone();
-        let count = snapshot.rows.len();
-        if count == 0 && !snapshot.incomplete {
+        if !snapshot.has_repositories() {
             return None;
         }
+        let count = snapshot.rows.len();
 
         let theme = Theme::current(cx);
         let rem = window.rem_size();
@@ -515,59 +535,55 @@ impl Launcher {
                     )))
                 });
         } else {
-            container =
-                container.child(
-                    heading
-                        .child(icon(
-                            "icons/git-commit-horizontal.svg",
-                            15.0,
-                            theme.text_secondary,
-                        ))
-                        .child(
+            container = container.child(
+                heading
+                    .child(icon(
+                        "icons/git-commit-horizontal.svg",
+                        15.0,
+                        theme.text_secondary,
+                    ))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr_cow!("repositories.title")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .min_w(sp(18.0))
+                            .h(sp(18.0))
+                            .px(sp(5.0))
+                            .bg(theme.overlay_strong)
+                            .text_color(theme.text_secondary)
+                            .text_size(tokens::font::caption())
+                            .child(count.to_string()),
+                    )
+                    .child(div().flex_1())
+                    .when(collapsed && !snapshot.incomplete, |el| {
+                        let root = self
+                            .active_review_repository()
+                            .and_then(|path| snapshot.index_of(path))
+                            .and_then(|i| snapshot.rows.get(i))
+                            .or_else(|| snapshot.rows.first().filter(|row| row.depth == 0));
+                        el.when_some(root.and_then(|row| row.status.as_ref()), |el, status| {
+                            el.child(icon("icons/git-branch.svg", 13.0, theme.text_tertiary))
+                                .child(div().min_w_0().truncate().child(status.branch.clone()))
+                        })
+                    })
+                    .when(snapshot.incomplete, |el| {
+                        el.child(
                             div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(tr_cow!("repositories.title")),
+                                .truncate()
+                                .text_color(theme.warning)
+                                .child(tr_cow!("repositories.partial")),
                         )
-                        .when(count > 0, |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .min_w(sp(18.0))
-                                    .h(sp(18.0))
-                                    .px(sp(5.0))
-                                    .bg(theme.overlay_strong)
-                                    .text_color(theme.text_secondary)
-                                    .text_size(tokens::font::caption())
-                                    .child(count.to_string()),
-                            )
-                        })
-                        .child(div().flex_1())
-                        .when(collapsed && !snapshot.incomplete, |el| {
-                            let root = self
-                                .active_review_repository()
-                                .and_then(|path| snapshot.index_of(path))
-                                .and_then(|i| snapshot.rows.get(i))
-                                .or_else(|| snapshot.rows.first().filter(|row| row.depth == 0));
-                            el.when_some(root.and_then(|row| row.status.as_ref()), |el, status| {
-                                el.child(icon("icons/git-branch.svg", 13.0, theme.text_tertiary))
-                                    .child(div().min_w_0().truncate().child(status.branch.clone()))
-                            })
-                        })
-                        .when(snapshot.incomplete, |el| {
-                            el.child(div().truncate().text_color(theme.warning).child(
-                                if count == 0 {
-                                    tr_cow!("repositories.failed")
-                                } else {
-                                    tr_cow!("repositories.partial")
-                                },
-                            ))
-                        })
-                        .child(refresh),
-                );
-            if count > 0 && !collapsed {
+                    })
+                    .child(refresh),
+            );
+            if !collapsed {
                 let slot = self.repository_card.slot_mut(site);
                 let row_height = sp(62.0).to_pixels(rem).ceil();
                 if slot.list.item_count() != count || slot.row_height != row_height {
@@ -959,6 +975,19 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn empty_discovery_never_shows_git_controls_even_if_the_scan_was_partial() {
+        for incomplete in [false, true] {
+            let mut snapshot = Snapshot {
+                rows: Vec::new(),
+                incomplete,
+            };
+            assert!(!snapshot.has_repositories());
+            snapshot.rows = rows("work", &["work/client"]);
+            assert!(snapshot.has_repositories());
+        }
     }
 
     #[test]

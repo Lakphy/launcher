@@ -9,6 +9,7 @@ import {
 import {
   daemonKeys,
   hydrateSession,
+  inspectBranches,
   loadDaemonSettings,
   loadTaskState,
   probeProvider,
@@ -40,6 +41,17 @@ export function useTaskState() {
     queryFn: () => loadTaskState(requireClient(client)),
     enabled: phase === 'connected' && Boolean(activeProfile && client),
     staleTime: 1_000,
+  });
+}
+
+/** Share one directory probe between New Task and the session's Review menu. */
+export function useWorkspaceBranches(cwd: string | null) {
+  const { activeProfile, client, phase } = useDaemon();
+  return useQuery({
+    queryKey: daemonKeys.branches(activeProfile?.id ?? 'disconnected', cwd ?? 'missing'),
+    queryFn: () => inspectBranches(requireClient(client), cwd!),
+    enabled: phase === 'connected' && Boolean(activeProfile && client && cwd),
+    staleTime: 30_000,
   });
 }
 

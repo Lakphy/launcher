@@ -16,6 +16,8 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Hide Git controls in ordinary folders and clear saved worktree choices when a folder has no Git checkout. Folders containing repositories still offer change review for those repositories.
+
 ## [0.4.6]
 
 - Remove automatic Git snapshots, per-turn file summaries, and the option to edit a previous message and roll back its changes. Tasks can run in ordinary folders without a Git warning. Git review and conversation forks remain available.

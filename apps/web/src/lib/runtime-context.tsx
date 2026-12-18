@@ -942,6 +942,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           session,
           project,
           prompt || attachments[0]?.name || 'task',
+          { queryClient, address: config.address, projectlessRoot: state.projectlessRoot },
         )
         session = await persistOrdered(session)
         cacheSession(session)
@@ -1143,6 +1144,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         optimisticSession ?? currentSession,
         project,
         namingPrompt,
+        { queryClient, address: config.address, projectlessRoot: state.projectlessRoot },
       )
       session = await persistOrdered(session)
       cacheSession(session)

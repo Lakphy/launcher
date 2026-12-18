@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'vitest'
+import { QueryClient } from '@tanstack/react-query'
 import type {
   AgentInvocation,
   ComposerDraftChange,
@@ -27,6 +28,7 @@ import {
   inspectWorkspaceRepositories,
   listProviderSessions,
   loadProviderSessionHistory,
+  materializeWorktree,
   persistProject,
   persistSession,
   probeProvider,
@@ -75,10 +77,55 @@ function workspaceDaemon(
 
 describe('daemon Git operations', () => {
   const cwd = '/srv/work tree'
+  const worktreeProject = { id: 'project', name: 'Example', path: cwd, created_at: 1 }
   const repository = '/srv/work tree/packages/nested'
   const invocation: AgentInvocation = {
     provider: 'codex', binary: 'codex', model: null, reasoning_effort: null,
   }
+
+  test('a worktree draft moved to a plain folder uses its cached checkout result', async () => {
+    const { client, operations } = workspaceDaemon()
+    const queryClient = new QueryClient()
+    queryClient.setQueryData(daemonKeys.workspace('host', cwd), null)
+    const draft = createSession(worktreeProject.id, 'codex', true)
+    const task = await materializeWorktree(client, draft, worktreeProject, 'edit', { queryClient, address: 'host' })
+    expect(task.workspace).toEqual({ kind: 'local' })
+    expect(operations).toEqual([])
+    queryClient.clear()
+  })
+
+  test('an outstanding branch probe must resolve before a worktree draft is sent', async () => {
+    const worktree = { path: '/trees/topic', branch: 'topic' }
+    const { client, operations } = workspaceDaemon(() => ({ type: 'worktreeCreated', worktree }))
+    const queryClient = new QueryClient()
+    let resolve!: () => void
+    const ready = new Promise<void>((done) => { resolve = done })
+    const probe = queryClient.fetchQuery({
+      queryKey: daemonKeys.workspace('host', cwd),
+      queryFn: async () => {
+        await ready
+        return { repository: cwd, current: 'trunk' }
+      },
+    })
+    const draft = createSession(worktreeProject.id, 'codex', true)
+    const task = materializeWorktree(client, draft, worktreeProject, 'edit', { queryClient, address: 'host' })
+    expect(operations).toEqual([])
+    resolve()
+    await probe
+    expect((await task).workspace).toEqual({ kind: 'worktree', ...worktree })
+    expect(operations.map((operation) => operation.type)).toEqual(['createWorktree'])
+    queryClient.clear()
+  })
+
+  test('a failed checkout probe never silently sends a worktree task locally', async () => {
+    const { client, operations } = workspaceDaemon(() => { throw new Error('offline') })
+    const queryClient = new QueryClient()
+    const draft = createSession(worktreeProject.id, 'codex', true)
+    const task = materializeWorktree(client, draft, worktreeProject, 'edit', { queryClient, address: 'host' })
+    await expect(task).rejects.toThrow('offline')
+    expect(operations).toEqual([{ type: 'inspectBranches', cwd }])
+    queryClient.clear()
+  })
 
   test('requests all checkouts in one RPC and preserves missing status and incomplete discovery', async () => {
     const repositories = {

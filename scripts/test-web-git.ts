@@ -24,8 +24,10 @@ import {
   commitWorkspace,
   fetchRepository,
   generateWorkspaceCommitMessage,
+  inspectWorkspaceBranches,
   inspectWorkspaceCommit,
   inspectWorkspaceRepositories,
+  listComposerFiles,
   pullRepository,
   pushWorkspace,
   setReviewFileStaged,
@@ -66,6 +68,19 @@ async function exercise(client: LauncherClient, other: LauncherClient) {
   const peer = join(home, "peer");
   const file = "报告 [1].txt";
   const renamed = "新 名字.txt";
+  const folder = mkdtempSync(join(home, "ordinary-"));
+  writeFileSync(join(folder, file), "plain file\n");
+  assert.equal(await inspectWorkspaceBranches(client, folder), null);
+  assert.deepEqual((await inspectWorkspaceRepositories(client, folder))?.entries, []);
+  assert.deepEqual(await listComposerFiles(client, folder), [{ path: file, is_dir: false }]);
+  assert(!existsSync(join(folder, ".git")));
+  const child = join(folder, "child");
+  git(folder, "init", "-q", "-b", "main", child);
+  assert.equal(await inspectWorkspaceBranches(client, folder), null);
+  assert.deepEqual((await inspectWorkspaceRepositories(client, folder))?.entries.map(r => r.root), [child]);
+  assert.equal((await inspectWorkspaceBranches(client, child))?.repository, child);
+  console.log("PASS ordinary folders, file mentions and nested repository discovery");
+
   const head = (cwd: string) => git(cwd, "rev-parse", "HEAD");
   const stage = (path: string, staged = true) =>
     setReviewFileStaged(client, workspace, nested, path, staged);

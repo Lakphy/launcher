@@ -120,12 +120,13 @@ async function renderPanel(legacy = false, editPath = 'packages/nested/' + path)
     client.request.mockReset()
   })
   const onPublish = vi.fn()
-  function Panel({ workspace, active }: { workspace: string; active: boolean }) {
+  function Panel({ workspace, active, canReview }: { workspace: string; active: boolean; canReview: boolean }) {
     const [activeId, setActiveId] = useState('git')
     const [tab, setTab] = useState<RightPanelTab>({ id: 'git', kind: 'diff', source: 'uncommitted' })
     return (
       <RightPanel
         active={active}
+        canReview={canReview}
         width={500}
         cwd={workspace}
         tabs={[tab, { id: 'edit', kind: 'files', selectedPath: editPath }]}
@@ -141,8 +142,10 @@ async function renderPanel(legacy = false, editPath = 'packages/nested/' + path)
       />
     )
   }
-  const showWorkspace = (workspace: string, active = true) => act(async () => root.render(
-    <QueryClientProvider client={queryClient}><Panel workspace={workspace} active={active} /></QueryClientProvider>,
+  const showWorkspace = (workspace: string, active = true, canReview = true) => act(async () => root.render(
+    <QueryClientProvider client={queryClient}>
+      <Panel workspace={workspace} active={active} canReview={canReview} />
+    </QueryClientProvider>,
   ))
   await showWorkspace(cwd)
   const button = (label: string) => Array.from(host.querySelectorAll('button'))
@@ -151,6 +154,17 @@ async function renderPanel(legacy = false, editPath = 'packages/nested/' + path)
   if (!legacy) await click('packages/nested')
   return { state, host, operations, onPublish, button, click, showWorkspace, queryClient }
 }
+
+test('switching to a plain folder hides existing diff tabs and the add action', async () => {
+  const { button, host, operations, showWorkspace } = await renderPanel()
+  expect(button('Commit')).toBeDefined()
+  operations.length = 0
+  await showWorkspace('/plain', true, false)
+  expect(host.textContent).not.toContain('Diff')
+  expect(button('Commit')).toBeUndefined()
+  expect(operations.map((operation) => operation.type)).not.toContain('collectReviewDiff')
+  expect(operations.map((operation) => operation.type)).not.toContain('inspectBranches')
+})
 
 test('staging refreshes the selected checkout and passes it to both publish actions', async () => {
   const { click, button, operations, onPublish } = await renderPanel()

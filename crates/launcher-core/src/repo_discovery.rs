@@ -33,6 +33,10 @@ pub(super) fn discover_repositories(directory: &Path) -> Discovery {
     discover_until(directory, Instant::now() + WALK_BUDGET)
 }
 
+pub(super) fn enclosing_checkout(directory: &Path) -> Option<&Path> {
+    directory.ancestors().find(|path| has_git_marker(path))
+}
+
 fn discover_until(directory: &Path, deadline: Instant) -> Discovery {
     let mut result = Discovery::default();
     if directory
@@ -48,7 +52,7 @@ fn discover_until(directory: &Path, deadline: Instant) -> Discovery {
 
     // Opening a subdirectory still selects its enclosing checkout. Never
     // expand that scope to include the project's siblings.
-    if let Some(root) = directory.ancestors().find(|path| has_git_marker(path)) {
+    if let Some(root) = enclosing_checkout(directory) {
         result.add_root(root);
     }
 

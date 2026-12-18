@@ -19,12 +19,12 @@ import {
   useState,
 } from 'react'
 import { Virtuoso } from 'react-virtuoso'
+import { useWorkspaceRepositories } from '@/hooks/use-daemon-data'
 import { invalidateGitQueries, useGitOperation, useRegisterEdits, useUnsavedFiles } from '@/hooks/use-git-operation'
 import {
   collectWorkspaceDiff,
   daemonKeys,
   fetchRepository,
-  inspectWorkspaceRepositories,
   pullRepository,
   setReviewFileStaged,
   listWorkspaceTree,
@@ -373,6 +373,7 @@ export interface RightPanelProps {
   width: number
   cwd: string
   active?: boolean
+  canReview: boolean
   tabs: RightPanelTab[]
   activeTabId: string | null
   backgroundWork: BackgroundWorkItem[]
@@ -391,7 +392,8 @@ export function RightPanel({
   width,
   cwd,
   active = true,
-  tabs,
+  canReview,
+  tabs: allTabs,
   activeTabId,
   backgroundWork,
   onSelectTab,
@@ -419,6 +421,10 @@ export function RightPanel({
   })
   useRegisterEdits(client, edits)
   const tabRefs = useRef<Map<string, HTMLDivElement>>(new Map())
+  const tabs = useMemo(
+    () => canReview ? allTabs : allTabs.filter((tab) => tab.kind !== 'diff'),
+    [allTabs, canReview],
+  )
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0] ?? null
 
   const updateEdit = useCallback((path: string, edit: FileEdit | null, saved?: SavedFileEdit) => {
@@ -459,7 +465,9 @@ export function RightPanel({
     {
       items: [
         { id: 'files', label: t('right_panel.files'), icon: 'file', onSelect: () => onAddTab('files') },
-        { id: 'diff', label: t('right_panel.diff'), icon: 'fileDiff', onSelect: () => onAddTab('diff') },
+        ...(canReview ? [{
+          id: 'diff', label: t('right_panel.diff'), icon: 'fileDiff' as const, onSelect: () => onAddTab('diff'),
+        }] : []),
         {
           id: 'terminal',
           label: t('right_panel.terminal'),
@@ -611,12 +619,14 @@ export function RightPanel({
                 desc={t('right_panel.files_desc')}
                 onClick={() => onAddTab('files')}
               />
-              <ChooserCard
-                icon="fileDiff"
-                title={t('right_panel.diff')}
-                desc={t('right_panel.diff_desc')}
-                onClick={() => onAddTab('diff')}
-              />
+              {canReview ? (
+                <ChooserCard
+                  icon="fileDiff"
+                  title={t('right_panel.diff')}
+                  desc={t('right_panel.diff_desc')}
+                  onClick={() => onAddTab('diff')}
+                />
+              ) : null}
               <ChooserCard
                 icon="terminal"
                 title={t('right_panel.terminal')}
@@ -1205,14 +1215,7 @@ function DiffSurface({
   const address = config?.address ?? 'disconnected'
   const connected = Boolean(active && client && config && cwd && phase === 'connected')
   const queryClient = useQueryClient()
-  const repos = useQuery({
-    queryKey: daemonKeys.workspaceRepositories(address, cwd),
-    queryFn: () => inspectWorkspaceRepositories(client!, cwd),
-    enabled: connected,
-    staleTime: 5_000,
-    refetchOnWindowFocus: true,
-    retry: false,
-  })
+  const repos = useWorkspaceRepositories(cwd, connected)
   const current = reviewRepository(repos.data?.entries ?? [], cwd, selected)
   const root = current?.root
   const missing = Boolean(selected && !root)

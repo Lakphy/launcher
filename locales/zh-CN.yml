@@ -613,6 +613,7 @@ commands.nothing_to_fork: 当前还没有可分叉的对话轮次
 commands.rename_usage: 用法：/rename <新标题>
 commands.renamed: 会话已重命名为「%{title}」
 commands.branch_unavailable: 当前工作区不可切换 Git 分支
+commands.git_unavailable: 当前工作区没有可供此命令使用的 Git 仓库
 goal.title: 目标
 goal.objective_placeholder: 这个任务应该持续朝什么方向努力？
 goal.set: 设定目标

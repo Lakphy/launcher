@@ -39,6 +39,34 @@ pub(super) enum ComposerSubmitAction {
     Stop,
 }
 
+/// Availability is resolved after command discovery. A project, skill or
+/// native provider command with a matching name keeps its own semantics.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct GitCommands {
+    branch: bool,
+    commit: bool,
+    diff: bool,
+}
+
+impl GitCommands {
+    fn available(self, name: &str) -> bool {
+        match name {
+            "branch" => self.branch,
+            "commit" => self.commit,
+            "diff" => self.diff,
+            _ => true,
+        }
+    }
+
+    pub(super) fn includes(self, command: &SlashCommand) -> bool {
+        use crate::composer_complete::CommandScope;
+        let local = command.template.is_none()
+            && (command.scope == CommandScope::Launcher
+                || (command.scope == CommandScope::Builtin && command.bridged));
+        !local || self.available(&command.name)
+    }
+}
+
 /// Allocation-free fingerprint of the session inputs `sent_composer_prompts`
 /// reads, so `render_composer` skips cloning every user prompt in a long
 /// session on every scroll/pulse frame.
@@ -2787,6 +2815,14 @@ impl Launcher {
         true
     }
 
+    pub(super) fn git_commands(&self) -> GitCommands {
+        GitCommands {
+            branch: self.workspace_has_checkout(),
+            commit: self.can_commit_workspace(),
+            diff: self.can_review_workspace(),
+        }
+    }
+
     fn execute_launcher_slash_command(
         &mut self,
         prompt: &str,
@@ -2801,6 +2837,22 @@ impl Launcher {
         ) else {
             return false;
         };
+        let git_command = match command {
+            LauncherSlashCommand::Branch => Some("branch"),
+            LauncherSlashCommand::Commit => Some("commit"),
+            LauncherSlashCommand::Diff => Some("diff"),
+            _ => None,
+        };
+        if let Some(name) = git_command
+            && !self.git_commands().available(name)
+        {
+            // Keep a typed command in the editor. It must not accidentally
+            // become provider input while checkout discovery is pending.
+            self.emit_slash_command_event(name, true);
+            self.show_warning_toast(tr!("commands.git_unavailable"));
+            cx.notify();
+            return true;
+        }
         self.composer.update(cx, |input, cx| input.clear(cx));
         match command {
             LauncherSlashCommand::New | LauncherSlashCommand::Clear => {
@@ -4065,9 +4117,90 @@ impl Launcher {
         ))
     }
 
+    fn render_worktree_selector(
+        &mut self,
+        has_checkout: bool,
+        can_configure_workspace: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let session = self.selected_session()?;
+        let session_id = session.id;
+        // While a saved plan is being checked, keep it visible so the user
+        // can still return to Local. Never offer a new plan on a cache miss.
+        let workspace = &session.workspace;
+        if !has_checkout
+            && (!matches!(workspace, SessionWorkspace::NewWorktree { .. })
+                || self
+                    .workspace_for_submission(session, self.selected_project()?)
+                    .workspace
+                    .is_local())
+        {
+            return None;
+        }
+        let local_selected = workspace.is_local();
+        let worktree_selected = workspace.is_worktree();
+        let theme = Theme::current(cx);
+        let workspace_label = match workspace {
+            SessionWorkspace::Local => SharedString::from(tr!("workspace.local")),
+            SessionWorkspace::NewWorktree { .. } => {
+                SharedString::from(tr!("workspace.new_worktree"))
+            }
+            SessionWorkspace::Worktree { branch, .. } => SharedString::from(branch.clone()),
+        };
+        let workspace_icon = if local_selected {
+            "icons/laptop.svg"
+        } else {
+            "icons/fork.svg"
+        };
+        let worktree_handle = self.menu_handle("workspace-worktree", cx);
+        let worktree_trigger = MenuChip::new("workspace-worktree")
+            .icon(workspace_icon, theme.text_tertiary)
+            .label(workspace_label)
+            .caret(can_configure_workspace)
+            .disabled(!can_configure_workspace)
+            .selected(can_configure_workspace && worktree_handle.is_open())
+            .max_w(px(180.0));
+        Some(if can_configure_workspace {
+            let weak = cx.entity().downgrade();
+            dropdown_menu(
+                worktree_trigger,
+                "workspace-worktree-menu",
+                &worktree_handle,
+                MenuAlign::AboveLeft,
+                move |_| {
+                    let local = weak.clone();
+                    let worktree = weak.clone();
+                    vec![
+                        MenuItem::Header(tr!("workspace.work_in").into()),
+                        MenuItem::new(tr!("workspace.local"), move |_, cx| {
+                            let _ = local.update(cx, |this, cx| {
+                                this.select_workspace(session_id, SessionWorkspace::Local, cx);
+                            });
+                        })
+                        .icon("icons/laptop.svg")
+                        .selected(local_selected),
+                        MenuItem::new(tr!("workspace.new_worktree"), move |_, cx| {
+                            let _ = worktree.update(cx, |this, cx| {
+                                this.select_workspace(
+                                    session_id,
+                                    SessionWorkspace::NewWorktree { base_branch: None },
+                                    cx,
+                                );
+                            });
+                        })
+                        .icon("icons/fork.svg")
+                        .selected(worktree_selected)
+                        .disabled(!has_checkout),
+                    ]
+                },
+            )
+        } else {
+            worktree_trigger.into_any_element()
+        })
+    }
+
     pub(super) fn render_workspace_footer(&mut self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
-        let projectless_selected = self.selected_project().is_some_and(Project::is_projectless);
         let project_name = self
             .selected_project()
             .map(|project| {
@@ -4078,9 +4211,11 @@ impl Launcher {
                 }
             })
             .unwrap_or_else(|| tr!("project.choose_project"));
-        let can_configure_workspace = self
-            .selected_session()
-            .is_some_and(|session| !session.has_started() && !session.is_busy());
+        let can_configure_workspace = self.selected_session().is_some_and(|session| {
+            !session.has_started()
+                && !session.is_busy()
+                && !self.promptless_runtime_starts.contains(&session.id)
+        });
 
         let project_handle = self.project_picker_handle(ProjectPickerSite::Composer, cx);
         let project_trigger = MenuChip::new("workspace-project")
@@ -4101,70 +4236,9 @@ impl Launcher {
             project_trigger.into_any_element()
         };
 
-        let workspace = self
-            .selected_session()
-            .map(|session| session.workspace.clone())
-            .unwrap_or_default();
-        let workspace_label = match &workspace {
-            SessionWorkspace::Local => SharedString::from(tr!("workspace.local")),
-            SessionWorkspace::NewWorktree { .. } => {
-                SharedString::from(tr!("workspace.new_worktree"))
-            }
-            SessionWorkspace::Worktree { branch, .. } => SharedString::from(branch.clone()),
-        };
-        let workspace_icon = if workspace.is_local() {
-            "icons/laptop.svg"
-        } else {
-            "icons/fork.svg"
-        };
-        let worktree_handle = self.menu_handle("workspace-worktree", cx);
-        let worktree_trigger = MenuChip::new("workspace-worktree")
-            .icon(workspace_icon, theme.text_tertiary)
-            .label(workspace_label)
-            .caret(can_configure_workspace)
-            .disabled(!can_configure_workspace)
-            .selected(can_configure_workspace && worktree_handle.is_open())
-            .max_w(px(180.0));
-        let worktree_selector = if can_configure_workspace {
-            let local_selected = workspace.is_local();
-            let worktree_selected = workspace.is_worktree();
-            let weak = cx.entity().downgrade();
-            dropdown_menu(
-                worktree_trigger,
-                "workspace-worktree-menu",
-                &worktree_handle,
-                MenuAlign::AboveLeft,
-                move |_| {
-                    let local = weak.clone();
-                    let worktree = weak.clone();
-                    vec![
-                        MenuItem::Header(tr!("workspace.work_in").into()),
-                        MenuItem::new(tr!("workspace.local"), move |_, cx| {
-                            let _ = local.update(cx, |this, cx| {
-                                this.select_workspace(SessionWorkspace::Local, cx);
-                            });
-                        })
-                        .icon("icons/laptop.svg")
-                        .selected(local_selected),
-                        MenuItem::new(tr!("workspace.new_worktree"), move |_, cx| {
-                            let _ = worktree.update(cx, |this, cx| {
-                                this.select_workspace(
-                                    SessionWorkspace::NewWorktree { base_branch: None },
-                                    cx,
-                                );
-                            });
-                        })
-                        .icon("icons/fork.svg")
-                        .selected(worktree_selected)
-                        .disabled(projectless_selected),
-                    ]
-                },
-            )
-        } else {
-            worktree_trigger.into_any_element()
-        };
-
         let branch_selector = self.render_branch_selector(cx);
+        let worktree_selector =
+            self.render_worktree_selector(branch_selector.is_some(), can_configure_workspace, cx);
 
         let usage_meter = self.render_usage_meter(cx);
         div()
@@ -4191,7 +4265,7 @@ impl Launcher {
                     .text_size(tokens::font::subhead())
                     .line_height(sp(14.0))
                     .child(project_selector)
-                    .child(worktree_selector)
+                    .children(worktree_selector)
                     .children(branch_selector)
                     .child(div().flex_1())
                     .children(usage_meter),
@@ -4663,8 +4737,65 @@ pub(super) fn visible_picker_models(
 #[cfg(test)]
 mod tests {
     use super::super::{AgentSession, Message, MessageRole, ProviderKind, QueuedMessage};
-    use super::{queued_message_preview, sent_composer_prompts};
+    use super::{GitCommands, queued_message_preview, sent_composer_prompts};
+    use crate::composer_complete::{CommandScope, SlashCommand};
     use uuid::Uuid;
+
+    #[test]
+    fn git_slash_commands_follow_their_own_checkout_requirements() {
+        let mut command = SlashCommand {
+            name: "branch".into(),
+            scope: CommandScope::Launcher,
+            bridged: false,
+            description: String::new(),
+            description_key: None,
+            argument_hint: None,
+            template: None,
+        };
+        let plain = GitCommands::default();
+        let container = GitCommands {
+            diff: true,
+            ..plain
+        };
+        let reviewing_child = GitCommands {
+            commit: true,
+            ..container
+        };
+        let checkout = GitCommands {
+            branch: true,
+            ..reviewing_child
+        };
+        for (name, expected) in [
+            ("branch", [false, false, false, true]),
+            ("commit", [false, false, true, true]),
+            ("diff", [false, true, true, true]),
+            ("files", [true; 4]),
+            ("terminal", [true; 4]),
+        ] {
+            command.name = name.into();
+            command.bridged = name == "diff";
+            command.scope = if command.bridged {
+                CommandScope::Builtin
+            } else {
+                CommandScope::Launcher
+            };
+            assert_eq!(
+                [plain, container, reviewing_child, checkout].map(|git| git.includes(&command)),
+                expected,
+                "{name}"
+            );
+            command.bridged = false;
+            for scope in [
+                CommandScope::Builtin,
+                CommandScope::Project,
+                CommandScope::User,
+                CommandScope::Skill,
+            ] {
+                command.scope = scope;
+                assert!(plain.includes(&command), "{scope:?} {name}");
+            }
+        }
+    }
 
     #[test]
     fn queued_message_preview_flattens_only_the_visible_label() {

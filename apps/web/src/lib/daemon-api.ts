@@ -34,6 +34,7 @@ import type {
   WorkspaceOperation,
   WorkspaceResult,
 } from '@launcher/client'
+import type { QueryClient } from '@tanstack/react-query'
 import { isProjectlessProject, PROJECTLESS_NAME } from './project-presentation'
 
 export type TaskState = Extract<ResponsePayload, { type: 'taskState' }>
@@ -586,6 +587,14 @@ export async function inspectWorkspaceBranches(
   return result.snapshot
 }
 
+export function workspaceBranchQuery(client: LauncherClient, address: string, cwd: string) {
+  return {
+    queryKey: daemonKeys.workspace(address, cwd),
+    queryFn: () => inspectWorkspaceBranches(client, cwd),
+    staleTime: 5_000,
+  }
+}
+
 export async function inspectWorkspaceRepositories(
   client: LauncherClient,
   cwd: string,
@@ -788,8 +797,19 @@ export async function materializeWorktree(
   session: AgentSession,
   project: Project,
   prompt: string,
+  { queryClient, address, projectlessRoot }: {
+    queryClient: QueryClient
+    address: string
+    projectlessRoot?: string | null
+  },
 ): Promise<AgentSession> {
   if (session.workspace?.kind !== 'newWorktree') return session
+  // A draft can move to another project and be sent before its branch probe
+  // finishes. Only a confirmed non-checkout can cancel the worktree plan.
+  if (isProjectlessProject(project, projectlessRoot) ||
+      await queryClient.fetchQuery(workspaceBranchQuery(client, address, project.path)) === null) {
+    return { ...session, workspace: { kind: 'local' } }
+  }
   const response = expectResponse(
     await client.request({
       type: 'workspace',

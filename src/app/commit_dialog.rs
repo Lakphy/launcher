@@ -313,6 +313,21 @@ impl Launcher {
             .map(|operation| operation.lock_root.as_path())
     }
 
+    /// A plain parent folder has no default commit target. A visible review
+    /// can still name the exact child checkout to publish.
+    pub(super) fn can_commit_workspace(&self) -> bool {
+        if self.right_panel_visible
+            && let Some(root) = self.active_review_repository()
+        {
+            return self.selected_workspace_path().is_some_and(|path| {
+                self.repository_card
+                    .review_checkout(path, Some(root))
+                    .is_some()
+            });
+        }
+        self.workspace_has_checkout()
+    }
+
     pub(super) fn open_commit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workspace) = self.selected_workspace_path().map(Path::to_owned) else {
             self.show_warning_toast(tr!("commit.no_task"));
@@ -323,12 +338,7 @@ impl Launcher {
             .right_panel_visible
             .then(|| self.active_review_repository())
             .flatten();
-        if let Some(root) = repository
-            && self
-                .repository_card
-                .review_checkout(&workspace, Some(root))
-                .is_none()
-        {
+        if !self.can_commit_workspace() {
             self.show_warning_toast(tr!("repositories.unavailable"));
             cx.notify();
             return;

@@ -28,7 +28,7 @@ import {
   useProviderProbes,
   useSession,
   useTaskState,
-  useWorkspaceBranches,
+  useWorkspaceGitAccess,
 } from '@/hooks/use-daemon-data'
 import { useCopyFeedback } from '@/hooks/use-copy-feedback'
 import { invalidateGitQueries, useUnsavedFiles } from '@/hooks/use-git-operation'
@@ -532,8 +532,17 @@ export function LauncherApp() {
     return sessionCwd(activeSession, activeProject)
   }, [activeProject, activeSession])
 
-  const branchSnapshot = useWorkspaceBranches(activeCwd ?? undefined, true).data
+  const isChatRoute = router.route.kind === 'chat'
+  const projectless = activeProject && isProjectlessProject(activeProject, projectlessRoot)
+  const git = useWorkspaceGitAccess(
+    isChatRoute && activeCwd && !projectless ? activeCwd : undefined,
+  )
+  const { branches: { data: branchSnapshot }, canReview, outsideCheckout } = git
   const hasUnsavedFiles = useUnsavedFiles(client, branchSnapshot?.repository ?? activeCwd)
+
+  if (effectiveDraftSession?.workspace?.kind === 'newWorktree' && (projectless || outsideCheckout)) {
+    setDraftSession({ ...effectiveDraftSession, workspace: { kind: 'local' } })
+  }
 
   const { attachSession } = runtime
   useEffect(() => {
@@ -564,7 +573,6 @@ export function LauncherApp() {
   const settingsPage: SettingsPageId | null =
     router.route.kind === 'settings' ? router.route.page : null
   const isProviderTwoCard = Boolean(settingsPage && isProviderSettingsPage(settingsPage))
-  const isChatRoute = router.route.kind === 'chat'
 
   const settingsPageTitle = useMemo(() => {
     if (!settingsPage) return null
@@ -722,13 +730,14 @@ export function LauncherApp() {
 
   const handleOpenDiff = useCallback(
     (source: ReviewDiffSource) => {
+      if (!canReview) return
       openRightPanelTab({
         id: `diff-${crypto.randomUUID()}`,
         kind: 'diff',
         source,
       })
     },
-    [openRightPanelTab],
+    [canReview, openRightPanelTab],
   )
 
   const handleOpenBackgroundWork = useCallback(
@@ -1043,7 +1052,7 @@ export function LauncherApp() {
   }, [activeSession, settings, probes.data])
 
   function openCommit(repository?: string, pushOnly = false) {
-    if (!config || !activeCwd) return
+    if (!config || !activeCwd || !canReview || (!repository && !branchSnapshot)) return
     const panel = effectiveSessionId ? rightPanelBySession[effectiveSessionId] : undefined
     const tab = rightPanelOpen ? panel?.tabs.find((item) => item.id === panel.activeTabId) : undefined
     // Never fall back to a broad workspace commit while a checkout is
@@ -1264,7 +1273,7 @@ export function LauncherApp() {
 
           {isChatRoute ? (
             <div {...stylex.props(styles.titlebarRight)}>
-              {activeCwd ? (
+              {canReview ? (
                 <HintTooltip label={t('right_panel.diff')}>
                   <IconButton
                     icon="fileDiff"
@@ -1335,7 +1344,7 @@ export function LauncherApp() {
                       </span>
                     </div>
                   ) : null}
-                  {activeCwd ? (
+                  {branchSnapshot ? (
                     <div style={{ display: 'flex', gap: 6 }}>
                       <Button
                         variant="secondary"
@@ -1526,6 +1535,7 @@ export function LauncherApp() {
                       projects={projects}
                       projectlessRoot={projectlessRoot}
                       cwd={activeCwd}
+                      git={git}
                       settings={settings}
                       probes={probes.data}
                       draftText={activeDraft.text}
@@ -1584,6 +1594,9 @@ export function LauncherApp() {
                       onSelectProject={(projectId) => {
                         if (activeSession.messages.length === 0) {
                           const updated = { ...activeSession, project_id: projectId }
+                          if (projectId !== activeSession.project_id && updated.workspace?.kind === 'newWorktree') {
+                            updated.workspace = { kind: 'newWorktree' }
+                          }
                           if (isBlankDraft) setDraftSession(updated)
                           else void runtime.saveSession(updated)
                         } else {
@@ -1716,6 +1729,7 @@ export function LauncherApp() {
                 width={clampedWidths.rightPanel || rightPanelWidth}
                 cwd={panelCwd}
                 active={visible}
+                canReview={!visible || (canReview && panelCwd === activeCwd)}
                 onPublish={(root, pushOnly) => {
                   if (visible && panelCwd === activeCwd) openCommit(root, pushOnly)
                 }}

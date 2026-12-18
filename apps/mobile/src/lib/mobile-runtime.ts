@@ -1,5 +1,6 @@
 import type {
   AgentSession,
+  BranchSnapshot,
   MessageAttachment,
   Project,
   ProviderKind,
@@ -28,6 +29,24 @@ export interface NewSessionOptions {
   runtimeMode?: RuntimeMode;
   /** Base branch for an isolated worktree; null means the project default. */
   baseBranch?: string | null;
+}
+
+export interface WorktreeSelection {
+  projectId: string;
+  baseBranch: string | null;
+}
+
+/** A missing snapshot is still undecided. Only a confirmed non-repository
+ * (null) or a different project can drop a saved worktree choice. */
+export function newTaskWorkspace(
+  projectId: string | null,
+  worktree: WorktreeSelection | null,
+  snapshot: BranchSnapshot | null | undefined,
+) {
+  if (!worktree || worktree.projectId !== projectId || snapshot === null) {
+    return { isolated: false, baseBranch: null, waiting: false };
+  }
+  return { isolated: true, baseBranch: worktree.baseBranch, waiting: snapshot === undefined };
 }
 
 export function beginTurn(
@@ -247,6 +266,19 @@ export function applySessionOptions(
 
 export function sessionCwd(session: AgentSession, project: Project): string {
   return session.workspace?.kind === 'worktree' ? session.workspace.path : project.path;
+}
+
+export function gitWorkspacePath(
+  project: Project | undefined,
+  projectlessRoot: string | null | undefined,
+  session?: AgentSession,
+): string | null {
+  if (!project || project.name === 'No project' || session?.workspace?.kind === 'newWorktree') return null;
+  const root = projectlessRoot?.replace(/[\\/]+$/, '');
+  if (root && (project.path === root || project.path.startsWith(root + '/') || project.path.startsWith(root + '\\'))) {
+    return null;
+  }
+  return session ? sessionCwd(session, project) : project.path;
 }
 
 export function runtimeEventAlreadyApplied(session: AgentSession, event: SequencedEvent): boolean {

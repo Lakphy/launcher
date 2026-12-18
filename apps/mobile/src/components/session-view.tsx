@@ -45,19 +45,13 @@ import {
   type TranscriptListHandle,
 } from '@/components/transcript-list';
 import { SessionEmpty } from '@/components/transcript-rows';
-import { useProviderModels, useSession, useTaskState } from '@/hooks/use-daemon-data';
+import { useProviderModels, useSession, useTaskState, useWorkspaceBranches } from '@/hooks/use-daemon-data';
 import { useTheme } from '@/hooks/use-theme';
 import { useDaemon } from '@/lib/daemon-context';
-import { sessionBusy } from '@/lib/mobile-runtime';
+import { gitWorkspacePath, sessionBusy } from '@/lib/mobile-runtime';
 import { useRuntime } from '@/lib/runtime-context';
 import { displaySessionTitle } from '@/lib/session-presentation';
-
-const SURFACE_MENU_COMMANDS = [
-  { id: 'terminal', title: 'Terminal', symbol: 'terminal' },
-  { id: 'files', title: 'Files', symbol: 'folder' },
-  { id: 'review', title: 'Review', symbol: 'doc.text.magnifyingglass' },
-  { id: 'quota', title: 'Quota', symbol: 'gauge.with.dots.needle.67percent' },
-] as const;
+import { taskSurfaceCommands } from '@/lib/task-surfaces';
 
 const TASK_MENU_COMMANDS = [
   { id: 'rename', title: 'Rename task', symbol: 'pencil', destructive: false },
@@ -91,6 +85,14 @@ export function SessionView({
   const { openTaskDrawer } = useTaskDrawer();
   const query = useSession(sessionId);
   const session = query.data;
+  const taskState = useTaskState().data;
+  const project = taskState?.projects.find((item) => item.id === session?.project_id);
+  const reviewRoot = session && !query.isPlaceholderData
+    ? gitWorkspacePath(project, taskState?.projectlessRoot, session)
+    : null;
+  const branches = useWorkspaceBranches(reviewRoot);
+  const surfaceCommands = taskSurfaceCommands(branches.data);
+  const canReview = Boolean(branches.data);
   const modelProbe = useProviderModels(session?.provider ?? null);
   const models = modelProbe.data?.models;
   const modelLabel = modelDisplayName(
@@ -228,6 +230,7 @@ export function SessionView({
 
   const handleTaskMenuCommand = useCallback(
     (command: string) => {
+      if (command === 'review' && !canReview) return;
       if (
         command === 'terminal' ||
         command === 'files' ||
@@ -247,11 +250,9 @@ export function SessionView({
         confirmDelete();
       }
     },
-    [confirmDelete, copyLastResponse, openTaskSurface],
+    [canReview, confirmDelete, copyLastResponse, openTaskSurface],
   );
 
-  const taskState = useTaskState().data;
-  const project = taskState?.projects.find((item) => item.id === session?.project_id);
   const subtitleParts = [project?.name, daemon.activeProfile?.name].filter(Boolean);
   const title = session ? displaySessionTitle(session) : 'Task';
   // The bar's subtitle doubles as the quiet link indicator, the way messaging
@@ -268,7 +269,7 @@ export function SessionView({
   );
   const taskMenuActions = useMemo<MenuAction[]>(
     () => [
-      ...SURFACE_MENU_COMMANDS.map((item) => ({
+      ...surfaceCommands.map((item) => ({
         id: item.id,
         title: item.title,
         image: item.symbol,
@@ -288,7 +289,7 @@ export function SessionView({
         ],
       },
     ],
-    [modelIcon, modelLabel, theme.text],
+    [modelIcon, modelLabel, surfaceCommands, theme.text],
   );
 
   // The chrome lives in the native navigation bar, so it stays put while the
@@ -318,7 +319,7 @@ export function SessionView({
               // These are commands, not a single-selection picker.
               multiselectable: true,
               items: [
-                ...SURFACE_MENU_COMMANDS.map((item) => ({
+                ...surfaceCommands.map((item) => ({
                   type: 'action' as const,
                   label: item.title,
                   icon: { type: 'sfSymbol' as const, name: item.symbol },
@@ -392,7 +393,7 @@ export function SessionView({
           ]
         : undefined,
     };
-  }, [handleTaskMenuCommand, hasSession, modelIcon, modelLabel, openTaskDrawer, subtitle, taskMenuActions, title]);
+  }, [handleTaskMenuCommand, hasSession, modelIcon, modelLabel, openTaskDrawer, subtitle, surfaceCommands, taskMenuActions, title]);
 
   return (
     <KeyboardAvoidingView
@@ -447,7 +448,7 @@ export function SessionView({
           }}
           project={project}
           session={session}
-          surface={taskSurface}
+          surface={taskSurface === 'review' && !canReview ? null : taskSurface}
           visible={taskSurfaceOpen}
         />
       )}

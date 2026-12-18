@@ -1,4 +1,16 @@
-import type { ReviewDiffSource } from "@launcher/client";
+import type { BranchSnapshot, ReviewDiffSource } from "@launcher/client";
+
+const SURFACE_MENU_COMMANDS = [
+  { id: "terminal", title: "Terminal", symbol: "terminal" },
+  { id: "files", title: "Files", symbol: "folder" },
+  { id: "review", title: "Review", symbol: "doc.text.magnifyingglass" },
+  { id: "quota", title: "Quota", symbol: "gauge.with.dots.needle.67percent" },
+] as const;
+const LOCAL_SURFACE_MENU_COMMANDS = SURFACE_MENU_COMMANDS.filter((item) => item.id !== "review");
+
+export function taskSurfaceCommands(snapshot: BranchSnapshot | null | undefined) {
+  return snapshot ? SURFACE_MENU_COMMANDS : LOCAL_SURFACE_MENU_COMMANDS;
+}
 
 export interface ReviewPatchFile {
   key: string;

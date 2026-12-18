@@ -370,11 +370,14 @@ pub(super) fn merge_remote_session_catalog(
 fn prepare_submission(
     workspace_client: launcher_client::WorkspaceClient,
     project: Project,
-    workspace: SessionWorkspace,
+    plan: branches::SubmissionWorkspace,
     driver_start: Option<anyhow::Result<DriverStartRequest>>,
     session_id: Uuid,
     prompt: &str,
 ) -> anyhow::Result<PreparedSubmission> {
+    let workspace = plan.resolve(|| {
+        Ok(branches::inspect_checkout(&workspace_client, project.path.clone())?.is_some())
+    })?;
     let workspace = match workspace {
         SessionWorkspace::NewWorktree { base_branch } => {
             if project.is_projectless() {
@@ -2615,7 +2618,6 @@ impl Launcher {
             return;
         };
         let project_id = session.project_id;
-        let workspace = session.workspace.clone();
         let provisional_cwd = self
             .workspace_path_for_session(session)
             .map(Path::to_path_buf)
@@ -2633,6 +2635,7 @@ impl Launcher {
             cx.notify();
             return;
         };
+        let plan = self.workspace_for_submission(session, &project);
         // A fresh worktree task names its branch after the first prompt; when
         // the goal arrives first, the objective is that intent.
         let naming_prompt = self
@@ -2659,7 +2662,7 @@ impl Launcher {
                     prepare_submission(
                         workspace_client,
                         project,
-                        workspace,
+                        plan,
                         Some(driver_start),
                         session_id,
                         &naming_prompt,
@@ -3073,7 +3076,6 @@ impl Launcher {
         let prompt = submission.prompt.clone();
         let human_prompt = submission.human_prompt();
         let project_id = session.project_id;
-        let workspace = session.workspace.clone();
         let driver_start = (!self.runtimes.contains_key(&session_id)).then(|| {
             let provisional_cwd = self
                 .workspace_path_for_session(session)
@@ -3093,6 +3095,7 @@ impl Launcher {
             cx.notify();
             return;
         };
+        let plan = self.workspace_for_submission(session, &project);
         // Publish the prompt immediately, even if a new worktree or provider
         // still needs to start. A worktree failure restores the draft.
         if selected {
@@ -3156,12 +3159,13 @@ impl Launcher {
         cx.notify();
 
         // A running provider in an existing workspace needs no background preparation.
-        if driver_start.is_none() && !matches!(workspace, SessionWorkspace::NewWorktree { .. }) {
+        if driver_start.is_none() && !matches!(plan.workspace, SessionWorkspace::NewWorktree { .. })
+        {
             self.finish_submission_preparation(
                 session_id,
                 submission,
                 Ok(PreparedSubmission {
-                    workspace,
+                    workspace: plan.workspace,
                     driver: None,
                 }),
                 cx,
@@ -3176,7 +3180,7 @@ impl Launcher {
                     prepare_submission(
                         workspace_client,
                         project,
-                        workspace,
+                        plan,
                         driver_start,
                         session_id,
                         &human_prompt,
@@ -3225,6 +3229,7 @@ impl Launcher {
                     session.status = SessionStatus::Idle;
                 }
                 if selected {
+                    self.reconcile_planned_worktree();
                     if self
                         .transcript_anchor
                         .get()

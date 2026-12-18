@@ -792,7 +792,7 @@ impl Launcher {
         let change_counts = snapshot
             .map(|snapshot| (snapshot.additions, snapshot.deletions))
             .filter(|(additions, deletions)| *additions > 0 || *deletions > 0);
-        let environment = Some(EnvironmentSummary {
+        let environment = self.workspace_has_checkout().then(|| EnvironmentSummary {
             commit_status: self.commit_operation_status_label(),
             commit_focus: self.transcript_control_focus("environment-summary-commit", cx),
             compare_focus: self.transcript_control_focus("environment-summary-compare", cx),
@@ -899,6 +899,7 @@ impl Launcher {
         let open_in = self.render_open_in_control(workspace_path, cx);
         let entries = Rc::new(entries);
         let weak = cx.entity().downgrade();
+        let show_info = environment.is_some() || identifiers.is_some() || !entries.is_empty();
         let info = popover(
             trigger,
             &handle,
@@ -925,7 +926,7 @@ impl Launcher {
             .gap(px(8.0))
             .children(git_status)
             .children(open_in)
-            .child(info)
+            .when(show_info, |el| el.child(info))
             .into_any_element()
     }
 

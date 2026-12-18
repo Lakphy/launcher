@@ -13,7 +13,115 @@ pub(super) struct BranchPickerTarget {
     planned: bool,
 }
 
+/// Non-recursive, on the daemon host. Call only from a background executor.
+pub(super) fn inspect_checkout(
+    client: &launcher_client::WorkspaceClient,
+    cwd: PathBuf,
+) -> anyhow::Result<Option<BranchSnapshot>> {
+    match client.request(launcher_client::WorkspaceOperation::InspectBranches {
+        cwd,
+        recursive: None,
+    })? {
+        launcher_client::WorkspaceResult::Branches { snapshot } => Ok(snapshot),
+        _ => anyhow::bail!("the daemon returned an invalid branch response"),
+    }
+}
+
+/// A restored draft may be submitted before its first checkout inspection
+/// arrives. Only such plans need an extra check on the background executor.
+pub(super) struct SubmissionWorkspace {
+    pub(super) workspace: SessionWorkspace,
+    verify_checkout: bool,
+}
+
+impl SubmissionWorkspace {
+    fn new(
+        workspace: &SessionWorkspace,
+        projectless: bool,
+        inspection: Option<&Result<Option<BranchSnapshot>, String>>,
+    ) -> Self {
+        let planned = matches!(workspace, SessionWorkspace::NewWorktree { .. });
+        let unavailable = planned && (projectless || matches!(inspection, Some(Ok(None))));
+        Self {
+            workspace: if unavailable {
+                SessionWorkspace::Local
+            } else {
+                workspace.clone()
+            },
+            verify_checkout: planned && !unavailable && !matches!(inspection, Some(Ok(Some(_)))),
+        }
+    }
+
+    pub(super) fn resolve(
+        self,
+        inspect: impl FnOnce() -> anyhow::Result<bool>,
+    ) -> anyhow::Result<SessionWorkspace> {
+        // A transport error must never redirect an isolated task into the
+        // user's ordinary checkout.
+        if self.verify_checkout && !inspect()? {
+            return Ok(SessionWorkspace::Local);
+        }
+        Ok(self.workspace)
+    }
+}
+
 impl Launcher {
+    /// Only the branch picker populates this snapshot, and it skips
+    /// projectless tasks. Nested repositories do not qualify here.
+    pub(super) fn workspace_has_checkout(&self) -> bool {
+        self.visible_branch_snapshot
+            .as_ref()
+            .is_some_and(|(path, _)| self.selected_workspace_path() == Some(path.as_path()))
+    }
+
+    pub(super) fn workspace_for_submission(
+        &self,
+        session: &AgentSession,
+        project: &Project,
+    ) -> SubmissionWorkspace {
+        let planned = matches!(session.workspace, SessionWorkspace::NewWorktree { .. });
+        let cached = planned
+            .then(|| self.branch_snapshots.peek(&project.path))
+            .flatten();
+        SubmissionWorkspace::new(
+            &session.workspace,
+            planned && project.is_projectless(),
+            cached.as_deref(),
+        )
+    }
+
+    /// Discard a stale plan on the selected draft, never a materialized
+    /// worktree or the workspace owned by an in-flight submission.
+    pub(super) fn reconcile_planned_worktree(&mut self) -> bool {
+        let Some(session) = self.selected_session() else {
+            return false;
+        };
+        if !matches!(session.workspace, SessionWorkspace::NewWorktree { .. })
+            || session.is_busy()
+            || self.promptless_runtime_starts.contains(&session.id)
+        {
+            return false;
+        }
+        let Some(project) = self
+            .selected_project()
+            .filter(|p| p.id == session.project_id)
+        else {
+            return false;
+        };
+        if !self
+            .workspace_for_submission(session, project)
+            .workspace
+            .is_local()
+        {
+            return false;
+        }
+        let Some(session) = self.selected_session_mut() else {
+            return false;
+        };
+        session.workspace = SessionWorkspace::Local;
+        true
+    }
+
     pub(super) fn current_branch_picker_target(&self) -> Option<BranchPickerTarget> {
         let session = self.selected_session()?;
         let workspace = self.workspace_path_for_session(session)?;
@@ -99,21 +207,8 @@ impl Launcher {
                             async move {
                                 let workspace =
                                     launcher_client::WorkspaceClient::new(daemon.client());
-                                match workspace.request(
-                                    launcher_client::WorkspaceOperation::InspectBranches {
-                                        cwd: fetch_path,
-                                        recursive: None,
-                                    },
-                                ) {
-                                    Ok(launcher_client::WorkspaceResult::Branches { snapshot }) => {
-                                        Ok(snapshot)
-                                    }
-                                    Ok(_) => {
-                                        Err("the daemon returned an invalid branch response"
-                                            .to_owned())
-                                    }
-                                    Err(error) => Err(error.to_string()),
-                                }
+                                inspect_checkout(&workspace, fetch_path)
+                                    .map_err(|error| error.to_string())
                             }
                         })
                         .await;
@@ -153,7 +248,12 @@ impl Launcher {
                                         launcher.save();
                                     }
                                 }
-                                Ok(None) => launcher.visible_branch_snapshot = None,
+                                Ok(None) => {
+                                    launcher.visible_branch_snapshot = None;
+                                    if launcher.reconcile_planned_worktree() {
+                                        launcher.save();
+                                    }
+                                }
                                 Err(_) => {}
                             }
                             cx.notify();
@@ -489,5 +589,61 @@ impl Launcher {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restored_plan_checks_the_checkout_before_its_first_send() {
+        let plan = SessionWorkspace::NewWorktree {
+            base_branch: Some("stable".into()),
+        };
+        for cached in [None, Some(&Err("offline".to_owned()))] {
+            let pending = || SubmissionWorkspace::new(&plan, false, cached);
+            assert_eq!(pending().workspace, plan);
+            assert_eq!(pending().resolve(|| Ok(true)).unwrap(), plan);
+            assert_eq!(
+                pending().resolve(|| Ok(false)).unwrap(),
+                SessionWorkspace::Local
+            );
+            assert!(pending().resolve(|| anyhow::bail!("timeout")).is_err());
+        }
+    }
+
+    #[test]
+    fn known_checkouts_and_regular_tasks_need_no_extra_inspection() {
+        let plan = SessionWorkspace::NewWorktree { base_branch: None };
+        let existing = SessionWorkspace::Worktree {
+            path: "/trees/task".into(),
+            branch: "task".into(),
+        };
+        let snapshot = BranchSnapshot {
+            repository: "/project".into(),
+            current: Some("main".into()),
+            detached_head: None,
+            default_branch: Some("main".into()),
+            branches: Vec::new(),
+            additions: 0,
+            deletions: 0,
+        };
+        let no_probe = || panic!("unnecessary checkout inspection");
+        let known = SubmissionWorkspace::new(&plan, false, Some(&Ok(Some(snapshot))));
+        assert_eq!(known.resolve(no_probe).unwrap(), plan);
+        for (projectless, inspection) in [(true, None), (false, Some(&Ok(None)))] {
+            let unavailable = SubmissionWorkspace::new(&plan, projectless, inspection);
+            assert_eq!(
+                unavailable.resolve(no_probe).unwrap(),
+                SessionWorkspace::Local
+            );
+        }
+        for workspace in [&SessionWorkspace::Local, &existing] {
+            for inspection in [None, Some(&Ok(None))] {
+                let regular = SubmissionWorkspace::new(workspace, false, inspection);
+                assert_eq!(&regular.resolve(no_probe).unwrap(), workspace);
+            }
+        }
     }
 }

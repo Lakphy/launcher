@@ -27,7 +27,7 @@ use crate::composer_complete::{
 };
 use crate::ui::menu::{ConfirmEntry, DismissMenu, SelectNextEntry, SelectPreviousEntry};
 
-use super::composer::next_picker_highlight;
+use super::composer::{GitCommands, next_picker_highlight};
 use super::*;
 
 /// Key context the composer card declares while the popup is open.
@@ -72,6 +72,8 @@ struct ResultsMemo {
     /// Monotonic generation of the source index the rows were filtered from,
     /// avoiding `Rc::as_ptr` allocator-reuse ABA.
     generation: u64,
+    // Repository discovery can finish independently of the command index.
+    git: GitCommands,
     rows: Rc<Vec<AutocompleteRow>>,
 }
 
@@ -409,9 +411,9 @@ impl Launcher {
     /// The filtered rows for `trigger`, shared by the popup body, the keyboard
     /// cursor and `enter` so an index always means the same row everywhere.
     fn autocomplete_rows(&self, trigger: &Trigger) -> Rc<Vec<AutocompleteRow>> {
-        let generation = match trigger.kind {
-            TriggerKind::Command => self.slash_command_index_generation,
-            TriggerKind::File => self.mention_file_index_generation,
+        let (generation, git) = match trigger.kind {
+            TriggerKind::Command => (self.slash_command_index_generation, self.git_commands()),
+            TriggerKind::File => (self.mention_file_index_generation, GitCommands::default()),
         };
         {
             let memo = self.composer_autocomplete.results.borrow();
@@ -419,6 +421,7 @@ impl Launcher {
                 memo.kind == trigger.kind
                     && memo.query == trigger.query
                     && memo.generation == generation
+                    && memo.git == git
             }) {
                 return memo.rows.clone();
             }
@@ -431,6 +434,7 @@ impl Launcher {
                 &mut matcher,
             )
             .into_iter()
+            .filter(|scored| git.includes(&scored.item))
             .map(AutocompleteRow::Command)
             .collect::<Vec<_>>(),
             TriggerKind::File => composer_complete::filter_files(
@@ -447,6 +451,7 @@ impl Launcher {
             kind: trigger.kind,
             query: trigger.query.clone(),
             generation,
+            git,
             rows: rows.clone(),
         });
         rows

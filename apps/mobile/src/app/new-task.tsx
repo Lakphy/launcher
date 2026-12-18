@@ -1,4 +1,3 @@
-import { useQuery } from '@tanstack/react-query';
 import type { ProviderKind, RuntimeMode } from '@launcher/client';
 import {
   rememberedModelTraits,
@@ -40,11 +39,10 @@ import {
 } from '@/components/session-option-sheets';
 import { Sheet, SheetRow } from '@/components/sheet';
 import { Radius, Spacing } from '@/constants/theme';
-import { useAllProviderModels, useProviderCatalog, useTaskState } from '@/hooks/use-daemon-data';
+import { useAllProviderModels, useProviderCatalog, useTaskState, useWorkspaceBranches } from '@/hooks/use-daemon-data';
 import { useComposerPicker } from '@/hooks/use-composer-picker';
 import { useSyncedComposerDraft } from '@/hooks/use-synced-composer-draft';
 import { useTheme } from '@/hooks/use-theme';
-import { daemonKeys, inspectBranches } from '@/lib/daemon-api';
 import { composerProviderPrompt } from '@/lib/composer-completion';
 import { NewTaskDrafts, type NewTaskDraft } from '@/lib/composer-draft-sync';
 import {
@@ -54,6 +52,7 @@ import {
   saveNewTaskExtras,
 } from '@/lib/composer-preferences-store';
 import { useDaemon } from '@/lib/daemon-context';
+import { gitWorkspacePath, newTaskWorkspace, type WorktreeSelection } from '@/lib/mobile-runtime';
 import {
   modelHasConfigurableTraits,
   type ModelTraitSelection,
@@ -91,8 +90,8 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
   const [serviceTier, setServiceTier] = useState<string | null>(null);
   const [contextWindow, setContextWindow] = useState<string | null>(null);
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>('fullAccess');
-  const [isolated, setIsolated] = useState(false);
-  const [baseBranch, setBaseBranch] = useState<string | null>(null);
+  const [worktree, setWorktree] = useState<WorktreeSelection | null>(null);
+  const [restoredAddress, setRestoredAddress] = useState<string | null>(null);
   const [prompt, setPromptText] = useState(draft.text);
   function setPrompt(value: string) {
     draft.text = value;
@@ -109,16 +108,20 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
   const modelCatalog = useAllProviderModels(installedProviders);
   const projects = taskState.data?.projects ?? [];
   const selectedProject = projects.find((item) => item.id === projectId);
-  const projectless = selectedProject?.name === 'No project';
-  const branches = useQuery({
-    queryKey: daemonKeys.branches(
-      daemon.activeProfile?.id ?? 'disconnected',
-      selectedProject?.path ?? 'missing',
-    ),
-    queryFn: () => inspectBranches(daemon.client!, selectedProject!.path),
-    enabled: daemon.phase === 'connected' && Boolean(daemon.client && selectedProject) && isolated,
-    staleTime: 30_000,
-  });
+  const preferencesReady = restoredAddress === daemon.activeProfile?.address;
+  const gitRoot = preferencesReady
+    ? gitWorkspacePath(selectedProject, taskState.data?.projectlessRoot)
+    : null;
+  const branches = useWorkspaceBranches(gitRoot);
+  // A stale cached null must not discard isolation while its refresh is in flight.
+  const snapshot = branches.isFetching || branches.isError ? undefined : branches.data;
+  const { isolated, baseBranch, waiting } = newTaskWorkspace(
+    projectId,
+    worktree,
+    gitRoot ? snapshot : null,
+  );
+  const showWorkspace = Boolean(snapshot) || isolated;
+  const workspaceReady = preferencesReady && !waiting;
 
   useEffect(() => {
     if (!taskState.data) return;
@@ -132,10 +135,8 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
   }, [draft, selectedProject]);
 
   useEffect(() => {
-    if (projectless && isolated) setIsolated(false);
-  }, [isolated, projectless]);
-
-  useEffect(() => setBaseBranch(null), [projectId]);
+    if (selectedProject && worktree && !isolated) setWorktree(null);
+  }, [selectedProject, worktree, isolated]);
 
   useEffect(() => {
     if (provider && installedProviders.includes(provider)) return;
@@ -151,7 +152,6 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
 
   // Restore the last-used composition (provider/model traits via the shared
   // composer preferences, plus mobile extras) once per daemon.
-  const [restoredAddress, setRestoredAddress] = useState<string | null>(null);
   const restoredFor = useRef<string | null>(null);
   const preferencesRef = useRef<ComposerPreferences | null>(null);
   useEffect(() => {
@@ -165,8 +165,11 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
         loadComposerPreferences(address),
         loadNewTaskExtras(address),
       ]);
+      if (restoredFor.current !== address) return;
       setRuntimeMode(extras.runtimeMode);
-      setIsolated(extras.isolated);
+      setWorktree(extras.isolated && extras.projectId
+        ? { projectId: extras.projectId, baseBranch: null }
+        : null);
       if (extras.projectId && !draft.text && !draft.tracker.dirty) setProjectId(extras.projectId);
       setProvider(prefs.lastProvider);
       setModel(prefs.lastModel);
@@ -175,7 +178,10 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
       setContextWindow(prefs.lastContextWindow);
       preferencesRef.current = prefs;
       setRestoredAddress(address);
-    })();
+    })().catch(() => {
+      // Unavailable device storage must not prevent starting a local task.
+      if (restoredFor.current === address) setRestoredAddress(address);
+    });
   }, [daemon.activeProfile?.address]);
 
   // Unlike the web SPA, this screen unmounts between visits, so every choice
@@ -206,11 +212,14 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
         preferencesRef.current = next;
         return saveComposerPreferences(address, next);
       }).catch(() => {});
-      void saveNewTaskExtras(address, {
-        runtimeMode,
-        isolated,
-        projectId,
-      }).catch(() => {});
+      // Do not overwrite a restored workspace while the project list is loading.
+      if (selectedProject) {
+        void saveNewTaskExtras(address, {
+          runtimeMode,
+          isolated,
+          projectId: selectedProject.id,
+        }).catch(() => {});
+      }
     }, 300);
     return () => clearTimeout(timer);
   }, [
@@ -218,11 +227,11 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
     daemon.activeProfile?.address,
     isolated,
     model,
-    projectId,
     provider,
     reasoningEffort,
     restoredAddress,
     runtimeMode,
+    selectedProject,
     serviceTier,
   ]);
 
@@ -290,7 +299,7 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
 
   async function start() {
     const value = prompt.trim();
-    if (!selectedProject || !provider || !value || submitting) return;
+    if (!selectedProject || !provider || !value || !workspaceReady || submitting) return;
     setSubmitting(true);
     setError(null);
     try {
@@ -302,7 +311,7 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
       const session = await runtime.createTask(
         selectedProject.id,
         provider,
-        isolated && !projectless,
+        isolated,
         value,
         {
           model,
@@ -335,7 +344,7 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
         }).catch(() => {});
         void saveNewTaskExtras(address, {
           runtimeMode,
-          isolated: isolated && !projectless,
+          isolated,
           projectId: selectedProject.id,
         }).catch(() => {});
       }
@@ -364,7 +373,8 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
     onServiceTier: setServiceTier,
     onGoal: async (operation) => {
       if (!selectedProject || !provider) throw new Error('Choose a project and model first');
-      const session = await runtime.createTask(selectedProject.id, provider, isolated && !projectless, '', {
+      if (!workspaceReady) throw new Error('Wait for workspace detection or choose Work locally');
+      const session = await runtime.createTask(selectedProject.id, provider, isolated, '', {
         model, reasoningEffort, serviceTier, contextWindow, runtimeMode, baseBranch,
       });
       await runtime.sendGoalOperation(session, operation);
@@ -379,10 +389,10 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
     ? catalog.isPending ? 'Checking agents…' : 'No agents installed'
     : activeModel?.name ?? model ?? providerLabel(provider);
   const branchLabel = baseBranch
-    ?? branches.data?.default_branch
-    ?? branches.data?.current
+    ?? snapshot?.default_branch
+    ?? snapshot?.current
     ?? 'Default branch';
-  const startDisabled = !selectedProject || !provider || !prompt.trim() || submitting;
+  const startDisabled = !selectedProject || !provider || !prompt.trim() || !workspaceReady || submitting;
 
   return (
     <KeyboardAvoidingView
@@ -409,7 +419,7 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
           icon={{ ios: 'folder', android: 'folder', web: 'folder' }}
           label="Project"
           disabled={submitting}
-          loading={taskState.isPending}
+          loading={taskState.isPending || !preferencesReady}
           value={selectedProject?.name ?? 'Choose a project'}
           onPress={() => setOpenSheet('project')}
         />
@@ -420,17 +430,22 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
           value={modelLabel}
           onPress={() => setOpenSheet('model')}
         />
-        <SelectorRow
-          icon={{ ios: 'laptopcomputer', android: 'laptop_mac', web: 'laptop_mac' }}
-          label="Workspace"
-          value={isolated ? 'Isolated worktree' : 'Work locally'}
-          onPress={() => setOpenSheet('workspace')}
-        />
-        {isolated && (
+        {showWorkspace && (
+          <SelectorRow
+            icon={{ ios: 'laptopcomputer', android: 'laptop_mac', web: 'laptop_mac' }}
+            label="Workspace"
+            disabled={submitting}
+            value={waiting
+              ? branches.isError ? 'Worktree unavailable' : 'Checking worktree…'
+              : isolated ? 'Isolated worktree' : 'Work locally'}
+            onPress={() => setOpenSheet('workspace')}
+          />
+        )}
+        {isolated && snapshot && (
           <SelectorRow
             icon={{ ios: 'arrow.triangle.branch', android: 'account_tree', web: 'account_tree' }}
             label="Base branch"
-            loading={branches.isPending && branches.fetchStatus !== 'idle'}
+            disabled={submitting}
             value={branchLabel}
             onPress={() => setOpenSheet('branch')}
           />
@@ -535,46 +550,42 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
         />
       )}
 
-      <Sheet onDismiss={() => setOpenSheet(null)} title="Workspace" visible={openSheet === 'workspace'}>
+      <Sheet onDismiss={() => setOpenSheet(null)} title="Workspace" visible={showWorkspace && openSheet === 'workspace'}>
         <SheetRow
           description="Run in the project checkout"
           label="Work locally"
-          onPress={pick(() => setIsolated(false))}
+          onPress={pick(() => setWorktree(null))}
           selected={!isolated}
         />
         <SheetRow
           description="A separate branch and folder that never touches the checkout"
-          disabled={projectless}
+          disabled={!snapshot}
           label="Isolated worktree"
-          onPress={pick(() => setIsolated(true))}
+          onPress={pick(() => {
+            if (selectedProject && snapshot) setWorktree({ projectId: selectedProject.id, baseBranch });
+          })}
           selected={isolated}
         />
+        {waiting && branches.isError && (
+          <SheetRow
+            label="Retry worktree check"
+            onPress={pick(() => void branches.refetch())}
+          />
+        )}
       </Sheet>
 
-      <Sheet onDismiss={() => setOpenSheet(null)} title="Base branch" visible={openSheet === 'branch'}>
-        {branches.isPending ? (
-          <View style={styles.sheetLoading}>
-            <ActivityIndicator color={theme.textTertiary} />
-          </View>
-        ) : branches.error ? (
-          <Text style={[styles.sheetNote, { color: theme.danger }]}>
-            {branches.error instanceof Error ? branches.error.message : String(branches.error)}
-          </Text>
-        ) : !branches.data ? (
-          <Text style={[styles.sheetNote, { color: theme.textTertiary }]}>
-            This project isn’t a Git repository.
-          </Text>
-        ) : (
-          branches.data.branches.map((branch) => (
-            <SheetRow
-              description={branch.name === branches.data?.current ? 'Current branch' : undefined}
-              key={branch.name}
-              label={branch.name}
-              onPress={pick(() => setBaseBranch(branch.name))}
-              selected={branch.name === (baseBranch ?? branches.data?.default_branch ?? branches.data?.current)}
-            />
-          ))
-        )}
+      <Sheet onDismiss={() => setOpenSheet(null)} title="Base branch" visible={isolated && !waiting && openSheet === 'branch'}>
+        {openSheet === 'branch' && snapshot?.branches.map((branch) => (
+          <SheetRow
+            description={branch.name === snapshot.current ? 'Current branch' : undefined}
+            key={branch.name}
+            label={branch.name}
+            onPress={pick(() => {
+              if (selectedProject && isolated) setWorktree({ projectId: selectedProject.id, baseBranch: branch.name });
+            })}
+            selected={branch.name === (baseBranch ?? snapshot.default_branch ?? snapshot.current)}
+          />
+        ))}
       </Sheet>
 
       <RemoteProjectPicker
@@ -647,7 +658,6 @@ const styles = StyleSheet.create({
   composerShell: { paddingHorizontal: 12 },
   error: { borderRadius: Radius.medium, marginBottom: 8, padding: 11 },
   errorText: { fontSize: 12.5, fontWeight: '600', lineHeight: 17 },
-  sheetLoading: { alignItems: 'center', paddingVertical: 14 },
   sheetSection: {
     fontSize: 11,
     fontWeight: '700',
@@ -656,5 +666,4 @@ const styles = StyleSheet.create({
     marginHorizontal: 12,
     marginTop: 12,
   },
-  sheetNote: { fontSize: 13, lineHeight: 18, paddingHorizontal: 12, paddingVertical: 10 },
 });

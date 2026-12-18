@@ -1,9 +1,10 @@
 import type { SequencedEvent } from '@launcher/client'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, defaultScheduler, notifyManager } from '@tanstack/react-query'
 import { toast } from '@ui-sdk/react/toast'
 import { act, createRef, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, test, vi } from 'vitest'
+import { useWorkspaceGitAccess } from '@/hooks/use-daemon-data'
 import { createSession, daemonKeys } from '@/lib/daemon-api'
 import { mergeDeferredDraft, type DraftInput } from '@/lib/composer-drafts'
 import { RuntimeProvider, useRuntime } from '@/lib/runtime-context'
@@ -31,7 +32,10 @@ vi.mock('./image-preview', () => ({ ImagePreview: () => null }))
 vi.mock('./goal-dialog', () => ({ GoalDialog: () => null }))
 vi.mock('./model-picker', () => ({ ModelPicker: () => null }))
 vi.mock('./primitives', () => ({
-  ActionMenu: () => null,
+  ActionMenu: ({ sections }: { sections: { items: { id: string; onSelect: () => void }[] }[] }) => {
+    const local = sections.flatMap(({ items }) => items).find((item) => item.id === 'local')
+    return local ? <button data-worktree-menu="" onClick={local.onSelect} /> : null
+  },
   IconButton: () => null,
   Button: () => null,
   Skeleton: () => null,
@@ -66,17 +70,25 @@ afterEach(() => {
 
 // Exercise the real command resolution, checkout RPC, cache and Git lock.
 async function submitGitCommand(
-  overrides: Partial<ComposerProps> = {},
+  overrides: Partial<Omit<ComposerProps, 'git'>> = {},
   acceptSuggestion = false,
   staleCatalog = false,
-  branches: typeof snapshot | null = snapshot,
+  branches: typeof snapshot | null | 'pending' | 'error' = snapshot,
+  nested: string[] = [],
 ) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const host = document.createElement('div')
   const root = createRoot(host)
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   cache.setQueryData(daemonKeys.settings('host'), {})
-  cache.setQueryData(daemonKeys.workspace('host', cwd), branches)
+  if (branches === 'pending') client.request.mockReturnValueOnce(new Promise(() => {}))
+  else if (branches === 'error') client.request.mockRejectedValueOnce(new Error('offline'))
+  else cache.setQueryData(daemonKeys.workspace('host', cwd), branches)
+  if (!branches) {
+    cache.setQueryData(daemonKeys.workspaceRepositories('host', cwd), {
+      type: 'repositories', entries: nested.map((path) => ({ root: path, status: null })), incomplete: false,
+    })
+  }
   cache.setQueryData(daemonKeys.slashCommands('host', 'codex', cwd, null), [
     { name: 'branch', scope: 'Launcher', template: null, description: 'Branches' },
     { name: 'commit', scope: 'Launcher', template: null, description: 'Commit' },
@@ -113,10 +125,14 @@ async function submitGitCommand(
     onRespondUserInput: vi.fn(),
     onOpenResumePicker: vi.fn(),
     ...overrides,
-  } satisfies ComposerProps
+  } satisfies Omit<ComposerProps, 'git'>
+  function WorkspaceComposer() {
+    const git = useWorkspaceGitAccess(cwd)
+    return <Composer {...props} git={git} />
+  }
   await act(async () => root.render(
     <QueryClientProvider client={cache}>
-      <Composer {...props} />
+      <WorkspaceComposer />
     </QueryClientProvider>,
   ))
   if (acceptSuggestion) {
@@ -147,7 +163,94 @@ test('a non-Git project accepts a prompt without a warning', async ({ onTestFini
   const { props, host, cleanup } = await submitGitCommand({ draftText: 'fix file' }, false, false, null)
   onTestFinished(cleanup)
   expect(host.querySelector('[role="status"]')).toBeNull()
+  expect(host.querySelector('[data-worktree-menu]')).toBeNull()
   expect(props.onSubmit).toHaveBeenCalledExactlyOnceWith('fix file', [], undefined)
+  expect(client.request).not.toHaveBeenCalled()
+})
+
+test('project changes probe children only for non-checkouts and keep empty scans quiet', async ({ onTestFinished }) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  notifyManager.setScheduler(queueMicrotask)
+  const root = createRoot(document.createElement('div'))
+  const cache = new QueryClient()
+  onTestFinished(() => {
+    act(() => root.unmount())
+    cache.clear()
+    notifyManager.setScheduler(defaultScheduler)
+  })
+  client.request.mockImplementation(async ({ operation }) => ({
+    type: 'workspace',
+    result: operation.recursive
+      ? {
+          type: 'repositories',
+          entries: operation.cwd === '/parent' ? [{ root: '/parent/child', status: null }] : [],
+          incomplete: true,
+        }
+      : { type: 'branches', snapshot: operation.cwd === cwd ? snapshot : null },
+  }))
+  let git!: ReturnType<typeof useWorkspaceGitAccess>
+  function Probe({ path }: { path?: string }) {
+    git = useWorkspaceGitAccess(path)
+    return null
+  }
+  const select = (path?: string) => act(async () => root.render(
+    <QueryClientProvider client={cache}><Probe path={path} /></QueryClientProvider>,
+  ))
+  await select(cwd)
+  expect(git.canReview).toBe(true)
+  expect(git.outsideCheckout).toBe(false)
+  await select('/parent')
+  expect(git.canReview).toBe(true)
+  expect(git.outsideCheckout).toBe(true)
+  await select('/plain')
+  expect(git.canReview).toBe(false)
+  expect(git.outsideCheckout).toBe(true)
+  await select()
+  expect(git.canReview).toBe(false)
+  expect(git.outsideCheckout).toBe(false)
+  await select('/parent')
+  expect(git.canReview).toBe(true)
+  expect(client.request.mock.calls.map(([command]) => command.operation)).toEqual([
+    { type: 'inspectBranches', cwd },
+    { type: 'inspectBranches', cwd: '/parent' },
+    { type: 'inspectBranches', cwd: '/parent', recursive: true },
+    { type: 'inspectBranches', cwd: '/plain' },
+    { type: 'inspectBranches', cwd: '/plain', recursive: true },
+  ])
+  expect(toast).not.toHaveBeenCalled()
+  expect(toast.error).not.toHaveBeenCalled()
+})
+
+for (const name of ['branch', 'commit', 'diff']) {
+  test(`a plain folder hides local /${name} and does not forward it`, async ({ onTestFinished }) => {
+    const { props, host, cleanup } = await submitGitCommand({ draftText: `/${name}` }, true, false, null)
+    onTestFinished(cleanup)
+    expect(host.querySelector('[role="option"]')).toBeNull()
+    expect(props.onSubmit).not.toHaveBeenCalled()
+    expect(props.onLocalSlashCommand).not.toHaveBeenCalled()
+    expect(props.onDraftChange).not.toHaveBeenCalled()
+  })
+}
+
+for (const state of ['pending', 'error'] as const) {
+  test(`a ${state} probe leaves the worktree plan intact until explicitly cancelled`, async ({ onTestFinished }) => {
+    const { props, host, cleanup } = await submitGitCommand({
+      session: createSession('project', 'codex', true),
+    }, false, false, state)
+    onTestFinished(cleanup)
+    expect(props.onUpdateSession).not.toHaveBeenCalled()
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-worktree-menu]')!.click())
+    expect(props.onUpdateSession).toHaveBeenCalledExactlyOnceWith({ workspace: { kind: 'local' } })
+  })
+}
+
+test('a folder with nested repositories offers review without a worktree picker', async ({ onTestFinished }) => {
+  const { props, host, cleanup } = await submitGitCommand(
+    { draftText: '/di' }, true, false, null, [cwd + '/nested'],
+  )
+  onTestFinished(cleanup)
+  expect(host.querySelector('[data-worktree-menu]')).toBeNull()
+  expect(props.onLocalSlashCommand).toHaveBeenCalledExactlyOnceWith('diff', '')
   expect(client.request).not.toHaveBeenCalled()
 })
 
@@ -276,6 +379,7 @@ test('a planned worktree only records its base branch', async ({ onTestFinished 
     hasUnsavedFiles: true,
   }, true)
   onTestFinished(cleanup)
+  expect(host.querySelector('[data-worktree-menu]')).not.toBeNull()
   expect(Array.from(host.querySelectorAll('[data-chip]'), (el) => el.textContent)).toContain('topic')
   await act(async () => button('occupied')!.click())
   expect(props.onUpdateSession).toHaveBeenCalledWith({ workspace: { kind: 'newWorktree', baseBranch: 'occupied' } })
@@ -330,10 +434,10 @@ test('a failed checkout refreshes Git state and permits retry without exposing G
   expect(vi.mocked(toast.error).mock.calls[0]![0]).not.toContain('sensitive remote details')
 })
 
-test('a provider-owned /branch bypasses the local picker', async ({ onTestFinished }) => {
+test('a provider-owned /branch remains available outside a checkout', async ({ onTestFinished }) => {
   const session = createSession('project', 'codex', false)
   session.available_commands = [{ name: 'branch', description: 'Provider action' }]
-  const { props, button, cleanup } = await submitGitCommand({ session })
+  const { props, button, cleanup } = await submitGitCommand({ session }, false, false, null)
   onTestFinished(cleanup)
   expect(button('topic')).toBeUndefined()
   expect(props.onSubmit).toHaveBeenCalledWith('/branch', [], undefined)

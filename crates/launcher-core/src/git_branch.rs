@@ -38,6 +38,11 @@ pub(crate) fn inspect_until(
     let (status, stdout) =
         repo_status::output(git(cwd).args(["rev-parse", "--show-toplevel"]), deadline)?;
     if !status.success() {
+        // A client can clear a saved worktree plan on Ok(None). Do not
+        // redirect an isolated task into a checkout Git refused to read.
+        if let Some(root) = crate::repo_discovery::enclosing_checkout(cwd) {
+            anyhow::bail!("could not inspect the Git repository at {}", root.display());
+        }
         return Ok(None);
     }
     let repository = PathBuf::from(String::from_utf8_lossy(&stdout).trim().to_owned());
@@ -375,6 +380,19 @@ mod tests {
         );
         run_git(&root, &["branch", "feature"]);
         root
+    }
+
+    #[test]
+    fn a_plain_folder_and_a_failed_checkout_inspection_are_distinct() {
+        let root = std::env::temp_dir().join(format!("launcher-branch-test-{}", Uuid::new_v4()));
+        let child = root.join("src");
+        fs::create_dir_all(&child).unwrap();
+        assert!(inspect(&child).unwrap().is_none());
+        run_git(&root, &["init", "-b", "main"]);
+        assert!(inspect(&child).unwrap().is_some());
+        fs::write(root.join(".git/config"), "[bad config").unwrap();
+        assert!(inspect(&child).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

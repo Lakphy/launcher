@@ -1,8 +1,19 @@
 import { describe, expect, test } from "bun:test";
 
-import { parseNumstat, splitReviewPatch } from "./task-surfaces";
+import { parseNumstat, splitReviewPatch, taskSurfaceCommands } from "./task-surfaces";
 
 describe("task surface presentation", () => {
+  test("only offers Review for a confirmed repository and keeps other tools available", () => {
+    for (const snapshot of [undefined, null]) {
+      expect(taskSurfaceCommands(snapshot).map((item) => item.id)).toEqual(["terminal", "files", "quota"]);
+    }
+    const commands = taskSurfaceCommands({
+      repository: "/repo", current: null, default_branch: null, detached_head: "21ad8fb",
+      branches: [], additions: 0, deletions: 0,
+    });
+    expect(commands.map((item) => item.id)).toEqual(["terminal", "files", "review", "quota"]);
+  });
+
   test("splits a multi-file review patch and keeps deleted file names", () => {
     const files = splitReviewPatch(`diff --git a/src/a.ts b/src/a.ts
 --- a/src/a.ts

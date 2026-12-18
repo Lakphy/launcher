@@ -641,6 +641,7 @@ commands.nothing_to_fork: フォークできる完了済みターンがありま
 commands.rename_usage: "使い方: /rename <新しいタイトル>"
 commands.renamed: セッション名を「%{title}」に変更しました
 commands.branch_unavailable: このワークスペースでは Git ブランチ切り替えを利用できません
+commands.git_unavailable: 現在のワークスペースにこのコマンドで使用できる Git リポジトリはありません
 goal.title: ゴール
 goal.objective_placeholder: このタスクは何を目指し続けるべきですか？
 goal.set: ゴールを設定

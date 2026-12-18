@@ -259,6 +259,7 @@ impl Launcher {
             // retain the clean snapshot captured before its agent made edits.
             self.refresh_selected_branch_snapshot(cx);
         }
+        self.reconcile_planned_worktree();
         self.refresh_composer_sources(cx);
         self.reset_transcript_rows(self.transcript_row_count());
         self.save();
@@ -328,7 +329,19 @@ impl Launcher {
         self.select_session(id, cx);
     }
 
-    pub(super) fn select_workspace(&mut self, workspace: SessionWorkspace, cx: &mut Context<Self>) {
+    pub(super) fn select_workspace(
+        &mut self,
+        session_id: Uuid,
+        workspace: SessionWorkspace,
+        cx: &mut Context<Self>,
+    ) {
+        // A menu callback may outlive its draft or its branch snapshot.
+        if self.state.selected_session != Some(session_id)
+            || self.promptless_runtime_starts.contains(&session_id)
+            || (workspace.is_worktree() && !self.workspace_has_checkout())
+        {
+            return;
+        }
         let Some(session) = self.selected_session_mut() else {
             return;
         };

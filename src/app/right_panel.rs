@@ -1002,7 +1002,13 @@ enum PanelTool {
 }
 
 impl PanelTool {
-    const ALL: [Self; 4] = [Self::Files, Self::Review, Self::Terminal, Self::Browser];
+    fn available(can_review: bool) -> impl Iterator<Item = (usize, Self)> {
+        // Keep keyboard focus on the same tool when discovery adds Review.
+        [Self::Files, Self::Review, Self::Terminal, Self::Browser]
+            .into_iter()
+            .enumerate()
+            .filter(move |(_, tool)| can_review || !matches!(tool, Self::Review))
+    }
 
     fn presentation(self) -> (&'static str, SharedString, SharedString) {
         match self {
@@ -1881,6 +1887,19 @@ mod tests {
     }
 
     #[test]
+    fn plain_folders_keep_non_git_tools_and_their_focus_slots() {
+        use PanelTool::*;
+        assert!(matches!(
+            PanelTool::available(false).collect::<Vec<_>>().as_slice(),
+            [(0, Files), (2, Terminal), (3, Browser)]
+        ));
+        assert!(matches!(
+            PanelTool::available(true).collect::<Vec<_>>().as_slice(),
+            [(0, Files), (1, Review), (2, Terminal), (3, Browser)]
+        ));
+    }
+
+    #[test]
     fn only_reuses_single_instance_surface_tabs() {
         let browser = RightPanelSurface::new_browser();
         let terminal = RightPanelSurface::new_terminal();
@@ -2295,6 +2314,9 @@ impl Launcher {
         surface: RightPanelSurface,
         cx: &mut Context<Self>,
     ) {
+        if surface == RightPanelSurface::Diff && !self.can_review_workspace() {
+            return;
+        }
         let reusable_index = reusable_surface_index(&self.right_panel_surfaces, &surface);
         if matches!(&surface, RightPanelSurface::File(_)) {
             self.ensure_initial_right_panel_file_editor_width();
@@ -3234,6 +3256,7 @@ impl Launcher {
                 .right_panel_surfaces
                 .contains(&RightPanelSurface::Files);
             let review_open = self.right_panel_surfaces.contains(&RightPanelSurface::Diff);
+            let can_review = self.can_review_workspace();
             let handle = self.menu_handle("add-right-panel-surface", cx);
             header = header.child(
                 div()
@@ -3248,9 +3271,8 @@ impl Launcher {
                         &handle,
                         MenuAlign::BelowRight,
                         move |_| {
-                            PanelTool::ALL
-                                .into_iter()
-                                .map(|tool| {
+                            PanelTool::available(can_review)
+                                .map(|(_, tool)| {
                                     let weak = weak.clone();
                                     let (glyph, title, _) = tool.presentation();
                                     let already_open = match tool {
@@ -3365,9 +3387,7 @@ impl Launcher {
             .flex_col()
             .p(px(4.0))
             .children(
-                PanelTool::ALL
-                    .into_iter()
-                    .enumerate()
+                PanelTool::available(self.can_review_workspace())
                     .map(|(index, tool)| self.render_right_panel_tool(tool, index, cx)),
             );
         let content = div()
@@ -5572,7 +5592,25 @@ impl Launcher {
 
     /// A plain directory can contain multiple checkouts but has no diff of
     /// its own. Resume an initial review once shared discovery has finished.
-    pub(super) fn review_repositories_ready(&mut self, workspace: &Path, cx: &mut Context<Self>) {
+    pub(super) fn review_repositories_ready(
+        &mut self,
+        workspace: &Path,
+        confirmed_empty: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // A restored task can still have a review tab after the last checkout
+        // disappeared. A partial scan or daemon error must leave it alone.
+        if confirmed_empty
+            && let Some(index) = self
+                .right_panel_surfaces
+                .iter()
+                .position(|surface| *surface == RightPanelSurface::Diff)
+        {
+            self.right_panel_diff_target = ReviewTarget::default();
+            self.reset_review_content(cx);
+            self.close_right_panel_surface(index, cx);
+            return;
+        }
         if !matches!(
             self.active_right_panel_surface(),
             Some(RightPanelSurface::Diff)
