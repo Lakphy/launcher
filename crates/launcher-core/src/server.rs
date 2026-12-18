@@ -3704,12 +3704,12 @@ mod tests {
         first.request(id, run, create()).unwrap();
         assert_eq!(read(a, "terminalAttached")["writable"], true);
         assert_eq!(read(a, "terminalReady")["sequence"], 0);
-        terminal_output_until(a, b"ready");
+        terminal_output_until_line(a, b"ready");
         assert!(b.is_empty(), "unattached clients received shell output");
         assert!(list(&second, root.join("other")).is_empty());
         assert!(list(&second, root.clone())[0].has_writer);
         first.request(id, run, write("save")).unwrap();
-        terminal_output_until(a, b"result=survived:save");
+        terminal_output_until_line(a, b"result=survived:save");
 
         // Neither the old open command nor a duplicate create can replace the shell.
         assert!(
@@ -3764,7 +3764,7 @@ mod tests {
             .unwrap();
         assert_eq!(read(b, "terminalControl")["keepAlive"], true);
         second.request(id, run, write("check")).unwrap();
-        terminal_output_until(b, b"result=survived:check");
+        terminal_output_until_line(b, b"result=survived:check");
         assert!(a.is_empty());
         drop(second_subscription);
         drop(second); // socket loss, not an explicit detach
@@ -3940,13 +3940,33 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn terminal_output_until_line(events: &Receiver<SequencedEvent>, marker: &[u8]) -> Vec<u8> {
+        terminal_output_until_matching(events, |output| {
+            output
+                .windows(marker.len())
+                .enumerate()
+                .any(|(start, window)| {
+                    window == marker && output[start + marker.len()..].contains(&b'\n')
+                })
+        })
+    }
+
+    #[cfg(unix)]
     fn terminal_output_until(events: &Receiver<SequencedEvent>, marker: &[u8]) -> Vec<u8> {
+        terminal_output_until_matching(events, |output| {
+            output.windows(marker.len()).any(|window| window == marker)
+        })
+    }
+
+    #[cfg(unix)]
+    fn terminal_output_until_matching(
+        events: &Receiver<SequencedEvent>,
+        matched: impl Fn(&[u8]) -> bool,
+    ) -> Vec<u8> {
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         let mut output = Vec::new();
         let mut seen_events = Vec::new();
-        while std::time::Instant::now() < deadline
-            && !output.windows(marker.len()).any(|window| window == marker)
-        {
+        while std::time::Instant::now() < deadline && !matched(&output) {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let Ok(event) = events.recv_timeout(remaining) else {
                 break;
@@ -3963,7 +3983,7 @@ mod tests {
             );
         }
         assert!(
-            output.windows(marker.len()).any(|window| window == marker),
+            matched(&output),
             "daemon terminal did not return the shell marker; events={seen_events:?}, output={}",
             String::from_utf8_lossy(&output)
         );

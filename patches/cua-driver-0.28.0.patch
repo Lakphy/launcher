@@ -14,7 +14,7 @@
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 +checksum = "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3"
-
+ 
 @@ -378,11 +378,2 @@
  [[package]]
 -name = "atomic-polyfill"
@@ -67,7 +67,7 @@
 -version = "1.2.0"
 -source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
-
+ 
 @@ -1132,5 +1123,5 @@
  name = "ctutils"
 -version = "0.4.2"
@@ -143,7 +143,7 @@
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "0b6180140927ee907000b0aa540091f6ea512ead4447c92b8fc35bc72788a5a6"
 +checksum = "5d2f2f9b4ba7e6b24d95e7e899329d35be83bcded72c8540cdd5368932d1d90a"
-
+ 
 @@ -2459,5 +2428,5 @@
  name = "memmap2"
 -version = "0.9.10"
@@ -378,7 +378,7 @@
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "8e28f89b80c87b8fb0cf04ab448d5dd0dd0ade2f8891bae878de66a75a28600e"
 +checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
-
+ 
 @@ -4810,5 +4780,5 @@
  name = "url"
 -version = "2.5.8"
@@ -503,5 +503,5 @@
  tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
 -zip = { version = "8.6", default-features = false, features = ["deflate"] }
 +zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
-
+ 
  [dev-dependencies]
