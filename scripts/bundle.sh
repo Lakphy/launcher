@@ -3,6 +3,20 @@ set -eu
 
 profile="${1:-debug}"
 cargo_target_dir="${CARGO_TARGET_DIR:-target}"
+
+# The dev watcher removes this token as soon as a newer app edit arrives.
+# It also checks the revision before launching. The previous app stays live.
+bundle_guard=""
+if [ "$profile" = "debug" ]; then
+  bundle_guard="${LAUNCHER_DEV_BUNDLE_GUARD:-}"
+fi
+check_current() {
+  if [ -n "$bundle_guard" ] && [ ! -e "$bundle_guard" ]; then
+    exit 0
+  fi
+}
+check_current
+
 debug_identity_cache=".launcher-cache/codesign/debug-identity"
 codesign_identity_from_environment=0
 if [ -n "${LAUNCHER_CODESIGN_IDENTITY:-}" ]; then
@@ -67,7 +81,13 @@ if [ "${LAUNCHER_SKIP_CARGO_BUILD:-0}" != "1" ]; then
   fi
 fi
 
-bundle="$cargo_target_dir/$profile/$app_name.app"
+check_current
+bundle_dir="$cargo_target_dir/$profile"
+if [ "$profile" = "debug" ]; then
+  bundle_dir=$(mktemp -d "$bundle_dir/.launcher-bundle.XXXXXX")
+  trap 'rm -rf "$bundle_dir"' EXIT
+fi
+bundle="$bundle_dir/$app_name.app"
 contents="$bundle/Contents"
 helper_bundle="$contents/Helpers/$helper_name.app"
 repl_executable="$contents/Resources/launcher_js_repl"
@@ -76,6 +96,7 @@ swift_module_cache="$cargo_target_dir/$profile/swift-module-cache"
 helper_source="resources/computer-use/LauncherComputerUse.swift"
 helper_sdk_source="resources/computer-use/CuaDriver.swift"
 cua_sdk_directory=$(bun scripts/cua-host.ts)
+check_current
 cua_sdk_library="$cua_sdk_directory/libcua_driver_sdk.dylib"
 helper_fingerprint="$({
   shasum -a 256 \
@@ -162,10 +183,14 @@ if [ ! -d "$sparkle_framework_source" ]; then
 fi
 
 # Build assets before replacing the previous signed app.
-web_staging="$cargo_target_dir/$profile/web-ui"
+check_current
+web_staging="$bundle_dir/web-ui"
 rm -rf "$web_staging"
 bun scripts/bundle-web.ts "$web_staging"
-rm -rf "$bundle"
+check_current
+if [ "$profile" = "release" ]; then
+  rm -rf "$bundle"
+fi
 mkdir -p "$contents/MacOS" "$contents/Resources/computer-use" "$contents/Resources/skills/launcher-computer-use" "$contents/Helpers"
 cp "$cargo_target_dir/$profile/launcher" "$contents/MacOS/$app_name"
 cp "$cargo_target_dir/$profile/launcher_js_repl" "$repl_executable"
@@ -200,6 +225,7 @@ cp -R "$cached_helper_bundle" "$helper_bundle"
 # Finder info and resource forks on copied resources make codesign reject the
 # bundle as "detritus"; strip extended attributes before signing.
 xattr -cr "$bundle"
+check_current
 # Sparkle's nested executables sign first, then the framework, then the app.
 # The app's hardened runtime enforces library validation, so the framework must
 # carry the same identity as the app or dlopen rejects it at launch.
@@ -212,6 +238,7 @@ if [ "$codesign_identity" = "-" ]; then
     codesign --force --identifier "$bundle_identifier.daemon" --sign - "$daemon_executable"
   fi
   if [ "$profile" = "debug" ]; then
+    check_current
     # An ordinary ad-hoc signature's designated requirement contains its
     # changing code hash, so macOS TCC treats every rebuild as a different app
     # and repeatedly asks for Files & Folders access. The development-only
@@ -233,12 +260,48 @@ else
   codesign --force --options runtime --sign "$codesign_identity" "$sparkle_framework/Versions/B/Updater.app"
   codesign --force --options runtime --sign "$codesign_identity" "$sparkle_framework"
   codesign --force --options runtime --identifier "$bundle_identifier.js-repl" --sign "$codesign_identity" "$repl_executable"
+  check_current
   codesign --force --options runtime --sign "$codesign_identity" "$bundle"
 fi
 if [ "$profile" = "release" ]; then
   codesign --verify --strict --verbose=2 "$repl_executable"
   codesign --verify --strict --verbose=2 "$daemon_executable"
   codesign --verify --deep --strict --verbose=2 "$bundle"
+else
+  check_current
+  codesign --verify --deep --strict "$bundle"
+  check_current
+  # macOS can swap populated directories in one operation. The exit trap
+  # then removes the previous version, or the staged copy on any failure.
+  destination="$cargo_target_dir/$profile/$app_name.app"
+  /usr/bin/python3 -I - "$bundle_guard" "$bundle" "$destination" <<'PYTHON'
+import ctypes, errno, os, sys
+
+guard, staged, destination = map(os.fsencode, sys.argv[1:])
+rename = ctypes.CDLL(None, use_errno=True).renamex_np
+RENAME_SWAP = 2
+if guard and not os.path.exists(guard):
+    sys.exit(0)
+if not os.path.lexists(destination):
+    os.rename(staged, destination)
+elif rename(staged, destination, RENAME_SWAP) != 0:
+    error = ctypes.get_errno()
+    if error not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+        raise OSError(error, os.strerror(error), destination)
+    # Volumes without directory exchange require two moves. Keep the backup
+    # outside the cleanup tree so it survives even if rollback itself fails.
+    backup = os.path.dirname(staged) + b".previous"
+    restore_to = destination
+    os.rename(destination, backup)
+    try:
+        if not guard or os.path.exists(guard):
+            os.rename(staged, destination)
+            restore_to = staged
+    finally:
+        os.rename(backup, restore_to)
+PYTHON
+  check_current
+  bundle="$destination"
 fi
 
 echo "$bundle"

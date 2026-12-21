@@ -2,7 +2,15 @@
 
 import { $ } from "bun";
 import { bundleComputerUse } from "./cua-driver";
-import { watch, type FSWatcher } from "node:fs";
+import { DevBuildQueue, targetForChange, type BinaryTarget } from "./dev-build";
+import {
+  existsSync,
+  rmSync,
+  statSync,
+  watch,
+  writeFileSync,
+  type FSWatcher,
+} from "node:fs";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
@@ -26,19 +34,22 @@ const watchedDirectories = [
   "locales",
   "apps/web/src",
   "apps/web/public",
+  "apps/web/vite-plugins",
+  "db/migrations",
   "packages/launcher-client/src",
   "scripts",
 ];
 const watchedFiles = [
   "Cargo.toml",
   "Cargo.lock",
+  "rust-toolchain",
+  "rust-toolchain.toml",
   "build.rs",
   "package.json",
   "bun.lock",
   "bunfig.toml",
 ];
 const rebuildDebounceMs = 1_000;
-type BuildTarget = "app" | "daemon";
 type HyprlandWorkspace = {
   id: number;
   name: string;
@@ -52,12 +63,6 @@ type HyprlandContext = {
 $.cwd(root);
 
 let app: ReturnType<typeof Bun.spawn> | undefined;
-let stopping = false;
-let building = false;
-let queuedBuild: BuildTarget | undefined;
-let debouncedBuild: BuildTarget | undefined;
-let appChangeRevision = 0;
-let daemonChangeRevision = 0;
 let rebuildTimer: ReturnType<typeof setTimeout> | undefined;
 const watchers: FSWatcher[] = [];
 const hyprlandRuleKeys = [
@@ -315,53 +320,113 @@ async function releaseHyprlandRules(): Promise<void> {
   await $`hyprctl eval ${code}`.quiet().nothrow();
 }
 
-async function build(target: BuildTarget): Promise<boolean> {
-  if (target === "daemon") {
-    return buildDaemon();
-  }
+const binaries = {
+  daemon: [daemonPath],
+  desktop: [
+    join(targetDir, `debug/launcher${executableSuffix}`),
+    join(targetDir, `debug/launcher_js_repl${executableSuffix}`),
+    ...(isMacOS
+      ? []
+      : [join(targetDir, `debug/launcher_computer_use${executableSuffix}`)]),
+  ],
+};
+const built = new Map<BinaryTarget, string>();
+let bundleGuard: string | undefined;
 
-  console.log(`[launcher-dev] Building ${isMacOS ? "app bundle" : "app"}...`);
-  if (!(await buildDaemon())) {
+// Reuse only binaries produced by this watcher. Cleaning target/ or building
+// another variant into the same directory must fall back to Cargo.
+function fingerprint(target: BinaryTarget): string | undefined {
+  const stamps = [];
+  for (const binary of binaries[target]) {
+    const stat = statSync(binary, { throwIfNoEntry: false });
+    if (!stat?.isFile() || !stat.size) return;
+    stamps.push(`${stat.ino}:${stat.size}:${stat.mtimeMs}`);
+  }
+  return stamps.join("/");
+}
+
+// On macOS LLDB reads core's line tables from its rlib. Avoid keeping a
+// separate set of .o files per edit without changing the binary's profile.
+const daemonProfile = isMacOS
+  ? ["--config", 'profile.dev.package.launcher-core.split-debuginfo="off"']
+  : [];
+
+async function compile(target: BinaryTarget): Promise<boolean> {
+  console.log(`[launcher-dev] Building ${target}...`);
+  const result = target === "daemon"
+    ? await $`cargo build --package launcher-daemon --features dev-binary --bin launcher-debug-daemon ${daemonProfile}`.nothrow()
+    : isMacOS
+      ? await $`cargo build --package launcher --bin launcher --bin launcher_js_repl`.nothrow()
+      : await $`cargo build --package launcher --bin launcher --bin launcher_js_repl --package launcher-computer-use --bin launcher_computer_use`.nothrow();
+  const stamp = result.exitCode === 0 && fingerprint(target);
+  if (!stamp) {
     console.error(
-      "[launcher-dev] Daemon build failed; keeping the current app open.",
+      `[launcher-dev] ${target} build failed. Keeping the current app open.`,
     );
     return false;
   }
-  const result = isMacOS
-    ? await $`${join(root, "scripts/bundle.sh")} debug`.nothrow()
-    : await $`cargo build --package launcher --bin launcher --bin launcher_js_repl --package launcher-computer-use --bin launcher_computer_use`.nothrow();
-  if (result.exitCode !== 0) {
-    console.error("[launcher-dev] Build failed; keeping the current app open.");
-    return false;
-  }
-  if (!isMacOS) {
-    try {
+  built.set(target, stamp);
+  return true;
+}
+
+function invalidateBundle(): void {
+  if (!bundleGuard) return;
+  rmSync(bundleGuard, { force: true });
+  bundleGuard = undefined;
+}
+
+async function bundle(): Promise<boolean> {
+  const start = performance.now();
+  console.log("[launcher-dev] Building app bundle...");
+  try {
+    if (isMacOS) {
+      // Keep signing and publication cancellable without interrupting Cargo.
+      const guard = join(
+        targetDir,
+        `debug/.launcher-guard-${crypto.randomUUID()}`,
+      );
+      writeFileSync(guard, "", { flag: "wx" });
+      bundleGuard = guard;
+      await $`LAUNCHER_SKIP_CARGO_BUILD=1 LAUNCHER_DEV_BUNDLE_GUARD=${bundleGuard} ${join(root, "scripts/bundle.sh")} debug`;
+      // A concurrent cargo clean can remove the guard without a source edit.
+      if (!queue.stale && (!existsSync(guard) || !existsSync(appPath))) {
+        throw new Error("The build directory changed during packaging.");
+      }
+    } else {
       await $`bun scripts/bundle-web.ts ${join(targetDir, "debug/resources/web-ui")}`;
+      if (queue.stale) return true;
       await bundleComputerUse(
         join(targetDir, "debug"),
         join(targetDir, "debug", "resources"),
         "debug",
       );
-    } catch (error) {
-      console.error("[launcher-dev] Computer Use SDK packaging failed:", error);
-      return false;
     }
-  }
-  return true;
-}
-
-async function buildDaemon(): Promise<boolean> {
-  console.log("[launcher-dev] Building daemon...");
-  const result =
-    await $`cargo build --package launcher-daemon --features dev-binary --bin launcher-debug-daemon`.nothrow();
-  if (result.exitCode !== 0) {
+    return true;
+  } catch (error) {
     console.error(
-      "[launcher-dev] Daemon build failed; keeping the current daemon running.",
+      "[launcher-dev] Packaging failed. Keeping the current app open.",
+      error,
     );
     return false;
+  } finally {
+    invalidateBundle();
+    console.log(
+      `[launcher-dev] Packaging took ${Math.round(performance.now() - start)}ms`,
+    );
   }
-  return true;
 }
+
+const queue = new DevBuildQueue({
+  valid: (target) => built.has(target) && built.get(target) === fingerprint(target),
+  compile,
+  bundle,
+  invalidateBundle,
+  async relaunch() {
+    await stopApp();
+    if (!queue.stopped) await prepareHyprlandLaunch();
+    if (!queue.stopped) app = launchApp();
+  },
+});
 
 async function stopApp(): Promise<void> {
   const waiter = app;
@@ -386,9 +451,9 @@ function launchApp(): ReturnType<typeof Bun.spawn> {
     stderr: "inherit",
   });
   void launchedApp.exited.then(async (exitCode) => {
-    if (stopping || app !== launchedApp) return;
+    if (queue.stopped || app !== launchedApp) return;
     app = undefined;
-    stopping = true;
+    queue.stop();
     closeWatchers();
     clearRebuildTimer();
     await releaseHyprlandRules();
@@ -414,107 +479,48 @@ function reportWatcherError(error: Error): void {
   void cleanup();
 }
 
-function mergedTarget(
-  current: BuildTarget | undefined,
-  next: BuildTarget,
-): BuildTarget {
-  return current === "app" || next === "app" ? "app" : "daemon";
-}
-
-function targetForChange(
-  directory: string,
-  filename: string | Buffer | null,
-): BuildTarget {
-  if (directory !== "crates" || filename === null) return "app";
-  const relativePath = filename.toString().replaceAll("\\", "/");
-  if (
-    relativePath.startsWith("launcher-daemon/") ||
-    relativePath.startsWith("launcher-core/")
-  ) {
-    return "daemon";
-  }
-  return "app";
-}
-
-function scheduleBuild(target: BuildTarget): void {
-  if (stopping) return;
-  daemonChangeRevision += 1;
-  if (target === "app") appChangeRevision += 1;
-  debouncedBuild = mergedTarget(debouncedBuild, target);
+function scheduleBuild(path: string): void {
+  if (queue.stopped) return;
+  queue.change(targetForChange(path));
   clearRebuildTimer();
   rebuildTimer = setTimeout(() => {
     rebuildTimer = undefined;
-    if (debouncedBuild !== undefined) {
-      queuedBuild = mergedTarget(queuedBuild, debouncedBuild);
-      debouncedBuild = undefined;
-    }
-    void drainBuildQueue();
+    void queue.drain();
   }, rebuildDebounceMs);
 }
 
 function startWatchers(): void {
-  for (const directory of watchedDirectories) {
+  function observe(directory: string, match?: (name: string) => boolean): void {
     const watcher = watch(
       join(root, directory),
-      { recursive: true },
-      (_eventType, filename) =>
-        scheduleBuild(targetForChange(directory, filename)),
+      { recursive: !match },
+      (_eventType, filename) => {
+        if (!filename) scheduleBuild("");
+        else if (!match || match(filename)) {
+          scheduleBuild(join(directory, filename));
+        }
+      },
     );
     watcher.on("error", reportWatcherError);
     watchers.push(watcher);
   }
 
-  const rootWatcher = watch(root, (_eventType, filename) => {
-    if (filename && watchedFiles.includes(filename.toString()))
-      scheduleBuild("app");
-  });
-  rootWatcher.on("error", reportWatcherError);
-  watchers.push(rootWatcher);
-}
-
-async function drainBuildQueue(): Promise<void> {
-  if (building || stopping) return;
-  building = true;
-  try {
-    while (queuedBuild !== undefined && !stopping) {
-      const target = queuedBuild;
-      queuedBuild = undefined;
-      const buildAppRevision = appChangeRevision;
-      const buildDaemonRevision = daemonChangeRevision;
-      if (!(await build(target)) || stopping) continue;
-
-      if (target === "daemon") {
-        if (daemonChangeRevision === buildDaemonRevision) {
-          console.log(
-            "[launcher-dev] Daemon rebuilt; Launcher will swap the process without relaunching.",
-          );
-        }
-        continue;
-      }
-
-      // App changes make a bundle compiled from an older revision stale. A
-      // daemon-only edit does not: launch the app, then let its supervisor pick
-      // up the independently rebuilt daemon.
-      if (appChangeRevision !== buildAppRevision) {
-        console.log(
-          "[launcher-dev] More changes arrived during the build; waiting to rebuild.",
-        );
-        continue;
-      }
-
-      await stopApp();
-      if (!stopping) await prepareHyprlandLaunch();
-      if (!stopping) app = launchApp();
-    }
-  } finally {
-    building = false;
-    if (queuedBuild !== undefined && !stopping) void drainBuildQueue();
+  for (const directory of watchedDirectories) observe(directory);
+  observe("", (name) => watchedFiles.includes(name));
+  observe(".cargo", (name) => name === "config.toml" || name === "config");
+  observe("apps/web", (name) => /\.(html|json|ts)$/.test(name));
+  for (const directory of [
+    "apps/mobile",
+    "packages/launcher-client",
+    "packages/launcher-daemon",
+  ]) {
+    observe(directory, (name) => name === "package.json");
   }
 }
 
 async function cleanup(): Promise<void> {
-  if (stopping) return;
-  stopping = true;
+  if (queue.stopped) return;
+  queue.stop();
   console.log("[launcher-dev] Stopping watcher and app...");
   closeWatchers();
   clearRebuildTimer();
@@ -526,24 +532,9 @@ process.on("SIGINT", () => void cleanup());
 process.on("SIGTERM", () => void cleanup());
 
 startWatchers();
-building = true;
-const initialAppRevision = appChangeRevision;
-const initialBuildSucceeded = await build("app");
-building = false;
-if (!initialBuildSucceeded) {
+if (!(await queue.drain()) && !app && !rebuildTimer) {
   closeWatchers();
   process.exit(1);
-}
-
-if (appChangeRevision === initialAppRevision) {
-  await stopApp();
-  await prepareHyprlandLaunch();
-  if (!stopping) app = launchApp();
-} else {
-  console.log(
-    "[launcher-dev] Changes arrived during the initial build; waiting to rebuild.",
-  );
-  if (queuedBuild !== undefined) void drainBuildQueue();
 }
 
 console.log(

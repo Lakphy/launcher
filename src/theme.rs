@@ -101,17 +101,12 @@ pub struct Theme {
     pub danger_soft: Hsla,
 }
 
-impl Theme {
-    pub fn current(cx: &App) -> Self {
-        if cx.has_global::<ActiveLauncherTheme>() {
-            cx.global::<ActiveLauncherTheme>().0
-        } else {
-            Self::dark()
-        }
-    }
+// Keep palette construction separate from the helpers used on every frame.
+mod palette {
+    use super::{Hsla, Theme, hsla, rgb, transparent_black};
 
-    pub fn dark() -> Self {
-        Self {
+    pub(super) fn dark() -> Theme {
+        Theme {
             is_dark: true,
             canvas: rgb(0x161618).into(),
             sidebar: if cfg!(target_os = "macos") {
@@ -160,8 +155,8 @@ impl Theme {
         }
     }
 
-    pub fn light() -> Self {
-        Self {
+    pub(super) fn light() -> Theme {
+        Theme {
             is_dark: false,
             canvas: rgb(0xFFFFFF).into(),
             sidebar: if cfg!(target_os = "macos") {
@@ -208,6 +203,24 @@ impl Theme {
             danger: rgb(0xCF222E).into(),
             danger_soft: Hsla::from(rgb(0xCF222E)).opacity(0.10),
         }
+    }
+}
+
+impl Theme {
+    pub fn current(cx: &App) -> Self {
+        if cx.has_global::<ActiveLauncherTheme>() {
+            cx.global::<ActiveLauncherTheme>().0
+        } else {
+            Self::dark()
+        }
+    }
+
+    pub fn dark() -> Self {
+        palette::dark()
+    }
+
+    pub fn light() -> Self {
+        palette::light()
     }
 
     pub fn warning_soft(&self) -> Hsla {

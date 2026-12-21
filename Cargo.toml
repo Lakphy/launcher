@@ -81,9 +81,9 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 wry = { version = "0.58", features = ["devtools"] }
 block2 = "0.6"
-# Matches the version GPUI itself renders with, so RenderImage frames are the
-# same `image` types.
-image = "0.25"
+# GPUI enables the image codecs we use. Keep parallel processing without
+# pulling in the AVIF encoder, which Launcher never invokes.
+image = { version = "0.25", default-features = false, features = ["rayon"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGImage"] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
   "std",
@@ -199,13 +199,25 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
-# Keep debug assertions and incremental builds for app code, but do not run
-# GPUI's text shaping and Taffy layout hot paths completely unoptimized.
+# Runtime dependencies (including GPUI and Taffy) stay at O2, workspace
+# code at O1. The previous package wildcard also optimized build scripts
+# and proc macros, overriding Cargo's cheaper host build profile.
 [profile.dev]
-opt-level = 1
-
-[profile.dev.package."*"]
 opt-level = 2
+
+[profile.dev.build-override]
+opt-level = 0
+
+[profile.dev.package]
+launcher = { opt-level = 1 }
+launcher-client = { opt-level = 1 }
+launcher-computer-use = { opt-level = 1 }
+launcher-core = { opt-level = 1 }
+launcher-daemon = { opt-level = 1 }
+launcher-diagnostics = { opt-level = 1 }
+launcher-manager = { opt-level = 1 }
+launcher-protocol = { opt-level = 1 }
+launcher-transport = { opt-level = 1 }
 
 # `block` 0.1.6 declares an extern static with an uninhabited type. This fork
 # is the crates.io release plus the future-incompatibility fix only.
