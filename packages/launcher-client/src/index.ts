@@ -12,7 +12,14 @@ export {
   type WebSocketLike,
 } from "./client";
 export * from "./generated";
+import { PROVIDER_CAPABILITIES, type ProviderKind, type RuntimeMode } from "./generated";
+
+export function supportsAccessMode(provider: ProviderKind, mode: RuntimeMode): boolean {
+  return PROVIDER_CAPABILITIES[provider].accessModes.some((value) => value === mode);
+}
 export * from "./event-reducer";
+export * from "./provider-turn";
+export * from "./tool-output";
 export * from "./background-work";
 export * from "./subagent-history";
 export * from "./transcript-presentation";

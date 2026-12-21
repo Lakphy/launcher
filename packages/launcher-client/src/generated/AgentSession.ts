@@ -49,6 +49,10 @@ updated_at: number,
  */
 last_reply_at?: number | null, provider_cursor: ProviderResumeCursor | null,
 /**
+ * Origin of the native cursor. Advisory only, never an authorization.
+ */
+provider_instance_id?: string,
+/**
  * Slash commands the provider reported for this session's live process,
  * kept so a resumed session still completes them before its next
  * handshake.
@@ -74,6 +78,11 @@ provider_session_id?: string | null,
  * table, reattached when the session is hydrated.
  */
 messages: Array<Message>, transcript_blocks: Array<TranscriptBlock>, turns: Array<AgentTurn>, queued_messages?: Array<QueuedMessage>,
+/**
+ * Durable but never eligible for automatic delivery. Recovery moves
+ * unanswered steers into the transcript as unconfirmed.
+ */
+pending_steers?: Array<QueuedMessage> | null,
 /**
  * Whether the transcript has been read from the database.
  *

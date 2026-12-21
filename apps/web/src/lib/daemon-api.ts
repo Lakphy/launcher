@@ -976,12 +976,13 @@ export function beginTurn(
   prompt: string,
   attachments: MessageAttachment[] = [],
   queuedMessageId?: string,
+  providerPromptOverride?: string,
 ): AgentSession {
   const now = unixTime()
   const turnId = crypto.randomUUID()
   const visiblePrompt = prompt.trim()
   const mentions = attachments.map((attachment) => `@${attachment.mention}`).join(' ')
-  const providerPrompt = [visiblePrompt, mentions].filter(Boolean).join(' ')
+  const providerPrompt = providerPromptOverride ?? [visiblePrompt, mentions].filter(Boolean).join(' ')
   const autoTitle =
     session.messages.length === 0 && session.title === 'New task' && !session.auto_title
       ? promptTitle(visiblePrompt || attachments[0]?.name || '')
@@ -1002,7 +1003,7 @@ export function beginTurn(
         turn_id: turnId,
         role: 'user',
         content: providerPrompt,
-        display_content: attachments.length ? visiblePrompt : null,
+        display_content: providerPrompt !== visiblePrompt || attachments.length ? visiblePrompt : null,
         attachments,
         created_at: now,
         streaming: false,

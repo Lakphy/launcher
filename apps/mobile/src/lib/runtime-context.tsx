@@ -1,5 +1,10 @@
 import { useQueryClient } from '@tanstack/react-query';
 import {
+  turnContext,
+  mergeSessionEdits,
+  liveOptions,
+  liveOptionsChanged,
+  SessionUpdates,
   canStopBackgroundWork,
   createBackgroundWorkReplay,
   restoreSubagents,
@@ -75,6 +80,9 @@ export interface MobileRuntime {
 }
 
 interface RuntimeEntry extends MobileRuntime {
+  optionsRevision?: number
+  restartWhenIdle?: boolean
+  awaitingText?: boolean
   permission?: PendingPermission;
   userInput?: PendingUserInput;
   restoreSubagents?: (events: readonly SequencedEvent[]) => void;
@@ -175,6 +183,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
    * lands after newer runtime events cannot roll the cache back to the
    * snapshot it saved. */
   const cacheGenerations = useRef(new Map<string, number>());
+  const optionChanges = useRef(new SessionUpdates())
   const pendingSteers = useRef(new Map<string, PendingSubmission[]>());
   const drainingQueues = useRef(new Set<string>());
   const sendPromptRef = useRef<
@@ -184,8 +193,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       attachments?: MessageAttachment[],
       providerPromptOverride?: string,
       queuedMessageId?: string,
-    ) => Promise<AgentSession>) | null
-  >(null);
+    ) => Promise<AgentSession>)
+  >((...args) => sendPrompt(...args));
 
   /** Writes a session into the query cache without advancing its
    * generation: the daemon's echo of a snapshot this client already holds. */
@@ -307,7 +316,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     drainingQueues.current.add(sessionId);
     try {
       // Persist the queue removal and the submitted message together.
-      await sendPromptRef.current?.(
+      await sendPromptRef.current(
         latest,
         next.display_content ?? next.content,
         next.attachments ?? [],
@@ -457,9 +466,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       const result = reduceRuntimeEvent(state.current, event, clock, entry.lastDriverError);
       state.current = result.session;
       state.mutated = true;
+      if (event.event.kind === 'requestResolved') {
+          const id = (event.event.payload as {requestId: string}).requestId
+          if (entry.permission?.requestId === id) result.permission = null
+          if (entry.userInput?.requestId === id) result.userInput = null
+        }
       applyChallenges(result.permission, result.userInput);
       if (result.error) setErrors((values) => ({ ...values, [session.id]: result.error }));
-      if (result.settled) state.settled = true;
+      if (result.settled || result.queueReady) state.settled = true;
       if (result.removeRuntime) state.removeRuntime = true;
     };
 
@@ -535,7 +549,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             setErrors((values) => ({ ...values, [session.id]: errorMessage(cause) }));
           });
       } else {
-        schedulePersist(session.id);
+        if (!client.daemonInfo?.capabilities.includes('providerReceipts')) schedulePersist(session.id);
       }
       if (state.removeRuntime) removeRuntime(session.id);
     };
@@ -543,7 +557,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     const unsubscribe = client.subscribe(session.id, runtimeId, (event) => {
       if (entries.current.get(session.id) !== entry) return;
       entry.pending.push(event);
-      if (!deferrableEvent(event)) {
+      if (event.event.kind === 'turnStarted') entry.awaitingText = true;
+      const firstText = entry.awaitingText && event.event.kind === 'textDelta' && Boolean(event.event.payload);
+      if (firstText) entry.awaitingText = false;
+      if (firstText || !deferrableEvent(event)) {
         if (entry.flushTimer) {
           clearTimeout(entry.flushTimer);
           entry.flushTimer = null;
@@ -625,6 +642,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     // The screen can hand over a task-list skeleton while hydration is
     // still in flight; building the turn on that would persist a transcript
     // with only the new messages. Always start from the full session.
+    await optionChanges.current.ready(inputSession.id);
     let current = await loadFullSession(inputSession.id);
     if (queuedMessageId && (sessionBusy(current) || current.queued_messages?.[0]?.id !== queuedMessageId)) {
       return current;
@@ -637,6 +655,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
     if (!entries.current.has(current.id)) await attachSession(current);
     let runtime = entries.current.get(current.id);
+    if (runtime?.restartWhenIdle) {
+      await client.request({ type: 'closeSession' }, current.id, runtime.runtimeId);
+      removeRuntime(current.id);
+      runtime = undefined;
+    }
     let startup: { binary: string; cwd: string } | null = null;
     if (!runtime) {
       const state = await loadTaskState(client);
@@ -675,7 +698,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     // same rows instead of minting its own.
     const submitted = submittedTurnIdentity(current);
     cacheSession(current);
-    current = await persistOrdered(current);
+    if (!runtime || !client.daemonInfo?.capabilities.includes('providerReceipts')) {
+      current = await persistOrdered(current);
+    }
     try {
       if (!runtime) {
         const runtimeId = Crypto.randomUUID();
@@ -707,6 +732,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         {
           type: 'prompt',
           prompt: providerPrompt,
+          ...(client.daemonInfo?.capabilities.includes('providerReceipts')
+            ? { context: { ...turnContext(current, prompt, attachments), revision: runtime.optionsRevision } } : {}),
           turnId: submitted.turnId,
           messageId: submitted.messageId,
         },
@@ -757,19 +784,33 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       ? providerPromptForSubmission(prompt, attachments)
       : providerPromptOverride.trim();
     if (!client || daemon.phase !== 'connected') throw new Error('launcher-daemon is disconnected');
+    await optionChanges.current.ready(session.id);
     const runtime = entries.current.get(session.id);
     if (
-      !runtime || !runtime.supportsSteer ||
+      !runtime || runtime.restartWhenIdle || !runtime.supportsSteer ||
       session.status === 'connecting' || session.status === 'idle' || session.status === 'failed'
     ) {
       await sendPrompt(session, prompt, attachments, providerPrompt);
       return;
     }
+    if (client.daemonInfo?.capabilities.includes('providerReceipts')) {
+      const turnId = session.turns.at(-1)?.id
+      if (!turnId) throw new Error('The active turn has ended')
+      await client.request({
+        type: 'steer', prompt: providerPrompt, turnId,
+        context: { ...turnContext(await loadFullSession(session.id), '', []), revision: runtime.optionsRevision },
+        submission: {
+          id: Crypto.randomUUID(), content: providerPrompt,
+          display_content: prompt, attachments, created_at: Math.floor(Date.now() / 1000),
+        },
+      }, session.id, runtime.runtimeId)
+      return
+    }
     const pending = pendingSteers.current.get(session.id) ?? [];
     pending.push({ providerPrompt, displayContent: prompt, attachments });
     pendingSteers.current.set(session.id, pending);
     await client.request({ type: 'steer', prompt: providerPrompt }, session.id, runtime.runtimeId);
-  }, [daemon.client, daemon.phase, sendPrompt]);
+  }, [daemon.client, daemon.phase, loadFullSession, sendPrompt]);
 
   const createTask = useCallback(async (
     projectId: string,
@@ -932,7 +973,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const updateSessionOptions = useCallback(async (
     sessionId: string,
     changes: SessionOptionChanges,
-  ) => {
+  ) => optionChanges.current.run(sessionId, async () => {
     const client = daemon.client;
     const profileId = daemon.activeProfile?.id;
     if (!client || !profileId || daemon.phase !== 'connected') {
@@ -941,30 +982,32 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     const current = await loadFullSession(sessionId);
     const next = applySessionOptions(current, changes, clock);
     cacheSession(next);
+    const runtime = entries.current.get(sessionId);
+    let applied = false;
     try {
-      const runtime = entries.current.get(sessionId);
-      if (runtime && !runtime.starting) {
+      if (runtime && !runtime.starting && !runtime.restartWhenIdle && liveOptionsChanged(current, next)) {
         const response = await client.request({
           type: 'applyOptions',
-          options: {
-            mode: next.runtime_mode,
-            model: next.model ?? null,
-            reasoningEffort: next.reasoning_effort ?? null,
-            serviceTier: next.service_tier ?? null,
-            contextWindow: next.context_window ?? null,
-          },
+          options: liveOptions(next),
         }, sessionId, runtime.runtimeId);
-        if (response.type !== 'optionsApplied' || !response.applied) {
-          await client.request({ type: 'closeSession' }, sessionId, runtime.runtimeId);
-          removeRuntime(sessionId);
+        if (response.type === 'optionsApplied') runtime.optionsRevision = response.revision;
+        applied = response.type === 'optionsApplied' && response.applied;
+        if (!applied && entries.current.get(sessionId) === runtime) {
+          if (sessionBusy(await loadFullSession(sessionId))) runtime.restartWhenIdle = true;
+          else {
+            await client.request({ type: 'closeSession' }, sessionId, runtime.runtimeId);
+            removeRuntime(sessionId);
+          }
         }
       }
-      await persistOrdered(next);
+      await persistOrdered(queryClient.getQueryData<AgentSession>(daemonKeys.session(profileId, sessionId)) ?? next);
     } catch (cause) {
-      cacheSession(current);
+      const latest = queryClient.getQueryData<AgentSession>(daemonKeys.session(profileId, sessionId));
+      if (applied && runtime) runtime.restartWhenIdle = true;
+      else if (latest) cacheSession(mergeSessionEdits(latest, next, current));
       throw cause;
     }
-  }, [cacheSession, daemon.activeProfile?.id, daemon.client, daemon.phase, loadFullSession, persistOrdered, removeRuntime]);
+  }), [cacheSession, daemon.activeProfile?.id, daemon.client, daemon.phase, loadFullSession, persistOrdered, queryClient, removeRuntime]);
 
   const renameSession = useCallback(async (sessionId: string, title: string) => {
     const current = await loadFullSession(sessionId);
@@ -1073,7 +1116,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   ]);
 
   useEffect(() => daemon.client?.service?.registerSaveGuard(() =>
-    !persistTails.current.size && !persistTimers.current.size && !drainingQueues.current.size &&
+    !optionChanges.current.busy && !persistTails.current.size && !persistTimers.current.size && !drainingQueues.current.size &&
     ![...pendingSteers.current.values()].some((entries) => entries.length > 0)
   ), [daemon.client]);
 

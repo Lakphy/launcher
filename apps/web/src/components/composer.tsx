@@ -1,3 +1,4 @@
+import { supportsAccessMode } from '@launcher/client'
 import * as stylex from '@stylexjs/stylex'
 import type {
   AgentSession,
@@ -9,6 +10,7 @@ import type {
   Project,
   ProviderKind,
   ProviderProbe,
+  QueuedMessage,
   RuntimeMode,
   UserInputAnswer,
 } from '@launcher/client'
@@ -611,6 +613,7 @@ export interface ComposerProps {
     prompt: string,
     attachments: MessageAttachment[],
     providerPromptOverride?: string,
+    queuedMessage?: QueuedMessage,
   ) => Promise<void>
   onCancel: () => Promise<void>
   onRemoveQueued: (messageId: string) => Promise<void>
@@ -667,6 +670,7 @@ export function Composer({
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [dragOver, setDragOver] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const steeringQueued = useRef(new Set<string>())
   const [escapeArm, setEscapeArm] = useState<EscapeStopArm | null>(null)
   const [goalDialogOpen, setGoalDialogOpen] = useState(false)
   const [daemonPickerOpen, setDaemonPickerOpen] = useState(false)
@@ -860,18 +864,35 @@ export function Composer({
     }
   }
 
+  function canSteerQueued(message: QueuedMessage) {
+    if (phase !== 'connected' || session.status === 'connecting' || session.status === 'failed') return false
+    return session.status !== 'idle' || session.queued_messages?.[0]?.id === message.id
+  }
+
+  async function steerQueued(message: QueuedMessage) {
+    // The daemon moves this exact row on receipt. A separate removal can
+    // lose the message if the connection drops before the steer arrives.
+    if (!canSteerQueued(message) || steeringQueued.current.has(message.id)) return
+    steeringQueued.current.add(message.id)
+    try {
+      await onSteer(
+        message.display_content ?? message.content,
+        message.attachments ?? [],
+        message.content,
+        message,
+      )
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      steeringQueued.current.delete(message.id)
+    }
+  }
+
   async function triggerSend(mode: 'send' | 'steer' = 'send') {
     const trimmed = draftText.trim()
     if (mode === 'steer' && !trimmed && draftAttachments.length === 0 && isRunning && supportsSteer) {
       const oldest = (session.queued_messages ?? [])[0]
-      if (oldest) {
-        void onRemoveQueued(oldest.id)
-        await onSteer(
-          oldest.display_content ?? oldest.content,
-          oldest.attachments ?? [],
-          oldest.content,
-        )
-      }
+      if (oldest) await steerQueued(oldest)
       return
     }
     if ((!trimmed && draftAttachments.length === 0) || submitting) return
@@ -1091,7 +1112,7 @@ export function Composer({
     () => [
       {
         id: 'access',
-        items: RUNTIME_MODES.map((m) => ({
+        items: RUNTIME_MODES.filter((m) => supportsAccessMode(session.provider, m.value)).map((m) => ({
           id: m.value,
           label: t(m.labelKey),
           description: t(m.descKey),
@@ -1101,7 +1122,7 @@ export function Composer({
         })),
       },
     ],
-    [session.runtime_mode, onUpdateSession, t],
+    [session.provider, session.runtime_mode, onUpdateSession, t],
   )
 
   const currentAccessMeta =
@@ -1171,6 +1192,15 @@ export function Composer({
   return (
     <div {...stylex.props(styles.outer)}>
       <div {...stylex.props(styles.column)}>
+        {session.provider_cursor && session.provider_instance_id && activeProbe?.instance_id &&
+          session.provider_instance_id !== activeProbe.instance_id ? (
+            <div role="status">
+              {t('provider_page.instance_changed', {
+                old: session.provider_instance_id.slice(0, 8),
+                current: activeProbe.instance_id.slice(0, 8),
+              })}
+            </div>
+          ) : null}
         {permission ? (
           <div {...stylex.props(styles.approvalCard)} role="alertdialog" aria-label={permission.title}>
             <div {...stylex.props(styles.approvalHead)}>
@@ -1180,7 +1210,12 @@ export function Composer({
               </span>
             </div>
             {permission.detail ? (
-              <pre {...stylex.props(styles.approvalDetail)}>{permission.detail}</pre>
+              <pre {...stylex.props(styles.approvalDetail)}>
+                {session.provider === 'codex' && permission.detail.startsWith('https://') &&
+                permission.options.some((option) => option.id === 'confirmMcpUrl') ? (
+                  <a href={permission.detail} target="_blank" rel="noopener noreferrer">{permission.detail}</a>
+                ) : permission.detail}
+              </pre>
             ) : null}
             <div {...stylex.props(styles.approvalActions)}>
               {permission.options.map((opt) => (
@@ -1201,6 +1236,7 @@ export function Composer({
           <UserInputCard
             key={userInput.requestId}
             userInput={userInput}
+            canCancel={session.provider === 'codex'}
             onSubmit={(answers) => void onRespondUserInput(userInput.requestId, answers)}
           />
         ) : null}
@@ -1232,16 +1268,10 @@ export function Composer({
                     <Button
                       variant="ghost"
                       size="sm"
-                      onClick={() => {
-                        void onRemoveQueued(msg.id)
-                        void onSteer(
-                          msg.display_content ?? msg.content,
-                          msg.attachments ?? [],
-                          msg.content,
-                        )
-                      }}
+                      disabled={!canSteerQueued(msg)}
+                      onClick={() => void steerQueued(msg)}
                     >
-                      {t('composer.steer')}
+                      {t(session.status === 'idle' ? 'actions.send' : 'composer.steer')}
                     </Button>
                   ) : null}
                   <IconButton
@@ -1713,6 +1743,7 @@ export function Composer({
             session={session}
             settings={settings}
             providerVersion={activeProbe?.version ?? null}
+            instanceId={activeProbe?.instance_id ?? null}
           />
         </div>
       </div>
@@ -1809,9 +1840,11 @@ function DraftAttachmentTile({
 }
 
 function UserInputCard({
+  canCancel,
   userInput,
   onSubmit,
 }: {
+  canCancel: boolean
   userInput: PendingUserInput
   onSubmit: (answers: UserInputAnswer[]) => void
 }) {
@@ -1826,6 +1859,7 @@ function UserInputCard({
   const custom = otherText[question.id] ?? ''
 
   function toggleOption(label: string) {
+    if (!question.multiSelect) setOtherText((prev) => ({ ...prev, [question.id]: '' }))
     setSelections((prev) => {
       const current = prev[question.id] ?? []
       if (question.multiSelect) {
@@ -1846,14 +1880,24 @@ function UserInputCard({
       const extra = otherText[q.id]?.trim()
       return {
         questionId: q.id,
-        answers: extra ? [...chosen, extra] : chosen,
+        answers: extra ? (q.multiSelect ? [...chosen, extra] : [extra]) : chosen,
       }
     })
     onSubmit(answers)
   }
 
   return (
-    <div {...stylex.props(styles.approvalCard)}>
+    <div
+      {...stylex.props(styles.approvalCard)}
+      role="group"
+      aria-label={question.header}
+      onKeyDown={(event) => {
+        if (canCancel && event.key === 'Escape') {
+          event.stopPropagation()
+          onSubmit([])
+        }
+      }}
+    >
       <div {...stylex.props(styles.approvalHead)}>
         <span {...stylex.props(styles.approvalTitle)}>{question.header}</span>
         <span style={{ fontSize: 11, opacity: 0.65 }}>
@@ -1861,7 +1905,7 @@ function UserInputCard({
         </span>
       </div>
       <div style={{ fontSize: 13 }}>{question.question}</div>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 240, overflowY: 'auto' }}>
         {question.options.map((opt) => {
           const active = picked.includes(opt.label)
           return (
@@ -1884,11 +1928,22 @@ function UserInputCard({
         <TextField
           size="lg"
           value={custom}
-          onChange={(e) => setOtherText((prev) => ({ ...prev, [question.id]: e.target.value }))}
+          onChange={(event) => {
+            const value = event.target.value
+            setOtherText((prev) => ({ ...prev, [question.id]: value }))
+            if (!question.multiSelect && value.trim()) {
+              setSelections((prev) => ({ ...prev, [question.id]: [] }))
+            }
+          }}
           placeholder={t('user_input.other_placeholder')}
         />
       </div>
       <div {...stylex.props(styles.approvalActions)}>
+        {canCancel ? (
+          <Button variant="ghost" size="sm" onClick={() => onSubmit([])}>
+            {t('actions.cancel')}
+          </Button>
+        ) : null}
         {step > 0 ? (
           <Button variant="ghost" size="sm" onClick={() => setStep((s) => s - 1)}>
             {t('actions.back')}
@@ -1924,12 +1979,14 @@ function UsageMeter({
   session,
   settings,
   providerVersion,
+  instanceId,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   session: AgentSession
   settings: DaemonSettings | undefined
   providerVersion: string | null
+  instanceId: string | null
 }) {
   const { t, locale } = useI18n()
   const eastAsian = locale === 'zh-CN' || locale === 'ja'
@@ -1937,8 +1994,9 @@ function UsageMeter({
   const queryClient = useQueryClient()
   const [forcing, setForcing] = useState(false)
 
+  const usageKey = [...daemonKeys.planUsage(config?.address ?? 'disconnected', session.provider), instanceId]
   const planQuery = useQuery<PlanUsage | null>({
-    queryKey: daemonKeys.planUsage(config?.address ?? 'disconnected', session.provider),
+    queryKey: usageKey,
     queryFn: () =>
       fetchPlanUsage(client!, session.provider, settings!, providerVersion, false),
     enabled: open && Boolean(client && config && settings),
@@ -1950,7 +2008,7 @@ function UsageMeter({
     setForcing(true)
     try {
       const fresh = await fetchPlanUsage(client, session.provider, settings, providerVersion, true)
-      queryClient.setQueryData(daemonKeys.planUsage(config.address, session.provider), fresh)
+      queryClient.setQueryData(usageKey, fresh)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {

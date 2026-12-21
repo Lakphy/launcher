@@ -256,6 +256,7 @@ impl DaemonClient {
             supports_resync: None,
             expected_instance_id: None,
             supports_chunks: None,
+            supports_provider_receipts: None,
             transfer_only: None,
             probe_only: Some(true),
         };
@@ -362,6 +363,7 @@ impl DaemonClient {
                 supports_resync: Some(true),
                 expected_instance_id,
                 supports_chunks: Some(true),
+                supports_provider_receipts: Some(true),
                 transfer_only: transfer_epoch.map(|_| true),
                 probe_only: None,
             })
@@ -1849,6 +1851,7 @@ mod tests {
                 id,
                 id,
                 Command::Prompt {
+                    context: None,
                     prompt: "hello".into(),
                     turn_id: Some(id),
                     message_id: Some(id),
@@ -2021,6 +2024,7 @@ mod tests {
             let parsed: serde_json::Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
             assert_eq!(parsed["supportsResync"], true);
             assert_eq!(parsed["supportsChunks"], true);
+            assert_eq!(parsed["supportsProviderReceipts"], true);
             write_json(
                 &mut ws,
                 &json!({"type":"hello","protocolVersion":9,"daemonVersion":"test","epoch":epoch}),

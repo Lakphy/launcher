@@ -932,6 +932,15 @@ export function ProviderSettingsPage({
           <div style={{ minWidth: 0 }}>
             <div style={{ fontSize: 14, fontWeight: 600 }}>{meta.name}</div>
             <div style={{ fontSize: 11, color: 'var(--launcher-text-tertiary)' }}>{statusText}</div>
+            {probe?.instance_id ? (
+              <div style={{ fontSize: 12, color: 'var(--launcher-text-secondary)' }}>
+                {t('provider_page.instance', { id: probe.instance_id.slice(0, 8) })}
+                {' · '}
+                {t(probe.catalog_source === 'live' ? 'provider_page.catalog_live'
+                  : probe.catalog_source === 'cached' ? 'provider_page.catalog_cached'
+                    : 'provider_page.catalog_builtin')}
+              </div>
+            ) : null}
           </div>
         </div>
 

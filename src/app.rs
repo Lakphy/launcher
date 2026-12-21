@@ -448,9 +448,19 @@ impl ComposerSubmission {
     }
 
     fn into_queued_message(self) -> QueuedMessage {
-        // Re-queuing a rejected steer creates a fresh intent. Only direct
-        // submission of a queued message reuses its original ID.
-        QueuedMessage::with_presentation(self.prompt, self.display_content, self.attachments)
+        let mut message =
+            QueuedMessage::with_presentation(self.prompt, self.display_content, self.attachments);
+        if let Some(id) = self.queued_message_id {
+            message.id = id;
+        }
+        message
+    }
+
+    fn resolve_once(&mut self, transport: String) {
+        if self.prompt != transport {
+            let typed = std::mem::replace(&mut self.prompt, transport);
+            self.display_content.get_or_insert(typed);
+        }
     }
 
     fn from_queued_message(message: QueuedMessage) -> Self {
@@ -644,6 +654,7 @@ enum RightPanelSurface {
 /// Workspace and provider prepared off the UI thread for an accepted submission.
 struct PreparedSubmission {
     workspace: SessionWorkspace,
+    started_with: Option<(ProviderKind, DriverStartOptions)>,
     /// `None` reuses an already-live runtime. `Some` contains the result of a
     /// provider process start performed on the background executor.
     driver: Option<anyhow::Result<PreparedDriver>>,
@@ -960,6 +971,9 @@ struct SessionRuntime {
     /// Invalidates stale ApplyOptions responses when settings change again or
     /// this runtime is replaced while the RPC is in flight.
     options_generation: u64,
+    options_pending: bool,
+    restart_when_idle: bool,
+    effective_access: Option<(RuntimeMode, RuntimeMode)>,
     events: Receiver<DriverEvent>,
     pending_events: VecDeque<DriverEvent>,
     /// Presentation metadata for steering messages awaiting the provider's
@@ -1685,6 +1699,7 @@ pub struct Launcher {
     /// collapses or its changes are replaced, so a frame only indexes rows.
     activity_diffs: HashMap<Uuid, (u64, Option<activity_diff::Diff>)>,
     activity_diff_generation: u64,
+    tool_outputs: tool_output::Cache,
     /// Viewports for those diffs. Separate from `activity_scroll_viewports`
     /// because a failed edit shows both its diff and the error it returned.
     activity_diff_viewports: RefCell<HashMap<Uuid, ActivityScrollViewport>>,
@@ -1755,6 +1770,7 @@ mod streaming;
 mod task_switcher;
 mod terminal_page;
 mod titlebar;
+mod tool_output;
 mod transcript;
 mod transcript_search;
 mod transcript_view;
@@ -2289,6 +2305,8 @@ impl Launcher {
             .map(|provider| ProviderProbe {
                 provider,
                 installed: false,
+                instance_id: None,
+                catalog_source: None,
                 path: None,
                 models: crate::model_catalog::fallback_models(provider),
                 agent_presets: crate::model_catalog::fallback_agent_presets(provider),
@@ -3149,6 +3167,7 @@ impl Launcher {
                 activity_scroll_viewports: RefCell::new(HashMap::new()),
                 activity_diffs: HashMap::new(),
                 activity_diff_generation: 0,
+                tool_outputs: tool_output::Cache::default(),
                 activity_diff_viewports: RefCell::new(HashMap::new()),
                 markdown_link_handler,
                 transcript_selection: TranscriptSelection::default(),

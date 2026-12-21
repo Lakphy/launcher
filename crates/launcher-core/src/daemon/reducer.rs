@@ -39,6 +39,17 @@ fn settle(session: &mut AgentSession) {
 }
 
 pub(super) fn interrupt(session: &mut AgentSession) {
+    if let Some(turn_id) = session.active_turn_id() {
+        for submission in session.pending_steers.take().unwrap_or_default() {
+            session.apply_steer_receipt(&crate::model::SteerReceipt {
+                turn_id,
+                submission,
+                evidence: None,
+                outcome: crate::model::SteerOutcome::Unconfirmed,
+                reason: None,
+            });
+        }
+    }
     settle(session);
     session.finish_active_turn(TurnStatus::Interrupted);
     session.status = SessionStatus::Idle;
@@ -81,6 +92,9 @@ fn activity(session: &mut AgentSession, mut item: ActivityItem) {
                 if item.$field.is_none() { item.$field = old.$field.take(); }
             )*};
         }
+        if item.output.is_none() {
+            item.output_ref = old.output_ref;
+        }
         keep!(
             tool_name,
             mcp_server,
@@ -115,6 +129,7 @@ pub(super) fn apply(session: &mut AgentSession, event: &DriverEvent) -> anyhow::
             message,
             turn_id,
             message_id,
+            context,
         } => {
             if session
                 .messages
@@ -141,6 +156,12 @@ pub(super) fn apply(session: &mut AgentSession, event: &DriverEvent) -> anyhow::
                 bail!("a settled turn cannot be submitted again")
             }
             session.adopt_submitted_prompt(message, *turn_id, *message_id);
+            if let Some(context) = context
+                && let Some(user) = session.messages.iter_mut().find(|m| m.id == *message_id)
+            {
+                user.display_content = context.display_content.clone();
+                user.attachments = context.attachments.clone();
+            }
             if let Some(index) = session
                 .queued_messages
                 .iter()
@@ -177,7 +198,9 @@ pub(super) fn apply(session: &mut AgentSession, event: &DriverEvent) -> anyhow::
                 session.begin_provider_turn();
             }
             session.mark_active_turn_provider_started();
-            session.status = SessionStatus::Working;
+            if session.status != SessionStatus::Waiting {
+                session.status = SessionStatus::Working;
+            }
         }
         TurnParked if active.is_some() => {
             settle(session);
@@ -195,7 +218,9 @@ pub(super) fn apply(session: &mut AgentSession, event: &DriverEvent) -> anyhow::
                 session.push_message(MessageRole::Assistant, text.clone());
                 session.messages.last_mut().unwrap().streaming = true;
             }
-            session.status = SessionStatus::Working;
+            if session.status != SessionStatus::Waiting {
+                session.status = SessionStatus::Working;
+            }
         }
         ReasoningDelta(text) if active.is_some() => {
             finish_text(session);
@@ -239,6 +264,24 @@ pub(super) fn apply(session: &mut AgentSession, event: &DriverEvent) -> anyhow::
         RichActivity(item) if active.is_some() => activity(session, item.clone()),
         Permission { .. } | UserInputRequested { .. } if active.is_some() => {
             session.status = SessionStatus::Waiting
+        }
+        SteerReceipt(receipt) => {
+            if matches!(
+                receipt.outcome,
+                crate::model::SteerOutcome::Accepted | crate::model::SteerOutcome::Unconfirmed
+            ) && active == Some(receipt.turn_id)
+                && !session
+                    .messages
+                    .iter()
+                    .any(|m| m.id == receipt.submission.id)
+            {
+                finish_text(session);
+                finish_reasoning(session);
+            }
+            session.apply_steer_receipt(receipt);
+        }
+        RequestResolved { .. } if session.status == SessionStatus::Waiting => {
+            session.status = SessionStatus::Working
         }
         SteerAccepted { message } if active.is_some() => {
             finish_text(session);
@@ -377,3 +420,6 @@ mod tests {
         assert_eq!(tool.detail.as_deref(), Some("details"));
     }
 }
+
+#[cfg(test)]
+mod streaming_tests;

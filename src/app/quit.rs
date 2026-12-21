@@ -76,7 +76,10 @@ impl Launcher {
                     steering: self
                         .runtimes
                         .iter()
-                        .filter(|(_, runtime)| !runtime.pending_steers.is_empty())
+                        .filter(|(_, runtime)| {
+                            !runtime.driver.authoritative_stream()
+                                && !runtime.pending_steers.is_empty()
+                        })
                         .map(|(&id, runtime)| (id, runtime.pending_steers.clone()))
                         .collect(),
                     ..Default::default()

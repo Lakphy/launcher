@@ -501,7 +501,7 @@ mode.auto: 自動
 mode.full_access: フルアクセス
 mode.supervised_description: コマンドの実行とファイル変更の前に確認します
 mode.auto_accept_edits_description: 編集は自動承認し、その他の操作は事前に確認します
-mode.auto_description: 通常の操作は AI レビュアーが承認し、リスクのある操作は事前に確認します
+mode.auto_description: 通常の操作はプロバイダーの方針に従い、残った承認要求はユーザーが確認します
 mode.full_access_description: 確認なしでコマンドの実行と編集を許可します
 
 agent_preset.standard: 標準モード
@@ -1318,6 +1318,13 @@ provider_page.section_quota: 利用枠
 provider_page.section_skills: スキル
 provider_page.section_mcp: MCP
 provider_page.filter_placeholder: 絞り込み…
+provider_page.instance: "インスタンス %{id}"
+provider_page.login_verified: "クォータ確認でアカウントを確認済み"
+provider_page.login_unknown: "ログイン未確認"
+provider_page.catalog_live: "最新のモデル一覧"
+provider_page.catalog_cached: "キャッシュ済みモデル一覧"
+provider_page.catalog_builtin: "組み込みモデル一覧"
+provider_page.instance_changed: "このタスクはインスタンス %{old} で開始しました。現在の %{current} では履歴を読み込めない可能性があります。再開前に CLI のアカウントを確認してください。"
 provider_page.status_installed: インストール済み
 provider_page.status_not_installed: 未インストール
 provider_page.status_disabled: 無効
@@ -1438,3 +1445,19 @@ pi_stats.unavailable: この Pi セッションの統計情報は利用できま
 commands.commit_in_progress: Git コミットが進行中です
 commands.rename_unchanged: "セッションタイトルはすでに「%{title}」です"
 commands.no_active_session: 対象のセッションがありません
+codex.file_approval: "ファイル変更の承認"
+codex.network_approval: "ネットワークアクセスの承認"
+codex.stdin_approval: "ターミナル入力の承認"
+codex.command_approval: "コマンドの承認"
+codex.permissions_approval: "ネットワークとファイルへのアクセスの承認"
+codex.filesystem_approval: "ファイルアクセスの承認"
+codex.allow_turn: "このターンのみ許可"
+codex.network_only: "このターンはネットワークのみ許可"
+codex.files_only: "このターンはファイルのみ許可"
+codex.url_done: "ブラウザで完了しました"
+codex.steer_unconfirmed: "ターン終了までに Codex が受信を確認できませんでした。再送前に会話をご確認ください。"
+
+mode.adjusted: プロバイダーが「%{requested}」から「%{effective}」に変更しました
+session.steer_unknown: 送信は未確認です。再送の前にプロバイダーの履歴を確認してください。%{message}
+
+codex.skip_optional: "この任意項目をスキップ"

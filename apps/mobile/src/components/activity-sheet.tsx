@@ -3,7 +3,14 @@ import {
   BottomSheetView,
   type BottomSheetMethods,
 } from '@expo/ui/community/bottom-sheet';
-import type { ActivityFileChange, ActivityItem, AgentSession } from '@launcher/client';
+import { useQuery } from '@tanstack/react-query';
+import {
+  toolOutputPage,
+  toolOutputQuery,
+  type ActivityFileChange,
+  type ActivityItem,
+  type AgentSession,
+} from '@launcher/client';
 import { activitiesForBlock } from '@launcher/client/event-reducer';
 import {
   activityActionLabel,
@@ -40,6 +47,7 @@ import { liquidGlass } from './glass-surface';
 import { MonoFont, NativeTint, Radius, Spacing } from '@/constants/theme';
 import { useReducedMotion } from '@/hooks/use-reduced-motion';
 import { useTheme } from '@/hooks/use-theme';
+import { useDaemon } from '@/lib/daemon-context';
 import { findActivityBlock, type ActivityGroupTarget } from '@/lib/session-presentation';
 import { applyAlpha } from '@/md/color';
 import { RowVeil, splitRunAtSpans } from '@/md/veil';
@@ -61,7 +69,8 @@ export function useActivitySheet(): OpenActivityGroup {
 function activityHasDetail(activity: ActivityItem): boolean {
   if (activity.reasoning) return activity.reasoning.content.trim().length > 0;
   return Boolean(
-    activityDisclosureSections(activity).length
+    activity.output_ref
+      || activityDisclosureSections(activity).length
       || activity.file_changes?.length
       || activity.image_urls?.length,
   );
@@ -91,14 +100,16 @@ export function ActivitySheetHost({
   const theme = useTheme();
   const reducedMotion = useReducedMotion();
   const sheet = useRef<BottomSheetMethods>(null);
-  const [target, setTarget] = useState<ActivityGroupTarget | null>(null);
+  const [target, setTarget] = useState<(ActivityGroupTarget & { sessionId: string }) | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [detailOpen, setDetailOpen] = useState(false);
   const open = useCallback<OpenActivityGroup>((next) => {
     setSelectedId(null);
-    setTarget(next);
-  }, []);
+    setDetailOpen(false);
+    setTarget({ ...next, sessionId: session.id });
+  }, [session.id]);
 
-  const block = target ? findActivityBlock(session, target) : null;
+  const block = target?.sessionId === session.id ? findActivityBlock(session, target) : null;
   const activities = block ? activitiesForBlock(block) : [];
   const selected = selectedId
     ? activities.find((activity) => activity.id === selectedId) ?? null
@@ -111,6 +122,7 @@ export function ActivitySheetHost({
     transform: [{ translateX: -pageWidth.value * progress.value }],
   }));
   function slideTo(page: 0 | 1) {
+    setDetailOpen(page === 1);
     progress.value = reducedMotion
       ? page
       : withTiming(page, { duration: 260, easing: Easing.bezier(0.32, 0.72, 0.25, 1) });
@@ -172,7 +184,7 @@ export function ActivitySheetHost({
                         />
                         <Text style={[styles.backLabel, { color: NativeTint }]}>Back</Text>
                       </Pressable>
-                      <ActivityDetail activity={selected} />
+                      <ActivityDetail sessionId={session.id} activity={selected} open={detailOpen} />
                     </>
                   ) : null}
                 </View>
@@ -279,7 +291,9 @@ function RowState({ activity, hasDetail }: { activity: ActivityItem; hasDetail: 
 }
 
 /** Page two: everything the desktop shows in an expanded card. */
-function ActivityDetail({ activity }: { activity: ActivityItem }) {
+function ActivityDetail({
+  sessionId, activity, open,
+}: { sessionId: string; activity: ActivityItem; open: boolean }) {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
   const reasoning = activity.reasoning ? activity.reasoning.content.trim() : '';
@@ -315,7 +329,7 @@ function ActivityDetail({ activity }: { activity: ActivityItem }) {
         <ReasoningText content={plainReasoning(reasoning)} live={!activity.complete} />
       ) : (
         <>
-          {sections.map((section) => (
+          {sections.map((section) => section.kind === 'output' && open && activity.output_ref ? null : (
             <DetailSection
               content={section.content}
               key={section.kind}
@@ -323,6 +337,14 @@ function ActivityDetail({ activity }: { activity: ActivityItem }) {
               mono={section.kind !== 'detail'}
             />
           ))}
+          {open && activity.output_ref ? (
+            <ActivityOutput
+              key={JSON.stringify([sessionId, activity.output_ref])}
+              sessionId={sessionId}
+              outputId={activity.output_ref}
+              preview={activity.output ?? ''}
+            />
+          ) : null}
           {changes.map((change) => (
             <FileChange change={change} key={change.path} />
           ))}
@@ -338,6 +360,83 @@ function ActivityDetail({ activity }: { activity: ActivityItem }) {
         </>
       )}
     </ScrollView>
+  );
+}
+
+function ActivityOutput({
+  sessionId,
+  outputId,
+  preview,
+}: {
+  sessionId: string;
+  outputId: string;
+  preview: string;
+}) {
+  const theme = useTheme();
+  const { client, activeProfile, phase, connections } = useDaemon();
+  const [index, setIndex] = useState(0);
+  const options = toolOutputQuery(
+    phase === 'connected' ? client : null,
+    [activeProfile?.id ?? '', connections],
+    sessionId,
+    outputId,
+  );
+  const query = useQuery(options);
+  const content = options.enabled && query.data != null ? query.data : preview;
+  const page = toolOutputPage(content, index);
+  return (
+    <View style={styles.section}>
+      {query.isFetching ? (
+        <Text accessibilityLiveRegion="polite" style={{ color: theme.textSecondary }}>
+          Loading output…
+        </Text>
+      ) : null}
+      {options.enabled && query.isError ? (
+        <OutputButton label="Retry loading output" onPress={() => void query.refetch()} />
+      ) : null}
+      {page.pages > 1 ? (
+        <View style={styles.outputPages}>
+          <OutputButton
+            label="‹ Previous"
+            disabled={page.index === 0}
+            onPress={() => setIndex(page.index - 1)}
+          />
+          <Text accessibilityLiveRegion="polite" style={{ color: theme.textSecondary }}>
+            {page.index + 1} / {page.pages}
+          </Text>
+          <OutputButton
+            label="Next ›"
+            disabled={page.index + 1 === page.pages}
+            onPress={() => setIndex(page.index + 1)}
+          />
+        </View>
+      ) : null}
+      <DetailSection label="Output" content={page.text} mono />
+    </View>
+  );
+}
+
+function OutputButton({
+  label, disabled = false, onPress,
+}: { label: string; disabled?: boolean; onPress: () => void }) {
+  const theme = useTheme();
+  const [focused, setFocused] = useState(false);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      focusable={!disabled}
+      tabIndex={disabled ? -1 : 0}
+      onBlur={() => setFocused(false)}
+      onFocus={() => setFocused(true)}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.pageButton,
+        { borderColor: focused ? NativeTint : 'transparent', opacity: pressed ? 0.6 : 1 },
+      ]}>
+      <Text style={{ color: disabled ? theme.textTertiary : NativeTint }}>{label}</Text>
+    </Pressable>
   );
 }
 
@@ -538,6 +637,11 @@ const styles = StyleSheet.create({
   statusText: { fontSize: 13 },
   stats: { fontVariant: ['tabular-nums'], fontWeight: '600' },
   section: { gap: 6 },
+  outputPages: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  pageButton: {
+    minHeight: 44, minWidth: 56, justifyContent: 'center', alignItems: 'center',
+    borderWidth: 1, borderRadius: Radius.small, paddingHorizontal: 4,
+  },
   sectionLabel: {
     fontSize: 11.5,
     fontWeight: '600',

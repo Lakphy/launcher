@@ -107,7 +107,12 @@ impl AmpDriver {
             Some(ProviderResumeCursor::Amp {
                 thread_id,
                 fork_context,
-            }) => ((!thread_id.is_empty()).then_some(thread_id), fork_context),
+            }) => {
+                if thread_id.trim().is_empty() {
+                    return Err(anyhow!("Cannot restore Amp without a thread ID"));
+                }
+                (Some(thread_id), fork_context)
+            }
             Some(cursor) => {
                 return Err(anyhow!(
                     "cannot resume Amp from a {} cursor",
@@ -256,48 +261,23 @@ impl AmpDriver {
                                 });
                                 continue;
                             }
-                            let written = write_line(
-                                &mut stdin,
-                                &json!({
-                                    "type": "user",
-                                    "steer": true,
-                                    "message": {
-                                        "role": "user",
-                                        "content": [{"type": "text", "text": text}]
-                                    }
-                                }),
-                            );
-                            match written {
-                                Ok(()) => {
-                                    let _ = writer_events
-                                        .send(DriverEvent::SteerAccepted { message: text });
-                                }
-                                Err(error) => {
-                                    let _ = writer_events.send(DriverEvent::SteerRejected {
-                                        message: text,
-                                        reason: tr!(
-                                            "errors.provider_transport_write",
-                                            provider = "Amp",
-                                            error = error
-                                        ),
+                            if !write_steer(&mut stdin, text, &writer_events) {
+                                // Stdin is gone, so the running turn cannot
+                                // settle from the CLI side either.
+                                let _ = writer_events.send(DriverEvent::Error(tr!(
+                                    "errors.provider_transport_write_short",
+                                    provider = "Amp"
+                                )));
+                                if std::mem::take(&mut *writer_turn.lock()) {
+                                    let _ = writer_events.send(DriverEvent::TurnFinished {
+                                        success: false,
+                                        summary: Some(tr!(
+                                            "errors.provider_stopped_receiving",
+                                            provider = "Amp"
+                                        )),
                                     });
-                                    // Stdin is gone, so the running turn cannot
-                                    // settle from the CLI side either.
-                                    let _ = writer_events.send(DriverEvent::Error(tr!(
-                                        "errors.provider_transport_write_short",
-                                        provider = "Amp"
-                                    )));
-                                    if std::mem::take(&mut *writer_turn.lock()) {
-                                        let _ = writer_events.send(DriverEvent::TurnFinished {
-                                            success: false,
-                                            summary: Some(tr!(
-                                                "errors.provider_stopped_receiving",
-                                                provider = "Amp"
-                                            )),
-                                        });
-                                    }
-                                    break;
                                 }
+                                break;
                             }
                         }
                         CommandMessage::Shutdown => break,
@@ -392,6 +372,38 @@ impl DriverControl for AmpDriver {
 impl Drop for AmpDriver {
     fn drop(&mut self) {
         let _ = self.commands.send(CommandMessage::Shutdown);
+    }
+}
+
+fn write_steer(writer: &mut impl Write, message: String, events: &impl DriverEventSink) -> bool {
+    let result = write_line(
+        writer,
+        &json!({
+            "type": "user",
+            "steer": true,
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": message}]
+            }
+        }),
+    );
+    match result {
+        Ok(()) => {
+            let _ = events.send(DriverEvent::SteerAccepted { message });
+            true
+        }
+        Err(error) => {
+            // The CLI may have consumed a complete line before flush failed.
+            let _ = events.send(DriverEvent::SteerUnconfirmed {
+                message,
+                reason: tr!(
+                    "errors.provider_transport_write",
+                    provider = "Amp",
+                    error = error
+                ),
+            });
+            false
+        }
     }
 }
 
@@ -640,8 +652,19 @@ fn handle_message(
             let message = value
                 .get("error")
                 .and_then(Value::as_str)
+                .or_else(|| value.get("result").and_then(Value::as_str))
                 .unwrap_or("Amp reported an error");
             let _ = events.send(DriverEvent::Error(message.to_owned()));
+            // A failed result has no following assistant end_turn. The
+            // process can remain open to accept the next prompt.
+            if std::mem::take(&mut *turn_active.lock()) {
+                state.children.clear();
+                state.tools.clear();
+                let _ = events.send(DriverEvent::TurnFinished {
+                    success: false,
+                    summary: Some(message.to_owned()),
+                });
+            }
         }
         Some("system") => {
             if let Some(message) = value.get("error").and_then(Value::as_str) {
@@ -656,6 +679,79 @@ fn handle_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_resume_cursor_does_not_start_an_unrelated_session() {
+        let (events, rx) = crate::driver::test_event_channel();
+        let error = AmpDriver::start(
+            DriverStartOptions {
+                binary: "unused".into(),
+                cwd: std::env::temp_dir(),
+                mode: RuntimeMode::FullAccess,
+                model: None,
+                reasoning_effort: None,
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                computer_use_enabled: false,
+                provider_cursor: Some(ProviderResumeCursor::Amp {
+                    thread_id: "".into(),
+                    fork_context: None,
+                }),
+            },
+            events,
+        )
+        .err()
+        .expect("a blank native ID must not open a new session");
+        assert!(error.to_string().contains("Cannot restore Amp"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn amp_error_result_closes_the_steering_window_without_an_end_turn() {
+        let (events, rx) = crate::driver::test_event_channel();
+        let active = Mutex::new(true);
+        let mut state = AmpStreamState::default();
+        let error = json!({"type":"result","is_error":true,"result":"failed"});
+        assert!(!handle_message(&error, &events, &active, &mut state));
+        assert!(!*active.lock());
+        assert!(matches!(rx.try_recv(), Ok(DriverEvent::Error(error)) if error == "failed"));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DriverEvent::TurnFinished { success: false, .. })
+        ));
+        handle_message(
+            &json!({"type":"assistant","message":{"stop_reason":"end_turn"}}),
+            &events,
+            &active,
+            &mut state,
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_flush_failure_after_the_steer_line_does_not_requeue_it() {
+        struct FailedFlush(Vec<u8>);
+        impl Write for FailedFlush {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let (events, rx) = crate::driver::test_event_channel();
+        let mut wire = FailedFlush(Vec::new());
+        assert!(!write_steer(&mut wire, "second".into(), &events));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&wire.0).unwrap()["steer"],
+            true
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(DriverEvent::SteerUnconfirmed {message,..}) if message == "second")
+        );
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn amp_child_end_turn_and_tool_output_never_settle_the_parent() {

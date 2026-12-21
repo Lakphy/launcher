@@ -1378,7 +1378,7 @@ pub(super) fn activity_disclosure_sections(
                 kind: ActivityDisclosureSectionKind::Output,
                 content: output.to_owned(),
             });
-        } else if !activity.image_urls.is_empty() {
+        } else if activity.output_ref.is_some() || !activity.image_urls.is_empty() {
             sections.push(ActivityDisclosureSection {
                 kind: ActivityDisclosureSectionKind::Output,
                 content: String::new(),

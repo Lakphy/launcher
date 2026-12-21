@@ -482,7 +482,7 @@ mode.auto: 自动
 mode.full_access: 完全访问
 mode.supervised_description: 执行命令或修改文件前先征求许可
 mode.auto_accept_edits_description: 自动批准文件修改，执行其他操作前先询问
-mode.auto_description: 由 AI 审核并批准常规操作；高风险操作仍会询问
+mode.auto_description: 按代理策略处理常规操作，其余审批交由你确认
 mode.full_access_description: 无需确认即可执行命令和修改文件
 agent_preset.standard: 标准模式
 agent_preset.code: 代码模式
@@ -1267,6 +1267,13 @@ provider_page.section_quota: 额度
 provider_page.section_skills: 技能
 provider_page.section_mcp: MCP
 provider_page.filter_placeholder: 搜索筛选…
+provider_page.instance: "实例 %{id}"
+provider_page.login_verified: "已通过配额查询验证账号"
+provider_page.login_unknown: "登录状态未验证"
+provider_page.catalog_live: "实时模型目录"
+provider_page.catalog_cached: "缓存模型目录"
+provider_page.catalog_builtin: "内置模型目录"
+provider_page.instance_changed: "此任务来自实例 %{old}，当前实例 %{current} 可能无法读取原会话。续接前请核对 CLI 账号。"
 provider_page.status_installed: 已安装
 provider_page.status_not_installed: 未安装
 provider_page.status_disabled: 已禁用
@@ -1387,3 +1394,19 @@ pi_stats.unavailable: 当前 Pi 会话暂不可用统计数据。
 commands.commit_in_progress: 当前已有 Git 提交正在进行中
 commands.rename_unchanged: "会话标题已经是「%{title}」"
 commands.no_active_session: 当前没有可操作的会话
+codex.file_approval: "审批文件修改"
+codex.network_approval: "审批网络访问"
+codex.stdin_approval: "审批终端输入"
+codex.command_approval: "审批命令"
+codex.permissions_approval: "审批网络和文件访问"
+codex.filesystem_approval: "审批文件访问"
+codex.allow_turn: "本轮允许"
+codex.network_only: "本轮仅允许网络"
+codex.files_only: "本轮仅允许文件"
+codex.url_done: "我已在浏览器中完成"
+codex.steer_unconfirmed: "本轮结束前，Codex 未确认收到这条插话。请先检查对话内容再重试。"
+
+mode.adjusted: 代理已从「%{requested}」调整为「%{effective}」
+session.steer_unknown: 插话未确认，请核对代理记录后再决定是否重发。%{message}
+
+codex.skip_optional: "跳过此可选字段"

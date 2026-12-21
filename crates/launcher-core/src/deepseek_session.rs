@@ -802,12 +802,27 @@ fn execute_text_command(
     }
 }
 
+/// A matched server response explicitly reported failure. Transport errors
+/// and malformed responses leave delivery uncertain.
+#[derive(Debug)]
+pub(crate) struct RpcRejected(String);
+
+impl std::fmt::Display for RpcRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RpcRejected {}
+
 fn rpc_result_value(method: &str, response: &Value) -> anyhow::Result<Value> {
     let result = response
         .get("result")
         .ok_or_else(|| anyhow!("DeepSeek Harness returned no {method} result"))?;
-    if result.get("ok").and_then(Value::as_bool) == Some(true) {
-        return Ok(result.get("value").cloned().unwrap_or(Value::Null));
+    match result.get("ok").and_then(Value::as_bool) {
+        Some(true) => return Ok(result.get("value").cloned().unwrap_or(Value::Null)),
+        Some(false) => {}
+        None => bail!("DeepSeek Harness returned an invalid {method} result"),
     }
     let error = result.get("error").unwrap_or(&Value::Null);
     let code = error
@@ -818,7 +833,10 @@ fn rpc_result_value(method: &str, response: &Value) -> anyhow::Result<Value> {
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or("unknown error");
-    bail!("DeepSeek Harness {method} failed ({code}): {message}")
+    Err(RpcRejected(format!(
+        "DeepSeek Harness {method} failed ({code}): {message}"
+    ))
+    .into())
 }
 
 fn parse_ready_port(line: &str) -> Option<u16> {
@@ -1105,6 +1123,28 @@ impl WebSocketReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_negative_rpc_results_are_rejections() {
+        let negative = json!({"result":{"ok":false,"error":{"code":"busy","message":"try later"}}});
+        let error = rpc_result_value("session.prompt", &negative).unwrap_err();
+        assert!(error.is::<RpcRejected>());
+        assert_eq!(
+            error.to_string(),
+            "DeepSeek Harness session.prompt failed (busy): try later"
+        );
+        for response in [
+            json!({}),
+            json!({"result":{}}),
+            json!({"result":{"ok":"false"}}),
+        ] {
+            assert!(
+                !rpc_result_value("session.prompt", &response)
+                    .unwrap_err()
+                    .is::<RpcRejected>()
+            );
+        }
+    }
 
     #[test]
     fn command_retries_only_the_legacy_image_descriptor_rejection() {

@@ -122,6 +122,14 @@ impl ContextWindows for HashMap<String, u64> {
     }
 }
 
+enum PermissionDecision {
+    User(String),
+    Automatic {
+        request: OpenCodePermissionRequest,
+        message: Option<String>,
+    },
+}
+
 enum DriverCommand {
     Prompt(String),
     Steer(String),
@@ -129,7 +137,7 @@ enum DriverCommand {
     StopChild(BackgroundWorkKey, String),
     Respond {
         request_id: String,
-        option_id: String,
+        decision: PermissionDecision,
     },
     RespondUserInput {
         request_id: String,
@@ -221,16 +229,6 @@ enum TurnState {
     },
 }
 
-/// The prompt or steer whose inbox entry has not been delivered yet.
-#[derive(Clone, Debug)]
-struct PendingInput {
-    inbox_id: String,
-    message: String,
-    /// Whether a cancelled entry goes back to the app's follow-up queue: only
-    /// a steer does, because a prompt is already in the transcript.
-    steer: bool,
-}
-
 struct ChildSession {
     item: BackgroundWorkItem,
     permissions: OpenCodePermissionState,
@@ -313,7 +311,9 @@ struct StreamState {
     /// The forms Launcher has surfaced, with their fields: a reply must round-trip
     /// each field's own `key` rather than rely on positional answers.
     forms: HashMap<String, Vec<FormField>>,
-    pending_input: Option<PendingInput>,
+    /// A POST reserves an inbox entry. The delivery/cancellation event
+    /// acknowledges that individual steer, even when several overlap.
+    pending_steers: HashMap<String, String>,
     /// The connection this state belongs to; a reconciliation answer from a
     /// superseded pass must not overwrite newer state.
     generation: u64,
@@ -352,13 +352,78 @@ impl StreamState {
             turn: TurnState::Idle,
             permissions: OpenCodePermissionState::default(),
             forms: HashMap::new(),
-            pending_input: None,
+            pending_steers: HashMap::new(),
             generation,
             model,
             unknown: HashMap::new(),
             stop_pending: false,
             reconnecting: false,
             resume_deadline: None,
+        }
+    }
+
+    // Only a successful, owner-scoped snapshot can withdraw cards that were
+    // answered by another client during an SSE gap.
+    fn reconcile_permissions(
+        &mut self,
+        owner: &str,
+        present: &HashSet<&str>,
+        events: &impl DriverEventSink,
+    ) {
+        let permissions = if owner == self.session_id {
+            &mut self.permissions
+        } else if let Some(child) = self.children.get_mut(owner) {
+            &mut child.permissions
+        } else {
+            return;
+        };
+        permissions.pending.retain(|id, _| {
+            if present.contains(id.as_str()) {
+                return true;
+            }
+            self.child_requests.remove(id);
+            let _ = events.send(DriverEvent::RequestResolved {
+                request_id: id.clone(),
+            });
+            false
+        });
+        permissions.responding.retain(|id| {
+            if present.contains(id.as_str()) {
+                return true;
+            }
+            self.child_requests.remove(id);
+            false
+        });
+    }
+
+    fn reconcile_forms(
+        &mut self,
+        owner: &str,
+        present: &HashSet<&str>,
+        events: &impl DriverEventSink,
+    ) {
+        self.forms.retain(|id, _| {
+            if self.child_requests.get(id).unwrap_or(&self.session_id) != owner
+                || present.contains(id.as_str())
+            {
+                return true;
+            }
+            self.child_requests.remove(id);
+            let _ = events.send(DriverEvent::RequestResolved {
+                request_id: id.clone(),
+            });
+            false
+        });
+    }
+
+    fn set_mode(&mut self, mode: RuntimeMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.permissions.approved.clear();
+        for child in self.children.values_mut() {
+            child.permissions.approved.clear();
         }
     }
 
@@ -391,6 +456,12 @@ impl StreamState {
         let TurnState::Running { outcome } = std::mem::take(&mut self.turn) else {
             return;
         };
+        for (_, message) in self.pending_steers.drain() {
+            let _ = events.send(DriverEvent::SteerUnconfirmed {
+                message,
+                reason: "OpenCode did not confirm inbox delivery".into(),
+            });
+        }
         let outcome = outcome.or(fallback).unwrap_or(TurnOutcome {
             success: true,
             summary: None,
@@ -414,6 +485,7 @@ impl StreamState {
     /// Drops the open turn without a `TurnFinished`, because the app already
     /// ended it: the next prompt must open a fresh turn.
     fn abandon_turn(&mut self) {
+        self.pending_steers.clear();
         self.drop_turn_scratch();
         self.turn = TurnState::Idle;
     }
@@ -421,6 +493,8 @@ impl StreamState {
     fn drop_turn_scratch(&mut self) {
         self.permissions.pending.clear();
         self.permissions.responding.clear();
+        self.forms
+            .retain(|id, _| self.child_requests.contains_key(id));
         self.parts.clear();
         self.step = None;
         self.reconnecting = false;
@@ -783,7 +857,7 @@ impl DriverControl for OpenCodeDriver {
     fn respond(&self, request_id: String, option_id: String) {
         let _ = self.commands.send(DriverCommand::Respond {
             request_id,
-            option_id,
+            decision: PermissionDecision::User(option_id),
         });
     }
 
@@ -882,6 +956,17 @@ fn model_ref(model: Option<&str>, reasoning_effort: Option<&str>) -> Option<Mode
             .map(str::to_owned)
             .filter(|variant| !variant.is_empty()),
     })
+}
+
+// No selection leaves the provider's own model alone. An explicit
+// invalid model or a variant without a model must not be reported applied.
+fn requested_model(model: Option<&str>, effort: Option<&str>) -> anyhow::Result<Option<ModelRef>> {
+    if model.is_none() && effort.is_none() {
+        return Ok(None);
+    }
+    model_ref(model, effort)
+        .map(Some)
+        .context("OpenCode requires a provider/model selection")
 }
 
 /// The agent this session runs.
@@ -1001,9 +1086,11 @@ fn stripped(value: Option<&Value>) -> Option<Value> {
 /// terminal.
 fn auto_replies(mode: RuntimeMode, action: &str) -> bool {
     match mode {
-        RuntimeMode::Ask => false,
+        // The native agent already allowed its routine actions. An
+        // outstanding ask must not silently become full access in Auto.
+        RuntimeMode::Ask | RuntimeMode::Auto => false,
         RuntimeMode::AutoAcceptEdits => matches!(action, "edit" | "write" | "patch"),
-        RuntimeMode::Auto | RuntimeMode::FullAccess => true,
+        RuntimeMode::FullAccess => true,
     }
 }
 
@@ -1042,35 +1129,23 @@ fn handle_command(worker: &Worker, message: DriverCommand, state: &mut StreamSta
             // The user moved on; a run they stopped earlier is theirs again.
             state.stop_pending = false;
             state.begin_turn(events);
-            match submit_prompt(worker, &endpoint, &text, None) {
-                Ok(Some(inbox)) => {
-                    // Not a steer, whatever delivery the server reports: it
-                    // picks `steer` for a prompt into an idle session, and a
-                    // prompt must never fall back into the app's follow-up
-                    // queue — the transcript already shows it.
-                    state.pending_input = Some(PendingInput {
-                        inbox_id: inbox.id,
-                        message: text,
-                        steer: false,
-                    });
-                }
-                Ok(None) => state.pending_input = None,
-                Err(error) => {
-                    let _ = events.send(DriverEvent::Error(tr!(
-                        "errors.provider_rejected_prompt_detail",
-                        provider = "OpenCode",
-                        error = error
-                    )));
-                    // `session.idle` never arrives for a turn that never
-                    // started, so settle it here instead of spinning forever.
-                    state.settle(
-                        events,
-                        Some(TurnOutcome {
-                            success: false,
-                            summary: Some(tr!("errors.provider_start_turn", provider = "OpenCode")),
-                        }),
-                    );
-                }
+            // A primary prompt is already in the transcript. Only steers
+            // can be returned to the local queue after an inbox cancellation.
+            if let Err(error) = submit_prompt(worker, &endpoint, &text, None) {
+                let _ = events.send(DriverEvent::Error(tr!(
+                    "errors.provider_rejected_prompt_detail",
+                    provider = "OpenCode",
+                    error = error
+                )));
+                // `session.idle` never arrives for a turn that never
+                // started, so settle it here instead of spinning forever.
+                state.settle(
+                    events,
+                    Some(TurnOutcome {
+                        success: false,
+                        summary: Some(tr!("errors.provider_start_turn", provider = "OpenCode")),
+                    }),
+                );
             }
         }
         DriverCommand::Steer(text) => {
@@ -1093,27 +1168,25 @@ fn handle_command(worker: &Worker, message: DriverCommand, state: &mut StreamSta
                             Delivery::Steer,
                         );
                     }
-                    state.pending_input = Some(PendingInput {
-                        inbox_id: inbox.id,
-                        message: text.clone(),
-                        steer: true,
-                    });
-                    // The inbox event is authoritative; this 2xx is only the
-                    // fallback for a response Launcher never sees.
-                    let _ = events.send(DriverEvent::SteerAccepted { message: text });
+                    state.pending_steers.insert(inbox.id, text);
                 }
+                // Native commands acknowledge with 204 and have no inbox.
                 Ok(None) => {
                     let _ = events.send(DriverEvent::SteerAccepted { message: text });
                 }
                 Err(error) => {
-                    let _ = events.send(DriverEvent::SteerRejected {
-                        message: text,
-                        reason: tr!(
-                            "errors.provider_rejected_steer",
-                            provider = "OpenCode",
-                            error = error
-                        ),
-                    });
+                    let reason = error.to_string();
+                    let event = match error.status() {
+                        Some(400..=407 | 409..=499) => DriverEvent::SteerRejected {
+                            message: text,
+                            reason,
+                        },
+                        _ => DriverEvent::SteerUnconfirmed {
+                            message: text,
+                            reason,
+                        },
+                    };
+                    let _ = events.send(event);
                 }
             }
         }
@@ -1143,7 +1216,7 @@ fn handle_command(worker: &Worker, message: DriverCommand, state: &mut StreamSta
         }
         DriverCommand::Respond {
             request_id,
-            option_id,
+            decision,
         } => {
             let target = state
                 .child_requests
@@ -1158,19 +1231,9 @@ fn handle_command(worker: &Worker, message: DriverCommand, state: &mut StreamSta
             } else {
                 return true;
             };
-            if !permissions.pending.contains_key(&request_id)
-                && !permissions.responding.contains(&request_id)
+            for (request_id, reply) in
+                permission_replies(permissions, &request_id, decision, state.mode, events)
             {
-                return true;
-            }
-            for (request_id, option_id) in
-                support::permission_responses(permissions, &request_id, &option_id)
-            {
-                let reply = match option_id.as_str() {
-                    "reject" => PermissionReply::Reject,
-                    // Never `always`: see the module doc.
-                    _ => PermissionReply::Once,
-                };
                 if let Err(error) =
                     opencode_api::reply_permission(&endpoint, target, &request_id, reply)
                 {
@@ -1228,10 +1291,12 @@ fn apply_options(
     options: &SessionOptions,
     state: &mut StreamState,
 ) -> bool {
-    let model = model_ref(
+    let Ok(model) = requested_model(
         options.model.as_deref(),
         options.reasoning_effort.as_deref(),
-    );
+    ) else {
+        return false;
+    };
     if model != state.model
         && let Some(model) = model.as_ref()
         && opencode_api::switch_model(endpoint, &worker.session_id, model).is_err()
@@ -1241,7 +1306,7 @@ fn apply_options(
     if model.is_some() {
         state.model = model;
     }
-    state.mode = options.mode;
+    state.set_mode(options.mode);
     true
 }
 
@@ -1270,8 +1335,15 @@ fn recover_interactions(
     state: &mut StreamState,
 ) -> bool {
     let mut blocked = false;
-    if let Ok(pending) = opencode_api::list_permissions(endpoint, owner) {
+    if let Ok(pending) = opencode_api::list_permissions(endpoint, owner)
+        && pending.iter().all(|request| request.session_id == owner)
+    {
         blocked = !pending.is_empty();
+        state.reconcile_permissions(
+            owner,
+            &pending.iter().map(|p| p.id.as_str()).collect(),
+            &worker.events,
+        );
         for request in pending {
             // `PermissionRequest` is a read type; the decoder wants the wire
             // shape, so the snapshot is re-expressed rather than re-decoded.
@@ -1296,8 +1368,15 @@ fn recover_interactions(
             }
         }
     }
-    if let Ok(forms) = opencode_api::list_forms(endpoint, owner) {
+    if let Ok(forms) = opencode_api::list_forms(endpoint, owner)
+        && forms.iter().all(|form| form.session_id == owner)
+    {
         blocked = blocked || !forms.is_empty();
+        state.reconcile_forms(
+            owner,
+            &forms.iter().map(|f| f.id.as_str()).collect(),
+            &worker.events,
+        );
         for form in forms {
             if owner != worker.session_id {
                 state
@@ -1362,14 +1441,23 @@ fn reconcile(worker: &Worker, state: &mut StreamState, generation: u64, resume: 
     // resumed turn is live, and the three-state dedupe absorbs the overlap
     // with frames already buffered in the hub channel.
     let blocked = recover_interactions(worker, &endpoint, &worker.session_id, state);
-    if let Ok(inbox) = opencode_api::list_inbox(&endpoint, &worker.session_id) {
-        let undelivered = state.pending_input.as_ref().is_some_and(|pending| {
-            inbox
-                .iter()
-                .any(|entry| entry.get("id").and_then(Value::as_str) == Some(&pending.inbox_id))
-        });
-        if !undelivered {
-            state.pending_input = None;
+    if !state.pending_steers.is_empty()
+        && let Ok(inbox) = opencode_api::list_inbox(&endpoint, &worker.session_id)
+    {
+        // Disappearance while disconnected can mean delivery or cancellation.
+        // Never retry an entry based on its absence alone.
+        let present: HashSet<_> = inbox
+            .iter()
+            .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+            .collect();
+        for (_, message) in state
+            .pending_steers
+            .extract_if(|id, _| !present.contains(id.as_str()))
+        {
+            let _ = events.send(DriverEvent::SteerUnconfirmed {
+                message,
+                reason: "OpenCode inbox changed while disconnected".into(),
+            });
         }
     }
 
@@ -1434,6 +1522,9 @@ fn reconcile(worker: &Worker, state: &mut StreamState, generation: u64, resume: 
             }
             if running {
                 recover_interactions(worker, &endpoint, &info.id, state);
+            } else if known {
+                state.reconcile_permissions(&info.id, &HashSet::new(), events);
+                state.reconcile_forms(&info.id, &HashSet::new(), events);
             }
         }
     }
@@ -1823,6 +1914,9 @@ fn handle_child_event(
             state.child_requests.retain(|request, session| {
                 if session == id {
                     state.forms.remove(request);
+                    let _ = events.send(DriverEvent::RequestResolved {
+                        request_id: request.to_owned(),
+                    });
                     return false;
                 }
                 true
@@ -1880,7 +1974,11 @@ fn handle_child_event(
                 .and_then(Value::as_str)
             {
                 state.child_requests.remove(request);
-                child.permissions.pending.remove(request);
+                if child.permissions.pending.remove(request).is_some() {
+                    let _ = events.send(DriverEvent::RequestResolved {
+                        request_id: request.to_owned(),
+                    });
+                }
                 child.permissions.responding.remove(request);
             }
         }
@@ -1893,7 +1991,11 @@ fn handle_child_event(
         "form.replied" | "form.cancelled" => {
             if let Some(request) = data.get("id").and_then(Value::as_str) {
                 state.child_requests.remove(request);
-                state.forms.remove(request);
+                if state.forms.remove(request).is_some() {
+                    let _ = events.send(DriverEvent::RequestResolved {
+                        request_id: request.to_owned(),
+                    });
+                }
             }
         }
         _ => {}
@@ -2115,40 +2217,23 @@ fn handle_event(
         // Inbox and steering.
         // Every inbox event names its entry `inboxID`; only the prompt answer
         // calls it `id`.
-        "session.inbox.enqueued" => {
+        "session.inbox.enqueued" => {}
+        "session.inbox.delivered" | "session.inbox.cancelled" => {
             let Some(id) = data.get("inboxID").and_then(Value::as_str) else {
                 return;
             };
-            let Some(pending) = state.pending_input.as_mut() else {
+            let Some(message) = state.pending_steers.remove(id) else {
                 return;
             };
-            if pending.inbox_id.is_empty() {
-                pending.inbox_id = id.to_owned();
-            }
-        }
-        "session.inbox.delivered" => {
-            if state.pending_input.as_ref().is_some_and(|pending| {
-                Some(pending.inbox_id.as_str()) == data.get("inboxID").and_then(Value::as_str)
-            }) {
-                state.pending_input = None;
-            }
-        }
-        // Another client cancelled the entry, or a move dropped it.
-        "session.inbox.cancelled" => {
-            let Some(pending) = state.pending_input.as_ref() else {
-                return;
-            };
-            if Some(pending.inbox_id.as_str()) != data.get("inboxID").and_then(Value::as_str) {
-                return;
-            }
-            // The app falls back to its own follow-up queue.
-            if pending.steer {
-                let _ = events.send(DriverEvent::SteerRejected {
-                    message: pending.message.clone(),
+            let event = if kind == "session.inbox.delivered" {
+                DriverEvent::SteerAccepted { message }
+            } else {
+                DriverEvent::SteerRejected {
+                    message,
                     reason: tr!("errors.provider_rejected_prompt", provider = "OpenCode"),
-                });
-            }
-            state.pending_input = None;
+                }
+            };
+            let _ = events.send(event);
         }
 
         // Permissions.
@@ -2161,7 +2246,11 @@ fn handle_event(
                 .or_else(|| data.get("id"))
                 .and_then(Value::as_str)
             {
-                state.permissions.pending.remove(request_id);
+                if state.permissions.pending.remove(request_id).is_some() {
+                    let _ = events.send(DriverEvent::RequestResolved {
+                        request_id: request_id.to_owned(),
+                    });
+                }
                 state.permissions.responding.remove(request_id);
             }
         }
@@ -2178,7 +2267,11 @@ fn handle_event(
         }
         "form.replied" | "form.cancelled" => {
             if let Some(id) = data.get("id").and_then(Value::as_str) {
-                state.forms.remove(id);
+                if state.forms.remove(id).is_some() {
+                    let _ = events.send(DriverEvent::RequestResolved {
+                        request_id: id.to_owned(),
+                    });
+                }
             }
         }
 
@@ -2791,27 +2884,87 @@ fn request_session_permission(
     if permissions.pending.contains_key(request_id) || permissions.responding.contains(request_id) {
         return;
     }
+    let message = data
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     if auto_replies(mode, &request.permission) || permissions.is_approved(&request) {
         permissions.responding.insert(request_id.to_owned());
         // Posted back through the worker's own channel rather than inline so
         // one slow reply cannot stall the decoding of the frames behind it.
         let _ = commands.send(DriverCommand::Respond {
             request_id: request_id.to_owned(),
-            option_id: "once".into(),
+            decision: PermissionDecision::Automatic { request, message },
         });
         return;
     }
 
-    permissions
-        .pending
-        .insert(request_id.to_owned(), request.clone());
+    surface_permission(permissions, request_id, request, message, events);
+}
 
+fn permission_replies(
+    permissions: &mut OpenCodePermissionState,
+    request_id: &str,
+    decision: PermissionDecision,
+    mode: RuntimeMode,
+    events: &impl DriverEventSink,
+) -> Vec<(String, PermissionReply)> {
+    let option_id = match decision {
+        PermissionDecision::Automatic { request, message } => {
+            // A remote reply or a stricter mode may have arrived while the
+            // worker's own response command was queued.
+            if !permissions.responding.remove(request_id) {
+                return Vec::new();
+            }
+            if !auto_replies(mode, &request.permission) && !permissions.is_approved(&request) {
+                surface_permission(permissions, request_id, request, message, events);
+                return Vec::new();
+            }
+            "once".to_owned()
+        }
+        PermissionDecision::User(option) => {
+            if !permissions.pending.contains_key(request_id) {
+                return Vec::new();
+            }
+            option
+        }
+    };
+    support::permission_responses(permissions, request_id, &option_id)
+        .into_iter()
+        .map(|(id, option)| {
+            // The daemon resolves the clicked card. A session-local "always"
+            // rule can also answer other visible cards in the same batch.
+            if id != request_id {
+                let _ = events.send(DriverEvent::RequestResolved {
+                    request_id: id.clone(),
+                });
+            }
+            // Unknown options must never amount to a grant. "always" is
+            // translated into one-shot replies by permission_responses.
+            let reply = if option == "once" {
+                PermissionReply::Once
+            } else {
+                PermissionReply::Reject
+            };
+            (id, reply)
+        })
+        .collect()
+}
+
+fn surface_permission(
+    permissions: &mut OpenCodePermissionState,
+    request_id: &str,
+    request: OpenCodePermissionRequest,
+    message: Option<String>,
+    events: &impl DriverEventSink,
+) {
     let action = if request.permission.is_empty() {
         tr!("permission.run_a_tool_lower")
     } else {
         request.permission.clone()
     };
     let resources = (!request.patterns.is_empty()).then(|| request.patterns.join(", "));
+    permissions.pending.insert(request_id.to_owned(), request);
     let _ = events.send(DriverEvent::Permission {
         request_id: request_id.to_owned(),
         title: resources.clone().unwrap_or_else(|| {
@@ -2820,9 +2973,8 @@ fn request_session_permission(
                 permission = action.as_str()
             )
         }),
-        detail: data
-            .get("message")
-            .and_then(Value::as_str)
+        detail: message
+            .as_deref()
             .map(str::trim)
             .filter(|message| !message.is_empty())
             .map(str::to_owned)
@@ -2995,6 +3147,9 @@ mod tests {
         h.child(json!({"type":"permission.replied","data":{"sessionID":"c","requestID":"p"}}));
         assert!(h.state.child_requests.is_empty());
         assert!(h.state.children["c"].permissions.pending.is_empty());
+        assert!(
+            matches!(h.drain().as_slice(),[DriverEvent::RequestResolved {request_id}] if request_id == "p")
+        );
     }
 
     /// Answers each request with the next canned response, in order, and
@@ -3763,10 +3918,23 @@ mod tests {
                 "save": ["rm -rf *"]
             }
         }));
-        let Ok(DriverCommand::Respond { option_id, .. }) = harness.issued.try_recv() else {
+        let Ok(DriverCommand::Respond {
+            decision,
+            request_id,
+        }) = harness.issued.try_recv()
+        else {
             panic!("the remembered rule should answer without asking again");
         };
-        assert_eq!(option_id, "once");
+        assert_eq!(
+            permission_replies(
+                &mut harness.state.permissions,
+                &request_id,
+                decision,
+                harness.state.mode,
+                &harness.events
+            ),
+            [(request_id, PermissionReply::Once)]
+        );
         assert!(harness.drain().is_empty());
 
         harness.feed(json!({
@@ -3777,12 +3945,164 @@ mod tests {
     }
 
     #[test]
+    fn external_permission_and_form_replies_withdraw_the_visible_request_once() {
+        let mut h = Harness::new(RuntimeMode::Ask);
+        h.feed(json!({"type":"permission.asked","data":{"sessionID":"ses_1","id":"p","action":"bash","resources":["pwd"]}}));
+        assert!(matches!(
+            h.drain().as_slice(),
+            [DriverEvent::Permission { .. }]
+        ));
+        h.state.forms.insert("form".into(), vec![]);
+        for _ in 0..2 {
+            h.feed(
+                json!({"type":"permission.replied","data":{"sessionID":"ses_1","requestID":"p"}}),
+            );
+            h.feed(json!({"type":"form.cancelled","data":{"sessionID":"ses_1","id":"form"}}));
+        }
+        assert!(matches!(h.drain().as_slice(), [
+            DriverEvent::RequestResolved {request_id:a},
+            DriverEvent::RequestResolved {request_id:b},
+        ] if a=="p" && b=="form"));
+    }
+
+    #[test]
+    fn resync_withdraws_only_missing_requests_for_the_queried_owner() {
+        let mut h = Harness::new(RuntimeMode::Ask);
+        h.state
+            .children
+            .insert("c".into(), ChildSession::new("c", "ses_1"));
+        for id in ["p", "live"] {
+            h.feed(json!({"type":"permission.asked","data":{"sessionID":"ses_1","id":id,"action":"bash","resources":["pwd"]}}));
+        }
+        h.child(json!({"type":"permission.asked","data":{"sessionID":"c","id":"child","action":"bash","resources":["pwd"]}}));
+        h.state.forms.insert("parent-form".into(), vec![]);
+        h.state.forms.insert("child-form".into(), vec![]);
+        h.state
+            .child_requests
+            .insert("child-form".into(), "c".into());
+        h.drain();
+        for _ in 0..2 {
+            h.state
+                .reconcile_permissions("ses_1", &HashSet::from(["live"]), &h.events);
+            h.state.reconcile_forms("ses_1", &HashSet::new(), &h.events);
+        }
+        assert!(matches!(h.drain().as_slice(), [
+            DriverEvent::RequestResolved {request_id:a},
+            DriverEvent::RequestResolved {request_id:b},
+        ] if a=="p" && b=="parent-form"));
+        assert!(h.state.permissions.pending.contains_key("live"));
+        assert!(
+            h.state.children["c"]
+                .permissions
+                .pending
+                .contains_key("child")
+        );
+        assert!(h.state.forms.contains_key("child-form"));
+        h.state
+            .reconcile_permissions("c", &HashSet::new(), &h.events);
+        h.state.reconcile_forms("c", &HashSet::new(), &h.events);
+        assert!(h.state.child_requests.is_empty());
+        assert!(matches!(h.drain().as_slice(), [
+            DriverEvent::RequestResolved {request_id:a},
+            DriverEvent::RequestResolved {request_id:b},
+        ] if a=="child" && b=="child-form"));
+    }
+
+    #[test]
+    fn a_mode_change_rechecks_queued_grants_and_forgets_parent_and_child_rules() {
+        let mut h = Harness::new(RuntimeMode::FullAccess);
+        let mut child = ChildSession::new("c", "ses_1");
+        let rule = OpenCodePermissionRequest {
+            permission: "bash".into(),
+            patterns: vec!["pwd".into()],
+            always: vec!["*".into()],
+        };
+        child.permissions.remember(&rule);
+        h.state.children.insert("c".into(), child);
+        h.state.permissions.remember(&rule);
+        h.feed(json!({"type":"permission.asked","data":{"sessionID":"ses_1","id":"p","action":"bash","resources":["pwd"],"message":"Review"}}));
+        let DriverCommand::Respond {
+            decision,
+            request_id,
+        } = h.issued.try_recv().unwrap()
+        else {
+            panic!("missing automatic reply")
+        };
+        h.state.set_mode(RuntimeMode::Ask);
+        assert!(h.state.children["c"].permissions.approved.is_empty());
+        assert!(h.state.permissions.approved.is_empty());
+        assert!(
+            permission_replies(
+                &mut h.state.permissions,
+                &request_id,
+                decision,
+                h.state.mode,
+                &h.events
+            )
+            .is_empty()
+        );
+        assert!(
+            matches!(h.drain().as_slice(), [DriverEvent::Permission {request_id, detail, ..}] if request_id=="p" && detail=="Review")
+        );
+        assert_eq!(
+            permission_replies(
+                &mut h.state.permissions,
+                "p",
+                PermissionDecision::User("unknown".into()),
+                h.state.mode,
+                &h.events
+            ),
+            [("p".into(), PermissionReply::Reject)]
+        );
+        assert!(
+            permission_replies(
+                &mut h.state.permissions,
+                "p",
+                PermissionDecision::User("once".into()),
+                h.state.mode,
+                &h.events
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_always_choice_resolves_every_other_matching_card_exactly_once() {
+        let mut h = Harness::new(RuntimeMode::Ask);
+        for (id, action) in [("a", "bash"), ("b", "bash"), ("c", "edit")] {
+            h.feed(json!({"type":"permission.asked","data":{"sessionID":"ses_1","id":id,"action":action,"resources":["pwd"],"save":["*"]}}));
+        }
+        assert_eq!(h.drain().len(), 3);
+        assert_eq!(
+            permission_replies(
+                &mut h.state.permissions,
+                "a",
+                PermissionDecision::User("always".into()),
+                h.state.mode,
+                &h.events
+            ),
+            [
+                ("a".into(), PermissionReply::Once),
+                ("b".into(), PermissionReply::Once)
+            ]
+        );
+        h.feed(json!({"type":"permission.replied","data":{"sessionID":"ses_1","requestID":"b"}}));
+        assert!(
+            matches!(h.drain().as_slice(), [DriverEvent::RequestResolved {request_id}] if request_id=="b")
+        );
+        assert!(h.state.permissions.pending.contains_key("c"));
+    }
+
+    #[test]
     fn access_modes_decide_who_answers_a_permission() {
         for (mode, action, asks) in [
             (RuntimeMode::Ask, "edit", true),
             (RuntimeMode::AutoAcceptEdits, "edit", false),
             (RuntimeMode::AutoAcceptEdits, "bash", true),
-            (RuntimeMode::Auto, "bash", false),
+            (RuntimeMode::AutoAcceptEdits, "network", true),
+            (RuntimeMode::AutoAcceptEdits, "unknown", true),
+            (RuntimeMode::Auto, "bash", true),
+            (RuntimeMode::Auto, "unknown", true),
             (RuntimeMode::FullAccess, "bash", false),
         ] {
             let mut harness = Harness::new(mode);
@@ -4001,47 +4321,46 @@ mod tests {
         );
     }
 
-    /// A steer the service drops falls back to the app's own follow-up queue.
     #[test]
-    fn a_cancelled_steer_is_rejected_back_to_the_app() {
+    fn overlapping_inbox_steers_settle_independently_and_only_once() {
         let mut harness = Harness::new(RuntimeMode::FullAccess);
-        harness.state.pending_input = Some(PendingInput {
-            inbox_id: "msg_1".into(),
-            message: "keep going".into(),
-            steer: true,
-        });
-        // The exact payload the service sends: the entry is `inboxID`.
-        harness.feed(json!({"type": "session.inbox.cancelled", "data": {"sessionID": "ses_1", "inboxID": "msg_1"}}));
-        assert!(matches!(
-            harness.drain().as_slice(),
-            [DriverEvent::SteerRejected { message, .. }] if message == "keep going"
-        ));
-        assert!(harness.state.pending_input.is_none());
-
-        // A cancelled prompt is already in the transcript; it is not re-queued.
-        harness.state.pending_input = Some(PendingInput {
-            inbox_id: "msg_2".into(),
-            message: "first prompt".into(),
-            steer: false,
-        });
-        harness.feed(json!({"type": "session.inbox.cancelled", "data": {"sessionID": "ses_1", "inboxID": "msg_2"}}));
-        assert!(harness.drain().is_empty());
-        assert!(harness.state.pending_input.is_none());
+        harness
+            .state
+            .pending_steers
+            .insert("msg_1".into(), "keep going".into());
+        harness
+            .state
+            .pending_steers
+            .insert("msg_2".into(), "more".into());
+        for (event, id) in [
+            ("session.inbox.cancelled", "primary"),
+            ("session.inbox.delivered", "msg_2"),
+            ("session.inbox.cancelled", "msg_1"),
+            ("session.inbox.cancelled", "msg_2"),
+        ] {
+            harness.feed(json!({"type":event,"data":{"sessionID":"ses_1","inboxID":id}}));
+        }
+        assert!(matches!(harness.drain().as_slice(), [
+            DriverEvent::SteerAccepted{message:b},
+            DriverEvent::SteerRejected{message:a,..},
+        ] if b=="more" && a=="keep going"));
+        assert!(harness.state.pending_steers.is_empty());
     }
 
     #[test]
-    fn delivery_clears_the_pending_entry() {
+    fn missing_inbox_receipt_remains_unconfirmed_at_the_turn_boundary() {
         let mut harness = Harness::new(RuntimeMode::FullAccess);
-        harness.state.pending_input = Some(PendingInput {
-            inbox_id: "msg_1".into(),
-            message: "also check the tests".into(),
-            steer: true,
-        });
-        harness.feed(json!({"type": "session.inbox.delivered", "data": {"sessionID": "ses_1", "inboxID": "msg_other"}}));
-        assert!(harness.state.pending_input.is_some());
-        harness.feed(json!({"type": "session.inbox.delivered", "data": {"sessionID": "ses_1", "inboxID": "msg_1"}}));
-        assert!(harness.state.pending_input.is_none());
-        assert!(harness.drain().is_empty());
+        harness.state.begin_turn(&harness.events);
+        harness
+            .state
+            .pending_steers
+            .insert("msg_1".into(), "check tests".into());
+        harness.state.finish_turn(&harness.events);
+        assert!(matches!(harness.drain().as_slice(), [
+            DriverEvent::TurnStarted,
+            DriverEvent::SteerUnconfirmed{message,..},
+            DriverEvent::TurnFinished {success:true,..},
+        ] if message == "check tests"));
     }
 
     /// The exact retry payloads of the 2.0 schema: `session.status` nests
@@ -4123,8 +4442,9 @@ mod tests {
                 variant: Some("high".into()),
             })
         );
-        assert_eq!(model_ref(Some("bare-model"), None), None);
-        assert_eq!(model_ref(None, Some("high")), None);
+        assert!(requested_model(Some("bare-model"), None).is_err());
+        assert!(requested_model(None, Some("high")).is_err());
+        assert_eq!(requested_model(None, None).unwrap(), None);
     }
 
     #[test]

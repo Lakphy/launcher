@@ -57,7 +57,7 @@ enum CommandMessage {
         input: Value,
         answers: Vec<UserInputAnswer>,
     },
-    Options(SessionOptions),
+    Options(SessionOptions, Sender<bool>),
     StopBackgroundWork {
         key: BackgroundWorkKey,
         control_id: String,
@@ -89,6 +89,7 @@ pub struct ClaudeDriver {
     commands: Sender<CommandMessage>,
     pending_user_inputs: Arc<Mutex<HashMap<String, Value>>>,
     mode: RuntimeMode,
+    reasoning_effort: Option<String>,
 }
 
 /// The permission posture Claude is launched with.
@@ -185,7 +186,12 @@ impl ClaudeDriver {
             Some(ProviderResumeCursor::Claude {
                 session_id,
                 resume_at,
-            }) => ((!session_id.is_empty()).then_some(session_id), resume_at),
+            }) => {
+                if session_id.trim().is_empty() {
+                    return Err(anyhow!("Cannot restore Claude without a session ID"));
+                }
+                (Some(session_id), resume_at)
+            }
             Some(cursor) => {
                 return Err(anyhow!(
                     "cannot resume Claude Code from a {} cursor",
@@ -248,9 +254,14 @@ impl ClaudeDriver {
         });
 
         let (commands, command_rx) = unbounded();
-        let auto_approve = mode != RuntimeMode::Ask;
+        // Native acceptEdits/auto already made their policy decision. Any
+        // remaining callback still requires explicit approval.
+        let auto_approve = mode == RuntimeMode::FullAccess;
         let turn_active = Arc::new(Mutex::new(false));
-        let task_controls = Arc::new(Mutex::new(TaskControls::default()));
+        let task_controls = Arc::new(Mutex::new(TaskControls {
+            current_model: launch_model,
+            ..Default::default()
+        }));
         let pending_user_inputs = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
 
         let reader_events = events.clone();
@@ -284,6 +295,8 @@ impl ClaudeDriver {
                         &mut state,
                     );
                 }
+                finish_pending_steers(&state.task_controls, &reader_events);
+                state.task_controls.lock().model_requests.clear();
             })?;
 
         let writer_events = events.clone();
@@ -295,7 +308,6 @@ impl ClaudeDriver {
             .spawn(move || {
                 let mut stdin = stdin;
                 let mut next_request_id = 0_u64;
-                let mut current_model = launch_model;
                 // Without this SDK opt-in the CLI sends just the subagent's
                 // tool blocks. The response uses its own id, never a stop id.
                 if let Err(error) = write_line(&mut stdin, &initialize_request()) {
@@ -308,6 +320,7 @@ impl ClaudeDriver {
                     let written = match message {
                         CommandMessage::Prompt(text) => {
                             *writer_turn.lock() = true;
+                            task_controls.lock().prompt_fingerprint = Some(text_fingerprint(&text));
                             start_claude_title_refresh(
                                 &writer_title_refresh,
                                 &title_session_id,
@@ -323,39 +336,21 @@ impl ClaudeDriver {
                             // isReplay echo marks the moment it is absorbed.
                             // Verified against the real CLI (2.1.223). Unlike
                             // Amp, no marker is needed: folding is the default.
-                            if !*writer_turn.lock() {
-                                let _ = writer_events.send(DriverEvent::SteerRejected {
-                                    message: text,
-                                    reason: tr!(
-                                        "errors.provider_no_active_turn",
-                                        provider = "Claude"
-                                    ),
-                                });
-                                continue;
-                            }
-                            // No TurnStarted and no turn re-arm: the turn the
-                            // message joins is already running.
-                            let written = write_line(&mut stdin, &user_message_payload(&text));
-                            match &written {
-                                Ok(()) => {
-                                    let _ = writer_events
-                                        .send(DriverEvent::SteerAccepted { message: text });
-                                }
-                                Err(error) => {
+                            let mut payload = user_message_payload(&text);
+                            let uuid = Uuid::new_v4().to_string();
+                            payload["uuid"] = json!(uuid);
+                            {
+                                let active = writer_turn.lock();
+                                if !*active {
                                     let _ = writer_events.send(DriverEvent::SteerRejected {
                                         message: text,
-                                        reason: tr!(
-                                            "errors.provider_transport_write",
-                                            provider = "Claude",
-                                            error = error
-                                        ),
+                                        reason: tr!("errors.provider_no_active_turn", provider = "Claude"),
                                     });
+                                    continue;
                                 }
+                                task_controls.lock().steers.push((uuid, text));
                             }
-                            // A failed write still falls through to the shared
-                            // transport-failure path: the running turn cannot
-                            // settle once stdin is gone.
-                            written
+                            write_line(&mut stdin, &payload)
                         }
                         CommandMessage::Cancel => {
                             next_request_id += 1;
@@ -438,27 +433,29 @@ impl ClaudeDriver {
                                 }),
                             )
                         }
-                        CommandMessage::Options(options) => {
-                            // The window rides on the model id, so switching it
-                            // is the same `set_model` round trip as switching
-                            // models — verified accepted by the CLI (2.1.228).
+                        CommandMessage::Options(options, ack) => {
                             let next_model = wire_model(
                                 options.model.as_deref(),
                                 options.context_window.as_deref(),
                             );
-                            if next_model == current_model {
+                            let mut controls = task_controls.lock();
+                            if next_model == controls.current_model {
+                                let _ = ack.send(true);
                                 continue;
                             }
-                            current_model = next_model;
-                            let Some(model) = current_model.as_deref() else {
+                            let Some(model) = next_model else {
+                                let _ = ack.send(false);
                                 continue;
                             };
                             next_request_id += 1;
+                            let request_id = format!("launcher-{next_request_id}");
+                            controls.model_requests.insert(request_id.clone(), (model.clone(), ack));
+                            drop(controls);
                             write_line(
                                 &mut stdin,
                                 &json!({
                                     "type": "control_request",
-                                    "request_id": format!("launcher-{next_request_id}"),
+                                    "request_id": request_id,
                                     "request": {"subtype": "set_model", "model": model}
                                 }),
                             )
@@ -480,6 +477,8 @@ impl ClaudeDriver {
                             provider = "Claude",
                             error = error
                         )));
+                        finish_pending_steers(&task_controls, &writer_events);
+                        task_controls.lock().model_requests.clear();
                         // Nothing will settle a turn whose prompt never landed.
                         if std::mem::take(&mut *writer_turn.lock()) {
                             let _ = writer_events.send(DriverEvent::TurnFinished {
@@ -537,6 +536,7 @@ impl ClaudeDriver {
             commands,
             pending_user_inputs,
             mode,
+            reasoning_effort,
         })
     }
 }
@@ -567,7 +567,7 @@ impl DriverControl for ClaudeDriver {
     fn respond(&self, request_id: String, option_id: String) {
         let _ = self.commands.send(CommandMessage::Respond {
             request_id,
-            denial: (option_id == "deny").then_some("The user denied this tool call."),
+            denial: (option_id != "allow").then_some("The user denied this tool call."),
         });
     }
 
@@ -583,12 +583,18 @@ impl DriverControl for ClaudeDriver {
     }
 
     fn apply_options(&self, options: SessionOptions) -> bool {
-        // The model has a setter; the permission posture is a launch flag, and
-        // changing what a running agent may touch deserves a fresh session.
-        if options.mode != self.mode {
+        // Permission mode and --effort are launch flags. set_model cannot
+        // change effort, even when both were edited at the same time.
+        if options.mode != self.mode || options.reasoning_effort != self.reasoning_effort {
             return false;
         }
-        self.commands.send(CommandMessage::Options(options)).is_ok()
+        let (ack, result) = crossbeam_channel::bounded(1);
+        self.commands
+            .send(CommandMessage::Options(options, ack))
+            .is_ok()
+            && result
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or(false)
     }
 }
 
@@ -618,9 +624,54 @@ fn write_line(writer: &mut impl Write, value: &Value) -> std::io::Result<()> {
 struct TaskControls {
     live: HashMap<String, BackgroundWorkKind>,
     pending: HashMap<String, BackgroundWorkKey>,
+    current_model: Option<String>,
+    model_requests: HashMap<String, (String, Sender<bool>)>,
+    prompt_fingerprint: Option<u64>,
+    steers: Vec<(String, String)>,
+}
+
+fn finish_pending_steers(controls: &Mutex<TaskControls>, events: &impl DriverEventSink) {
+    let pending = {
+        let mut controls = controls.lock();
+        controls.prompt_fingerprint = None;
+        std::mem::take(&mut controls.steers)
+    };
+    for (_, message) in pending {
+        let _ = events.send(DriverEvent::SteerUnconfirmed {
+            message,
+            reason: "Claude did not acknowledge this message".into(),
+        });
+    }
 }
 
 impl TaskControls {
+    fn acknowledge_replay(&mut self, value: &Value) -> Option<String> {
+        let content = value.pointer("/message/content");
+        let text = content.and_then(Value::as_str).or_else(|| {
+            value
+                .pointer("/message/content/0/text")
+                .and_then(Value::as_str)
+        });
+        let index = if let Some(uuid) = value.get("uuid").and_then(Value::as_str)
+            && let Some(index) = self.steers.iter().position(|(id, _)| id == uuid)
+        {
+            index
+        } else {
+            // Older CLI versions omit the uuid. Consume the primary replay
+            // first, even when the user steered with identical text.
+            let text = text?;
+            if self.prompt_fingerprint == Some(text_fingerprint(text)) {
+                self.prompt_fingerprint = None;
+                return None;
+            }
+            if value.get("uuid").and_then(Value::as_str).is_some() {
+                return None;
+            }
+            self.steers.iter().position(|(_, steer)| steer == text)?
+        };
+        Some(self.steers.remove(index).1)
+    }
+
     fn request(&mut self, request_id: String, key: &BackgroundWorkKey, control_id: &str) -> bool {
         if control_id != key.provider_id || self.live.get(control_id) != Some(&key.kind) {
             return false;
@@ -1431,6 +1482,14 @@ fn handle_message(
                 }
             }
         }
+        Some("control_cancel_request") => {
+            if let Some(id) = value.get("request_id").and_then(Value::as_str) {
+                state.pending_user_inputs.lock().remove(id);
+                let _ = events.send(DriverEvent::RequestResolved {
+                    request_id: id.into(),
+                });
+            }
+        }
         Some("control_response") => {
             let Some(request_id) = value
                 .pointer("/response/request_id")
@@ -1439,10 +1498,20 @@ fn handle_message(
             else {
                 return;
             };
-            let Some(key) = state.task_controls.lock().pending.remove(request_id) else {
+            let subtype = value.pointer("/response/subtype").and_then(Value::as_str);
+            let mut controls = state.task_controls.lock();
+            if let Some((model, ack)) = controls.model_requests.remove(request_id) {
+                let success = subtype == Some("success");
+                if success {
+                    controls.current_model = Some(model);
+                }
+                let _ = ack.send(success);
+                return;
+            }
+            let Some(key) = controls.pending.remove(request_id) else {
                 return;
             };
-            let subtype = value.pointer("/response/subtype").and_then(Value::as_str);
+            drop(controls);
             let stop_status = value
                 .pointer("/response/response/status")
                 .or_else(|| value.pointer("/response/status"))
@@ -1637,6 +1706,22 @@ fn handle_message(
             // `--replay-user-messages` echoes Launcher's own prompts back; they are
             // an acknowledgement, not transcript content.
             if value.get("isReplay").and_then(Value::as_bool) == Some(true) {
+                // Child prompts and a replay from a different session cannot
+                // acknowledge a root steer, including the legacy text fallback.
+                if value
+                    .get("parent_tool_use_id")
+                    .is_some_and(|id| !id.is_null())
+                    || value
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id != session_id)
+                {
+                    return;
+                }
+                let acknowledged = state.task_controls.lock().acknowledge_replay(value);
+                if let Some(message) = acknowledged {
+                    let _ = events.send(DriverEvent::SteerAccepted { message });
+                }
                 return;
             }
             let Some(content) = value.pointer("/message/content").and_then(Value::as_array) else {
@@ -1705,8 +1790,15 @@ fn handle_message(
                     context_window: Some(window),
                 });
             }
-            if !*turn_active.lock() {
-                return;
+            let park = !failed && !state.live_tasks.is_empty();
+            {
+                let mut active = turn_active.lock();
+                if !*active {
+                    return;
+                }
+                // Close steering before the native transcript lookup, which
+                // can take long enough for another writer command to arrive.
+                *active = park;
             }
             // Claude writes its generated title and message ID to the
             // same native transcript as the turn settles. Read it once, ahead
@@ -1731,7 +1823,7 @@ fn handle_message(
             // the CLI wakes the model itself once the detached work settles,
             // so the turn is parked and its wake continues it. Only a reply
             // with nothing left to wait for settles it.
-            if !failed && !state.live_tasks.is_empty() {
+            if park {
                 state.parked = true;
                 let _ = events.send(DriverEvent::TurnParked);
                 return;
@@ -1744,7 +1836,8 @@ fn handle_message(
                     .pending
                     .retain(|_, key| state.live_tasks.contains(&key.provider_id));
             }
-            *turn_active.lock() = false;
+            state.pending_user_inputs.lock().clear();
+            finish_pending_steers(&state.task_controls, events);
             let _ = events.send(DriverEvent::TurnFinished {
                 success: !failed,
                 summary: None,
@@ -1898,6 +1991,154 @@ fn request_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_resume_cursor_does_not_start_an_unrelated_session() {
+        let (events, rx) = crate::driver::test_event_channel();
+        let error = ClaudeDriver::start(
+            DriverStartOptions {
+                binary: "unused".into(),
+                cwd: std::env::temp_dir(),
+                mode: RuntimeMode::FullAccess,
+                model: None,
+                reasoning_effort: None,
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                computer_use_enabled: false,
+                provider_cursor: Some(ProviderResumeCursor::Claude {
+                    session_id: " ".into(),
+                    resume_at: None,
+                }),
+            },
+            events,
+        )
+        .err()
+        .expect("a blank native ID must not open a new session");
+        assert!(error.to_string().contains("Cannot restore Claude"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_mode_preserves_command_approval_and_only_model_changes_can_be_acknowledged() {
+        let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (events, rx) = crate::driver::test_event_channel();
+        let driver = ClaudeDriver::start(
+            DriverStartOptions {
+                binary: cwd.join("src/driver/fixtures/claude-controls.sh"),
+                cwd: cwd.to_owned(),
+                mode: RuntimeMode::AutoAcceptEdits,
+                model: Some("demo".into()),
+                reasoning_effort: Some("low".into()),
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                computer_use_enabled: false,
+                provider_cursor: None,
+            },
+            events,
+        )
+        .unwrap();
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(next(), DriverEvent::Connected { .. }));
+        let options = |model: &str, effort: &str| SessionOptions {
+            mode: RuntimeMode::AutoAcceptEdits,
+            model: Some(model.into()),
+            reasoning_effort: Some(effort.into()),
+            service_tier: None,
+            context_window: None,
+        };
+        assert!(!driver.apply_options(options("demo", "high")));
+        assert!(!driver.apply_options(options("new", "high")));
+        assert!(driver.apply_options(options("new", "low")));
+        assert!(!driver.apply_options(options("invalid", "low")));
+        assert!(!driver.apply_options(options("invalid", "low")));
+        driver.prompt("review".into());
+        assert!(matches!(next(), DriverEvent::TurnStarted));
+        let DriverEvent::Permission { request_id, .. } = next() else {
+            panic!("expected Bash approval")
+        };
+        driver.respond(request_id, "deny".into());
+        assert!(matches!(
+            next(),
+            DriverEvent::TurnFinished { success: true, .. }
+        ));
+    }
+
+    #[test]
+    fn child_and_foreign_replays_cannot_consume_a_root_steer() {
+        let (events, rx, commands, _command_rx, turn, mut state) = harness();
+        state
+            .task_controls
+            .lock()
+            .steers
+            .push(("id".into(), "repeat".into()));
+        for replay in [
+            json!({"type":"user","isReplay":true,"parent_tool_use_id":"child","message":{"content":"repeat"}}),
+            json!({"type":"user","isReplay":true,"session_id":"elsewhere","uuid":"id","message":{"content":"repeat"}}),
+        ] {
+            handle_message(&replay, "s", &events, &commands, &turn, false, &mut state);
+        }
+        assert!(rx.try_recv().is_err());
+        handle_message(
+            &json!({"type":"user","isReplay":true,"session_id":"s","message":{"content":"repeat"}}),
+            "s",
+            &events,
+            &commands,
+            &turn,
+            false,
+            &mut state,
+        );
+        assert!(
+            matches!(rx.try_recv(),Ok(DriverEvent::SteerAccepted{message}) if message=="repeat")
+        );
+    }
+
+    #[test]
+    fn only_a_matching_replay_confirms_a_steer_and_cancellation_withdraws_the_question() {
+        let (events, rx, commands, _command_rx, turn, mut state) = harness();
+        state.task_controls.lock().steers = vec![
+            ("first".into(), "same".into()),
+            ("second".into(), "same".into()),
+        ];
+        state
+            .pending_user_inputs
+            .lock()
+            .insert("question".into(), json!({}));
+        for id in ["wrong", "first", "first"] {
+            handle_message(
+                &json!({"type":"user","isReplay":true,"uuid":id,"message":{"content":"same"}}),
+                "s",
+                &events,
+                &commands,
+                &turn,
+                false,
+                &mut state,
+            );
+        }
+        handle_message(
+            &json!({"type":"control_cancel_request","request_id":"question"}),
+            "s",
+            &events,
+            &commands,
+            &turn,
+            false,
+            &mut state,
+        );
+        assert!(state.pending_user_inputs.lock().is_empty());
+        finish_pending_steers(&state.task_controls, &events);
+        assert!(
+            matches!(rx.try_recv(),Ok(DriverEvent::SteerAccepted{message}) if message == "same")
+        );
+        assert!(
+            matches!(rx.try_recv(),Ok(DriverEvent::RequestResolved{request_id}) if request_id == "question")
+        );
+        assert!(
+            matches!(rx.try_recv(),Ok(DriverEvent::SteerUnconfirmed{message,..}) if message == "same")
+        );
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn streaming_command_requests_readable_reasoning_summary() {
@@ -2175,6 +2416,7 @@ mod tests {
             commands,
             pending_user_inputs: Arc::new(Mutex::new(HashMap::new())),
             mode: RuntimeMode::FullAccess,
+            reasoning_effort: None,
         };
 
         assert!(driver.supports_steer());
@@ -2799,7 +3041,7 @@ mod tests {
     }
 
     #[test]
-    fn supervised_mode_asks_the_user_and_auto_modes_answer_themselves() {
+    fn permission_callbacks_require_review_unless_full_access() {
         let (events, event_rx, commands, command_rx, turn, mut state) = harness();
         // Shape observed from a live `--permission-prompt-tool stdio` session.
         let request = json!({

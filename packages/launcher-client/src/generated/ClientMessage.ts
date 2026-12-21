@@ -16,6 +16,10 @@ resumePages?: number,
  */
 probeOnly?: boolean, supportsResync?: boolean, supportsChunks?: boolean,
 /**
+ * This peer understands identified steering and provider control events.
+ */
+supportsProviderReceipts?: boolean,
+/**
  * Negotiated attachment socket. It carries no subscription or replay.
  */
 transferOnly?: boolean, } | { "type": "resumePage", cursors: Array<ReplayCursor>, } | { "type": "request" } & Request | { "type": "shutdown" };

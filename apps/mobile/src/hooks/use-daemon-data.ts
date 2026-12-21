@@ -4,6 +4,7 @@ import {
   PROVIDER_PROBE_CACHE_STALE_TIME,
   readProviderProbeCache,
   writeProviderProbeCache,
+  validatedProviderProbe,
 } from '@launcher/client/provider-probe-cache';
 
 import {
@@ -83,9 +84,7 @@ export function useDaemonSettings() {
   });
 }
 
-/** Web's probe-query recipe: seed from the persistent probe cache so model
- * lists render instantly across app restarts, refresh after the shared 24h
- * staleness, and write fresh probes back through the same cache. */
+/** Verify the daemon instance before reusing a persisted model list. */
 function providerModelsQuery(
   daemon: ReturnType<typeof useDaemon>,
   settings: ReturnType<typeof useDaemonSettings>,
@@ -103,19 +102,26 @@ function providerModelsQuery(
     queryKey: [
       ...daemonKeys.provider(daemon.activeProfile?.id ?? 'disconnected', provider),
       'models',
+      binaryOverride,
     ],
-    queryFn: async () => {
+    queryFn: async ({ signal }: { signal: AbortSignal }) => {
+      if (initial?.data.instance_id) {
+        const verified = await validatedProviderProbe(initial, () =>
+          probeProvider(requireClient(daemon.client), provider, settings.data!, { discoverModels: false, probeVersion: false }),
+        );
+        if (verified) return verified;
+        if (signal.aborted) throw new Error('Probe cancelled');
+      }
       const data = await probeProvider(requireClient(daemon.client), provider, settings.data!, {
         discoverModels: true,
         probeVersion: false,
       });
+      if (signal.aborted) return data;
       writeProviderProbeCache(persistentStorageSync(), address, provider, binaryOverride, data);
       return data;
     },
     enabled: daemon.phase === 'connected' &&
       Boolean(daemon.activeProfile && daemon.client && settings.data),
-    initialData: initial?.data,
-    initialDataUpdatedAt: initial?.updatedAt,
     staleTime: PROVIDER_PROBE_CACHE_STALE_TIME,
   };
 }
@@ -152,14 +158,9 @@ export function useProviderCatalog() {
   ));
   const queries = useQueries({
     queries: PROVIDERS.map((provider) => {
-      // Seed installed/path detection from the persistent probe cache so the
-      // catalog renders instantly on a cold start; the fresh light probe
-      // still revalidates. The cache is only written by model discovery.
-      const cached = activeProfile
-        ? readProviderProbeCache(persistentStorageSync(), activeProfile.address, provider)
-        : undefined;
+      const override = settings.data?.provider_binary_overrides?.[provider] ?? null;
       return {
-        queryKey: daemonKeys.provider(activeProfile?.id ?? 'disconnected', provider),
+        queryKey: [...daemonKeys.provider(activeProfile?.id ?? 'disconnected', provider), override],
         queryFn: () => probeProvider(requireClient(client), provider, settings.data!, {
           discoverModels: false,
           probeVersion: false,
@@ -168,8 +169,6 @@ export function useProviderCatalog() {
           phase === 'connected' &&
           Boolean(activeProfile && client && settings.data) &&
           enabledProviders.includes(provider),
-        initialData: cached?.data,
-        initialDataUpdatedAt: cached?.updatedAt,
         staleTime: 60_000,
       };
     }),

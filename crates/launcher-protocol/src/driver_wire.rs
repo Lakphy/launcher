@@ -22,7 +22,9 @@ pub fn encode_enum<T: Serialize>(value: T) -> anyhow::Result<String> {
 
 pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
     let (kind, payload) = match event {
-        DriverEvent::RuntimeEventCursorAdvanced(_) | DriverEvent::RestoreSubagents(_) => {
+        DriverEvent::RuntimeEventCursorAdvanced(_)
+        | DriverEvent::RestoreSubagents(_)
+        | DriverEvent::ProviderInstanceBound(_) => {
             bail!("client-only runtime events cannot be sent by the daemon")
         }
         DriverEvent::Connected { provider_cursor } => {
@@ -94,10 +96,26 @@ pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
             message,
             turn_id,
             message_id,
+            context,
         } => (
             "promptSubmitted",
-            json!({ "message": message, "turnId": turn_id, "messageId": message_id }),
+            json!({ "message": message, "turnId": turn_id, "messageId": message_id, "context":context }),
         ),
+        DriverEvent::AccessModeAdjusted {
+            requested,
+            effective,
+        } => (
+            "accessModeAdjusted",
+            json!({"requested":requested,"effective":effective}),
+        ),
+        DriverEvent::RequestResolved { request_id } => {
+            ("requestResolved", json!({"requestId":request_id}))
+        }
+        DriverEvent::SteerUnconfirmed { message, reason } => (
+            "steerUnconfirmed",
+            json!({ "message": message, "reason": reason }),
+        ),
+        DriverEvent::SteerReceipt(receipt) => ("steerReceipt", serde_json::to_value(receipt)?),
         DriverEvent::SteerAccepted { message } => ("steerAccepted", json!({ "message": message })),
         DriverEvent::SteerRejected { message, reason } => (
             "steerRejected",
@@ -181,8 +199,24 @@ pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
                 message: submitted.message,
                 turn_id: submitted.turn_id,
                 message_id: submitted.message_id,
+                context: submitted.context,
             }
         }
+        "accessModeAdjusted" => DriverEvent::AccessModeAdjusted {
+            requested: serde_json::from_value(payload["requested"].clone())?,
+            effective: serde_json::from_value(payload["effective"].clone())?,
+        },
+        "requestResolved" => DriverEvent::RequestResolved {
+            request_id: serde_json::from_value(payload["requestId"].clone())?,
+        },
+        "steerUnconfirmed" => {
+            let steer: RejectedSteerWire = serde_json::from_value(payload)?;
+            DriverEvent::SteerUnconfirmed {
+                message: steer.message,
+                reason: steer.reason,
+            }
+        }
+        "steerReceipt" => DriverEvent::SteerReceipt(serde_json::from_value(payload)?),
         "steerAccepted" => {
             let steer: AcceptedSteerWire = serde_json::from_value(payload)?;
             DriverEvent::SteerAccepted {
@@ -224,6 +258,7 @@ struct SubmittedPromptWire {
     message: String,
     turn_id: Uuid,
     message_id: Uuid,
+    context: Option<Box<crate::TurnContext>>,
 }
 
 #[derive(Deserialize)]

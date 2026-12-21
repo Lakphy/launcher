@@ -38,6 +38,27 @@ export function readProviderProbeCache(
   return entry
 }
 
+/** A daemon address and executable override do not identify an account.
+ * Revalidate on reconnect with a light probe. A changed configuration also
+ * invalidates the daemon's model cache even if the account is unchanged. */
+export async function validatedProviderProbe(
+  cached: CachedProviderProbe | undefined,
+  detect: () => Promise<ProviderProbeResult>,
+  now = Date.now(),
+): Promise<ProviderProbeResult | undefined> {
+  if (!cached?.data.instance_id || now - cached.updatedAt >= PROVIDER_PROBE_CACHE_STALE_TIME) {
+    return undefined
+  }
+  const current = await detect()
+  if (!current.installed) return current
+  if (current.provider !== cached.data.provider ||
+    current.path !== cached.data.path ||
+    current.instance_id !== cached.data.instance_id ||
+    current.catalog_source !== 'cached'
+  ) return undefined
+  return { ...cached.data, models: current.models, catalog_source: 'cached' }
+}
+
 export function writeProviderProbeCache(
   storage: StorageLike | null,
   address: string,
@@ -95,6 +116,7 @@ function isCachedProviderProbe(value: unknown): value is CachedProviderProbe {
   return isRecord(data)
     && typeof data.provider === 'string'
     && typeof data.installed === 'boolean'
+    && (data.instance_id === undefined || typeof data.instance_id === 'string')
     && (data.path === null || typeof data.path === 'string')
     && Array.isArray(data.models)
     && Array.isArray(data.agent_presets)

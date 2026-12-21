@@ -26,16 +26,45 @@ impl Launcher {
     pub(super) fn sync_quota_availability(&mut self, cx: &mut Context<Self>) {
         for provider in ProviderKind::ALL {
             if !self.provider_enabled(provider) {
-                self.plan_usage_pending.remove(&provider);
-                self.plan_usage.remove(&provider);
-                self.plan_usage_error.remove(&provider);
-                self.plan_usage_unconfigured.remove(&provider);
-                self.plan_usage_checked_at.remove(&provider);
-                self.plan_usage_received_at.remove(&provider);
-                self.plan_usage_stale.remove(&provider);
+                self.clear_plan_usage(provider);
             }
         }
         self.sync_quota_selection(cx);
+    }
+
+    pub(super) fn clear_plan_usage(&mut self, provider: ProviderKind) {
+        self.plan_usage_pending.remove(&provider);
+        self.plan_usage.remove(&provider);
+        self.plan_usage_error.remove(&provider);
+        self.plan_usage_unconfigured.remove(&provider);
+        self.plan_usage_checked_at.remove(&provider);
+        self.plan_usage_received_at.remove(&provider);
+        self.plan_usage_stale.remove(&provider);
+    }
+
+    pub(super) fn instance_status(&self, provider: ProviderKind) -> Option<String> {
+        let probe = self.provider_probe(provider)?;
+        let id = probe.instance_id.as_deref()?.get(..8)?;
+        let login = if self.plan_usage_checked_at.contains_key(&provider)
+            && self.plan_usage.contains_key(&provider)
+            && !self.plan_usage_error.contains_key(&provider)
+            && !self.plan_usage_stale.contains(&provider)
+        {
+            tr!("provider_page.login_verified")
+        } else {
+            tr!("provider_page.login_unknown")
+        };
+        let instance = tr!("provider_page.instance", id = id);
+        let catalog = match probe.catalog_source {
+            Some(launcher_protocol::model::CatalogSource::Live) => {
+                tr!("provider_page.catalog_live")
+            }
+            Some(launcher_protocol::model::CatalogSource::Cached) => {
+                tr!("provider_page.catalog_cached")
+            }
+            _ => tr!("provider_page.catalog_builtin"),
+        };
+        Some(format!("{instance} · {login} · {catalog}"))
     }
 
     /// Fetch plan usage for one provider from the daemon. When `force` is

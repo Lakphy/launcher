@@ -1159,7 +1159,7 @@ export function LauncherApp() {
             onRenameSession={(id, title) => {
               const target = sessions.find((s) => s.id === id)
               if (!target) return
-              void runtime.saveSession({ ...target, title })
+              void runtime.saveSession({ id, title }).catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
               const liveRuntime = runtime.runtimes[id]
               if (client && liveRuntime) {
                 void renameSessionRuntime(client, id, liveRuntime.runtimeId, title).catch(() => {})
@@ -1576,12 +1576,13 @@ export function LauncherApp() {
                           providerPromptOverride,
                         )
                       }}
-                      onSteer={async (prompt, attachments, providerPromptOverride) => {
+                      onSteer={async (prompt, attachments, providerPromptOverride, queuedMessage) => {
                         await runtime.steerPrompt(
                           activeSession,
                           prompt,
                           attachments,
                           providerPromptOverride,
+                          queuedMessage,
                         )
                       }}
                       onCancel={() => runtime.cancel(activeSession.id)}
@@ -1681,7 +1682,7 @@ export function LauncherApp() {
                           return true
                         }
                         if (name === 'rename' && arg && !isBlankDraft) {
-                          void runtime.saveSession({ ...activeSession, title: arg })
+                          void runtime.saveSession({ id: activeSession.id, title: arg }).catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
                           return true
                         }
                         return false

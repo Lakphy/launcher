@@ -186,6 +186,9 @@ impl RequestDispatcher {
         source_subscriber_id: u64,
         bytes: usize,
     ) -> Result<(), &'static str> {
+        // Resolving a provider identity can read executable and account
+        // metadata. Keep it outside the admission lock shared by all RPCs.
+        let discovery_key = Key::for_command(&request.command);
         let admission = self.admission.lock();
         if self.hub.shutdown.load(Ordering::Acquire) {
             return Err("service is shutting down");
@@ -209,6 +212,7 @@ impl RequestDispatcher {
             | Command::GetSettings
             | Command::HydrateSession { .. }
             | Command::ListSubagents { .. }
+            | Command::ReadToolOutput { .. }
             | Command::ReadSubagentOutput { .. }
             | Command::LoadTaskState
             | Command::LoadComposerDrafts => (&self.quick, false),
@@ -233,7 +237,7 @@ impl RequestDispatcher {
             {
                 Some(SharedJob::Mutation(request.request_id))
             }
-            command => Key::for_command(command).map(|key| {
+            _ => discovery_key.map(|key| {
                 SharedJob::Discovery(self.hub.discovery_generation.load(Ordering::Acquire), key)
             }),
         };

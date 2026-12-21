@@ -353,6 +353,7 @@ export class LauncherClient {
           resumeFrom: resume,
           supportsResync: true,
           supportsChunks: true,
+          supportsProviderReceipts: true,
           expectedInstanceId: this.service.expectedInstanceId,
           transferOnly: this.transferTarget ? true : undefined,
         };

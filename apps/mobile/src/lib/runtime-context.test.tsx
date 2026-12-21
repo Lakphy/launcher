@@ -25,7 +25,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function fixture(options: { attached?: boolean } = {}) {
+function fixture(options: { attached?: boolean; receipts?: boolean; applied?: Promise<ResponsePayload>; failSave?: boolean } = {}) {
   let nextId = 0;
   const clock = {
     nowSeconds: () => 100,
@@ -63,6 +63,7 @@ function fixture(options: { attached?: boolean } = {}) {
   let recover: Parameters<LauncherClient['subscribe']>[3];
   const client = {
     connected: true,
+    daemonInfo: { capabilities: options.receipts ? ['providerReceipts'] : [] },
     request: async (command: Command): Promise<ResponsePayload> => {
       commands.push(command);
       switch (command.type) {
@@ -88,9 +89,12 @@ function fixture(options: { attached?: boolean } = {}) {
             type: 'providerProbe', version: null,
             probe: { provider: 'codex', installed: true, path: '/bin/codex', models: [], agent_presets: [] },
           };
+        case 'applyOptions':
+          return options.applied ?? { type: 'ack' };
         case 'start':
           return { type: 'started', supportsSteer: true };
         case 'saveTaskState':
+          if (options.failSave) throw new Error('save refused');
           return { type: 'taskStateSaved', sessions: command.sessions };
         default:
           return { type: 'ack' };
@@ -230,6 +234,96 @@ describe('mobile runtime history', () => {
     f.emit('steerAccepted', { message: 'Review changes carefully' });
     expect(f.current().messages.at(-1))
       .toMatchObject({ content: 'Review changes carefully', display_content: '/review changes' });
+  });
+
+  test('an options reply cannot roll a concurrent permission or text delta back', async () => {
+    const pending = deferred<ResponsePayload>();
+    const f = fixture({ receipts: true, applied: pending.promise });
+    f.queryClient.setQueryData(f.key, f.history);
+    await f.runtime.attachSession(f.history);
+    const applying = f.runtime.updateSessionOptions(f.history.id, { runtimeMode: 'ask' });
+    await Promise.resolve();
+    f.emit('textDelta', ' + more');
+    f.emit('permission', { requestId: 'approve', title: 'Allow?', options: [] });
+    pending.resolve({ type: 'optionsApplied', applied: true, revision: 1, fields: { mode: 'applied' } });
+    await applying;
+    expect(f.current().messages.at(-1)?.content).toBe('Streaming response + more');
+    expect(f.current()).toMatchObject({ status: 'waiting', runtime_mode: 'ask' });
+    expect(f.commands.at(-1)).toMatchObject({ type: 'saveTaskState', sessions: [{ status: 'waiting' }] });
+  });
+
+  test('a failed task save cannot claim a confirmed permission change was rolled back', async () => {
+    const f = fixture({
+      receipts: true,
+      applied: Promise.resolve({ type: 'optionsApplied', applied: true, revision: 1, fields: { mode: 'applied' } }),
+      failSave: true,
+    });
+    f.queryClient.setQueryData(f.key, f.history);
+    await f.runtime.attachSession(f.history);
+    await expect(f.runtime.updateSessionOptions(f.history.id, { runtimeMode: 'ask' })).rejects.toThrow('save refused');
+    expect(f.current().runtime_mode).toBe('ask');
+    await expect(f.runtime.steerPrompt(f.history, 'unsafe')).rejects.toThrow('save refused');
+    expect(f.commands.some((c) => c.type === 'steer' || c.type === 'prompt')).toBe(false);
+  });
+
+  test('a warm prompt waits for permission acknowledgement and carries its revision without another snapshot', async () => {
+    const pending = deferred<ResponsePayload>();
+    const f = fixture({ receipts: true, applied: pending.promise });
+    const idle = reduceRuntimeEvent(f.history, {
+      sessionId: f.history.id, runtimeId: 'runtime', epoch: 'epoch', sequence: 8,
+      event: { kind: 'turnFinished', payload: { success: true } },
+    }).session;
+    f.queryClient.setQueryData(f.key, idle);
+    await f.runtime.attachSession(idle);
+    const change = f.runtime.updateSessionOptions(idle.id, { runtimeMode: 'ask' });
+    const prompt = f.runtime.sendPrompt(idle, '/review', [], 'review in this workspace');
+    await Promise.resolve();
+    expect(f.commands.some((c) => c.type === 'prompt')).toBe(false);
+    pending.resolve({ type: 'optionsApplied', applied: true, revision: 3, fields: { mode: 'applied' } });
+    await Promise.all([change, prompt]);
+    expect(f.commands.filter((c) => c.type === 'saveTaskState')).toHaveLength(1);
+    expect(f.commands.at(-1)).toMatchObject({
+      type: 'prompt', prompt: 'review in this workspace',
+      context: { displayContent: '/review', expected: { mode: 'ask' }, revision: 3 },
+    });
+  });
+
+  test('receipts from a second observer preserve attachments and a single queue identity', async () => {
+    const f = fixture({ receipts: true });
+    f.queryClient.setQueryData(f.key, f.history);
+    await f.runtime.attachSession(f.history);
+    const file = { path: '/repo/info', mention: 'info', name: 'info', is_dir: false, is_image: false };
+    await f.runtime.steerPrompt(f.history, '/read', [file], 'review @info');
+    const request = f.commands.find((c) => c.type === 'steer');
+    if (request?.type !== 'steer' || !request.submission) throw new Error('Missing steer identity');
+    const { turnId, submission } = request;
+    expect(turnId).toBe(f.history.turns.at(-1)?.id);
+    expect(request.context?.expected.mode).toBe(f.history.runtime_mode);
+    expect(submission).toMatchObject({ content: 'review @info', display_content: '/read', attachments: [file] });
+    const payload = { turnId: turnId!, submission, outcome: 'queued' };
+    f.emit('steerReceipt', payload);
+    f.emit('steerReceipt', payload);
+    expect(f.current().queued_messages).toEqual([submission]);
+    expect(f.commands.filter((c) => c.type === 'saveTaskState')).toHaveLength(0);
+  });
+
+  test('a steer queued just after completion drains once with its original id', async () => {
+    const f = fixture({ receipts: true });
+    f.queryClient.setQueryData(f.key, f.history);
+    await f.runtime.attachSession(f.history);
+    f.emit('turnFinished', { success: true });
+    await Bun.sleep(1);
+    const receipt = {
+      turnId: f.history.turns.at(-1)!.id,
+      submission: { id: 'late', content: 'native body', display_content: '/review', created_at: 100 },
+      outcome: 'queued',
+    };
+    f.emit('steerReceipt', receipt);
+    f.emit('steerReceipt', receipt);
+    await Bun.sleep(1);
+    expect(f.commands.filter((cmd) => cmd.type === 'prompt')).toMatchObject([
+      { messageId: 'late', prompt: 'native body', context: { displayContent: '/review' } },
+    ]);
   });
 
   test('queues expanded command content without starting another provider turn', async () => {

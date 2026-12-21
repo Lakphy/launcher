@@ -54,7 +54,7 @@ impl NextPoll {
         let Some(last) = slot
             .last_settled
             .as_ref()
-            .filter(|last| Some(last.revision) == revision)
+            .filter(|last| Some(last.revision.settings) == revision)
         else {
             // A settings change invalidated the failure. The caller rechecks
             // disabled providers before starting a worker.
@@ -69,10 +69,16 @@ impl NextPoll {
     }
 }
 
+#[derive(Clone, Eq, PartialEq)]
+struct QuotaRevision {
+    settings: u64,
+    key: String,
+}
+
 #[derive(Clone)]
 struct SettledQuota {
     at: Instant,
-    revision: u64,
+    revision: QuotaRevision,
     fetch_id: Uuid,
     fetch_ms: u64,
     failures: u32,
@@ -113,7 +119,7 @@ impl SettledQuota {
 }
 
 struct Probe {
-    revision: u64,
+    revision: QuotaRevision,
     result: OnceLock<SettledQuota>,
 }
 
@@ -173,6 +179,12 @@ impl QuotaCoordinator {
             .clone()
     }
 
+    fn revision(&self, provider: ProviderKind) -> Option<QuotaRevision> {
+        let (settings, binary) = self.settings.quota_target(provider)?;
+        let key = crate::provider_instance::quota_key(provider, binary.as_deref());
+        Some(QuotaRevision { settings, key })
+    }
+
     fn notify_updated(&self, provider: ProviderKind) {
         if let Some(notifier) = self.notifier.lock().clone() {
             notifier(provider);
@@ -193,13 +205,11 @@ impl QuotaCoordinator {
     ) -> anyhow::Result<Option<PlanUsage>> {
         self.remember_cli_version(provider, cli_version);
         self.fetch_with(provider, request, force, || {
-            let settings = self.settings.get();
+            let Some((_, binary)) = self.settings.quota_target(provider) else {
+                return Ok(None);
+            };
             let version = self.cached_cli_version(provider);
-            crate::usage::fetch_provider_quota(
-                provider,
-                settings.provider_binary_overrides.get(&provider).map(String::as_str),
-                version.as_deref(),
-            )
+            crate::usage::fetch_provider_quota(provider, binary.as_deref(), version.as_deref())
         })
     }
 
@@ -224,7 +234,7 @@ impl QuotaCoordinator {
         cache_now: impl FnOnce() -> Instant,
         fetcher: impl FnOnce() -> anyhow::Result<Option<PlanUsage>>,
     ) -> anyhow::Result<Option<PlanUsage>> {
-        let Some(revision) = self.settings.quota_revision(provider) else {
+        let Some(revision) = self.revision(provider) else {
             return Ok(None);
         };
         let state = self.provider_state(provider);
@@ -243,7 +253,7 @@ impl QuotaCoordinator {
                     return settled.read(request, provider, "cache", Duration::ZERO);
                 }
                 let probe = Arc::new(Probe {
-                    revision,
+                    revision: revision.clone(),
                     result: OnceLock::new(),
                 });
                 slot.in_flight = Some(Arc::clone(&probe));
@@ -258,7 +268,7 @@ impl QuotaCoordinator {
         let mut notify = false;
         let settled = probe.result.get_or_init(|| {
             direct = true;
-            let (settled, changed) = self.collect(provider, &state, revision, fetcher);
+            let (settled, changed) = self.collect(provider, &state, revision.clone(), fetcher);
             notify = changed;
             settled
         });
@@ -276,7 +286,7 @@ impl QuotaCoordinator {
                 self.notify_updated(provider);
             }
         }
-        if self.settings.quota_revision(provider) != Some(revision) {
+        if self.revision(provider).as_ref() != Some(&revision) {
             return Ok(None);
         }
         if direct {
@@ -290,7 +300,7 @@ impl QuotaCoordinator {
         &self,
         provider: ProviderKind,
         state: &ProviderQuotaState,
-        revision: u64,
+        revision: QuotaRevision,
         fetcher: impl FnOnce() -> anyhow::Result<Option<PlanUsage>>,
     ) -> (SettledQuota, bool) {
         let started = Instant::now();
@@ -313,11 +323,11 @@ impl QuotaCoordinator {
         {
             return (live.clone(), false);
         }
-        let still_valid = self.settings.quota_revision(provider) == Some(revision);
+        let still_valid = self.revision(provider).as_ref() == Some(&revision);
         let outcome = if still_valid {
             if let Err(error) = self
                 .history
-                .record(provider, result.as_ref().ok().and_then(Option::as_ref))
+                .record(&revision.key, result.as_ref().ok().and_then(Option::as_ref))
             {
                 launcher_diagnostics::failed("quota.save_failed", error.root_cause());
                 eprintln!(
@@ -365,10 +375,17 @@ impl QuotaCoordinator {
         &self,
         provider: ProviderKind,
         incoming: PlanUsage,
+        source: Option<&str>,
     ) -> Option<PlanUsage> {
-        let revision = self.settings.quota_revision(provider)?;
+        // A notification may still be in the mailbox after its runtime has
+        // retired. Without its original instance we cannot assign ownership.
+        let source = source?;
         let state = self.provider_state(provider);
         let publish = state.publish.lock();
+        let revision = self.revision(provider)?;
+        if revision.key != format!("{}:{source}", provider.id()) {
+            return None;
+        }
         let cached_previous = {
             let slot = state.slot.lock();
             slot.last_settled
@@ -378,16 +395,21 @@ impl QuotaCoordinator {
                 .and_then(Option::as_ref)
                 .cloned()
         };
-        let previous = cached_previous
-            .or_else(|| self.history.latest_usage(provider).ok().flatten());
+        let previous =
+            cached_previous.or_else(|| self.history.latest_usage(&revision.key).ok().flatten());
         let merged = merge_live_plan_usage(previous.as_ref(), incoming);
 
-        if let Err(error) = self.history.record(provider, Some(&merged)) {
+        if let Err(error) = self.history.record(&revision.key, Some(&merged)) {
             launcher_diagnostics::failed("quota.save_failed", error.root_cause());
             eprintln!(
                 "launcher-daemon: failed to persist live quota update for {}: {error:#}",
                 provider.id()
             );
+        }
+        // The database write can wait behind another history reader. A
+        // settings change in that interval must not reach the new profile.
+        if self.settings.quota_revision(provider) != Some(revision.settings) {
+            return None;
         }
         {
             let mut slot = state.slot.lock();
@@ -464,18 +486,20 @@ impl QuotaCoordinator {
                     let spawn_result = std::thread::Builder::new()
                         .name(format!("launcher-quota-{}", provider.id()))
                         .spawn(move || {
-                            let binary_override = coordinator
-                                .settings
-                                .get()
-                                .provider_binary_overrides
-                                .get(&provider)
-                                .cloned();
+                            let Some((_, binary_override)) =
+                                coordinator.settings.quota_target(provider)
+                            else {
+                                let _ = worker_tx
+                                    .send((provider, NextPoll::after(SCHEDULER_DISABLED_RECHECK)));
+                                return;
+                            };
                             crate::command_env::ensure_shell_environment();
-                            let probe = crate::model::cached_provider_probe(
+                            if crate::provider_instance::configured_executable(
                                 provider,
                                 binary_override.as_deref(),
-                            );
-                            if !probe.installed {
+                            )
+                            .is_none()
+                            {
                                 let _ = worker_tx.send((
                                     provider,
                                     NextPoll::after(SCHEDULER_UNINSTALLED_RECHECK),
@@ -517,7 +541,10 @@ impl QuotaCoordinator {
     }
 }
 
-pub(crate) fn merge_live_plan_usage(previous: Option<&PlanUsage>, incoming: PlanUsage) -> PlanUsage {
+pub(crate) fn merge_live_plan_usage(
+    previous: Option<&PlanUsage>,
+    incoming: PlanUsage,
+) -> PlanUsage {
     let Some(previous) = previous else {
         return incoming;
     };
@@ -559,15 +586,85 @@ pub(crate) fn merge_live_plan_usage(previous: Option<&PlanUsage>, incoming: Plan
 #[cfg(test)]
 mod tests {
     use super::*;
-    use launcher_protocol::usage::{BankedResets, PlanBalance, PlanWindow, PlanWindowLabel, PlanWindowPeriod};
+    use launcher_protocol::usage::{
+        BankedResets, PlanBalance, PlanWindow, PlanWindowLabel, PlanWindowPeriod,
+    };
     use std::sync::atomic::AtomicUsize;
 
     fn make_coordinator(root: &std::path::Path) -> Arc<QuotaCoordinator> {
-        let settings = Arc::new(
-            DaemonSettingsStore::open(root.join("settings.json")).unwrap(),
-        );
+        let settings = Arc::new(DaemonSettingsStore::open(root.join("settings.json")).unwrap());
         let history = Arc::new(QuotaHistoryStore::for_state_path(&root.join("app.db")));
         Arc::new(QuotaCoordinator::new(settings, history))
+    }
+
+    #[test]
+    fn instance_switch_isolates_quota_cache_live_pushes_and_same_minute_history() {
+        let root = std::env::temp_dir().join(format!("launcher-quota-instance-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let coordinator = make_coordinator(&root);
+        let provider = ProviderKind::Codex;
+        let select = |name: &str| {
+            let mut settings = coordinator.settings.get();
+            settings
+                .provider_binary_overrides
+                .insert(provider, root.join(name).to_string_lossy().into_owned());
+            coordinator.settings.replace(settings).unwrap();
+            coordinator.revision(provider).unwrap().key
+        };
+        let plan = |name: &str| PlanUsage {
+            plan_label: Some(name.into()),
+            windows: vec![],
+            balances: vec![PlanBalance::credits(5.)],
+            banked_resets: vec![],
+        };
+        let first = select("first");
+        let initial = plan("first");
+        coordinator
+            .fetch_with(provider, None, false, || Ok(Some(initial.clone())))
+            .unwrap();
+        // A probe begun on the first instance cannot overwrite the next one.
+        let stale = coordinator
+            .fetch_with(provider, None, true, || {
+                select("second");
+                Ok(Some(plan("stale")))
+            })
+            .unwrap();
+        assert!(stale.is_none());
+        let second = coordinator.revision(provider).unwrap().key;
+        assert_ne!(first, second);
+        assert!(coordinator.history.latest_usage(&second).unwrap().is_none());
+        assert!(
+            coordinator
+                .record_live_update(provider, plan("unowned"), None)
+                .is_none()
+        );
+        assert!(coordinator.history.latest_usage(&second).unwrap().is_none());
+        assert!(
+            coordinator
+                .record_live_update(provider, plan("late"), first.split_once(':').map(|v| v.1))
+                .is_none()
+        );
+        let fresh = plan("second");
+        let fetched = coordinator
+            .fetch_with(provider, None, false, || Ok(Some(fresh.clone())))
+            .unwrap();
+        assert_eq!(fetched, Some(fresh.clone()));
+        assert_eq!(
+            coordinator.history.latest_usage(&second).unwrap(),
+            Some(fresh)
+        );
+        assert_eq!(
+            coordinator.history.latest_usage(&first).unwrap(),
+            Some(initial.clone())
+        );
+        let samples = coordinator
+            .history
+            .load(provider, &[], |_| first.clone())
+            .unwrap()
+            .0;
+        assert_eq!(samples.last().unwrap().usage.as_ref(), Some(&initial));
+        drop(coordinator);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -699,7 +796,10 @@ mod tests {
             .fetch_with(ProviderKind::Codex, None, false, || Ok(None))
             .unwrap();
         assert_eq!(
-            coordinator.history.latest_usage(provider).unwrap(),
+            coordinator
+                .history
+                .latest_usage(&coordinator.revision(provider).unwrap().key)
+                .unwrap(),
             Some(reading.clone())
         );
         coordinator
@@ -733,13 +833,28 @@ mod tests {
         let result = coordinator
             .fetch_with(provider, None, false, || {
                 coordinator
-                    .record_live_update(provider, live.clone())
+                    .record_live_update(
+                        provider,
+                        live.clone(),
+                        coordinator
+                            .revision(provider)
+                            .unwrap()
+                            .key
+                            .split_once(':')
+                            .map(|v| v.1),
+                    )
                     .unwrap();
                 Err(anyhow!("late timeout"))
             })
             .unwrap();
         assert_eq!(result.as_ref(), Some(&live));
-        assert_eq!(coordinator.history.latest_usage(provider).unwrap(), result);
+        assert_eq!(
+            coordinator
+                .history
+                .latest_usage(&coordinator.revision(provider).unwrap().key)
+                .unwrap(),
+            result
+        );
         drop(coordinator);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -801,7 +916,16 @@ mod tests {
             banked_resets: vec![],
         };
         let merged = coordinator
-            .record_live_update(ProviderKind::Codex, partial)
+            .record_live_update(
+                ProviderKind::Codex,
+                partial,
+                coordinator
+                    .revision(ProviderKind::Codex)
+                    .unwrap()
+                    .key
+                    .split_once(':')
+                    .map(|v| v.1),
+            )
             .unwrap();
         assert_eq!(merged.windows.len(), 2);
         assert_eq!(merged.windows[0].percent, 35.0);
@@ -812,7 +936,9 @@ mod tests {
 
         let (samples, providers) = coordinator
             .history
-            .load(ProviderKind::Codex, &[])
+            .load(ProviderKind::Codex, &[], |p| {
+                coordinator.revision(p).unwrap().key
+            })
             .unwrap();
         assert_eq!(providers, [ProviderKind::Codex]);
         assert_eq!(samples.last().unwrap().usage.as_ref(), Some(&merged));

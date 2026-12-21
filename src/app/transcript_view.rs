@@ -360,7 +360,11 @@ impl Launcher {
                         .focus_visible(|style| style.border_color(theme.accent))
                         .hover(|style| style.bg(theme.composer))
                         .active(|style| style.bg(theme.overlay_strong))
-                        .child(icon("icons/arrow-down.svg", tokens::size::ICON_MD, theme.text))
+                        .child(icon(
+                            "icons/arrow-down.svg",
+                            tokens::size::ICON_MD,
+                            theme.text,
+                        ))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.scroll_transcript_to_bottom(cx);
                             cx.stop_propagation();
@@ -974,10 +978,12 @@ impl Launcher {
                 // edit the session ever made.
                 this.activity_diffs.remove(&id);
                 this.activity_diff_viewports.borrow_mut().remove(&id);
+                this.tool_outputs.remove(id);
             }
         });
         if !current {
             self.refresh_activity_diff(id, block_index, cx);
+            self.refresh_tool_output(id, block_index, cx);
         }
     }
 
@@ -1030,6 +1036,7 @@ impl Launcher {
 
     pub(super) fn clear_expanded_activities(&mut self) {
         self.expanded_activity_items.clear();
+        self.tool_outputs.clear();
         self.activity_diffs.clear();
         self.activity_diff_viewports.borrow_mut().clear();
     }
@@ -1894,7 +1901,19 @@ impl Launcher {
                     .overflow_hidden();
                 for section in sections {
                     let section_kind = section.kind;
-                    let content = section.content;
+                    let is_output = section_kind == ActivityDisclosureSectionKind::Output;
+                    let loaded = if is_output && activity.output_ref.is_some() {
+                        self.tool_outputs.content(activity)
+                    } else {
+                        None
+                    };
+                    // A summary is useful while the request is pending but
+                    // must never be copied as if it were the complete output.
+                    let can_copy = !is_output || activity.output_ref.is_none() || loaded.is_some();
+                    let (content, copy_content) = loaded.unwrap_or_else(|| {
+                        let content = SharedString::from(section.content);
+                        (content.clone(), content)
+                    });
                     if matches!(
                         section_kind,
                         ActivityDisclosureSectionKind::McpServer
@@ -1922,11 +1941,11 @@ impl Launcher {
                     }
                     let mut section_view = div().w_full().min_w_0().flex().flex_col().gap(px(3.0));
                     if let Some(label) = section_kind.label() {
-                        let copy_content = content.clone();
                         let copied = self
                             .copied_activity_feedback
                             .contains_key(&(id, section_kind));
-                        let copy_launcher = cx.entity().downgrade();
+                        let copy_id = format!("copy-activity-{}-{}", id, section_kind.id());
+                        let copy_focus = self.transcript_control_focus(copy_id.clone(), cx);
                         let copy_tooltip = SharedString::from(if copied {
                             tr!("common.copied")
                         } else {
@@ -1944,14 +1963,14 @@ impl Launcher {
                                         .text_color(theme.text_secondary)
                                         .child(label),
                                 )
-                                .when(!content.is_empty(), |header| {
+                                .when(can_copy && !content.is_empty(), |header| {
                                     header.child(
                                         div()
-                                            .id(SharedString::from(format!(
-                                                "copy-activity-{}-{}",
-                                                id,
-                                                section_kind.id()
-                                            )))
+                                            .id(SharedString::from(copy_id))
+                                            .track_focus(&copy_focus)
+                                            .tab_index(0)
+                                            .tab_stop(true)
+                                            .focus_visible(|style| style.bg(theme.overlay_strong))
                                             .size(tokens::size::control_xs())
                                             .rounded(tokens::radius::xs())
                                             .flex()
@@ -1970,21 +1989,26 @@ impl Launcher {
                                                 theme.text_ghost,
                                             ))
                                             .tooltip(Tooltip::text(copy_tooltip.clone()))
-                                            .on_click(move |_, _, cx| {
+                                            .on_activation(cx, move |this, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_content.clone(),
+                                                    copy_content.to_string(),
                                                 ));
-                                                let _ = copy_launcher.update(cx, |this, cx| {
-                                                    this.show_activity_section_copied(
-                                                        id,
-                                                        section_kind,
-                                                        cx,
-                                                    );
-                                                });
+                                                this.show_activity_section_copied(
+                                                    id,
+                                                    section_kind,
+                                                    cx,
+                                                );
                                             }),
                                     )
                                 }),
                         );
+                    }
+                    if is_output
+                        && activity.output_ref.is_some()
+                        && let Some(controls) =
+                            self.render_tool_output_controls(activity, block_index, theme, cx)
+                    {
+                        section_view = section_view.child(controls);
                     }
                     if !content.is_empty() {
                         if activity.kind == ActivityKind::Command
@@ -2702,10 +2726,15 @@ mod navigation_rail_scroll_tests {
             px(20.0),
         ))));
         assert!((mid_down + mid_up).abs() < 1e-4);
-        assert!(mid_down < -4.0 && mid_down > -15.0, "mid extra was {mid_down}");
+        assert!(
+            mid_down < -4.0 && mid_down > -15.0,
+            "mid extra was {mid_down}"
+        );
 
         // Discrete wheel notch boosts GPUI's 20px/line to 44px/line (+24px/line).
-        let wheel = f32::from(transcript_scroll_extra_y(ScrollDelta::Lines(point(0.0, -2.0))));
+        let wheel = f32::from(transcript_scroll_extra_y(ScrollDelta::Lines(point(
+            0.0, -2.0,
+        ))));
         assert!((wheel - (-48.0)).abs() < 1e-3, "wheel extra was {wheel}");
     }
 

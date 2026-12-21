@@ -144,6 +144,7 @@ fn check_replay(sessions: usize, events_per_session: usize) -> Result<()> {
                 sid,
                 rid,
                 Command::Prompt {
+                    context: None,
                     prompt: events_per_session.to_string(),
                     turn_id: None,
                     message_id: None,
@@ -231,6 +232,7 @@ fn resume_with_400_historical_cursors() -> Result<()> {
             supports_resync: None,
             expected_instance_id: None,
             supports_chunks: None,
+            supports_provider_receipts: None,
             transfer_only: None,
         };
         let bytes = serde_json::to_vec(&hello)?.len();

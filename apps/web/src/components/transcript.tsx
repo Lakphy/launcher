@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex'
+import { useQuery } from '@tanstack/react-query'
 import type {
   ActivityFileChange,
   ActivityItem,
@@ -40,7 +41,7 @@ import {
   fetchCachedAttachmentImage,
   getCachedImageUrl,
 } from '@/lib/image-cache'
-import { backgroundKeyId, type BackgroundWorkItem } from '@launcher/client'
+import { backgroundKeyId, toolOutputPage, toolOutputQuery, type BackgroundWorkItem } from '@launcher/client'
 import type { TranscriptLinkRoute } from '@/lib/transcript-links'
 import { activeNavigationTurn } from '@/lib/transcript-navigation'
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
@@ -48,6 +49,7 @@ import { ImagePreview } from './image-preview'
 import { FileTypeIcon, LauncherIcon, type LauncherIconName } from './launcher-icon'
 import { MarkdownView, TranscriptLinkContext } from './markdown-view'
 import {
+  Button,
   ContextMenuSurface,
   IconButton,
   PulseDot,
@@ -330,6 +332,10 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     marginBottom: 4,
+  },
+  outputControls: {
+    flexWrap: 'wrap',
+    gap: 6,
   },
   sectionLabel: {
     fontSize: fonts.caption,
@@ -1139,6 +1145,7 @@ const TranscriptRow = memo(function TranscriptRow({
   if (item.kind === 'activities') {
     return (
       <ActivityGroup
+        sessionId={sessionId}
         activities={item.activities}
         workByActivity={workByActivity}
         onOpenFile={onOpenFile}
@@ -1362,12 +1369,14 @@ function AttachmentThumb({
 }
 
 const ActivityGroup = memo(function ActivityGroup({
+  sessionId,
   activities,
   workByActivity,
   onOpenFile,
   onOpenBackgroundWork,
   onPreviewImage,
 }: {
+  sessionId: string
   activities: ActivityItem[]
   workByActivity: WorkByActivity
   onOpenFile: (path: string) => void
@@ -1404,6 +1413,7 @@ const ActivityGroup = memo(function ActivityGroup({
             return (
               <ActivityRow
                 key={activity.id}
+                sessionId={sessionId}
                 activity={activity}
                 backgroundItems={bgItems}
                 onOpenFile={onOpenFile}
@@ -1419,12 +1429,14 @@ const ActivityGroup = memo(function ActivityGroup({
 })
 
 const ActivityRow = memo(function ActivityRow({
+  sessionId,
   activity,
   backgroundItems,
   onOpenFile,
   onOpenBackgroundWork,
   onPreviewImage,
 }: {
+  sessionId: string
   activity: ActivityItem
   backgroundItems: BackgroundWorkItem[]
   onOpenFile: (path: string) => void
@@ -1463,6 +1475,7 @@ const ActivityRow = memo(function ActivityRow({
 
   const hasBody = Boolean(
     activity.reasoning?.content ||
+      activity.output_ref ||
       visibleSections.length > 0 ||
       activity.file_changes?.length ||
       activity.image_urls?.length,
@@ -1483,6 +1496,7 @@ const ActivityRow = memo(function ActivityRow({
         <button
           type="button"
           disabled={!hasBody}
+          aria-expanded={hasBody ? open : undefined}
           onClick={() => hasBody && setUserOpen((prev) => !(prev ?? defaultOpen))}
           {...stylex.props(styles.activityCardHead)}
           style={{ flex: 1, minWidth: 0 }}
@@ -1553,7 +1567,7 @@ const ActivityRow = memo(function ActivityRow({
             ))
           ) : null}
 
-          {visibleSections.map((section, idx) => (
+          {visibleSections.map((section, idx) => section.kind === 'output' && activity.output_ref ? null : (
             <div key={`${section.kind}-${idx}`}>
               {section.label ? (
                 <div {...stylex.props(styles.sectionLabelRow)}>
@@ -1574,6 +1588,15 @@ const ActivityRow = memo(function ActivityRow({
             </div>
           ))}
 
+          {activity.output_ref ? (
+            <ActivityOutput
+              key={JSON.stringify([sessionId, activity.output_ref])}
+              sessionId={sessionId}
+              outputId={activity.output_ref}
+              preview={activity.output ?? ''}
+            />
+          ) : null}
+
           {activity.image_urls?.length ? (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
               {activity.image_urls.map((url, idx) => (
@@ -1591,6 +1614,65 @@ const ActivityRow = memo(function ActivityRow({
     </div>
   )
 })
+
+// Mounted only inside an expanded card. Query updates stay local to this
+// output, so a large result never becomes part of a streamed session clone.
+function ActivityOutput({
+  sessionId,
+  outputId,
+  preview,
+}: {
+  sessionId: string
+  outputId: string
+  preview: string
+}) {
+  const { client, config, phase, connectionCount } = useDaemon()
+  const { t } = useI18n()
+  const { copyText } = useCopyFeedback()
+  const [index, setIndex] = useState(0)
+  const options = toolOutputQuery(
+    phase === 'connected' ? client : null,
+    [config?.address ?? '', connectionCount],
+    sessionId,
+    outputId,
+  )
+  const query = useQuery(options)
+  const loaded = options.enabled ? query.data : null
+  const content = loaded ?? preview
+  const page = toolOutputPage(content, index)
+  return (
+    <div>
+      <div {...stylex.props(styles.sectionLabelRow, styles.outputControls)}>
+        <span {...stylex.props(styles.sectionLabel)}>{t('activity.output')}</span>
+        {query.isFetching ? <span role="status">{t('common.loading')}</span> : null}
+        {options.enabled && (query.isError || query.data === null) ? (
+          <Button size="sm" onClick={() => void query.refetch()}>{t('common.retry')}</Button>
+        ) : null}
+        {page.pages > 1 ? (
+          <>
+            <Button size="sm" disabled={page.index === 0} onClick={() => setIndex(page.index - 1)}>
+              {t('background.previous_page')}
+            </Button>
+            <span aria-live="polite">{page.index + 1} / {page.pages}</span>
+            <Button size="sm" disabled={page.index + 1 === page.pages} onClick={() => setIndex(page.index + 1)}>
+              {t('background.next_page')}
+            </Button>
+          </>
+        ) : null}
+        <IconButton
+          icon="copy"
+          size="xs"
+          aria-label={t('actions.copy')}
+          disabled={loaded == null}
+          onClick={() => void copyText(content)}
+        />
+      </div>
+      <pre key={page.index} tabIndex={0} aria-label={t('activity.output')} {...stylex.props(styles.monoBox)}>
+        {page.text}
+      </pre>
+    </div>
+  )
+}
 
 function ActivityImage({
   url,

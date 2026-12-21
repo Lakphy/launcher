@@ -4,6 +4,8 @@ import type {
   AgentSession,
   AgentTurn,
   Message,
+  QueuedMessage,
+  TurnContext,
   ProviderResumeCursor,
   ReportedCommand,
   SequencedEvent,
@@ -35,6 +37,8 @@ export interface RuntimeEventResult {
   permission?: PendingPermission | null
   userInput?: PendingUserInput | null
   settled: boolean
+  /** The provider completed this turn before its final steer reached the daemon. */
+  queueReady?: boolean
   removeRuntime: boolean
   error?: string
 }
@@ -170,6 +174,7 @@ function applyEventToDraft(
 
   switch (kind) {
     case 'connected':
+      if (wire.event.providerInstanceId) session.provider_instance_id = wire.event.providerInstanceId
       session.provider_cursor = (payload as ProviderResumeCursor | null) ?? null
       if (
         session.provider_cursor?.provider === 'claude'
@@ -199,13 +204,76 @@ function applyEventToDraft(
         typeof value.messageId === 'string' ? value.messageId : clock.randomUUID(),
         clock,
       )
+      const index = session.messages.findIndex((m) => m.id === value.messageId)
+      if (index >= 0) {
+        const queued = session.queued_messages?.find((q) => q.id === value.messageId)
+        const context = value.context as TurnContext | undefined
+        if (queued || context) {
+          const user = mutableMessage(draft, index, session.messages[index]!)
+          user.display_content = queued?.display_content ?? context?.displayContent ?? null
+          user.attachments = queued?.attachments ?? context?.attachments ?? []
+        }
+        if (queued) session.queued_messages = session.queued_messages?.filter((m) => m.id !== queued.id)
+      }
+      break
+    }
+    case 'accessModeAdjusted': {
+      const value = asRecord(payload)
+      if (value) result.error = 'Provider access adjusted from ' + value.requested + ' to ' + value.effective
+      break
+    }
+    case 'requestResolved': {
+      const id = asRecord(payload)?.requestId
+      if (result.permission?.requestId === id) result.permission = null
+      if (result.userInput?.requestId === id) result.userInput = null
+      if (!asRecord(payload)?.stillWaiting && !result.permission && !result.userInput && session.status === 'waiting') session.status = 'working'
+      break
+    }
+    case 'steerUnconfirmed':
+      result.error = String(asRecord(payload)?.reason ?? 'Delivery unconfirmed')
+      break
+    case 'steerReceipt': {
+      const receipt = asRecord(payload)
+      const q = receipt?.submission as QueuedMessage | undefined
+      if (!q?.id || session.messages.some((m) => m.id === q.id)) break
+      const active = activeTurn(session)?.id === receipt?.turnId
+      if (!active && (receipt?.outcome === 'pending' || receipt?.outcome === 'accepted')) break
+      session.pending_steers = session.pending_steers?.filter((m) => m.id !== q.id)
+      if (!session.pending_steers?.length) delete session.pending_steers
+      if (receipt?.outcome === 'pending') {
+        session.pending_steers = [...(session.pending_steers ?? []), q]
+        session.queued_messages = session.queued_messages?.filter((m) => m.id !== q.id)
+      } else if (receipt?.outcome === 'accepted' && activeTurn(session)?.id === receipt.turnId) {
+        completeReasoning(draft)
+        finishStreamingMessages(draft)
+        session.messages.push({ ...q, role: 'user', turn_id: String(receipt.turnId), streaming: false })
+        session.queued_messages = session.queued_messages?.filter((m) => m.id !== q.id)
+      } else if (receipt?.outcome === 'queued' && !session.queued_messages?.some((m) => m.id === q.id)) {
+        session.queued_messages = [...(session.queued_messages ?? []), q]
+        const last = session.turns.at(-1)
+        if (session.status === 'idle' && last?.status === 'completed' && last.id === receipt.turnId) {
+          result.queueReady = true
+        }
+      } else if (receipt?.outcome === 'unconfirmed') {
+        result.error = String(receipt.reason ?? 'Delivery unconfirmed')
+        session.queued_messages = session.queued_messages?.filter((m) => m.id !== q.id)
+        if (active) {
+          finishStreamingMessages(draft)
+          completeReasoning(draft)
+        }
+        session.messages.push({
+          id: q.id, turn_id: String(receipt.turnId), created_at: q.created_at, role: 'system', streaming: false,
+          content: 'Delivery unconfirmed. Check the provider before resending. ' + (q.display_content ?? q.content),
+          attachments: q.attachments,
+        })
+      }
       break
     }
     case 'turnStarted': {
       const turn = mutableActiveTurn(draft)
       if (turn) {
         turn.provider_turn_started = true
-        session.status = 'working'
+        if (session.status !== 'waiting') session.status = 'working'
       } else if (
         (session.provider === 'codex' || session.provider === 'claude' || session.provider === 'openCode')
         && !['connecting', 'working', 'waiting', 'background'].includes(session.status)
@@ -566,6 +634,7 @@ function upsertActivity(
       detail: incoming.detail ?? matching.detail,
       arguments: incoming.arguments ?? matching.arguments,
       output: incoming.output ?? matching.output,
+      output_ref: incoming.output == null ? matching.output_ref : incoming.output_ref,
       image_urls: incoming.image_urls?.length ? incoming.image_urls : matching.image_urls,
       file_changes: incoming.file_changes?.length
         ? incoming.file_changes

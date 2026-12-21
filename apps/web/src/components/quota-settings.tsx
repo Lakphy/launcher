@@ -1007,11 +1007,13 @@ export function QuotaSettings({
   // Fast initial history lookup for the dashboard so we know `providersWithData`
   // before choosing the default tab and firing any live CLI/HTTP quota probe.
   const bootstrapProvider = !initialProvider ? (enabledProviders[0] ?? null) : null
+  const instance = (provider: ProviderKind | null) =>
+    provider ? catalog.data[provider]?.instance_id ?? null : null
   const bootstrapHistoryQuery = useQuery({
-    queryKey: daemonKeys.quotaHistory(
+    queryKey: [...daemonKeys.quotaHistory(
       config?.address ?? 'disconnected',
       bootstrapProvider ?? 'claude',
-    ),
+    ), instance(bootstrapProvider)],
     queryFn: () => loadQuotaHistory(client!, bootstrapProvider!),
     enabled: Boolean(client && config && bootstrapProvider),
   })
@@ -1050,10 +1052,10 @@ export function QuotaSettings({
     activeHistoryProvider ?? (orderedTabs[0] ?? null)
 
   const historyQuery = useQuery({
-    queryKey: daemonKeys.quotaHistory(
+    queryKey: [...daemonKeys.quotaHistory(
       config?.address ?? 'disconnected',
       effectiveProvider ?? 'claude',
-    ),
+    ), instance(effectiveProvider)],
     queryFn: () => loadQuotaHistory(client!, effectiveProvider!),
     enabled: Boolean(client && config && effectiveProvider),
   })
@@ -1092,10 +1094,10 @@ export function QuotaSettings({
     : false
 
   const liveQuery = useQuery({
-    queryKey: daemonKeys.planUsage(
+    queryKey: [...daemonKeys.planUsage(
       config?.address ?? 'disconnected',
       effectiveProvider ?? 'claude',
-    ),
+    ), instance(effectiveProvider)],
     queryFn: () => fetchPlanUsage(client!, effectiveProvider!, settings!, activeVersion, false),
     enabled: Boolean(
       client &&
@@ -1189,6 +1191,13 @@ export function QuotaSettings({
       }
       if (config) {
         await Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: daemonKeys.provider(
+              config.address,
+              effectiveProvider,
+              settings.provider_binary_overrides?.[effectiveProvider] ?? null,
+            ),
+          }),
           queryClient.invalidateQueries({
             queryKey: daemonKeys.quotaHistoryRoot(config.address),
           }),
@@ -1406,6 +1415,14 @@ export function QuotaSettings({
         </div>
       ) : null}
 
+      {instance(effectiveProvider) ? (
+        <div {...stylex.props(styles.statusText)}>
+          {t('provider_page.instance', { id: instance(effectiveProvider)!.slice(0, 8) })}
+          {' · '}
+          {t(liveQuery.isSuccess && liveQuery.data && !refreshError
+            ? 'provider_page.login_verified' : 'provider_page.login_unknown')}
+        </div>
+      ) : null}
       {statusMessage ? <div {...stylex.props(styles.statusText)}>{statusMessage}</div> : null}
 
       {liveQuery.isError ? (

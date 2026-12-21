@@ -40,7 +40,7 @@ enum CommandMessage {
         request_id: String,
         answers: Vec<UserInputAnswer>,
     },
-    ApplyOptions(SessionOptions),
+    ApplyOptions(SessionOptions, Sender<bool>),
     Shutdown,
 }
 
@@ -70,13 +70,21 @@ struct ToolCallState {
     arguments: Value,
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct OutputBlock {
+    turn: u64,
+    step: u64,
+    index: Option<u64>,
+    reasoning: bool,
+}
+
 struct StreamState {
     children: HashMap<String, ChildSession>,
     last_seq: i64,
     turn_active: bool,
     command_names: HashSet<String>,
     completed_turn_seqs: Arc<Mutex<Vec<u64>>>,
-    streamed_steps: HashSet<(u64, u64)>,
+    streamed_blocks: HashMap<OutputBlock, super::subagent::StreamedText>,
     tools: HashMap<String, ToolCallState>,
     pending: HashMap<String, PendingInteraction>,
 }
@@ -159,9 +167,9 @@ impl DeepSeekDriver {
             .map(str::to_owned)
             .or(agent_preset);
 
-        let baseline = fetch_history(&server, &session_id)
-            .context("could not read DeepSeek Harness session history")?;
-        normalize_legacy_read_only_mode(&server, &session_id, baseline.projection_values.as_ref())
+        let baseline = fetch_projections(&server, &session_id)
+            .context("could not read DeepSeek Harness session projections")?;
+        normalize_legacy_read_only_mode(&server, &session_id, baseline.as_ref())
             .context("could not normalize the DeepSeek Harness session")?;
         let available_commands = fetch_commands(&server, &session_id)
             .context("could not read DeepSeek Harness commands")?;
@@ -176,17 +184,12 @@ impl DeepSeekDriver {
             service_tier,
             context_window: None,
         };
-        apply_session_options(
-            &server,
-            &session_id,
-            &initial_options,
-            baseline.projection_values.as_ref(),
-        )
-        .context("could not configure the DeepSeek Harness session")?;
+        apply_session_options(&server, &session_id, &initial_options, baseline.as_ref())
+            .context("could not configure the DeepSeek Harness session")?;
         // Selecting a model or changing a native command-backed option appends
         // durable state. Take the history cut after those operations so their
         // already-buffered stream frames are deduplicated by sequence.
-        let history = fetch_history(&server, &session_id)
+        let history = fetch_history(&server, &session_id, None)
             .context("could not refresh DeepSeek Harness session history")?;
         let _ = events.send(DriverEvent::Connected {
             provider_cursor: Some(ProviderResumeCursor::DeepSeek {
@@ -221,7 +224,7 @@ impl DeepSeekDriver {
                     turn_active: history.turn_active,
                     command_names,
                     completed_turn_seqs: worker_completed_turn_seqs,
-                    streamed_steps: HashSet::new(),
+                    streamed_blocks: HashMap::new(),
                     tools: HashMap::new(),
                     pending: HashMap::new(),
                 };
@@ -314,9 +317,18 @@ impl DriverControl for DeepSeekDriver {
     }
 
     fn apply_options(&self, options: SessionOptions) -> bool {
+        // Effort rides on selectModel. Never acknowledge a change that
+        // skips the only RPC capable of applying it.
+        if options.model.is_none() && options.reasoning_effort.is_some() {
+            return false;
+        }
+        let (ack, result) = crossbeam_channel::bounded(1);
         self.commands
-            .send(CommandMessage::ApplyOptions(options))
+            .send(CommandMessage::ApplyOptions(options, ack))
             .is_ok()
+            && result
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or(false)
     }
 
     fn fork(&self, turns_to_remove: usize) -> anyhow::Result<ProviderResumeCursor> {
@@ -441,10 +453,19 @@ fn handle_command(
                 let _ = events.send(DriverEvent::SteerAccepted { message: text });
             }
             Err(error) => {
-                let _ = events.send(DriverEvent::SteerRejected {
-                    message: text,
-                    reason: error.to_string(),
-                });
+                let reason = error.to_string();
+                let event = if error.is::<crate::deepseek_session::RpcRejected>() {
+                    DriverEvent::SteerRejected {
+                        message: text,
+                        reason,
+                    }
+                } else {
+                    DriverEvent::SteerUnconfirmed {
+                        message: text,
+                        reason,
+                    }
+                };
+                let _ = events.send(event);
             }
         },
         CommandMessage::Cancel => {
@@ -547,18 +568,14 @@ fn handle_command(
                 )));
             }
         }
-        CommandMessage::ApplyOptions(options) => {
-            let projections = fetch_history(server, session_id)
-                .ok()
-                .and_then(|history| history.projection_values);
-            match apply_session_options(server, session_id, &options, projections.as_ref()) {
-                Ok(()) => *mode.lock() = options.mode,
-                Err(error) => {
-                    let _ = events.send(DriverEvent::Error(format!(
-                        "DeepSeek Harness could not apply the session options: {error}"
-                    )));
-                }
+        CommandMessage::ApplyOptions(options, ack) => {
+            let projections = fetch_projections(server, session_id).ok().flatten();
+            let applied =
+                apply_session_options(server, session_id, &options, projections.as_ref()).is_ok();
+            if applied {
+                *mode.lock() = options.mode;
             }
+            let _ = ack.send(applied);
         }
         CommandMessage::Shutdown => return false,
     }
@@ -781,6 +798,41 @@ fn recover_children(
     }
 }
 
+fn withdraw_interactions(
+    state: &mut StreamState,
+    owner: &str,
+    payload: &Value,
+    events: &impl DriverEventSink,
+) {
+    state.pending.retain(|request_id, pending| {
+        let removed = payload["type"] == "host/session-removed";
+        let resolved = match pending {
+            PendingInteraction::Approval {
+                session_id,
+                approval_id,
+                ..
+            } => {
+                session_id == owner
+                    && (removed
+                        || (payload["type"] == "approval/resolved"
+                            && payload["approvalId"] == approval_id.as_str()))
+            }
+            PendingInteraction::Question { session_id, .. } => {
+                session_id == owner
+                    && (removed
+                        || (payload["type"] == "question/resolved"
+                            && payload["questionRpcId"] == request_id.as_str()))
+            }
+        };
+        if resolved {
+            let _ = events.send(DriverEvent::RequestResolved {
+                request_id: request_id.clone(),
+            });
+        }
+        !resolved
+    });
+}
+
 fn handle_envelope(
     envelope: &Value,
     server: &PooledDeepSeekServer,
@@ -853,6 +905,7 @@ fn handle_envelope(
                     child.update(BackgroundWorkStatus::Lost, events);
                 }
                 state.children.remove(owner);
+                withdraw_interactions(state, owner, payload, events);
             }
             Some("session/subscribed")
                 if payload["lastSeq"]
@@ -884,7 +937,7 @@ fn handle_envelope(
         Some("session/subscribed") => {
             let remote_last_seq = payload.get("lastSeq").and_then(Value::as_i64).unwrap_or(-1);
             if remote_last_seq > state.last_seq {
-                match fetch_history(server, session_id) {
+                match fetch_history(server, session_id, Some(state.last_seq)) {
                     Ok(history) => {
                         for entry in history.events {
                             let event = entry.get("event").unwrap_or(&entry);
@@ -906,23 +959,11 @@ fn handle_envelope(
         Some("approval/requested") => {
             handle_approval_request(envelope, payload, server, owner, events, mode, state);
         }
-        Some("approval/resolved") => {
-            if let Some(approval_id) = payload.get("approvalId").and_then(Value::as_str) {
-                state.pending.retain(|_, pending| {
-                    !matches!(pending, PendingInteraction::Approval { approval_id: pending_id, session_id, .. }
-                        if pending_id == approval_id && session_id == owner)
-                });
-            }
-        }
         Some("question/requested") => {
             handle_question_request(envelope, payload, server, owner, events, state);
         }
-        Some("question/resolved") => {
-            if let Some(question_rpc_id) = payload.get("questionRpcId").and_then(Value::as_str)
-                && matches!(state.pending.get(question_rpc_id), Some(PendingInteraction::Question {session_id, ..}) if session_id == owner)
-            {
-                state.pending.remove(question_rpc_id);
-            }
+        Some("approval/resolved" | "question/resolved") => {
+            withdraw_interactions(state, owner, payload, events);
         }
         Some("session/jobs") => emit_jobs(payload, events, state),
         Some("session/projection") => {
@@ -1001,6 +1042,7 @@ fn handle_session_event(
             }
         }
         Some("turn/end") => {
+            state.streamed_blocks.clear();
             let mut turns = state.completed_turn_seqs.lock();
             if turns.last().copied() != Some(seq) {
                 turns.push(seq);
@@ -1022,16 +1064,21 @@ fn handle_session_event(
             let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
             let step = data.get("step").and_then(Value::as_u64).unwrap_or(0);
             match chunk.get("type").and_then(Value::as_str) {
-                Some("text-delta") => {
-                    state.streamed_steps.insert((turn, step));
-                    if let Some(text) = chunk.get("text").and_then(Value::as_str) {
-                        let _ = events.send(DriverEvent::TextDelta(text.to_owned()));
-                    }
-                }
-                Some("reasoning-delta") => {
-                    state.streamed_steps.insert((turn, step));
-                    if let Some(text) = chunk.get("text").and_then(Value::as_str) {
-                        let _ = events.send(DriverEvent::ReasoningDelta(text.to_owned()));
+                Some(kind @ ("text-delta" | "reasoning-delta")) => {
+                    if let Some(text) = chunk["text"].as_str().filter(|s| !s.is_empty()) {
+                        let reasoning = kind == "reasoning-delta";
+                        let block = OutputBlock {
+                            turn,
+                            step,
+                            index: chunk["index"].as_u64(),
+                            reasoning,
+                        };
+                        state.streamed_blocks.entry(block).or_default().push(text);
+                        let _ = events.send(if reasoning {
+                            DriverEvent::ReasoningDelta(text.to_owned())
+                        } else {
+                            DriverEvent::TextDelta(text.to_owned())
+                        });
                     }
                 }
                 Some("usage") => emit_usage(chunk.get("usage"), events),
@@ -1041,23 +1088,42 @@ fn handle_session_event(
         Some("assistant/message") => {
             let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
             let step = data.get("step").and_then(Value::as_u64).unwrap_or(0);
-            if !state.streamed_steps.remove(&(turn, step)) {
-                for block in data
-                    .pointer("/message/content")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    let text = block.get("text").and_then(Value::as_str);
-                    match (block.get("type").and_then(Value::as_str), text) {
-                        (Some("text"), Some(text)) => {
-                            let _ = events.send(DriverEvent::TextDelta(text.to_owned()));
-                        }
-                        (Some("reasoning"), Some(text)) => {
-                            let _ = events.send(DriverEvent::ReasoningDelta(text.to_owned()));
-                        }
-                        _ => {}
-                    }
+            // A step can mix reasoning, tools and text. A single received
+            // delta does not prove the whole step arrived before reconnect.
+            for (index, block) in data["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let reasoning = match block["type"].as_str() {
+                    Some("reasoning") => true,
+                    Some("text") => false,
+                    _ => continue,
+                };
+                let Some(text) = block["text"].as_str() else {
+                    continue;
+                };
+                let mut key = OutputBlock {
+                    turn,
+                    step,
+                    index: Some(index as u64),
+                    reasoning,
+                };
+                let streamed = state.streamed_blocks.remove(&key).or_else(|| {
+                    key.index = None;
+                    state.streamed_blocks.remove(&key)
+                });
+                let suffix = match streamed {
+                    Some(prefix) => prefix.missing_suffix(text).unwrap_or_default(),
+                    None => text,
+                };
+                if !suffix.is_empty() {
+                    let _ = events.send(if reasoning {
+                        DriverEvent::ReasoningDelta(suffix.to_owned())
+                    } else {
+                        DriverEvent::TextDelta(suffix.to_owned())
+                    });
                 }
             }
             emit_usage(data.get("usage"), events);
@@ -1222,6 +1288,17 @@ fn presented_activity_kind(view: &Value) -> Option<ActivityKind> {
     }
 }
 
+fn auto_approve(mode: RuntimeMode, payload: &Value) -> bool {
+    // The native file tools are named edit/write. apply_patch also supports
+    // moves and deletes, so it needs review along with shell and MCP calls.
+    mode == RuntimeMode::FullAccess
+        || (mode == RuntimeMode::AutoAcceptEdits
+            && matches!(
+                payload.get("toolName").and_then(Value::as_str),
+                Some("edit" | "write")
+            ))
+}
+
 fn handle_approval_request(
     envelope: &Value,
     payload: &Value,
@@ -1234,10 +1311,13 @@ fn handle_approval_request(
     let Some(rpc_id) = envelope.get("rpcId").and_then(Value::as_str) else {
         return;
     };
+    if rpc_id.is_empty() || state.pending.contains_key(rpc_id) {
+        return;
+    }
     let Some(approval_id) = payload.get("approvalId").and_then(Value::as_str) else {
         return;
     };
-    if *mode.lock() != RuntimeMode::Ask {
+    if auto_approve(*mode.lock(), payload) {
         if let Err(error) = server.respond(
             rpc_id,
             json!({
@@ -1299,6 +1379,9 @@ fn handle_question_request(
     let Some(rpc_id) = envelope.get("rpcId").and_then(Value::as_str) else {
         return;
     };
+    if rpc_id.is_empty() || state.pending.contains_key(rpc_id) {
+        return;
+    }
     let Some(questions) = payload.get("questions").and_then(Value::as_array) else {
         return;
     };
@@ -1694,82 +1777,101 @@ fn legacy_read_only_mode_active(projections: Option<&Value>) -> bool {
     active || pending
 }
 
+// The permission projection is included on the first page. Configuring a
+// session must not page, sort and deduplicate the entire transcript.
+fn fetch_projections(
+    server: &PooledDeepSeekServer,
+    session_id: &str,
+) -> anyhow::Result<Option<Value>> {
+    let mut page = server.rpc(
+        "session.history",
+        json!({"sessionId": session_id, "maxMessages": 1}),
+    )?;
+    Ok(page.pointer_mut("/projections/values").map(Value::take))
+}
+
 fn fetch_history(
     server: &PooledDeepSeekServer,
     session_id: &str,
+    after: Option<i64>,
 ) -> anyhow::Result<HistorySnapshot> {
-    let mut entries = Vec::new();
+    read_history(session_id, after, |payload| {
+        server.rpc("session.history", payload)
+    })
+}
+
+fn history_seq(entry: &Value) -> Option<u64> {
+    entry.get("event").unwrap_or(entry).get("seq")?.as_u64()
+}
+
+// At attach we only need the turn boundaries for forking. On reconnect,
+// keep the missing suffix in provider order and stop at the known cursor.
+fn read_history(
+    session_id: &str,
+    after: Option<i64>,
+    mut fetch: impl FnMut(Value) -> anyhow::Result<Value>,
+) -> anyhow::Result<HistorySnapshot> {
+    let mut events = Vec::new();
     let mut projection_values = None;
     let mut before_seq = None;
+    let mut last_seq = -1_i64;
+    let mut last_turn_start = None;
+    let mut completed_turn_seqs = Vec::new();
     loop {
         let mut payload = json!({"sessionId": session_id, "maxMessages": 200});
         if let Some(before_seq) = before_seq {
             payload["beforeSeq"] = json!(before_seq);
         }
-        let page = server.rpc("session.history", payload)?;
+        let mut page = fetch(payload)?;
         if projection_values.is_none() {
-            projection_values = page.pointer("/projections/values").cloned();
+            projection_values = page.pointer_mut("/projections/values").map(Value::take);
         }
-        let page_entries = page
-            .get("events")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let oldest = page_entries
-            .iter()
-            .filter_map(|entry| entry.pointer("/event/seq").and_then(Value::as_u64))
-            .min();
-        entries.extend(page_entries);
-        if !page
-            .get("hasMore")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
+        let mut oldest = None;
+        for entry in page
+            .get_mut("events")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
         {
+            let Some(seq) = history_seq(entry) else {
+                continue;
+            };
+            oldest = Some(oldest.map_or(seq, |old: u64| old.min(seq)));
+            let signed = i64::try_from(seq).unwrap_or(i64::MAX);
+            last_seq = last_seq.max(signed);
+            match entry.get("event").unwrap_or(entry)["type"].as_str() {
+                Some("turn/start") => {
+                    last_turn_start = Some(last_turn_start.map_or(seq, |last: u64| last.max(seq)))
+                }
+                Some("turn/end") => completed_turn_seqs.push(seq),
+                _ => {}
+            }
+            if after.is_some_and(|cursor| signed > cursor) {
+                events.push(entry.take());
+            }
+        }
+        if page["hasMore"] != true || oldest == Some(0) {
             break;
         }
-        let Some(oldest) = oldest.filter(|oldest| *oldest > 0) else {
+        let oldest = oldest.context("DeepSeek Harness history returned no pagination cursor")?;
+        if after.is_some_and(|cursor| cursor >= 0 && oldest <= (cursor as u64) + 1) {
             break;
-        };
+        }
+        if before_seq.is_some_and(|before| oldest >= before) {
+            bail!("DeepSeek Harness history pagination did not advance");
+        }
         before_seq = Some(oldest);
     }
-    entries.sort_by_key(|entry| {
-        entry
-            .pointer("/event/seq")
-            .and_then(Value::as_u64)
-            .unwrap_or(u64::MAX)
-    });
-    entries.dedup_by_key(|entry| {
-        entry
-            .pointer("/event/seq")
-            .and_then(Value::as_u64)
-            .unwrap_or(u64::MAX)
-    });
-
-    let mut last_seq = -1_i64;
-    let mut last_turn_start = None;
-    let mut last_turn_end = None;
-    let mut completed_turn_seqs = Vec::new();
-    for entry in &entries {
-        let event = entry.get("event").unwrap_or(entry);
-        let Some(seq) = event.get("seq").and_then(Value::as_u64) else {
-            continue;
-        };
-        last_seq = last_seq.max(i64::try_from(seq).unwrap_or(i64::MAX));
-        match event.get("type").and_then(Value::as_str) {
-            Some("turn/start") => last_turn_start = Some(seq),
-            Some("turn/end") => {
-                last_turn_end = Some(seq);
-                completed_turn_seqs.push(seq);
-            }
-            _ => {}
-        }
-    }
+    events.sort_by_key(history_seq);
+    events.dedup_by_key(|entry| history_seq(entry));
+    completed_turn_seqs.sort_unstable();
+    completed_turn_seqs.dedup();
     Ok(HistorySnapshot {
-        events: entries,
+        events,
         projection_values,
         last_seq,
         turn_active: last_turn_start
-            .is_some_and(|start| last_turn_end.is_none_or(|end| start > end)),
+            .is_some_and(|start| completed_turn_seqs.last().is_none_or(|end| start > *end)),
         completed_turn_seqs,
     })
 }
@@ -1777,6 +1879,101 @@ fn fetch_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_keeps_only_turn_boundaries_at_attach_and_missing_events_at_reconnect() {
+        let fetch = |payload: Value| {
+            assert_eq!(payload["sessionId"], "root");
+            match payload["beforeSeq"].as_u64() {
+                None => Ok(json!({"events":[
+                    {"event":{"seq":6,"type":"turn/start"}},
+                    {"seq":5,"type":"turn/end"},
+                    {"event":{"seq":4,"type":"turn/start"}}
+                ], "hasMore":true, "projections":{"values":{"title":"latest"}}})),
+                Some(4) => Ok(json!({"events":[
+                    {"seq":4,"type":"turn/start"}, {"event":{"seq":3,"type":"turn/end"}},
+                    {"seq":1,"type":"turn/start"}
+                ], "hasMore":false})),
+                _ => panic!("unexpected page"),
+            }
+        };
+        let baseline = read_history("root", None, fetch).unwrap();
+        assert!(baseline.events.is_empty());
+        assert!(baseline.turn_active);
+        assert_eq!(baseline.last_seq, 6);
+        assert_eq!(baseline.completed_turn_seqs, [3, 5]);
+        assert_eq!(baseline.projection_values.unwrap()["title"], "latest");
+        let resumed = read_history("root", Some(3), |payload| {
+            assert!(payload.get("beforeSeq").is_none());
+            fetch(payload)
+        })
+        .unwrap();
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .filter_map(history_seq)
+                .collect::<Vec<_>>(),
+            [4, 5, 6]
+        );
+        let overlap = read_history("root", Some(1), fetch).unwrap();
+        assert_eq!(
+            overlap
+                .events
+                .iter()
+                .filter_map(history_seq)
+                .collect::<Vec<_>>(),
+            [3, 4, 5, 6]
+        );
+    }
+
+    #[test]
+    fn history_stops_on_a_stalled_cursor_instead_of_replaying_the_same_page() {
+        let mut calls = 0;
+        let result = read_history("root", None, |_| {
+            calls += 1;
+            assert!(calls <= 2);
+            Ok(json!({"events":[{"event":{"seq":12}}],"hasMore":true}))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn effort_without_a_model_cannot_be_acknowledged_as_applied() {
+        let (commands, rx) = unbounded();
+        let driver = DeepSeekDriver {
+            server: None,
+            session_id: "test".into(),
+            cwd: std::path::PathBuf::new(),
+            agent_preset: None,
+            commands,
+            completed_turn_seqs: Default::default(),
+        };
+        assert!(!driver.apply_options(SessionOptions {
+            model: None,
+            reasoning_effort: Some("high".into()),
+            mode: RuntimeMode::Ask,
+            service_tier: None,
+            context_window: None,
+        }));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn edit_policy_never_grants_shell_or_unknown_tools() {
+        for name in ["edit", "write", "apply_patch", "bash", "mcp/edit", ""] {
+            let payload = json!({"toolName": name});
+            assert_eq!(
+                auto_approve(RuntimeMode::AutoAcceptEdits, &payload),
+                matches!(name, "edit" | "write")
+            );
+            assert!(!auto_approve(RuntimeMode::Ask, &payload));
+            assert!(!auto_approve(RuntimeMode::Auto, &payload));
+            assert!(auto_approve(RuntimeMode::FullAccess, &payload));
+        }
+        assert!(!auto_approve(RuntimeMode::AutoAcceptEdits, &json!({})));
+    }
 
     #[test]
     fn legacy_read_only_projection_is_normalized_on_attach() {
@@ -1823,11 +2020,80 @@ mod tests {
             turn_active: false,
             command_names: HashSet::new(),
             completed_turn_seqs: Arc::new(Mutex::new(Vec::new())),
-            streamed_steps: HashSet::new(),
+            streamed_blocks: HashMap::new(),
             tools: HashMap::new(),
             pending: HashMap::new(),
         };
         (events, event_rx, state)
+    }
+
+    #[test]
+    fn replay_repairs_mixed_partial_blocks_without_repeating_streamed_content() {
+        let (events, rx, mut state) = harness();
+        for frame in [
+            json!({"type":"assistant/chunk","seq":1,"data":{"chunk":{"type":"reasoning-delta","index":0,"text":"依据"}}}),
+            json!({"type":"assistant/chunk","seq":2,"data":{"chunk":{"type":"text-delta","index":1,"text":"结果"}}}),
+            json!({"type":"assistant/message","seq":3,"data":{"message":{"content":[
+                {"type":"reasoning","text":"依据"},{"type":"text","text":"结果正确"},
+                {"type":"tool-call","text":"private"},{"type":"text","text":"。"}
+            ]}}}),
+        ] {
+            for _ in 0..2 {
+                handle_session_event(&frame, None, &events, &mut state);
+            }
+        }
+        assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(),[
+            DriverEvent::ReasoningDelta(a),DriverEvent::TextDelta(b),
+            DriverEvent::TextDelta(c),DriverEvent::TextDelta(d)
+        ] if a=="依据" && b=="结果" && c=="正确" && d=="。"));
+        assert!(state.streamed_blocks.is_empty());
+    }
+
+    #[test]
+    fn child_withdrawals_remove_only_the_owners_requests_once() {
+        let (events, rx, mut state) = harness();
+        for owner in ["root", "child"] {
+            state.pending.insert(
+                owner.into(),
+                PendingInteraction::Approval {
+                    session_id: owner.into(),
+                    rpc_id: owner.into(),
+                    approval_id: "shared".into(),
+                },
+            );
+        }
+        state.pending.insert(
+            "q".into(),
+            PendingInteraction::Question {
+                session_id: "child".into(),
+                rpc_id: "q".into(),
+                questions: vec![],
+            },
+        );
+        withdraw_interactions(
+            &mut state,
+            "root",
+            &json!({"type":"question/resolved","questionRpcId":"q"}),
+            &events,
+        );
+        for _ in 0..2 {
+            withdraw_interactions(
+                &mut state,
+                "child",
+                &json!({"type":"approval/resolved","approvalId":"shared"}),
+                &events,
+            );
+            withdraw_interactions(
+                &mut state,
+                "child",
+                &json!({"type":"host/session-removed"}),
+                &events,
+            );
+        }
+        assert!(state.pending.contains_key("root"));
+        assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(),[
+            DriverEvent::RequestResolved{request_id:a},DriverEvent::RequestResolved{request_id:b}
+        ] if a=="child" && b=="q"));
     }
 
     #[test]

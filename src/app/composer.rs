@@ -194,7 +194,7 @@ impl Launcher {
     // ── Permission ─────────────────────────────────────────────────────────
 
     pub(super) fn render_permission(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if let Some(input) = self.selected_runtime()?.pending_user_input.clone() {
+        if let Some(input) = self.selected_runtime()?.pending_user_input.as_ref() {
             return Some(self.render_user_input(input, cx));
         }
         if let Some(permission) = self.selected_runtime()?.pending_computer_approval.as_ref() {
@@ -203,43 +203,58 @@ impl Launcher {
         let permission = self.selected_runtime()?.pending_permission.as_ref()?;
         let theme = Theme::current(cx);
         let request_id = permission.request_id.clone();
-        let mut buttons = div().flex().items_center().gap(px(8.0)).mt(px(10.0));
+        let mut buttons = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .mt(px(10.0));
         for option in &permission.options {
             let request_id = request_id.clone();
             let option_id = option.id.clone();
-            let allow = option.allow;
+            if option_id == "confirmMcpUrl"
+                && permission.detail.starts_with("https://")
+                && self
+                    .selected_session()
+                    .is_some_and(|session| session.provider == ProviderKind::Codex)
+            {
+                let url = permission.detail.clone();
+                let focus = self.transcript_control_focus("permission-open-url", cx);
+                buttons = buttons.child(
+                    button(
+                        "permission-open-url",
+                        ButtonVariant::Secondary,
+                        ButtonSize::Md,
+                        false,
+                        &theme,
+                    )
+                    .track_focus(&focus)
+                    .tab_stop(true)
+                    .child(tr!("browser.open_external"))
+                    .on_activation(cx, move |_, _, cx| cx.open_url(&url)),
+                );
+            }
+            let id = format!("permission-{request_id}-{option_id}");
+            let focus = self.transcript_control_focus(id.clone(), cx);
+            let variant = if option.allow {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Secondary
+            };
             buttons = buttons.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "permission-{}-{}",
-                        permission.request_id, option.id
-                    )))
-                    .h(tokens::size::control_md())
-                    .px(px(14.0))
-                    .rounded(tokens::radius::sm())
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(tokens::font::body())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(allow, |element| {
-                        element
-                            .bg(theme.inverse)
-                            .text_color(theme.on_inverse)
-                            .hover(|element| element.opacity(0.9))
-                    })
-                    .when(!allow, |element| {
-                        element
-                            .border_1()
-                            .border_color(theme.border_strong)
-                            .text_color(theme.text_secondary)
-                            .hover(|element| element.bg(theme.overlay).text_color(theme.text))
-                    })
-                    .active(|element| element.opacity(0.8))
-                    .child(SharedString::from(option.label.clone()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.respond_permission(request_id.clone(), option_id.clone(), cx);
-                    })),
+                button(
+                    SharedString::from(id),
+                    variant,
+                    ButtonSize::Md,
+                    false,
+                    &theme,
+                )
+                .track_focus(&focus)
+                .tab_stop(true)
+                .child(SharedString::from(option.label.clone()))
+                .on_activation(cx, move |this, _, cx| {
+                    this.respond_permission(request_id.clone(), option_id.clone(), cx);
+                }),
             );
         }
         Some(
@@ -253,12 +268,20 @@ impl Launcher {
                     .border_1()
                     .border_color(theme.warning_border())
                     .bg(theme.raised)
+                    .id("permission-prompt")
+                    .tab_index(0)
+                    .tab_group()
+                    .tab_stop(false)
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(tokens::space::sm())
-                            .child(icon("icons/alert.svg", tokens::size::ICON_MD, theme.warning))
+                            .child(icon(
+                                "icons/alert.svg",
+                                tokens::size::ICON_MD,
+                                theme.warning,
+                            ))
                             .child(
                                 div()
                                     .text_size(tokens::font::headline())
@@ -289,15 +312,15 @@ impl Launcher {
         )
     }
 
-    fn render_user_input(&self, pending: PendingUserInput, cx: &mut Context<Self>) -> Div {
+    fn render_user_input(&self, pending: &PendingUserInput, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
-        let Some(question) = pending.current_question().cloned() else {
+        let Some(question) = pending.current_question() else {
             return div();
         };
         let selected = pending
             .selections
             .get(&question.id)
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
         let has_custom = pending
             .custom_answers
@@ -307,11 +330,21 @@ impl Launcher {
         let is_last = pending.question_index + 1 == pending.questions.len();
         let request_id = pending.request_id.clone();
         let question_index = pending.question_index;
-        let mut options = div().mt(px(9.0)).flex().flex_col().gap(px(4.0));
+        let mut options = div()
+            .id(SharedString::from(format!(
+                "user-input-options-{request_id}-{question_index}"
+            )))
+            .mt(px(9.0))
+            .max_h(px(224.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(4.0));
         for (index, option) in question.options.iter().enumerate() {
             let is_selected = selected.iter().any(|answer| answer == &option.label);
-            let click_label = option.label.clone();
-            let key_label = option.label.clone();
+            let label = SharedString::from(option.label.clone());
+            let click_label = label.clone();
+            let key_label = label.clone();
             let focus = self.transcript_control_focus(
                 format!("user-input-{request_id}-{question_index}-option-{index}"),
                 cx,
@@ -324,6 +357,7 @@ impl Launcher {
                     .track_focus(&focus)
                     .tab_index(0)
                     .tab_stop(true)
+                    .flex_none()
                     .min_h(px(36.0))
                     .px(px(10.0))
                     .py(px(6.0))
@@ -358,7 +392,7 @@ impl Launcher {
                                     .line_height(tokens::font::body_line())
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text)
-                                    .child(SharedString::from(option.label.clone())),
+                                    .child(label),
                             )
                             .children(option.description.as_ref().map(|description| {
                                 div()
@@ -374,17 +408,37 @@ impl Launcher {
                         row.child(icon("icons/check.svg", 12.0, theme.accent))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_user_input_option(click_label.clone(), cx);
+                        this.select_user_input_option(click_label.to_string(), cx);
                     }))
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.select_user_input_option(key_label.clone(), cx);
+                            this.select_user_input_option(key_label.to_string(), cx);
                             cx.stop_propagation();
                         }
                     })),
             );
         }
 
+        let can_cancel = self
+            .selected_session()
+            .is_some_and(|session| session.provider == ProviderKind::Codex);
+        let cancel = can_cancel.then(|| {
+            let request_id = request_id.clone();
+            let focus = self.transcript_control_focus("user-input-cancel", cx);
+            button(
+                "user-input-cancel",
+                ButtonVariant::Ghost,
+                ButtonSize::Md,
+                false,
+                &theme,
+            )
+            .track_focus(&focus)
+            .tab_stop(true)
+            .child(tr!("common.cancel"))
+            .on_activation(cx, move |this, _, cx| {
+                this.finish_user_input(Some(&request_id), cx)
+            })
+        });
         let next_focus = self.transcript_control_focus(
             format!("user-input-{request_id}-{question_index}-continue"),
             cx,
@@ -489,95 +543,110 @@ impl Launcher {
                 ))
         });
 
-        div().flex_none().px(tokens::space::xl()).pb(tokens::space::sm()).child(
-            div()
-                .id(SharedString::from(format!("user-input-{request_id}")))
-                .w_full()
-                .max_w(px(CONTENT_MAX_WIDTH))
-                .mx_auto()
-                .px(px(14.0))
-                .pt(tokens::space::md())
-                .pb(px(10.0))
-                .rounded(tokens::radius::lg())
-                .border_1()
-                .border_color(theme.border_strong)
-                .bg(theme.composer)
-                .tab_index(0)
-                .tab_group()
-                .tab_stop(false)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(tokens::space::sm())
-                        .child(
-                            div()
-                                .text_size(tokens::font::caption())
-                                .line_height(tokens::font::caption_line())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text_tertiary)
-                                .child(SharedString::from(question.header.clone())),
-                        )
-                        .children(progress),
-                )
-                .child(
-                    div()
-                        .mt(px(5.0))
-                        .text_size(tokens::font::headline())
-                        .line_height(tokens::font::headline_line())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .whitespace_normal()
-                        .child(SharedString::from(question.question.clone())),
-                )
-                .children((!question.options.is_empty()).then_some(options))
-                .child(
-                    div()
-                        .mt(px(if question.options.is_empty() {
-                            9.0
-                        } else {
-                            4.0
+        div()
+            .flex_none()
+            .px(tokens::space::xl())
+            .pb(tokens::space::sm())
+            .child(
+                div()
+                    .id(SharedString::from(format!("user-input-{request_id}")))
+                    .w_full()
+                    .max_w(px(CONTENT_MAX_WIDTH))
+                    .mx_auto()
+                    .px(px(14.0))
+                    .pt(tokens::space::md())
+                    .pb(px(10.0))
+                    .rounded(tokens::radius::lg())
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .bg(theme.composer)
+                    .tab_index(0)
+                    .tab_group()
+                    .tab_stop(false)
+                    .when(can_cancel, |panel| {
+                        panel.on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                            if event.keystroke.key == "escape"
+                                && !event.keystroke.modifiers.modified()
+                            {
+                                this.finish_user_input(Some(&request_id), cx);
+                                cx.stop_propagation();
+                            }
                         }))
-                        .h(px(34.0))
-                        .px(px(10.0))
-                        .rounded(tokens::radius::sm())
-                        .border_1()
-                        .border_color(if has_custom {
-                            theme.accent.opacity(0.34)
-                        } else {
-                            theme.border.opacity(0.0)
-                        })
-                        .bg(if has_custom {
-                            theme.accent.opacity(0.06)
-                        } else {
-                            theme.overlay
-                        })
-                        .flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .text_size(tokens::font::subhead())
-                        .line_height(sp(16.0))
-                        .child(icon(
-                            "icons/pencil.svg",
-                            11.0,
-                            if has_custom {
-                                theme.accent
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(tokens::space::sm())
+                            .child(
+                                div()
+                                    .text_size(tokens::font::caption())
+                                    .line_height(tokens::font::caption_line())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_tertiary)
+                                    .child(SharedString::from(question.header.clone())),
+                            )
+                            .children(progress),
+                    )
+                    .child(
+                        div()
+                            .mt(px(5.0))
+                            .text_size(tokens::font::headline())
+                            .line_height(tokens::font::headline_line())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .whitespace_normal()
+                            .child(SharedString::from(question.question.clone())),
+                    )
+                    .children((!question.options.is_empty()).then_some(options))
+                    .child(
+                        div()
+                            .mt(px(if question.options.is_empty() {
+                                9.0
                             } else {
-                                theme.text_ghost
-                            },
-                        ))
-                        .child(self.user_input_answer.clone()),
-                )
-                .child(
-                    div()
-                        .mt(px(8.0))
-                        .flex()
-                        .items_center()
-                        .children(back)
-                        .child(div().flex_1())
-                        .child(continue_button),
-                ),
-        )
+                                4.0
+                            }))
+                            .h(px(34.0))
+                            .px(px(10.0))
+                            .rounded(tokens::radius::sm())
+                            .border_1()
+                            .border_color(if has_custom {
+                                theme.accent.opacity(0.34)
+                            } else {
+                                theme.border.opacity(0.0)
+                            })
+                            .bg(if has_custom {
+                                theme.accent.opacity(0.06)
+                            } else {
+                                theme.overlay
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .text_size(tokens::font::subhead())
+                            .line_height(sp(16.0))
+                            .child(icon(
+                                "icons/pencil.svg",
+                                11.0,
+                                if has_custom {
+                                    theme.accent
+                                } else {
+                                    theme.text_ghost
+                                },
+                            ))
+                            .child(self.user_input_answer.clone()),
+                    )
+                    .child(
+                        div()
+                            .mt(px(8.0))
+                            .flex()
+                            .items_center()
+                            .children(back)
+                            .child(div().flex_1())
+                            .children(cancel)
+                            .child(continue_button),
+                    ),
+            )
     }
 
     fn render_computer_permission(
@@ -646,7 +715,11 @@ impl Launcher {
                         .flex()
                         .items_center()
                         .gap(tokens::space::sm())
-                        .child(icon("icons/globe.svg", tokens::size::ICON_MD, theme.warning))
+                        .child(icon(
+                            "icons/globe.svg",
+                            tokens::size::ICON_MD,
+                            theme.warning,
+                        ))
                         .child(
                             div()
                                 .text_size(tokens::font::headline())
@@ -2060,9 +2133,19 @@ impl Launcher {
         let theme = Theme::current(cx);
         let selected_mode = self
             .selected_session()
-            .map(|session| session.runtime_mode)
+            .map(|session| {
+                self.runtimes
+                    .get(&session.id)
+                    .and_then(|r| r.effective_access)
+                    .filter(|(requested, _)| *requested == session.runtime_mode)
+                    .map_or(session.runtime_mode, |(_, effective)| effective)
+            })
             .unwrap_or_default();
         let weak = cx.entity().downgrade();
+        let modes = self
+            .selected_session()
+            .map(|s| s.provider.access_modes())
+            .unwrap_or(&[]);
         let handle = self.menu_handle("runtime-mode", cx);
         dropdown_menu(
             MenuChip::new("runtime-mode")
@@ -2074,8 +2157,9 @@ impl Launcher {
             &handle,
             MenuAlign::AboveLeft,
             move |_| {
-                RuntimeMode::ACCESS_OPTIONS
-                    .into_iter()
+                modes
+                    .iter()
+                    .copied()
                     .map(|option| {
                         let weak = weak.clone();
                         let selected = option == selected_mode;
@@ -2602,7 +2686,10 @@ impl Launcher {
                         && self
                             .selected_project()
                             .is_some_and(|project| !project.is_projectless()))
-                    .then(|| self.workspace_path_for_session(session).map(std::path::Path::to_path_buf))
+                    .then(|| {
+                        self.workspace_path_for_session(session)
+                            .map(std::path::Path::to_path_buf)
+                    })
                     .flatten()
                 });
                 let branch_picker_available = workspace_path
@@ -2631,7 +2718,8 @@ impl Launcher {
                     for menu in other_open {
                         menu.close(window, cx);
                     }
-                    let _ = crate::ui::menu::open_popover(&handle, MenuAlign::AboveLeft, window, cx);
+                    let _ =
+                        crate::ui::menu::open_popover(&handle, MenuAlign::AboveLeft, window, cx);
                 });
             }
         }
@@ -2864,7 +2952,9 @@ impl Launcher {
                 cx.defer(|cx| cx.dispatch_action(&ToggleModelPicker));
             }
             LauncherSlashCommand::Mode(arg) => {
-                let Some(current) = self.selected_session().map(|session| session.runtime_mode)
+                let Some((current, modes)) = self
+                    .selected_session()
+                    .map(|session| (session.runtime_mode, session.provider.access_modes()))
                 else {
                     self.emit_slash_command_event("mode", true);
                     self.show_warning_toast(tr!("commands.no_active_session"));
@@ -2873,11 +2963,8 @@ impl Launcher {
                 };
                 let target = match arg.as_deref() {
                     None => {
-                        let index = RuntimeMode::ACCESS_OPTIONS
-                            .iter()
-                            .position(|mode| *mode == current)
-                            .unwrap_or(0);
-                        RuntimeMode::ACCESS_OPTIONS[(index + 1) % RuntimeMode::ACCESS_OPTIONS.len()]
+                        let index = modes.iter().position(|mode| *mode == current).unwrap_or(0);
+                        modes[(index + 1) % modes.len()]
                     }
                     Some(raw) => match parse_runtime_mode_arg(raw) {
                         Some(mode) => mode,
@@ -2889,6 +2976,12 @@ impl Launcher {
                         }
                     },
                 };
+                if !modes.contains(&target) {
+                    self.emit_slash_command_event("mode", true);
+                    self.show_warning_toast(tr!("commands.invalid_mode", value = target.label()));
+                    cx.notify();
+                    return true;
+                }
                 self.set_runtime_mode(target, cx);
                 self.emit_slash_command_event("mode", false);
                 self.show_success_toast(tr!("commands.mode_switched", mode = target.label()));
@@ -3001,25 +3094,23 @@ impl Launcher {
             }
             LauncherSlashCommand::Commit => {
                 self.emit_slash_command_event("commit", false);
-                self.pending_window_command =
-                    Some(PendingWindowCommand::OpenCommitDialog(self.state.selected_session));
+                self.pending_window_command = Some(PendingWindowCommand::OpenCommitDialog(
+                    self.state.selected_session,
+                ));
                 cx.notify();
             }
             LauncherSlashCommand::Branch => {
                 self.emit_slash_command_event("branch", false);
-                self.pending_window_command =
-                    Some(PendingWindowCommand::OpenBranchPicker(self.state.selected_session));
+                self.pending_window_command = Some(PendingWindowCommand::OpenBranchPicker(
+                    self.state.selected_session,
+                ));
                 cx.notify();
             }
             LauncherSlashCommand::Usage => {
                 self.emit_slash_command_event("usage", false);
                 let provider = self.active_composer_provider();
                 if provider.supports_usage_history() {
-                    self.open_provider_section(
-                        provider,
-                        provider_page::ProviderSection::Usage,
-                        cx,
-                    );
+                    self.open_provider_section(provider, provider_page::ProviderSection::Usage, cx);
                 } else {
                     self.open_page(AppPage::Usage, cx);
                 }
@@ -3439,6 +3530,18 @@ impl Launcher {
     pub(super) fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
         let session = self.selected_session();
+        let changed_instance = session.and_then(|session| {
+            session.provider_cursor.as_ref()?;
+            let old = session.provider_instance_id.as_deref()?;
+            let current = self
+                .provider_probe(session.provider)?
+                .instance_id
+                .as_deref()?;
+            if old == current {
+                return None;
+            }
+            Some((old.get(..8)?, current.get(..8)?))
+        });
         let prompts_fp = sent_composer_prompts_fingerprint(session);
         if self.sent_prompts_fingerprint.get() != Some(prompts_fp) {
             self.sent_prompts_fingerprint.set(Some(prompts_fp));
@@ -3510,6 +3613,19 @@ impl Launcher {
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                     this.stage_dropped_files(paths, window, cx);
                 }))
+                .when_some(changed_instance, |card, (old, current)| {
+                    card.child(
+                        div()
+                            .px(tokens::space::md())
+                            .text_size(tokens::font::subhead())
+                            .text_color(theme.warning)
+                            .child(tr!(
+                                "provider_page.instance_changed",
+                                old = old,
+                                current = current
+                            )),
+                    )
+                })
                 // Anchor for the bounds probe the autocomplete popup aligns to.
                 .relative()
                 .child(super::autocomplete::composer_card_bounds_probe(

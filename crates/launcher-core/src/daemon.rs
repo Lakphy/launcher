@@ -19,18 +19,17 @@ use crate::{
 };
 use anyhow::{Context as _, anyhow, bail};
 use parking_lot::Mutex;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::attachments::AttachmentStore;
-use crate::computer_use::{ComputerTarget, ComputerUsePhase, ComputerUseState};
 use crate::driver::{self, DriverHandle, DriverStartOptions, SessionOptions};
-use crate::model::{
-    ActivityKind, AgentSession, DriverEvent, PermissionOption, ProviderKind, ProviderResumeCursor,
-    SessionStatus,
-};
+#[cfg(test)]
+use crate::model::ActivityKind;
+use crate::model::{AgentSession, DriverEvent, ProviderKind, ProviderResumeCursor, SessionStatus};
 use crate::persistence::{
     ComposerDraftChange, ComposerDraftStore, ComposerDraftTarget, PersistedState, StateStore,
 };
@@ -203,6 +202,7 @@ impl LauncherBackend {
                         subagents: None,
                     });
                 };
+                self.tasks.observe_runtime(session_id, &events);
                 Ok(ResponsePayload::SessionRuntime {
                     runtime_id: Some(runtime_id),
                     supports_steer: driver.supports_steer(),
@@ -326,9 +326,11 @@ impl LauncherBackend {
                     .as_deref()
                     .context("Agent client is no longer installed")?;
                 crate::provider_maintenance::refresh_catalog_source(provider, binary)?;
-                let (models, presets) =
+                let (models, presets, instance) =
                     crate::model_catalog::discover_live_catalog(provider, binary);
+                probe.instance_id = Some(instance.id);
                 probe.models = models.context("The client returned no live model list")?;
+                probe.catalog_source = Some(crate::model::CatalogSource::Live);
                 probe.agent_presets = presets;
                 Ok(ResponsePayload::ProviderProbe {
                     probe,
@@ -464,9 +466,19 @@ impl LauncherBackend {
                 Ok(ResponsePayload::Ack)
             }
             Command::LoadQuotaHistory { provider } => {
-                let (samples, providers_with_data) = self
-                    .quota_history
-                    .load(provider, &self.settings.get().disabled_providers)?;
+                ensure_shell_environment();
+                let settings = self.settings.get();
+                let (samples, providers_with_data) =
+                    self.quota_history
+                        .load(provider, &settings.disabled_providers, |kind| {
+                            crate::provider_instance::quota_key(
+                                kind,
+                                settings
+                                    .provider_binary_overrides
+                                    .get(&kind)
+                                    .map(String::as_str),
+                            )
+                        })?;
                 Ok(ResponsePayload::QuotaHistory {
                     samples,
                     providers_with_data: Some(providers_with_data),
@@ -832,6 +844,15 @@ impl LauncherBackend {
                     .task_store
                     .list_subagents(session_id, before, active)?)
             }
+            Command::ReadToolOutput {
+                session_id,
+                output_id,
+            } => Ok(ResponsePayload::ToolOutput {
+                output: self
+                    .tasks
+                    .task_store
+                    .read_tool_output(session_id, output_id)?,
+            }),
             Command::ReadSubagentOutput {
                 session_id,
                 id,
@@ -1102,7 +1123,7 @@ impl LauncherBackend {
                 |cwd, cols, rows, output| self.open_terminal(cwd, cols, rows, output),
             ),
             Command::Start { options } => {
-                let provider = decode_enum(&options.provider)?;
+                let provider: ProviderKind = decode_enum(&options.provider)?;
                 let options = DriverStartOptions {
                     binary: options.binary,
                     cwd: options.cwd,
@@ -1122,6 +1143,11 @@ impl LauncherBackend {
                 if self.tasks.removed_session_ids.lock().contains(&session_id) {
                     bail!("the session was removed")
                 }
+                anyhow::ensure!(
+                    provider.access_modes().contains(&options.mode),
+                    "{} requires explicit Full Access",
+                    provider.display_name()
+                );
                 self.tasks.settle_stalled(session_id, None)?;
                 let previous_id = self
                     .tasks
@@ -1143,9 +1169,19 @@ impl LauncherBackend {
                 let start = events.begin_runtime();
                 let (wake, _wake_events) = smol::channel::bounded(1);
                 let (event_sender, event_receiver) = driver::bounded_event_channel(wake, 1024);
+                let started = std::time::Instant::now();
                 let queue_changed = self.tasks.seed(session_id, provider, &options);
+                self.tasks.observe_runtime(session_id, &events);
                 let handle = driver::start_local(provider, options, event_sender)
                     .inspect_err(|_| self.tasks.forget(session_id))?;
+                let mut metric = launcher_diagnostics::Event::scoped(
+                    "provider.driver_started",
+                    session_id,
+                    runtime_id,
+                );
+                metric.provider = Some(provider.id());
+                metric.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+                metric.emit();
                 let supports_steer = handle.supports_steer();
                 let quota = Arc::clone(&self.quota);
                 let tasks = Arc::downgrade(&self.tasks);
@@ -1171,6 +1207,18 @@ impl LauncherBackend {
                 start.commit();
                 Ok(ResponsePayload::Started { supports_steer })
             }
+            Command::ApplyOptions { options } => {
+                self.tasks.apply_options(session_id, runtime_id, options)
+            }
+            command @ Command::Steer {
+                submission: Some(_),
+                ..
+            } => self
+                .tasks
+                .steer(session_id, runtime_id, request.request_id, command, &events),
+            Command::Steer { prompt, .. } => {
+                self.tasks.legacy_steer(session_id, runtime_id, prompt)
+            }
             ref command @ Command::Prompt { .. } => {
                 self.tasks
                     .submit(session_id, runtime_id, request.request_id, command, &events)
@@ -1178,25 +1226,13 @@ impl LauncherBackend {
             Command::Cancel
             | Command::Respond { .. }
             | Command::RespondUserInput { .. }
-            | Command::Fork { .. } => {
-                let (response, reveal) = self.tasks.control(
-                    session_id,
-                    runtime_id,
-                    request.request_id,
-                    request.command,
-                )?;
-                if let Some(event) = reveal {
-                    // Commit a fresh cursor so a subsequent reattachment
-                    // cannot replay an already answered request as live.
-                    self.tasks.commit_batch(
-                        session_id,
-                        &events,
-                        &[event_from_wire(event)?],
-                        None,
-                    )?;
-                }
-                Ok(response)
-            }
+            | Command::Fork { .. } => self.tasks.control(
+                session_id,
+                runtime_id,
+                request.request_id,
+                request.command,
+                &events,
+            ),
             Command::CloseSession => {
                 self.tasks.settle_stalled(session_id, Some(runtime_id))?;
                 if self
@@ -1514,7 +1550,14 @@ fn merge_legacy_projection(
         return changed;
     }
     let mut queue = incoming.queued_messages;
-    queue.retain(|q| !existing.messages.iter().any(|m| m.id == q.id));
+    queue.retain(|q| {
+        !existing.messages.iter().any(|m| m.id == q.id)
+            && !existing
+                .pending_steers
+                .iter()
+                .flatten()
+                .any(|m| m.id == q.id)
+    });
     if confirmed_edit
         || (!stale
             && current
@@ -2051,7 +2094,7 @@ fn handle_driver_command(
 ) -> anyhow::Result<ResponsePayload> {
     match command {
         Command::Prompt { prompt, .. } => driver.prompt(prompt),
-        Command::Steer { prompt } => driver.steer(prompt),
+        Command::Steer { prompt, .. } => driver.steer(prompt),
         Command::Cancel => driver.cancel(),
         Command::CancelComputerUse => driver.cancel_computer_use(),
         Command::RefreshBackgroundWork => driver.refresh_background_work(),
@@ -2088,17 +2131,7 @@ fn handle_driver_command(
                 reason,
             );
         }
-        Command::ApplyOptions { options } => {
-            return Ok(ResponsePayload::OptionsApplied {
-                applied: driver.apply_options(SessionOptions {
-                    mode: decode_enum(&options.mode)?,
-                    model: options.model,
-                    reasoning_effort: options.reasoning_effort,
-                    service_tier: options.service_tier,
-                    context_window: options.context_window,
-                }),
-            });
-        }
+        Command::ApplyOptions { .. } => bail!("settings require an active session"),
         Command::Fork { turns_to_remove } => {
             let cursor = Some(serde_json::to_value(driver.fork(turns_to_remove)?)?);
             return Ok(ResponsePayload::Cursor { cursor });
@@ -2133,6 +2166,7 @@ fn handle_driver_command(
         | Command::RemoveSession
         | Command::HydrateSession { .. }
         | Command::ListSubagents { .. }
+        | Command::ReadToolOutput { .. }
         | Command::ReadSubagentOutput { .. }
         | Command::SearchSessionMessages { .. }
         | Command::ListProviderSessions { .. }
@@ -2166,17 +2200,8 @@ fn handle_driver_command(
     Ok(ResponsePayload::Ack)
 }
 
-fn decode_enum<T: DeserializeOwned>(value: &str) -> anyhow::Result<T> {
-    serde_json::from_value(Value::String(value.to_owned()))
-        .with_context(|| format!("invalid protocol enum value {value:?}"))
-}
-
-pub fn encode_enum<T: Serialize>(value: T) -> anyhow::Result<String> {
-    serde_json::to_value(value)?
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| anyhow!("protocol enum did not serialize as a string"))
-}
+use launcher_protocol::decode_enum;
+pub use launcher_protocol::encode_enum;
 
 /// Observes lifecycle boundaries on the forwarding thread. Text, reasoning
 /// and tool payloads never cross into diagnostics. Only the first delta
@@ -2185,11 +2210,15 @@ pub fn encode_enum<T: Serialize>(value: T) -> anyhow::Result<String> {
 struct ProviderTiming {
     started: Option<std::time::Instant>,
     awaiting_output: bool,
+    awaiting_text: bool,
     awaiting_activity: bool,
     output_bytes: u64,
 }
 
 impl ProviderTiming {
+    fn first_text(&self, event: Option<&DriverEvent>) -> bool {
+        self.awaiting_text && matches!(event,Some(DriverEvent::TextDelta(s)) if !s.is_empty())
+    }
     fn observe(
         &mut self,
         event: &DriverEvent,
@@ -2197,6 +2226,14 @@ impl ProviderTiming {
         session: Uuid,
         runtime: Uuid,
     ) -> Option<launcher_diagnostics::Event> {
+        if self.first_text(Some(event)) {
+            self.awaiting_text = false;
+            let mut first =
+                launcher_diagnostics::Event::scoped("provider.first_text", session, runtime);
+            first.provider = Some(provider.id());
+            first.elapsed_ms = self.started.map(|t| t.elapsed().as_millis() as u64);
+            first.emit();
+        }
         let mut elapsed = None;
         let mut cause = None;
         let name = match event {
@@ -2206,6 +2243,7 @@ impl ProviderTiming {
             DriverEvent::TurnStarted => {
                 self.started = Some(std::time::Instant::now());
                 self.awaiting_output = true;
+                self.awaiting_text = true;
                 self.awaiting_activity = true;
                 self.output_bytes = 0;
                 "provider.turn_started"
@@ -2228,6 +2266,7 @@ impl ProviderTiming {
             }
             DriverEvent::TurnFinished { success, summary } => {
                 self.awaiting_output = false;
+                self.awaiting_text = false;
                 elapsed = self.started.take().map(|t| t.elapsed());
                 if *success {
                     "provider.turn_completed"
@@ -2265,270 +2304,8 @@ impl ProviderTiming {
     }
 }
 
-fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
-    let (kind, payload) = match event {
-        DriverEvent::RuntimeEventCursorAdvanced(_) | DriverEvent::RestoreSubagents(_) => {
-            bail!("client-only runtime events cannot be sent by the daemon")
-        }
-        DriverEvent::Connected { provider_cursor } => {
-            ("connected", serde_json::to_value(provider_cursor)?)
-        }
-        DriverEvent::AgentPresetSelected(preset) => {
-            ("agentPresetSelected", serde_json::to_value(preset)?)
-        }
-        DriverEvent::AutoTitleUpdated(title) => ("autoTitleUpdated", serde_json::to_value(title)?),
-        DriverEvent::AvailableCommands(commands) => {
-            ("availableCommands", serde_json::to_value(commands)?)
-        }
-        DriverEvent::TurnStarted => ("turnStarted", Value::Null),
-        DriverEvent::TurnParked => ("turnParked", Value::Null),
-        DriverEvent::TextDelta(text) => ("textDelta", Value::String(text)),
-        DriverEvent::ReasoningDelta(text) => ("reasoningDelta", Value::String(text)),
-        DriverEvent::Activity {
-            id,
-            kind,
-            title,
-            detail,
-            complete,
-        } => (
-            "activity",
-            json!({
-                "id": id,
-                "kind": kind,
-                "title": title,
-                "detail": detail,
-                "complete": complete,
-            }),
-        ),
-        DriverEvent::RichActivity(activity) => ("richActivity", serde_json::to_value(activity)?),
-        DriverEvent::BackgroundWork(work) => ("backgroundWork", serde_json::to_value(work)?),
-        DriverEvent::Permission {
-            request_id,
-            title,
-            detail,
-            options,
-        } => (
-            "permission",
-            json!({
-                "requestId": request_id,
-                "title": title,
-                "detail": detail,
-                "options": options,
-            }),
-        ),
-        DriverEvent::UserInputRequested {
-            request_id,
-            questions,
-        } => (
-            "userInputRequested",
-            json!({
-                "requestId": request_id,
-                "questions": questions,
-            }),
-        ),
-        DriverEvent::ComputerUseUpdated(state) => (
-            "computerUseUpdated",
-            serde_json::to_value(ComputerUseWire {
-                target: state.target,
-                phase: state.phase,
-                visible: state.visible,
-                image_url: state.image_url,
-            })?,
-        ),
-        DriverEvent::PromptSubmitted {
-            message,
-            turn_id,
-            message_id,
-        } => (
-            "promptSubmitted",
-            json!({ "message": message, "turnId": turn_id, "messageId": message_id }),
-        ),
-        DriverEvent::SteerAccepted { message } => ("steerAccepted", json!({ "message": message })),
-        DriverEvent::SteerRejected { message, reason } => (
-            "steerRejected",
-            json!({ "message": message, "reason": reason }),
-        ),
-        DriverEvent::UsageUpdated {
-            context_tokens,
-            context_window,
-        } => (
-            "usageUpdated",
-            json!({
-                "contextTokens": context_tokens,
-                "contextWindow": context_window,
-            }),
-        ),
-        DriverEvent::PlanUsageUpdated(usage) => ("planUsageUpdated", serde_json::to_value(usage)?),
-        DriverEvent::GoalUpdated(goal) => ("goalUpdated", serde_json::to_value(goal)?),
-        DriverEvent::TurnFinished { success, summary } => (
-            "turnFinished",
-            json!({ "success": success, "summary": summary }),
-        ),
-        DriverEvent::Error(error) => ("error", Value::String(error)),
-        DriverEvent::ProcessExited => ("processExited", Value::Null),
-    };
-    Ok(WireDriverEvent::new(kind, payload))
-}
-
-pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
-    let payload = event.payload;
-    Ok(match event.kind.as_str() {
-        "connected" => DriverEvent::Connected {
-            provider_cursor: serde_json::from_value(payload)?,
-        },
-        "agentPresetSelected" => DriverEvent::AgentPresetSelected(serde_json::from_value(payload)?),
-        "autoTitleUpdated" => DriverEvent::AutoTitleUpdated(serde_json::from_value(payload)?),
-        "availableCommands" => DriverEvent::AvailableCommands(serde_json::from_value(payload)?),
-        "turnStarted" => DriverEvent::TurnStarted,
-        "turnParked" => DriverEvent::TurnParked,
-        "textDelta" => DriverEvent::TextDelta(serde_json::from_value(payload)?),
-        "reasoningDelta" => DriverEvent::ReasoningDelta(serde_json::from_value(payload)?),
-        "activity" => {
-            let activity: ActivityWire = serde_json::from_value(payload)?;
-            DriverEvent::Activity {
-                id: activity.id,
-                kind: activity.kind,
-                title: activity.title,
-                detail: activity.detail,
-                complete: activity.complete,
-            }
-        }
-        "richActivity" => DriverEvent::RichActivity(serde_json::from_value(payload)?),
-        "backgroundWork" => DriverEvent::BackgroundWork(serde_json::from_value(payload)?),
-        "permission" => {
-            let permission: PermissionWire = serde_json::from_value(payload)?;
-            DriverEvent::Permission {
-                request_id: permission.request_id,
-                title: permission.title,
-                detail: permission.detail,
-                options: permission.options,
-            }
-        }
-        "userInputRequested" => {
-            let request: UserInputWire = serde_json::from_value(payload)?;
-            DriverEvent::UserInputRequested {
-                request_id: request.request_id,
-                questions: request.questions,
-            }
-        }
-        "computerUseUpdated" => {
-            let state: ComputerUseWire = serde_json::from_value(payload)?;
-            DriverEvent::ComputerUseUpdated(ComputerUseState {
-                target: state.target,
-                phase: state.phase,
-                visible: state.visible,
-                image_url: state.image_url,
-            })
-        }
-        "promptSubmitted" => {
-            let submitted: SubmittedPromptWire = serde_json::from_value(payload)?;
-            DriverEvent::PromptSubmitted {
-                message: submitted.message,
-                turn_id: submitted.turn_id,
-                message_id: submitted.message_id,
-            }
-        }
-        "steerAccepted" => {
-            let steer: AcceptedSteerWire = serde_json::from_value(payload)?;
-            DriverEvent::SteerAccepted {
-                message: steer.message,
-            }
-        }
-        "steerRejected" => {
-            let steer: RejectedSteerWire = serde_json::from_value(payload)?;
-            DriverEvent::SteerRejected {
-                message: steer.message,
-                reason: steer.reason,
-            }
-        }
-        "usageUpdated" => {
-            let usage: UsageWire = serde_json::from_value(payload)?;
-            DriverEvent::UsageUpdated {
-                context_tokens: usage.context_tokens,
-                context_window: usage.context_window,
-            }
-        }
-        "planUsageUpdated" => DriverEvent::PlanUsageUpdated(serde_json::from_value(payload)?),
-        "goalUpdated" => DriverEvent::GoalUpdated(serde_json::from_value(payload)?),
-        "turnFinished" => {
-            let finished: TurnFinishedWire = serde_json::from_value(payload)?;
-            DriverEvent::TurnFinished {
-                success: finished.success,
-                summary: finished.summary,
-            }
-        }
-        "error" => DriverEvent::Error(serde_json::from_value(payload)?),
-        "processExited" => DriverEvent::ProcessExited,
-        kind => bail!("daemon sent an unsupported driver event {kind:?}"),
-    })
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SubmittedPromptWire {
-    message: String,
-    turn_id: Uuid,
-    message_id: Uuid,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ActivityWire {
-    id: Option<String>,
-    kind: ActivityKind,
-    title: String,
-    detail: Option<String>,
-    complete: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PermissionWire {
-    request_id: String,
-    title: String,
-    detail: String,
-    options: Vec<PermissionOption>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UserInputWire {
-    request_id: String,
-    questions: Vec<crate::model::UserInputQuestion>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ComputerUseWire {
-    target: Option<ComputerTarget>,
-    phase: ComputerUsePhase,
-    visible: bool,
-    image_url: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct AcceptedSteerWire {
-    message: String,
-}
-
-#[derive(Deserialize)]
-struct RejectedSteerWire {
-    message: String,
-    reason: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UsageWire {
-    context_tokens: Option<u64>,
-    context_window: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct TurnFinishedWire {
-    success: bool,
-    summary: Option<String>,
-}
+pub use launcher_protocol::event_from_wire;
+use launcher_protocol::event_to_wire;
 
 #[cfg(test)]
 mod tests {
@@ -2610,6 +2387,7 @@ mod tests {
         reducer::apply(
             &mut daemon,
             &DriverEvent::PromptSubmitted {
+                context: None,
                 message: item.content,
                 turn_id,
                 message_id: item.id,
@@ -2810,6 +2588,7 @@ mod tests {
         let turn_id = Uuid::new_v4();
         let message_id = Uuid::new_v4();
         let wire = event_to_wire(DriverEvent::PromptSubmitted {
+            context: None,
             message: "ship it".into(),
             turn_id,
             message_id,
@@ -2821,7 +2600,7 @@ mod tests {
         assert_eq!(wire.payload["messageId"], message_id.to_string());
         assert!(matches!(
             event_from_wire(wire).unwrap(),
-            DriverEvent::PromptSubmitted { message, turn_id: decoded_turn, message_id: decoded_message }
+            DriverEvent::PromptSubmitted { message, turn_id: decoded_turn, message_id: decoded_message, .. }
                 if message == "ship it" && decoded_turn == turn_id && decoded_message == message_id
         ));
     }

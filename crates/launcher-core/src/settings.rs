@@ -21,6 +21,13 @@ struct StoredSettings {
     provider_revisions: HashMap<ProviderKind, u64>,
 }
 
+impl StoredSettings {
+    fn quota_revision(&self, provider: ProviderKind) -> Option<u64> {
+        (!self.document.disabled_providers.contains(&provider))
+            .then(|| self.provider_revisions.get(&provider).copied().unwrap_or(0))
+    }
+}
+
 impl DaemonSettingsStore {
     pub fn open(path: PathBuf) -> io::Result<Self> {
         Self::open_with_legacy(path, std::iter::empty())
@@ -86,14 +93,20 @@ impl DaemonSettingsStore {
     }
 
     pub fn quota_revision(&self, provider: ProviderKind) -> Option<u64> {
+        self.settings.lock().quota_revision(provider)
+    }
+
+    /// A probe's revision and binary must come from the same settings snapshot.
+    pub(crate) fn quota_target(&self, provider: ProviderKind) -> Option<(u64, Option<String>)> {
         let state = self.settings.lock();
-        (!state.document.disabled_providers.contains(&provider)).then(|| {
+        Some((
+            state.quota_revision(provider)?,
             state
-                .provider_revisions
+                .document
+                .provider_binary_overrides
                 .get(&provider)
-                .copied()
-                .unwrap_or(0)
-        })
+                .cloned(),
+        ))
     }
 
     pub fn replace(&self, mut settings: DaemonSettings) -> io::Result<()> {
@@ -157,6 +170,7 @@ mod tests {
         settings.disabled_providers.push(ProviderKind::Codex);
         store.replace(settings.clone()).unwrap();
         assert_eq!(store.quota_revision(ProviderKind::Codex), None);
+        assert_eq!(store.quota_target(ProviderKind::Codex), None);
         settings.disabled_providers.clear();
         store.replace(settings).unwrap();
         assert_ne!(store.quota_revision(ProviderKind::Codex).unwrap(), original);
@@ -174,7 +188,17 @@ mod tests {
             .provider_binary_overrides
             .insert(ProviderKind::Codex, "/opt/bin/codex".into());
         store.replace(settings).unwrap();
-        assert_ne!(store.quota_revision(ProviderKind::Codex).unwrap(), codex_rev);
+        assert_ne!(
+            store.quota_revision(ProviderKind::Codex).unwrap(),
+            codex_rev
+        );
+        let (revision, binary) = store.quota_target(ProviderKind::Codex).unwrap();
+        assert_eq!(Some(revision), store.quota_revision(ProviderKind::Codex));
+        assert_eq!(binary.as_deref(), Some("/opt/bin/codex"));
+        assert_eq!(
+            store.quota_target(ProviderKind::Claude),
+            Some((claude_rev, None))
+        );
         assert_eq!(
             store.quota_revision(ProviderKind::Claude).unwrap(),
             claude_rev

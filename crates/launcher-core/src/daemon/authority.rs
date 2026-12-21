@@ -3,7 +3,9 @@
 //! so the provider channel cannot create a cycle with the owning backend.
 use super::*;
 use crate::model::{BackgroundWorkEvent, BackgroundWorkKey, MessageRole, Project};
+use crate::model::{SteerOutcome, SteerReceipt};
 use crate::persistence::journal::{Change, Operation};
+use crate::persistence::tool_outputs::{self, ToolOutput};
 use launcher_protocol::SequencedEvent;
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,6 +16,43 @@ struct Seed {
     session: AgentSession,
     queue_changed: crossbeam_channel::Sender<()>,
     completed_turn: Option<Uuid>,
+    last_active: Instant,
+    observers: HashSet<u64>,
+    submitted: Option<(Uuid, Instant)>,
+    pending_steers: Vec<SteerReceipt>,
+    steer_ids: HashSet<Uuid>,
+    legacy_steers: Vec<String>,
+    options_stale: bool,
+    revision: u64,
+}
+
+impl Seed {
+    fn validate_context(
+        &self,
+        context: Option<&launcher_protocol::TurnContext>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.options_stale,
+            "provider settings require a runtime restart"
+        );
+        if let Some(context) = context {
+            anyhow::ensure!(
+                context.revision.is_none_or(|r| r == self.revision),
+                "settings revision changed, refresh before sending"
+            );
+            let expected = &context.expected;
+            let live = &self.session;
+            anyhow::ensure!(
+                live.runtime_mode == decode_enum(&expected.mode)?
+                    && live.model == expected.model
+                    && live.reasoning_effort == expected.reasoning_effort
+                    && live.service_tier == expected.service_tier
+                    && live.context_window == expected.context_window,
+                "runtime settings changed, refresh before sending"
+            );
+        }
+        Ok(())
+    }
 }
 
 type Challenges = HashMap<(bool, String), SequencedEvent>;
@@ -167,6 +206,7 @@ impl Authority {
             Command::AttachSession => Some(request.session_id),
             Command::HydrateSession { session_id }
             | Command::ListSubagents { session_id, .. }
+            | Command::ReadToolOutput { session_id, .. }
             | Command::ReadSubagentOutput { session_id, .. } => Some(*session_id),
             _ => None,
         };
@@ -235,6 +275,8 @@ impl Authority {
         let mut session = AgentSession::new(Uuid::nil(), provider);
         session.id = id;
         session.provider_cursor = options.provider_cursor.clone();
+        session.provider_instance_id =
+            Some(crate::provider_instance::Instance::resolve(provider, &options.binary).id);
         session.model = options.model.clone();
         session.runtime_mode = options.mode;
         session.service_tier = options.service_tier.clone();
@@ -248,6 +290,14 @@ impl Authority {
                 session,
                 queue_changed,
                 completed_turn: None,
+                last_active: Instant::now(),
+                observers: HashSet::new(),
+                submitted: None,
+                pending_steers: Vec::new(),
+                steer_ids: HashSet::new(),
+                legacy_steers: Vec::new(),
+                options_stale: false,
+                revision: 0,
             },
         );
         wake
@@ -445,7 +495,8 @@ impl Authority {
         rid: Uuid,
         request_id: Uuid,
         command: Command,
-    ) -> anyhow::Result<(ResponsePayload, Option<WireDriverEvent>)> {
+        sink: &EventSink,
+    ) -> anyhow::Result<ResponsePayload> {
         let key = if request_id.is_nil() {
             Operation::control_id(rid, &command)
         } else {
@@ -453,7 +504,7 @@ impl Authority {
         };
         let mut op = Operation::new(key, id, &command)?;
         if let Some(result) = self.task_store.replay_operation(&op)? {
-            return Ok((result, None));
+            return Ok(result);
         }
         let driver = self
             .driver(id, rid)
@@ -483,60 +534,393 @@ impl Authority {
                 .and_then(AgentSession::active_turn_id);
         }
         self.task_store.begin_external(&op)?;
-        let mut reveal = None;
         let result = (|| -> anyhow::Result<_> {
             let response = handle_driver_command(&driver, command)?;
             if cancelling && op.turn_id.is_some() {
                 self.cancelling.lock().insert(id);
             }
             if let Some(challenge) = challenge {
-                let still_waiting = self
-                    .challenges
-                    .lock()
-                    .get_mut(&id)
-                    .is_some_and(|challenges| {
-                        // Each client has one slot per kind of control.
-                        // When the visible request is answered, bring the
-                        // previous one back. A retry must not re-publish it.
-                        if let Some(removed) = challenges.remove(&challenge)
-                            && let Some(next) = challenges
-                                .iter()
-                                .filter(|(key, _)| key.0 == challenge.0)
-                                .map(|(_, event)| event)
-                                .max_by_key(|event| event.sequence)
-                            && next.sequence < removed.sequence
-                        {
-                            reveal = Some(next.event.clone());
-                        }
-                        !challenges.is_empty()
-                    });
-                let mut state = self.task_state.lock();
-                if let Some(s) = state.sessions.iter().find(|s| s.id == id) {
-                    let mut session = s.clone();
-                    if !still_waiting && session.status == SessionStatus::Waiting {
-                        session.status = SessionStatus::Working;
-                    }
-                    let projects = state.projects.clone();
-                    self.task_store.update_with_change(
-                        &mut state,
-                        projects,
-                        vec![session],
-                        None,
-                        Some(&Change {
-                            session_id: id,
-                            expected: None,
-                            payload: "{}",
-                            kind: "inputSubmitted",
-                            operation: None,
-                            terminal: false,
-                        }),
-                    )?;
-                }
+                self.resolve_challenge(id, sink, challenge.1)?;
             }
             Ok(response)
         })();
         self.task_store.finish_external(&op, result.as_ref().ok())?;
-        Ok((result?, reveal))
+        result
+    }
+
+    /// Use the same durable resolution for provider withdrawals and client
+    /// replies. An operation replay never gets here. Only reveal an older
+    /// request when the removed one occupied that kind of control.
+    fn resolve_challenge(
+        &self,
+        id: Uuid,
+        sink: &EventSink,
+        request_id: String,
+    ) -> anyhow::Result<()> {
+        let pending = self.pending_challenges(id);
+        let Some(removed) = pending
+            .iter()
+            .find(|e| e.event.payload["requestId"] == request_id)
+        else {
+            return Ok(());
+        };
+        let mut changes = vec![DriverEvent::RequestResolved { request_id }];
+        if let Some(next) = pending
+            .iter()
+            .rev()
+            .find(|e| e.event.kind == removed.event.kind && e.sequence != removed.sequence)
+            && next.sequence < removed.sequence
+        {
+            changes.push(event_from_wire(next.event.clone())?);
+        }
+        self.commit_batch(id, sink, &changes, None)
+    }
+
+    pub fn observe_runtime(&self, id: Uuid, sink: &EventSink) {
+        if let Some(seed) = self.seeds.lock().get_mut(&id) {
+            seed.last_active = Instant::now();
+            sink.update_observers(&mut seed.observers, true);
+        }
+    }
+
+    fn may_retire(&self, id: Uuid) -> bool {
+        if !self.seeds.lock().get(&id).is_some_and(|seed| {
+            seed.last_active.elapsed() >= Duration::from_secs(30 * 60)
+                && seed.pending_steers.is_empty()
+                && seed.legacy_steers.is_empty()
+                && seed.observers.len() < 2
+        }) || self.challenges.lock().contains_key(&id)
+            || self.cancelling.lock().contains(&id)
+            || self.stalled.lock().contains_key(&id)
+            || self
+                .background
+                .lock()
+                .get(&id)
+                .is_some_and(|s| !s.live.is_empty())
+        {
+            return false;
+        }
+        self.task_state
+            .lock()
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .is_none_or(|s| {
+                s.provider_cursor.is_some()
+                    && !s.is_busy()
+                    && s.active_turn_id().is_none()
+                    && s.queued_messages.is_empty()
+                    && s.thread_goal
+                        .as_ref()
+                        .is_none_or(|goal| goal.status.is_terminal())
+            })
+    }
+
+    pub fn apply_options(
+        &self,
+        id: Uuid,
+        rid: Uuid,
+        options: launcher_protocol::WireSessionOptions,
+    ) -> anyhow::Result<ResponsePayload> {
+        let driver = self.driver(id, rid).context("session no longer active")?;
+        let mode = decode_enum(&options.mode)?;
+        let (provider, changed) = {
+            let seeds = self.seeds.lock();
+            let seed = seeds.get(&id).context("missing start options")?;
+            anyhow::ensure!(
+                !seed.options_stale,
+                "provider settings require a runtime restart"
+            );
+            let current = &seed.session;
+            anyhow::ensure!(
+                current.provider.access_modes().contains(&mode),
+                "unsupported access mode"
+            );
+            if options.context_window.is_some() && options.context_window != current.context_window
+            {
+                anyhow::ensure!(
+                    current.provider.supports_context_selection(),
+                    "unsupported context window"
+                );
+            }
+            if options.service_tier.is_some() && options.service_tier != current.service_tier {
+                anyhow::ensure!(
+                    current.provider.supports_service_tier(),
+                    "unsupported service tier"
+                );
+            }
+            if current.provider == ProviderKind::Fx && options.reasoning_effort.is_some() {
+                anyhow::ensure!(
+                    options.reasoning_effort == current.reasoning_effort,
+                    "unsupported reasoning effort"
+                );
+            }
+            (
+                current.provider,
+                [
+                    ("mode", current.runtime_mode != mode),
+                    ("model", current.model != options.model),
+                    (
+                        "reasoningEffort",
+                        current.reasoning_effort != options.reasoning_effort,
+                    ),
+                    ("serviceTier", current.service_tier != options.service_tier),
+                    (
+                        "contextWindow",
+                        current.context_window != options.context_window,
+                    ),
+                ],
+            )
+        };
+        // The driver can wait for an RPC acknowledgement. No registry or
+        // persistence lock may be held across this boundary.
+        let applied = driver.apply_options(SessionOptions {
+            mode,
+            model: options.model.clone(),
+            reasoning_effort: options.reasoning_effort.clone(),
+            service_tier: options.service_tier.clone(),
+            context_window: options.context_window.clone(),
+        });
+        let mut seeds = self.seeds.lock();
+        let seed = seeds
+            .get_mut(&id)
+            .context("runtime retired during update")?;
+        seed.last_active = Instant::now();
+        seed.options_stale = !applied;
+        if applied {
+            seed.revision = seed.revision.saturating_add(1);
+            let current = &mut seed.session;
+            current.runtime_mode = mode;
+            current.model = options.model;
+            current.reasoning_effort = options.reasoning_effort;
+            current.service_tier = options.service_tier;
+            current.context_window = options.context_window;
+        }
+        let fields = changed
+            .into_iter()
+            .filter(|(_, changed)| *changed)
+            .map(|(name, _)| {
+                let status = if !applied {
+                    "restartRequired"
+                } else if provider == ProviderKind::Codex
+                    || (provider == ProviderKind::OpenCode && name != "mode")
+                {
+                    "nextTurn"
+                } else {
+                    "applied"
+                };
+                (name.to_string(), status.to_string())
+            })
+            .collect();
+        Ok(ResponsePayload::OptionsApplied {
+            applied,
+            revision: seed.revision,
+            fields,
+        })
+    }
+
+    // Legacy clients only send text. Register it before dispatch so that a
+    // delayed or duplicate reply cannot be mistaken for a new user message.
+    pub fn legacy_steer(
+        &self,
+        id: Uuid,
+        rid: Uuid,
+        prompt: String,
+    ) -> anyhow::Result<ResponsePayload> {
+        let driver = self
+            .driver(id, rid)
+            .context("the session runtime is no longer active")?;
+        if let Some(seed) = self.seeds.lock().get_mut(&id) {
+            anyhow::ensure!(
+                !seed.options_stale,
+                "provider settings require a runtime restart"
+            );
+            anyhow::ensure!(
+                !seed
+                    .pending_steers
+                    .iter()
+                    .any(|r| r.submission.content == prompt),
+                "a matching steer is awaiting acknowledgement"
+            );
+            seed.legacy_steers.push(prompt.clone());
+        }
+        driver.steer(prompt);
+        Ok(ResponsePayload::Ack)
+    }
+
+    pub fn steer(
+        &self,
+        id: Uuid,
+        rid: Uuid,
+        request_id: Uuid,
+        command: Command,
+        sink: &EventSink,
+    ) -> anyhow::Result<ResponsePayload> {
+        let Command::Steer {
+            prompt,
+            turn_id,
+            submission: Some(submission),
+            context,
+        } = command
+        else {
+            bail!("missing steer submission")
+        };
+        let submission = *submission;
+        let driver = self
+            .driver(id, rid)
+            .context("the session runtime is no longer active")?;
+        let turn_id = turn_id.context("steer requires an active turn")?;
+        anyhow::ensure!(
+            prompt == submission.content && !prompt.trim().is_empty(),
+            "mismatched steer payload"
+        );
+        let just_finished = {
+            let state = self.task_state.lock();
+            let session = state
+                .sessions
+                .iter()
+                .find(|s| s.id == id)
+                .context("session not found")?;
+            if session.messages.iter().any(|m| m.id == submission.id)
+                || session
+                    .pending_steers
+                    .iter()
+                    .flatten()
+                    .any(|m| m.id == submission.id)
+            {
+                return Ok(ResponsePayload::Ack);
+            }
+            let finished = session.active_turn_id().is_none()
+                && session.turns.last().is_some_and(|t| t.id == turn_id);
+            anyhow::ensure!(
+                finished || session.active_turn_id() == Some(turn_id),
+                "the requested turn has ended"
+            );
+            finished
+        };
+        let mut seeds = self.seeds.lock();
+        let seed = seeds.get_mut(&id).context("runtime has no start options")?;
+        // Replaying one request must be a no-op. An explicit second attempt
+        // from a queued row has a fresh request ID and keeps its message ID.
+        let key = if request_id.is_nil() {
+            submission.id
+        } else {
+            request_id
+        };
+        if seed.steer_ids.contains(&key) {
+            return Ok(ResponsePayload::Ack);
+        }
+        if context.is_some() {
+            seed.validate_context(context.as_deref())?;
+        }
+        let mut receipt = SteerReceipt {
+            turn_id,
+            submission,
+            evidence: None,
+            outcome: SteerOutcome::Unconfirmed,
+            reason: None,
+        };
+        // Only one outstanding request per transport string. Some drivers
+        // expose the echoed text as their only correlation key.
+        if just_finished
+            || !driver.supports_steer()
+            || seed.options_stale
+            || seed.legacy_steers.contains(&prompt)
+            || self.cancelling.lock().contains(&id)
+            || seed
+                .pending_steers
+                .iter()
+                .any(|r| r.submission.content == prompt)
+        {
+            receipt.outcome = SteerOutcome::Queued;
+            drop(seeds);
+            self.commit_batch(
+                id,
+                sink,
+                &[DriverEvent::SteerReceipt(Box::new(receipt))],
+                None,
+            )?;
+            if let Some(seed) = self.seeds.lock().get_mut(&id) {
+                seed.steer_ids.insert(key);
+            }
+            if just_finished {
+                self.wake_queue(id, turn_id);
+            }
+        } else {
+            drop(seeds);
+            receipt.outcome = SteerOutcome::Pending;
+            self.commit_batch(
+                id,
+                sink,
+                &[DriverEvent::SteerReceipt(Box::new(receipt.clone()))],
+                None,
+            )?;
+            receipt.outcome = SteerOutcome::Unconfirmed;
+            let mut seeds = self.seeds.lock();
+            let seed = seeds
+                .get_mut(&id)
+                .context("runtime replaced during steer")?;
+            seed.steer_ids.insert(key);
+            seed.pending_steers.push(receipt);
+            drop(seeds);
+            driver.steer(prompt);
+        }
+        Ok(ResponsePayload::Ack)
+    }
+
+    fn settle_steers(&self, id: Uuid, event: DriverEvent, output: &mut Vec<DriverEvent>) {
+        use DriverEvent::*;
+        let (message, outcome, reason) = match &event {
+            SteerAccepted { message } => (message, SteerOutcome::Accepted, None),
+            SteerRejected { message, reason } => {
+                (message, SteerOutcome::Queued, Some(reason.clone()))
+            }
+            SteerUnconfirmed { message, reason } => {
+                (message, SteerOutcome::Unconfirmed, Some(reason.clone()))
+            }
+            TurnFinished { .. } | ProcessExited => {
+                if let Some(seed) = self.seeds.lock().get_mut(&id) {
+                    seed.legacy_steers.clear();
+                    for mut receipt in seed.pending_steers.drain(..) {
+                        receipt.reason =
+                            Some("The turn ended without a provider acknowledgement".into());
+                        output.push(SteerReceipt(Box::new(receipt)));
+                    }
+                }
+                output.push(event);
+                return;
+            }
+            _ => {
+                output.push(event);
+                return;
+            }
+        };
+        let mut seeds = self.seeds.lock();
+        let Some(seed) = seeds.get_mut(&id) else {
+            output.push(event);
+            return;
+        };
+        if let Some(index) = seed
+            .pending_steers
+            .iter()
+            .position(|r| &r.submission.content == message)
+        {
+            let mut receipt = seed.pending_steers.remove(index);
+            receipt.outcome = outcome;
+            if outcome == SteerOutcome::Accepted {
+                use crate::model::SteerEvidence;
+                receipt.evidence = Some(match seed.session.provider {
+                    ProviderKind::Amp => SteerEvidence::Written,
+                    ProviderKind::Codex | ProviderKind::Claude => SteerEvidence::Recorded,
+                    _ => SteerEvidence::ProviderAccepted,
+                });
+            }
+            receipt.reason = reason;
+            output.push(SteerReceipt(Box::new(receipt)));
+        } else if let Some(index) = seed.legacy_steers.iter().position(|text| text == message) {
+            seed.legacy_steers.remove(index);
+            output.push(event);
+        }
     }
 
     pub fn submit(
@@ -550,6 +934,7 @@ impl Authority {
         if self.stalled.lock().contains_key(&id) {
             bail!("the session writer stopped; close the runtime and review pending work")
         }
+        let started = Instant::now();
         let mut operation = Operation::new(request_id, id, command)?;
         if let Some(result) = self.task_store.replay_operation(&operation)? {
             return Ok(result);
@@ -558,6 +943,7 @@ impl Authority {
             prompt,
             turn_id,
             message_id,
+            context,
         } = command
         else {
             unreachable!()
@@ -565,6 +951,10 @@ impl Authority {
         let driver = self
             .driver(id, rid)
             .context("the session runtime is no longer active")?;
+        if let Some(seed) = self.seeds.lock().get_mut(&id) {
+            seed.last_active = Instant::now();
+            seed.validate_context(context.as_deref())?;
+        }
         let (turn_id, message_id) = {
             let mut state = self.task_state.lock();
             let current = state.sessions.iter_mut().find(|s| s.id == id);
@@ -601,6 +991,7 @@ impl Authority {
             id,
             sink,
             &[DriverEvent::PromptSubmitted {
+                context: context.clone(),
                 message: prompt.clone(),
                 turn_id,
                 message_id,
@@ -611,7 +1002,25 @@ impl Authority {
         // read the accepted identity and never cross this edge a second time.
         // Claim the queue after durable acceptance, before a synchronous reply.
         sink.claim_prompt_owner();
+        let mut metric = launcher_diagnostics::Event::scoped("provider.prompt_dispatched", id, rid);
+        metric.turn = Some(turn_id);
+        metric.request = Some(request_id);
+        if let Some(seed) = self.seeds.lock().get_mut(&id) {
+            metric.source = Some(if seed.submitted.is_none() {
+                "cold"
+            } else {
+                "warm"
+            });
+            metric.provider = Some(seed.session.provider.id());
+            // Keep the completed turn's request IDs through the interval
+            // when a late delivery or an explicit queue removal can race.
+            seed.steer_ids.clear();
+            seed.submitted = Some((turn_id, started));
+            sink.update_observers(&mut seed.observers, true);
+        }
         driver.prompt(prompt.clone());
+        metric.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+        metric.emit();
         Ok(ResponsePayload::Ack)
     }
 
@@ -622,13 +1031,44 @@ impl Authority {
         events: &[DriverEvent],
         op: Option<&Operation>,
     ) -> anyhow::Result<()> {
+        self.commit_with_outputs(id, sink, events, op, &[])
+    }
+
+    fn commit_with_outputs(
+        &self,
+        id: Uuid,
+        sink: &EventSink,
+        events: &[DriverEvent],
+        op: Option<&Operation>,
+        outputs: &[ToolOutput],
+    ) -> anyhow::Result<()> {
         let mut cursor = sink.next_cursor().context("runtime generation changed")?;
         cursor.sequence += events.len().saturating_sub(1) as u64;
-        let wire = events
+        let mut wire = events
             .iter()
             .cloned()
             .map(event_to_wire)
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut still_waiting = false;
+        let mut connected_instance = None;
+        for (index, event) in events.iter().enumerate() {
+            if matches!(event, DriverEvent::Connected { .. }) {
+                connected_instance = self
+                    .seeds
+                    .lock()
+                    .get(&id)
+                    .and_then(|seed| seed.session.provider_instance_id.clone());
+                wire[index].provider_instance_id = connected_instance.as_deref().map(Into::into);
+            }
+            if let DriverEvent::RequestResolved { request_id } = event {
+                still_waiting = self
+                    .challenges
+                    .lock()
+                    .get(&id)
+                    .is_some_and(|set| set.keys().any(|(_, key)| key != request_id));
+                wire[index].payload["stillWaiting"] = Value::Bool(still_waiting);
+            }
+        }
         let terminal = events.iter().any(|e| {
             matches!(
                 e,
@@ -650,7 +1090,9 @@ impl Authority {
             events: &wire,
         })?;
         {
+            let lock_started = Instant::now();
             let mut state = self.task_state.lock();
+            let waited = lock_started.elapsed();
             if self.removed_session_ids.lock().contains(&id) {
                 bail!("the task has been deleted")
             }
@@ -676,6 +1118,7 @@ impl Authority {
                     && let Some(seed) = self.seeds.lock().get(&id)
                 {
                     session.provider_cursor = seed.session.provider_cursor.clone();
+                    session.provider_instance_id = seed.session.provider_instance_id.clone();
                 }
                 for event in events {
                     if !cancelled
@@ -689,13 +1132,24 @@ impl Authority {
                         reducer::apply(session, event)?;
                     }
                 }
+                // Bind on successful connection only. A failed resume must
+                // leave both the prior native cursor and its origin intact.
+                if connected_instance.is_some() {
+                    session.provider_instance_id.clone_from(&connected_instance);
+                }
+                if still_waiting && session.active_turn_id().is_some() {
+                    session.status = SessionStatus::Waiting;
+                }
                 session.runtime_event_cursor = Some(cursor);
                 Ok(())
             };
             if let Some(index) = state.sessions.iter().position(|s| s.id == id) {
                 self.task_store
-                    .apply_runtime(&mut state, index, &change, apply)?;
+                    .apply_runtime(&mut state, index, &change, events, outputs, apply)?;
             } else {
+                if !outputs.is_empty() {
+                    return Err(tool_outputs::missing_session());
+                }
                 let mut projects = state.projects.clone();
                 let mut seeds = self.seeds.lock();
                 let seed = seeds
@@ -712,11 +1166,11 @@ impl Authority {
                     for event in events {
                         reducer::apply(&mut seed.session, event)?;
                     }
+                    drop(seeds);
                     drop(state);
-                    for frame in wire {
-                        sink.send(frame)?;
-                    }
-                    return Ok(());
+                    // Some providers challenge during initialization. Attach,
+                    // respond and withdrawal must also work before prompt #1.
+                    return self.publish(id, sink, cursor, events, wire, None);
                 }
                 let mut session = seed.session.clone();
                 session.project_id =
@@ -738,7 +1192,33 @@ impl Authority {
                     Some(&change),
                 )?;
             }
+            let elapsed = lock_started.elapsed();
+            drop(state);
+            if elapsed >= Duration::from_millis(8) || cursor.sequence.is_multiple_of(64) {
+                let mut metric = launcher_diagnostics::Event::scoped(
+                    "provider.persist_batch",
+                    id,
+                    cursor.runtime_id,
+                );
+                metric.wait_ms = Some(waited.as_millis() as u64);
+                metric.stage_ms = Some(elapsed.saturating_sub(waited).as_millis() as u64);
+                metric.count = Some(events.len());
+                metric.output_bytes = Some(payload.len() as u64);
+                metric.emit();
+            }
         }
+        self.publish(id, sink, cursor, events, wire, completed_turn)
+    }
+
+    fn publish(
+        &self,
+        id: Uuid,
+        sink: &EventSink,
+        cursor: crate::model::RuntimeEventCursor,
+        events: &[DriverEvent],
+        wire: Vec<WireDriverEvent>,
+        completed_turn: Option<Uuid>,
+    ) -> anyhow::Result<()> {
         for (index, event) in events.iter().enumerate() {
             match event {
                 DriverEvent::Permission { request_id, .. }
@@ -757,6 +1237,15 @@ impl Authority {
                             event: wire[index].clone(),
                         },
                     );
+                }
+                DriverEvent::RequestResolved { request_id } => {
+                    self.challenges.lock().retain(|sid, set| {
+                        if *sid != id {
+                            return true;
+                        }
+                        set.retain(|key, _| key.1 != *request_id);
+                        !set.is_empty()
+                    });
                 }
                 DriverEvent::TurnFinished { .. } | DriverEvent::ProcessExited => {
                     // A replacement driver may publish a fresh cursor for a
@@ -859,6 +1348,25 @@ impl Authority {
             if !ready {
                 return Ok(true);
             }
+            // A metadata save can outlive the client that requested a change.
+            // Never let disconnect bypass the foreground options check. An
+            // absent selection permits the driver's resolved default.
+            let seeds = self.seeds.lock();
+            let seed = seeds.get(&id).context("runtime no longer active")?;
+            let live = &seed.session;
+            anyhow::ensure!(
+                !seed.options_stale
+                    && live.provider == session.provider
+                    && live.runtime_mode == session.runtime_mode
+                    && (session.model.is_none() || live.model == session.model)
+                    && (session.reasoning_effort.is_none()
+                        || live.reasoning_effort == session.reasoning_effort)
+                    && (session.service_tier.is_none()
+                        || live.service_tier == session.service_tier)
+                    && (session.context_window.is_none()
+                        || live.context_window == session.context_window),
+                "queued task requires updated provider settings"
+            );
             (message.id, message.content.clone())
         };
         self.submit(
@@ -866,6 +1374,7 @@ impl Authority {
             rid,
             message_id,
             &Command::Prompt {
+                context: None,
                 prompt: content,
                 turn_id: Some(Uuid::new_v4()),
                 message_id: Some(message_id),
@@ -873,6 +1382,26 @@ impl Authority {
             sink,
         )?;
         Ok(false)
+    }
+
+    fn commit_durable(
+        &self,
+        id: Uuid,
+        sink: &EventSink,
+        events: &mut [DriverEvent],
+        outputs: &mut Vec<ToolOutput>,
+    ) -> anyhow::Result<()> {
+        let result = self.commit_with_outputs(id, sink, events, None, outputs);
+        if !outputs.is_empty() && result.as_ref().is_err_and(tool_outputs::failed) {
+            // The optional cache failed inside the transaction, before fan-out.
+            // No other error is retryable here, including a failed socket send.
+            for output in outputs.drain(..) {
+                output.restore(events);
+            }
+            return self.commit_batch(id, sink, events, None);
+        }
+        outputs.clear();
+        result
     }
 
     pub fn forward(
@@ -893,6 +1422,7 @@ impl Authority {
         let mut timing = ProviderTiming::default();
         let mut waiting_for_owner = false;
         let mut before_wake = None;
+        let maintenance = crossbeam_channel::tick(Duration::from_secs(300));
         loop {
             // Check on every iteration. A busy stream of background frames
             // may never time out, and an exit may be queued behind them.
@@ -919,6 +1449,21 @@ impl Authority {
                         before_wake = Some(receiver.len());
                         continue;
                     }
+                    recv(maintenance) -> _ => {
+                        let Some(tasks) = weak.upgrade() else {return};
+                        let gate=tasks.gate(id);
+                        let _guard=gate.write();
+                        if tasks.driver(id,rid).is_none() {return}
+                        if let Some(seed)=tasks.seeds.lock().get_mut(&id){
+                            sink.update_observers(&mut seed.observers,false);
+                        }
+                        if receiver.is_empty() && tasks.may_retire(id) {
+                            tasks.retire_runtime(id,rid);
+                            let _=sink.send(WireDriverEvent::new("processExited",Value::Null));
+                            return;
+                        }
+                        continue;
+                    }
                     recv(receiver) -> frame => (Some(frame.unwrap_or(DriverEvent::ProcessExited)), false),
                 }
             };
@@ -929,7 +1474,8 @@ impl Authority {
             // Coalesce only adjacent deltas of the same kind. An activity,
             // prompt boundary or terminal frame always flushes immediately.
             let deadline = Instant::now() + Duration::from_millis(100);
-            while matches!(batch.last(),Some(DriverEvent::TextDelta(s)|DriverEvent::ReasoningDelta(s)) if s.len()<32*1024)
+            while !timing.first_text(batch.last())
+                && matches!(batch.last(),Some(DriverEvent::TextDelta(s)|DriverEvent::ReasoningDelta(s)) if s.len()<32*1024)
             {
                 let Ok(next) = receiver.recv_deadline(deadline) else {
                     break;
@@ -955,10 +1501,25 @@ impl Authority {
             if before_wake.is_none() {
                 batch_child_output(&receiver, &mut batch, deadline);
             }
+            let first_text =
+                timing.awaiting_text && batch.iter().any(|e| timing.first_text(Some(e)));
+            let gated = Instant::now();
             let gate = tasks.gate(id);
             let _guard = gate.write();
+            let gate_wait = gated.elapsed();
             if tasks.driver(id, rid).is_none() || sink.next_cursor().is_none() {
                 return;
+            }
+            if batch.iter().any(|event| {
+                !matches!(
+                    event,
+                    DriverEvent::PlanUsageUpdated(_)
+                        | DriverEvent::BackgroundWork(_)
+                        | DriverEvent::ComputerUseUpdated(_)
+                )
+            }) && let Some(seed) = tasks.seeds.lock().get_mut(&id)
+            {
+                seed.last_active = Instant::now();
             }
             let mut children = Vec::new();
             for event in &mut batch {
@@ -966,11 +1527,6 @@ impl Authority {
                     record.emit();
                 }
                 match event {
-                    DriverEvent::PlanUsageUpdated(plan) => {
-                        if let Some(merged) = quota.record_live_update(provider, plan.clone()) {
-                            *plan = merged;
-                        }
-                    }
                     DriverEvent::BackgroundWork(work) => {
                         let mut registry = tasks.background.lock();
                         let state = registry.entry(id).or_default();
@@ -992,13 +1548,29 @@ impl Authority {
                 }
             }
             let mut durable = Vec::new();
+            let mut outputs = Vec::new();
             let result = (|| -> anyhow::Result<()> {
                 // Persist before fan-out, under the same session gate as
                 // attach and history reads. Never hold the registry over I/O.
                 tasks
                     .task_store
                     .write_subagents(id, rid, generation, children)?;
-                for event in batch {
+                for mut event in batch {
+                    // A running CLI can outlive a change of account. Do not
+                    // merge or fan out stale quota on the new instance.
+                    if let DriverEvent::PlanUsageUpdated(plan) = event {
+                        let source = tasks
+                            .seeds
+                            .lock()
+                            .get(&id)
+                            .and_then(|seed| seed.session.provider_instance_id.clone());
+                        let Some(merged) =
+                            quota.record_live_update(provider, plan, source.as_deref())
+                        else {
+                            continue;
+                        };
+                        event = DriverEvent::PlanUsageUpdated(merged);
+                    }
                     if matches!(
                         event,
                         DriverEvent::PlanUsageUpdated(_)
@@ -1006,16 +1578,31 @@ impl Authority {
                             | DriverEvent::ComputerUseUpdated(_)
                     ) {
                         if !durable.is_empty() {
-                            tasks.commit_batch(id, &sink, &durable, None)?;
+                            tasks.commit_durable(id, &sink, &mut durable, &mut outputs)?;
                             durable.clear();
                         }
                         sink.send(event_to_wire(event)?)?;
                     } else {
-                        durable.push(event);
+                        if let DriverEvent::RequestResolved { request_id } = &event {
+                            // A provider can withdraw an unanswered request. Uncover
+                            // the previous request only if the visible one vanished.
+                            if !durable.is_empty() {
+                                tasks.commit_durable(id, &sink, &mut durable, &mut outputs)?;
+                                durable.clear();
+                            }
+                            tasks.resolve_challenge(id, &sink, request_id.clone())?;
+                        } else {
+                            if let DriverEvent::RichActivity(item) = &mut event
+                                && let Some(output) = ToolOutput::project(item)
+                            {
+                                outputs.push(output);
+                            }
+                            tasks.settle_steers(id, event, &mut durable);
+                        }
                     }
                 }
                 if !durable.is_empty() {
-                    tasks.commit_batch(id, &sink, &durable, None)?;
+                    tasks.commit_durable(id, &sink, &mut durable, &mut outputs)?;
                 }
                 Ok(())
             })();
@@ -1030,6 +1617,20 @@ impl Authority {
                 ));
                 let _ = sink.send(WireDriverEvent::new("processExited", Value::Null));
                 return;
+            }
+            if first_text
+                && let Some((turn, started)) = tasks.seeds.lock().get(&id).and_then(|s| s.submitted)
+            {
+                let mut metric =
+                    launcher_diagnostics::Event::scoped("provider.first_text_committed", id, rid);
+                metric.provider = Some(provider.id());
+                metric.turn = Some(turn);
+                metric.wait_ms = Some(gate_wait.as_millis() as u64);
+                metric.stage_ms =
+                    Some(gated.elapsed().saturating_sub(gate_wait).as_millis() as u64);
+                metric.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+                metric.count = Some(receiver.len());
+                metric.emit();
             }
             let completed = match durable.last() {
                 Some(DriverEvent::TurnFinished { success, .. }) => {
@@ -1063,6 +1664,9 @@ impl Authority {
         }
     }
 }
+
+#[cfg(test)]
+mod provider_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1252,21 +1856,26 @@ mod tests {
             request_id: "p".into(),
             option_id: "once".into(),
         };
+        let sink = crate::server::fixture_sink(id, rid);
         for _ in 0..2 {
-            tasks.control(id, rid, Uuid::nil(), reply.clone())?;
+            tasks.control(id, rid, Uuid::nil(), reply.clone(), &sink)?;
         }
-        assert!(tasks.control(id, rid, Uuid::new_v4(), reply).is_err());
+        assert!(
+            tasks
+                .control(id, rid, Uuid::new_v4(), reply, &sink)
+                .is_err()
+        );
         assert_eq!(provider.responses.load(Ordering::SeqCst), 1);
         assert!(tasks.pending_challenges(id).is_empty());
         assert!(tasks.blockers().contains(&("activeTurns", 1)));
         let op = Uuid::new_v4();
         for _ in 0..2 {
-            tasks.control(id, rid, op, Command::Cancel)?;
+            tasks.control(id, rid, op, Command::Cancel, &sink)?;
         }
         assert_eq!(provider.cancellations.load(Ordering::SeqCst), 1);
         tasks.interrupt_active(id)?;
         assert!(tasks.blockers().contains(&("needsReview", 2)));
-        assert!(tasks.control(id, rid, op, Command::Cancel).is_err());
+        assert!(tasks.control(id, rid, op, Command::Cancel, &sink).is_err());
         assert_eq!(provider.cancellations.load(Ordering::SeqCst), 1);
         tasks.retire_runtime(id, Uuid::new_v4());
         assert!(tasks.driver(id, rid).is_some());

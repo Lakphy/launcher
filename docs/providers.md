@@ -1,17 +1,15 @@
 # Provider integrations
 
-How Launcher talks to each coding agent: the process it launches, the wire protocol
-it speaks, how long that process lives, and what has to be emulated because the
-CLI does not offer it.
+This guide covers how Launcher starts each coding agent, keeps a conversation
+alive, and handles approvals, follow-ups and recovery over the agent's protocol.
 
 How each of them names a session — which are read from the provider, which are
 polled off disk, and the one Launcher generates itself — is in
 [titles.md](titles.md).
 
-Every provider is reached through the same driver abstraction in
-[driver/mod.rs](../crates/launcher-core/src/driver/mod.rs). There are seven
-transport implementations behind twelve providers, and **every one of them holds a
-session that spans the whole conversation**:
+The [driver interface](../crates/launcher-core/src/driver/mod.rs) connects
+[twelve providers](../crates/launcher-protocol/src/model.rs) through seven
+transports. Each supports a session that spans multiple turns.
 
 | Transport | File | Providers |
 | --- | --- | --- |
@@ -22,9 +20,6 @@ session that spans the whole conversation**:
 | Claude streaming-input session (NDJSON over stdio) | [driver/claude.rs](../crates/launcher-core/src/driver/claude.rs) | Claude Code |
 | Amp streaming-JSON session (NDJSON over stdio) | [driver/amp.rs](../crates/launcher-core/src/driver/amp.rs) | Amp |
 | Harness client API (typed HTTP + downlink streams) | [driver/deepseek.rs](../crates/launcher-core/src/driver/deepseek.rs) | DeepSeek Harness |
-
-DeepSeek Harness has no dedicated section below yet; its driver's module
-comment is the current reference.
 
 ## Subagents
 
@@ -83,32 +78,52 @@ It includes active children, up to 24 recently settled children, and at most
 
 ## The driver contract
 
-`driver::start(provider, DriverStartOptions, Sender<DriverEvent>)` returns a
-`DriverHandle`. The UI never touches a process: it sends commands through
-`DriverControl` and receives `DriverEvent`s on a `crossbeam` channel that the
-frame loop drains.
+The daemon owns the provider runtime. Its [local driver](../crates/launcher-core/src/driver/mod.rs)
+receives `DriverStartOptions` with the binary, working directory, access mode,
+model, effort, service tier, context window, agent preset, Computer Use flag and
+resume cursor. Desktop, web and mobile clients attach to the daemon. The
+[wire protocol](../crates/launcher-protocol/src/protocol.rs) and
+[event codec](../crates/launcher-protocol/src/driver_wire.rs) carry commands and
+ordered events across that boundary.
 
-Inputs ([driver/mod.rs:67](../crates/launcher-core/src/driver/mod.rs#L79)):
+The [daemon](../crates/launcher-core/src/daemon/authority.rs) forwards the first
+text delta immediately and batches adjacent deltas of the same kind. A request,
+activity or turn boundary ends a batch. Pending `Permission` and
+`UserInputRequested` events can be restored on attach. `RequestResolved`
+withdraws a provider request, and a late answer cannot revive it.
 
-```rust
-pub struct DriverStartOptions {
-    binary, cwd, mode,
-    model, reasoning_effort, service_tier,
-    computer_use_enabled, provider_cursor,
-}
-```
+The v9 handshake negotiates `supportsProviderReceipts` and `providerReceipts`.
+A warm client can submit a single prompt with its original display text, attachment
+references, expected configuration and last acknowledged revision. The session gate
+checks that configuration before a provider sees the prompt. Older clients retain
+the snapshot path. New events use a compatible sequence-preserving projection
+when replaying to those clients.
 
-Outputs ([model.rs:973](../crates/launcher-core/src/model.rs)): `Connected`,
-`AvailableCommands`, `TurnStarted`, `TextDelta`, `ReasoningDelta`, `Activity`,
-`RichActivity`, `Permission`, `ComputerUseUpdated`, `SteerAccepted`,
-`SteerRejected`, `TurnFinished`, `Error`, `ProcessExited`.
+For live input, `DriverControl::supports_steer` describes whether a transport
+can inject a message into a running turn. The daemon associates a submission
+with a turn and a stable message ID. The driver's result becomes a
+`SteerReceipt` shared by observers.
 
-A transport that can inject a user message into the *running* turn advertises
-it through `DriverControl::supports_steer` and delivers it with `steer`; the
-outcome comes back asynchronously as `SteerAccepted` or `SteerRejected`. When
-steering is unsupported, refused, or the session is still connecting, the app
-falls back to its own follow-up queue — the message stays visible above the
-composer and starts a fresh turn once the current one settles.
+| Driver outcome | Follow-up handling |
+| --- | --- |
+| `SteerAccepted` | The message joins the active turn. The evidence varies by transport, as documented below. |
+| `SteerRejected` or no steering capability | Keep a single copy in the follow-up queue. |
+| `SteerUnconfirmed` or a turn ending before an acknowledgement | Retain the uncertain outcome for review. Automatic replay could execute the same instruction twice. |
+
+The pending submission is durable before the driver receives it. An accepted
+receipt records the strongest evidence available from that transport. Amp
+reports a successful write, Claude and Codex wait for a matching message echo,
+and other drivers report their protocol acknowledgement. Only the daemon
+decides whether to queue. The captured text and attachment references travel
+with the same ID when the daemon takes over after a disconnect.
+
+Promoting an existing queue row to a live message keeps that ID until a
+receipt moves it. A separate request ID distinguishes an explicit retry from
+a duplicate RPC. A submission racing a settled turn can only join the queue
+of the last matching turn. A failed or interrupted turn never triggers an
+automatic drain. Modern steer requests use the same settings check as a
+prompt. The offline worker also verifies the saved access mode and explicit
+model choices before dispatch.
 
 Every driver normalizes its tool events into one `ActivityItem`
 (`Reasoning | Command | FileChange | Search | Plan | Tool`) via
@@ -119,23 +134,10 @@ tool name.
 
 ### Runtime lifetime in the app
 
-A driver is created lazily per session by `ensure_driver`
-([src/app/runtime.rs:927](../src/app/runtime.rs#L1016)) and stored in
-`Launcher::runtimes` keyed by session id. Runtimes are per session, not per view:
-switching sessions in the sidebar does not touch them, so a background session
-keeps streaming into its transcript.
-
-A runtime — and with it that session's provider process — is dropped when:
-
-| Trigger | Where |
-| --- | --- |
-| The user stops a turn, **Codex and Amp only** | [src/app/sessions.rs:3](../src/app/sessions.rs#L3) |
-| The provider changes, or an option changes that the transport cannot apply in session | `apply_session_options`, [src/app/runtime.rs](../src/app/runtime.rs) |
-| The session is deleted | [src/app/sessions.rs:178](../src/app/sessions.rs#L178) |
-| A Pi or Oh My Pi fork fails to restore the original session | [src/app/runtime.rs](../src/app/runtime.rs) |
-| The driver reports `ProcessExited` (the handler returns `false`, so the runtime is not reinserted) | [src/app/streaming.rs:352](../src/app/streaming.rs#L352) |
-| Nobody has touched the session for 30 minutes | `reap_idle_sessions`, [src/app/runtime.rs](../src/app/runtime.rs) |
-| Launcher quits | `cx.quit()` |
+The [desktop runtime](../src/app/runtime.rs) keeps a handle for each attached
+session. Switching views or detaching an observer leaves ongoing work with
+the daemon. Deleting a session, replacing a provider, losing a process or
+failing to restore a Pi fork can end the runtime.
 
 Stop drops the runtime for Codex, whose app-server owns the Computer Use process
 tree, and for Amp, which offers no interrupt on its stream — for both, stopping
@@ -143,39 +145,54 @@ means ending the process, and the next prompt resumes the native thread
 (`thread/resume`, `threads continue`). Every other provider has a protocol
 interrupt and keeps its runtime (`retain_runtime_after_cancel`).
 
-Option changes go through `DriverControl::apply_options`, which returns whether
-the transport absorbed the change or wants to be restarted:
+The daemon returns the configuration revision and field outcomes in
+`OptionsApplied`. `DriverControl::apply_options` returns true for a confirmed
+change or one the transport can send on the next turn. A failed or unsupported
+live change requires a restart before another prompt uses the new settings.
+The desktop rechecks launch options after worktree preparation. An edit that
+arrived during startup can restart the driver in the prepared directory.
 
-| Change | Codex | Pi | ACP | OpenCode | Claude | Amp |
-| --- | --- | --- | --- | --- | --- | --- |
-| Model, reasoning effort, service tier | in session — they ride on every `turn/start` | in session — `set_model`, `set_thinking_level` | in session — `session/set_model`, Cursor's parameterized `configOptions`, or Fx's advertised `model` option | in session — `POST /api/session/{id}/model`, with effort as the model's variant | in session — a `set_model` control request | restart — all three are launch arguments |
-| Access mode | restart | restart | restart | in session — the mode only decides who answers a permission request, which is the driver's own state | restart | restart |
-| Provider | restart | restart | restart | restart | restart | restart |
+| Transport | Live model settings | Access mode changes |
+| --- | --- | --- |
+| Codex | Model, effort and service tier ride on `turn/start`. | Restart |
+| Pi and Oh My Pi | Wait for `set_model` and `set_thinking_level` responses. | Full access only |
+| ACP | Wait for model selection and the provider's applicable config requests. | Restart |
+| OpenCode | Switch the session model and variant. | Update local permission handling |
+| DeepSeek Harness | Use `session.selectModel` with optional effort. | Update native permission boundary and local handling |
+| Claude | Wait for `set_model` for model and context window. Effort changes require a restart. | Restart |
+| Amp | Model, effort and fast mode are launch arguments. | Full access only |
 
-The permission policy is deliberately excluded even for Codex, which does carry
-`approvalPolicy` and `sandboxPolicy` on every `turn/start`: loosening or
-tightening what an already-running agent may touch deserves a fresh thread.
-OpenCode is the exception because nothing about the mode reaches the provider:
-its agent's own rules still decide what to ask, and Launcher only decides whether
-to ask the user or answer `once` itself. T3
-Code draws the line in the same place — it restarts on `runtimeModeChanged` and
-keeps the session only for a model change the adapter declares it can switch.
+`TurnFinished` normally leaves the runtime available. The daemon checks idle
+sessions at five-minute intervals. A desktop attached to an older daemon
+continues to use its own idle sweep. The daemon considers retirement
+after 30 minutes and requires a resume cursor. Active turns, pending questions,
+unsettled steers, queued input, live background work, cancellation, active goals
+and stalled writes protect a session from idle retirement. Two or more
+connected observers also keep a runtime alive.
 
-The idle sweep runs at most every 5 minutes off the existing frame tick and skips
-any session with an active turn, so a slow tool call or an unanswered approval is
-never reaped out from under the user.
+### Command output and instance boundaries
 
-Note what is *not* on the teardown list: finishing a turn. `TurnFinished` leaves
-the long-lived processes resident and idle, which is the point of them — until
-the idle sweep decides otherwise.
+Completed command results larger than 4 KiB receive a UTF-8 preview of up to
+256 bytes and a session-scoped reference. Expanded details read the body using
+`readToolOutput`. [The local cache](../crates/launcher-core/src/persistence/tool_outputs.rs)
+keeps up to 1 MiB per body and up to 512 results or 32 MiB per session.
+The result, cache eviction and event journal commit in one transaction.
+A failed cache write falls back to inline output. A failed journal write
+rolls back that batch, including eviction. Eviction preserves the preview. A fork inherits the preview and drops the
+original session's reference. Background process streams have separate limits.
+
+[Instance identity](../crates/launcher-core/src/provider_instance.rs) includes
+the provider, executable path and provider configuration roots. Where available
+it includes a stable account identifier. File timestamps also invalidate the
+model catalog without changing the identity on routine token refreshes.
+Older quota samples without an owner remain in the database. A newly selected
+instance starts its own history. CLI discovery alone cannot establish sign-in or
+model access. Some providers expose no stable account ID, so an account switch
+in the same directory may require a refresh.
 
 ### How the long-lived processes actually die
 
-Two shapes, depending on the transport.
-
-**The stdio drivers — Codex, Pi, Claude, Amp, and the ACP agents — are never
-signalled** (except when Stop ends Amp outright).
-Termination is by **closing stdin**:
+For ordinary stdio shutdown, closing the input stream lets the CLI exit.
 
 1. The driver is dropped, which sends `CommandMessage::Shutdown` (and drops the
    command `Sender`, so a missed send has the same effect).
@@ -184,16 +201,9 @@ Termination is by **closing stdin**:
 3. The provider sees EOF on stdin and exits.
 4. Its stdout closes, ending the reader thread, and `ProcessExited` is emitted.
 
-So the process is asked to leave by having its input closed, and a provider that
-ignored stdin EOF would linger. On quit the same thing happens for free:
-`cx.quit()` may not run `Drop`, but the OS closes the descriptors, which is the
-identical signal.
-
-Each of these drivers moves its `Child` into a dedicated thread that blocks on
-`wait()`, so the process is reaped and a non-zero exit status becomes an `Error`
-when stderr has not already explained itself. Rust's `Child::drop` neither kills
-nor reaps, so a driver that skipped that thread would leave a zombie for the life
-of the app — which Pi did until it was given one.
+Reader and process threads drain output and reap children. The ACP SDK
+manages its stdio process. [DeepSeek's pool](../crates/launcher-core/src/deepseek_pool.rs)
+owns the Harness server and shuts it down when the last lease is released.
 
 **OpenCode is different again**: Launcher does not own the process at all. Its
 background service belongs to the user and outlives every Launcher task, so
@@ -202,30 +212,32 @@ dropping a runtime only unsubscribes that session from the shared event stream
 signals the service, never calls its stop route, and never writes its
 registration file.
 
-The other explicit kills are narrow and deliberate: Amp's process when the user
-stops a turn, and the short-lived server that backs a Grok fork.
+Stopping Amp ends its process. A Grok fork uses a separate short-lived server.
 
 ## At a glance
 
-| | Codex CLI | Pi | Oh My Pi | Claude Code | Amp | Antigravity | Cursor CLI | Fx | OpenCode | Grok Build | Kimi Code |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Binary | `codex` | `pi` | `omp` | `claude` | `amp` | `agy` | `cursor-agent` | `fx` | `opencode` | `grok` | `kimi` |
-| Wire protocol | JSON-RPC over stdio | NDJSON RPC over stdio | NDJSON RPC over stdio | stream-json over stdio | stream-json over stdio | ACP over stdio | ACP over stdio | ACP over stdio | HTTP + SSE | ACP over stdio | ACP over stdio |
-| Process spans the whole session | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |
-| Process spawned per turn | no | no | no | no | no | no | no | no | no | no | no |
-| Bidirectional | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |
-| Reasoning stream | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |
-| Interactive approvals | yes | no | no (has them; Launcher runs `--yolo`) | yes | no | yes | yes | yes | yes | yes | yes |
-| Mid-turn steering | yes | yes | yes | yes | yes | yes | yes | **no** | yes | yes | yes (transport) |
-| Model discovery | yes | yes | yes | no (fixed) | no (modes) | yes | yes | yes | yes | yes | yes |
-| Computer Use | yes | yes | no (ships its own) | no | no | no | no | no | yes | yes | no |
-| Restricted to Full access | no | yes | yes | no | yes | no | no | no | no | no | no |
-| Fork from a response | yes | yes | yes | yes | yes | yes | yes | **no** | yes | yes | **no** |
+The table is generated from the shared provider contract by `cargo run -p launcher-protocol --bin export_types`.
+It describes the upper bound for each driver. A running session uses its live steering
+flag, available models and accepted access mode. Models refers to discovery, and
+Window refers to a selectable context window. A history fork uses bounded text,
+while a copy fork duplicates provider state before truncation.
 
-Kimi Code's steering is the transport's, not a probed policy: the ACP driver
-sends the second `session/prompt` for every agent it drives, but Kimi's
-superseded-prompt behaviour has not been observed against a live turn the way
-Cursor's and Grok's were.
+<!-- provider-matrix -->
+| Provider | CLI | Access | Mid-turn | Fork | Models | Tier | Window | Computer Use | MCP |
+|---|---|---|---|---|---|---|---|---|---|
+| Amp | `amp` | Full only | steer | history | no | yes | no | no | yes |
+| Antigravity | `agy` | selectable | steer | history | yes | no | no | no | yes |
+| Claude Code | `claude` | selectable | steer | native | yes | no | yes | no | yes |
+| Codex CLI | `codex` | selectable | steer | native | yes | yes | no | yes | yes |
+| Cursor CLI | `cursor-agent` | selectable | steer | history | yes | yes | yes | no | yes |
+| DeepSeek Harness | `dsh` | selectable | steer | native | yes | no | no | no | no |
+| Fx | `fx` | selectable | queue | unavailable | yes | no | no | no | no |
+| OpenCode | `opencode` | selectable | steer | native | yes | no | no | yes | yes |
+| Grok Build | `grok` | selectable | steer | copy | yes | no | no | yes | yes |
+| Kimi Code | `kimi` | selectable | queue | unavailable | yes | no | no | no | yes |
+| Oh My Pi | `omp` | Full only | steer | native | yes | no | no | no | yes |
+| Pi | `pi` | Full only | steer | native | yes | no | no | yes | yes |
+<!-- /provider-matrix -->
 
 Every provider holds a session across turns. A conversation fork copies history
 through the selected response into a new task. Both tasks use the same workspace
@@ -240,16 +252,10 @@ with its current files. Queued follow-ups stay with the original task
 ([driver/codex.rs:164](../crates/launcher-core/src/driver/codex.rs#L164)), plus `-c` config
 overrides when Computer Use is on.
 
-**Protocol** — newline-delimited JSON-RPC over stdio, genuinely bidirectional:
-Codex can send Launcher requests (approvals) and Launcher answers them by id. Three
-threads: writer (owns stdin and the command queue), reader (parses stdout),
-stderr collector; a fourth waits on the process and emits `ProcessExited`.
-
-**Lifetime** — long-lived: one app-server serves the whole session, staying
-resident and idle between turns. It ends when the runtime is dropped — pressing
-Stop, changing a launch option, deleting the session, or quitting — by closing
-its stdin, never by a signal. See
-[Runtime lifetime in the app](#runtime-lifetime-in-the-app).
+**Protocol** — one app-server serves the session over bidirectional JSON-RPC.
+The reader distinguishes server requests by method and routes replies to
+Launcher's outgoing requests separately. A numeric ID and its string spelling
+can be in flight at the same time.
 
 **Handshake**
 
@@ -278,21 +284,27 @@ retained because `thread/fork` needs a `lastTurnId`.
 | `item/started`, `item/completed` | `RichActivity` (command, patch, web search, plan, MCP tool) |
 | `turn/completed` | `TurnFinished { success: status == "completed" }` |
 | `error`, `mcpServer/startupStatus/updated` (failed) | `Error` |
-| `*requestApproval*` (a request, has an `id`) | `Permission` |
+| `item/commandExecution/requestApproval`, `item/fileChange/requestApproval` | `Permission` using the supported decisions for that request |
+| `item/permissions/requestApproval` | A scoped network, filesystem or combined grant |
+| `item/tool/requestUserInput` | `UserInputRequested` |
+| `mcpServer/elicitation/request` | A supported form or an HTTPS confirmation |
+| `serverRequest/resolved` | Withdraw the matching pending request |
 
-**Approvals** — Codex is the only provider with a real approval channel. The
-request becomes a `Permission` event with `accept` / `acceptForSession` /
-`decline`, and the answer is written back as a JSON-RPC *response*:
-`{"id": <original>, "result": {"decision": …}}`. Because JSON-RPC ids are
-per-peer, the reader only treats method-less messages as replies to Launcher's own
-requests ([driver/codex.rs:779](../crates/launcher-core/src/driver/codex.rs#L809)).
+The [request handler](../crates/launcher-core/src/driver/codex/requests.rs)
+keeps the original JSON-RPC ID and method for the answer. A command decision,
+a permission grant and an MCP reply each have their own result shape.
+A combined permission request can grant only the requested network or filesystem
+subset. Denying a grant yields empty permissions. Unsupported MCP forms and
+invalid URLs receive a cancellation. An HTTPS request needs an explicit
+completion decision. The shared inputs are unmasked. A request containing
+a question marked `isSecret` receives an empty answer map.
 
 **Cancel** — `turn/interrupt {threadId, turnId}`.
 
-**Steer** — `turn/steer {threadId, expectedTurnId, input}`. The RPC response
-resolves the pending steer to `SteerAccepted`, or to `SteerRejected` with the
-CLI's reason when the expected turn no longer matches — the server-side check
-that makes Codex the one provider whose steer cannot race a settling turn.
+**Steer** — `turn/steer` carries the expected turn ID and a client ID.
+An observed `userMessage` with both matching IDs confirms delivery. A rejected
+RPC can put the message back in the queue. An RPC success without the matching
+item leaves delivery unconfirmed when the turn closes.
 
 **Branch** — Launcher sends `thread/fork` with `threadId` and `lastTurnId` to a
 [short-lived app-server](../crates/launcher-core/src/codex_session.rs#L144).
@@ -384,20 +396,25 @@ both go into the cursor, and resume needs the **file path**, not just the id.
 | `tool_execution_start` / `_update` / `_end` | `RichActivity` |
 | `auto_retry_end` | clears or sets the failure flag |
 | `agent_settled` (Pi) / `agent_end` (Oh My Pi) | `TurnFinished`, then resets stream state |
-| `extension_ui_request` | auto-cancelled — Launcher has no UI for extension prompts |
+| `extension_ui_request` | A confirmation, choice or text question, or a withdrawal of an open dialog |
 
-**Access modes** — Full access only, enforced at driver start rather than
-degraded silently: any other selection fails with "currently supports Full
-access only" ([pi.rs:209](../crates/launcher-core/src/driver/pi.rs#L209)).
-Pi has no permission system at all, so `--approve` is the whole story. Oh My Pi
-*does* have one, which Launcher's `--yolo` then bypasses — the restriction is Launcher's
-here, not the CLI's, and lifting it is a matter of wiring Oh My Pi's permission
-requests to a `Permission` event.
+**Access modes** — Launcher requires Full access for these two transports.
+Pi starts with `--approve` and Oh My Pi with `--yolo`. The following dialogs
+let an extension ask the user a question. They provide no execution sandbox.
 
-**Cancel** — `{"type": "abort"}`.
+**Extension dialogs** — `confirm` becomes a permission card. `select`, `input`
+and `editor` use the question UI. Launcher preserves choice labels, optional
+descriptions and text hints. It sends one `extension_ui_response` for the
+request ID, carrying `confirmed`, `value` or `cancelled`. The writer sleeps
+until the nearest dialog deadline. Expiry or a provider cancellation withdraws
+the card, and late replies are discarded. Secret inputs and unsupported HTML
+forms are cancelled without exposing them as ordinary text questions.
 
-**Steer** — `{"type": "steer", "message": …}`; the request acknowledgment
-resolves to `SteerAccepted` or `SteerRejected`.
+**Cancel** — pending dialogs are cancelled before `{"type":"abort"}`.
+
+**Steer** — `{"type":"steer","message":…}` requires a positive RPC response.
+A negative response rejects the message. A timeout or lost connection leaves
+its delivery uncertain.
 
 **Branch** — Pi uses `get_fork_messages` and `fork {entryId}`. Oh My Pi uses
 `get_branch_messages` and `branch`. The [driver](../crates/launcher-core/src/driver/pi.rs#L1274)
@@ -462,29 +479,26 @@ as newline-delimited user messages on stdin.
 | `stream_event` → `text_delta`, `thinking_delta` | `TextDelta`, `ReasoningDelta` |
 | `assistant` content blocks | `tool_use` → `RichActivity`; text and thinking only as a fallback when no delta of that kind streamed |
 | `user` with `tool_result` | completes the matching activity |
-| `user` with `isReplay: true` | ignored — Launcher's own prompt echoed by `--replay-user-messages` |
+| `user` with `isReplay: true` | Confirm a matching steer and suppress duplicate user text |
 | `result` | `TurnFinished` |
 | `system` status/thinking-token notices, `rate_limit_event` | ignored |
 
-**Approvals** — `control_request` / `subtype: "can_use_tool"` carries the tool
-name, input, `tool_use_id`, the `blocked_path` that tripped the check, and
-`permission_suggestions`. Launcher answers with a `control_response` whose result is
-`{"behavior":"allow"}` or `{"behavior":"deny","message":…}`. Outside Supervised it
-answers allow itself.
+**Approvals** — Claude applies its native `--permission-mode` first. Launcher
+shows remaining `can_use_tool` requests even in `acceptEdits` and `auto`.
+Only Full access automatically allows a callback. `AskUserQuestion` always
+uses the question UI. `control_cancel_request` withdraws the matching request.
 
 **Cancel** — a `control_request` with `subtype: "interrupt"`.
 
-**Steer** — the same user-message write as a prompt, sent while a turn is
-running and without arming a new turn. The CLI holds the message and folds it
-into the running turn at its next model call — one `result` still settles the
-whole exchange, and the `isReplay` echo arrives at the moment of absorption
-rather than at write time. Verified against the real CLI by injecting an
-instruction while a Bash `sleep` ran: the same turn's reply honored it. Amp
-was probed the same way and behaves differently — see its section.
+**Steer** — a second user message carries a UUID. The `isReplay` echo
+confirms the message when the CLI absorbs it. Older echoes without UUIDs
+are matched by text after accounting for the original prompt. The same
+`result` settles the turn. A write without a replay remains unconfirmed.
 
-**Model changes** — a `control_request` with `subtype: "set_model"`, so switching
-models keeps the session. The permission posture is a launch flag and still
-restarts.
+**Model changes** — a `set_model` control request carries the model and
+context-window suffix. Launcher waits for a successful `control_response`
+with the matching ID. A change to `--effort` or `--permission-mode` requires
+a fresh process, including when the model also changed.
 
 **Branch** — When a turn settles, Launcher reads Claude's transcript in
 `$CLAUDE_CONFIG_DIR/projects/**/<session>.jsonl` and records the latest message
@@ -538,13 +552,10 @@ still decides the posture at launch with `--dangerously-allow-all`.
 survives on Amp's side and the next prompt resumes it with `threads continue`,
 which is why Amp's runtime is not retained after a cancel.
 
-**Steer** — the user message with a documented top-level `"steer": true`
-attribute. A plain mid-turn message is held until the current turn's
-`end_turn` and then runs as a turn of its own; the attribute marks it for
-handling at the next interruption point instead, so the running turn absorbs
-it and one `end_turn` settles everything. Both behaviors probed against the
-real CLI — the plain-message probe is why an unmarked write must never be
-used as a steer.
+**Steer** — a user message marked `"steer": true` joins the running turn at
+its next interruption point. Plain messages wait for a new turn. Amp's
+stream provides no distinct consumption acknowledgement, so success records
+a completed write. A write or flush failure leaves delivery unconfirmed.
 
 **Branch** — `amp threads export <id>` dumps the thread, Launcher keeps the retained
 prefix, `amp threads new` creates an empty thread, and the retained history is
@@ -610,11 +621,12 @@ inbox entry it became. A registered `/command` goes to
 `POST /api/session/{id}/command` with `{name, text}` instead, so the service
 expands it itself.
 
-**Steer** — the same prompt with `delivery: "steer"`; an entry the service
-queued anyway is promoted with `PATCH /api/session/{id}/inbox/{inboxID}`. The
-steered message joins the running execution, so its one outcome still settles
-the turn, and a `session.inbox.cancelled` for it falls back to the app's own
-follow-up queue.
+**Steer** — the prompt uses `delivery: "steer"`. If the service queues it,
+Launcher tries to promote it with `PATCH /api/session/{id}/inbox/{inboxID}`.
+Each inbox ID waits independently for `session.inbox.delivered` or
+`session.inbox.cancelled`. Only a definite cancellation or rejection permits
+local requeue. A missing entry after reconnect leaves delivery uncertain.
+Native slash commands have no inbox ID and acknowledge with HTTP 204.
 
 **Inbound stream**:
 
@@ -635,7 +647,10 @@ follow-up queue.
 `{decision: "once" | "reject"}`. `always` never goes on the wire: it would
 write a rule into `/api/permission/saved`, a global store shared with the
 user's own OpenCode, so a durable choice stays in the driver and every reply is
-one-shot. The auto modes answer `once`.
+one-shot. Auto-accept edits matches only `edit`, `write` and `patch`. Auto
+leaves remaining requests for review. Full access replies with `once`. External permission
+replies and form cancellations clear the matching request, including those
+owned by a child session.
 
 **Forms** — `POST /api/session/{id}/form/{formID}/reply` with an answer keyed
 by each field's own `key`.
@@ -668,30 +683,47 @@ instruction entry; see [computer-use.md](computer-use.md).
 
 ---
 
+## DeepSeek Harness
+
+The [driver](../crates/launcher-core/src/driver/deepseek.rs) uses a pooled
+`dsh web` server, typed HTTP requests and an ordered downlink. It subscribes
+before `session.create` and verifies that the returned session ID matches the
+requested one. Configuration reads the current permission projection from a
+single small history page. Restoring turn boundaries still reads the paged
+history after configuration.
+
+**Controls** — `session.selectModel` carries the model and optional effort.
+The native boundary is `workspace-write` outside Full access and
+`danger-full-access` in Full access. Separately, Launcher answers only
+`edit` and `write` in Auto-accept edits. A patch can also move or delete files
+and requires review. Native approvals use `allowed-once` or `rejected`.
+Questions preserve the distinction between selected options and custom text.
+The downlink can withdraw a question or approval for its owning session.
+
+**Turns** — `session.prompt` uses `queue` or `steer`. An explicit negative
+RPC result rejects a steer. A missing or malformed response leaves delivery
+unconfirmed. `session.cancel` interrupts a turn. `session.fork` uses the
+retained turn sequence as the branch boundary.
+
+---
+
 ## Agent Client Protocol
 
-**Launch** — `agy acp [--dangerously-skip-permissions]`, `cursor-agent acp`, `fx acp`, `grok agent [--reasoning-effort E] stdio`, `kimi acp`
-([driver/acp.rs](../crates/launcher-core/src/driver/acp.rs)).
+**Launch** — `agy acp [--dangerously-skip-permissions]`, `cursor-agent acp`,
+`fx acp`, `grok agent [--reasoning-effort E] stdio` or `kimi acp`.
+The [ACP driver](../crates/launcher-core/src/driver/acp.rs) uses the Rust SDK
+for JSON-RPC framing, request IDs and process lifetime.
 
-**Protocol** — newline-delimited JSON-RPC over stdio, bidirectional. One agent
-process serves the whole conversation, streams `session/update` notifications,
-and asks the client for tool permission with a real request it expects an answer
-to. Alongside Codex's app-server, this is the only transport where Launcher's
-Supervised mode means what it says.
+**Handshake** — `initialize` advertises subagent support. Cursor also receives
+the `_meta.parameterizedModelPicker` opt-in. The client leaves `fs` and
+`terminal` disabled because the agents run their own file and shell tools.
 
-**Lifetime** — long-lived, like Codex and Pi. Cursor and Grok previously spawned
-a process per turn; Fx and Kimi Code arrived on this transport directly.
-
-**Handshake** — `initialize` (advertising **no** `fs` or `terminal` client
-capability, since Launcher does not proxy the agent's file or terminal access — an
-advertised capability the client cannot honor strands the agent mid-tool-call;
-Cursor alone receives its `_meta.parameterizedModelPicker` opt-in) →
-`session/resume` when resuming and the agent advertises it (so history is not
-replayed), otherwise a replay-suppressed `session/load` when it reports
-`loadSession`, else `session/new` → optional `session/set_mode` for Fx's access
-policy. A restore the agent no longer recognizes falls back to a fresh session
-rather than stranding the task. Kimi Code advertises both, so it takes the first
-rung — `session/resume`, verified against a session left by an earlier process.
+For a saved ID Launcher tries `session/resume` when advertised, then
+`session/load` with replay suppressed if available. If neither succeeds,
+the driver reports an error and exits. The old cursor remains intact and the
+pending prompt stays unsent. Only a new task or an explicitly seeded branch
+uses `session/new`. A required `session/set_mode` must succeed before
+`Connected` or any queued prompt.
 
 Cursor's picker opt-in makes `session/new`, `session/load`, and
 `session/resume` return provider-owned `configOptions`. Model discovery uses
@@ -767,13 +799,11 @@ Fx emits its context-limit and skill-discovery diagnostics as ordinary
 `[context]` and `skill discovery warning:` prefixes are provider notices rather
 than assistant content, so Launcher filters that prelude from the transcript.
 
-**Approvals** — `session/request_permission` becomes a `Permission` event whose
-options come straight from the agent, with `kind` (`allow_once`, `allow_always`,
-`reject_once`, `reject_always`) deciding which read as allow. The detail line is
-the agent's own explanation from `toolCall.content` ("Not in allowlist: cat,
-pwd") rather than a sentence synthesized from the tool kind — that reason is the
-whole basis for the user's decision. Outside Supervised, Launcher answers for the
-user and prefers the durable allow so the agent stops asking about the same tool.
+**Approvals** — `session/request_permission` supplies the allowed options.
+Launcher shows the agent's explanation from `toolCall.content` when available.
+Automatic grants require an explicit `allow_once` option. If only persistent
+grants or denial options exist, the user decides. A request with no options
+receives a cancellation. An automatic answer never installs a persistent rule.
 
 **Why the client advertises no `fs` or `terminal` capability.** Those declare
 services *Launcher offers the agent*, not permissions the agent needs. `fs` exists so
@@ -785,39 +815,22 @@ declined: it read a file, ran a shell command, and ended the turn normally.
 Advertising a capability Launcher cannot service is the harmful choice, because the
 agent would call `fs/read_text_file` and wait forever for a reply.
 
-T3 Code lands in the same place: its `AcpSessionRuntime` defaults to
-`fs.readTextFile: false`, `fs.writeTextFile: false`, `terminal: false`, Grok
-passes no override, and Cursor's is only `_meta.parameterizedModelPicker`. The
-handler registration points in its `packages/effect-acp` belong to a
-general-purpose ACP library, not to the app that drives these two providers.
+**Access modes** — Fx selects `ask` for Supervised and Auto-accept edits,
+and `code` for Auto and Full access. Antigravity uses its native modes and
+forwards any remaining questions to the user outside Full access. Hosts
+without a terminal sandbox may omit `auto`. Launcher selects `accept-edits`
+and reports the requested and effective modes via `AccessModeAdjusted`.
+A rejected mode transition or an incompatible advertised mode stops startup.
+Kimi retains its native execution mode. Legacy sessions in `plan` return to
+an advertised `agent` or `default` mode.
 
-The one case that would justify serving `fs/read_text_file` is Launcher's own file
-editor, which tracks unsaved buffers
-([src/app/right_panel.rs:1004](../src/app/right_panel.rs#L1004)): an agent
-reading a file the user has unsaved edits in currently gets the disk copy. That
-is a deliberate future call, not an oversight.
+**Model and reasoning effort** — legacy model selection uses `session/set_model`.
+Kimi's effort option is `thinking`. Antigravity exposes `thought_level`.
+A legacy agent can start without its optional effort extension, but a failed
+live request cannot acknowledge a setting change. Grok carries effort as
+`_meta.reasoningEffort` and as `--reasoning-effort` on launch.
 
-**Access modes** — Fx exposes native `ask` and `code` modes, so Launcher maps
-Supervised to `ask` and the auto modes to `code`. Every other ACP agent stays in
-its ordinary execution mode, and `auto_approve` decides whether Launcher answers
-`session/request_permission` on the user's behalf. That is why Kimi is left in
-`default` rather than switched to `auto` or `yolo`: the permission traffic is
-the feature, not an obstacle. A legacy session still reporting the removed
-read-only setting is returned to the agent's advertised `agent` or `default`
-mode when it attaches.
-
-**Model and reasoning effort** — `session/set_model` after the session opens,
-then the effort as a session config option. **The config id is the agent's to
-name**, and the two disagree: Launcher sends `mode` by default, but Kimi's `mode` is
-its permission mode and its effort lives on
-`thinking`. `reasoning_effort_config_id` resolves that per provider — sending
-the default id to Kimi would silently set nothing, or worse, move the permission
-mode. The call is non-fatal either way, since an agent may expose no effort at
-all. Grok is the exception: effort rides on `session/set_model` as
-`_meta.reasoningEffort` (and as `--reasoning-effort` at launch), not as a
-session config option.
-
-Cursor is the other exception. Its parameterized picker exposes effort, fast
+Cursor's parameterized picker exposes effort, fast
 mode, thinking, and context as per-model `configOptions` rather than a single
 well-known id. Discovery reads those options from `cursor/list_available_models`;
 the live session applies them with `session/set_config_option` after selecting
@@ -843,23 +856,21 @@ field — hence two probes
 **Cancel** — `session/cancel`, a notification; the open `session/prompt` reports
 the cancellation.
 
-**Steer** — a second `session/prompt` while one is open. The agent continues
-the same conversation under the newer request; the superseded request
-resolves early — Cursor answers it `cancelled` the moment the steer lands and
-re-plans with the message in context, Grok finishes the current work first
-and answers the message before settling — and only the last open prompt's
-response settles the merged turn. Both policies probed against the real
-agents; T3 Code runs the same last-prompt-settles bookkeeping for both. Kimi
-Code takes the same path by virtue of the transport, but its superseded-prompt
-policy has not been probed against a live turn.
+**Steer** — Cursor, Grok and Antigravity send a second `session/prompt`.
+Each request settles independently. Launcher retains the original prompt's
+result until the outstanding requests finish. If A succeeds and B reports
+`busy`, B returns to the queue and A succeeds in either response order.
+An ambiguous failure leaves B unconfirmed. Grok's prompt-complete extension
+and its standard SDK response share a single acknowledgement.
 
-Fx allows only one active prompt per connection, so its driver does not
-advertise steering. Follow-ups remain in Launcher's queue and start after the
-current prompt settles.
+Fx and Kimi keep follow-ups in Launcher's queue. A busy Kimi agent can
+explicitly refuse an overlapping request with `turn.agent_busy`.
 
 **Branch** — Grok forks through its own ACP server and truncates the new
 session on disk ([grok_session.rs](../crates/launcher-core/src/grok_session.rs)).
-Cursor and Antigravity seed a fresh session with the retained history
+Cursor and Antigravity seed a fresh session from the retained visible history.
+The shared history encoder used by those providers and Amp limits serialized
+context to 48 KiB, marks omissions and asks the agent to check current files
 ([cursor_session.rs](../crates/launcher-core/src/cursor_session.rs),
 [runtime.rs](../src/app/runtime.rs)).
 
@@ -880,26 +891,25 @@ which its `--print` transport did not emit at all.
 
 ## Access modes across providers
 
-Launcher's `RuntimeMode` (Supervised / Auto-accept edits / Auto / Full access)
-maps into each CLI's own vocabulary.
+[ProviderKind::access_modes](../crates/launcher-protocol/src/model.rs) determines
+which options the user can choose. The native execution boundary and the
+client's decision to answer a permission request are separate controls.
 
-| Launcher | Codex (`approvalPolicy` / `sandbox` / reviewer) | Claude `--permission-mode` | Antigravity (`session/set_mode`) | Cursor | Fx | OpenCode | Grok | Kimi Code |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Supervised | `untrusted` / `read-only` / `user` | `default` + `can_use_tool` reaches the user | `default` + `session/request_permission` reaches the user | `session/request_permission` reaches the user | `session/set_mode` → `ask` | permission requests reach the user | `session/request_permission` reaches the user | `session/request_permission` reaches the user |
-| Auto-accept edits | `on-request` / `workspace-write` / `user` | `acceptEdits` | `accept-edits` + remaining `session/request_permission` reaches the user | auto-answered | `session/set_mode` → `code` | edits auto-answered (`once`), the rest reach the user | auto-answered | auto-answered |
-| Auto | `on-request` / `workspace-write` / `auto_review` | `auto` | `auto` + irreversible `session/request_permission` reaches the user | auto-answered | `session/set_mode` → `code` | auto-answered (`once`) | auto-answered | auto-answered |
-| Full access | `never` / `danger-full-access` / `user` | `bypassPermissions` + `--dangerously-skip-permissions` | `auto` + `--dangerously-skip-permissions` | auto-answered | `session/set_mode` → `code` | auto-answered (`once`) | auto-answered | auto-answered |
+| Provider | Supervised | Auto-accept edits | Auto | Full access |
+| --- | --- | --- | --- | --- |
+| Codex | `untrusted`, read-only, user | `on-request`, workspace-write, user | `on-request`, workspace-write, `auto_review` | `never`, danger-full-access |
+| Claude | `default` | `acceptEdits` | `auto` | `bypassPermissions` |
+| Antigravity | `default` | `accept-edits` | `auto` if available, else `accept-edits` with notice | Skip-permissions launch flag |
+| Cursor, Grok, Kimi | Ask | Grant typed edits once | Review remaining requests | Grant once |
+| Fx | `ask` | `ask` plus typed edits once | `code`, review remaining requests | `code`, grant once |
+| OpenCode | Ask | Grant edit, write and patch once | Review remaining requests | Answer once |
+| DeepSeek Harness | Ask | Grant edit and write once | Review remaining requests | Danger-full-access, grant once |
+| Amp, Pi, Oh My Pi | Unavailable | Unavailable | Unavailable | Required |
 
-Amp, Pi, and Oh My Pi accept Full access only and always run wide open
-(`--dangerously-allow-all`, `--approve`, `--yolo`).
-
-Every provider except those three distinguishes Supervised from the auto modes
-in a way the user can actually answer. They decide by launch flag, so
-"Supervised" degrades there to whatever the CLI does without a human at the
-terminal — for Amp because its stream carries no permission request, for Pi
-because it has no permission system to ask with, and for Oh My Pi because
-`--yolo` bypasses the one it has. Only the last of those is Launcher's own
-limitation rather than the CLI's.
+Claude and Antigravity send remaining approvals to the user outside Full
+access. ACP always requires a one-time grant option for automatic approval.
+The extension dialog controls in Pi and Oh My Pi remain interactive in Full
+access.
 
 ## Resume cursors
 
@@ -911,64 +921,34 @@ persisted with the session and is what makes a Launcher task outlive its process
 | Codex | `thread_id` | `thread/resume` |
 | Pi | `session_id`, `session_file` | `switch_session` needs the path |
 | Oh My Pi | `session_id`, `session_file` | same, plus `--fork <file>` for a whole-session copy |
+| DeepSeek Harness | `session_id` | `session.create` validates the requested ID before attaching |
 | Claude | `session_id`, `resume_at` | `resume_at` is the transcript message uuid used for forking |
 | Amp | `thread_id`, `fork_context` | `fork_context` is the seeded history for a branch |
 | Antigravity | `session_id`, `fork_context` | `session/resume` and a seeded history for a branch |
 | Cursor | `session_id`, `fork_context` | id is empty until a seeded branch streams one |
 | Fx | `session_id` | `session/resume` only |
 | OpenCode | `session_id`, `directory` | `GET /api/session/{id}` / service fork; `directory` is the workspace string the service stored |
-| Grok | `session_id` | `--resume` / ACP fork |
+| Grok | `session_id` | ACP resume and native fork |
 | Kimi Code | `session_id` | `session/resume`; no fork, see above |
 
 A cursor from the wrong provider is rejected at driver start rather than
 silently ignored.
 
-## Compared with T3 Code
+## Compared with T3 Code and Orca
 
-[T3 Code](https://github.com/pingdotgg/t3code) solves the same problem with five
-drivers — `codex`, `claudeAgent`, `cursor`, `grok`, `opencode` (no Amp, no Pi) —
-registered in `apps/server/src/provider/builtInDrivers.ts` and documented in its
-own `docs/internals/providers.md`.
+[T3 Code's built-in registry](https://github.com/pingdotgg/t3code/blob/e930a81828ef7b1d8236a63229a8b826b20bb3ed/apps/server/src/provider/builtInDrivers.ts#L31-L64)
+lists ten entries at this revision, including Pi and an ACP registry driver.
+The [Cursor client](https://github.com/pingdotgg/t3code/blob/e930a81828ef7b1d8236a63229a8b826b20bb3ed/packages/provider-cursor/src/client.ts#L6-L19)
+uses the Grok Build label. [Orca's ACP registry](https://github.com/stablyai/orca/blob/805903bf2e86c610e368ce4be13e86ce10da6c33/src/main/acp/launch/acp-launch-registry.ts#L205-L228)
+also distinguishes launch configurations. These registries count different
+units. Compare behavior using the same operation and failure case.
 
-**Its one structural difference: no provider is a per-turn process.** All five
-hold a long-lived session; the transport differs, the lifetime does not.
-
-| Provider | T3 Code transport | Launcher transport |
+| Workflow | Reference implementation | Launcher behavior |
 | --- | --- | --- |
-| Codex | `codex app-server` JSON-RPC (`packages/effect-codex-app-server`) | same |
-| Claude | `@anthropic-ai/claude-agent-sdk` `query()` with an `AsyncIterable` prompt queue | same protocol, spoken directly — the SDK is a wrapper around these flags |
-| Cursor | **`cursor-agent acp`** — ACP over stdio (`packages/effect-acp`) | same |
-| Grok | **`grok agent stdio`** — ACP over stdio | same |
-| OpenCode | long-lived `opencode serve` + HTTP SDK | the user's shared OpenCode 2 background service, adopted rather than started per workspace |
-
-**All five now hold a long-lived session**, and Claude reaches the same place
-without the SDK: there is no Rust Agent SDK, but the SDK is a wrapper around the
-`claude` CLI's own streaming-input protocol, which Launcher speaks directly. No Node
-sidecar and no npm dependency.
-
-Launcher goes one further than the comparison: Amp and Pi, which T3 Code does not
-support, are long-lived here too. Every provider holds a session.
-
-What the long-lived session buys, and what Launcher pays for not having it:
-
-| Capability | T3 Code | Launcher |
-| --- | --- | --- |
-| Interactive approvals | Every provider: Claude via the SDK's `canUseTool` (including `AskUserQuestion` and `ExitPlanMode`), Cursor/Grok via ACP `session/request_permission`, Codex via `*requestApproval*` | Every provider except Amp and Pi, neither of which exposes a request to answer |
-| Interrupt | `session/cancel`, `query.interrupt()` (plus `stopTask()` for runaway subagents) | Protocol interrupt everywhere except Amp, which has none and is stopped outright |
-| Change model mid-session | `capabilities.sessionModelSwitch: "in-session"` → `session/set_model`, `query.setModel()` | Every transport keeps the session except Amp, whose mode is a launch argument |
-| Mid-turn prompt | Queued into the live agent loop as a **steer**, same turn | Steered into the live turn on every provider (`⌘↩`); plain `Enter` queues a visible, editable follow-up instead |
-| Idle cleanup | `ProviderSessionReaper` stops sessions idle 30 min, swept every 5 min, skipping threads with an active turn | same, on the same thresholds |
-
-The adapter contract includes `startSession`, `sendTurn`, `interruptTurn`,
-`respondToRequest`, `respondToUserInput`, `stopSession`, `listSessions`,
-`hasSession`, `readThread`, `stopAll` and `streamEvents`, plus a declared
-`capabilities` record. Launcher's equivalent surface is split between
-`DriverControl` and the out-of-band `*_session.rs` helpers, which is why
-capabilities like "can this provider fork?" live on `ProviderKind` rather than on
-the driver that would have to implement them.
-
-Launcher and T3 Code both use the Codex app-server protocol, normalize provider
-events for the UI and keep a resume cursor for each session.
+| Claude approval | [T3 Claude adapter](https://github.com/pingdotgg/t3code/blob/e930a81828ef7b1d8236a63229a8b826b20bb3ed/apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts#L4108) | Keep the Rust stream-json transport. Let the user review callbacks after native policy checks. |
+| Kimi busy response | [Orca Kimi dialect](https://github.com/stablyai/orca/blob/805903bf2e86c610e368ce4be13e86ce10da6c33/src/main/acp/acp-dialects/kimi-dialect.ts) | Queue Kimi follow-ups. For steerable ACP agents, associate rejection with the specific prompt. |
+| Pi dialogs | [T3 Pi adapter](https://github.com/pingdotgg/t3code/blob/e930a81828ef7b1d8236a63229a8b826b20bb3ed/packages/provider-pi/src/server/adapter.ts#L2085-L2136) | Reuse approval and question controls. Track the dialog ID through cancellation, expiry and reply. |
+| History size | [Orca context budget](https://github.com/stablyai/orca/blob/805903bf2e86c610e368ce4be13e86ce10da6c33/src/shared/agent-session/requests/agent-session-context-budget.ts) | Cap serialized branch history in bytes and mark omissions. |
 
 ## Adding a provider
 
@@ -981,10 +961,8 @@ events for the UI and keep a resume cursor for each session.
    (an id is often not enough — see Pi's session file and Claude's message uuid).
 3. Pick a transport, and look hard before settling for the one-shot path. Ask
    whether the CLI speaks ACP (`acp` / `agent stdio` — [driver/acp.rs](../crates/launcher-core/src/driver/acp.rs)
-   already covers it), serves an HTTP API, or has a persistent RPC mode; three
-   providers were on `headless.rs` until someone checked. Only when none of those
-   exist should you add a `parse_*` arm and an args builder to `headless.rs`.
-   Route the choice in `driver::start`.
+   already covers it), serves an HTTP API or has a persistent RPC mode.
+   Route the choice in `driver::start_local`.
 4. Map its stream onto `DriverEvent` and its tools onto `ActivityKind`. **Read
    the payloads off a live provider** — every driver here was written from a
    probe transcript or an OpenAPI document, and the two bugs that reached code
@@ -996,12 +974,11 @@ events for the UI and keep a resume cursor for each session.
    turn completions. Claude folds a plain message into the running turn;
    OpenCode joins it to the running execution when the prompt says
    `delivery: "steer"`; Amp queues it unless it carries the CLI's `"steer": true`
-   attribute;
-   ACP agents take a second `session/prompt` whose superseded predecessor must
-   not settle the turn — and only a live probe tells these apart.
+   attribute. For ACP, test both response orders, including a busy rejection,
+   before enabling a second `session/prompt`.
 5. Map the access modes. If the transport can ask the user, route
-   Supervised to a real `Permission` event; if it cannot, pick the safe
-   degradation and say so in a comment at the call site.
+   Supervised to a `Permission` event. Expose only modes the transport can
+   enforce. Reject unsupported settings without silently granting more access.
 6. Add an `#[ignore]`d integration test that drives the real provider through the
    driver, as `acp.rs` and `opencode.rs` do. It is the only check that catches a
    transport wired to nothing.

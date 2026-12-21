@@ -222,6 +222,7 @@ describe("LauncherClient", () => {
       resumeFrom: [],
       supportsResync: true,
       supportsChunks: true,
+      supportsProviderReceipts: true,
     });
     socket.receive({ type: "hello", protocolVersion: PROTOCOL_VERSION, daemonVersion: "test" });
     await connected;

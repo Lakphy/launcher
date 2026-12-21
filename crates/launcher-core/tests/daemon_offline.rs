@@ -122,6 +122,7 @@ impl Wire {
             supports_resync: Some(true),
             expected_instance_id: None,
             supports_chunks: None,
+            supports_provider_receipts: None,
             transfer_only: None,
         })?;
         ensure!(
@@ -316,6 +317,7 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
     };
     let op = Uuid::new_v4();
     let command = Command::Prompt {
+        context: None,
         prompt: PROMPT.to_string(),
         turn_id: Some(turn),
         message_id: Some(mid),
@@ -372,6 +374,7 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
                 sid,
                 rid,
                 Command::Prompt {
+                    context: None,
                     prompt: "different submission".to_string(),
                     turn_id: Some(turn),
                     message_id: Some(mid),
@@ -737,6 +740,7 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
                         sid,
                         rid,
                         Command::Prompt {
+                            context: None,
                             prompt: follow_up.content.clone(),
                             turn_id: Some(Uuid::new_v4()),
                             message_id: Some(follow_up.id)

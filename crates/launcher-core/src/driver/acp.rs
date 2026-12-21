@@ -18,7 +18,7 @@ use agent_client_protocol::v1::schema::{
     SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOptions, SessionId, SessionModeId,
     SessionModeState, SessionNotification, SetSessionConfigOptionRequest, SetSessionModeRequest,
-    StopReason, TextContent,
+    StopReason, TextContent, ToolKind,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
@@ -59,7 +59,7 @@ enum CommandMessage {
         request_id: String,
         answers: Vec<UserInputAnswer>,
     },
-    Options(SessionOptions),
+    Options(SessionOptions, crossbeam_channel::Sender<bool>),
     Shutdown,
 }
 
@@ -149,7 +149,12 @@ impl AcpDriver {
         let resume_session_id = match provider_cursor {
             Some(cursor) if cursor.provider() == provider => {
                 let id = cursor.native_id();
-                (!id.is_empty()).then(|| id.to_owned())
+                if id.trim().is_empty() && fork_context.is_none() {
+                    return Err(anyhow!(
+                        "Cannot restore ACP session without a native session ID"
+                    ));
+                }
+                (!id.trim().is_empty()).then(|| id.to_owned())
             }
             Some(cursor) => {
                 return Err(anyhow!(
@@ -226,7 +231,7 @@ impl AcpDriver {
 
         Ok(Self {
             commands,
-            supports_steer: provider != ProviderKind::Fx,
+            supports_steer: provider.supports_steering(),
             mode,
             computer_use,
         })
@@ -315,49 +320,75 @@ struct PendingAcpUserInput {
 type PendingAcpUserInputs = Arc<Mutex<HashMap<String, PendingAcpUserInput>>>;
 
 #[derive(Default)]
-struct PendingPrompts(Vec<PendingPrompt>);
+struct PendingPrompts {
+    requests: Vec<PendingPrompt>,
+    // A steer may settle either before or after the prompt it joins.
+    primary: Option<agent_client_protocol::Result<PromptResponse>>,
+}
 
 struct PendingPrompt {
     request_id: RequestId,
     extension_id: Option<String>,
     session_id: String,
+    steer: Option<String>,
 }
 
 impl PendingPrompts {
-    fn insert(&mut self, request_id: RequestId, extension_id: Option<String>, session_id: String) {
-        self.0.push(PendingPrompt {
-            request_id,
-            extension_id,
-            session_id,
-        });
-    }
-
     fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.requests.is_empty()
     }
 
-    fn settle_request(&mut self, request_id: &RequestId) -> bool {
-        let Some(index) = self
-            .0
+    fn remove(&mut self, request_id: &RequestId) -> Option<PendingPrompt> {
+        let index = self
+            .requests
             .iter()
-            .position(|prompt| &prompt.request_id == request_id)
-        else {
-            return false;
-        };
-        self.0.remove(index);
-        self.0.is_empty()
+            .position(|prompt| &prompt.request_id == request_id)?;
+        Some(self.requests.remove(index))
     }
 
-    fn settle_extension(&mut self, session_id: &str, extension_id: Option<&str>) -> bool {
-        let Some(index) = self.0.iter().position(|prompt| {
-            prompt.session_id == session_id
-                && extension_id
-                    .is_none_or(|extension_id| prompt.extension_id.as_deref() == Some(extension_id))
-        }) else {
-            return false;
-        };
-        self.0.remove(index);
-        self.0.is_empty()
+    fn settle(
+        &mut self,
+        request_id: &RequestId,
+        result: agent_client_protocol::Result<PromptResponse>,
+        events: &impl DriverEventSink,
+    ) -> Option<agent_client_protocol::Result<PromptResponse>> {
+        let prompt = self.remove(request_id)?;
+        if let Some(message) = prompt.steer {
+            // An RPC id only confirms local registration. Only definite
+            // refusals may be queued again without duplicating user input.
+            let event = match result {
+                Ok(response) if response.stop_reason == StopReason::Cancelled => {
+                    DriverEvent::SteerUnconfirmed {
+                        message,
+                        reason: "ACP prompt was cancelled".into(),
+                    }
+                }
+                Ok(_) => DriverEvent::SteerAccepted { message },
+                Err(error)
+                    if matches!(error.code.value(), -32600 | -32601 | -32602)
+                        || error.message.eq_ignore_ascii_case("busy")
+                        || error.data.as_ref().and_then(|data| field(data, "code"))
+                            == Some("turn.agent_busy") =>
+                {
+                    DriverEvent::SteerRejected {
+                        message,
+                        reason: error.to_string(),
+                    }
+                }
+                Err(error) => DriverEvent::SteerUnconfirmed {
+                    message,
+                    reason: error.to_string(),
+                },
+            };
+            let _ = events.send(event);
+        } else {
+            self.primary = Some(result);
+        }
+        if self.is_empty() {
+            self.primary.take()
+        } else {
+            None
+        }
     }
 }
 
@@ -389,14 +420,6 @@ async fn run_sdk_connection(
     let pending_user_inputs: PendingAcpUserInputs = Arc::new(Mutex::new(HashMap::new()));
     let prompt_requests = Arc::new(Mutex::new(PendingPrompts::default()));
     let title_refresh = super::title_refresh::NativeTitleRefresh::default();
-    // Antigravity enforces `default`, `accept-edits`, and `auto` natively and
-    // only asks for permission when that mode requires human review; only Full
-    // access bypasses prompts outright.
-    let auto_approve = if provider == ProviderKind::Antigravity {
-        mode == RuntimeMode::FullAccess
-    } else {
-        mode != RuntimeMode::Ask
-    };
 
     Client
         .v1()
@@ -418,7 +441,7 @@ async fn run_sdk_connection(
                             suppress_session_updates.load(Ordering::Acquire),
                             &events,
                         )?;
-                    } else if notification.method() == "_x.ai/session/prompt_complete" {
+                    } else if provider == ProviderKind::Grok && notification.method() == "_x.ai/session/prompt_complete" {
                         if let Some(session_id) = finish_xai_prompt_complete(
                             notification.params(),
                             &prompt_requests,
@@ -458,7 +481,8 @@ async fn run_sdk_connection(
                     handle_permission_request(
                         request,
                         responder,
-                        auto_approve,
+                        provider,
+                        mode,
                         &pending_permissions,
                         &events,
                     )
@@ -496,10 +520,7 @@ async fn run_sdk_connection(
                     // An explicit owner, including an outer xAI wrapper, must
                     // belong to this live driver.
                     if suppress_session_updates.load(Ordering::Acquire)
-                        || [request.params(), &params].into_iter().any(|p| {
-                            field(p, "sessionId")
-                                .is_some_and(|id| !stream_state.lock().accepts_interaction(id))
-                        })
+                        || !stream_state.lock().accepts_question(request.params(), &params)
                     {
                         responder.respond(cancelled_user_input_response(kind))?;
                         return Ok(Handled::Yes);
@@ -560,23 +581,22 @@ async fn run_sdk_connection(
             if provider == ProviderKind::Grok {
                 probe_grok_child_cancel(&connection, stream_state.clone());
             }
-            if let Some(mode_id) = desired_access_mode(provider, modes.as_ref(), mode) {
-                // Mode selection is opportunistic: an agent can advertise a
-                // mode but reject a later transition without invalidating the
-                // session itself.
-                let _ = connection
+            let target = desired_access_mode(provider, modes.as_ref(), mode);
+            let effective = effective_access_mode(provider, modes.as_ref(), target.as_ref(), mode)?;
+            if let Some(mode_id) = target {
+                connection
                     .send_request(SetSessionModeRequest::new(session_id.clone(), mode_id))
                     .block_task()
-                    .await;
+                    .await
+                    .map_err(|error| {
+                        agent_client_protocol::Error::new(
+                            error.code,
+                            format!("ACP session/set_mode failed: {error}"),
+                        )
+                    })?;
             }
             let native_session_id = session_id.to_string();
-            let _ = events.send(DriverEvent::Connected {
-                provider_cursor: Some(ProviderResumeCursor::from_session_id(
-                    provider,
-                    native_session_id.clone(),
-                )),
-            });
-
+            let mut config_options = config_options.unwrap_or_default();
             let mut current_model = model;
             let mut current_effort = reasoning_effort;
             let mut current_tier = service_tier;
@@ -585,14 +605,36 @@ async fn run_sdk_connection(
                 &connection,
                 provider,
                 &session_id,
-                config_options.as_deref(),
+                &mut config_options,
                 current_model.as_deref(),
                 current_effort.as_deref(),
                 current_tier.as_deref(),
                 current_window.as_deref(),
-                &events,
+                false,
             )
-            .await;
+            .await
+            .map_err(|error| {
+                agent_client_protocol::Error::new(
+                    error.code,
+                    tr!("errors.select_model", error = error),
+                )
+            })?;
+            // Connected replaces a pending branch seed in durable storage.
+            // Keep it intact when a rejected initial model prevents prompting.
+            let _ = events.send(DriverEvent::Connected {
+                provider_cursor: Some(ProviderResumeCursor::from_session_id(
+                    provider,
+                    native_session_id.clone(),
+                )),
+            });
+
+            if effective != mode {
+                let _ = events.send(DriverEvent::AccessModeAdjusted {
+                    requested: mode,
+                    effective,
+                });
+            }
+            let mut settings_known = true;
             let mut fork_context = fork_context;
 
             while let Ok(command) = commands.recv().await {
@@ -621,6 +663,7 @@ async fn run_sdk_connection(
                             &connection,
                             &session_id,
                             text,
+                            false,
                             &prompt_requests,
                             &events,
                             provider,
@@ -637,6 +680,15 @@ async fn run_sdk_connection(
                         }
                     }
                     CommandMessage::Steer(text) => {
+                        // Older clients can dispatch a steer directly, even
+                        // when the current catalog says to queue it.
+                        if !provider.supports_steering() {
+                            let _ = events.send(DriverEvent::SteerRejected {
+                                message: text,
+                                reason: format!("{} does not support steering.", provider.display_name()),
+                            });
+                            continue;
+                        }
                         if prompt_requests.lock().is_empty() {
                             let _ = events.send(DriverEvent::SteerRejected {
                                 message: text,
@@ -647,10 +699,11 @@ async fn run_sdk_connection(
                             });
                             continue;
                         }
-                        match send_prompt(
+                        if let Err(error) = send_prompt(
                             &connection,
                             &session_id,
                             text.clone(),
+                            true,
                             &prompt_requests,
                             &events,
                             provider,
@@ -659,15 +712,10 @@ async fn run_sdk_connection(
                             title_refresh.clone(),
                             stream_state.clone(),
                         ) {
-                            Ok(()) => {
-                                let _ = events.send(DriverEvent::SteerAccepted { message: text });
-                            }
-                            Err(error) => {
-                                let _ = events.send(DriverEvent::SteerRejected {
-                                    message: text,
-                                    reason: error.to_string(),
-                                });
-                            }
+                            let _ = events.send(DriverEvent::SteerUnconfirmed {
+                                message: text,
+                                reason: error.to_string(),
+                            });
                         }
                     }
                     CommandMessage::StopChild { key, control_id } => {
@@ -711,28 +759,52 @@ async fn run_sdk_connection(
                             let _ = pending.responder.respond(response);
                         }
                     }
-                    CommandMessage::Options(options) => {
-                        if options.model != current_model
-                            || options.reasoning_effort != current_effort
-                            || options.service_tier != current_tier
-                            || options.context_window != current_window
-                        {
+                    CommandMessage::Options(options, ack) => {
+                        let unchanged = settings_known && options.model == current_model
+                            && options.reasoning_effort == current_effort
+                            && options.service_tier == current_tier
+                            && options.context_window == current_window;
+                        let applied = unchanged
+                            || (options.model.is_some()
+                                // An omitted value on the same model does not reset a
+                                // previous explicit setting on the live ACP session.
+                                && (options.model != current_model
+                                    || ((options.reasoning_effort.is_some() || current_effort.is_none())
+                                        && (options.service_tier.is_some() || current_tier.is_none())
+                                        && (options.context_window.is_some() || current_window.is_none())))
+                                && (provider == ProviderKind::Cursor
+                                    || (options.service_tier == current_tier
+                                        && options.context_window == current_window))
+                                && (provider != ProviderKind::Fx
+                                    || options.reasoning_effort == current_effort)
+                                && apply_model(
+                                    &connection,
+                                    provider,
+                                    &session_id,
+                                    &mut config_options,
+                                    options.model.as_deref(),
+                                    options.reasoning_effort.as_deref(),
+                                    options.service_tier.as_deref(),
+                                    options.context_window.as_deref(),
+                                    true,
+                                )
+                                .await
+                                .is_ok());
+                        // A multi-step request can fail after changing the base model.
+                        // Do not acknowledge a subsequent rollback from cached values.
+                        settings_known = applied;
+                        if applied {
                             current_model = options.model;
                             current_effort = options.reasoning_effort;
                             current_tier = options.service_tier;
                             current_window = options.context_window;
-                            apply_model(
-                                &connection,
-                                provider,
-                                &session_id,
-                                config_options.as_deref(),
-                                current_model.as_deref(),
-                                current_effort.as_deref(),
-                                current_tier.as_deref(),
-                                current_window.as_deref(),
-                                &events,
-                            )
-                            .await;
+                        }
+                        let _ = ack.send(applied);
+                        if applied && effective != mode {
+                            let _ = events.send(DriverEvent::AccessModeAdjusted {
+                                requested: mode,
+                                effective,
+                            });
                         }
                     }
                     CommandMessage::Shutdown => break,
@@ -775,21 +847,30 @@ async fn establish_session(
     Option<Vec<SessionConfigOption>>,
 )> {
     if let Some(existing) = resume_session_id {
+        let mut failure = agent_client_protocol::Error::new(
+            -32601,
+            "Agent supports neither session/resume nor session/load",
+        );
         if initialize
             .agent_capabilities
             .session_capabilities
             .resume
             .is_some()
-            && let Ok(response) = connection
+        {
+            match connection
                 .send_request(ResumeSessionRequest::new(existing.to_owned(), cwd))
                 .block_task()
                 .await
-        {
-            return Ok((
-                SessionId::new(existing.to_owned()),
-                response.modes,
-                response.config_options,
-            ));
+            {
+                Ok(response) => {
+                    return Ok((
+                        SessionId::new(existing.to_owned()),
+                        response.modes,
+                        response.config_options,
+                    ));
+                }
+                Err(error) => failure = error,
+            }
         }
 
         // A failed resume must not grant control of any reported children.
@@ -801,15 +882,22 @@ async fn establish_session(
                 .block_task()
                 .await;
             suppress_session_updates.store(false, Ordering::Release);
-            if let Ok(response) = response {
-                return Ok((
-                    SessionId::new(existing.to_owned()),
-                    response.modes,
-                    response.config_options,
-                ));
+            match response {
+                Ok(response) => {
+                    return Ok((
+                        SessionId::new(existing.to_owned()),
+                        response.modes,
+                        response.config_options,
+                    ));
+                }
+                Err(error) => failure = error,
             }
         }
-        *stream_state.lock() = AcpStreamState::default();
+        // Never replace an existing cursor with an unrelated, empty session.
+        return Err(agent_client_protocol::Error::new(
+            failure.code,
+            format!("Cannot restore ACP session: {failure}"),
+        ));
     }
 
     let response = connection
@@ -817,6 +905,42 @@ async fn establish_session(
         .block_task()
         .await?;
     Ok((response.session_id, response.modes, response.config_options))
+}
+
+// Some ACP peers advertise modes but cannot provide the requested policy.
+// Validate the selected (or already active) native mode before connecting.
+fn effective_access_mode(
+    provider: ProviderKind,
+    modes: Option<&SessionModeState>,
+    target: Option<&SessionModeId>,
+    requested: RuntimeMode,
+) -> agent_client_protocol::Result<RuntimeMode> {
+    let Some(modes) = modes else {
+        return Ok(requested);
+    };
+    let selected = target
+        .unwrap_or(&modes.current_mode_id)
+        .to_string()
+        .to_ascii_lowercase();
+    let expected = match (provider, requested) {
+        (ProviderKind::Fx, RuntimeMode::Ask | RuntimeMode::AutoAcceptEdits) => "ask",
+        (ProviderKind::Fx, _) => "code",
+        (ProviderKind::Antigravity, RuntimeMode::Ask) => "default",
+        (ProviderKind::Antigravity, RuntimeMode::AutoAcceptEdits) => "accept-edits",
+        (ProviderKind::Antigravity, RuntimeMode::Auto) if selected == "accept-edits" => {
+            return Ok(RuntimeMode::AutoAcceptEdits);
+        }
+        (ProviderKind::Antigravity, RuntimeMode::Auto) => "auto",
+        // Antigravity full access is established by the launch flag.
+        _ => return Ok(requested),
+    };
+    if selected != expected {
+        return Err(agent_client_protocol::Error::new(
+            -32602,
+            format!("ACP mode {expected} unavailable; session is in {selected}"),
+        ));
+    }
+    Ok(requested)
 }
 
 fn desired_access_mode(
@@ -852,7 +976,7 @@ fn desired_access_mode(
             .id
             .clone()
     } else if provider == ProviderKind::Fx {
-        let desired = if mode == RuntimeMode::Ask {
+        let desired = if matches!(mode, RuntimeMode::Ask | RuntimeMode::AutoAcceptEdits) {
             "ask"
         } else {
             "code"
@@ -1108,14 +1232,51 @@ fn session_config_current_value(option: &SessionConfigOption) -> Option<&str> {
     Some(select.current_value.0.as_ref())
 }
 
+// ACP returns the complete refreshed configuration after every setter.
+// On a live change, an RPC success with the old value is not confirmation.
+async fn apply_config(
+    connection: &ConnectionTo<Agent>,
+    request: SetSessionConfigOptionRequest,
+    options: &mut Vec<SessionConfigOption>,
+    hot: bool,
+) -> agent_client_protocol::Result<()> {
+    let id = request.config_id.clone();
+    let value = request.value.clone();
+    *options = connection
+        .send_request(request)
+        .block_task()
+        .await?
+        .config_options;
+    if hot
+        && !options.iter().any(|option| {
+            option.id == id
+                && match &option.kind {
+                    SessionConfigKind::Boolean(flag) => value.as_bool() == Some(flag.current_value),
+                    SessionConfigKind::Select(select) => {
+                        value.as_value_id() == Some(&select.current_value)
+                    }
+                    _ => false,
+                }
+        })
+    {
+        return Err(agent_client_protocol::Error::new(
+            -32602,
+            format!("ACP did not confirm configuration {id}"),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn apply_cursor_variant_configs(
     connection: &ConnectionTo<Agent>,
     session_id: &SessionId,
-    mut options: Vec<SessionConfigOption>,
+    options: &mut Vec<SessionConfigOption>,
     selection: &CursorModelSelection,
     reasoning_effort: Option<&str>,
     service_tier: Option<&str>,
     context_window: Option<&str>,
+    hot: bool,
 ) -> agent_client_protocol::Result<()> {
     // Thinking can reveal a thought-level option, so apply it first and use
     // each response's refreshed option set for the next selection.
@@ -1124,7 +1285,7 @@ async fn apply_cursor_variant_configs(
             "thinking" => options
                 .iter()
                 .find(|option| is_cursor_thinking_option(option)),
-            "effort" => find_cursor_effort_option(&options),
+            "effort" => find_cursor_effort_option(options),
             "context" => options
                 .iter()
                 .find(|option| is_cursor_context_option(option)),
@@ -1180,15 +1341,50 @@ async fn apply_cursor_variant_configs(
             }
             _ => continue,
         };
-        options = connection
-            .send_request(SetSessionConfigOptionRequest::new(
-                session_id.clone(),
-                option.id,
-                value,
-            ))
-            .block_task()
-            .await?
-            .config_options;
+        apply_config(
+            connection,
+            SetSessionConfigOptionRequest::new(session_id.clone(), option.id, value),
+            options,
+            hot,
+        )
+        .await?;
+    }
+    if hot {
+        let unsupported = |setting| {
+            agent_client_protocol::Error::new(-32602, format!("Cursor did not confirm {setting}"))
+        };
+        if let Some(requested) = reasoning_effort {
+            let requested = normalize_cursor_reasoning_effort(requested);
+            let effort = find_cursor_effort_option(options)
+                .and_then(session_config_current_value)
+                .map(normalize_cursor_reasoning_effort);
+            let disabled = options
+                .iter()
+                .any(|o| is_cursor_thinking_option(o) && cursor_flag_matches(o, false));
+            if (requested == "none" && !disabled && effort.as_ref() != Some(&requested))
+                || (requested != "none" && (disabled || effort.as_ref() != Some(&requested)))
+            {
+                return Err(unsupported("reasoning effort"));
+            }
+        }
+        if let Some(tier) = service_tier
+            && (!matches!(tier, "default" | "fast")
+                || !options
+                    .iter()
+                    .any(|o| is_cursor_fast_option(o) && cursor_flag_matches(o, tier == "fast")))
+        {
+            return Err(unsupported("service tier"));
+        }
+        if context_window.is_some()
+            && !options.iter().any(|o| {
+                is_cursor_context_option(o)
+                    && cursor_desired_context_value(o, context_window).is_some_and(|value| {
+                        session_config_current_value(o) == Some(value.as_str())
+                    })
+            })
+        {
+            return Err(unsupported("context window"));
+        }
     }
     Ok(())
 }
@@ -1293,196 +1489,157 @@ async fn apply_model(
     connection: &ConnectionTo<Agent>,
     provider: ProviderKind,
     session_id: &SessionId,
-    config_options: Option<&[SessionConfigOption]>,
+    config_options: &mut Vec<SessionConfigOption>,
     model: Option<&str>,
     reasoning_effort: Option<&str>,
     service_tier: Option<&str>,
     context_window: Option<&str>,
-    events: &DriverEventSender,
-) {
+    hot: bool,
+) -> agent_client_protocol::Result<()> {
     let Some(model) = model else {
-        return;
+        return Ok(());
     };
-    let cursor_model_option = (provider == ProviderKind::Cursor)
-        .then_some(config_options)
-        .flatten()
-        .and_then(|options| find_config_option(options, SessionConfigOptionCategory::Model));
-    if let Some(option) = cursor_model_option
+    let model_option = find_config_option(config_options, SessionConfigOptionCategory::Model);
+    if provider == ProviderKind::Cursor
+        && let Some(option) = model_option
         && let Some(selection) = cursor_model_selection(option, model)
     {
-        match connection
-            .send_request(SetSessionConfigOptionRequest::new(
+        apply_config(
+            connection,
+            SetSessionConfigOptionRequest::new(
                 session_id.clone(),
                 option.id.clone(),
                 selection.value.as_str(),
-            ))
-            .block_task()
-            .await
-        {
-            Ok(response) => {
-                if let Err(error) = apply_cursor_variant_configs(
-                    connection,
-                    session_id,
-                    response.config_options,
-                    &selection,
-                    reasoning_effort,
-                    service_tier,
-                    context_window,
-                )
-                .await
-                {
-                    let _ = events.send(DriverEvent::Error(tr!(
-                        "errors.select_model",
-                        error = error
-                    )));
-                }
-            }
-            Err(error) => {
-                let _ = events.send(DriverEvent::Error(tr!(
-                    "errors.select_model",
-                    error = error
-                )));
-            }
-        }
-        return;
+            ),
+            config_options,
+            hot,
+        )
+        .await?;
+        return apply_cursor_variant_configs(
+            connection,
+            session_id,
+            config_options,
+            &selection,
+            reasoning_effort,
+            service_tier,
+            context_window,
+            hot,
+        )
+        .await;
     }
 
     if provider == ProviderKind::Antigravity
-        && let Some(option) = config_options
-            .and_then(|options| find_config_option(options, SessionConfigOptionCategory::Model))
+        && let Some(option) = model_option
         && let Some((base_model, suffix_effort)) = antigravity_model_and_effort(option, model)
     {
-        match connection
-            .send_request(SetSessionConfigOptionRequest::new(
-                session_id.clone(),
-                option.id.clone(),
-                base_model,
-            ))
-            .block_task()
-            .await
-        {
-            Ok(response) => {
-                if let Some(effort) = reasoning_effort
-                    .filter(|effort| !effort.is_empty())
-                    .or(suffix_effort)
-                    && let Some(thought_option) =
-                        find_antigravity_thought_option(&response.config_options)
-                    && let Some(matched_effort) = session_config_select_values(thought_option)
-                        .into_iter()
-                        .find(|value| value.eq_ignore_ascii_case(effort))
-                    && session_config_current_value(thought_option) != Some(matched_effort)
-                {
-                    let _ = connection
-                        .send_request(SetSessionConfigOptionRequest::new(
+        apply_config(
+            connection,
+            SetSessionConfigOptionRequest::new(session_id.clone(), option.id.clone(), base_model),
+            config_options,
+            hot,
+        )
+        .await?;
+        if let Some(effort) = reasoning_effort.filter(|s| !s.is_empty()).or(suffix_effort) {
+            if let Some(thought_option) = find_antigravity_thought_option(config_options)
+                && let Some(value) = session_config_select_values(thought_option)
+                    .into_iter()
+                    .find(|value| value.eq_ignore_ascii_case(effort))
+            {
+                if session_config_current_value(thought_option) != Some(value) {
+                    apply_config(
+                        connection,
+                        SetSessionConfigOptionRequest::new(
                             session_id.clone(),
                             thought_option.id.clone(),
-                            matched_effort,
-                        ))
-                        .block_task()
-                        .await;
+                            value,
+                        ),
+                        config_options,
+                        hot,
+                    )
+                    .await?;
                 }
-            }
-            Err(error) => {
-                let _ = events.send(DriverEvent::Error(tr!(
-                    "errors.select_model",
-                    error = error
-                )));
+            } else if hot {
+                return Err(agent_client_protocol::Error::new(
+                    -32602,
+                    "Unsupported thought level",
+                ));
             }
         }
-        return;
+        return Ok(());
     }
 
     if provider == ProviderKind::Fx {
-        let mut options = config_options.unwrap_or_default().to_vec();
-        if let Some((provider_option, value)) = fx_model_provider_switch(&options, model) {
-            let config_id = provider_option.id.clone();
-            match connection
-                .send_request(SetSessionConfigOptionRequest::new(
+        if let Some((provider_option, value)) = fx_model_provider_switch(config_options, model) {
+            apply_config(
+                connection,
+                SetSessionConfigOptionRequest::new(
                     session_id.clone(),
-                    config_id,
+                    provider_option.id.clone(),
                     value,
-                ))
-                .block_task()
-                .await
-            {
-                Ok(response) => options = response.config_options,
-                Err(error) => {
-                    let _ = events.send(DriverEvent::Error(tr!(
-                        "errors.select_model",
-                        error = error
-                    )));
-                    return;
-                }
-            }
+                ),
+                config_options,
+                hot,
+            )
+            .await?;
         }
-        let Some(option) = fx_model_option(&options) else {
-            let _ = events.send(DriverEvent::Error(tr!(
-                "errors.select_model",
-                error = "Fx did not advertise its model configuration"
-            )));
-            return;
-        };
+        let option = fx_model_option(config_options).ok_or_else(|| {
+            agent_client_protocol::Error::new(
+                -32602,
+                "Fx did not advertise its model configuration",
+            )
+        })?;
         if !session_config_select_values(option).contains(&model) {
-            let _ = events.send(DriverEvent::Error(tr!(
-                "errors.select_model",
-                error = format!("Fx did not advertise model {model}")
-            )));
-            return;
+            return Err(agent_client_protocol::Error::new(
+                -32602,
+                format!("Fx did not advertise model {model}"),
+            ));
         }
-        if let Err(error) = connection
-            .send_request(SetSessionConfigOptionRequest::new(
-                session_id.clone(),
-                option.id.clone(),
-                model,
-            ))
-            .block_task()
-            .await
-        {
-            let _ = events.send(DriverEvent::Error(tr!(
-                "errors.select_model",
-                error = error
-            )));
-        }
-        return;
+        apply_config(
+            connection,
+            SetSessionConfigOptionRequest::new(session_id.clone(), option.id.clone(), model),
+            config_options,
+            hot,
+        )
+        .await?;
+        return Ok(());
     }
 
-    // Grok, Kimi, and Cursor agents that do not advertise a model config
-    // option retain the legacy request unchanged. Fx intentionally
-    // stays on session/set_config_option, its documented model API.
-    let request = match UntypedMessage::new(
+    if hot
+        && provider == ProviderKind::Cursor
+        && (service_tier.is_some() || context_window.is_some())
+    {
+        return Err(agent_client_protocol::Error::new(
+            -32602,
+            "Cursor did not advertise model options",
+        ));
+    }
+    // Grok, Kimi, and agents without model config retain the legacy request.
+    let request = UntypedMessage::new(
         "session/set_model",
         set_model_params(session_id, model, reasoning_effort, provider),
-    ) {
-        Ok(request) => request,
-        Err(error) => {
-            let _ = events.send(DriverEvent::Error(tr!(
-                "errors.select_model",
-                error = error
-            )));
-            return;
-        }
-    };
-    if let Err(error) = connection.send_request(request).block_task().await {
-        let _ = events.send(DriverEvent::Error(tr!(
-            "errors.select_model",
-            error = error
-        )));
-        return;
-    }
+    )?;
+    connection.send_request(request).block_task().await?;
     if provider != ProviderKind::Grok
         && let Some(effort) = reasoning_effort
     {
-        // Reasoning effort is an optional config extension and is deliberately
-        // non-fatal when an agent does not expose it.
-        let _ = connection
-            .send_request(SetSessionConfigOptionRequest::new(
+        // Legacy agents without an effort extension can still launch. They
+        // must not acknowledge a live change they could not apply.
+        let result = apply_config(
+            connection,
+            SetSessionConfigOptionRequest::new(
                 session_id.clone(),
                 reasoning_effort_config_id(provider),
                 effort,
-            ))
-            .block_task()
-            .await;
+            ),
+            config_options,
+            hot,
+        )
+        .await;
+        if hot {
+            result?;
+        }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1490,6 +1647,7 @@ fn send_prompt(
     connection: &ConnectionTo<Agent>,
     session_id: &SessionId,
     text: String,
+    steering: bool,
     prompt_requests: &PendingPromptRequests,
     events: &DriverEventSender,
     provider: ProviderKind,
@@ -1498,13 +1656,16 @@ fn send_prompt(
     title_refresh: super::title_refresh::NativeTitleRefresh,
     stream_state: Arc<Mutex<AcpStreamState>>,
 ) -> agent_client_protocol::Result<()> {
-    stream_state.lock().produced_content = false;
+    if !steering {
+        stream_state.lock().produced_content = false;
+    }
     // Read before the turn runs, so the failure lookup cannot mistake an
     // earlier turn's record for this one's.
     let wire_offset = (provider == ProviderKind::Kimi)
         .then(|| crate::kimi_session::wire_offset(native_session_id));
     let extension_id =
         (provider == ProviderKind::Grok).then(|| format!("launcher-{}", uuid::Uuid::new_v4()));
+    let steer = steering.then(|| text.clone());
     let mut request = PromptRequest::new(
         session_id.clone(),
         vec![ContentBlock::Text(TextContent::new(text))],
@@ -1517,17 +1678,22 @@ fn send_prompt(
     }
     let sent = connection.send_request(request);
     let request_id = sent.id().clone();
-    prompt_requests.lock().insert(
-        request_id.clone(),
+    prompt_requests.lock().requests.push(PendingPrompt {
+        request_id: request_id.clone(),
         extension_id,
-        native_session_id.to_owned(),
-    );
+        session_id: native_session_id.to_owned(),
+        steer,
+    });
     let callback_request_id = request_id.clone();
     let callback_requests = prompt_requests.clone();
     let callback_events = events.clone();
     let native_session_id = native_session_id.to_owned();
     let registered = sent.on_receiving_result(async move |result| {
-        if settle_prompt_request(&callback_requests, &callback_request_id) {
+        let result =
+            callback_requests
+                .lock()
+                .settle(&callback_request_id, result, &callback_events);
+        if let Some(result) = result {
             // Only an empty turn pays for this lookup, so a healthy turn never
             // waits on Kimi's records.
             let native_failure = wire_offset
@@ -1546,13 +1712,9 @@ fn send_prompt(
         Ok(())
     });
     if registered.is_err() {
-        prompt_requests.lock().settle_request(&request_id);
+        prompt_requests.lock().remove(&request_id);
     }
     registered
-}
-
-fn settle_prompt_request(prompt_requests: &Mutex<PendingPrompts>, request_id: &RequestId) -> bool {
-    prompt_requests.lock().settle_request(request_id)
 }
 
 fn finish_xai_prompt_complete(
@@ -1560,17 +1722,29 @@ fn finish_xai_prompt_complete(
     prompt_requests: &Mutex<PendingPrompts>,
     events: &DriverEventSender,
 ) -> Option<String> {
-    let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
-        return None;
-    };
-    let prompt_id = params.get("promptId").and_then(Value::as_str);
-    if !prompt_requests
-        .lock()
-        .settle_extension(session_id, prompt_id)
+    let session_id = params.get("sessionId").and_then(Value::as_str)?;
+    let prompt_id = params
+        .get("promptId")
+        .or_else(|| params.get("requestId"))
+        .and_then(Value::as_str);
+    let mut pending = prompt_requests.lock();
+    // An unlabelled extension can be a late echo of the primary RPC even
+    // when the steer is now the only request in flight.
+    if prompt_id.is_none()
+        && !matches!(pending.requests.as_slice(), [prompt] if prompt.steer.is_none())
     {
         return None;
     }
-
+    let request_id = pending
+        .requests
+        .iter()
+        .find(|prompt| {
+            prompt.session_id == session_id
+                && prompt.extension_id.is_some()
+                && prompt_id.is_none_or(|id| prompt.extension_id.as_deref() == Some(id))
+        })?
+        .request_id
+        .clone();
     let stop_reason = match params.get("stopReason").and_then(Value::as_str) {
         Some("cancelled") => StopReason::Cancelled,
         Some("max_tokens") => StopReason::MaxTokens,
@@ -1578,7 +1752,9 @@ fn finish_xai_prompt_complete(
         Some("refusal") => StopReason::Refusal,
         _ => StopReason::EndTurn,
     };
-    finish_prompt(Ok(PromptResponse::new(stop_reason)), None, events).then(|| session_id.to_owned())
+    let primary = pending.settle(&request_id, Ok(PromptResponse::new(stop_reason)), events)?;
+    drop(pending);
+    finish_prompt(primary, None, events).then(|| session_id.to_owned())
 }
 
 fn start_grok_title_refresh(
@@ -1917,13 +2093,47 @@ fn xai_user_input_response(params: &Value, submitted: &[UserInputAnswer]) -> Val
     response
 }
 
+// Antigravity already reviews edit and auto modes. A request that still
+// reaches us needs the user. A local decision must never persist a grant.
+fn automatic_permission(
+    request: &RequestPermissionRequest,
+    provider: ProviderKind,
+    mode: RuntimeMode,
+) -> Option<RequestPermissionOutcome> {
+    let allow = mode == RuntimeMode::FullAccess
+        || (mode == RuntimeMode::AutoAcceptEdits
+            && provider != ProviderKind::Antigravity
+            && request.tool_call.fields.kind == Some(ToolKind::Edit));
+    if !allow {
+        return None;
+    }
+    request
+        .options
+        .iter()
+        .find(|option| option.kind == PermissionOptionKind::AllowOnce)
+        .map(|option| {
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                option.option_id.clone(),
+            ))
+        })
+}
+
 fn handle_permission_request(
     request: RequestPermissionRequest,
     responder: PermissionResponder,
-    auto_approve: bool,
+    provider: ProviderKind,
+    mode: RuntimeMode,
     pending: &PendingPermissions,
     events: &impl DriverEventSink,
 ) -> agent_client_protocol::Result<()> {
+    if let Some(outcome) = automatic_permission(&request, provider, mode) {
+        return responder.respond(RequestPermissionResponse::new(outcome));
+    }
+    if request.options.is_empty() {
+        return responder.respond(RequestPermissionResponse::new(
+            RequestPermissionOutcome::Cancelled,
+        ));
+    }
     let request_id = responder.id().to_string();
     let params = serde_json::to_value(&request)?;
     let options = request
@@ -1938,29 +2148,6 @@ fn handle_permission_request(
             ),
         })
         .collect::<Vec<_>>();
-
-    if auto_approve {
-        let choice = request
-            .options
-            .iter()
-            .find(|option| option.kind == PermissionOptionKind::AllowAlways)
-            .or_else(|| {
-                request
-                    .options
-                    .iter()
-                    .find(|option| option.kind == PermissionOptionKind::AllowOnce)
-            });
-        return match choice {
-            Some(choice) => responder.respond(RequestPermissionResponse::new(
-                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                    choice.option_id.clone(),
-                )),
-            )),
-            None => responder.respond(RequestPermissionResponse::new(
-                RequestPermissionOutcome::Cancelled,
-            )),
-        };
-    }
 
     let title = params
         .pointer("/toolCall/title")
@@ -2041,6 +2228,18 @@ fn child_status(status: &str) -> Option<BackgroundWorkStatus> {
 }
 
 impl AcpStreamState {
+    fn accepts_question(&self, outer: &Value, inner: &Value) -> bool {
+        let Some(root) = self.root_id.as_deref() else {
+            return false;
+        };
+        [outer, inner]
+            .iter()
+            .all(|params| match params.get("sessionId") {
+                None => self.accepts_interaction(root),
+                Some(id) => id.as_str().is_some_and(|id| self.accepts_interaction(id)),
+            })
+    }
+
     fn accepts_interaction(&self, session: &str) -> bool {
         self.resume_updates.is_none()
             && self.root_id.as_deref().is_some_and(|root| {
@@ -2079,12 +2278,9 @@ impl AcpStreamState {
             }
             return Ok(());
         }
-        if let Some(early) = &mut self.resume_updates
-            && (field(&params, "sessionId") != self.root_id.as_deref()
-                || kind.is_some_and(|k| k.starts_with("subagent_")))
-        {
-            // session/resume has no replay. Live children can precede its
-            // response; keep their order until the parent is confirmed.
+        if let Some(early) = &mut self.resume_updates {
+            // A failed resume can emit root text as well as child traffic.
+            // Publish neither until the session has been confirmed.
             early.push(params);
             return Ok(());
         }
@@ -2937,9 +3133,13 @@ impl DriverControl for AcpDriver {
         if options.mode != self.mode {
             return false;
         }
+        let (ack, result) = crossbeam_channel::bounded(1);
         self.commands
-            .try_send(CommandMessage::Options(options))
+            .try_send(CommandMessage::Options(options, ack))
             .is_ok()
+            && result
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or(false)
     }
 }
 
@@ -2953,6 +3153,263 @@ impl Drop for AcpDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_time_edit_grants_are_automatic_outside_full_access() {
+        for kind in ["edit", "execute", "fetch", "other", "delete", "move"] {
+            let mut request: RequestPermissionRequest = serde_json::from_value(json!({
+                "sessionId":"saved", "toolCall":{"toolCallId":"x","title":"edit","kind":kind},
+                "options":[
+                    {"optionId":"always","name":"Always","kind":"allow_always"},
+                    {"optionId":"deny","name":"Deny","kind":"reject_once"},
+                    {"optionId":"once","name":"Once","kind":"allow_once"},
+                ],
+            }))
+            .unwrap();
+            for provider in [
+                ProviderKind::Fx,
+                ProviderKind::Cursor,
+                ProviderKind::Kimi,
+                ProviderKind::Grok,
+                ProviderKind::Antigravity,
+            ] {
+                for mode in [
+                    RuntimeMode::Ask,
+                    RuntimeMode::Auto,
+                    RuntimeMode::AutoAcceptEdits,
+                    RuntimeMode::FullAccess,
+                ] {
+                    let automatic = mode == RuntimeMode::FullAccess
+                        || (mode == RuntimeMode::AutoAcceptEdits
+                            && kind == "edit"
+                            && provider != ProviderKind::Antigravity);
+                    let outcome = automatic_permission(&request, provider, mode);
+                    assert_eq!(outcome.is_some(), automatic);
+                    if let Some(outcome) = outcome {
+                        assert_eq!(serde_json::to_value(outcome).unwrap()["optionId"], "once");
+                    }
+                }
+            }
+            request.options.pop();
+            // Persistent grant plus deny, then just deny, then no choices.
+            for _ in 0..3 {
+                assert!(
+                    automatic_permission(&request, ProviderKind::Cursor, RuntimeMode::FullAccess)
+                        .is_none()
+                );
+                if !request.options.is_empty() {
+                    request.options.remove(0);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn control_peer(
+        provider: ProviderKind,
+        restore: bool,
+    ) -> (AcpDriver, crossbeam_channel::Receiver<DriverEvent>) {
+        let cursor = restore.then(|| {
+            ProviderResumeCursor::from_session_id(
+                provider,
+                if provider == ProviderKind::Antigravity {
+                    "no-sandbox".into()
+                } else {
+                    "existing".into()
+                },
+            )
+        });
+        control_peer_with_cursor(provider, cursor, None)
+    }
+
+    #[cfg(unix)]
+    fn control_peer_with_cursor(
+        provider: ProviderKind,
+        provider_cursor: Option<ProviderResumeCursor>,
+        model: Option<String>,
+    ) -> (AcpDriver, crossbeam_channel::Receiver<DriverEvent>) {
+        let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (events, rx) = crate::driver::test_event_channel();
+        let driver = AcpDriver::start(
+            provider,
+            DriverStartOptions {
+                binary: cwd.join("src/driver/fixtures/acp-controls.sh"),
+                cwd: cwd.to_owned(),
+                mode: if provider == ProviderKind::Antigravity {
+                    RuntimeMode::Auto
+                } else {
+                    RuntimeMode::Ask
+                },
+                model,
+                reasoning_effort: None,
+                service_tier: None,
+                context_window: None,
+                agent_preset: None,
+                computer_use_enabled: false,
+                provider_cursor,
+            },
+            events,
+        )
+        .unwrap();
+        (driver, rx)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initial_model_failure_preserves_the_unsent_branch_context() {
+        let (driver, rx) = control_peer_with_cursor(
+            ProviderKind::Cursor,
+            Some(ProviderResumeCursor::Cursor {
+                session_id: String::new(),
+                fork_context: Some("[historical context]".into()),
+            }),
+            Some("invalid".into()),
+        );
+        driver.prompt("next".into());
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(next(), DriverEvent::Error(message) if message.contains("model denied")));
+        assert!(matches!(next(), DriverEvent::ProcessExited));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hot_config_requires_the_requested_value_and_current_account() {
+        let start = |provider, session: &str| {
+            let (driver, rx) = control_peer_with_cursor(
+                provider,
+                Some(ProviderResumeCursor::from_session_id(
+                    provider,
+                    session.into(),
+                )),
+                None,
+            );
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Ok(DriverEvent::Connected { .. })
+            ));
+            (driver, rx)
+        };
+        let options = |model: &str| SessionOptions {
+            mode: RuntimeMode::Ask,
+            model: Some(model.into()),
+            reasoning_effort: None,
+            service_tier: None,
+            context_window: None,
+        };
+        let (cursor, _rx) = start(ProviderKind::Cursor, "picker");
+        assert!(cursor.apply_options(options("base")));
+        assert!(!cursor.apply_options(options("other")));
+        for window in ["128k", "512k"] {
+            assert!(!cursor.apply_options(SessionOptions {
+                context_window: Some(window.into()),
+                ..options("base")
+            }));
+        }
+        assert!(!cursor.apply_options(SessionOptions {
+            service_tier: Some("fast".into()),
+            ..options("base")
+        }));
+        assert!(!cursor.apply_options(SessionOptions {
+            reasoning_effort: Some("high".into()),
+            ..options("base")
+        }));
+        let (fx, _rx) = start(ProviderKind::Fx, "route");
+        assert!(fx.apply_options(options("vendor/base")));
+        assert!(!fx.apply_options(options("base")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_sandbox_fallback_reports_effective_mode_on_attach_and_live_changes() {
+        let (driver, rx) = control_peer(ProviderKind::Antigravity, true);
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(next(), DriverEvent::Connected { .. }));
+        let adjusted = || {
+            assert!(matches!(
+                next(),
+                DriverEvent::AccessModeAdjusted {
+                    requested: RuntimeMode::Auto,
+                    effective: RuntimeMode::AutoAcceptEdits,
+                }
+            ))
+        };
+        adjusted();
+        assert!(driver.apply_options(SessionOptions {
+            mode: RuntimeMode::Auto,
+            model: Some("valid".into()),
+            reasoning_effort: None,
+            service_tier: None,
+            context_window: None,
+        }));
+        adjusted();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_or_mode_failure_never_connects_or_sends_the_queued_prompt() {
+        for (provider, restore, reason) in [
+            (ProviderKind::Cursor, true, "history unavailable"),
+            (ProviderKind::Fx, false, "mode denied"),
+        ] {
+            let (driver, rx) = control_peer(provider, restore);
+            driver.prompt("must not be sent".into());
+            let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let event = next();
+            assert!(
+                matches!(&event, DriverEvent::Error(message) if message.contains(reason)),
+                "{event:?}"
+            );
+            assert!(matches!(next(), DriverEvent::ProcessExited));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_provider_can_acknowledge_options_and_steers() {
+        let (driver, rx) = control_peer(ProviderKind::Cursor, false);
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(next(), DriverEvent::Connected { .. }));
+        let options = |model: &str| SessionOptions {
+            mode: RuntimeMode::Ask,
+            model: Some(model.into()),
+            reasoning_effort: None,
+            service_tier: None,
+            context_window: None,
+        };
+        assert!(driver.apply_options(options("valid")));
+        assert!(!driver.apply_options(options("invalid")));
+        assert!(!driver.apply_options(options("invalid")));
+        for order in ["AB", "BA"] {
+            driver.prompt(order.into());
+            assert!(matches!(next(), DriverEvent::TurnStarted));
+            driver.steer("B".into());
+            assert!(matches!(next(), DriverEvent::SteerRejected {message, ..} if message == "B"));
+            assert!(matches!(
+                next(),
+                DriverEvent::TurnFinished { success: true, .. }
+            ));
+        }
+        for provider in [ProviderKind::Kimi, ProviderKind::Fx] {
+            let (driver, rx) = control_peer_with_cursor(
+                provider,
+                Some(ProviderResumeCursor::from_session_id(
+                    provider,
+                    "route".into(),
+                )),
+                None,
+            );
+            assert!(!driver.supports_steer());
+            let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(next(), DriverEvent::Connected { .. }));
+            driver.prompt("AB".into());
+            assert!(matches!(next(), DriverEvent::TurnStarted));
+            driver.steer("B".into());
+            assert!(
+                matches!(next(), DriverEvent::SteerRejected { message, reason }
+                if message == "B" && reason.contains("does not support steering"))
+            );
+        }
+    }
 
     #[test]
     fn cursor_advertises_both_child_dialects_without_losing_the_model_picker() {
@@ -3180,10 +3637,14 @@ mod tests {
         assert!(received.is_empty());
         assert!(!state.accepts_interaction("root"));
         assert!(!state.accepts_interaction("c"));
+        assert!(!state.accepts_question(&json!({}), &json!({})));
         state.attach(provider, "root".into(), &events).unwrap();
         assert!(state.accepts_interaction("root"));
         assert!(state.accepts_interaction("c"));
         assert!(!state.accepts_interaction("foreign"));
+        assert!(state.accepts_question(&json!({}), &json!({})));
+        assert!(!state.accepts_question(&json!({"sessionId":"foreign"}), &json!({})));
+        assert!(!state.accepts_question(&json!({}), &json!({"sessionId":123})));
         assert!(
             matches!(received.try_iter().collect::<Vec<_>>().as_slice(), [
             DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(child)),
@@ -3483,8 +3944,18 @@ mod tests {
                 .map(|mode| mode.to_string()),
             Some("ask".to_owned())
         );
+        assert_eq!(
+            desired_access_mode(ProviderKind::Fx, Some(&modes), RuntimeMode::AutoAcceptEdits)
+                .map(|id| id.to_string()),
+            Some("ask".into())
+        );
         assert!(
             desired_access_mode(ProviderKind::Fx, Some(&modes), RuntimeMode::FullAccess).is_none()
+        );
+        let unsupported = SessionModeState::new("code", vec![SessionMode::new("code", "Code")]);
+        assert!(
+            effective_access_mode(ProviderKind::Fx, Some(&unsupported), None, RuntimeMode::Ask)
+                .is_err()
         );
     }
 
@@ -3537,14 +4008,24 @@ mod tests {
                 SessionMode::new("accept-edits", "Accept edits"),
             ],
         );
+        let target = desired_access_mode(
+            ProviderKind::Antigravity,
+            Some(&no_sandbox_modes),
+            RuntimeMode::Auto,
+        );
         assert_eq!(
-            desired_access_mode(
+            target.as_ref().map(|mode| mode.to_string()),
+            Some("accept-edits".to_owned())
+        );
+        assert_eq!(
+            effective_access_mode(
                 ProviderKind::Antigravity,
                 Some(&no_sandbox_modes),
+                target.as_ref(),
                 RuntimeMode::Auto,
             )
-            .map(|mode| mode.to_string()),
-            Some("accept-edits".to_owned())
+            .unwrap(),
+            RuntimeMode::AutoAcceptEdits
         );
     }
 
@@ -3756,37 +4237,109 @@ mod tests {
     }
 
     #[test]
-    fn a_steer_only_settles_when_the_last_sdk_request_finishes() {
+    fn steer_receipts_do_not_replace_the_primary_result_in_either_order() {
+        for steer_first in [false, true] {
+            for failed in [false, true] {
+                let mut pending = PendingPrompts::default();
+                let (events, rx) = crate::driver::test_event_channel();
+                for id in ["A", "B"] {
+                    pending.requests.push(PendingPrompt {
+                        request_id: RequestId::Str(id.into()),
+                        extension_id: None,
+                        session_id: "s".into(),
+                        steer: (id == "B").then(|| id.into()),
+                    });
+                }
+                let primary = if failed {
+                    Err(agent_client_protocol::Error::new(-32603, "primary error"))
+                } else {
+                    Ok(PromptResponse::new(StopReason::EndTurn))
+                };
+                let busy = Err(agent_client_protocol::Error::new(-32000, "busy"));
+                let mut replies = [("A", primary), ("B", busy)];
+                if steer_first {
+                    replies.reverse();
+                }
+                for (index, (id, reply)) in replies.into_iter().enumerate() {
+                    let result = pending.settle(&RequestId::Str(id.into()), reply, &events);
+                    assert_eq!(result.is_some(), index == 1);
+                    if let Some(result) = result {
+                        assert_eq!(finish_prompt(result, None, &events), !failed);
+                    }
+                }
+                assert!(
+                    matches!(rx.try_recv(), Ok(DriverEvent::SteerRejected { message, .. }) if message == "B")
+                );
+                if failed {
+                    assert!(
+                        matches!(rx.try_recv(), Ok(DriverEvent::Error(error)) if error.contains("primary error"))
+                    );
+                }
+                assert!(
+                    matches!(rx.try_recv(), Ok(DriverEvent::TurnFinished { success, .. }) if success != failed)
+                );
+                assert!(rx.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn late_grok_completion_cannot_acknowledge_a_pending_steer() {
         let requests = Mutex::new(PendingPrompts::default());
-        requests
-            .lock()
-            .insert(RequestId::Str("first".into()), None, "session".into());
-        requests
-            .lock()
-            .insert(RequestId::Str("steer".into()), None, "session".into());
-        assert!(!settle_prompt_request(
-            &requests,
-            &RequestId::Str("first".into())
+        let (events, rx) = crate::driver::test_event_channel();
+        for id in ["a", "b"] {
+            requests.lock().requests.push(PendingPrompt {
+                request_id: RequestId::Str(id.into()),
+                extension_id: Some(id.into()),
+                session_id: "s".into(),
+                steer: (id == "b").then(|| id.into()),
+            });
+        }
+        assert!(
+            requests
+                .lock()
+                .settle(
+                    &RequestId::Str("a".into()),
+                    Ok(PromptResponse::new(StopReason::EndTurn)),
+                    &events,
+                )
+                .is_none()
+        );
+        for notification in [
+            json!({"sessionId":"s"}),
+            json!({"sessionId":"s","requestId":"a"}),
+        ] {
+            assert!(finish_xai_prompt_complete(&notification, &requests, &events).is_none());
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            finish_xai_prompt_complete(
+                &json!({"sessionId":"s","requestId":"b"}),
+                &requests,
+                &events
+            ),
+            Some("s".into())
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(DriverEvent::SteerAccepted { message }) if message == "b")
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DriverEvent::TurnFinished { success: true, .. })
         ));
-        assert!(settle_prompt_request(
-            &requests,
-            &RequestId::Str("steer".into())
-        ));
-        assert!(!settle_prompt_request(
-            &requests,
-            &RequestId::Str("steer".into())
-        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
     fn xai_prompt_complete_settles_a_missing_standard_response_once() {
         let requests = Mutex::new(PendingPrompts::default());
         let request_id = RequestId::Str("sdk-request".into());
-        requests.lock().insert(
-            request_id.clone(),
-            Some("launcher-prompt".into()),
-            "grok-session".into(),
-        );
+        requests.lock().requests.push(PendingPrompt {
+            request_id: request_id.clone(),
+            extension_id: Some("launcher-prompt".into()),
+            session_id: "grok-session".into(),
+            steer: None,
+        });
         let (events, event_rx) = crate::driver::test_event_channel();
 
         assert_eq!(
@@ -3808,7 +4361,7 @@ mod tests {
                 summary: None
             }
         ));
-        assert!(!settle_prompt_request(&requests, &request_id));
+        assert!(requests.lock().remove(&request_id).is_none());
         assert!(event_rx.try_recv().is_err());
     }
 

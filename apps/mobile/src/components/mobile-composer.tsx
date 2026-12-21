@@ -11,6 +11,7 @@ import * as ImagePicker from 'expo-image-picker';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   ActivityIndicator,
+  Linking,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -420,6 +421,7 @@ export function MobileComposer({
         <PermissionPanel
           key={requestPanelKey(session.id, permission.requestId)}
           permission={permission}
+          codex={session.provider === 'codex'}
           onRespond={(optionId) => runtime.respond(session.id, permission.requestId, optionId)}
         />
       )}
@@ -427,9 +429,16 @@ export function MobileComposer({
         <UserInputPanel
           key={requestPanelKey(session.id, userInput.requestId)}
           input={userInput}
+          canCancel={session.provider === 'codex'}
           onSubmit={(answers) => runtime.respondUserInput(session.id, userInput.requestId, answers)}
         />
       )}
+      {session.provider_cursor && session.provider_instance_id && modelProbe.data?.instance_id &&
+        session.provider_instance_id !== modelProbe.data.instance_id ? (
+          <Text accessibilityLiveRegion="polite" style={{ color: theme.warning, fontSize: 13 }}>
+            Task history belongs to instance {session.provider_instance_id.slice(0, 8)}. Check the CLI account before resuming on {modelProbe.data.instance_id.slice(0, 8)}.
+          </Text>
+        ) : null}
       {visibleError && (
         <View
           accessibilityLiveRegion="polite"
@@ -521,6 +530,7 @@ export function MobileComposer({
               onChooseContext={contextPicker.open}
             />
             <ComposerAccessMenu
+              provider={session.provider}
               mode={session.runtime_mode}
               onApply={(mode) => applyOptions({ runtimeMode: mode })}
             />
@@ -618,15 +628,19 @@ function imagePickerFiles(
 }
 
 function PermissionPanel({
+  codex,
   permission,
   onRespond,
 }: {
+  codex: boolean;
   permission: PendingPermission;
   onRespond: (optionId: string) => Promise<void>;
 }) {
   const theme = useTheme();
   const [responding, setResponding] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const url = codex && permission.detail.startsWith('https://') &&
+    permission.options.some((option) => option.id === 'confirmMcpUrl') ? permission.detail : null;
   return (
     <RequestPanel borderColor={theme.warning}>
       <View style={styles.requestHeading}>
@@ -641,9 +655,18 @@ function PermissionPanel({
         <ScrollView
           nestedScrollEnabled
           style={[styles.detailScroll, { backgroundColor: theme.inset, borderColor: theme.border }]}>
-          <Text selectable style={[styles.requestDetail, { color: theme.textSecondary }]}>
-            {permission.detail}
-          </Text>
+          {url ? (
+            <Text
+              accessibilityRole="link"
+              onPress={() => void Linking.openURL(url).catch((cause) => setError(String(cause)))}
+              style={[styles.requestDetail, { color: theme.text, textDecorationLine: 'underline' }]}>
+              {url}
+            </Text>
+          ) : (
+            <Text selectable style={[styles.requestDetail, { color: theme.textSecondary }]}>
+              {permission.detail}
+            </Text>
+          )}
         </ScrollView>
       ) : null}
       {error && <Text style={[styles.panelError, { color: theme.danger }]}>{error}</Text>}
@@ -687,9 +710,11 @@ function PermissionPanel({
 }
 
 function UserInputPanel({
+  canCancel,
   input,
   onSubmit,
 }: {
+  canCancel: boolean;
   input: PendingUserInput;
   onSubmit: (answers: UserInputAnswer[]) => Promise<void>;
 }) {
@@ -723,16 +748,16 @@ function UserInputPanel({
     });
   }
 
-  async function advance() {
-    if (!canContinue || submitting) return;
-    if (!last) {
+  async function advance(cancel = false) {
+    if ((!cancel && !canContinue) || submitting) return;
+    if (!cancel && !last) {
       setIndex((value) => value + 1);
       return;
     }
     setSubmitting(true);
     setError(null);
     try {
-      await onSubmit(input.questions.map((item) => {
+      await onSubmit(cancel ? [] : input.questions.map((item) => {
         const customValue = customAnswers[item.id]?.trim();
         return {
           questionId: item.id,
@@ -822,6 +847,15 @@ function UserInputPanel({
             <Text style={[styles.backButtonText, { color: theme.textSecondary }]}>Back</Text>
           </Pressable>
         ) : <View />}
+        {canCancel && (
+          <Pressable
+            accessibilityRole="button"
+            disabled={submitting}
+            onPress={() => void advance(true)}
+            style={styles.backButton}>
+            <Text style={[styles.backButtonText, { color: theme.textSecondary }]}>Cancel</Text>
+          </Pressable>
+        )}
         <Pressable
           accessibilityRole="button"
           disabled={!canContinue || submitting}

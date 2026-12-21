@@ -5,7 +5,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, test, vi } from 'vitest'
 import { daemonKeys } from '@/lib/daemon-api'
-import { readProviderProbeCache } from '@/lib/provider-probe-cache'
+import { readProviderProbeCache, writeProviderProbeCache } from '@/lib/provider-probe-cache'
 import { useProviderProbe } from './use-daemon-data'
 import { useProviderUpdate } from './use-provider-update'
 
@@ -77,7 +77,7 @@ test('a remounted picker can cancel its update and keeps the verified version wi
   cache.clear()
 })
 
-test('a slow catalog read cannot overwrite the verified version in either cache', async () => {
+test.each([false, true])('a slow catalog read cannot overwrite the verified version in either cache (cached instance %s)', async (warm) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const probe = {
     provider: 'pi' as const, installed: true, path: '/pi',
@@ -87,6 +87,11 @@ test('a slow catalog read cannot overwrite the verified version in either cache'
   const key = daemonKeys.provider('test', 'pi', null)
   cache.setQueryData(daemonKeys.settings('test'), {})
   cache.setQueryData(key, probe)
+  if (warm) {
+    writeProviderProbeCache(window.localStorage, 'test', 'pi', null, {
+      ...probe, instance_id: 'prior-instance', catalog_source: 'live',
+    })
+  }
   const root = createRoot(document.createElement('div'))
   let view!: ReturnType<typeof useProviderUpdate>
   let refetch!: () => Promise<unknown>
@@ -106,10 +111,16 @@ test('a slow catalog read cannot overwrite the verified version in either cache'
     ))
     await act(async () => {
       const pending = refetch()
+      expect(client.request).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'probeProvider', discoverModels: !warm, probeVersion: !warm,
+      }))
       await view.activate()
       finishProbe({ type: 'providerProbe', probe, version: '1.0.0' })
       await pending
     })
+    // A cancelled light probe must not start another discovery when the
+    // verified CLI has a different instance or catalog generation.
+    expect(client.request).toHaveBeenCalledTimes(2)
     expect(cache.getQueryData(key)).toMatchObject({ version: '2.0.0' })
     expect(readProviderProbeCache(window.localStorage, 'test', 'pi')?.data.version).toBe('2.0.0')
   } finally {

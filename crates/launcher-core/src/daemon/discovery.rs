@@ -8,10 +8,11 @@ pub(crate) enum Key {
     Branches(PathBuf),
     Repositories(PathBuf),
     Files(PathBuf, usize),
-    Commands(PathBuf, ProviderKind, Option<String>),
+    Commands(PathBuf, ProviderKind, Option<String>, String),
     Probe {
         provider: ProviderKind,
         binary: Option<String>,
+        catalog: String,
         models: bool,
         version: bool,
     },
@@ -28,6 +29,7 @@ impl Key {
             } => Some(Self::Probe {
                 provider: *provider,
                 binary: binary_override.clone(),
+                catalog: catalog_key(*provider, binary_override.as_deref()),
                 models: *discover_models,
                 version: *probe_version,
             }),
@@ -50,12 +52,31 @@ impl Key {
                     project_root.clone(),
                     *provider,
                     binary_override.clone(),
+                    catalog_key(*provider, binary_override.as_deref()),
                 )),
                 _ => None,
             },
             _ => None,
         }
     }
+}
+
+fn catalog_key(provider: ProviderKind, binary_override: Option<&str>) -> String {
+    let binary = crate::provider_instance::configured_binary(provider, binary_override);
+    crate::provider_instance::Instance::resolve(provider, &binary).catalog
+}
+
+/// Classify replay eligibility without a second filesystem probe.
+pub(crate) fn is_discovery(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::ProbeProvider { .. }
+            | Command::Workspace {
+                operation: WorkspaceOperation::InspectBranches { .. }
+                    | WorkspaceOperation::ListProjectFiles { .. }
+                    | WorkspaceOperation::DiscoverSlashCommands { .. }
+            }
+    )
 }
 
 pub(crate) fn invalidates(command: &Command) -> bool {
@@ -122,7 +143,7 @@ impl Discovery {
                     _ => "probe_cached",
                 });
             }
-            Key::Commands(_, provider, _) => event.provider = Some(provider.id()),
+            Key::Commands(_, provider, _, _) => event.provider = Some(provider.id()),
             Key::Files(_, cap) => event.cap = Some(*cap),
             Key::Branches(_) => event.recursive = Some(false),
             Key::Repositories(_) => event.recursive = Some(true),
@@ -184,6 +205,28 @@ mod tests {
                 },
             },
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn probe_uses_the_executable_resolved_from_path_for_the_catalog_stamp() {
+        let command = Command::ProbeProvider {
+            provider: ProviderKind::Cursor,
+            binary_override: Some("sh".into()),
+            discover_models: true,
+            probe_version: false,
+        };
+        let Some(Key::Probe { catalog, .. }) = Key::for_command(&command) else {
+            panic!("provider probes are discovery requests");
+        };
+        assert!(is_discovery(&command));
+        let binary = crate::command_env::find_executable("sh").unwrap();
+        assert_eq!(
+            catalog,
+            crate::provider_instance::Instance::resolve(ProviderKind::Cursor, &binary).catalog
+        );
+        assert!(is_discovery(&files(1).command));
+        assert!(!is_discovery(&Command::GetSettings));
     }
 
     #[test]

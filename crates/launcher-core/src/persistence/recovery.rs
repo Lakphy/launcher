@@ -169,6 +169,8 @@ impl StateStore {
         state: &mut PersistedState,
         index: usize,
         change: &journal::Change,
+        events: &[crate::model::DriverEvent],
+        outputs: &[tool_outputs::ToolOutput],
         apply: impl FnOnce(&mut AgentSession) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let id = state.sessions[index].id;
@@ -186,9 +188,14 @@ impl StateStore {
         } else {
             state.sessions[index].clone()
         };
+        let append = if persisted && !self.desktop_files {
+            streaming::TextAppend::capture(&state.sessions[index], change, events)
+        } else {
+            None
+        };
         let result = apply(&mut state.sessions[index]).and_then(|()| {
             state.mark_session_dirty(id);
-            self.save_changes(state, None, Some(change))?;
+            self.save_changes(state, None, Some(change), append, outputs)?;
             Ok(())
         });
         if result.is_err() {
@@ -256,7 +263,7 @@ impl StateStore {
             .projects
             .retain(|p| !p.is_projectless() || projects_in_use.contains(&p.id));
 
-        if let Err(error) = self.save_changes(state, removed, change) {
+        if let Err(error) = self.save_changes(state, removed, change, None, &[]) {
             if let Some((index, session)) = deleted {
                 state.sessions.insert(index, session);
             }

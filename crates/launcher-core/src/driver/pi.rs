@@ -26,7 +26,8 @@ use crate::driver::{
 };
 use crate::model::{
     ActivityItem, ActivityKind, BackgroundWorkItem, BackgroundWorkKey, BackgroundWorkKind,
-    BackgroundWorkStatus, DriverEvent, ProviderResumeCursor, ReportedCommand, RuntimeMode,
+    BackgroundWorkStatus, DriverEvent, PermissionOption, ProviderResumeCursor, ReportedCommand,
+    RuntimeMode, UserInputAnswer, UserInputOption, UserInputQuestion,
 };
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -167,7 +168,9 @@ enum CommandMessage {
     Cancel,
     StopChild(BackgroundWorkKey, String),
     CancelExtensionRequest(String),
-    Options(SessionOptions),
+    AnswerExtension(String, ExtensionAnswer),
+    WatchDialogDeadline,
+    Options(SessionOptions, Sender<bool>),
     Fork {
         turns_to_remove: usize,
         response: Sender<Result<ProviderResumeCursor, String>>,
@@ -176,8 +179,199 @@ enum CommandMessage {
     Shutdown,
 }
 
+enum DialogKind {
+    Confirm,
+    Select(Vec<String>),
+    Text,
+}
+
+struct ExtensionDialog {
+    kind: DialogKind,
+    deadline: Option<Instant>,
+}
+
+enum ExtensionAnswer {
+    Confirm(bool),
+    Input(Vec<UserInputAnswer>),
+}
+
+type Dialogs = Arc<Mutex<HashMap<String, ExtensionDialog>>>;
+
+fn cancelled_dialog(id: &str) -> Value {
+    json!({"type":"extension_ui_response", "id":id, "cancelled":true})
+}
+
+fn dialog_response(dialogs: &Dialogs, id: &str, answer: ExtensionAnswer) -> Option<Value> {
+    // Removing first makes retries, late answers and second clients harmless.
+    let dialog = dialogs.lock().remove(id)?;
+    if dialog
+        .deadline
+        .is_some_and(|deadline| deadline <= Instant::now())
+    {
+        return Some(cancelled_dialog(id));
+    }
+    let mut response = json!({"type":"extension_ui_response", "id":id});
+    match (dialog.kind, answer) {
+        (DialogKind::Confirm, ExtensionAnswer::Confirm(confirmed)) => {
+            response["confirmed"] = json!(confirmed);
+        }
+        (kind @ (DialogKind::Text | DialogKind::Select(_)), ExtensionAnswer::Input(answers)) => {
+            let Some(value) = answers
+                .into_iter()
+                .find(|answer| answer.question_id == id)
+                .and_then(|answer| answer.answers.into_iter().next())
+            else {
+                return Some(cancelled_dialog(id));
+            };
+            if let DialogKind::Select(options) = kind
+                && !options.contains(&value)
+            {
+                return Some(cancelled_dialog(id));
+            }
+            response["value"] = Value::String(value);
+        }
+        _ => return Some(cancelled_dialog(id)),
+    }
+    Some(response)
+}
+
+fn resolve_dialogs(
+    dialogs: &Dialogs,
+    expired_at: Option<Instant>,
+    events: &impl DriverEventSink,
+    writer: &mut impl Write,
+) -> std::io::Result<()> {
+    let ids: Vec<_> = dialogs
+        .lock()
+        .extract_if(|_, dialog| {
+            expired_at.is_none_or(|now| dialog.deadline.is_some_and(|deadline| deadline <= now))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    for id in ids {
+        let _ = events.send(DriverEvent::RequestResolved {
+            request_id: id.clone(),
+        });
+        write_json_line(writer, &cancelled_dialog(&id))?;
+    }
+    Ok(())
+}
+
+fn extension_request(
+    flavor: PiFlavor,
+    value: &Value,
+    dialogs: &Dialogs,
+    commands: &Sender<CommandMessage>,
+    events: &impl DriverEventSink,
+) {
+    let Some(method) = field(value, "method") else {
+        return;
+    };
+    if method == "cancel" {
+        if let Some(id) = field(value, "targetId").or_else(|| field(value, "id"))
+            && dialogs.lock().remove(id).is_some()
+        {
+            let _ = events.send(DriverEvent::RequestResolved {
+                request_id: id.to_owned(),
+            });
+        }
+        return;
+    }
+    let Some(id) = field(value, "id") else { return };
+    // OMP can request a masked input or HTML form. Neither is safe to
+    // substitute with an unmasked, persisted text question.
+    if value["secret"] == true || matches!(method, "form" | "ask") {
+        let _ = commands.send(CommandMessage::CancelExtensionRequest(id.to_owned()));
+        return;
+    }
+    let title = field(value, "title").unwrap_or_else(|| flavor.display_name());
+    let (kind, event) = match method {
+        "confirm" => (
+            DialogKind::Confirm,
+            DriverEvent::Permission {
+                request_id: id.to_owned(),
+                title: title.to_owned(),
+                detail: field(value, "message").unwrap_or_default().to_owned(),
+                options: vec![
+                    PermissionOption {
+                        id: "allow".into(),
+                        label: tr!("permission.allow_once"),
+                        allow: true,
+                    },
+                    PermissionOption {
+                        id: "deny".into(),
+                        label: tr!("common.deny"),
+                        allow: false,
+                    },
+                ],
+            },
+        ),
+        "select" | "input" | "editor" => {
+            let options: Vec<_> = value["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(i, label)| {
+                    Some(UserInputOption {
+                        label: label.as_str()?.to_owned(),
+                        description: field(&value["optionDetails"][i], "description")
+                            .map(str::to_owned),
+                    })
+                })
+                .collect();
+            let kind = if method == "select" {
+                if options.is_empty() {
+                    let _ = commands.send(CommandMessage::CancelExtensionRequest(id.to_owned()));
+                    return;
+                }
+                DialogKind::Select(options.iter().map(|option| option.label.clone()).collect())
+            } else {
+                DialogKind::Text
+            };
+            let hint = field(value, "prefill").or_else(|| field(value, "placeholder"));
+            let question = UserInputQuestion {
+                id: id.to_owned(),
+                header: flavor.display_name().into(),
+                question: hint.map_or_else(|| title.to_owned(), |hint| format!("{title}\n{hint}")),
+                options,
+                multi_select: false,
+            };
+            (
+                kind,
+                DriverEvent::UserInputRequested {
+                    request_id: id.to_owned(),
+                    questions: vec![question],
+                },
+            )
+        }
+        _ => return, // Presentation-only methods have no response.
+    };
+    let deadline = value
+        .get("timeout")
+        .and_then(Value::as_f64)
+        .filter(|ms| *ms != 0.0)
+        .map(|ms| Instant::now() + Duration::from_millis(ms.clamp(0.0, i32::MAX as f64) as u64));
+    {
+        let mut pending = dialogs.lock();
+        if pending.contains_key(id) {
+            return;
+        }
+        pending.insert(id.to_owned(), ExtensionDialog { kind, deadline });
+        if events.send(event).is_err() {
+            pending.remove(id);
+            let _ = commands.send(CommandMessage::CancelExtensionRequest(id.to_owned()));
+            return;
+        }
+    }
+    if deadline.is_some() {
+        let _ = commands.send(CommandMessage::WatchDialogDeadline);
+    }
+}
+
 enum PendingResponse {
     Request(Sender<Result<Value, String>>),
+    Steer { message: String, deadline: Instant },
     Prompt,
     Compact(Instant),
     SessionStats(Instant),
@@ -185,6 +379,10 @@ enum PendingResponse {
 }
 
 impl PendingResponse {
+    fn survives_turn(&self) -> bool {
+        matches!(self, Self::Request(_) | Self::Rename(_))
+    }
+
     fn is_turn_response(&self) -> bool {
         matches!(
             self,
@@ -329,6 +527,8 @@ impl PiDriver {
         let (commands, command_rx) = unbounded();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let omp_live = Arc::new(Mutex::new(HashMap::<String, BackgroundWorkItem>::new()));
+        let dialogs = Dialogs::default();
+        let reader_dialogs = dialogs.clone();
         let reader_live = omp_live.clone();
         let reader_pending = pending.clone();
         let reader_commands = commands.clone();
@@ -337,6 +537,7 @@ impl PiDriver {
             .name("launcher-pi-reader".into())
             .spawn(move || {
                 let mut stream_state = PiStreamState {
+                    dialogs: reader_dialogs,
                     omp_live: reader_live,
                     ..Default::default()
                 };
@@ -570,8 +771,35 @@ impl PiDriver {
                 // Both flavors expose setters for these, so changing either is
                 // an RPC on the live session rather than a restart.
                 let mut current_model = model;
-                let mut current_effort = reasoning_effort;
-                while let Ok(message) = command_rx.recv() {
+                let mut current_effort = reasoning_effort.map(|requested| {
+                    state.pointer("/data/thinkingLevel").and_then(Value::as_str).map(str::to_owned).unwrap_or(requested)
+                });
+                loop {
+                    // The existing writer can sleep until the nearest timeout.
+                    // No timer thread or polling is needed for an idle session.
+                    let dialog_deadline = dialogs.lock().values().filter_map(|d| d.deadline).min();
+                    let deadline = writer_pending.lock().values().filter_map(|pending| match pending {
+                        PendingResponse::Steer { deadline, .. } => Some(*deadline),
+                        _ => None,
+                    }).chain(dialog_deadline).min();
+                    let message = if let Some(deadline) = deadline {
+                        match command_rx.recv_deadline(deadline) {
+                            Ok(message) => message,
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                                let now = Instant::now();
+                                expire_steers(&writer_pending, now, &writer_events);
+                                if resolve_dialogs(&dialogs, Some(now), &writer_events, &mut stdin).is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else if let Ok(message) = command_rx.recv() {
+                        message
+                    } else {
+                        break;
+                    };
                     match message {
                         CommandMessage::Prompt(prompt) => {
                             let (rpc_op, result) = match classify_pi_prompt(
@@ -649,24 +877,7 @@ impl PiDriver {
                             }
                         }
                         CommandMessage::Steer(prompt) => {
-                            let result = send_request(
-                                &mut stdin,
-                                &writer_pending,
-                                &mut next_request_id,
-                                json!({"type": "steer", "message": prompt}),
-                            );
-                            match result {
-                                Ok(_) => {
-                                    let _ = writer_events
-                                        .send(DriverEvent::SteerAccepted { message: prompt });
-                                }
-                                Err(error) => {
-                                    let _ = writer_events.send(DriverEvent::SteerRejected {
-                                        message: prompt,
-                                        reason: error,
-                                    });
-                                }
-                            }
+                            send_steer(&mut stdin, &writer_pending, &mut next_request_id, prompt, &writer_events);
                         }
                         CommandMessage::StopChild(key, id) => {
                             if flavor != PiFlavor::OhMyPi
@@ -699,6 +910,9 @@ impl PiDriver {
                             }
                         }
                         CommandMessage::Cancel => {
+                            if resolve_dialogs(&dialogs, None, &writer_events, &mut stdin).is_err() {
+                                break;
+                            }
                             if let Err(error) = send_request(
                                 &mut stdin,
                                 &writer_pending,
@@ -712,81 +926,70 @@ impl PiDriver {
                                 )));
                             }
                         }
-                        CommandMessage::Options(options) => {
-                            if options.model != current_model {
-                                match options.model.as_deref().map(parse_model_slug).transpose() {
-                                    Ok(Some((provider, model_id))) => {
-                                        match send_request(
-                                            &mut stdin,
-                                            &writer_pending,
-                                            &mut next_request_id,
-                                            json!({
-                                                "type": "set_model",
-                                                "provider": provider,
-                                                "modelId": model_id
-                                            }),
-                                        ) {
-                                            Ok(response) => {
-                                                if let Some(window) = response
-                                                    .pointer("/data/contextWindow")
-                                                    .and_then(Value::as_u64)
-                                                    .filter(|window| *window > 0)
-                                                {
-                                                    let _ = writer_events.send(
-                                                        DriverEvent::UsageUpdated {
-                                                            context_tokens: None,
-                                                            context_window: Some(window),
-                                                        },
-                                                    );
-                                                }
-                                            }
-                                            Err(error) => {
-                                                let _ =
-                                                    writer_events.send(DriverEvent::Error(tr!(
-                                                        "errors.switch_provider_model",
-                                                        provider = flavor.display_name(),
-                                                        error = error
-                                                    )));
-                                            }
-                                        }
-                                    }
-                                    Ok(None) => {}
-                                    Err(error) => {
-                                        let _ = writer_events
-                                            .send(DriverEvent::Error(error.to_string()));
-                                    }
+                        CommandMessage::Options(options, ack) => {
+                            let model_changed = options.model != current_model;
+                            if model_changed {
+                                let Some((provider, model_id)) = options.model.as_deref().and_then(|slug| parse_model_slug(slug).ok()) else {
+                                    let _ = ack.send(false);
+                                    continue;
+                                };
+                                let Ok(response) = send_request(
+                                    &mut stdin, &writer_pending, &mut next_request_id,
+                                    json!({"type":"set_model", "provider":provider, "modelId":model_id}),
+                                ) else {
+                                    let _ = ack.send(false);
+                                    continue;
+                                };
+                                if let Some(window) = response.pointer("/data/contextWindow")
+                                    .and_then(Value::as_u64).filter(|window| *window > 0)
+                                {
+                                    let _ = writer_events.send(DriverEvent::UsageUpdated {
+                                        context_tokens: None, context_window: Some(window),
+                                    });
                                 }
                                 current_model = options.model;
                             }
-                            if options.reasoning_effort != current_effort {
-                                if let Some(level) = options.reasoning_effort.as_deref()
-                                    && let Err(error) = send_request(
-                                        &mut stdin,
-                                        &writer_pending,
-                                        &mut next_request_id,
-                                        json!({"type": "set_thinking_level", "level": level}),
-                                    )
-                                {
-                                    let _ = writer_events.send(DriverEvent::Error(tr!(
-                                        "errors.change_provider_thinking",
-                                        provider = flavor.display_name(),
-                                        error = error
-                                    )));
+                            if options.reasoning_effort != current_effort || (model_changed && options.reasoning_effort.is_some()) {
+                                let Some(level) = options.reasoning_effort.as_deref() else {
+                                    let _ = ack.send(false);
+                                    continue;
+                                };
+                                if send_request(
+                                    &mut stdin, &writer_pending, &mut next_request_id,
+                                    json!({"type":"set_thinking_level","level":level}),
+                                ).is_err() {
+                                    let _ = ack.send(false);
+                                    continue;
+                                }
+                                // Pi clamps levels to the selected model and still returns
+                                // success. Read back only on a live effort change, never on
+                                // the streaming or ordinary prompt path.
+                                if flavor == PiFlavor::Pi {
+                                    let actual = send_request(
+                                        &mut stdin, &writer_pending, &mut next_request_id,
+                                        json!({"type":"get_state"}),
+                                    ).ok().and_then(|state| {
+                                        state.pointer("/data/thinkingLevel").and_then(Value::as_str).map(str::to_owned)
+                                    });
+                                    if actual.as_deref() != Some(level) {
+                                        current_effort = actual;
+                                        let _ = ack.send(false);
+                                        continue;
+                                    }
                                 }
                                 current_effort = options.reasoning_effort;
                             }
+                            let _ = ack.send(true);
+                        }
+                        CommandMessage::WatchDialogDeadline => {}
+                        CommandMessage::AnswerExtension(id, answer) => {
+                            if let Some(reply) = dialog_response(&dialogs, &id, answer)
+                                && write_json_line(&mut stdin, &reply).is_err() {
+                                break;
+                            }
                         }
                         CommandMessage::CancelExtensionRequest(id) => {
-                            if write_json_line(
-                                &mut stdin,
-                                &json!({
-                                    "type": "extension_ui_response",
-                                    "id": id,
-                                    "cancelled": true
-                                }),
-                            )
-                            .is_err()
-                            {
+                            if write_json_line(&mut stdin, &cancelled_dialog(&id)).is_err() {
                                 break;
                             }
                         }
@@ -846,7 +1049,10 @@ impl PiDriver {
                                 }
                             }
                         }
-                        CommandMessage::Shutdown => break,
+                        CommandMessage::Shutdown => {
+                            let _ = resolve_dialogs(&dialogs, None, &writer_events, &mut stdin);
+                            break;
+                        }
                     }
                 }
             })?;
@@ -933,7 +1139,19 @@ impl DriverControl for PiDriver {
         }
     }
 
-    fn respond(&self, _request_id: String, _option_id: String) {}
+    fn respond(&self, request_id: String, option_id: String) {
+        let _ = self.commands.send(CommandMessage::AnswerExtension(
+            request_id,
+            ExtensionAnswer::Confirm(option_id == "allow"),
+        ));
+    }
+
+    fn respond_user_input(&self, request_id: String, answers: Vec<UserInputAnswer>) {
+        let _ = self.commands.send(CommandMessage::AnswerExtension(
+            request_id,
+            ExtensionAnswer::Input(answers),
+        ));
+    }
 
     fn rename(&self, title: String) {
         let _ = self.commands.send(CommandMessage::Rename(title));
@@ -947,7 +1165,11 @@ impl DriverControl for PiDriver {
         if options.mode != RuntimeMode::FullAccess {
             return false;
         }
-        self.commands.send(CommandMessage::Options(options)).is_ok()
+        let (ack, result) = bounded(1);
+        self.commands
+            .send(CommandMessage::Options(options, ack))
+            .is_ok()
+            && result.recv_timeout(RPC_TIMEOUT).unwrap_or(false)
     }
 
     fn fork(&self, turns_to_remove: usize) -> anyhow::Result<ProviderResumeCursor> {
@@ -1022,6 +1244,49 @@ fn send_request_with_timeout(
     }
 }
 
+// A steer may itself trigger an extension dialog. Leave the writer free
+// to answer it. The reader must publish the reply before the next settle
+// frame, otherwise the daemon closes the turn with a missing receipt.
+fn send_steer(
+    stdin: &mut impl Write,
+    pending: &PendingResponses,
+    next_request_id: &mut u64,
+    message: String,
+    events: &impl DriverEventSink,
+) {
+    *next_request_id += 1;
+    let id = format!("launcher-{}", *next_request_id);
+    let request = json!({"type":"steer","id":id,"message":message});
+    pending.lock().insert(
+        id.clone(),
+        PendingResponse::Steer {
+            message,
+            deadline: Instant::now() + RPC_TIMEOUT,
+        },
+    );
+    if let Err(error) = write_json_line(stdin, &request)
+        && let Some(PendingResponse::Steer { message, .. }) = pending.lock().remove(&id)
+    {
+        let _ = events.send(DriverEvent::SteerUnconfirmed {
+            message,
+            reason: format!("transport write failed: {error}"),
+        });
+    }
+}
+
+fn expire_steers(pending: &PendingResponses, now: Instant, events: &impl DriverEventSink) {
+    for (_, response) in pending.lock().extract_if(|_, response| {
+        matches!(response, PendingResponse::Steer { deadline, .. } if *deadline <= now)
+    }) {
+        if let PendingResponse::Steer { message, .. } = response {
+            let _ = events.send(DriverEvent::SteerUnconfirmed {
+                message,
+                reason: format!("steer timed out after {}s", RPC_TIMEOUT.as_secs()),
+            });
+        }
+    }
+}
+
 fn parse_pi_compact_command(prompt: &str) -> Option<Option<&str>> {
     let trimmed = prompt.trim();
     if trimmed == "/compact" {
@@ -1049,7 +1314,7 @@ fn send_turn_rpc(
     {
         let mut pending = pending.lock();
         // A response from an older turn RPC cannot settle the next turn.
-        pending.retain(|_, response| !response.is_turn_response());
+        pending.retain(|_, response| response.survives_turn());
         pending.insert(id.clone(), entry);
     }
     if let Err(error) = write_json_line(stdin, &payload) {
@@ -1530,6 +1795,7 @@ struct PiChild {
 
 #[derive(Default)]
 struct PiStreamState {
+    dialogs: Dialogs,
     // Detached OMP tasks can outlive a turn. Retain only their metadata
     // and an incremental fingerprint of the current assistant message.
     omp_live: Arc<Mutex<HashMap<String, BackgroundWorkItem>>>,
@@ -1547,12 +1813,30 @@ struct PiStreamState {
 }
 
 impl PiStreamState {
-    fn reset_turn(&mut self) {
+    fn finish_turn(
+        &mut self,
+        pending: &PendingResponses,
+        commands: &Sender<CommandMessage>,
+        events: &impl DriverEventSink,
+        success: bool,
+        summary: Option<String>,
+    ) {
+        // TurnFinished settles unconfirmed submissions in the daemon. Retire
+        // their RPC ids first, even when a late reply echoes the same text.
+        pending
+            .lock()
+            .retain(|_, response| response.survives_turn());
+        for (id, _) in self.dialogs.lock().drain() {
+            let _ = commands.send(CommandMessage::CancelExtensionRequest(id.clone()));
+            let _ = events.send(DriverEvent::RequestResolved { request_id: id });
+        }
+        let _ = events.send(DriverEvent::TurnFinished { success, summary });
         // Native OMP children can outlive the requesting turn.
         let omp_live = self.omp_live.clone();
         let omp_streamed = std::mem::take(&mut self.omp_streamed);
         let omp_subscribed = self.omp_subscribed;
         *self = Self {
+            dialogs: self.dialogs.clone(),
             omp_live,
             omp_streamed,
             omp_subscribed,
@@ -1942,6 +2226,26 @@ fn handle_pi_message(
                 }
                 return;
             }
+            PendingResponse::Steer { message, .. } => {
+                let reason = || {
+                    field(&value, "error")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{} steer RPC failed", flavor.display_name()))
+                };
+                let event = match value["success"].as_bool() {
+                    Some(true) => DriverEvent::SteerAccepted { message },
+                    Some(false) => DriverEvent::SteerRejected {
+                        message,
+                        reason: reason(),
+                    },
+                    None => DriverEvent::SteerUnconfirmed {
+                        message,
+                        reason: reason(),
+                    },
+                };
+                let _ = events.send(event);
+                return;
+            }
             PendingResponse::Prompt
             | PendingResponse::Compact(_)
             | PendingResponse::SessionStats(_) => {
@@ -2004,11 +2308,7 @@ fn handle_pi_message(
                 if let Some(error) = error.as_ref() {
                     let _ = events.send(DriverEvent::Error(error.clone()));
                 }
-                let _ = events.send(DriverEvent::TurnFinished {
-                    success,
-                    summary: error,
-                });
-                state.reset_turn();
+                state.finish_turn(pending, commands, events, success, error);
                 return;
             }
         }
@@ -2041,21 +2341,14 @@ fn handle_pi_message(
             return;
         }
         if state.run_started {
-            pending
-                .lock()
-                .retain(|_, response| !response.is_turn_response());
-            let success = !state.failed;
-            let _ = events.send(DriverEvent::TurnFinished {
-                success,
-                summary: (!success).then(|| {
-                    tr!(
-                        "errors.provider_complete_turn",
-                        provider = flavor.display_name()
-                    )
-                }),
+            let summary = state.failed.then(|| {
+                tr!(
+                    "errors.provider_complete_turn",
+                    provider = flavor.display_name()
+                )
             });
+            state.finish_turn(pending, commands, events, !state.failed, summary);
         }
-        state.reset_turn();
         return;
     }
 
@@ -2122,11 +2415,7 @@ fn handle_pi_message(
                 .values()
                 .any(PendingResponse::is_turn_response);
             if state.compaction_started_turn && !has_pending_turn {
-                let _ = events.send(DriverEvent::TurnFinished {
-                    success: !failed,
-                    summary: error,
-                });
-                state.reset_turn();
+                state.finish_turn(pending, commands, events, !failed, error);
             }
         }
         "command_output" => {
@@ -2282,13 +2571,7 @@ fn handle_pi_message(
             }
         }
         "extension_ui_request" => {
-            let method = value.get("method").and_then(Value::as_str);
-            let id = value.get("id").and_then(Value::as_str);
-            if matches!(method, Some("select" | "confirm" | "input" | "editor"))
-                && let Some(id) = id
-            {
-                let _ = commands.send(CommandMessage::CancelExtensionRequest(id.to_owned()));
-            }
+            extension_request(flavor, &value, &state.dialogs, commands, events)
         }
         "extension_error" => {
             let _ = events.send(DriverEvent::Error(pi_error_message(flavor, &value)));
@@ -2410,6 +2693,240 @@ fn tool_title(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pi_timeout_does_not_authorize_a_second_delivery() {
+        let (pending, commands, _, mut state) = harness();
+        let (events, rx) = unbounded();
+        let mut wire = Vec::new();
+        send_steer(&mut wire, &pending, &mut 0, "B".into(), &events);
+        expire_steers(&pending, Instant::now() + RPC_TIMEOUT, &events);
+        handle_pi_message(
+            PiFlavor::Pi,
+            json!({"type":"response","id":"launcher-1","success":false}),
+            &pending,
+            &commands,
+            &events,
+            &mut state,
+        );
+        assert!(
+            matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [DriverEvent::SteerUnconfirmed { message, .. }] if message == "B")
+        );
+        assert!(pending.lock().is_empty());
+        assert_eq!(String::from_utf8(wire).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn steer_replies_settle_before_terminal_frames_and_do_not_cross_turns() {
+        for flavor in [PiFlavor::Pi, PiFlavor::OhMyPi] {
+            let (pending, commands, command_rx, mut state) = harness();
+            let (events, rx) = unbounded();
+            let mut wire = Vec::new();
+            let mut n = 0;
+            for message in ["accepted", "unknown", "repeat", "rejected"] {
+                send_steer(&mut wire, &pending, &mut n, message.into(), &events);
+            }
+            for frame in [
+                json!({"type":"agent_start"}),
+                json!({"type":"extension_ui_request","method":"confirm","id":"open"}),
+                json!({"type":"response","id":"launcher-4","success":false,"error":"busy"}),
+                json!({"type":"response","id":"launcher-2","success":"invalid"}),
+                json!({"type":"response","id":"launcher-1","success":true}),
+                json!({"type":flavor.settled_event(),"isTerminal":true}),
+            ] {
+                handle_pi_message(flavor, frame, &pending, &commands, &events, &mut state);
+            }
+            assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [
+                DriverEvent::TurnStarted,
+                DriverEvent::Permission { .. },
+                DriverEvent::SteerRejected { message:r, reason },
+                DriverEvent::SteerUnconfirmed { message:u, .. },
+                DriverEvent::SteerAccepted { message:a },
+                DriverEvent::RequestResolved { request_id },
+                DriverEvent::TurnFinished { success: true, .. }
+            ] if r == "rejected" && reason == "busy" && u == "unknown" && a == "accepted" && request_id == "open"));
+            assert!(
+                matches!(command_rx.try_recv(), Ok(CommandMessage::CancelExtensionRequest(id)) if id == "open")
+            );
+            assert!(pending.lock().is_empty());
+            send_steer(&mut wire, &pending, &mut n, "repeat".into(), &events);
+            for id in ["launcher-3", "launcher-5", "launcher-5"] {
+                handle_pi_message(
+                    flavor,
+                    json!({"type":"response","id":id,"success":true}),
+                    &pending,
+                    &commands,
+                    &events,
+                    &mut state,
+                );
+            }
+            assert!(
+                matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [DriverEvent::SteerAccepted {message}] if message == "repeat")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extension_dialogs_round_trip_once_in_both_flavors() {
+        for flavor in [PiFlavor::Pi, PiFlavor::OhMyPi] {
+            let (events, rx) = crate::driver::test_event_channel();
+            let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let driver = PiDriver::start(
+                flavor,
+                DriverStartOptions {
+                    binary: cwd.join("src/driver/fixtures/pi-dialogs.sh"),
+                    cwd: cwd.to_owned(),
+                    mode: RuntimeMode::FullAccess,
+                    model: None,
+                    reasoning_effort: None,
+                    service_tier: None,
+                    context_window: None,
+                    agent_preset: None,
+                    computer_use_enabled: false,
+                    provider_cursor: None,
+                },
+                events,
+            )
+            .unwrap();
+            let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(next(), DriverEvent::Connected { .. }));
+            let options = SessionOptions {
+                mode: RuntimeMode::FullAccess,
+                model: Some("test/model".into()),
+                reasoning_effort: None,
+                service_tier: None,
+                context_window: None,
+            };
+            assert!(driver.apply_options(options.clone()));
+            for _ in 0..2 {
+                assert!(!driver.apply_options(SessionOptions {
+                    reasoning_effort: Some("invalid".into()),
+                    ..options.clone()
+                }));
+            }
+            if flavor == PiFlavor::Pi {
+                assert!(matches!(next(), DriverEvent::AvailableCommands(_)));
+            }
+            driver.prompt("dialogs".into());
+            assert!(matches!(next(), DriverEvent::TurnStarted));
+            driver.steer("ask first".into());
+            let DriverEvent::Permission {
+                request_id, detail, ..
+            } = next()
+            else {
+                panic!("missing confirm")
+            };
+            assert_eq!(detail, "Review");
+            driver.respond(request_id.clone(), "deny".into());
+            driver.respond(request_id, "allow".into());
+            assert!(
+                matches!(next(), DriverEvent::SteerAccepted { message } if message == "ask first")
+            );
+            for (id, answer) in [("two", "B"), ("three", "Ada"), ("four", "Updated")] {
+                let DriverEvent::UserInputRequested {
+                    request_id,
+                    questions,
+                } = next()
+                else {
+                    panic!("missing dialog {id}")
+                };
+                assert_eq!(request_id, id);
+                match id {
+                    "two" => assert_eq!(
+                        questions[0].options[1].description.as_deref(),
+                        Some("Plan B")
+                    ),
+                    "three" => assert!(questions[0].question.contains("Hint")),
+                    "four" => assert!(questions[0].question.contains("Original")),
+                    _ => unreachable!(),
+                }
+                driver.respond_user_input(
+                    request_id,
+                    vec![UserInputAnswer {
+                        question_id: questions[0].id.clone(),
+                        answers: vec![answer.to_owned()],
+                    }],
+                );
+            }
+            for expected in ["timeout", "withdrawn"] {
+                assert!(
+                    matches!(next(), DriverEvent::UserInputRequested {request_id,..} if request_id == expected)
+                );
+                assert!(
+                    matches!(next(), DriverEvent::RequestResolved {request_id} if request_id == expected)
+                );
+                driver.respond_user_input(expected.into(), vec![]);
+            }
+            assert!(matches!(
+                next(),
+                DriverEvent::TurnFinished { success: true, .. }
+            ));
+            assert!(driver.apply_options(options.clone()));
+            if flavor == PiFlavor::Pi {
+                for (level, applied) in [
+                    ("high", true),
+                    ("xhigh", false),
+                    ("xhigh", false),
+                    ("low", true),
+                ] {
+                    assert_eq!(
+                        driver.apply_options(SessionOptions {
+                            reasoning_effort: Some(level.into()),
+                            ..options.clone()
+                        }),
+                        applied
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unsafe_or_unsupported_dialogs_cancel_and_late_answers_do_not_revive_them() {
+        let (pending, commands, responses, mut state) = harness();
+        let (events, rx) = unbounded();
+        for value in [
+            json!({"type":"extension_ui_request", "method":"form", "id":"form", "html":"<form/>"}),
+            json!({"type":"extension_ui_request", "method":"input", "id":"secret", "secret":true}),
+            json!({"type":"extension_ui_request", "method":"select", "id":"bad", "options":[]}),
+        ] {
+            handle_pi_message(
+                PiFlavor::OhMyPi,
+                value,
+                &pending,
+                &commands,
+                &events,
+                &mut state,
+            );
+            assert!(matches!(
+                responses.try_recv(),
+                Ok(CommandMessage::CancelExtensionRequest(_))
+            ));
+        }
+        assert!(rx.try_recv().is_err());
+        for id in ["a", "b"] {
+            handle_pi_message(
+                PiFlavor::Pi,
+                json!({"type":"extension_ui_request","id":id,"method":"confirm"}),
+                &pending,
+                &commands,
+                &events,
+                &mut state,
+            );
+            assert!(matches!(rx.try_recv(), Ok(DriverEvent::Permission { .. })));
+        }
+        let mut wire = Vec::new();
+        resolve_dialogs(&state.dialogs, None, &events, &mut wire).unwrap();
+        assert_eq!(String::from_utf8(wire).unwrap().lines().count(), 2);
+        assert_eq!(
+            rx.try_iter()
+                .filter(|e| matches!(e, DriverEvent::RequestResolved { .. }))
+                .count(),
+            2
+        );
+        assert!(dialog_response(&state.dialogs, "a", ExtensionAnswer::Confirm(true)).is_none());
+    }
 
     #[test]
     fn omp_child_stream_never_settles_main_and_can_outlive_it() {
@@ -2774,11 +3291,22 @@ mod tests {
             context_window: None,
         };
 
-        assert!(driver.apply_options(options(RuntimeMode::FullAccess)));
-        assert!(matches!(
-            command_rx.try_recv(),
-            Ok(CommandMessage::Options(_))
-        ));
+        thread::scope(|scope| {
+            for applied in [true, false] {
+                let rx = &command_rx;
+                let worker = scope.spawn(move || {
+                    let CommandMessage::Options(_, ack) = rx.recv().unwrap() else {
+                        panic!()
+                    };
+                    ack.send(applied).unwrap();
+                });
+                assert_eq!(
+                    driver.apply_options(options(RuntimeMode::FullAccess)),
+                    applied
+                );
+                worker.join().unwrap();
+            }
+        });
 
         // Pi has no permission setter and only runs with Full access.
         assert!(!driver.apply_options(options(RuntimeMode::Ask)));

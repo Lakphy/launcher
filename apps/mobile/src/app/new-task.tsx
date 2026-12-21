@@ -471,10 +471,11 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
                 disabled={submitting || daemon.phase !== 'connected' || !selectedProject || !provider}
                 onChooseContext={contextPicker.open}
               />
-              <ComposerAccessMenu
+              {provider && <ComposerAccessMenu
+                provider={provider}
                 mode={runtimeMode}
                 onApply={setRuntimeMode}
-              />
+              />}
             </>
           )}
           placeholder={`Work on ${daemon.activeProfile?.name ?? 'your daemon'}`}

@@ -403,17 +403,40 @@ fn prepare_submission(
         }
         workspace => workspace,
     };
-    let project_path = workspace.path().unwrap_or(&project.path);
+    let project_path = workspace.path().unwrap_or(&project.path).to_path_buf();
 
     // Process startup can synchronously resolve executables, bind sockets,
     // and spawn children. It belongs behind the same animated preparation
     // boundary as Git work, otherwise the last spinner frame visibly freezes
     // just before Stop appears.
-    let driver = driver_start.map(|request| {
-        request.and_then(|request| start_driver(request, project_path.to_path_buf()))
-    });
+    Ok(launch_in_workspace(workspace, project_path, driver_start))
+}
 
-    Ok(PreparedSubmission { workspace, driver })
+fn launch_still_matches(
+    started: (ProviderKind, &DriverStartOptions),
+    current: (ProviderKind, &DriverStartOptions),
+) -> bool {
+    started == current
+}
+
+fn launch_in_workspace(
+    workspace: SessionWorkspace,
+    cwd: PathBuf,
+    driver_start: Option<anyhow::Result<DriverStartRequest>>,
+) -> PreparedSubmission {
+    let mut started_with = None;
+    let driver = driver_start.map(|request| {
+        request.and_then(|mut request| {
+            request.options.cwd = cwd.clone();
+            started_with = Some((request.provider, request.options.clone()));
+            start_driver(request, cwd)
+        })
+    });
+    PreparedSubmission {
+        workspace,
+        started_with,
+        driver,
+    }
 }
 
 /// Everything a response fork needs after the click has been accepted.
@@ -1662,6 +1685,16 @@ impl Launcher {
                     Ok(_) => (Err(anyhow::anyhow!("Unexpected provider response")), None),
                     Err(error) => (Err(error), None),
                 };
+                if let Ok((probe, _)) = &result
+                    && this
+                        .provider_probe(provider)
+                        .is_some_and(|old| old.instance_id != probe.instance_id)
+                {
+                    this.reset_instance_quota(provider);
+                    if let Some(old) = this.probes.iter_mut().find(|p| p.provider == provider) {
+                        old.clone_from(probe);
+                    }
+                }
                 match (action, result) {
                     (ProviderAction::Restart, Ok((probe, version))) => {
                         if probe.path.as_ref() != Some(&path) {
@@ -1975,6 +2008,8 @@ impl Launcher {
                         _ => ProviderProbe {
                             provider,
                             installed: false,
+                            instance_id: None,
+                            catalog_source: None,
                             path: None,
                             models: crate::model_catalog::fallback_models(provider),
                             agent_presets: crate::model_catalog::fallback_agent_presets(provider),
@@ -2008,15 +2043,19 @@ impl Launcher {
             if self.provider_detection_remaining == 0 {
                 self.provider_detection_checked_at = Some(Instant::now());
             }
+            let changed_instance = self
+                .provider_probe(provider)
+                .is_some_and(|old| old.path != probe.path || old.instance_id != probe.instance_id);
+            if changed_instance {
+                self.reset_instance_quota(provider);
+                self.provider_model_discoveries_pending.remove(&provider);
+            }
             if let Some(existing) = self
                 .probes
                 .iter_mut()
                 .find(|existing| existing.provider == provider)
             {
-                if existing.path != probe.path {
-                    self.provider_model_discoveries_pending.remove(&provider);
-                }
-                if existing.path == probe.path
+                if !changed_instance
                     && (self
                         .provider_model_discoveries_pending
                         .contains_key(&provider)
@@ -2501,11 +2540,12 @@ impl Launcher {
                     .sessions
                     .iter()
                     .find(|session| session.id == **session_id);
-                session_is_reapable(
-                    session,
-                    runtime.last_active_at.elapsed(),
-                    self.session_has_live_background_work(**session_id),
-                )
+                !runtime.driver.authoritative_stream()
+                    && session_is_reapable(
+                        session,
+                        runtime.last_active_at.elapsed(),
+                        self.session_has_live_background_work(**session_id),
+                    )
             })
             .map(|(session_id, _)| *session_id)
             .collect::<Vec<_>>();
@@ -2535,7 +2575,18 @@ impl Launcher {
         let Some(runtime) = self.runtimes.get_mut(&session_id) else {
             return;
         };
+        if runtime
+            .effective_access
+            .is_some_and(|(requested, _)| requested != options.mode)
+        {
+            runtime.effective_access = None;
+        }
         runtime.options_generation = runtime.options_generation.wrapping_add(1);
+        if runtime.options_pending || runtime.restart_when_idle {
+            return;
+        }
+        let rid = runtime.runtime_id;
+        runtime.options_pending = true;
         let generation = runtime.options_generation;
         let driver = runtime.driver.clone();
         cx.spawn(async move |launcher, cx| {
@@ -2544,14 +2595,31 @@ impl Launcher {
                 .spawn(async move { driver.apply_options(options) })
                 .await;
             let _ = launcher.update(cx, |launcher, cx| {
-                let is_current = launcher
+                let Some(runtime) = launcher
                     .runtimes
-                    .get(&session_id)
-                    .is_some_and(|runtime| runtime.options_generation == generation);
-                if is_current && !applied {
+                    .get_mut(&session_id)
+                    .filter(|r| r.runtime_id == rid)
+                else {
+                    return;
+                };
+                runtime.options_pending = false;
+                if !applied {
+                    if launcher
+                        .state
+                        .sessions
+                        .iter()
+                        .any(|s| s.id == session_id && s.is_busy())
+                    {
+                        runtime.restart_when_idle = true;
+                        return;
+                    }
                     launcher.reset_session_runtime(session_id);
-                    cx.notify();
+                } else if runtime.options_generation != generation {
+                    launcher.apply_session_options(session_id, cx);
+                    return;
                 }
+                launcher.drain_queued_message(session_id, cx);
+                cx.notify();
             });
         })
         .detach();
@@ -2684,6 +2752,62 @@ impl Launcher {
         .detach();
     }
 
+    /// Worktree materialization and process launch can outlive a settings
+    /// edit. Reuse the completed workspace, but never send the first prompt
+    /// or goal through a process that started with the old access mode.
+    fn refresh_prepared_launch(
+        &mut self,
+        session_id: Uuid,
+        prepared: &mut PreparedSubmission,
+        submission: Option<&ComposerSubmission>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((provider, started)) = prepared.started_with.as_ref() else {
+            return false;
+        };
+        if !matches!(prepared.driver, Some(Ok(_))) || self.runtimes.contains_key(&session_id) {
+            return false;
+        }
+        let Some(session) = self.state.sessions.iter().find(|s| s.id == session_id) else {
+            return false;
+        };
+        let cwd = started.cwd.clone();
+        let request = self.driver_start_request_for_session(session, cwd.clone());
+        if request.as_ref().is_ok_and(|next| {
+            launch_still_matches((*provider, started), (next.provider, &next.options))
+        }) {
+            return false;
+        }
+        if let Some(Ok(old)) = prepared.driver.take() {
+            old.handle.close();
+        }
+        let workspace = prepared.workspace.clone();
+        let submission = submission.cloned();
+        if submission.is_none() {
+            self.promptless_runtime_starts.insert(session_id);
+        }
+        cx.spawn(async move |launcher, cx| {
+            let prepared = cx
+                .background_executor()
+                .spawn(async move { launch_in_workspace(workspace, cwd, Some(request)) })
+                .await;
+            let _ = launcher.update(cx, |launcher, cx| {
+                if let Some(submission) = submission {
+                    launcher.finish_submission_preparation(
+                        session_id,
+                        submission,
+                        Ok(prepared),
+                        cx,
+                    );
+                } else {
+                    launcher.finish_goal_runtime_start(session_id, Ok(prepared), cx);
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
     fn finish_goal_runtime_start(
         &mut self,
         session_id: Uuid,
@@ -2707,7 +2831,13 @@ impl Launcher {
                 return;
             }
         };
-        let PreparedSubmission { workspace, driver } = prepared;
+        let mut prepared = prepared;
+        if self.refresh_prepared_launch(session_id, &mut prepared, None, cx) {
+            return;
+        }
+        let PreparedSubmission {
+            workspace, driver, ..
+        } = prepared;
         if !self
             .state
             .sessions
@@ -2771,6 +2901,9 @@ impl Launcher {
                 controls_changed_at: Instant::now(),
                 driver: prepared.handle,
                 options_generation: 0,
+                options_pending: false,
+                restart_when_idle: false,
+                effective_access: None,
                 events: prepared.events,
                 pending_events: VecDeque::new(),
                 pending_steers: VecDeque::new(),
@@ -2836,7 +2969,7 @@ impl Launcher {
         submission: ComposerSubmission,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.selected_session().cloned() else {
+        let Some(session) = self.selected_session() else {
             return;
         };
         if !session.is_busy() {
@@ -2846,26 +2979,95 @@ impl Launcher {
         // A turn that has not reached the provider yet cannot be steered; the
         // driver reports the outcome asynchronously via SteerAccepted or
         // SteerRejected once it is handed off.
-        if !self.session_can_steer(&session) {
+        if !self.session_can_steer(session) {
             self.enqueue_follow_up_submission(session.id, submission, cx);
             return;
         }
-        let provider_prompt = self.resolve_skill_submission(session.provider, &submission.prompt);
-        if let Some(runtime) = self.runtimes.get_mut(&session.id) {
-            runtime.driver.steer(provider_prompt);
-            runtime.pending_steers.push_back(submission);
-        } else {
-            self.enqueue_follow_up_submission(session.id, submission, cx);
+        let mut submission = submission;
+        if submission.queued_message_id.is_none() {
+            submission
+                .resolve_once(self.resolve_skill_submission(session.provider, &submission.prompt));
         }
+        let session_id = session.id;
+        let turn_id = session.active_turn_id();
+        let options = self.session_options(session);
+        let queued = submission.into_queued_message();
+        let id = queued.id;
+        let retained = session.queued_messages.iter().any(|row| row.id == id);
+        let Some(runtime) = self.runtimes.get_mut(&session_id) else {
+            if !retained {
+                self.enqueue_follow_up_submission(
+                    session_id,
+                    ComposerSubmission::from_queued_message(queued),
+                    cx,
+                );
+            }
+            return;
+        };
+        let runtime_id = runtime.runtime_id;
+        let reply = match dispatch_steer(&mut runtime.pending_steers, queued, |message| {
+            runtime.driver.steer(turn_id, message, options)
+        }) {
+            Ok(Some(reply)) => reply,
+            Ok(None) => return,
+            Err((error, draft)) => {
+                // Nothing reached the daemon. An existing queue row is intact.
+                if !retained {
+                    self.restore_paused_submission(session_id, *draft, cx);
+                }
+                self.show_warning_toast(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        cx.spawn(async move |launcher, cx| {
+            let Err(error) = reply.await else { return };
+            let _ = launcher.update(cx, |this, cx| {
+                let Some(runtime) = this
+                    .runtimes
+                    .get_mut(&session_id)
+                    .filter(|r| r.runtime_id == runtime_id)
+                else {
+                    return;
+                };
+                let Some(session) = this.state.sessions.iter().find(|s| s.id == session_id) else {
+                    return;
+                };
+                if retained && session.queued_messages.iter().any(|row| row.id == id) {
+                    // A rejected settings check leaves the row in place.
+                    // Unlock that same ID for an explicit user retry.
+                    let Some(index) = runtime
+                        .pending_steers
+                        .iter()
+                        .position(|s| s.queued_message_id == Some(id))
+                    else {
+                        return;
+                    };
+                    runtime.pending_steers.remove(index);
+                } else if let Some(draft) =
+                    unconfirmed_steer_draft(session, &runtime.pending_steers, id)
+                {
+                    // Preserve an editable copy. A late receipt still owns
+                    // the original ID, and no automatic retry is safe here.
+                    this.restore_paused_submission(session_id, draft, cx);
+                } else {
+                    return;
+                }
+                this.show_warning_toast(tr!("session.steer_unknown", message = error.to_string()));
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
     pub(super) fn session_can_steer(&self, session: &AgentSession) -> bool {
         session_has_active_provider_turn(session)
-            && self
-                .runtimes
-                .get(&session.id)
-                .is_some_and(|runtime| runtime.driver.supports_steer())
+            && self.runtimes.get(&session.id).is_some_and(|runtime| {
+                !runtime.options_pending
+                    && !runtime.restart_when_idle
+                    && runtime.driver.supports_steer()
+            })
     }
 
     /// Resolve presentation-preserving composer syntax immediately before a
@@ -2894,6 +3096,13 @@ impl Launcher {
         submission.prompt = submission.prompt.trim().to_owned();
         if submission.prompt.is_empty() {
             return;
+        }
+        if submission.queued_message_id.is_none()
+            && let Some(session) = self.selected_session().filter(|s| s.id == session_id)
+        {
+            submission.resolve_once(
+                self.resolve_provider_submission(session.provider, &submission.prompt),
+            );
         }
         if let Some(session) = self.state.session_mut(session_id) {
             session
@@ -2966,17 +3175,34 @@ impl Launcher {
         message_id: Uuid,
         cx: &mut Context<Self>,
     ) {
+        if self.state.selected_session != Some(session_id) {
+            return;
+        }
+        let authoritative = self
+            .selected_session()
+            .is_some_and(|session| self.session_can_steer(session))
+            && self
+                .runtimes
+                .get(&session_id)
+                .is_some_and(|r| r.driver.authoritative_stream());
         let Some(message) = self.state.session_mut(session_id).and_then(|session| {
             let index = session
                 .queued_messages
                 .iter()
                 .position(|message| message.id == message_id)?;
+            if authoritative {
+                // Pending moves this ID out of the queue atomically. A save
+                // before that point would permanently retire the queue ID.
+                return Some(session.queued_messages[index].clone());
+            }
             session.updated_at = unix_time();
             Some(session.queued_messages.remove(index))
         }) else {
             return;
         };
-        self.save();
+        if !authoritative {
+            self.save();
+        }
         self.steer_composer_submission(ComposerSubmission::from_queued_message(message), cx);
     }
 
@@ -3032,6 +3258,7 @@ impl Launcher {
         };
         if session.is_busy()
             || session.queued_messages.is_empty()
+            || self.runtimes.get(&session_id).is_some_and(|r|r.options_pending)
             // Messages parked behind a promptless provider start stay
             // queued until that runtime installs.
             || self.promptless_runtime_starts.contains(&session_id)
@@ -3071,6 +3298,25 @@ impl Launcher {
         else {
             return;
         };
+        if !session
+            .provider
+            .access_modes()
+            .contains(&session.runtime_mode)
+        {
+            let mode = session.runtime_mode.label();
+            self.restore_paused_submission(session_id, submission, cx);
+            self.show_warning_toast(tr!("commands.invalid_mode", value = mode));
+            cx.notify();
+            return;
+        }
+        if self
+            .runtimes
+            .get(&session_id)
+            .is_some_and(|r| r.options_pending)
+        {
+            self.enqueue_follow_up_submission(session_id, submission, cx);
+            return;
+        }
         // A goal or restart already owns this session's next runtime.
         if self.promptless_runtime_starts.contains(&session_id) {
             self.enqueue_follow_up_submission(session_id, submission, cx);
@@ -3080,6 +3326,14 @@ impl Launcher {
         if session.status.is_busy() {
             self.enqueue_follow_up_submission(session_id, submission, cx);
             return;
+        }
+        // Capture composer expansion while the submitting workspace still
+        // owns the command index. Background preparation may outlive a switch.
+        let mut submission = submission;
+        if selected && submission.queued_message_id.is_none() {
+            submission.resolve_once(
+                self.resolve_provider_submission(session.provider, &submission.prompt),
+            );
         }
         let prompt = submission.prompt.clone();
         let human_prompt = submission.human_prompt();
@@ -3174,6 +3428,7 @@ impl Launcher {
                 submission,
                 Ok(PreparedSubmission {
                     workspace: plan.workspace,
+                    started_with: None,
                     driver: None,
                 }),
                 cx,
@@ -3210,6 +3465,13 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         if !self.submission_preparations.contains_key(&session_id) {
+            if let Ok(PreparedSubmission {
+                driver: Some(Ok(unused)),
+                ..
+            }) = prepared
+            {
+                unused.handle.close();
+            }
             return;
         }
         let selected = self.state.selected_session == Some(session_id);
@@ -3254,10 +3516,6 @@ impl Launcher {
                 return;
             }
         };
-        let PreparedSubmission {
-            workspace,
-            driver: prepared_driver,
-        } = prepared;
         // The turn began at accept time; it must still be the untouched one
         // this preparation belongs to. Cancellation is blocked while the
         // preparation set holds the session, so a mismatch means the session
@@ -3274,11 +3532,23 @@ impl Launcher {
                     })
             });
         if !can_start {
+            if let Some(Ok(unused)) = prepared.driver {
+                unused.handle.close();
+            }
             self.submission_preparations.remove(&session_id);
             cx.notify();
             return;
         }
 
+        let mut prepared = prepared;
+        if self.refresh_prepared_launch(session_id, &mut prepared, Some(&submission), cx) {
+            return;
+        }
+        let PreparedSubmission {
+            workspace,
+            driver: prepared_driver,
+            ..
+        } = prepared;
         let workspace_changed = self.state.session_mut(session_id).is_some_and(|session| {
             let changed = session.workspace != workspace;
             session.workspace = workspace;
@@ -3306,19 +3576,16 @@ impl Launcher {
             runtime.pending_computer_approval = None;
             runtime.last_active_at = Instant::now();
         }
-        let provider = self
-            .state
-            .sessions
-            .iter()
-            .find(|session| session.id == session_id)
-            .map(|session| session.provider)
-            .unwrap_or(self.state.last_provider);
-        // Provider syntax resolves here, at the seam between the transcript
-        // and the transport. The user message keeps the typed slash form,
-        // while templates expand and skills adopt provider-native syntax.
-        // Claude's commands pass through untouched; its CLI owns expansion.
-        let prompt = submission.prompt;
-        let driver_prompt = self.resolve_provider_submission(provider, &prompt);
+        let driver_prompt = submission.prompt;
+        let Some(session) = self.state.sessions.iter().find(|s| s.id == session_id) else {
+            return;
+        };
+        let context = launcher_client::TurnContext {
+            revision: None,
+            expected: self.session_options(session).into(),
+            display_content: submission.display_content,
+            attachments: submission.attachments,
+        };
         // The turn and its user message landed at accept time. Their ids go
         // with the prompt so every other client attached to the runtime
         // mirrors the same rows instead of minting its own.
@@ -3330,7 +3597,7 @@ impl Launcher {
             .map(submitted_prompt_identity)
             .unwrap_or((None, None));
         match driver {
-            Ok(driver) => driver.prompt(driver_prompt, turn_id, message_id),
+            Ok(driver) => driver.prompt(driver_prompt, turn_id, message_id, context),
             Err(error) => {
                 let message = tr!("errors.start_agent", error = error);
                 if let Some(session) = self.state.session_mut(session_id) {
@@ -3434,6 +3701,12 @@ impl Launcher {
             }
             self.provider_model_discoveries_pending
                 .remove(&probe.provider);
+            if self
+                .provider_probe(probe.provider)
+                .is_some_and(|old| old.instance_id != probe.instance_id)
+            {
+                self.reset_instance_quota(probe.provider);
+            }
             if let Some(existing) = self
                 .probes
                 .iter_mut()
@@ -3478,6 +3751,7 @@ impl Launcher {
             collect_driver_window(&runtime.events, &mut runtime.pending_events);
             launcher_diagnostics::pending(runtime.pending_events.len() + runtime.events.len());
             let mut runtime_changed = false;
+            let mut checkpoint = false;
             let mut background_changed = false;
             let mut markdown_changed = false;
             let mut keep_runtime = true;
@@ -3496,13 +3770,15 @@ impl Launcher {
                     event,
                     DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta { .. })
                 );
-                force_save |= matches!(
+                checkpoint |= matches!(
                     event,
                     DriverEvent::Connected { .. }
                         | DriverEvent::AgentPresetSelected(_)
                         | DriverEvent::AutoTitleUpdated(_)
                         | DriverEvent::Permission { .. }
                         | DriverEvent::PromptSubmitted { .. }
+                        | DriverEvent::SteerReceipt(_)
+                        | DriverEvent::RequestResolved { .. }
                         | DriverEvent::SteerAccepted { .. }
                         | DriverEvent::SteerRejected { .. }
                         | DriverEvent::TurnFinished { .. }
@@ -3519,10 +3795,13 @@ impl Launcher {
                     event,
                     DriverEvent::TextDelta(_) | DriverEvent::ReasoningDelta(_)
                 );
+                // Provider frames on a receipt-capable daemon are already
+                // durable at this cursor. Only send back local mutations and
+                // checkpoints, never a second snapshot for each delta.
                 if matches!(event, DriverEvent::RuntimeEventCursorAdvanced(_)) {
                     // Persist replay progress, but an acknowledgement alone
                     // changes no rows (including after background output).
-                    persisted_state_changed = true;
+                    persisted_state_changed |= !runtime.driver.authoritative_stream();
                 } else if background_output_delta {
                     // The registry batches log text into SharedString at 10Hz;
                     // repainting and saving for every provider chunk would
@@ -3556,11 +3835,22 @@ impl Launcher {
                 }
             }
             runtime.stream_remeasure_pending = markdown_changed;
+            let legacy_save = !runtime.driver.authoritative_stream();
             if keep_runtime {
+                let restart = runtime.restart_when_idle
+                    && self
+                        .state
+                        .sessions
+                        .iter()
+                        .any(|s| s.id == session_id && !s.is_busy());
                 self.runtimes.insert(session_id, runtime);
+                if restart {
+                    self.reset_session_runtime(session_id);
+                }
             }
             changed |= runtime_changed || background_changed;
-            persisted_state_changed |= runtime_changed;
+            force_save |= checkpoint;
+            persisted_state_changed |= runtime_changed && (legacy_save || checkpoint);
             // Acknowledgements, periodic background snapshots and follow-up
             // measurements must not keep the task animations running.
             if runtime_changed {
@@ -3696,9 +3986,136 @@ impl DrainTimer {
     }
 }
 
+// A queued row stays visible until the daemon publishes Pending. Repeated
+// clicks in that interval must neither resend it nor reserve a second slot.
+fn dispatch_steer<T>(
+    pending: &mut VecDeque<ComposerSubmission>,
+    message: QueuedMessage,
+    send: impl FnOnce(QueuedMessage) -> anyhow::Result<T>,
+) -> Result<Option<T>, (anyhow::Error, Box<ComposerSubmission>)> {
+    if pending
+        .iter()
+        .any(|s| s.queued_message_id == Some(message.id))
+    {
+        return Ok(None);
+    }
+    let result = send(message.clone());
+    let submission = ComposerSubmission::from_queued_message(message);
+    match result {
+        Ok(reply) => {
+            pending.push_back(submission);
+            Ok(Some(reply))
+        }
+        Err(error) => Err((error, Box::new(submission))),
+    }
+}
+
+fn unconfirmed_steer_draft(
+    session: &AgentSession,
+    pending: &VecDeque<ComposerSubmission>,
+    id: Uuid,
+) -> Option<ComposerSubmission> {
+    if session
+        .pending_steers
+        .iter()
+        .flatten()
+        .any(|row| row.id == id)
+        || session.queued_messages.iter().any(|row| row.id == id)
+        || session.messages.iter().any(|message| message.id == id)
+    {
+        return None;
+    }
+    pending
+        .iter()
+        .find(|s| s.queued_message_id == Some(id))
+        .cloned()
+}
+
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn unsent_steers_recover_presentation_and_lost_acks_do_not_requeue() {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Cursor);
+        session.begin_turn("running");
+        let mut pending = VecDeque::new();
+        let message = QueuedMessage::with_presentation(
+            "expanded @attachment",
+            Some("/skill".into()),
+            vec![MessageAttachment {
+                name: "attachment".into(),
+                mention: "attachment".into(),
+                path: "/tmp/attachment".into(),
+                is_dir: false,
+                is_image: false,
+                blob_reference: Some("blob".into()),
+            }],
+        );
+        let id = message.id;
+        let (_, draft) =
+            dispatch_steer::<()>(&mut pending, message.clone(), |_| anyhow::bail!("closed"))
+                .unwrap_err();
+        assert_eq!(draft.display_content.as_deref(), Some("/skill"));
+        assert_eq!(draft.attachments[0].blob_reference.as_deref(), Some("blob"));
+        assert!(pending.is_empty());
+        let reply = dispatch_steer(&mut pending, message.clone(), |_| Ok("waiting")).unwrap();
+        assert_eq!(reply, Some("waiting"));
+        let duplicate =
+            dispatch_steer::<()>(&mut pending, message.clone(), |_| panic!("resent")).unwrap();
+        assert!(duplicate.is_none());
+        assert_eq!(pending.len(), 1);
+        let draft = unconfirmed_steer_draft(&session, &pending, id).unwrap();
+        assert_eq!(draft.queued_message_id, Some(id));
+        assert_eq!(draft.display_content.as_deref(), Some("/skill"));
+        assert!(session.queued_messages.is_empty());
+        session.queued_messages.push(message.clone());
+        assert!(unconfirmed_steer_draft(&session, &pending, id).is_none());
+        session.apply_steer_receipt(&launcher_protocol::model::SteerReceipt {
+            turn_id: session.active_turn_id().unwrap(),
+            submission: message,
+            outcome: launcher_protocol::model::SteerOutcome::Pending,
+            evidence: None,
+            reason: None,
+        });
+        assert!(session.queued_messages.is_empty());
+        assert!(unconfirmed_steer_draft(&session, &pending, id).is_none());
+    }
+
+    #[test]
+    fn a_cold_launch_is_rechecked_after_worktree_preparation() {
+        let launched = DriverStartOptions {
+            binary: "cli".into(),
+            cwd: "/repo/worktree".into(),
+            mode: RuntimeMode::FullAccess,
+            model: None,
+            reasoning_effort: None,
+            service_tier: None,
+            context_window: None,
+            agent_preset: None,
+            computer_use_enabled: false,
+            provider_cursor: None,
+        };
+        let matches = |kind, latest: &DriverStartOptions| {
+            launch_still_matches((ProviderKind::Codex, &launched), (kind, latest))
+        };
+        assert!(matches(ProviderKind::Codex, &launched));
+        assert!(!matches(ProviderKind::Claude, &launched));
+        assert!(!matches(
+            ProviderKind::Codex,
+            &DriverStartOptions {
+                mode: RuntimeMode::Ask,
+                ..launched.clone()
+            }
+        ));
+        assert!(!matches(
+            ProviderKind::Codex,
+            &DriverStartOptions {
+                model: Some("updated".into()),
+                ..launched.clone()
+            }
+        ));
+    }
 
     #[test]
     fn a_queued_prompt_waits_for_steer_replies_and_exit_but_not_background_work() {

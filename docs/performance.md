@@ -198,3 +198,44 @@ alternatively fold activities into the virtualized list as block-granularity
 rows. Smaller levers, in memory and unproven: stable
 `StyledText` element ids for gpui's per-element layout memo, and the per-row
 `Message` clones in the row builder.
+
+## Provider delivery and storage checks
+
+The first nonempty text delta bypasses the daemon's 100 ms batching window,
+including after reasoning. Later text keeps the normal batching rules and the
+desktop's 120 ms stream frame schedule. An authoritative daemon writes each
+batch before fan-out. Clients can skip periodic projection saves during a pure
+stream while still persisting edits and checkpoints. A pure text or reasoning
+continuation and its cursor do not advance the desktop's dirty generation on
+an authoritative connection. An unrelated preference save then avoids copying
+a transcript that has no pending local edits.
+
+| Diagnostic | Measurement |
+| --- | --- |
+| `provider.driver_started` | Runtime setup through creation of the local driver handle |
+| `provider.prompt_dispatched` | Daemon acceptance, durable prompt write and handoff to the driver, tagged cold or warm |
+| `provider.first_output` and `provider.first_text` | First reasoning or text, and first nonempty text, measured from the provider turn start |
+| `provider.first_text_committed` | Acceptance through durable first text and fan-out, including gate wait and remaining channel depth |
+| `provider.persist_batch` | Wait for the shared state lock, time inside it, and serialized event bytes for slow batches or every 64th cursor |
+| `provider.title_completed` and `provider.title_failed` | Codex title call duration and provider-reported token count when present |
+
+The [incremental persistence path](../crates/launcher-core/src/persistence/streaming.rs)
+handles a single continuation of an existing assistant message. It checks the
+cursor, stored JSON header, message fingerprint, active turn and streaming state.
+A mismatch uses the regular writer. Both paths update the session cursor,
+message and journal in one transaction. Older JSON rows remain readable.
+
+Run the local benchmarks with no model service or UI.
+
+```sh
+cargo test --locked -p launcher-core --lib -- --ignored --nocapture --test-threads=1 benchmark_first_text_commit provider_review_history_cost
+```
+
+The first benchmark uses 24 pairs of fresh and reused mock runtimes. It measures
+daemon submission through observable persisted text. CLI startup, inference,
+socket transit and paint are outside this sample. The second measures 100
+steady-state 32-byte appends after ten warmups for each history size. Compare
+runs with the same build profile on the same machine. The
+`large_completed_commands_fit_the_live_budget_and_load_in_the_owning_session`
+test also checks the encoded activity size against both 1 KiB and 10% of the
+original 8 KiB command event. This budget covers the activity frame alone.

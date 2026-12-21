@@ -1,3 +1,4 @@
+import { supportsAccessMode } from '@launcher/client';
 import { BottomSheetFlatList } from '@expo/ui/community/bottom-sheet';
 import type { ProviderKind, ProviderModel, RuntimeMode } from '@launcher/client';
 import * as Haptics from 'expo-haptics';
@@ -465,12 +466,13 @@ function ModelSearchField({
 const ACCESS_MODES: Array<{ id: RuntimeMode; description: string }> = [
   { id: 'ask', description: 'Approve every command and file edit.' },
   { id: 'autoAcceptEdits', description: 'Edits apply automatically; commands still ask.' },
-  { id: 'auto', description: 'Works autonomously inside the project.' },
-  { id: 'fullAccess', description: 'No approval prompts. The agent acts freely.' },
+  { id: 'auto', description: 'Use provider defaults and review outstanding requests.' },
+  { id: 'fullAccess', description: 'Allow commands and edits without approval.' },
 ];
 
 /** Access-mode picker mirroring the desktop composer's access control. */
 export function AccessSheet({
+  provider,
   visible,
   onDismiss,
   mode,
@@ -478,12 +480,13 @@ export function AccessSheet({
 }: {
   visible: boolean;
   onDismiss: () => void;
+  provider: import('@launcher/client').ProviderKind;
   mode: RuntimeMode;
   onApply: (mode: RuntimeMode) => void;
 }) {
   return (
     <Sheet onDismiss={onDismiss} title="Agent access" visible={visible}>
-      {ACCESS_MODES.map((item) => (
+      {ACCESS_MODES.filter((item) => supportsAccessMode(provider, item.id)).map((item) => (
         <SheetRow
           description={item.description}
           key={item.id}

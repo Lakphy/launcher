@@ -66,6 +66,17 @@ impl Launcher {
             .filter(|(_, p)| self.provider_enabled(*p))
     }
 
+    pub(super) fn reset_instance_quota(&mut self, provider: ProviderKind) {
+        self.clear_plan_usage(provider);
+        self.quota_page.has_observations.remove(&provider);
+        if self.quota_page.provider == Some(provider) {
+            self.quota_page.generation += 1;
+            self.quota_page.samples = None;
+            self.quota_page.history = None;
+            self.quota_page.error = None;
+        }
+    }
+
     pub(super) fn open_quota_history(&mut self, cx: &mut Context<Self>) {
         self.quota_page.manual_provider = None;
         self.load_quota_history(cx);
@@ -560,7 +571,8 @@ impl Launcher {
         .when(!refresh_disabled, |el| {
             el.on_activation(cx, move |s, _, cx| {
                 if matches!(s.active_page, Some(AppPage::Provider(_))) {
-                    if s.provider_enabled(provider) && !s.plan_usage_pending.contains_key(&provider) {
+                    if s.provider_enabled(provider) && !s.plan_usage_pending.contains_key(&provider)
+                    {
                         s.refresh_plan_usage_for(provider, true, cx);
                         cx.notify();
                     }
@@ -737,6 +749,9 @@ impl Launcher {
                     )),
             );
         }
+        if let Some(instance) = self.instance_status(provider) {
+            page = page.child(instance);
+        }
         // Account state can change while older observations are still available.
         if let Some(status) = self.quota_status(provider) {
             page = page.child(status);
@@ -764,16 +779,11 @@ impl Launcher {
                 if visible_mask == 0 && total_series > 0 {
                     visible_mask = u64::MAX;
                 }
-                let focused_series = self
-                    .quota_page
-                    .hovered_series
-                    .as_deref()
-                    .and_then(|key| {
-                        history
-                            .series
-                            .iter()
-                            .position(|s| s.key == key && !self.quota_page.hidden_series.contains(&s.key))
-                    });
+                let focused_series = self.quota_page.hovered_series.as_deref().and_then(|key| {
+                    history.series.iter().position(|s| {
+                        s.key == key && !self.quota_page.hidden_series.contains(&s.key)
+                    })
+                });
 
                 let latest_measured_at = history.observations.last().map(|obs| obs.at);
                 let mut legend = div().w_full().flex().flex_wrap().gap(px(10.));
@@ -975,19 +985,17 @@ impl Launcher {
                         .px(px(18.))
                         .py(px(16.))
                         .child(legend.pb(px(14.)).border_b_1().border_color(theme.border))
-                        .child(
-                            div().pt(px(8.)).child(QuotaPlot {
-                                history: Arc::clone(history),
-                                ticks: view.ticks.clone(),
-                                start: view.start,
-                                end: view.end,
-                                height: chart_height,
-                                theme,
-                                provider,
-                                visible_mask,
-                                focused_series,
-                            }),
-                        )
+                        .child(div().pt(px(8.)).child(QuotaPlot {
+                            history: Arc::clone(history),
+                            ticks: view.ticks.clone(),
+                            start: view.start,
+                            end: view.end,
+                            height: chart_height,
+                            theme,
+                            provider,
+                            visible_mask,
+                            focused_series,
+                        }))
                         .child(
                             div()
                                 .mt(px(10.))
@@ -1153,7 +1161,11 @@ fn render_anchor_card(anchor: &QuotaAnchor, now: i64, theme: Theme) -> impl Into
                         .text_size(tokens::font::page_title())
                         .line_height(tokens::font::page_title_line())
                         .text_color(theme.text)
-                        .child(format!("{:.2} {}", balance.remaining, balance.display_unit())),
+                        .child(format!(
+                            "{:.2} {}",
+                            balance.remaining,
+                            balance.display_unit()
+                        )),
                 ),
         );
         style += 1;

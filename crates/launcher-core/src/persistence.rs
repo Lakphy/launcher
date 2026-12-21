@@ -17,7 +17,9 @@ pub(crate) mod journal;
 mod recovery;
 #[cfg(test)]
 mod recovery_tests;
+mod streaming;
 pub(crate) mod subagents;
+pub(crate) mod tool_outputs;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -701,10 +703,13 @@ impl PersistedState {
 fn externalize_blobs(
     state: &mut PersistedState,
     blobs: &BlobStore,
+    text_only: Option<Uuid>,
 ) -> Vec<((usize, usize, usize, usize), String)> {
     let mut undo = Vec::new();
     for (s, session) in state.sessions.iter_mut().enumerate() {
-        if !state.dirty_sessions.contains(&session.id) {
+        // A text append cannot introduce new tool images. Other dirty
+        // sessions in the same transaction still need their usual scan.
+        if Some(session.id) == text_only || !state.dirty_sessions.contains(&session.id) {
             continue;
         }
         for (b, block) in session.transcript_blocks.iter_mut().enumerate() {
@@ -1459,7 +1464,7 @@ impl StateStore {
     /// Persists whatever the app marked as changed, so a streaming turn writes
     /// one session row and a selection change writes no rows at all.
     pub fn save(&self, state: &mut PersistedState) -> io::Result<()> {
-        self.save_changes(state, None, None)
+        self.save_changes(state, None, None, None, &[])
     }
 
     fn save_changes(
@@ -1467,9 +1472,11 @@ impl StateStore {
         state: &mut PersistedState,
         removed: Option<Uuid>,
         change: Option<&journal::Change>,
+        append: Option<streaming::TextAppend>,
+        outputs: &[tool_outputs::ToolOutput],
     ) -> io::Result<()> {
-        let undo = externalize_blobs(state, &self.blobs);
-        if let Err(error) = self.commit_changes(state, removed, change) {
+        let undo = externalize_blobs(state, &self.blobs, append.as_ref().map(|a| a.session_id));
+        if let Err(error) = self.commit_changes(state, removed, change, append, outputs) {
             for ((s, b, a, i), original) in undo {
                 state.sessions[s].transcript_blocks[b].activities[a].image_urls[i] = original;
             }
@@ -1484,6 +1491,8 @@ impl StateStore {
         state: &mut PersistedState,
         deleted: Option<Uuid>,
         change: Option<&journal::Change>,
+        append: Option<streaming::TextAppend>,
+        outputs: &[tool_outputs::ToolOutput],
     ) -> io::Result<()> {
         let mut guard = self.storage.lock();
         if guard.is_none() {
@@ -1560,6 +1569,7 @@ impl StateStore {
         // does not leave this connection believing rows it never wrote are on
         // disk — which would make the next save skip them for good.
         let mut written_messages = Vec::new();
+        let mut written_tail = None;
         for session in &mut state.sessions {
             if !session.has_started() {
                 // Preserve a daemon-owned projection even if it was saved
@@ -1611,13 +1621,20 @@ impl StateStore {
             }) {
                 subagents::prune(&transaction, session.id, Some(session))?;
             }
-            let data = session_data(session)?;
             transaction
                 .execute(
                     UPSERT_SESSION,
                     rusqlite::params_from_iter(session_params(session)),
                 )
                 .map_err(to_io_error)?;
+            if let Some(append) = append.as_ref().filter(|a| a.session_id == session.id)
+                && let Some(cache) = storage.written_messages.get(&session.id)
+                && let Some(tail) = append.try_write(&transaction, session, cache)?
+            {
+                written_tail = Some((session.id, tail));
+                continue;
+            }
+            let data = session_data(session)?;
             transaction
                 .execute(UPSERT_SESSION_DETAIL, params![session.id.to_string(), data])
                 .map_err(to_io_error)?;
@@ -1657,6 +1674,11 @@ impl StateStore {
                 .map_err(to_io_error)?;
         }
 
+        if !outputs.is_empty()
+            && let Some(change) = change
+        {
+            tool_outputs::write(&transaction, change.session_id, outputs)?;
+        }
         if !self.desktop_files {
             for session in &state.sessions {
                 if live.contains(&session.id)
@@ -1686,6 +1708,13 @@ impl StateStore {
         }
         for (session_id, fingerprints) in written_messages {
             storage.written_messages.insert(session_id, fingerprints);
+        }
+        if let Some((session_id, (id, hash))) = written_tail {
+            storage
+                .written_messages
+                .get_mut(&session_id)
+                .expect("append requires a committed message index")
+                .insert(id, hash);
         }
         Ok(())
     }
@@ -1783,6 +1812,7 @@ fn session_skeleton(row: SessionColumns) -> io::Result<AgentSession> {
         updated_at: updated_at as u64,
         last_reply_at: last_reply_at.map(|at| at as u64),
         provider_cursor: None,
+        provider_instance_id: None,
         available_commands: Vec::new(),
         thread_goal: None,
         context_usage: None,
@@ -1792,6 +1822,7 @@ fn session_skeleton(row: SessionColumns) -> io::Result<AgentSession> {
         transcript_blocks: Vec::new(),
         turns: Vec::new(),
         queued_messages: Vec::new(),
+        pending_steers: None,
         detail_loaded: false,
     })
 }
@@ -1837,8 +1868,18 @@ fn session_data(session: &mut AgentSession) -> io::Result<String> {
     let value = serde_json::to_value(&*session);
     session.messages = messages;
     let mut value = value.map_err(to_io_error)?;
-    if let Some(object) = value.as_object_mut() {
-        object.remove("messages");
+    let object = value
+        .as_object_mut()
+        .expect("session serializes as an object");
+    object.remove("messages");
+    if let Some(header) = streaming::header(session) {
+        object.remove("runtime_event_cursor");
+        object.remove("updated_at");
+        let mut bytes = header.to_vec();
+        serde_json::to_writer(&mut bytes, &value).map_err(to_io_error)?;
+        // The header includes the opening brace and ends with a comma.
+        bytes[header.len()] = b' ';
+        return String::from_utf8(bytes).map_err(to_io_error);
     }
     serde_json::to_string(&value).map_err(to_io_error)
 }
@@ -1858,6 +1899,43 @@ const UPSERT_MESSAGE: &str = "INSERT INTO messages(
          created_at = excluded.created_at,
          streaming  = excluded.streaming
      WHERE messages.session_id = excluded.session_id";
+
+fn write_message(
+    transaction: &Connection,
+    session_id: &str,
+    position: usize,
+    message: &Message,
+) -> io::Result<()> {
+    let attachments = if message.attachments.is_empty() {
+        "[]".to_owned()
+    } else {
+        serde_json::to_string(&message.attachments).map_err(to_io_error)?
+    };
+    let changed = transaction
+        .execute(
+            UPSERT_MESSAGE,
+            params![
+                message.id.to_string(),
+                session_id,
+                message.turn_id.map(|id| id.to_string()),
+                position as i64,
+                tag_of(message.role),
+                message.content,
+                message.display_content,
+                attachments,
+                message.created_at as i64,
+                message.streaming,
+            ],
+        )
+        .map_err(to_io_error)?;
+    if changed == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "message belongs to another session",
+        ));
+    }
+    Ok(())
+}
 
 /// Replaces a session's messages with the given list.
 ///
@@ -1880,7 +1958,6 @@ fn write_messages(
     written: Option<&HashMap<Uuid, u64>>,
     append_only: bool,
 ) -> io::Result<HashMap<Uuid, u64>> {
-    use rusqlite::types::Value;
     let session_id = session.id.to_string();
     let mut current = HashMap::with_capacity(session.messages.len());
     // A provider batch can finish or extend the prior tail and append new
@@ -1905,39 +1982,7 @@ fn write_messages(
         if written.and_then(|rows| rows.get(&message.id)) == Some(&fingerprint) {
             continue;
         }
-        let attachments = if message.attachments.is_empty() {
-            "[]".to_owned()
-        } else {
-            serde_json::to_string(&message.attachments).map_err(to_io_error)?
-        };
-        let changed = transaction
-            .execute(
-                UPSERT_MESSAGE,
-                rusqlite::params_from_iter([
-                    Value::Text(message.id.to_string()),
-                    Value::Text(session_id.clone()),
-                    message
-                        .turn_id
-                        .map_or(Value::Null, |id| Value::Text(id.to_string())),
-                    Value::Integer(position as i64),
-                    Value::Text(tag_of(message.role)),
-                    Value::Text(message.content.clone()),
-                    message
-                        .display_content
-                        .clone()
-                        .map_or(Value::Null, Value::Text),
-                    Value::Text(attachments),
-                    Value::Integer(message.created_at as i64),
-                    Value::Integer(i64::from(message.streaming)),
-                ]),
-            )
-            .map_err(to_io_error)?;
-        if changed == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "message belongs to another session",
-            ));
-        }
+        write_message(transaction, &session_id, position, message)?;
     }
     let mut obsolete = Vec::new();
     if let Some(previous) = written {

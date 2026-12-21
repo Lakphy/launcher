@@ -1124,6 +1124,7 @@ impl Launcher {
     pub(super) fn set_runtime_mode(&mut self, mode: RuntimeMode, cx: &mut Context<Self>) {
         let Some((session_id, session_changed)) = self
             .selected_session()
+            .filter(|session| session.provider.access_modes().contains(&mode))
             .map(|session| (session.id, session.runtime_mode != mode))
         else {
             return;
@@ -1493,27 +1494,44 @@ impl Launcher {
         };
 
         if should_submit {
-            let Some(runtime) = self.runtimes.get_mut(&session_id) else {
-                return;
-            };
-            let Some(pending) = runtime.pending_user_input.take() else {
-                return;
-            };
-            let answers = pending.answers();
-            runtime
-                .driver
-                .respond_user_input(pending.request_id, answers);
-            runtime.controls_changed_at = Instant::now();
-            if runtime.pending_permission.is_none()
-                && let Some(session) = self.state.sessions.iter_mut().find(|s| s.id == session_id)
-            {
-                session.status = SessionStatus::Working;
-            }
-            self.user_input_answer
-                .update(cx, |input, cx| input.clear(cx));
+            self.finish_user_input(None, cx);
         } else {
             self.sync_user_input_answer(cx);
+            cx.notify();
         }
+    }
+
+    /// Cancel only the prompt that was on screen when the button was built.
+    /// Codex maps an empty response to cancellation, discarding partial input.
+    pub(super) fn finish_user_input(&mut self, cancel: Option<&str>, cx: &mut Context<Self>) {
+        let Some(session_id) = self.state.selected_session else {
+            return;
+        };
+        let Some(runtime) = self.runtimes.get_mut(&session_id) else {
+            return;
+        };
+        let Some(pending) = runtime
+            .pending_user_input
+            .take_if(|pending| cancel.is_none_or(|request_id| pending.request_id == request_id))
+        else {
+            return;
+        };
+        let answers = if cancel.is_some() {
+            Vec::new()
+        } else {
+            pending.answers()
+        };
+        runtime
+            .driver
+            .respond_user_input(pending.request_id, answers);
+        runtime.controls_changed_at = Instant::now();
+        if runtime.pending_permission.is_none()
+            && let Some(session) = self.state.sessions.iter_mut().find(|s| s.id == session_id)
+        {
+            session.status = SessionStatus::Working;
+        }
+        self.user_input_answer
+            .update(cx, |input, cx| input.clear(cx));
         cx.notify();
     }
 

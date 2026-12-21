@@ -639,6 +639,7 @@ fn crashed_submission_is_interrupted_and_requires_explicit_review_without_redeli
         Uuid::new_v4(),
         id,
         &Command::Prompt {
+            context: None,
             prompt: "do not repeat".into(),
             turn_id: Some(turn),
             message_id: Some(session.messages.last().unwrap().id),
@@ -909,7 +910,7 @@ fn streaming_over_48_mib_keeps_old_message_allocations_and_rolls_back_on_failure
     let start = std::time::Instant::now();
     for _ in 0..10 {
         store
-            .apply_runtime(&mut state, 0, &change, |s| {
+            .apply_runtime(&mut state, 0, &change, &[], &[], |s| {
                 s.messages.last_mut().unwrap().content.push('b');
                 Ok(())
             })
@@ -924,7 +925,7 @@ fn streaming_over_48_mib_keeps_old_message_allocations_and_rolls_back_on_failure
     db.execute_batch("CREATE TRIGGER fail_write BEFORE INSERT ON session_events BEGIN SELECT RAISE(ABORT,'injected write error'); END;").unwrap();
     assert!(
         store
-            .apply_runtime(&mut state, 0, &change, |s| {
+            .apply_runtime(&mut state, 0, &change, &[], &[], |s| {
                 s.messages.last_mut().unwrap().content.push('c');
                 Ok(())
             })

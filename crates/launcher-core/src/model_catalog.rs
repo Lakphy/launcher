@@ -11,6 +11,7 @@ use agent_client_protocol::{Agent, Client, UntypedMessage};
 use serde_json::{Value, json};
 
 use crate::model::{ProviderAgentPreset, ProviderKind, ProviderModel, ProviderModelOption};
+use crate::provider_instance::Instance;
 use launcher_protocol::model_catalog::normalize_cursor_reasoning_effort;
 
 const MODEL_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -128,9 +129,10 @@ pub fn discover_catalog(
     provider: ProviderKind,
     binary: &Path,
 ) -> (Vec<ProviderModel>, Vec<ProviderAgentPreset>) {
-    let (models, presets) = discover_live_catalog(provider, binary);
-    let models = models
-        .unwrap_or_else(|| cached_models(provider).unwrap_or_else(|| fallback_models(provider)));
+    let (models, presets, instance) = discover_live_catalog(provider, binary);
+    let models = models.unwrap_or_else(|| {
+        cached_models(provider, &instance).unwrap_or_else(|| fallback_models(provider))
+    });
     (models, presets)
 }
 
@@ -138,7 +140,12 @@ pub fn discover_catalog(
 pub(crate) fn discover_live_catalog(
     provider: ProviderKind,
     binary: &Path,
-) -> (Option<Vec<ProviderModel>>, Vec<ProviderAgentPreset>) {
+) -> (
+    Option<Vec<ProviderModel>>,
+    Vec<ProviderAgentPreset>,
+    Instance,
+) {
+    let instance = Instance::resolve(provider, binary);
     let (discovered, discovered_presets) = match provider {
         // Amp exposes stable agent modes rather than a model inventory. Keep
         // the picker aligned with the modes advertised by the current CLI.
@@ -158,15 +165,25 @@ pub(crate) fn discover_live_catalog(
         ProviderKind::Pi => (discover_pi_models(binary, PiDialect::Pi), None),
         ProviderKind::OhMyPi => (discover_pi_models(binary, PiDialect::OhMyPi), None),
     };
+    // The user can switch profiles while a slow discovery is in flight.
+    // Never publish its catalog or presets under a different instance.
+    let current = Instance::resolve(provider, binary);
+    if instance != current {
+        return (None, fallback_agent_presets(provider), current);
+    }
     let models = if discovered.is_empty() {
         None
     } else {
         let models = deduplicate(discovered);
-        write_cached_models(provider, &models);
+        let _ = write_models_file(
+            &model_cache_path(provider, &instance.id),
+            &instance.catalog,
+            &models,
+        );
         Some(models)
     };
     let presets = discovered_presets.unwrap_or_else(|| fallback_agent_presets(provider));
-    (models, presets)
+    (models, presets, instance)
 }
 
 static INSTANCE_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -181,7 +198,7 @@ pub fn set_cache_directory(directory: PathBuf) -> std::io::Result<()> {
 /// Where a provider's last discovered catalog is cached. Debug builds keep it
 /// in the checkout's gitignored `temp/` beside the debug database, so
 /// development never touches the installed app's cache.
-fn model_cache_path(provider: ProviderKind) -> PathBuf {
+fn model_cache_path(provider: ProviderKind, instance_id: &str) -> PathBuf {
     let directory = if let Some(directory) = INSTANCE_CACHE.get() {
         directory.clone()
     } else if cfg!(debug_assertions) {
@@ -195,36 +212,33 @@ fn model_cache_path(provider: ProviderKind) -> PathBuf {
             .join(crate::identity::DATA_DIRECTORY_NAME)
             .join("models")
     };
-    directory.join(format!("{}.json", provider.id()))
+    directory.join(format!("{}-{instance_id}.json", provider.id()))
 }
 
 /// The catalog cached by the last successful discovery, or `None` when no run
 /// has cached one or the file no longer parses. Reads the filesystem, so call
 /// it from the discovery thread, never from render.
-pub fn cached_models(provider: ProviderKind) -> Option<Vec<ProviderModel>> {
-    read_models_file(&model_cache_path(provider))
+pub(crate) fn cached_models(
+    provider: ProviderKind,
+    instance: &Instance,
+) -> Option<Vec<ProviderModel>> {
+    read_models_file(&model_cache_path(provider, &instance.id), &instance.catalog)
 }
 
-fn read_models_file(path: &Path) -> Option<Vec<ProviderModel>> {
+fn read_models_file(path: &Path, catalog: &str) -> Option<Vec<ProviderModel>> {
     let contents = std::fs::read(path).ok()?;
-    let models = serde_json::from_slice::<Vec<ProviderModel>>(&contents).ok()?;
-    (!models.is_empty()).then_some(models)
+    let (stamp, models): (String, Vec<ProviderModel>) = serde_json::from_slice(&contents).ok()?;
+    (stamp == catalog && !models.is_empty()).then_some(models)
 }
 
-/// Best-effort: a cache that fails to write only costs the next launch its
-/// head start.
-fn write_cached_models(provider: ProviderKind, models: &[ProviderModel]) {
-    let _ = write_models_file(&model_cache_path(provider), models);
-}
-
-fn write_models_file(path: &Path, models: &[ProviderModel]) -> std::io::Result<()> {
+fn write_models_file(path: &Path, catalog: &str, models: &[ProviderModel]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     // Write-then-rename so a crash mid-write can't leave a torn file for the
     // next launch to trip over.
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let result = std::fs::write(&temporary, serde_json::to_vec(models)?)
+    let result = std::fs::write(&temporary, serde_json::to_vec(&(catalog, models))?)
         .and_then(|()| std::fs::rename(&temporary, path));
     if result.is_err() {
         let _ = std::fs::remove_file(temporary);
@@ -395,11 +409,7 @@ fn parse_antigravity_models(output: &str, default_setting: Option<&str>) -> Vec<
     let mut entries = Vec::<RawEntry>::new();
     for raw_line in cleaned.lines() {
         // Spinner frames precede the first real row using carriage returns.
-        let line = raw_line
-            .rsplit('\r')
-            .next()
-            .unwrap_or(raw_line)
-            .trim();
+        let line = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim();
         if line.is_empty()
             || line.starts_with("Fetching ")
             || line.starts_with("Usage:")
@@ -412,9 +422,7 @@ fn parse_antigravity_models(output: &str, default_setting: Option<&str>) -> Vec<
             .or_else(|| line.split_once('\t'))
             .map(|(slug, label)| (slug.trim(), label.trim()))
             .filter(|(slug, label)| {
-                !slug.is_empty()
-                    && !label.is_empty()
-                    && !slug.chars().any(char::is_whitespace)
+                !slug.is_empty() && !label.is_empty() && !slug.chars().any(char::is_whitespace)
             })
         else {
             continue;
@@ -436,7 +444,9 @@ fn parse_antigravity_models(output: &str, default_setting: Option<&str>) -> Vec<
             Some((base_slug.to_owned(), base_label.to_owned(), effort))
         });
         let (base_slug, base_label, effort) = match parsed_effort {
-            Some((base_slug, base_label, effort)) => (Some(base_slug), Some(base_label), Some(effort)),
+            Some((base_slug, base_label, effort)) => {
+                (Some(base_slug), Some(base_label), Some(effort))
+            }
             None => (None, None, None),
         };
         entries.push(RawEntry {
@@ -554,11 +564,7 @@ fn parse_antigravity_models(output: &str, default_setting: Option<&str>) -> Vec<
                 // default.
                 let default_effort = group
                     .matched_default_effort
-                    .or_else(|| {
-                        group
-                            .first_listed_effort
-                            .filter(|effort| *effort != "low")
-                    })
+                    .or_else(|| group.first_listed_effort.filter(|effort| *effort != "low"))
                     .or_else(|| {
                         ["high", "medium"]
                             .into_iter()
@@ -567,12 +573,9 @@ fn parse_antigravity_models(output: &str, default_setting: Option<&str>) -> Vec<
                     .or_else(|| group.efforts.first().copied());
                 if let Some(default_effort) = default_effort {
                     model = model.reasoning(
-                        group
-                            .efforts
-                            .into_iter()
-                            .map(|effort| {
-                                ProviderModelOption::new(effort, reasoning_effort_label(effort))
-                            }),
+                        group.efforts.into_iter().map(|effort| {
+                            ProviderModelOption::new(effort, reasoning_effort_label(effort))
+                        }),
                         default_effort,
                     );
                 }
@@ -1529,7 +1532,10 @@ fn discover_codex_models(binary: &Path) -> Vec<ProviderModel> {
         let Some(response) = recv_rpc_response(&rx, request_id, CODEX_RPC_TIMEOUT) else {
             break;
         };
-        if !response.pointer("/result/data").is_some_and(Value::is_array) {
+        if !response
+            .pointer("/result/data")
+            .is_some_and(Value::is_array)
+        {
             break;
         }
         models.extend(parse_codex_model_response(&response));
@@ -1913,14 +1919,15 @@ sleep 110
                 .reasoning(reasoning_options(["low", "high"]), "high"),
         ];
 
-        assert_eq!(read_models_file(&path), None);
-        write_models_file(&path, &models).unwrap();
-        assert_eq!(read_models_file(&path), Some(models));
+        assert_eq!(read_models_file(&path, "generation-a"), None);
+        write_models_file(&path, "generation-a", &models).unwrap();
+        assert_eq!(read_models_file(&path, "generation-b"), None);
+        assert_eq!(read_models_file(&path, "generation-a"), Some(models));
 
-        write_models_file(&path, &[]).unwrap();
-        assert_eq!(read_models_file(&path), None);
+        write_models_file(&path, "generation-a", &[]).unwrap();
+        assert_eq!(read_models_file(&path, "generation-a"), None);
         std::fs::write(&path, "not json").unwrap();
-        assert_eq!(read_models_file(&path), None);
+        assert_eq!(read_models_file(&path, "generation-a"), None);
 
         let _ = std::fs::remove_dir_all(directory);
     }

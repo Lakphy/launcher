@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest'
 import type { ProviderProbeResult } from './provider-probe-cache'
 import {
   readProviderProbeCache,
+  validatedProviderProbe,
   writeProviderProbeCache,
 } from './provider-probe-cache'
 
@@ -52,6 +53,23 @@ describe('provider probe cache', () => {
 
     expect(readProviderProbeCache(storage, 'ws://daemon-a', 'codex', '/other/codex', 20_000)).toBeUndefined()
     expect(readProviderProbeCache(storage, 'ws://daemon-a', 'codex', undefined, 20_000)?.data).toEqual(probe)
+  })
+
+  test('requires the daemon to confirm the same instance and catalog generation', async () => {
+    const first = { ...probe, instance_id: 'instance-a', catalog_source: 'live' as const }
+    const cached = { binaryOverride: null, data: first, updatedAt: 10_000 }
+    const current = { ...first, catalog_source: 'cached' as const, version: null }
+    expect(await validatedProviderProbe(cached, async () => current, 20_000))
+      .toEqual({ ...current, version: probe.version })
+    for (const changed of [
+      { ...current, instance_id: 'instance-b' },
+      { ...current, path: '/new/codex' },
+      { ...current, catalog_source: 'builtIn' as const },
+      { ...current, instance_id: undefined },
+    ]) {
+      expect(await validatedProviderProbe(cached, async () => changed, 20_000)).toBeUndefined()
+    }
+    expect(await validatedProviderProbe({ ...cached, data: probe }, async () => current, 20_000)).toBeUndefined()
   })
 
   test('ignores expired and malformed cache entries', () => {

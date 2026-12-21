@@ -30,6 +30,7 @@ import {
   fetchPlanUsage,
   loadDaemonSettings,
   loadQuotaHistory,
+  probeProvider,
 } from "@/lib/daemon-api";
 import { useDaemon } from "@/lib/daemon-context";
 
@@ -133,16 +134,29 @@ export function QuotaSurface({
     );
   }, [disabledSet, manualProvider]);
 
+  const binary = settingsQuery.data?.provider_binary_overrides?.[selectedProvider] ?? null;
+  const probe = useQuery({
+    queryKey: [...daemonKeys.provider(profileId, selectedProvider), binary],
+    queryFn: () => probeProvider(client!, selectedProvider, settingsQuery.data!, {
+      discoverModels: false,
+      probeVersion: false,
+    }),
+    enabled: Boolean(client && phase === "connected" && settingsQuery.data && !disabledSet.has(selectedProvider)),
+    staleTime: 60_000,
+  });
+  const instance = probe.data?.instance_id;
+  const usageKey = [...daemonKeys.planUsage(profileId, selectedProvider), instance ?? null];
+
   const historyQuery = useQuery({
-    queryKey: daemonKeys.quotaHistory(profileId, selectedProvider),
+    queryKey: [...daemonKeys.quotaHistory(profileId, selectedProvider), instance ?? null],
     queryFn: () => loadQuotaHistory(client!, selectedProvider),
-    enabled: Boolean(client && phase === "connected"),
+    enabled: Boolean(client && phase === "connected" && !probe.isPending),
   });
 
   const liveQuery = useQuery({
-    queryKey: daemonKeys.planUsage(profileId, selectedProvider),
+    queryKey: usageKey,
     queryFn: () => fetchPlanUsage(client!, selectedProvider, settingsQuery.data, null, false),
-    enabled: Boolean(client && phase === "connected" && !disabledSet.has(selectedProvider)),
+    enabled: Boolean(client && phase === "connected" && !probe.isPending && !disabledSet.has(selectedProvider)),
     staleTime: 30_000,
   });
 
@@ -198,8 +212,11 @@ export function QuotaSurface({
     if (!client || phase !== "connected" || refreshing) return;
     setRefreshing(true);
     try {
+      const current = await probe.refetch();
       const usage = await fetchPlanUsage(client, selectedProvider, settingsQuery.data, null, true);
-      queryClient.setQueryData(daemonKeys.planUsage(profileId, selectedProvider), usage);
+      queryClient.setQueryData(
+        [...daemonKeys.planUsage(profileId, selectedProvider), current.data?.instance_id ?? null], usage,
+      );
       setNowSeconds(Math.floor(Date.now() / 1000));
       await queryClient.invalidateQueries({
         queryKey: daemonKeys.quotaHistoryRoot(profileId),
@@ -242,6 +259,11 @@ export function QuotaSurface({
   return (
     <View style={styles.root}>
       {header(refreshButton, activePlan?.planLabel ?? "Daemon-tracked account limits")}
+      {instance ? (
+        <Text style={{ color: theme.text, paddingHorizontal: 16, fontSize: 13 }}>
+          Instance {instance.slice(0, 8)} · {liveQuery.isSuccess && liveQuery.data ? "Account verified by quota check" : "Sign-in unverified"}
+        </Text>
+      ) : null}
       <ScrollView
         contentContainerStyle={styles.tabRow}
         horizontal

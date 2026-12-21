@@ -1,5 +1,10 @@
 import { useQueryClient } from '@tanstack/react-query'
 import {
+  turnContext,
+  mergeSessionEdits,
+  liveOptions,
+  liveOptionsChanged,
+  SessionUpdates,
   canStopBackgroundWork,
   createBackgroundWorkReplay,
   restoreSubagents,
@@ -14,6 +19,7 @@ import {
   type DaemonSettings,
   type GoalOperation,
   type MessageAttachment,
+  type QueuedMessage,
   type PlanUsage,
   type Project,
   type ProviderKind,
@@ -26,6 +32,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -94,11 +101,16 @@ interface RuntimeSummary {
 }
 
 interface RuntimeEntry extends RuntimeSummary {
+  optionsRevision?: number
+  restartWhenIdle?: boolean
+  awaitingText?: boolean
   permission?: PendingPermission
   userInput?: PendingUserInput
   lastDriverError: string | null
   unsubscribe: () => void
 }
+
+type SessionEdit = AgentSession | Pick<AgentSession, 'id' | 'title'>
 
 interface RuntimeContextValue {
   restartingProviders: ReadonlySet<ProviderKind>
@@ -121,6 +133,7 @@ interface RuntimeContextValue {
     prompt: string,
     attachments?: MessageAttachment[],
     providerPromptOverride?: string,
+    queuedMessage?: QueuedMessage,
   ) => Promise<void>
   sendGoalOperation: (session: AgentSession, operation: GoalOperation) => Promise<void>
   cancel: (sessionId: string) => Promise<void>
@@ -138,7 +151,7 @@ interface RuntimeContextValue {
     session: AgentSession,
     turnCount: number,
   ) => Promise<AgentSession>
-  saveSession: (session: AgentSession, project?: Project) => Promise<AgentSession>
+  saveSession: (session: SessionEdit, project?: Project) => Promise<AgentSession>
 }
 
 const RuntimeContext = createContext<RuntimeContextValue | null>(null)
@@ -147,7 +160,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const { client, config, phase, connectionCount } = useDaemon()
   const { locale } = useI18n()
   const localeRef = useRef(locale)
-  localeRef.current = locale
+  useLayoutEffect(() => { localeRef.current = locale }, [locale])
   const queryClient = useQueryClient()
   const entries = useRef(new Map<string, RuntimeEntry>())
   const attachRequests = useRef(new Map<string, Promise<boolean>>())
@@ -158,6 +171,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const sendPromptRef = useRef<RuntimeContextValue['sendPrompt'] | null>(null)
   const steerPromptRef = useRef<RuntimeContextValue['steerPrompt'] | null>(null)
   const lastEpochRef = useRef<string | null>(null)
+  const optionChanges = useRef(new SessionUpdates())
   const pendingSteers = useRef(
     new Map<
       string,
@@ -180,6 +194,19 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   >({})
   const [backgroundWork, setBackgroundWork] = useState<Record<string, BackgroundWorkItem[]>>({})
   const [responseForks, setResponseForks] = useState<Record<string, number | undefined>>({})
+
+  // Do not expose controls from the previous daemon during the first
+  // render of a new connection. Subscription cleanup runs after commit.
+  const [runtimeClient, setRuntimeClient] = useState(client)
+  if (runtimeClient !== client) {
+    setRuntimeClient(client)
+    setRuntimes({})
+    setPermissions({})
+    setUserInputs({})
+    setBackgroundWork({})
+    setResponseForks({})
+    setRestartingProviders(new Set())
+  }
 
   const cacheSession = useCallback(
     (session: AgentSession, project?: Project, streamingOnly = false) => {
@@ -275,64 +302,72 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const saveSession = useCallback(
-    async (session: AgentSession, project?: Project) => {
-      if (!client || phase !== 'connected') {
+    async (edit: SessionEdit, project?: Project) => {
+      if (!client || phase !== 'connected' || !config) {
         throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
       }
-      const previous = config
-        ? queryClient.getQueryData<AgentSession>(
-            daemonKeys.session(config.address, session.id),
-          )
-        : undefined
-      const generation = (saveGenerations.current.get(session.id) ?? 0) + 1
-      saveGenerations.current.set(session.id, generation)
-      if (previous) cacheSession(session, project)
-      try {
+      const key = daemonKeys.session(config.address, edit.id)
+      const current = () => queryClient.getQueryData<AgentSession>(key)
+      const base = current()
+      return optionChanges.current.run(edit.id, async () => {
+        // Sidebar projections omit access settings, queue, and transcript.
+        // Never use the list defaults to apply options on a title edit.
+        let previous = current()
+        let session: AgentSession
+        if ('provider' in edit) {
+          session = previous && base ? mergeSessionEdits(previous, base, edit) : edit
+        } else {
+          const hydrated = previous ?? await hydrateSession(client, edit.id)
+          previous = current() ?? hydrated ?? undefined
+          if (!previous) throw new Error(translate(localeRef.current, 'errors.task_not_loaded'))
+          session = { ...previous, title: edit.title, updated_at: Math.floor(Date.now() / 1000) }
+        }
+        const generation = (saveGenerations.current.get(session.id) ?? 0) + 1
+        saveGenerations.current.set(session.id, generation)
+        if (previous) cacheSession(session, project)
         const runtime = entries.current.get(session.id)
-        const requiresRuntimeReset = Boolean(
-          runtime
-            && previous
-            && (
-              previous.provider !== session.provider
-                || previous.agent_preset !== session.agent_preset
-            ),
-        )
-        if (runtime && requiresRuntimeReset) {
-          await client.request({ type: 'closeSession' }, session.id, runtime.runtimeId)
-          removeRuntime(session.id)
-        } else if (runtime) {
-          const response = await client.request(
-            {
-              type: 'applyOptions',
-              options: {
-                mode: session.runtime_mode,
-                model: session.model ?? null,
-                reasoningEffort: session.reasoning_effort ?? null,
-                serviceTier: session.service_tier ?? null,
-                contextWindow: session.context_window ?? null,
-              },
-            },
-            session.id,
-            runtime.runtimeId,
-          )
-          if (response.type !== 'optionsApplied' || !response.applied) {
-            await client.request({ type: 'closeSession' }, session.id, runtime.runtimeId)
-            removeRuntime(session.id)
+        let applied = false
+        try {
+          if (runtime && previous) {
+            let restart = previous.provider !== session.provider || previous.agent_preset !== session.agent_preset
+            if (!restart && !runtime.restartWhenIdle && liveOptionsChanged(previous, session)) {
+              const response = await client.request(
+                { type: 'applyOptions', options: liveOptions(session) },
+                session.id,
+                runtime.runtimeId,
+              )
+              if (response.type === 'optionsApplied') runtime.optionsRevision = response.revision
+              applied = response.type === 'optionsApplied' && response.applied
+              restart = !applied
+            }
+            if (restart && entries.current.get(session.id) === runtime) {
+              if (current()?.turns.at(-1)?.status === 'running') runtime.restartWhenIdle = true
+              else {
+                await client.request({ type: 'closeSession' }, session.id, runtime.runtimeId)
+                if (entries.current.get(session.id) === runtime) removeRuntime(session.id)
+              }
+            }
           }
+          const snapshot = current()
+          const saved = await persistOrdered(snapshot ?? session, project)
+          if (saveGenerations.current.get(session.id) === generation && current() === snapshot) {
+            cacheSession(saved, project)
+          }
+          return current() ?? saved
+        } catch (error) {
+          const latest = current()
+          if (applied && runtime) {
+            // The driver already changed access mode. A failed projection
+            // write must not advertise the previous mode on a live process.
+            runtime.restartWhenIdle = true
+          } else if (previous && latest && saveGenerations.current.get(session.id) === generation) {
+            cacheSession(mergeSessionEdits(latest, session, previous))
+          }
+          throw error
+        } finally {
+          if (saveGenerations.current.get(session.id) === generation) saveGenerations.current.delete(session.id)
         }
-        const saved = await persistOrdered(session, project)
-        if (saveGenerations.current.get(session.id) === generation) {
-          cacheSession(saved, project)
-          saveGenerations.current.delete(session.id)
-        }
-        return saved
-      } catch (error) {
-        if (saveGenerations.current.get(session.id) === generation) {
-          if (previous) cacheSession(previous)
-          saveGenerations.current.delete(session.id)
-        }
-        throw error
-      }
+      })
     },
     [client, config, phase, queryClient, cacheSession, persistOrdered, removeRuntime],
   )
@@ -451,12 +486,15 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         if (!current || !filtered.length) return
         const result = reduceRuntimeEventBatch(current, filtered, undefined, entry.lastDriverError)
         cacheSession(result.session, undefined, true)
-        scheduleProjectionPersist(session.id)
+        if (!client.daemonInfo?.capabilities.includes('providerReceipts')) scheduleProjectionPersist(session.id)
       }
 
       const rawUnsubscribe = client.subscribe(session.id, runtimeId, (event) => {
         if (entries.current.get(session.id) !== entry) return
-        if (BATCHABLE_EVENT_KINDS.has(event.event.kind)) {
+        if (event.event.kind === 'turnStarted') entry.awaitingText = true
+        const firstText = entry.awaitingText && event.event.kind === 'textDelta' && Boolean(event.event.payload)
+        if (firstText) entry.awaitingText = false
+        if (!firstText && BATCHABLE_EVENT_KINDS.has(event.event.kind)) {
           pendingDeltaQueue.push(event)
           if (flushTimer === null) {
             flushTimer = window.setTimeout(flushPendingDeltas, STREAM_FRAME_INTERVAL_MS)
@@ -564,9 +602,15 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         }
         const result = reduceRuntimeEvent(current, event, undefined, entry.lastDriverError)
         cacheSession(result.session)
-        scheduleProjectionPersist(session.id)
+        if (!client.daemonInfo?.capabilities.includes('providerReceipts')) scheduleProjectionPersist(session.id)
+        if (event.event.kind === 'requestResolved') {
+          const id = (event.event.payload as {requestId: string}).requestId
+          if (entry.permission?.requestId === id) result.permission = null
+          if (entry.userInput?.requestId === id) result.userInput = null
+        }
         applyChallenges(result.permission, result.userInput)
         if (result.error) toast.error(result.error)
+        if (result.queueReady) finishSettledTurn(result.session)
         if (result.settled) {
           const projectionTimer = projectionPersistTimers.current.get(session.id)
           if (projectionTimer !== undefined) {
@@ -852,13 +896,16 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             .filter(Boolean)
             .join(' ')
         : providerPromptOverride.trim()
+      await optionChanges.current.ready(inputSession.id)
       const currentSession = queryClient.getQueryData<AgentSession>(
         daemonKeys.session(config.address, inputSession.id),
       ) ?? inputSession
       if (queuedMessageId && (currentSession.status !== 'idle' ||
         currentSession.queued_messages?.[0]?.id !== queuedMessageId ||
         settlingTurns.current.has(currentSession.id))) return
-      if (currentSession.status === 'background' && steerPromptRef.current) {
+      const active = entries.current.get(currentSession.id)
+      if (currentSession.status === 'background' && steerPromptRef.current
+          && active?.supportsSteer && !active.restartWhenIdle) {
         await steerPromptRef.current(currentSession, prompt, attachments, providerPrompt)
         return
       }
@@ -866,6 +913,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         currentSession.status === 'connecting' ||
         currentSession.status === 'working' ||
         currentSession.status === 'waiting' ||
+        currentSession.status === 'background' ||
         settlingTurns.current.has(currentSession.id)
       ) {
         const queued = queueSubmission(currentSession, prompt, providerPrompt, attachments)
@@ -878,7 +926,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         await attachSession(currentSession)
       }
 
-      let session = beginTurn(currentSession, prompt, attachments, queuedMessageId)
+      let runtime = entries.current.get(currentSession.id)
+      if (runtime?.restartWhenIdle) {
+        await client.request({ type: 'closeSession' }, currentSession.id, runtime.runtimeId)
+        if (entries.current.get(currentSession.id) !== runtime) throw new Error('Runtime changed during restart')
+        removeRuntime(currentSession.id)
+        runtime = undefined
+      }
+      let session = beginTurn(currentSession, prompt, attachments, queuedMessageId, providerPrompt)
       cacheSession(session)
       // The ids ride along with the prompt so every other client attached to
       // the runtime mirrors this turn and its user message under the same rows.
@@ -887,54 +942,56 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         (message) => message.turn_id === submittedTurn?.id && message.role === 'user',
       )
 
-      let project: Project
-      let runtime = entries.current.get(currentSession.id)
+      let project: Project | undefined
       let startup: { probe: ProviderProbe; settings: DaemonSettings } | null = null
       try {
-        const state = await loadTaskState(client)
-        const foundProject = state.projects.find((item) => item.id === currentSession.project_id)
-        if (!foundProject) throw new Error(translate(localeRef.current, 'errors.task_project_not_found'))
-        project = foundProject
+        if (!runtime || !client.daemonInfo?.capabilities.includes('providerReceipts')
+          || session.workspace?.kind === 'newWorktree') {
+          const state = await loadTaskState(client)
+          const foundProject = state.projects.find((item) => item.id === currentSession.project_id)
+          if (!foundProject) throw new Error(translate(localeRef.current, 'errors.task_project_not_found'))
+          project = foundProject
 
-        if (!runtime) {
-          const settings = await queryClient.fetchQuery({
-            queryKey: daemonKeys.settings(config.address),
-            queryFn: () => loadDaemonSettings(client),
-            staleTime: 60_000,
-          })
-          const binaryOverride = settings.provider_binary_overrides?.[currentSession.provider] ?? null
-          const providerProbe = await queryClient.fetchQuery({
-            queryKey: daemonKeys.provider(config.address, currentSession.provider, binaryOverride),
-            queryFn: async () => {
-              const data = await probeProvider(client, currentSession.provider, settings)
-              writeProviderProbeCache(
-                browserProviderProbeStorage(),
-                config.address,
-                currentSession.provider,
-                binaryOverride,
-                data,
-              )
-              return data
-            },
-            staleTime: PROVIDER_PROBE_CACHE_STALE_TIME,
-          })
-          if (!providerProbe.installed || !providerProbe.path) {
-            throw new Error(translate(localeRef.current, 'errors.provider_not_installed', {
-              provider: providerName(currentSession.provider),
-            }))
+          if (!runtime) {
+            const settings = await queryClient.fetchQuery({
+              queryKey: daemonKeys.settings(config.address),
+              queryFn: () => loadDaemonSettings(client),
+              staleTime: 60_000,
+            })
+            const binaryOverride = settings.provider_binary_overrides?.[currentSession.provider] ?? null
+            const providerProbe = await queryClient.fetchQuery({
+              queryKey: daemonKeys.provider(config.address, currentSession.provider, binaryOverride),
+              queryFn: async () => {
+                const data = await probeProvider(client, currentSession.provider, settings)
+                writeProviderProbeCache(
+                  browserProviderProbeStorage(),
+                  config.address,
+                  currentSession.provider,
+                  binaryOverride,
+                  data,
+                )
+                return data
+              },
+              staleTime: PROVIDER_PROBE_CACHE_STALE_TIME,
+            })
+            if (!providerProbe.installed || !providerProbe.path) {
+              throw new Error(translate(localeRef.current, 'errors.provider_not_installed', {
+                provider: providerName(currentSession.provider),
+              }))
+            }
+            startup = { probe: providerProbe, settings }
           }
-          startup = { probe: providerProbe, settings }
-        }
 
-        session = await materializeWorktree(
-          client,
-          session,
-          project,
-          prompt || attachments[0]?.name || 'task',
-          { queryClient, address: config.address, projectlessRoot: state.projectlessRoot },
-        )
-        session = await persistOrdered(session)
-        cacheSession(session)
+          session = await materializeWorktree(
+            client,
+            session,
+            project,
+            prompt || attachments[0]?.name || 'task',
+            { queryClient, address: config.address, projectlessRoot: state.projectlessRoot },
+          )
+          session = await persistOrdered(session)
+          cacheSession(session)
+        }
       } catch (error) {
         cacheSession(currentSession)
         throw error
@@ -942,12 +999,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
       try {
         if (!runtime) {
-          runtime = await startRuntime(session, project, startup!.probe.path!)
+          runtime = await startRuntime(session, project!, startup!.probe.path!)
         }
         await client.request(
           {
             type: 'prompt',
             prompt: providerPrompt,
+            ...(client.daemonInfo?.capabilities.includes('providerReceipts')
+              ? { context: { ...turnContext(session, prompt, attachments), revision: runtime.optionsRevision } } : {}),
             turnId: submittedTurn?.id ?? null,
             messageId: submittedMessage?.id ?? null,
           },
@@ -1159,10 +1218,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     ],
   )
 
-  sendPromptRef.current = sendPrompt
+  useLayoutEffect(() => { sendPromptRef.current = sendPrompt }, [sendPrompt])
 
   const steerPrompt = useCallback<RuntimeContextValue['steerPrompt']>(
-    async (session, rawPrompt, attachments = [], providerPromptOverride) => {
+    async (session, rawPrompt, attachments = [], providerPromptOverride, queuedMessage) => {
       if (!client || phase !== 'connected') {
         throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
       }
@@ -1174,26 +1233,61 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             attachments.map((attachment) => `@${attachment.mention}`).join(' '),
           ].filter(Boolean).join(' ')
         : providerPromptOverride.trim()
+      await optionChanges.current.ready(session.id)
+      const key = config && daemonKeys.session(config.address, session.id)
+      const latest = () => key && queryClient.getQueryData<AgentSession>(key)
+      const current = latest() ?? session
+      if (queuedMessage && !current.queued_messages?.some((q) => q.id === queuedMessage.id)) return
       const runtime = entries.current.get(session.id)
       if (
         !runtime ||
+        runtime.restartWhenIdle ||
         !runtime.supportsSteer ||
         session.status === 'connecting' ||
         session.status === 'idle' ||
         session.status === 'failed'
       ) {
-        await sendPrompt(session, prompt, attachments, providerPrompt)
+        if (!queuedMessage || current.status === 'idle') {
+          await sendPrompt(current, prompt, attachments, providerPrompt, queuedMessage?.id)
+        }
         return
       }
+      if (client.daemonInfo?.capabilities.includes('providerReceipts')) {
+        const turnId = session.turns.at(-1)?.id
+        if (!turnId) throw new Error('The active turn has ended')
+        await client.request({
+          type: 'steer', prompt: queuedMessage?.content ?? providerPrompt, turnId,
+          context: { ...turnContext(current, '', []), revision: runtime.optionsRevision },
+          submission: queuedMessage ?? {
+            id: crypto.randomUUID(), content: providerPrompt,
+            display_content: prompt, attachments, created_at: Math.floor(Date.now() / 1000),
+          },
+        }, session.id, runtime.runtimeId)
+        return
+      }
+      // Legacy daemons cannot atomically promote a queue ID.
+      if (queuedMessage) {
+        const next = { ...current, queued_messages: current.queued_messages?.filter((q) => q.id !== queuedMessage.id) }
+        await persistOrdered(next)
+        const live = latest() ?? next
+        cacheSession({ ...live, queued_messages: live.queued_messages?.filter((q) => q.id !== queuedMessage.id) })
+      }
       const pending = pendingSteers.current.get(session.id) ?? []
-      pending.push({ providerPrompt, displayContent: prompt, attachments })
+      const item = { providerPrompt, displayContent: prompt, attachments }
+      pending.push(item)
       pendingSteers.current.set(session.id, pending)
-      await client.request({ type: 'steer', prompt: providerPrompt }, session.id, runtime.runtimeId)
+      try {
+        await client.request({ type: 'steer', prompt: providerPrompt }, session.id, runtime.runtimeId)
+      } catch (error) {
+        const index = pending.indexOf(item)
+        if (index !== -1) pending.splice(index, 1)
+        throw error
+      }
     },
-    [client, phase, sendPrompt],
+    [client, phase, config, queryClient, cacheSession, persistOrdered, sendPrompt],
   )
 
-  steerPromptRef.current = steerPrompt
+  useLayoutEffect(() => { steerPromptRef.current = steerPrompt }, [steerPrompt])
 
   const removeQueuedMessage = useCallback(
     async (sessionId: string, messageId: string) => {
@@ -1405,7 +1499,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   }, [client, phase, hasLiveBackgroundWork, refreshBackgroundWork])
 
   useEffect(() => client?.service?.registerSaveGuard(() =>
-    !persistenceTails.current.size && !settlingTurns.current.size &&
+    !optionChanges.current.busy && !persistenceTails.current.size && !settlingTurns.current.size &&
     !projectionPersistTimers.current.size && !responseForksInFlight.current.size &&
     !restartRequests.current.size &&
     ![...pendingSteers.current.values()].some((steers) => steers.length > 0)
@@ -1442,11 +1536,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     saveGenerations.current.clear()
     pendingSteers.current.clear()
     responseForksInFlight.current.clear()
-    setRuntimes({})
-    setPermissions({})
-    setUserInputs({})
-    setBackgroundWork({})
-    setResponseForks({})
     return () => {
       for (const timer of persistTimers.values()) {
         window.clearTimeout(timer)

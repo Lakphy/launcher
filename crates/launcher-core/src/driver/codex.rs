@@ -13,9 +13,9 @@ use anyhow::{Context as _, anyhow};
 use crossbeam_channel::{Sender, bounded, unbounded};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-#[cfg(test)]
 use uuid::Uuid;
 
+mod requests;
 mod subagents;
 
 use super::computer_use as computer_use_runtime;
@@ -46,6 +46,7 @@ const DISABLE_CODEX_NODE_REPL_COMMAND: &str = "mcp_servers.node_repl.command=\"/
 const DISABLE_CODEX_NODE_REPL: &str = "mcp_servers.node_repl.enabled=false";
 
 enum CommandMessage {
+    ServerReply(Value),
     Prompt(String),
     Steer(String),
     Cancel {
@@ -75,14 +76,35 @@ enum CommandMessage {
     Shutdown,
 }
 
-struct CodexTitleRequest {
-    prompt: String,
+struct PendingSteer {
+    turn_id: String,
+    client_id: String,
+    message: String,
+}
+
+// An acknowledgement means the input was queued. Only the userMessage echo
+// proves delivery. Never requeue uncertain input on interruption or disconnect.
+fn finish_steers(
+    pending: &Mutex<HashMap<u64, PendingSteer>>,
+    turn: Option<&str>,
+    events: &impl DriverEventSink,
+) {
+    let mut unresolved = pending
+        .lock()
+        .extract_if(|_, steer| turn.is_none_or(|id| id == steer.turn_id))
+        .collect::<Vec<_>>();
+    unresolved.sort_unstable_by_key(|(id, _)| *id);
+    for (_, steer) in unresolved {
+        let _ = events.send(DriverEvent::SteerUnconfirmed {
+            message: steer.message,
+            reason: tr!("codex.steer_unconfirmed"),
+        });
+    }
 }
 
 struct CodexTitleGeneration {
     enabled: bool,
     launched: bool,
-    pending: Option<CodexTitleRequest>,
 }
 
 #[derive(Default)]
@@ -327,14 +349,13 @@ impl CodexDriver {
         let thread_id = Arc::new(Mutex::new(None::<String>));
         let turn_id = Arc::new(Mutex::new(None::<String>));
         let turn_ids = Arc::new(Mutex::new(Vec::<String>::new()));
-        let pending_steers = Arc::new(Mutex::new(HashMap::<u64, String>::new()));
+        let pending_steers = Arc::new(Mutex::new(HashMap::<u64, PendingSteer>::new()));
         let background_rpcs = Arc::new(Mutex::new(BackgroundRpcState::default()));
         let goal_rpcs = Arc::new(Mutex::new(GoalRpcState::default()));
         let pending_control = Arc::new(Mutex::new(PendingControlRpcs::default()));
         let title_generation = Arc::new(Mutex::new(CodexTitleGeneration {
             enabled: provider_session_id.is_none(),
             launched: false,
-            pending: None,
         }));
 
         let writer_thread_id = thread_id.clone();
@@ -470,29 +491,48 @@ impl CodexDriver {
                             next_request_id += 1;
                             let request_id = next_request_id;
                             let trimmed = text.trim();
+                            let review = parse_codex_review_command(trimmed);
+                            let compact = trimmed == "/compact";
+                            let title_prompt = if compact || review.is_some() {
+                                None
+                            } else {
+                                let title = writer_title_generation.lock();
+                                (title.enabled && !title.launched)
+                                    .then(|| title_prompt(&text).to_owned())
+                            };
                             writer_pending_control.lock().opening = Some(OpeningTurn {
                                 request_id,
-                                compact: trimmed == "/compact",
+                                compact,
+                                title_prompt,
                                 cancel_requested: false,
                             });
-                            if trimmed == "/compact" {
-                                writer_pending_control.lock().turns.insert(
-                                    request_id,
-                                    (PendingTurnKind::Compact, Instant::now()),
+                            if compact {
+                                writer_pending_control
+                                    .lock()
+                                    .turns
+                                    .insert(request_id, (PendingTurnKind::Compact, Instant::now()));
+                                emit_codex_rpc_diagnostic(
+                                    "driver.rpc_dispatched",
+                                    "compact",
+                                    None,
+                                    None,
                                 );
-                                emit_codex_rpc_diagnostic("driver.rpc_dispatched", "compact", None, None);
                                 json!({
                                     "method": "thread/compact/start",
                                     "id": request_id,
                                     "params": { "threadId": thread_id }
                                 })
-                            } else if let Some(review_target) = parse_codex_review_command(trimmed)
-                            {
-                                writer_pending_control.lock().turns.insert(
-                                    request_id,
-                                    (PendingTurnKind::Review, Instant::now()),
+                            } else if let Some(review_target) = review {
+                                writer_pending_control
+                                    .lock()
+                                    .turns
+                                    .insert(request_id, (PendingTurnKind::Review, Instant::now()));
+                                emit_codex_rpc_diagnostic(
+                                    "driver.rpc_dispatched",
+                                    "review",
+                                    None,
+                                    None,
                                 );
-                                emit_codex_rpc_diagnostic("driver.rpc_dispatched", "review", None, None);
                                 json!({
                                     "method": "review/start",
                                     "id": request_id,
@@ -503,18 +543,10 @@ impl CodexDriver {
                                     }
                                 })
                             } else {
-                                {
-                                    let mut title = writer_title_generation.lock();
-                                    if title.enabled && !title.launched && title.pending.is_none() {
-                                        title.pending = Some(CodexTitleRequest {
-                                            prompt: text.clone(),
-                                        });
-                                    }
-                                }
-                                writer_pending_control.lock().turns.insert(
-                                    request_id,
-                                    (PendingTurnKind::Prompt, Instant::now()),
-                                );
+                                writer_pending_control
+                                    .lock()
+                                    .turns
+                                    .insert(request_id, (PendingTurnKind::Prompt, Instant::now()));
                                 let mut params = turn_start_params(
                                     &thread_id,
                                     text,
@@ -539,13 +571,14 @@ impl CodexDriver {
                             }
                         }
                         CommandMessage::Steer(text) => {
-                            let (thread_id, active_turn_id) = (
-                                writer_thread_id.lock().clone(),
-                                writer_turn_id.lock().clone(),
-                            );
+                            let thread_id = writer_thread_id.lock().clone();
+                            // Register under the turn lock so completion cannot
+                            // drain the map just before the steer is inserted.
+                            let active_turn = writer_turn_id.lock();
                             let (Some(thread_id), Some(expected_turn_id)) =
-                                (thread_id, active_turn_id)
+                                (thread_id, active_turn.clone())
                             else {
+                                drop(active_turn);
                                 let _ = writer_events.send(DriverEvent::SteerRejected {
                                     message: text,
                                     reason: tr!(
@@ -557,23 +590,33 @@ impl CodexDriver {
                             };
                             next_request_id += 1;
                             let request_id = next_request_id;
-                            writer_pending_steers
-                                .lock()
-                                .insert(request_id, text.clone());
+                            let client_id = Uuid::new_v4().to_string();
+                            writer_pending_steers.lock().insert(
+                                request_id,
+                                PendingSteer {
+                                    turn_id: expected_turn_id.clone(),
+                                    client_id: client_id.clone(),
+                                    message: text.clone(),
+                                },
+                            );
+                            drop(active_turn);
                             let message = json!({
                                 "method": "turn/steer",
                                 "id": request_id,
                                 "params": {
                                     "threadId": thread_id,
                                     "expectedTurnId": expected_turn_id,
+                                    "clientUserMessageId": client_id,
                                     "input": [{"type": "text", "text": text}]
                                 }
                             });
-                            if let Err(error) = write_json_line(&mut stdin, &message)
-                                && let Some(text) = writer_pending_steers.lock().remove(&request_id)
-                            {
-                                let _ = writer_events.send(DriverEvent::SteerRejected {
-                                    message: text,
+                            if let Err(error) = write_json_line(&mut stdin, &message) {
+                                let Some(steer) = writer_pending_steers.lock().remove(&request_id)
+                                else {
+                                    continue;
+                                };
+                                let _ = writer_events.send(DriverEvent::SteerUnconfirmed {
+                                    message: steer.message,
                                     reason: tr!(
                                         "errors.provider_transport_write",
                                         provider = "Codex",
@@ -606,30 +649,32 @@ impl CodexDriver {
                                 "params": {"threadId": thread_id, "turnId": turn_id}
                             })
                         }
+                        CommandMessage::ServerReply(reply) => reply,
                         CommandMessage::Respond {
                             request_id,
                             option_id,
                         } => {
-                            let id = parse_rpc_id(&request_id);
-                            json!({
-                                "id": id,
-                                "result": {"decision": option_id}
-                            })
+                            let Some(reply) = writer_pending_control
+                                .lock()
+                                .requests
+                                .respond(&request_id, &option_id)
+                            else {
+                                continue;
+                            };
+                            reply
                         }
                         CommandMessage::RespondUserInput {
                             request_id,
                             answers,
                         } => {
-                            let answers = answers
-                                .into_iter()
-                                .map(|answer| {
-                                    (answer.question_id, json!({"answers": answer.answers}))
-                                })
-                                .collect::<serde_json::Map<_, _>>();
-                            json!({
-                                "id": parse_rpc_id(&request_id),
-                                "result": {"answers": answers}
-                            })
+                            let Some(reply) = writer_pending_control
+                                .lock()
+                                .requests
+                                .answer(&request_id, answers)
+                            else {
+                                continue;
+                            };
+                            reply
                         }
                         CommandMessage::PrepareFork {
                             turns_to_remove,
@@ -773,6 +818,10 @@ impl CodexDriver {
                             request
                         }
                         CommandMessage::GeneratedTitle(title) => {
+                            // A delayed job must not overwrite a user's rename.
+                            if !writer_title_generation.lock().enabled {
+                                continue;
+                            }
                             let Some(thread_id) = wait_for_thread_id(&writer_thread_id) else {
                                 emit_codex_rpc_diagnostic(
                                     "driver.rpc_failed",
@@ -799,6 +848,7 @@ impl CodexDriver {
                             })
                         }
                         CommandMessage::Rename(title) => {
+                            writer_title_generation.lock().enabled = false;
                             let Some(thread_id) = wait_for_thread_id(&writer_thread_id) else {
                                 emit_codex_rpc_diagnostic(
                                     "driver.rpc_failed",
@@ -813,7 +863,12 @@ impl CodexDriver {
                                 .lock()
                                 .renames
                                 .insert(next_request_id, Instant::now());
-                            emit_codex_rpc_diagnostic("driver.rpc_dispatched", "rename", None, None);
+                            emit_codex_rpc_diagnostic(
+                                "driver.rpc_dispatched",
+                                "rename",
+                                None,
+                                None,
+                            );
                             json!({
                                 "method": "thread/name/set",
                                 "id": next_request_id,
@@ -826,7 +881,9 @@ impl CodexDriver {
                         CommandMessage::Shutdown => break,
                     };
                     if let Err(error) = write_json_line(&mut stdin, &message) {
-                        if let Some(id) = message.get("id").and_then(Value::as_u64) {
+                        if message.get("method").is_some()
+                            && let Some(id) = message.get("id").and_then(Value::as_u64)
+                        {
                             let mut control = writer_pending_control.lock();
                             if let Some((kind, started)) = control.turns.remove(&id) {
                                 control.opening.take_if(|opening| opening.request_id == id);
@@ -837,9 +894,6 @@ impl CodexDriver {
                                     Some(started.elapsed()),
                                     Some("transport write failed"),
                                 );
-                                if kind == PendingTurnKind::Prompt {
-                                    writer_title_generation.lock().pending = None;
-                                }
                                 let _ = writer_events.send(DriverEvent::TurnFinished {
                                     success: false,
                                     summary: Some(tr!(
@@ -889,10 +943,6 @@ impl CodexDriver {
                         Ok(line) if !line.trim().is_empty() => {
                             match serde_json::from_str::<Value>(&line) {
                                 Ok(value) => {
-                                    let main_turn_started = is_codex_turn_started(
-                                        &value,
-                                        reader_thread_id.lock().as_deref(),
-                                    );
                                     handle_codex_message(
                                         value,
                                         &reader_thread_id,
@@ -905,35 +955,29 @@ impl CodexDriver {
                                         &reader_events,
                                         &mut stream_state,
                                     );
-                                    if main_turn_started {
-                                        let request = {
+                                    if let Some(prompt) = stream_state.started_title_prompt.take() {
+                                        {
                                             let mut title = reader_title_generation.lock();
-                                            if title.enabled && !title.launched {
-                                                let request = title.pending.take();
-                                                title.launched = request.is_some();
-                                                request
-                                            } else {
-                                                None
+                                            if !title.enabled || title.launched {
+                                                continue;
                                             }
-                                        };
-                                        if let Some(request) = request {
-                                            let binary = title_binary.clone();
-                                            let cwd = title_cwd.clone();
-                                            let commands = reader_commands.clone();
-                                            let _ = thread::Builder::new()
-                                                .name("launcher-codex-title".into())
-                                                .spawn(move || {
-                                                    if let Ok(title) = generate_codex_title(
-                                                        &binary,
-                                                        &cwd,
-                                                        &request.prompt,
-                                                    ) {
-                                                        let _ = commands.send(
-                                                            CommandMessage::GeneratedTitle(title),
-                                                        );
-                                                    }
-                                                });
+                                            title.launched = true;
                                         }
+                                        let owner = Arc::downgrade(&reader_title_generation);
+                                        let binary = title_binary.clone();
+                                        let cwd = title_cwd.clone();
+                                        let commands = reader_commands.clone();
+                                        queue_title(move || {
+                                            if owner
+                                                .upgrade()
+                                                .is_some_and(|state| state.lock().enabled)
+                                                && let Ok(title) =
+                                                    generate_codex_title(&binary, &cwd, &prompt)
+                                            {
+                                                let _ = commands
+                                                    .send(CommandMessage::GeneratedTitle(title));
+                                            }
+                                        });
                                     }
                                 }
                                 Err(error) => {
@@ -958,6 +1002,9 @@ impl CodexDriver {
                 }
                 // A killed child can leave a short message with no terminal
                 // frame. Drain its last buffered text before ProcessExited.
+                // Stop the writer registering steers after this final drain.
+                reader_turn_id.lock().take();
+                finish_steers(&reader_pending_steers, None, &reader_events);
                 stream_state.subagents.flush(&reader_events);
             })?;
 
@@ -1246,12 +1293,36 @@ const CODEX_TITLE_INSTRUCTIONS: &str = "Generate a concise title for the user's 
 const CODEX_TITLE_MODEL: &str = "gpt-5.6-luna";
 const CODEX_TITLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn is_codex_turn_started(value: &Value, thread_id: Option<&str>) -> bool {
-    let Some(thread_id) = thread_id else {
-        return false;
-    };
-    value.get("method").and_then(Value::as_str) == Some("turn/started")
-        && value.pointer("/params/threadId").and_then(Value::as_str) == Some(thread_id)
+const MAX_TITLE_PROMPT_BYTES: usize = 8192;
+const TITLE_WORKERS: usize = 2;
+const TITLE_BACKLOG: usize = 16;
+
+fn title_prompt(text: &str) -> &str {
+    &text[..text.floor_char_boundary(MAX_TITLE_PROMPT_BYTES)]
+}
+
+type TitleJob = Box<dyn FnOnce() + Send>;
+
+fn title_workers() -> Sender<TitleJob> {
+    let (tx, rx) = bounded::<TitleJob>(TITLE_BACKLOG);
+    for _ in 0..TITLE_WORKERS {
+        let jobs = rx.clone();
+        let _ = thread::Builder::new()
+            .name("launcher-codex-title".into())
+            .spawn(move || {
+                for job in jobs {
+                    job();
+                }
+            });
+    }
+    tx
+}
+
+// Optional title generation must never stall the app-server reader or start
+// an unbounded number of CLI processes during parallel session creation.
+fn queue_title(job: impl FnOnce() + Send + 'static) {
+    static QUEUE: std::sync::OnceLock<Sender<TitleJob>> = std::sync::OnceLock::new();
+    let _ = QUEUE.get_or_init(title_workers).try_send(Box::new(job));
 }
 
 fn codex_title_thread_params(cwd: &Path) -> Value {
@@ -1292,6 +1363,27 @@ fn codex_title_turn_params(thread_id: &str, user_message: &str) -> Value {
 /// Codex Desktop's client-owned behavior with an isolated ephemeral turn, then
 /// hand the result back to the main writer for `thread/name/set`.
 fn generate_codex_title(binary: &Path, cwd: &Path, prompt: &str) -> anyhow::Result<String> {
+    let started = Instant::now();
+    let mut tokens = None;
+    let result = run_title_request(binary, cwd, prompt, &mut tokens);
+    let mut metric = launcher_diagnostics::Event::new(if result.is_ok() {
+        "provider.title_completed"
+    } else {
+        "provider.title_failed"
+    });
+    metric.provider = Some("codex");
+    metric.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+    metric.count = tokens;
+    metric.emit();
+    result
+}
+
+fn run_title_request(
+    binary: &Path,
+    cwd: &Path,
+    prompt: &str,
+    tokens: &mut Option<usize>,
+) -> anyhow::Result<String> {
     let mut command = crate::command_env::command(binary);
     let command = command
         .args(["app-server", "--stdio"])
@@ -1311,13 +1403,15 @@ fn generate_codex_title(binary: &Path, cwd: &Path, prompt: &str) -> anyhow::Resu
         .take()
         .ok_or_else(|| anyhow!("Codex title generation stdout is unavailable"))?;
     let stdout = output.watch(stdout);
-    let (messages, message_rx) = unbounded::<Value>();
+    let (messages, message_rx) = bounded::<Value>(16);
     let reader = thread::Builder::new()
         .name("launcher-codex-title-reader".into())
         .spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                    let _ = messages.send(value);
+                if let Ok(value) = serde_json::from_str::<Value>(&line)
+                    && messages.send(value).is_err()
+                {
+                    break;
                 }
             }
         })?;
@@ -1359,11 +1453,25 @@ fn generate_codex_title(binary: &Path, cwd: &Path, prompt: &str) -> anyhow::Resu
             let value = message_rx
                 .recv_timeout(remaining)
                 .context("Codex title generation stopped before completion")?;
+            if value.get("method").is_none()
+                && matches!(value["id"].as_u64(), Some(0..=2))
+                && let Some(error) = value.pointer("/error/message").and_then(Value::as_str)
+            {
+                // A rejected turn/start never emits turn/completed. Release
+                // the worker immediately instead of occupying it for a minute.
+                return Err(anyhow!("Codex rejected the title request: {error}"));
+            }
+            if value.get("method").and_then(Value::as_str) == Some("thread/tokenUsage/updated")
+                && value.pointer("/params/threadId").and_then(Value::as_str)
+                    == title_thread_id.as_deref()
+            {
+                *tokens = value
+                    .pointer("/params/tokenUsage/last/totalTokens")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| n.try_into().ok());
+            }
 
             if value.get("id").and_then(Value::as_u64) == Some(1) && value.get("method").is_none() {
-                if let Some(error) = value.pointer("/error/message").and_then(Value::as_str) {
-                    return Err(anyhow!("Codex could not open a title thread: {error}"));
-                }
                 let thread_id = value
                     .pointer("/result/thread/id")
                     .and_then(Value::as_str)
@@ -1415,6 +1523,7 @@ fn generate_codex_title(binary: &Path, cwd: &Path, prompt: &str) -> anyhow::Resu
         }
     })();
 
+    drop(message_rx);
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
@@ -1472,7 +1581,8 @@ fn wait_for_thread_id(thread_id: &Mutex<Option<String>>) -> Option<String> {
 fn fork_last_turn_id(turn_ids: &[String], turns_to_remove: usize) -> Result<String, String> {
     turn_ids
         .len()
-        .checked_sub(turns_to_remove + 1)
+        .checked_sub(turns_to_remove)
+        .and_then(|remaining| remaining.checked_sub(1))
         .and_then(|index| turn_ids.get(index))
         .cloned()
         .ok_or_else(|| "Codex has no completed turn at that response.".to_owned())
@@ -1506,10 +1616,13 @@ struct OpeningTurn {
     request_id: u64,
     compact: bool,
     cancel_requested: bool,
+    // Dropped with this opening on rejection or completion without a start.
+    title_prompt: Option<String>,
 }
 
 #[derive(Default)]
 struct PendingControlRpcs {
+    requests: requests::Pending,
     turns: HashMap<u64, (PendingTurnKind, Instant)>,
     opening: Option<OpeningTurn>,
     renames: HashMap<u64, Instant>,
@@ -1603,6 +1716,7 @@ struct Citations {
 
 #[derive(Default)]
 struct CodexStreamState {
+    started_title_prompt: Option<String>,
     citations: Citations,
     message: MessageStream,
     // An activity started while an identified message is still open
@@ -1623,6 +1737,17 @@ struct CodexStreamState {
 }
 
 impl CodexStreamState {
+    fn finish_requests(
+        &self,
+        thread_id: &Mutex<Option<String>>,
+        turn: Option<&str>,
+        commands: &Sender<CommandMessage>,
+    ) {
+        let pending = std::mem::take(&mut self.pending_control.lock().requests);
+        let thread = thread_id.lock().clone();
+        pending.finish_root(thread.as_deref(), turn, commands);
+    }
+
     fn begin_turn(&mut self) {
         self.citations = Citations::default();
         self.message = MessageStream::default();
@@ -1816,11 +1941,18 @@ fn codex_command_work(item: &Value, complete: bool) -> Option<BackgroundWorkItem
     );
     work.command = Some(command);
     work.cwd = item.get("cwd").and_then(Value::as_str).map(str::to_owned);
-    work.output = item
+    // This is also the foreground registry, needed for live output deltas
+    // and promotion to a background terminal. Only the native terminal list
+    // sets background=true. Never broadcast another full completed result.
+    if let Some(output) = item
         .get("aggregatedOutput")
         .and_then(Value::as_str)
-        .filter(|output| !output.is_empty())
-        .map(str::to_owned);
+        .filter(|s| !s.is_empty())
+    {
+        let start = output.ceil_char_boundary(output.len().saturating_sub(64 * 1024));
+        work.output_truncated = start != 0;
+        work.output = Some(output[start..].to_owned());
+    }
     work.duration_ms = item
         .get("durationMs")
         .or_else(|| item.get("duration_ms"))
@@ -1913,7 +2045,7 @@ fn handle_codex_message(
     thread_id: &Mutex<Option<String>>,
     turn_id: &Mutex<Option<String>>,
     turn_ids: &Mutex<Vec<String>>,
-    pending_steers: &Mutex<HashMap<u64, String>>,
+    pending_steers: &Mutex<HashMap<u64, PendingSteer>>,
     background_rpcs: &Mutex<BackgroundRpcState>,
     goal_rpcs: &Mutex<GoalRpcState>,
     commands: &Sender<CommandMessage>,
@@ -1997,17 +2129,19 @@ fn handle_codex_message(
     if is_response
         && let Some(id) = value.get("id").and_then(Value::as_u64)
         && id != 1
-        && let Some(message) = pending_steers.lock().remove(&id)
     {
         if let Some(error) = value.pointer("/error/message").and_then(Value::as_str) {
-            let _ = events.send(DriverEvent::SteerRejected {
-                message,
-                reason: error.to_owned(),
-            });
-        } else {
-            let _ = events.send(DriverEvent::SteerAccepted { message });
+            let rejected = pending_steers.lock().remove(&id);
+            if let Some(steer) = rejected {
+                let _ = events.send(DriverEvent::SteerRejected {
+                    message: steer.message,
+                    reason: error.to_owned(),
+                });
+                return;
+            }
+        } else if pending_steers.lock().contains_key(&id) {
+            return;
         }
-        return;
     }
 
     if is_response && value.get("id").and_then(Value::as_u64) == Some(1) {
@@ -2051,6 +2185,7 @@ fn handle_codex_message(
                         .lock()
                         .opening
                         .take_if(|opening| opening.request_id == id);
+                    stream_state.finish_requests(thread_id, None, commands);
                     emit_codex_rpc_diagnostic(
                         "driver.rpc_failed",
                         kind.operation_name(),
@@ -2086,10 +2221,29 @@ fn handle_codex_message(
         }
         return;
     };
-    let params = value.get("params").cloned().unwrap_or(Value::Null);
+    let params = &value["params"];
 
     // Requests (approvals and questions) must still be answered via their
     // original JSON-RPC id even when the requesting turn is a child.
+    if let Some(id) = value.get("id")
+        && requests::handle(
+            id,
+            method,
+            params,
+            &stream_state.pending_control,
+            commands,
+            events,
+        )
+    {
+        return;
+    }
+    if method == "serverRequest/resolved" {
+        let resolved = stream_state.pending_control.lock().requests.resolve(params);
+        if let Some(request_id) = resolved {
+            let _ = events.send(DriverEvent::RequestResolved { request_id });
+        }
+        return;
+    }
     if value.get("id").is_none() {
         if method == "thread/started" {
             if let Some(root) = thread_id.lock().clone() {
@@ -2114,11 +2268,21 @@ fn handle_codex_message(
                 {
                     stream_state.subagents.ensure_child(&root, thread);
                 }
+                if method == "turn/completed" {
+                    let withdrawn = stream_state
+                        .pending_control
+                        .lock()
+                        .requests
+                        .finish_child(thread, non_empty_string(params.pointer("/turn/id")));
+                    for request_id in withdrawn {
+                        let _ = events.send(DriverEvent::RequestResolved { request_id });
+                    }
+                }
                 stream_state.subagents.handle(
                     &root,
                     thread,
                     method,
-                    &params,
+                    params,
                     background_rpcs,
                     events,
                 );
@@ -2156,14 +2320,22 @@ fn handle_codex_message(
             stream_state.flush_activities(events);
             stream_state.begin_turn();
             if let Some(id) = started {
-                *turn_id.lock() = Some(id.to_owned());
+                let previous = turn_id.lock().replace(id.to_owned());
+                if let Some(previous) = previous.filter(|previous| previous != id) {
+                    finish_steers(pending_steers, Some(&previous), events);
+                }
                 // Publish the id before clearing the opening state, so the
                 // writer cannot miss both. Never retarget a deferred cancel.
                 let opening = stream_state.pending_control.lock().opening.take();
-                if opening.is_some_and(|opening| opening.cancel_requested) {
-                    let _ = commands.send(CommandMessage::Cancel {
-                        expected_turn_id: Some(id.to_owned()),
-                    });
+                if let Some(opening) = opening {
+                    if opening.cancel_requested {
+                        let _ = commands.send(CommandMessage::Cancel {
+                            expected_turn_id: Some(id.to_owned()),
+                        });
+                    } else if non_empty_string(params.get("threadId")).is_some() {
+                        // Non-root turns were routed to subagents above.
+                        stream_state.started_title_prompt = opening.title_prompt;
+                    }
                 }
                 let mut turn_ids = turn_ids.lock();
                 if turn_ids.last().is_none_or(|last| last != id) {
@@ -2239,6 +2411,26 @@ fn handle_codex_message(
                     )));
                 }
                 let item_type = item.get("type").and_then(Value::as_str);
+                if item_type == Some("userMessage") {
+                    if let (Some(client_id), Some(turn)) = (
+                        non_empty_string(item.get("clientId")),
+                        non_empty_string(params.get("turnId")),
+                    ) {
+                        let accepted = {
+                            let mut pending = pending_steers.lock();
+                            let id = pending.iter().find_map(|(&id, s)| {
+                                (s.turn_id == turn && s.client_id == client_id).then_some(id)
+                            });
+                            id.and_then(|id| pending.remove(&id))
+                        };
+                        if let Some(steer) = accepted {
+                            let _ = events.send(DriverEvent::SteerAccepted {
+                                message: steer.message,
+                            });
+                        }
+                    }
+                    return;
+                }
                 if item_type == Some("agentMessage") {
                     if stream_state
                         .message
@@ -2305,23 +2497,32 @@ fn handle_codex_message(
                     } else {
                         codex_item_title(item)
                     };
-                    let output = codex_item_output(item);
-                    let image_urls = codex_item_image_urls(item);
-                    let detail = codex_item_detail(item, output.as_deref());
-                    let activity = ActivityItem::new(
+                    let mut activity = ActivityItem::new(
                         item.get("id").and_then(Value::as_str).map(str::to_owned),
                         kind,
                         title,
-                        detail,
+                        None,
                         complete,
                     )
                     .with_tool_name(item.get("tool").and_then(Value::as_str))
                     .with_mcp_server(item.get("server").and_then(Value::as_str))
                     .with_arguments(codex_item_arguments(item))
                     .with_activity_source(Some(item))
-                    .with_output(output)
-                    .with_image_urls(image_urls)
+                    .with_image_urls(codex_item_image_urls(item))
                     .with_failed(codex_item_failed(item));
+                    // Argument parsing can turn an apply_patch command into a
+                    // file change. Only final Command rows can spill to disk.
+                    let output =
+                        codex_item_output(item, complete && activity.kind == ActivityKind::Command);
+                    activity.detail = codex_item_detail(item, output.as_deref());
+                    if item_type == Some("commandExecution") {
+                        // aggregatedOutput is already the command's stdout.
+                        // Re-parsing up to 1 MiB as a tool envelope can also
+                        // discard real JSON printed by the command itself.
+                        activity.output = output;
+                    } else {
+                        activity = activity.with_output(output);
+                    }
                     if stream_state.message.id.is_some() && !stream_state.message.raw.is_empty() {
                         stream_state.pending_activities.push(activity);
                     } else {
@@ -2354,9 +2555,11 @@ fn handle_codex_message(
             stream_state.compaction_completed = false;
             stream_state.compaction_error = None;
             stream_state.active_turn_is_compact = false;
-            *turn_id.lock() = None;
+            let completed = turn_id.lock().take();
+            finish_steers(pending_steers, completed.as_deref(), events);
             if !stream_state.turn_finished {
                 stream_state.pending_control.lock().opening = None;
+                stream_state.finish_requests(thread_id, completed.as_deref(), commands);
                 stream_state.turn_finished = true;
                 let status = params
                     .pointer("/turn/status")
@@ -2408,7 +2611,9 @@ fn handle_codex_message(
                 stream_state.compaction_completed = false;
                 stream_state.active_turn_is_compact = false;
                 stream_state.turn_finished = true;
-                *turn_id.lock() = None;
+                let completed = turn_id.lock().take();
+                stream_state.finish_requests(thread_id, completed.as_deref(), commands);
+                finish_steers(pending_steers, completed.as_deref(), events);
                 let _ = events.send(DriverEvent::TurnFinished { success, summary });
             }
         }
@@ -2502,49 +2707,6 @@ fn handle_codex_message(
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("MCP");
                 let _ = events.send(DriverEvent::Error(format!("{name}: {message}")));
             }
-        }
-        "item/tool/requestUserInput" if value.get("id").is_some() => {
-            let questions = codex_user_input_questions(&params);
-            let request_id = rpc_id_string(value.get("id").unwrap());
-            if questions.is_empty() {
-                // No question can reach the user. Complete the RPC with an
-                // empty answers map rather than leaving a blocking tool open.
-                let _ = commands.send(CommandMessage::RespondUserInput {
-                    request_id,
-                    answers: Vec::new(),
-                });
-            } else {
-                let _ = events.send(DriverEvent::UserInputRequested {
-                    request_id,
-                    questions,
-                });
-            }
-        }
-        method if value.get("id").is_some() && method.contains("requestApproval") => {
-            let request_id = rpc_id_string(value.get("id").unwrap());
-            let (title, detail) = approval_copy(method, &params);
-            let _ = events.send(DriverEvent::Permission {
-                request_id,
-                title,
-                detail,
-                options: vec![
-                    PermissionOption {
-                        id: "accept".into(),
-                        label: tr!("permission.allow_once"),
-                        allow: true,
-                    },
-                    PermissionOption {
-                        id: "acceptForSession".into(),
-                        label: tr!("permission.allow_for_session"),
-                        allow: true,
-                    },
-                    PermissionOption {
-                        id: "decline".into(),
-                        label: tr!("common.deny"),
-                        allow: false,
-                    },
-                ],
-            });
         }
         _ => {}
     }
@@ -2818,6 +2980,12 @@ fn codex_item_detail(item: &Value, output: Option<&str>) -> Option<String> {
         && let Some(first_line) =
             output.and_then(|output| output.lines().map(str::trim).find(|line| !line.is_empty()))
     {
+        if item["type"] == "commandExecution" && first_line.len() > 4096 {
+            return Some(format!(
+                "{}…",
+                &first_line[..first_line.floor_char_boundary(4093)]
+            ));
+        }
         return Some(first_line.to_owned());
     }
     if item.get("type").and_then(Value::as_str) == Some("fileChange") {
@@ -2886,7 +3054,36 @@ fn codex_command_action_presentation(item: &Value) -> Option<(ActivityKind, Stri
     }
 }
 
-fn codex_item_output(item: &Value) -> Option<String> {
+const COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
+
+fn command_result(output: &str, exit: Option<i64>) -> Option<String> {
+    const OMITTED: &str = "\n\n… output truncated …\n\n";
+    let output = output.trim();
+    if output.is_empty() {
+        return exit.map(|code| tr!("activity.exit_code", code = code));
+    }
+    // Preserve both the opening context and final diagnostics. Include the
+    // omission notice and localized exit status in the daemon's byte budget.
+    let suffix = exit
+        .map(|code| tr!("activity.output_with_exit_code", output = "", code = code))
+        .unwrap_or_default();
+    let budget = COMMAND_OUTPUT_BYTES - suffix.len();
+    let mut result = String::with_capacity(output.len().min(budget) + suffix.len());
+    if output.len() > budget {
+        let room = budget - OMITTED.len();
+        let head = output.floor_char_boundary(room / 2);
+        let tail = output.ceil_char_boundary(output.len() - room / 2);
+        result.push_str(&output[..head]);
+        result.push_str(OMITTED);
+        result.push_str(&output[tail..]);
+    } else {
+        result.push_str(output);
+    }
+    result.push_str(&suffix);
+    Some(result)
+}
+
+fn codex_item_output(item: &Value, completed_command: bool) -> Option<String> {
     match item.get("type").and_then(Value::as_str) {
         Some("mcpToolCall") => {
             if let Some(message) = item.pointer("/error/message").and_then(Value::as_str) {
@@ -2926,6 +3123,9 @@ fn codex_item_output(item: &Value) -> Option<String> {
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let exit = item.get("exitCode").and_then(Value::as_i64);
+            if completed_command {
+                return command_result(output, exit);
+            }
             let text = match (output.trim().is_empty(), exit) {
                 (false, Some(exit)) => tr!(
                     "activity.output_with_exit_code",
@@ -3001,32 +3201,22 @@ fn format_activity_json(value: &Value) -> Option<String> {
 
 fn non_empty_activity_text(value: String) -> Option<String> {
     const MAX_CHARS: usize = 16_000;
-    let value = value.trim().to_owned();
-    if value.is_empty() {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    if value.chars().count() <= MAX_CHARS {
-        return Some(value);
+    if trimmed.len() > MAX_CHARS
+        && let Some((end, _)) = trimmed.char_indices().nth(MAX_CHARS)
+    {
+        let mut truncated = trimmed[..end].to_owned();
+        truncated.push_str("\n\n… output truncated");
+        return Some(truncated);
     }
-    let mut truncated = value.chars().take(MAX_CHARS).collect::<String>();
-    truncated.push_str("\n\n… output truncated");
-    Some(truncated)
-}
-
-fn approval_copy(method: &str, params: &Value) -> (String, String) {
-    if method.contains("commandExecution") {
-        let command = params
-            .get("command")
-            .and_then(Value::as_str)
-            .unwrap_or("Run a command");
-        ("Command approval".into(), command.into())
+    Some(if trimmed.len() == value.len() {
+        value
     } else {
-        let reason = params
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or("Apply the proposed file changes");
-        ("File change approval".into(), reason.into())
-    }
+        trimmed.to_owned()
+    })
 }
 
 fn rpc_id_string(value: &Value) -> String {
@@ -3130,6 +3320,94 @@ mod tests {
         )
         .unwrap();
         (driver, received, cwd)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_routes_simultaneous_requests_by_wire_id_and_discards_withdrawn_answers() {
+        let (driver, events, cwd) = start_script(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"thread/resume"'*) echo '{"id":1,"result":{"thread":{"id":"t"}}}' ;;
+        *'"method":"turn/start"'*)
+            echo '{"method":"turn/started","params":{"threadId":"t","turn":{"id":"one"}}}'
+            echo '{"id":7,"method":"item/fileChange/requestApproval","params":{"threadId":"t","turnId":"one","grantRoot":"/tmp/root"}}'
+            echo '{"id":"7","method":"item/permissions/requestApproval","params":{"threadId":"child","turnId":"child-turn","permissions":{"network":{"enabled":true},"fileSystem":{"read":["/tmp/demo"]}}}}'
+            echo '{"method":"serverRequest/resolved","params":{"threadId":"t","requestId":"7"}}'
+            echo '{"method":"serverRequest/resolved","params":{"threadId":"t","requestId":7}}'
+            ;;
+        *'"result":'*)
+            printf '%s\n' "$line" >> replies
+            echo '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","status":"completed"}}}'
+            exit 0
+            ;;
+    esac
+done
+"#,
+        );
+        driver.prompt("go".into());
+        let next = || events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(next(), DriverEvent::Connected { .. }));
+        assert!(matches!(next(), DriverEvent::TurnStarted));
+        assert!(
+            matches!(next(), DriverEvent::Permission {request_id,detail,..} if request_id=="7" && detail.contains("/tmp/root"))
+        );
+        assert!(
+            matches!(next(), DriverEvent::Permission {request_id,options,..} if request_id==":7" && options.len()==5)
+        );
+        assert!(matches!(next(), DriverEvent::RequestResolved {request_id} if request_id=="7"));
+        driver.respond("7".to_owned(), "accept".to_owned());
+        driver.respond(":7".to_owned(), "network".to_owned());
+        assert!(matches!(
+            next(),
+            DriverEvent::TurnFinished { success: true, .. }
+        ));
+        assert!(matches!(next(), DriverEvent::ProcessExited));
+        let reply: Value =
+            serde_json::from_str(&fs::read_to_string(cwd.join("replies")).unwrap()).unwrap();
+        assert_eq!(
+            reply,
+            json!({"id":"7","result":{"permissions":{"network":{"enabled":true}},"scope":"turn"}})
+        );
+        fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_exit_flushes_steers_before_notifying_the_daemon() {
+        let (driver, events, cwd) = start_script(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"thread/resume"'*) echo '{"id":1,"result":{"thread":{"id":"t"}}}' ;;
+        *'"method":"turn/start"'*)
+            echo '{"method":"turn/started","params":{"threadId":"t","turn":{"id":"one"}}}'
+            ;;
+        *'"method":"turn/steer"'*)
+            printf '%s\n' "$line" > steer
+            exit 0
+            ;;
+    esac
+done
+"#,
+        );
+        let next = || events.recv_timeout(Duration::from_secs(3)).unwrap();
+        driver.prompt("start".into());
+        assert!(matches!(next(), DriverEvent::Connected { .. }));
+        assert!(matches!(next(), DriverEvent::TurnStarted));
+        driver.steer("focus".into());
+        assert!(
+            matches!(next(), DriverEvent::SteerUnconfirmed { message, .. } if message == "focus")
+        );
+        assert!(matches!(next(), DriverEvent::ProcessExited));
+        let request: Value =
+            serde_json::from_str(&fs::read_to_string(cwd.join("steer")).unwrap()).unwrap();
+        assert_eq!(request["params"]["expectedTurnId"], "one");
+        assert!(
+            Uuid::parse_str(request["params"]["clientUserMessageId"].as_str().unwrap()).is_ok()
+        );
+        fs::remove_dir_all(cwd).unwrap();
     }
 
     #[cfg(unix)]
@@ -3383,7 +3661,7 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
         thread_id: Mutex<Option<String>>,
         turn_id: Mutex<Option<String>>,
         turn_ids: Mutex<Vec<String>>,
-        steers: Mutex<HashMap<u64, String>>,
+        steers: Mutex<HashMap<u64, PendingSteer>>,
         background: Mutex<BackgroundRpcState>,
         goals: Mutex<GoalRpcState>,
         commands: Sender<CommandMessage>,
@@ -3431,6 +3709,54 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
     }
 
     #[test]
+    fn root_completion_closes_unanswered_child_and_standalone_requests() {
+        let h = GoalHarness::new();
+        let mut state = CodexStreamState::default();
+        let mut send = |value| h.handle_in_turn(value, &mut state);
+        send(
+            json!({"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"main"}}}),
+        );
+        send(json!({"id":1,"method":"item/fileChange/requestApproval",
+            "params":{"threadId":"thread-1","turnId":"main"}}));
+        send(json!({"id":"1","method":"item/permissions/requestApproval",
+            "params":{"threadId":"child","turnId":"sub","permissions":{"network":{"enabled":true}}}}));
+        send(json!({"id":2,"method":"mcpServer/elicitation/request",
+            "params":{"threadId":"thread-1","turnId":null,"mode":"url","serverName":"demo",
+                "url":"https://example.org/login","message":"Sign in"}}));
+        send(json!({"id":3,"method":"item/fileChange/requestApproval",
+            "params":{"threadId":"child","turnId":"sub"}}));
+        send(
+            json!({"method":"serverRequest/resolved","params":{"threadId":"child","requestId":3}}),
+        );
+        send(
+            json!({"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"main","status":"completed"}}}),
+        );
+        let replies = h
+            .command_rx
+            .try_iter()
+            .map(|command| {
+                let CommandMessage::ServerReply(value) = command else {
+                    panic!("unexpected command")
+                };
+                value
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(replies.len(), 2);
+        assert!(replies.contains(&json!({"id":"1","result":{"permissions":{},"scope":"turn"}})));
+        assert!(replies.contains(&json!({"id":2,"result":{"action":"cancel","content":null}})));
+        for id in ["1", ":1", "2", "3"] {
+            assert!(
+                state
+                    .pending_control
+                    .lock()
+                    .requests
+                    .respond(id, "accept")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn approval_ids_preserve_the_provider_rpc_type() {
         // Codex RequestId allows both strings and signed 64-bit integers.
         assert_eq!(rpc_id_string(&json!(48)), "48");
@@ -3458,8 +3784,8 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
         assert!(harness.received.is_empty());
         assert!(matches!(
             harness.command_rx.try_recv(),
-            Ok(CommandMessage::RespondUserInput {request_id, answers})
-                if parse_rpc_id(&request_id) == json!("48") && answers.is_empty()
+            Ok(CommandMessage::ServerReply(value))
+                if value == json!({"id":"48","result":{"answers":{}}})
         ));
     }
 
@@ -3690,14 +4016,107 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
     }
 
     #[test]
-    fn recognizes_only_the_started_main_codex_turn() {
-        let started = json!({
-            "method":"turn/started",
-            "params":{"threadId":"thread-1","turn":{"status":"inProgress"}}
-        });
-        assert!(is_codex_turn_started(&started, Some("thread-1")));
-        assert!(!is_codex_turn_started(&started, Some("thread-2")));
-        assert!(!is_codex_turn_started(&started, None));
+    fn only_the_matching_started_main_turn_can_trigger_a_title() {
+        let h = GoalHarness::new();
+        let mut state = CodexStreamState::default();
+        let opening = |id, prompt: &str| OpeningTurn {
+            request_id: id,
+            compact: false,
+            cancel_requested: false,
+            title_prompt: Some(prompt.into()),
+        };
+        {
+            let mut rpc = state.pending_control.lock();
+            rpc.turns
+                .insert(11, (PendingTurnKind::Prompt, Instant::now()));
+            rpc.opening = Some(opening(11, "rejected prompt"));
+        }
+        h.handle_in_turn(
+            json!({"id":11,"error":{"message":"invalid model"}}),
+            &mut state,
+        );
+        assert!(state.pending_control.lock().opening.is_none());
+        let start = |thread: &str, id: &str| {
+            json!({
+                "method":"turn/started","params":{"threadId":thread,"turn":{"id":id}}
+            })
+        };
+        h.handle_in_turn(start("thread-1", "automatic"), &mut state);
+        assert!(state.started_title_prompt.is_none());
+        state.pending_control.lock().opening = Some(opening(12, "fresh prompt"));
+        h.handle_in_turn(start("thread-2", "child"), &mut state);
+        h.handle_in_turn(start("thread-1", "automatic"), &mut state);
+        assert!(state.started_title_prompt.is_none());
+        h.handle_in_turn(start("thread-1", "new"), &mut state);
+        assert_eq!(
+            state.started_title_prompt.take().as_deref(),
+            Some("fresh prompt")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn title_worker_returns_on_start_rejection_and_counts_only_its_thread() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let cwd = std::env::temp_dir().join(format!("launcher-title-{}", Uuid::new_v4()));
+        fs::create_dir_all(&cwd).unwrap();
+        let binary = cwd.join("codex");
+        fs::write(&binary, r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"thread/start"'*) echo '{"id":1,"result":{"thread":{"id":"title"}}}' ;;
+        *'"method":"turn/start"'*)
+            echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"title","tokenUsage":{"last":{"totalTokens":80}}}}'
+            echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"other","tokenUsage":{"last":{"totalTokens":900}}}}'
+            echo '{"id":2,"error":{"message":"model unavailable"}}'
+            # The server never sends turn/completed after rejecting turn/start.
+            exit 0
+            ;;
+    esac
+done
+"#).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut tokens = None;
+        let result = run_title_request(&binary, &cwd, "prompt", &mut tokens);
+        fs::remove_dir_all(cwd).unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("model unavailable")
+        );
+        assert_eq!(tokens, Some(80));
+    }
+
+    #[test]
+    fn title_workers_cap_parallel_cli_and_drop_excess_without_waiting() {
+        let jobs = title_workers();
+        let (entered, starts) = unbounded();
+        let (release, finished) = bounded::<()>(0);
+        for _ in 0..TITLE_WORKERS {
+            let started = entered.clone();
+            let wait = finished.clone();
+            jobs.send(Box::new(move || {
+                let _ = started.send(());
+                let _ = wait.recv();
+            }))
+            .unwrap();
+        }
+        for _ in 0..TITLE_WORKERS {
+            starts.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        for _ in 0..TITLE_BACKLOG {
+            jobs.try_send(Box::new(|| {})).unwrap();
+        }
+        assert!(jobs.try_send(Box::new(|| {})).is_err());
+        drop(release);
+    }
+
+    #[test]
+    fn title_prompt_is_bounded_before_copying_and_preserves_utf8() {
+        let text = format!("{}你好", "a".repeat(MAX_TITLE_PROMPT_BYTES - 1));
+        assert_eq!(title_prompt(&text).len(), MAX_TITLE_PROMPT_BYTES - 1);
+        assert_eq!(title_prompt("你好"), "你好");
     }
 
     #[test]
@@ -4039,41 +4458,60 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
     }
 
     #[test]
-    fn steer_rpc_success_is_reported_as_an_accepted_steer() {
-        let thread_id = Mutex::new(Some("thread-1".to_owned()));
-        let turn_id = Mutex::new(Some("turn-9".to_owned()));
-        let turn_ids = Mutex::new(vec!["turn-9".to_owned()]);
-        let pending_steers = Mutex::new(HashMap::new());
-        let background_rpcs = Mutex::new(BackgroundRpcState::default());
-        let goal_rpcs = Mutex::new(GoalRpcState::default());
-        let (goal_commands, _goal_command_rx) = unbounded();
-        pending_steers
-            .lock()
-            .insert(50, "Focus on the failing tests first".to_owned());
-        let (event_tx, event_rx) = unbounded();
-        let mut stream_state = CodexStreamState::default();
-
-        handle_codex_message(
-            json!({"id": 50, "result": {"turnId": "turn-9"}}),
-            &thread_id,
-            &turn_id,
-            &turn_ids,
-            &pending_steers,
-            &background_rpcs,
-            &goal_rpcs,
-            &goal_commands,
-            &event_tx,
-            &mut stream_state,
-        );
-
-        assert!(pending_steers.lock().is_empty());
-        match event_rx.try_recv().unwrap() {
-            DriverEvent::SteerAccepted { message } => {
-                assert_eq!(message, "Focus on the failing tests first");
+    fn steer_requires_matching_echo_and_only_commits_once_in_either_order() {
+        for ack_first in [true, false] {
+            let h = GoalHarness::new();
+            *h.turn_id.lock() = Some("turn-9".into());
+            h.steers.lock().insert(50, test_steer("focus"));
+            let ack = json!({"id":50,"result":{"turnId":"turn-9"}});
+            let echo = |turn: &str, client: &str, method: &str| {
+                json!({
+                    "method":method, "params":{"threadId":"thread-1","turnId":turn,
+                    "item":{"type":"userMessage","id":"message","clientId":client,"content":[{"type":"text","text":"focus"}]}}
+                })
+            };
+            if ack_first {
+                h.handle(ack.clone());
             }
-            other => panic!("expected an accepted steer, got {other:?}"),
+            h.handle(echo("turn-8", "client", "item/started"));
+            h.handle(echo("turn-9", "other", "item/started"));
+            assert!(h.received.is_empty());
+            h.handle(echo("turn-9", "client", "item/started"));
+            if !ack_first {
+                h.handle(ack);
+            }
+            h.handle(echo("turn-9", "client", "item/completed"));
+            assert!(
+                matches!(h.received.try_recv(), Ok(DriverEvent::SteerAccepted{message}) if message=="focus")
+            );
+            assert!(h.received.is_empty());
+            assert!(h.steers.lock().is_empty());
         }
-        assert!(event_rx.try_recv().is_err());
+    }
+
+    fn test_steer(message: &str) -> PendingSteer {
+        PendingSteer {
+            turn_id: "turn-9".into(),
+            client_id: "client".into(),
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn interrupted_turn_leaves_ack_without_echo_unconfirmed() {
+        let h = GoalHarness::new();
+        *h.turn_id.lock() = Some("turn-9".into());
+        h.steers.lock().insert(50, test_steer("focus"));
+        h.handle(json!({"id":50,"result":{"turnId":"turn-9"}}));
+        h.handle(json!({"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-9","status":"interrupted"}}}));
+        assert!(
+            matches!(h.received.try_recv(), Ok(DriverEvent::SteerUnconfirmed {message,..}) if message=="focus")
+        );
+        assert!(matches!(
+            h.received.try_recv(),
+            Ok(DriverEvent::TurnFinished { success: false, .. })
+        ));
+        assert!(h.steers.lock().is_empty());
     }
 
     #[test]
@@ -4085,7 +4523,7 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
         let background_rpcs = Mutex::new(BackgroundRpcState::default());
         let goal_rpcs = Mutex::new(GoalRpcState::default());
         let (goal_commands, _goal_command_rx) = unbounded();
-        pending_steers.lock().insert(51, "Steer me".to_owned());
+        pending_steers.lock().insert(51, test_steer("Steer me"));
         let (event_tx, event_rx) = unbounded();
         let mut stream_state = CodexStreamState::default();
 
@@ -4120,6 +4558,63 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
         assert_eq!(fork_last_turn_id(&turns, 0), Ok("turn-3".into()));
         assert_eq!(fork_last_turn_id(&turns, 2), Ok("turn-1".into()));
         assert!(fork_last_turn_id(&turns, 3).is_err());
+        assert!(fork_last_turn_id(&turns, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn native_stdout_stays_literal_and_reclassified_edits_keep_inline_limits() {
+        let h = GoalHarness::new();
+        let command = |command: &str, output: &str| {
+            h.handle(
+                json!({"method":"item/completed", "params":{"threadId":"thread-1",
+                "item":{"id":"cmd","type":"commandExecution","status":"completed",
+                    "command":command,"aggregatedOutput":output}}}),
+            );
+            h.received
+                .try_iter()
+                .find_map(|event| match event {
+                    DriverEvent::RichActivity(activity) => Some(activity),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let json_text = json!({"stdout":"example","metadata":"x".repeat(64*1024)}).to_string();
+        let activity = command("cat result.json", &json_text);
+        assert_eq!(activity.kind, ActivityKind::Command);
+        assert_eq!(activity.output.as_deref(), Some(json_text.as_str()));
+        let activity = command(
+            "apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: src/one.rs\n@@\n-old\n+new\n*** End Patch\nPATCH",
+            &json_text,
+        );
+        assert_eq!(activity.kind, ActivityKind::FileChange);
+        let inline = activity.output.unwrap();
+        assert!(inline.ends_with("output truncated"));
+        assert!(inline.len() < 16_100);
+    }
+
+    #[test]
+    fn completed_commands_retain_diagnostics_without_duplicating_large_results() {
+        let item = json!({
+            "type":"commandExecution","id":"cmd","exitCode":11,
+            "aggregatedOutput": format!("start{}last line", "🚀".repeat(COMMAND_OUTPUT_BYTES / 4)),
+        });
+        let result = codex_item_output(&item, true).unwrap();
+        assert!(result.len() <= COMMAND_OUTPUT_BYTES);
+        assert!(result.len() > COMMAND_OUTPUT_BYTES - 16);
+        assert!(result.starts_with("start"));
+        assert!(result.contains("output truncated"));
+        assert!(result.contains("last line"));
+        assert!(result.ends_with(&tr!("activity.exit_code", code = 11)));
+        assert!(codex_item_detail(&item, Some(&result)).unwrap().len() <= 4096);
+        let mirror = codex_command_work(&item, true).unwrap();
+        assert!(!mirror.background);
+        assert!(mirror.output_truncated);
+        let output = mirror.output.unwrap();
+        assert!(output.len() <= 64 * 1024 && output.ends_with("last line"));
+        let ordinary = "a".repeat(32 * 1024);
+        let item = json!({"type":"commandExecution","aggregatedOutput":ordinary});
+        assert_eq!(codex_item_output(&item, true).unwrap(), ordinary);
+        assert!(codex_item_output(&item, false).unwrap().len() < 16_100);
     }
 
     #[test]
@@ -4864,7 +5359,7 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
         });
 
         assert_eq!(
-            codex_item_output(&item).as_deref(),
+            codex_item_output(&item, false).as_deref(),
             Some("Screenshot captured.")
         );
         assert_eq!(
@@ -4950,6 +5445,7 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
             request_id: 12,
             compact: false,
             cancel_requested: true,
+            title_prompt: None,
         });
         harness.handle_in_turn(completed("a"), &mut state);
         assert!(harness.received.is_empty());
@@ -4978,6 +5474,7 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
                     request_id: 12,
                     compact,
                     cancel_requested: true,
+                    title_prompt: Some("stale prompt".into()),
                 });
                 let kind = if compact {
                     PendingTurnKind::Compact
@@ -5006,8 +5503,11 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
                     .try_iter()
                     .any(|e| matches!(e, DriverEvent::TurnFinished { .. }))
             );
-            send(json!({"method":"turn/started","params":{"turn":{"id":"next"}}}));
+            send(
+                json!({"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"next"}}}),
+            );
             assert!(harness.command_rx.is_empty(), "{terminal}");
+            assert!(state.started_title_prompt.is_none(), "{terminal}");
         }
     }
 

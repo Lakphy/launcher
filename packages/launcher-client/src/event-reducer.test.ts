@@ -297,3 +297,74 @@ function runningSession(): AgentSession {
     ],
   }
 }
+
+describe('daemon provider receipts', () => {
+  test('replay and independent subscribers preserve a single submission identity', () => {
+    const original = runningSession()
+    const turnId = original.turns.at(-1)!.id
+    const q = { id: 'stable', content: 'expanded', display_content: '/fix', created_at: 10 }
+    const queued = { turnId, submission: q, outcome: 'queued' }
+    for (let subscriber = 0; subscriber < 2; subscriber++) {
+      const copy = apply(apply(original, 'steerReceipt', queued), 'steerReceipt', queued)
+      expect(copy.queued_messages).toEqual([q])
+      const accepted = { turnId, submission: { ...q, id: 'ok' }, outcome: 'accepted' }
+      const result = apply(apply(copy, 'steerReceipt', accepted), 'steerReceipt', accepted)
+      expect(result.messages.filter((m) => m.id === 'ok')).toHaveLength(1)
+      expect(result.messages.at(-1)).toMatchObject({ content: 'expanded', display_content: '/fix', turn_id: turnId })
+    }
+    expect(original.queued_messages ?? []).toEqual([])
+    const unknown = reduceRuntimeEvent(original, event('steerReceipt', { ...queued, outcome: 'unconfirmed', reason: 'offline' }), clock)
+    expect(unknown.error).toBe('offline')
+    expect(unknown.session.queued_messages ?? []).toEqual([])
+  })
+
+  test('stale steer replies never remove a queued message or end the next stream', () => {
+    const original = runningSession()
+    const turnId = original.turns.at(-1)!.id
+    const submission = { id: 'q', content: 'follow up', created_at: 5 }
+    const settled = apply(original, 'turnFinished', { success: true })
+    const receipt = { turnId, submission, outcome: 'queued' }
+    const late = reduceRuntimeEvent(settled, event('steerReceipt', receipt), clock)
+    expect(late.queueReady).toBe(true)
+    const stale = apply(late.session, 'steerReceipt', { ...receipt, outcome: 'pending' })
+    expect(stale.queued_messages).toEqual([submission])
+    expect(stale.pending_steers).toBeUndefined()
+    const unknown = apply(stale, 'steerReceipt', { ...receipt, outcome: 'unconfirmed' })
+    expect(unknown.queued_messages).toEqual([])
+    expect(unknown.messages.at(-1)?.role).toBe('system')
+  })
+
+  test('a successful runtime connection refreshes the owner without altering the native cursor', () => {
+    const original = { ...runningSession(), provider_instance_id: 'previous' }
+    const cursor = { provider: 'codex', threadId: 'native' } as const
+    const frame = event('connected', cursor)
+    frame.event.providerInstanceId = 'current'
+    const result = reduceRuntimeEvent(original, frame, clock).session
+    expect(result.provider_instance_id).toBe('current')
+    expect(result.provider_cursor).toEqual(cursor)
+    expect(original.provider_instance_id).toBe('previous')
+  })
+
+  test('a warm prompt uses the captured presentation and consumes the same queue entry', () => {
+    const session = idleSession()
+    session.queued_messages = [{ id: SUBMISSION.messageId, content: 'expanded', display_content: '/typed', created_at: 1 }]
+    const next = apply(session, 'promptSubmitted', { ...SUBMISSION, message: 'expanded' })
+    expect(next.messages.at(-1)).toMatchObject({ content: 'expanded', display_content: '/typed' })
+    expect(next.queued_messages).toEqual([])
+    expect(session.queued_messages).toHaveLength(1)
+    const warm = apply(idleSession(), 'promptSubmitted', { ...SUBMISSION, context: { displayContent: 'typed', attachments: [] } })
+    expect(warm.messages.at(-1)?.display_content).toBe('typed')
+  })
+
+  test('withdrawing an old approval keeps the newer one interactive', () => {
+    const request = (requestId: string) => event('permission', { requestId, title: 'Allow?', options: [] })
+    const resolved = (requestId: string) => event('requestResolved', { requestId })
+    const session = runningSession()
+    const live = reduceRuntimeEventBatch(session, [request('a'), request('b'), resolved('a')], clock)
+    expect(live.permission?.requestId).toBe('b')
+    expect(live.session.status).toBe('waiting')
+    const done = reduceRuntimeEventBatch(session, [request('b'), resolved('b')], clock)
+    expect(done.permission).toBeNull()
+    expect(done.session.status).toBe('working')
+  })
+})

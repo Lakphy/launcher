@@ -11,6 +11,8 @@ import type { ProviderKind } from "./ProviderKind";
 import type { ProviderMcpConfig } from "./ProviderMcpConfig";
 import type { ProviderResumeCursor } from "./ProviderResumeCursor";
 import type { ProviderSessionForkRequest } from "./ProviderSessionForkRequest";
+import type { QueuedMessage } from "./QueuedMessage";
+import type { TurnContext } from "./TurnContext";
 import type { UsageWindow } from "./UsageWindow";
 import type { UserInputAnswer } from "./UserInputAnswer";
 import type { WireComputerToolRequest } from "./WireComputerToolRequest";
@@ -26,7 +28,17 @@ export type Command = { "type": "attachSession" } | { "type": "start", options: 
  * other client attached to the runtime mirrors the same rows instead
  * of minting its own; older clients omit them and the daemon mints.
  */
-turnId?: string | null, messageId?: string | null, } | { "type": "steer", prompt: string, } | { "type": "cancel" } | { "type": "cancelComputerUse" } | { "type": "refreshBackgroundWork" } | { "type": "stopBackgroundWork", key: JsonValue, controlId: string, } | { "type": "respond", requestId: string, optionId: string, } | { "type": "respondUserInput", requestId: string, answers: Array<UserInputAnswer>, } | { "type": "goal", operation: GoalOperation, } | { "type": "renameSession", title: string, } | { "type": "runComputerTool", request: WireComputerToolRequest, } | { "type": "rejectComputerTool", request: WireComputerToolRequest, reason: string, } | { "type": "applyOptions", options: WireSessionOptions, } | { "type": "fork", turnsToRemove: number, } | { "type": "getSettings" } | { "type": "updateSettings", settings: DaemonSettings, } | { "type": "setLocale", language: string, } | { "type": "probeProvider", provider: ProviderKind, binaryOverride: string | null, discoverModels: boolean, probeVersion: boolean, } | { "type": "updateProviderClient", provider: ProviderKind, expectedPath: string,
+turnId?: string | null, messageId?: string | null,
+/**
+ * Compare the expected effective configuration under the session
+ * gate before accepting this turn, also on a warm remote runtime.
+ */
+context?: TurnContext, } | { "type": "steer", prompt: string, turnId?: string, submission?: QueuedMessage,
+/**
+ * Enforce the same settings barrier as a new turn. Presentation
+ * remains on the submission so the queue keeps its stable ID.
+ */
+context?: TurnContext, } | { "type": "cancel" } | { "type": "cancelComputerUse" } | { "type": "refreshBackgroundWork" } | { "type": "stopBackgroundWork", key: JsonValue, controlId: string, } | { "type": "respond", requestId: string, optionId: string, } | { "type": "respondUserInput", requestId: string, answers: Array<UserInputAnswer>, } | { "type": "goal", operation: GoalOperation, } | { "type": "renameSession", title: string, } | { "type": "runComputerTool", request: WireComputerToolRequest, } | { "type": "rejectComputerTool", request: WireComputerToolRequest, reason: string, } | { "type": "applyOptions", options: WireSessionOptions, } | { "type": "fork", turnsToRemove: number, } | { "type": "getSettings" } | { "type": "updateSettings", settings: DaemonSettings, } | { "type": "setLocale", language: string, } | { "type": "probeProvider", provider: ProviderKind, binaryOverride: string | null, discoverModels: boolean, probeVersion: boolean, } | { "type": "updateProviderClient", provider: ProviderKind, expectedPath: string,
 /**
  * Older v9 clients only understand ProviderProbe or an RPC error.
  */
@@ -38,7 +50,7 @@ force?: boolean, } | { "type": "probeComputerPermissions", prompt: boolean, } | 
 /**
  * State writers that keep their own projection can skip the full echo.
  */
-compactAck?: boolean, } | { "type": "removeSession" } | { "type": "sessionHead" } | { "type": "reviewOperations" } | { "type": "resolveOperation", operationId: string, expectedRevision: number, } | { "type": "commitSession", expectedRevision: number, session: AgentSession, } | { "type": "hydrateSession", sessionId: string, } | { "type": "listSubagents", sessionId: string, before: number | null, } | { "type": "readSubagentOutput", sessionId: string, id: number, offset: number, } | { "type": "searchSessionMessages", query: string, limit: number, } | { "type": "listProviderSessions", provider: ProviderKind, limit: number, } | { "type": "loadProviderSession", cursor: ProviderResumeCursor, cwd: string, } | { "type": "loadComposerDrafts" } | { "type": "saveComposerDrafts", drafts: ComposerDrafts, generation: number, } | { "type": "applyComposerDraftChanges", changes: Array<ComposerDraftChange>, } | { "type": "compareComposerDraftChanges", changes: Array<ConditionalDraftChange>, } | { "type": "storeBlob", mimeType: string, bytes: string, } | { "type": "importAttachment", name: string, upload: AttachmentUpload, } | { "type": "importPathAttachment", path: string, } | { "type": "readBlob", reference: string, } | { "type": "readAttachment", reference: string, path: string, } | { "type": "sweepBlobs" } | { "type": "forkSessionFromResponse", turnCount: number,
+compactAck?: boolean, } | { "type": "removeSession" } | { "type": "sessionHead" } | { "type": "reviewOperations" } | { "type": "resolveOperation", operationId: string, expectedRevision: number, } | { "type": "commitSession", expectedRevision: number, session: AgentSession, } | { "type": "hydrateSession", sessionId: string, } | { "type": "listSubagents", sessionId: string, before: number | null, } | { "type": "readToolOutput", sessionId: string, outputId: string, } | { "type": "readSubagentOutput", sessionId: string, id: number, offset: number, } | { "type": "searchSessionMessages", query: string, limit: number, } | { "type": "listProviderSessions", provider: ProviderKind, limit: number, } | { "type": "loadProviderSession", cursor: ProviderResumeCursor, cwd: string, } | { "type": "loadComposerDrafts" } | { "type": "saveComposerDrafts", drafts: ComposerDrafts, generation: number, } | { "type": "applyComposerDraftChanges", changes: Array<ComposerDraftChange>, } | { "type": "compareComposerDraftChanges", changes: Array<ConditionalDraftChange>, } | { "type": "storeBlob", mimeType: string, bytes: string, } | { "type": "importAttachment", name: string, upload: AttachmentUpload, } | { "type": "importPathAttachment", path: string, } | { "type": "readBlob", reference: string, } | { "type": "readAttachment", reference: string, path: string, } | { "type": "sweepBlobs" } | { "type": "forkSessionFromResponse", turnCount: number,
 /**
  * Reject a stale edit if another device has already changed the tail.
  */

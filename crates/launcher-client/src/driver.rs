@@ -37,6 +37,10 @@ pub struct DriverHandle {
     inner: Arc<dyn DriverControl>,
 }
 
+/// The outer result of steer covers local enqueue only. Once queued, a lost
+/// reply cannot establish whether the daemon received the submission.
+pub type SteerReply = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
+
 impl DriverHandle {
     pub fn from_control(control: Arc<dyn DriverControl>) -> Self {
         Self { inner: control }
@@ -45,16 +49,31 @@ impl DriverHandle {
     /// Send a prompt along with the ids this client gave the turn it opened
     /// and that turn's user message, so the daemon can publish the same
     /// identity to every other client attached to the runtime.
-    pub fn prompt(&self, prompt: String, turn_id: Option<Uuid>, message_id: Option<Uuid>) {
-        self.inner.prompt(prompt, turn_id, message_id);
+    pub fn prompt(
+        &self,
+        prompt: String,
+        turn_id: Option<Uuid>,
+        message_id: Option<Uuid>,
+        context: launcher_protocol::TurnContext,
+    ) {
+        self.inner.prompt(prompt, turn_id, message_id, context);
+    }
+
+    pub fn authoritative_stream(&self) -> bool {
+        self.inner.authoritative_stream()
     }
 
     pub fn supports_steer(&self) -> bool {
         self.inner.supports_steer()
     }
 
-    pub fn steer(&self, prompt: String) {
-        self.inner.steer(prompt);
+    pub fn steer(
+        &self,
+        turn_id: Option<Uuid>,
+        submission: launcher_protocol::model::QueuedMessage,
+        options: SessionOptions,
+    ) -> anyhow::Result<SteerReply> {
+        self.inner.steer(turn_id, submission, options)
     }
 
     pub fn cancel(&self) {
@@ -113,11 +132,27 @@ impl DriverHandle {
 }
 
 pub trait DriverControl: Send + Sync {
-    fn prompt(&self, prompt: String, turn_id: Option<Uuid>, message_id: Option<Uuid>);
+    fn prompt(
+        &self,
+        prompt: String,
+        turn_id: Option<Uuid>,
+        message_id: Option<Uuid>,
+        context: launcher_protocol::TurnContext,
+    );
+    fn authoritative_stream(&self) -> bool {
+        false
+    }
     fn supports_steer(&self) -> bool {
         false
     }
-    fn steer(&self, _prompt: String) {}
+    fn steer(
+        &self,
+        _turn_id: Option<Uuid>,
+        _submission: launcher_protocol::model::QueuedMessage,
+        _options: SessionOptions,
+    ) -> anyhow::Result<SteerReply> {
+        anyhow::bail!("steering is unsupported")
+    }
     fn cancel(&self);
     fn cancel_computer_use(&self) {}
     fn refresh_background_work(&self) {}
@@ -158,4 +193,16 @@ pub struct SessionOptions {
     pub reasoning_effort: Option<String>,
     pub service_tier: Option<String>,
     pub context_window: Option<String>,
+}
+
+impl From<SessionOptions> for launcher_protocol::WireSessionOptions {
+    fn from(options: SessionOptions) -> Self {
+        Self {
+            mode: launcher_protocol::encode_enum(options.mode).expect("serializable runtime mode"),
+            model: options.model,
+            reasoning_effort: options.reasoning_effort,
+            service_tier: options.service_tier,
+            context_window: options.context_window,
+        }
+    }
 }

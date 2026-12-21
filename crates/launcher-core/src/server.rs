@@ -195,6 +195,13 @@ impl QueueObservations {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn fixture_sink(session: Uuid, runtime: Uuid) -> EventSink {
+    let hub = Arc::new(Hub::default());
+    hub.begin_runtime(session, runtime, None);
+    hub.event_sink(session, runtime)
+}
+
 impl EventSink {
     pub(crate) fn begin_runtime(&self) -> RuntimeStart {
         self.hub
@@ -268,6 +275,16 @@ impl EventSink {
                     .prompt_owners
                     .insert(self.session_id, (self.runtime_id, owner));
             }
+        }
+    }
+
+    /// Keep session ownership separate from global socket subscriptions.
+    /// Attach and send both count as observing a particular runtime.
+    pub(crate) fn update_observers(&self, peers: &mut HashSet<u64>, register: bool) {
+        let state = self.hub.state.lock();
+        peers.retain(|peer| state.subscribers.contains_key(peer));
+        if register && let Some(peer) = self.subscriber_id {
+            peers.insert(peer);
         }
     }
 
@@ -387,6 +404,7 @@ struct Outbox {
     observed: Arc<Mutex<QueueObservations>>,
     resumable: bool,
     chunks: bool,
+    provider_receipts: bool,
     messages: smol::channel::Sender<QueuedFrame>,
     bytes: Arc<AtomicUsize>,
     terminal_bytes: Arc<AtomicUsize>,
@@ -418,6 +436,7 @@ impl Outbox {
                 observed: Arc::default(),
                 resumable: false,
                 chunks: false,
+                provider_receipts: false,
                 messages,
                 bytes: Arc::default(),
                 terminal_bytes: Arc::default(),
@@ -462,12 +481,60 @@ type RuntimeKey = (Uuid, Uuid);
 struct ReplayEntry {
     order: u64,
     sequence: u64,
+    frame: EventFrame,
+}
+
+/// Encode once for fan-out and replay. Ordinary deltas have a single
+/// representation and do not pay for a second serialization or allocation.
+struct EventFrame {
     text: Utf8Bytes,
+    legacy: Option<Box<Utf8Bytes>>,
+}
+
+impl EventFrame {
+    fn encode(event: SequencedEvent) -> anyhow::Result<Self> {
+        let receipt = matches!(
+            event.event.kind.as_str(),
+            "requestResolved" | "steerReceipt" | "steerUnconfirmed" | "accessModeAdjusted"
+        );
+        let mut message = ServerMessage::Event(event);
+        let text = serde_json::to_string(&message)?.into();
+        // Pre-receipt v9 clients turn unknown kinds into driver errors. An
+        // empty background output delta is ignored even during reasoning.
+        // Text deltas would finish reasoning and create a transcript row.
+        let legacy = if receipt && let ServerMessage::Event(frame) = &mut message {
+            frame.event = WireDriverEvent::new(
+                "backgroundWork",
+                serde_json::json!({
+                    "type": "outputDelta",
+                    "key": {"kind": "process", "providerId": ""},
+                    "delta": ""
+                }),
+            );
+            Some(Box::new(serde_json::to_string(&message)?.into()))
+        } else {
+            None
+        };
+        Ok(Self { text, legacy })
+    }
+
+    fn for_peer(&self, provider_receipts: bool) -> Utf8Bytes {
+        if !provider_receipts && let Some(legacy) = self.legacy.as_deref() {
+            return legacy.clone();
+        }
+        self.text.clone()
+    }
 }
 
 impl ReplayEntry {
     fn size(&self) -> usize {
-        self.text.len() + size_of::<Self>()
+        self.frame.text.len()
+            + size_of::<Self>()
+            + self
+                .frame
+                .legacy
+                .as_ref()
+                .map_or(0, |frame| size_of::<Utf8Bytes>() + frame.len())
     }
 }
 
@@ -504,12 +571,12 @@ impl ReplayJournal {
         }
     }
 
-    fn push(&mut self, key: RuntimeKey, sequence: u64, text: Utf8Bytes) {
+    fn push(&mut self, key: RuntimeKey, sequence: u64, frame: EventFrame) {
         self.order += 1;
         let entry = ReplayEntry {
             order: self.order,
             sequence,
-            text,
+            frame,
         };
         let runtime = self.runtimes.entry(key).or_default();
         runtime.bytes += entry.size();
@@ -720,16 +787,17 @@ impl Hub {
         let sequence = state.next_sequences.entry(key).or_default();
         *sequence = sequence.saturating_add(1);
         let sequence = *sequence;
-        let message = ServerMessage::Event(SequencedEvent {
+        let frame = EventFrame::encode(SequencedEvent {
             session_id,
             runtime_id,
             epoch: self.epoch,
             sequence,
             event,
-        });
-        let text: Utf8Bytes = serde_json::to_string(&message)?.into();
-        state.journal.push(key, sequence, text.clone());
-        Self::broadcast_text(&mut state, text, None);
+        })?;
+        state
+            .subscribers
+            .retain(|_, peer| peer.enqueue(frame.for_peer(peer.provider_receipts)));
+        state.journal.push(key, sequence, frame);
         Ok(())
     }
 
@@ -759,6 +827,7 @@ impl Hub {
         state.next_subscriber_id = state.next_subscriber_id.saturating_add(1);
         // Register and take a shared snapshot under one lock. Live events
         // accumulate independently while the connection drains the snapshot.
+        let provider_receipts = messages.provider_receipts;
         state.subscribers.insert(id, messages);
         let mut replay = VecDeque::new();
         let mut gaps = Vec::new();
@@ -792,7 +861,7 @@ impl Hub {
                 .entries
                 .partition_point(|entry| entry.sequence <= after);
             replay.extend(runtime.entries.range(start..).map(|entry| QueuedFrame {
-                text: entry.text.clone(),
+                text: entry.frame.for_peer(provider_receipts),
                 live_bytes: None,
                 terminal_bytes: None,
                 chunk: None,
@@ -1183,6 +1252,7 @@ fn handle_connection(
         expected_instance_id,
         supports_resync,
         supports_chunks,
+        supports_provider_receipts,
         transfer_only,
         ..
     } = hello
@@ -1265,6 +1335,7 @@ fn handle_connection(
             installation_kind: identity.map(|info| info.installation_kind),
             capabilities: Some(vec![
                 "daemonInfo".into(),
+                "providerReceipts".into(),
                 "compactTaskAck".into(),
                 "conditionalDrafts".into(),
                 "workspaceReceipts".into(),
@@ -1317,6 +1388,7 @@ fn handle_connection(
     let (mut outgoing, outgoing_rx) = Outbox::bounded(MAX_QUEUED_MESSAGES_PER_SUBSCRIBER);
     outgoing.resumable = supports_resync == Some(true);
     outgoing.chunks = supports_chunks == Some(true);
+    outgoing.provider_receipts = supports_provider_receipts == Some(true);
     let mut connection = Connection::new(socket, tcp, outgoing_rx)?;
     if instance_id.is_some() {
         connection = connection.with_heartbeat(Duration::from_secs(30));
@@ -1583,7 +1655,7 @@ fn process_request(
     let notification = request_id.is_nil();
     let session_id = request.session_id;
     let runtime_id = request.runtime_id;
-    let cacheable = crate::daemon::discovery::Key::for_command(&request.command).is_none()
+    let cacheable = !crate::daemon::discovery::is_discovery(&request.command)
         && !durable_operation(&request.command)
         && !terminal_command(&request.command)
         && !matches!(
@@ -2210,6 +2282,7 @@ mod tests {
                     supports_resync: None,
                     expected_instance_id: None,
                     supports_chunks: None,
+                    supports_provider_receipts: None,
                     transfer_only: None,
                 },
             )
@@ -2575,17 +2648,17 @@ mod tests {
         assert!(samples().is_empty());
         assert!(!root.join("quota-history.db").exists());
         toggle(true);
-        crate::quota_history::record(
-            &db,
-            provider,
-            Some(&crate::usage::PlanUsage {
-                banked_resets: Vec::new(),
-                plan_label: None,
-                windows: vec![],
-                balances: vec![],
-            }),
-        )
-        .unwrap();
+        crate::quota_history::QuotaHistoryStore::for_state_path(&db)
+            .record(
+                &crate::provider_instance::quota_key(provider, None),
+                Some(&crate::usage::PlanUsage {
+                    banked_resets: Vec::new(),
+                    plan_label: None,
+                    windows: vec![],
+                    balances: vec![],
+                }),
+            )
+            .unwrap();
         toggle(false);
         assert!(samples().is_empty());
         toggle(true);
@@ -2752,6 +2825,7 @@ mod tests {
                 supports_resync: None,
                 expected_instance_id: None,
                 supports_chunks: None,
+                supports_provider_receipts: None,
                 transfer_only: None,
             },
         )
@@ -2954,6 +3028,7 @@ mod tests {
             info.capabilities,
             [
                 "daemonInfo",
+                "providerReceipts",
                 "compactTaskAck",
                 "conditionalDrafts",
                 "workspaceReceipts",
@@ -3131,6 +3206,7 @@ mod tests {
                 session_id,
                 runtime_id,
                 Command::Prompt {
+                    context: None,
                     prompt: "streamed from the first client".into(),
                     turn_id: None,
                     message_id: None,
@@ -4237,6 +4313,65 @@ mod tests {
     }
 
     #[test]
+    fn negotiated_receipts_keep_sequences_and_stream_phases_for_live_and_replaying_peers() {
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        let sink = fixture_sink(session_id, runtime_id);
+        let hub = &sink.hub;
+        let subscribe = |receipts| {
+            let (mut peer, events) = test_outbox();
+            peer.provider_receipts = receipts;
+            let (_, replay) = hub.subscribe(&[], peer);
+            (events, replay)
+        };
+        let (legacy, _) = subscribe(false);
+        let (modern, _) = subscribe(true);
+        let kinds = [
+            "reasoningDelta",
+            "requestResolved",
+            "steerReceipt",
+            "accessModeAdjusted",
+            "steerUnconfirmed",
+            "reasoningDelta",
+        ];
+        for kind in kinds {
+            sink.send(WireDriverEvent::new(kind, json!("original")))
+                .unwrap();
+        }
+        for (live, receipts) in [(legacy, false), (modern, true)] {
+            let (_, mut replay) = subscribe(receipts);
+            for (index, kind) in kinds.iter().enumerate() {
+                let ServerMessage::Event(frame) = live.recv().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(frame.sequence, (index + 1) as u64);
+                assert_eq!(
+                    (frame.session_id, frame.runtime_id, frame.epoch),
+                    (session_id, runtime_id, hub.epoch)
+                );
+                let ServerMessage::Event(prior) = decode(replay.pop_front().unwrap()) else {
+                    panic!()
+                };
+                assert_eq!(
+                    serde_json::to_value(&prior).unwrap(),
+                    serde_json::to_value(&frame).unwrap()
+                );
+                if receipts || *kind == "reasoningDelta" {
+                    assert_eq!(frame.event.kind, *kind);
+                    assert_eq!(frame.event.payload, json!("original"));
+                } else {
+                    assert!(
+                        matches!(launcher_protocol::event_from_wire(frame.event).unwrap(),
+                        crate::model::DriverEvent::BackgroundWork(crate::model::BackgroundWorkEvent::OutputDelta { key, delta })
+                        if delta.is_empty() && key.provider_id.is_empty())
+                    );
+                }
+            }
+            assert!(replay.is_empty());
+        }
+    }
+
+    #[test]
     fn replay_cursor_from_an_old_daemon_epoch_does_not_hide_new_events() {
         let hub = Arc::new(Hub::default());
         let session_id = Uuid::new_v4();
@@ -4311,14 +4446,18 @@ mod tests {
     fn journal_byte_limits_evict_oldest_data_within_and_across_runtimes() {
         let mut journal = ReplayJournal::default();
         let text: Utf8Bytes = "x".repeat(1024 * 1024).into();
+        let frame = || EventFrame {
+            text: text.clone(),
+            legacy: None,
+        };
         let first = (Uuid::new_v4(), Uuid::new_v4());
         for sequence in 1..=10 {
-            journal.push(first, sequence, text.clone());
+            journal.push(first, sequence, frame());
         }
         assert!(journal.bytes <= MAX_REPLAY_BYTES_PER_RUNTIME);
         assert!(journal.runtimes[&first].evicted_through > 0);
         for _ in 0..MAX_REPLAY_BYTES / text.len() {
-            journal.push((Uuid::new_v4(), Uuid::new_v4()), 1, text.clone());
+            journal.push((Uuid::new_v4(), Uuid::new_v4()), 1, frame());
         }
         assert!(journal.bytes <= MAX_REPLAY_BYTES);
         assert_eq!(journal.runtimes[&first].evicted_through, 10);
@@ -4927,6 +5066,7 @@ mod tests {
                     session_id: blocked_session_id,
                     runtime_id: blocked_runtime_id,
                     command: Command::Prompt {
+                        context: None,
                         prompt: "after start".into(),
                         turn_id: None,
                         message_id: None,

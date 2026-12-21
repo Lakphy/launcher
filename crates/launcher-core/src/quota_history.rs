@@ -42,17 +42,8 @@ impl QuotaHistoryStore {
         f(db)
     }
 
-    pub fn record(&self, provider: ProviderKind, usage: Option<&PlanUsage>) -> anyhow::Result<()> {
+    pub fn record(&self, key: &str, usage: Option<&PlanUsage>) -> anyhow::Result<()> {
         let at = chrono::Utc::now().timestamp();
-        self.record_at(provider, at, usage)
-    }
-
-    fn record_at(
-        &self,
-        provider: ProviderKind,
-        at: i64,
-        usage: Option<&PlanUsage>,
-    ) -> anyhow::Result<()> {
         let has_quota = i64::from(usage.is_some_and(PlanUsage::has_quota));
         let serialized = usage.map(serde_json::to_string).transpose()?;
         self.with_connection(|db| {
@@ -63,7 +54,7 @@ impl QuotaHistoryStore {
                 "DELETE FROM samples WHERE provider = ?1 AND at < ?2 AND minute !=
                 COALESCE((SELECT MAX(minute) FROM samples WHERE provider = ?1 AND at < ?2
                     AND usage IS NOT NULL), -1)",
-                params![provider.id(), at - WEEK],
+                params![key, at - WEEK],
             )?;
             tx.execute(
                 "INSERT INTO samples (provider, minute, at, usage, has_quota)
@@ -74,7 +65,7 @@ impl QuotaHistoryStore {
                     has_quota = excluded.has_quota
                 WHERE excluded.at >= samples.at
                     AND (excluded.usage IS NOT NULL OR samples.usage IS NULL)",
-                params![provider.id(), at / 60, at, serialized, has_quota],
+                params![key, at / 60, at, serialized, has_quota],
             )?;
             tx.commit()?;
             Ok(())
@@ -85,10 +76,17 @@ impl QuotaHistoryStore {
         &self,
         provider: ProviderKind,
         disabled: &[ProviderKind],
+        key: impl Fn(ProviderKind) -> String,
     ) -> anyhow::Result<(Vec<QuotaSample>, Vec<ProviderKind>)> {
         if !self.db_path.exists() && self.connection.lock().is_none() {
             return Ok((Vec::new(), Vec::new()));
         }
+        // Resolve identities before taking the database lock.
+        let keys = ProviderKind::ALL
+            .into_iter()
+            .filter(|kind| !disabled.contains(kind))
+            .map(|kind| (kind, key(kind)))
+            .collect::<Vec<_>>();
         let cutoff = chrono::Utc::now().timestamp() - WEEK;
         self.with_connection(|db| {
             let tx = db.transaction()?;
@@ -98,20 +96,18 @@ impl QuotaHistoryStore {
                 "SELECT EXISTS(SELECT 1 FROM samples WHERE {VISIBLE_SAMPLES} AND has_quota = 1)"
             ))?;
             let mut providers = Vec::new();
-            for kind in ProviderKind::ALL {
-                if !disabled.contains(&kind)
-                    && has_data.query_row(params![kind.id(), cutoff], |row| row.get::<_, bool>(0))?
-                {
-                    providers.push(kind);
+            for (kind, key) in &keys {
+                if has_data.query_row(params![key, cutoff], |row| row.get::<_, bool>(0))? {
+                    providers.push(*kind);
                 }
             }
-            if disabled.contains(&provider) {
+            let Some((_, key)) = keys.iter().find(|(kind, _)| *kind == provider) else {
                 return Ok((Vec::new(), providers));
-            }
+            };
             let mut stmt = tx.prepare(&format!(
                 "SELECT at, usage FROM samples WHERE {VISIBLE_SAMPLES} ORDER BY minute"
             ))?;
-            let mut rows = stmt.query(params![provider.id(), cutoff])?;
+            let mut rows = stmt.query(params![key, cutoff])?;
             let mut samples = Vec::new();
             while let Some(row) = rows.next()? {
                 samples.push(QuotaSample {
@@ -129,7 +125,7 @@ impl QuotaHistoryStore {
     /// Return the most recent non-empty quota snapshot recorded for `provider`,
     /// used to preserve fields (like banked resets) when a partial live stream
     /// update arrives.
-    pub fn latest_usage(&self, provider: ProviderKind) -> anyhow::Result<Option<PlanUsage>> {
+    pub fn latest_usage(&self, key: &str) -> anyhow::Result<Option<PlanUsage>> {
         if !self.db_path.exists() && self.connection.lock().is_none() {
             return Ok(None);
         }
@@ -138,7 +134,7 @@ impl QuotaHistoryStore {
                 .query_row(
                     "SELECT usage FROM samples WHERE provider = ?1 AND usage IS NOT NULL
                     ORDER BY minute DESC LIMIT 1",
-                    params![provider.id()],
+                    params![key],
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?;
@@ -213,7 +209,7 @@ pub fn record(
     provider: ProviderKind,
     usage: Option<&PlanUsage>,
 ) -> anyhow::Result<()> {
-    QuotaHistoryStore::for_state_path(state).record(provider, usage)
+    QuotaHistoryStore::for_state_path(state).record(provider.id(), usage)
 }
 
 #[cfg(test)]
@@ -222,7 +218,7 @@ pub fn load(
     provider: ProviderKind,
     disabled: &[ProviderKind],
 ) -> anyhow::Result<(Vec<QuotaSample>, Vec<ProviderKind>)> {
-    QuotaHistoryStore::for_state_path(state).load(provider, disabled)
+    QuotaHistoryStore::for_state_path(state).load(provider, disabled, |p| p.id().to_owned())
 }
 
 #[cfg(test)]
@@ -293,7 +289,9 @@ mod tests {
         drop(legacy);
 
         let store = QuotaHistoryStore::for_state_path(&state);
-        let (samples, providers) = store.load(ProviderKind::Codex, &[]).unwrap();
+        let (samples, providers) = store
+            .load(ProviderKind::Codex, &[], |p| p.id().to_owned())
+            .unwrap();
         assert_eq!(samples.len(), 1);
         assert_eq!(providers, [ProviderKind::Codex]);
         drop(store);
@@ -349,7 +347,8 @@ mod tests {
     #[test]
     fn concurrent_records_succeed_under_wal_and_shared_store() {
         use std::sync::Arc;
-        let dir = std::env::temp_dir().join(format!("launcher-quota-conc-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("launcher-quota-conc-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let store = Arc::new(QuotaHistoryStore::for_state_path(&dir.join("app.db")));
         let handles: Vec<_> = ProviderKind::ALL
@@ -372,14 +371,16 @@ mod tests {
                         balances: Vec::new(),
                         banked_resets: Vec::new(),
                     };
-                    store.record(provider, Some(&reading)).unwrap();
+                    store.record(provider.id(), Some(&reading)).unwrap();
                 })
             })
             .collect();
         for handle in handles {
             handle.join().unwrap();
         }
-        let (_, providers) = store.load(ProviderKind::Codex, &[]).unwrap();
+        let (_, providers) = store
+            .load(ProviderKind::Codex, &[], |p| p.id().to_owned())
+            .unwrap();
         assert_eq!(providers.len(), ProviderKind::ALL.len());
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();

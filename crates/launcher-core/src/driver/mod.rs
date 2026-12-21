@@ -244,6 +244,11 @@ pub(crate) fn start_local(
     mut options: DriverStartOptions,
     events: DriverEventSender,
 ) -> anyhow::Result<DriverHandle> {
+    anyhow::ensure!(
+        provider.access_modes().contains(&options.mode),
+        "{} does not support this access mode",
+        provider.display_name()
+    );
     // Computer Use is experimental, so release builds never start its helper
     // whatever a client, a migrated state file, or an environment variable
     // asks for. Every driver reads the clamped flag, which also means only

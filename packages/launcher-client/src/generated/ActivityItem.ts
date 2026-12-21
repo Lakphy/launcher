@@ -13,6 +13,10 @@ tool_name?: string | null,
  */
 mcp_server?: string | null, detail: string | null, arguments?: string | null, output?: string | null,
 /**
+ * Bounded command output available from this session's daemon.
+ */
+output_ref?: string,
+/**
  * Images returned by a tool, kept separate from text so large data URLs
  * are never truncated or treated as literal activity output.
  */

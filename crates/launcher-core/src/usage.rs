@@ -274,8 +274,8 @@ fn usage_error_detail(body: &str) -> Option<String> {
 /// the file — and `auth.json` only answers for a machine that has not started
 /// OpenCode since upgrading.
 fn opencode_go_api_key() -> Option<String> {
-    let stored = match std::env::var("OPENCODE_AUTH_CONTENT")
-        .ok()
+    let stored = match crate::provider_instance::env_value("OPENCODE_AUTH_CONTENT")
+        .and_then(|value| value.into_string().ok())
         .and_then(|payload| serde_json::from_str::<Value>(&payload).ok())
     {
         Some(auth) => opencode_go_api_key_from_auth(Some(&auth)),
@@ -288,8 +288,8 @@ fn opencode_go_api_key() -> Option<String> {
         }),
     };
     stored.or_else(|| {
-        std::env::var("OPENCODE_API_KEY")
-            .ok()
+        crate::provider_instance::env_value("OPENCODE_API_KEY")
+            .and_then(|value| value.into_string().ok())
             .map(|key| key.trim().to_owned())
             .filter(|key| !key.is_empty())
     })
@@ -297,9 +297,7 @@ fn opencode_go_api_key() -> Option<String> {
 
 /// `${XDG_DATA_HOME:-~/.local/share}/opencode`, on every platform.
 fn opencode_data_directory() -> Option<PathBuf> {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
+    let data_home = crate::provider_instance::env_dir("XDG_DATA_HOME")
         .or_else(|| dirs::home_dir().map(|home| home.join(".local/share")))?;
     Some(data_home.join("opencode"))
 }
@@ -307,7 +305,7 @@ fn opencode_data_directory() -> Option<PathBuf> {
 /// OpenCode's database, which `OPENCODE_DB` can move. A relative override is
 /// resolved against the data directory, as OpenCode itself resolves it.
 fn opencode_database_path(data: &Path) -> PathBuf {
-    match std::env::var_os("OPENCODE_DB").filter(|path| !path.is_empty()) {
+    match crate::provider_instance::env_dir("OPENCODE_DB") {
         Some(path) => data.join(path),
         None => data.join("opencode.db"),
     }
@@ -731,25 +729,41 @@ fn read_credentials() -> anyhow::Result<OauthCredentials> {
 }
 
 #[cfg(target_os = "macos")]
+fn keychain_service(directory: Option<&Path>) -> String {
+    use sha2::{Digest, Sha256};
+    use unicode_normalization::UnicodeNormalization;
+
+    // Match Claude Code's secure storage service suffix for custom profiles.
+    let Some(directory) = directory else {
+        return KEYCHAIN_SERVICE.to_owned();
+    };
+    let normalized = directory.to_string_lossy().nfc().collect::<String>();
+    let suffix = format!("{:x}", Sha256::digest(normalized.as_bytes()));
+    format!("{KEYCHAIN_SERVICE}-{}", &suffix[..8])
+}
+
+#[cfg(target_os = "macos")]
 fn keychain_payload() -> anyhow::Result<String> {
+    let service =
+        keychain_service(crate::provider_instance::claude_keychain_directory().as_deref());
     let output = Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"])
+        .args(["find-generic-password", "-s", &service, "-w"])
         .stdin(Stdio::null())
         .output()
         .context(tr!("usage_error.run_security"))?;
     if !output.status.success() {
         return Err(anyhow!(tr!(
             "usage_error.keychain_item_missing",
-            service = KEYCHAIN_SERVICE
+            service = service
         )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn credentials_file_payload() -> anyhow::Result<String> {
-    let path = dirs::home_dir()
+    let path = crate::provider_inspect::claude_config_dir(dirs::home_dir().as_deref())
         .ok_or_else(|| anyhow!(tr!("usage_error.no_home_directory")))?
-        .join(".claude/.credentials.json");
+        .join(".credentials.json");
     std::fs::read_to_string(&path)
         .with_context(|| tr!("usage_error.read_file", path = path.display()))
 }
@@ -1143,6 +1157,20 @@ fn plan_label(subscription_type: Option<&str>, rate_limit_tier: Option<&str>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn claude_keychain_service_tracks_the_profile_and_normalizes_unicode() {
+        assert_eq!(keychain_service(None), "Claude Code-credentials");
+        assert_eq!(
+            keychain_service(Some(Path::new("/Users/profile/.claude-alt"))),
+            "Claude Code-credentials-0a0c4465"
+        );
+        assert_eq!(
+            keychain_service(Some(Path::new("/tmp/cafe\u{301}"))),
+            keychain_service(Some(Path::new("/tmp/café")))
+        );
+    }
 
     /// Trimmed from a live response captured on 2026-08-07.
     const LIVE_BODY: &str = r#"{

@@ -8,6 +8,7 @@ import { RuntimeProvider, useRuntime } from './runtime-context'
 
 const client = vi.hoisted(() => ({
   connected: true,
+  daemonInfo: { capabilities: [] as string[] },
   request: vi.fn(),
   notify: async () => {},
   subscribe: vi.fn<LauncherClient['subscribe']>(() => () => {}),
@@ -203,4 +204,74 @@ test('child snapshots cover replayed output only, leaving main deltas intact', a
     emit(wire(16, 'availableCommands', []))
   })
   expect(agent()).toMatchObject({ status: 'running', detail: 'Stop rejected' })
+})
+
+test('a pending option save preserves live frames and a rename skips the provider', async ({ onTestFinished }) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  client.subscribe.mockClear()
+  client.request.mockReset()
+  const root = createRoot(document.createElement('div'))
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  onTestFinished(() => {
+    act(() => root.unmount())
+    cache.clear()
+    vi.unstubAllGlobals()
+  })
+  let runtime!: ReturnType<typeof useRuntime>
+  function Probe() {
+    runtime = useRuntime()
+    return null
+  }
+  await act(async () => root.render(
+    <QueryClientProvider client={cache}>
+      <RuntimeProvider><Probe /></RuntimeProvider>
+    </QueryClientProvider>,
+  ))
+  const session = beginTurn(createSession('project', 'codex', false), '/review', [], undefined, 'expanded')
+  expect(session.messages[0]).toMatchObject({ content: 'expanded', display_content: '/review' })
+  const key = daemonKeys.session('host', session.id)
+  const current = () => cache.getQueryData<AgentSession>(key)!
+  cache.setQueryData(key, session)
+  let finish!: () => void
+  const apply = new Promise<void>((resolve) => { finish = resolve })
+  client.request.mockImplementation(async (command) => {
+    if (command.type === 'attachSession') return { type: 'sessionRuntime', runtimeId: 'r', supportsSteer: true }
+    if (command.type === 'applyOptions') {
+      await apply
+      return { type: 'optionsApplied', applied: true, revision: 1 }
+    }
+    if (command.type === 'saveTaskState') return { type: 'taskStateSaved', sessions: command.sessions }
+    throw new Error(command.type)
+  })
+  await act(async () => { await runtime.attachSession(session) })
+  const emit = client.subscribe.mock.calls[0]![2]
+  await act(async () => {
+    const change = runtime.saveSession({ ...session, runtime_mode: 'ask' })
+    emit({ sessionId: session.id, runtimeId: 'r', epoch: 'e', sequence: 1,
+      event: { kind: 'permission', payload: { requestId: 'p1' } } })
+    finish()
+    await change
+  })
+  expect(current()).toMatchObject({ status: 'waiting', runtime_mode: 'ask' })
+  await act(async () => { await runtime.saveSession({ id: session.id, title: 'rename' }) })
+  expect(current()).toMatchObject({ title: 'rename', runtime_mode: 'ask', status: 'waiting' })
+  const cold = { ...current(), id: 'uncached', title: 'Before' }
+  client.request.mockResolvedValueOnce({ type: 'session', session: cold })
+  await act(async () => { await runtime.saveSession({ id: cold.id, title: 'After' }) })
+  expect(client.request.mock.calls.at(-1)?.[0]).toMatchObject({
+    type: 'saveTaskState', sessions: [{ ...cold, title: 'After', updated_at: expect.any(Number) }],
+  })
+  expect(client.request.mock.calls.filter(([cmd]) => cmd.type === 'applyOptions')).toHaveLength(1)
+
+  client.daemonInfo.capabilities.push('providerReceipts')
+  onTestFinished(() => { client.daemonInfo.capabilities.length = 0 })
+  const queued = { id: 'existing', content: 'expanded', display_content: '/go', created_at: 99 }
+  cache.setQueryData(key, { ...current(), queued_messages: [queued] })
+  client.request.mockClear().mockRejectedValueOnce(new Error('busy'))
+  await expect(runtime.steerPrompt(current(), '/go', [], 'expanded', queued)).rejects.toThrow('busy')
+  expect(current().queued_messages).toEqual([queued])
+  expect(client.request).toHaveBeenCalledTimes(1)
+  expect(client.request.mock.calls[0]![0]).toMatchObject({
+    type: 'steer', submission: queued, context: { expected: { mode: 'ask' }, revision: 1 },
+  })
 })

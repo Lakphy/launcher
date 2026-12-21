@@ -109,6 +109,10 @@ pub enum ClientMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         supports_chunks: Option<bool>,
+        /// This peer understands identified steering and provider control events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        supports_provider_receipts: Option<bool>,
         /// Negotiated attachment socket. It carries no subscription or replay.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -222,9 +226,25 @@ pub enum Command {
         turn_id: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<Uuid>,
+        /// Compare the expected effective configuration under the session
+        /// gate before accepting this turn, also on a warm remote runtime.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        context: Option<Box<TurnContext>>,
     },
     Steer {
         prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        turn_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        submission: Option<Box<crate::model::QueuedMessage>>,
+        /// Enforce the same settings barrier as a new turn. Presentation
+        /// remains on the submission so the queue keeps its stable ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        context: Option<Box<TurnContext>>,
     },
     Cancel,
     CancelComputerUse,
@@ -435,6 +455,10 @@ pub enum Command {
         session_id: Uuid,
         before: Option<u64>,
     },
+    ReadToolOutput {
+        session_id: Uuid,
+        output_id: Uuid,
+    },
     ReadSubagentOutput {
         session_id: Uuid,
         id: u64,
@@ -578,6 +602,17 @@ pub struct WireDriverStartOptions {
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
+pub struct TurnContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<u64>,
+    pub expected: WireSessionOptions,
+    pub display_content: Option<String>,
+    pub attachments: Vec<crate::model::MessageAttachment>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
 pub struct WireSessionOptions {
     pub mode: String,
     pub model: Option<String>,
@@ -598,6 +633,10 @@ pub struct WireComputerToolRequest {
 #[serde(rename_all = "camelCase")]
 pub struct WireDriverEvent {
     pub kind: String,
+    /// Origin of a successful connection, separate from the native cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub provider_instance_id: Option<Box<str>>,
     #[serde(default)]
     pub payload: Value,
 }
@@ -606,6 +645,7 @@ impl WireDriverEvent {
     pub fn new(kind: impl Into<String>, payload: Value) -> Self {
         Self {
             kind: kind.into(),
+            provider_instance_id: None,
             payload,
         }
     }
@@ -733,6 +773,9 @@ pub enum ResponsePayload {
         entries: Vec<SubagentRecord>,
         next_before: Option<u64>,
     },
+    ToolOutput {
+        output: Option<String>,
+    },
     SubagentOutput {
         text: String,
         next_offset: Option<u64>,
@@ -760,6 +803,11 @@ pub enum ResponsePayload {
     },
     OptionsApplied {
         applied: bool,
+        /// Monotonic within this runtime, including changes back to an old value.
+        #[serde(default)]
+        revision: u64,
+        #[serde(default)]
+        fields: std::collections::BTreeMap<String, String>,
     },
     Cursor {
         cursor: Option<Value>,
@@ -978,6 +1026,7 @@ mod tests {
             supports_resync: None,
             expected_instance_id: None,
             supports_chunks: None,
+            supports_provider_receipts: None,
             transfer_only: None,
             resume_from: vec![ReplayCursor {
                 session_id,
@@ -991,6 +1040,7 @@ mod tests {
         assert_eq!(json["type"], "hello");
         assert_eq!(json["protocolVersion"], PROTOCOL_VERSION);
         assert!(json.get("probeOnly").is_none());
+        assert!(json.get("supportsProviderReceipts").is_none());
         assert_eq!(json["resumeFrom"][0]["sessionId"], session_id.to_string());
         assert_eq!(json["resumeFrom"][0]["runtimeId"], runtime_id.to_string());
         assert_eq!(
@@ -1014,6 +1064,7 @@ mod tests {
                 supports_resync: None,
                 expected_instance_id: None,
                 supports_chunks: None,
+                supports_provider_receipts: None,
                 transfer_only: None,
                 ..
             }

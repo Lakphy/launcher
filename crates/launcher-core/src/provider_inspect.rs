@@ -204,7 +204,7 @@ fn fx_home_dir(home: Option<&Path>) -> Option<PathBuf> {
     env_dir("FX_HOME").or_else(|| home.map(|home| home.join(".fx")))
 }
 
-fn provider_config_dir(provider: ProviderKind, home: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn provider_config_dir(provider: ProviderKind, home: Option<&Path>) -> Option<PathBuf> {
     match provider {
         ProviderKind::Claude => claude_config_dir(home),
         ProviderKind::Codex => codex_home_dir(home),

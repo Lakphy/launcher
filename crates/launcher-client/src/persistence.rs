@@ -641,6 +641,20 @@ impl PersistedState {
         Some(session)
     }
 
+    /// A daemon-committed delta must not make unrelated settings saves
+    /// copy a long transcript, nor supersede an unsaved local edit.
+    pub fn session_for_projection(
+        &mut self,
+        id: Uuid,
+        authoritative: bool,
+    ) -> Option<&mut AgentSession> {
+        if authoritative {
+            self.sessions.iter_mut().find(|s| s.id == id)
+        } else {
+            self.session_mut(id)
+        }
+    }
+
     pub fn mark_session_dirty(&mut self, id: Uuid) {
         self.dirty_sessions.insert(id);
     }

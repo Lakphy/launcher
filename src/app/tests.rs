@@ -1776,11 +1776,7 @@ fn settings_navigation_lists_visible_pages_in_order() {
         .map(|(page, ..)| page)
         .collect::<Vec<_>>();
 
-    let mut all_pages = vec![
-        AppPage::General,
-        AppPage::Appearance,
-        AppPage::Daemon,
-    ];
+    let mut all_pages = vec![AppPage::General, AppPage::Appearance, AppPage::Daemon];
     if cfg!(debug_assertions) {
         all_pages.push(AppPage::ComputerUse);
     }
@@ -1813,6 +1809,8 @@ fn switched_off_providers_leave_the_picker_except_for_their_locked_session() {
     let probe = |provider: ProviderKind, model: &str| ProviderProbe {
         provider,
         installed: true,
+        instance_id: None,
+        catalog_source: None,
         path: Some(std::path::PathBuf::from(format!("/bin/{}", provider.id()))),
         models: vec![ProviderModel::new(model, model)],
         agent_presets: Vec::new(),
@@ -1902,6 +1900,8 @@ fn tab_cycle_walks_favorites_then_usable_providers_in_rail_order() {
     let probe = |provider: ProviderKind, installed: bool| ProviderProbe {
         provider,
         installed,
+        instance_id: None,
+        catalog_source: None,
         path: installed.then(|| std::path::PathBuf::from(format!("/bin/{}", provider.id()))),
         models: vec![ProviderModel::new("model", "model")],
         agent_presets: Vec::new(),
@@ -1950,6 +1950,8 @@ fn the_picker_is_empty_only_once_detection_has_answered() {
     let probe = |provider: ProviderKind, installed: bool| ProviderProbe {
         provider,
         installed,
+        instance_id: None,
+        catalog_source: None,
         path: installed.then(|| std::path::PathBuf::from(format!("/bin/{}", provider.id()))),
         models: vec![ProviderModel::new("model", "model")],
         agent_presets: Vec::new(),
@@ -1997,6 +1999,8 @@ fn the_rail_draws_only_installed_providers_the_settings_left_on() {
     let probe = |provider: ProviderKind, installed: bool| ProviderProbe {
         provider,
         installed,
+        instance_id: None,
+        catalog_source: None,
         path: installed.then(|| std::path::PathBuf::from(format!("/bin/{}", provider.id()))),
         models: vec![ProviderModel::new("model", "model")],
         agent_presets: Vec::new(),
@@ -2039,4 +2043,16 @@ fn the_rail_draws_only_installed_providers_the_settings_left_on() {
         Some(ProviderKind::Claude),
         ProviderKind::Claude
     ));
+}
+
+#[test]
+fn queued_templates_freeze_provider_input_and_reuse_the_same_id() {
+    let mut s = super::ComposerSubmission::plain("/explain".into());
+    s.resolve_once("project A template".into());
+    let q = s.into_queued_message();
+    let key = q.id;
+    let restored = super::ComposerSubmission::from_queued_message(q);
+    assert_eq!(restored.human_prompt(), "/explain");
+    assert_eq!(restored.prompt, "project A template");
+    assert_eq!(restored.into_queued_message().id, key);
 }

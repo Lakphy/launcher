@@ -1,7 +1,7 @@
 //! Desktop proxy for the provider runtime owned by `launcher-daemon`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::computer_use::ComputerToolRequest;
 use crate::model::{
@@ -232,12 +232,20 @@ fn connect_remote(
                                 epoch: sequenced.epoch,
                                 sequence: sequenced.sequence,
                             };
-                            let mut event = match launcher_client::event_from_wire(sequenced.event) {
+                            let mut wire = sequenced.event;
+                            let instance = wire.provider_instance_id.take();
+                            let mut event = match launcher_client::event_from_wire(wire) {
                                 Ok(event) => event,
                                 Err(error) => DriverEvent::Error(format!(
                                     "launcher-daemon sent an invalid event: {error}"
                                 )),
                             };
+                            if matches!(&event, DriverEvent::Connected { .. })
+                                && let Some(instance) = instance
+                                && forwarding_events.send(DriverEvent::ProviderInstanceBound(instance.into())).is_err()
+                            {
+                                return;
+                            }
                             let process_exited = matches!(&event, DriverEvent::ProcessExited);
                             let covered = children.filter(&mut event, cursor, &forwarding_events);
                             if (!covered && forwarding_events.send(event).is_err())
@@ -323,7 +331,15 @@ fn connect_remote(
         initial_client.unsubscribe(session_id, runtime_id);
         return Err(error.into());
     }
+    let authoritative_stream = active_client
+        .lock()
+        .daemon_info()
+        .capabilities
+        .iter()
+        .any(|cap| cap == "providerReceipts");
     Ok(DriverHandle::from_control(Arc::new(RemoteDriverControl {
+        authoritative_stream,
+        revision: AtomicU64::new(0),
         daemon,
         client: active_client,
         session_id,
@@ -336,6 +352,8 @@ fn connect_remote(
 }
 
 struct RemoteDriverControl {
+    authoritative_stream: bool,
+    revision: AtomicU64,
     daemon: launcher_client::DaemonSupervisor,
     client: Arc<Mutex<launcher_client::DaemonClient>>,
     session_id: uuid::Uuid,
@@ -390,9 +408,43 @@ impl RemoteDriverControl {
     }
 }
 
+fn steer_command(
+    authoritative: bool,
+    revision: u64,
+    turn_id: Option<uuid::Uuid>,
+    submission: launcher_client::model::QueuedMessage,
+    options: SessionOptions,
+) -> launcher_client::Command {
+    launcher_client::Command::Steer {
+        prompt: submission.content.clone(),
+        turn_id,
+        submission: authoritative.then(|| Box::new(submission)),
+        context: authoritative.then(|| {
+            Box::new(launcher_client::TurnContext {
+                revision: (revision > 0).then_some(revision),
+                expected: options.into(),
+                display_content: None,
+                attachments: vec![],
+            })
+        }),
+    }
+}
+
 impl DriverControl for RemoteDriverControl {
-    fn prompt(&self, prompt: String, turn_id: Option<uuid::Uuid>, message_id: Option<uuid::Uuid>) {
+    fn authoritative_stream(&self) -> bool {
+        self.authoritative_stream
+    }
+    fn prompt(
+        &self,
+        prompt: String,
+        turn_id: Option<uuid::Uuid>,
+        message_id: Option<uuid::Uuid>,
+        mut context: launcher_client::TurnContext,
+    ) {
+        let revision = self.revision.load(Ordering::Acquire);
+        context.revision = (revision > 0).then_some(revision);
         self.request(launcher_client::Command::Prompt {
+            context: self.authoritative_stream.then(|| Box::new(context)),
             prompt,
             turn_id,
             message_id,
@@ -403,8 +455,22 @@ impl DriverControl for RemoteDriverControl {
         self.supports_steer
     }
 
-    fn steer(&self, prompt: String) {
-        self.request(launcher_client::Command::Steer { prompt });
+    fn steer(
+        &self,
+        turn_id: Option<uuid::Uuid>,
+        submission: launcher_client::model::QueuedMessage,
+        options: SessionOptions,
+    ) -> anyhow::Result<launcher_client::driver::SteerReply> {
+        let command = steer_command(
+            self.authoritative_stream,
+            self.revision.load(Ordering::Acquire),
+            turn_id,
+            submission,
+            options,
+        );
+        let client = self.client.lock().clone();
+        let reply = client.request_control(self.session_id, self.runtime_id, command)?;
+        Ok(Box::pin(reply))
     }
 
     fn cancel(&self) {
@@ -488,27 +554,26 @@ impl DriverControl for RemoteDriverControl {
     }
 
     fn apply_options(&self, options: SessionOptions) -> bool {
-        let options = (|| {
-            Ok::<_, anyhow::Error>(launcher_client::WireSessionOptions {
-                mode: launcher_client::encode_enum(options.mode)?,
-                model: options.model,
-                reasoning_effort: options.reasoning_effort,
-                service_tier: options.service_tier,
-                context_window: options.context_window,
-            })
-        })();
-        let Ok(options) = options else {
-            return false;
-        };
+        let options = options.into();
         let client = self.client.lock().clone();
-        matches!(
-            client.request(
-                self.session_id,
-                self.runtime_id,
-                launcher_client::Command::ApplyOptions { options }
-            ),
-            Ok(launcher_client::ResponsePayload::OptionsApplied { applied: true })
-        )
+        match client.request(
+            self.session_id,
+            self.runtime_id,
+            launcher_client::Command::ApplyOptions { options },
+        ) {
+            Ok(launcher_client::ResponsePayload::OptionsApplied {
+                applied, revision, ..
+            }) => {
+                self.revision.store(revision, Ordering::Release);
+                applied
+            }
+            Err(error) => {
+                self.daemon
+                    .report_command_error(self.session_id, format!("applyOptions: {error}"));
+                false
+            }
+            _ => false,
+        }
     }
 
     fn fork(&self, turns_to_remove: usize) -> anyhow::Result<ProviderResumeCursor> {
@@ -544,6 +609,54 @@ mod tests {
     use super::*;
     use crate::model::BackgroundWorkStatus;
     use uuid::Uuid;
+
+    #[test]
+    fn steer_sends_effective_settings_and_identity_only_to_authoritative_daemons() {
+        let turn = Uuid::new_v4();
+        let submission = launcher_client::model::QueuedMessage::with_presentation(
+            "expanded",
+            Some("/skill".into()),
+            vec![],
+        );
+        let options = SessionOptions {
+            mode: crate::model::RuntimeMode::Ask,
+            model: Some("model".into()),
+            reasoning_effort: Some("high".into()),
+            service_tier: Some("fast".into()),
+            context_window: Some("1m".into()),
+        };
+        for (authoritative, revision) in [(false, 4), (true, 0), (true, 4)] {
+            let launcher_client::Command::Steer {
+                prompt,
+                turn_id,
+                submission: wire,
+                context,
+            } = steer_command(
+                authoritative,
+                revision,
+                Some(turn),
+                submission.clone(),
+                options.clone(),
+            )
+            else {
+                panic!("expected steer command")
+            };
+            assert_eq!(turn_id, Some(turn));
+            assert_eq!(prompt, "expanded");
+            assert_eq!(
+                wire.as_ref().map(|q| q.id),
+                authoritative.then_some(submission.id)
+            );
+            assert_eq!(context.is_some(), authoritative);
+            if let Some(context) = context {
+                assert_eq!(context.expected, options.clone().into());
+                assert_eq!(context.revision, (revision > 0).then_some(revision));
+                assert!(context.display_content.is_none());
+                assert!(context.attachments.is_empty());
+                assert_eq!(wire.unwrap().display_content.as_deref(), Some("/skill"));
+            }
+        }
+    }
 
     #[test]
     fn child_snapshot_follows_old_turn_end_and_precedes_live_output() {

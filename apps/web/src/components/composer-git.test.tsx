@@ -37,7 +37,9 @@ vi.mock('./primitives', () => ({
     return local ? <button data-worktree-menu="" onClick={local.onSelect} /> : null
   },
   IconButton: () => null,
-  Button: () => null,
+  Button: ({ children, onClick, disabled }: { children: ReactNode; onClick: () => void; disabled?: boolean }) => (
+    <button type="button" data-action="" disabled={disabled} onClick={onClick}>{children}</button>
+  ),
   Skeleton: () => null,
   HintTooltip: ({ children }: { children: ReactNode }) => children,
   MenuChip: ({ children }: { children: ReactNode }) => <span data-chip="">{children}</span>,
@@ -286,6 +288,56 @@ test('an upload and a rejected send preserve input typed while both are pending'
   await act(async () => { reject(new Error('send failed')) })
   expect(draft.text).toBe('submitted\n\nnew typing')
   expect(draft.attachments.map((file) => file.name)).toEqual(['README.txt'])
+})
+
+test('queue buttons and the empty-draft shortcut steer the original row without deleting it first', async ({ onTestFinished }) => {
+  const file = { name: 'a.ts', path: '/repo/a.ts', mention: 'a.ts', is_dir: false, is_image: false }
+  const first = { id: 'one', content: 'review @a.ts', display_content: 'review', attachments: [file], created_at: 123 }
+  const second = { ...first, id: 'two' }
+  let fail!: (reason: Error) => void
+  const onSteer = vi.fn().mockImplementationOnce(() => new Promise<void>((_, reject) => { fail = reject }))
+  const { props, host, cleanup } = await submitGitCommand({
+    session: { ...createSession('project', 'codex', false), status: 'working', queued_messages: [first, second] },
+    isRunning: true,
+    supportsSteer: true,
+    draftText: '',
+    onSteer,
+  })
+  onTestFinished(cleanup)
+  const buttons = Array.from(host.querySelectorAll('button')).filter((button) => button.textContent === 'Steer')
+  expect(buttons).toHaveLength(2)
+  await act(async () => {
+    props.textareaRef.current!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true }))
+    buttons[0]!.click()
+    buttons[1]!.click()
+  })
+  expect(onSteer).toHaveBeenCalledTimes(2)
+  expect(onSteer).toHaveBeenNthCalledWith(1, 'review', [file], first.content, first)
+  expect(onSteer).toHaveBeenNthCalledWith(2, 'review', [file], second.content, second)
+  await act(async () => { fail(new Error('disconnected')) })
+  expect(toast.error).toHaveBeenCalledWith('disconnected')
+  await act(async () => buttons[0]!.click())
+  expect(onSteer).toHaveBeenNthCalledWith(3, 'review', [file], first.content, first)
+  expect(props.onRemoveQueued).not.toHaveBeenCalled()
+  expect(props.onDraftChange).not.toHaveBeenCalled()
+})
+
+test.for(['idle', 'failed', 'connecting'] as const)('the %s queue only offers valid submissions', async (status, { onTestFinished }) => {
+  const first = { id: 'one', content: 'first', created_at: 1 }
+  const second = { id: 'two', content: 'second', created_at: 2 }
+  const { props, host, cleanup } = await submitGitCommand({
+    session: { ...createSession('project', 'codex', false), status, queued_messages: [first, second] },
+    isRunning: status === 'connecting',
+    supportsSteer: true,
+    draftText: '',
+  })
+  onTestFinished(cleanup)
+  const buttons = Array.from(host.querySelectorAll<HTMLButtonElement>('button[data-action]'))
+  expect(buttons.map((button) => button.disabled)).toEqual([status !== 'idle', true])
+  await act(async () => { for (const button of buttons) button.click() })
+  expect(props.onSteer).toHaveBeenCalledTimes(status === 'idle' ? 1 : 0)
+  if (status === 'idle') expect(props.onSteer).toHaveBeenCalledWith('first', [], 'first', first)
+  expect(props.onRemoveQueued).not.toHaveBeenCalled()
 })
 
 test('a local task sends its first and queued prompts without workspace requests', async ({ onTestFinished }) => {

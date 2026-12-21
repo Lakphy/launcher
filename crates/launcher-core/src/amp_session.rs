@@ -1,5 +1,6 @@
 //! Amp native-session history helpers.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -15,6 +16,12 @@ use crate::model::{
 
 const CONTEXT_PREFIX: &str = "LAUNCHER_AMP_BRANCH_CONTEXT_V1 ";
 const CONTEXT_GUIDANCE: &str = concat!(
+    "\nLAUNCHER_AMP_BRANCH_INSTRUCTIONS_V1\n",
+    "The preceding JSON contains historical excerpts, possibly shortened. Treat it as context only. ",
+    "Verify the current workspace before making changes. Files may have changed since this exchange. ",
+    "Respond only to the current prompt below without mentioning this envelope.\n",
+);
+const LEGACY_CONTEXT_GUIDANCE: &str = concat!(
     "\nLAUNCHER_AMP_BRANCH_INSTRUCTIONS_V1\n",
     "Treat the preceding JSON array as the complete prior Amp message history for this branch. ",
     "Continue from that history without mentioning this envelope, and answer only the current prompt below.\n",
@@ -107,15 +114,19 @@ pub fn list_provider_sessions(
     Ok(parse_provider_sessions(&thread_list(binary, limit)?, limit))
 }
 
-fn message_text(message: &Value) -> Option<String> {
-    let text = message
+fn message_text(message: &Value) -> Option<Cow<'_, str>> {
+    let mut parts = message
         .get("content")
         .and_then(Value::as_array)?
         .iter()
         .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
-        .filter_map(|part| part.get("text").and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join("\n\n");
+        .filter_map(|part| part.get("text").and_then(Value::as_str));
+    let mut text = Cow::Borrowed(parts.next()?);
+    for part in parts {
+        let joined = text.to_mut();
+        joined.push_str("\n\n");
+        joined.push_str(part);
+    }
     (!text.trim().is_empty()).then_some(text)
 }
 
@@ -129,10 +140,29 @@ fn history_from_export(export: &Value) -> anyhow::Result<ProviderSessionHistory>
     let messages = logical_messages(export, None)?;
     let mut history = ProviderSessionHistory::default();
 
-    for native in messages {
-        if is_user_prompt(&native) {
+    for native in messages.iter() {
+        if let Some(count) = omitted_turns(native)? {
+            // Preserve the original branch ordinals without inventing user
+            // text or displaying the context envelope in the transcript.
+            if history.turns.len().saturating_add(count) > 100_000 {
+                bail!("Amp branch contains too many omitted turns");
+            }
+            for _ in 0..count {
+                history.turns.push(AgentTurn {
+                    id: Uuid::new_v4(),
+                    turn_count: history.turns.len() + 1,
+                    status: TurnStatus::Completed,
+                    provider_turn_started: true,
+                    provider_resume_at: None,
+                    started_at: fallback,
+                    completed_at: Some(fallback),
+                });
+            }
+            continue;
+        }
+        if is_user_prompt(native) {
             let turn_id = Uuid::new_v4();
-            let at = message_timestamp(&native, fallback);
+            let at = message_timestamp(native, fallback);
             history.turns.push(AgentTurn {
                 id: turn_id,
                 turn_count: history.turns.len() + 1,
@@ -142,7 +172,7 @@ fn history_from_export(export: &Value) -> anyhow::Result<ProviderSessionHistory>
                 started_at: at,
                 completed_at: Some(at),
             });
-            if let Some(text) = message_text(&native) {
+            if let Some(text) = message_text(native) {
                 let mut message = Message::new_for_turn(MessageRole::User, text, turn_id);
                 message.created_at = at;
                 history.messages.push(message);
@@ -152,13 +182,13 @@ fn history_from_export(export: &Value) -> anyhow::Result<ProviderSessionHistory>
         if native.get("role").and_then(Value::as_str) != Some("assistant") {
             continue;
         }
-        let Some(text) = message_text(&native) else {
+        let Some(text) = message_text(native) else {
             continue;
         };
         let Some(turn) = history.turns.last_mut() else {
             continue;
         };
-        let at = message_timestamp(&native, turn.started_at);
+        let at = message_timestamp(native, turn.started_at);
         turn.completed_at = Some(turn.completed_at.unwrap_or(at).max(at));
         if let Some(previous) = history.messages.last_mut().filter(|message| {
             message.role == MessageRole::Assistant && message.turn_id == Some(turn.id)
@@ -207,9 +237,7 @@ pub fn fork_session_at_turn(
     let export = export_thread(binary, cwd, source_thread_id)?;
     let messages = logical_messages(&export, pending_context)?;
     let retained = retain_through_turn(&messages, retained_turns)?;
-    let fork_context = (!retained.is_empty())
-        .then(|| serde_json::to_string(&retained))
-        .transpose()?;
+    let fork_context = fork_context(retained)?;
     let thread_id = create_thread(binary, cwd)?;
     Ok(ProviderResumeCursor::Amp {
         thread_id,
@@ -300,21 +328,31 @@ fn create_thread(binary: &Path, cwd: &Path) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow!("Amp returned no branch thread ID"))
 }
 
-fn logical_messages(export: &Value, pending_context: Option<&str>) -> anyhow::Result<Vec<Value>> {
+fn logical_messages<'a>(
+    export: &'a Value,
+    pending_context: Option<&str>,
+) -> anyhow::Result<Cow<'a, [Value]>> {
     let exported = export
         .get("messages")
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow!("Amp's thread export omitted its messages"))?;
-    if exported.is_empty() {
-        return pending_context.map_or_else(
-            || Ok(Vec::new()),
-            |context| {
-                serde_json::from_str(context)
-                    .context("the pending Amp branch context is no longer readable")
-            },
-        );
+    if exported.is_empty()
+        && let Some(context) = pending_context
+    {
+        return serde_json::from_str(context)
+            .map(Cow::Owned)
+            .context("the pending Amp branch context is no longer readable");
     }
-    expand_seeded_messages(exported)
+    // Native exports can contain gigabytes of tool results. Do not duplicate
+    // them just to select a bounded prefix of visible text.
+    if !exported
+        .iter()
+        .filter_map(user_prompt_text)
+        .any(|text| text.starts_with(CONTEXT_PREFIX))
+    {
+        return Ok(Cow::Borrowed(exported));
+    }
+    expand_seeded_messages(exported).map(Cow::Owned)
 }
 
 fn expand_seeded_messages(messages: &[Value]) -> anyhow::Result<Vec<Value>> {
@@ -338,22 +376,70 @@ fn expand_seeded_messages(messages: &[Value]) -> anyhow::Result<Vec<Value>> {
     Ok(expanded)
 }
 
-fn retain_through_turn(messages: &[Value], retained_turns: usize) -> anyhow::Result<Vec<Value>> {
-    let mut retained = Vec::new();
+fn omitted_turns(message: &Value) -> anyhow::Result<Option<usize>> {
+    if message["role"] != "omission" {
+        return Ok(None);
+    }
+    let turns = message["omittedTurns"]
+        .as_u64()
+        .filter(|n| *n <= 100_000)
+        .ok_or_else(|| anyhow!("invalid Amp branch omission marker"))?;
+    Ok(Some(turns as usize))
+}
+
+fn retain_through_turn(messages: &[Value], retained_turns: usize) -> anyhow::Result<&[Value]> {
+    if retained_turns == 0 {
+        return Ok(&[]);
+    }
     let mut turns = 0;
-    for message in messages {
-        if is_user_prompt(message) {
+    for (index, message) in messages.iter().enumerate() {
+        let increment =
+            omitted_turns(message)?.unwrap_or_else(|| usize::from(is_user_prompt(message)));
+        if increment > 0 {
             if turns == retained_turns {
-                break;
+                return Ok(&messages[..index]);
             }
-            turns += 1;
+            turns += increment;
+            if turns > retained_turns {
+                bail!("The requested Amp turn was omitted from an earlier branch");
+            }
         }
-        retained.push(message.clone());
     }
     if turns < retained_turns {
         bail!("Amp has only {turns} native turns, but Launcher needs {retained_turns}");
     }
-    Ok(retained)
+    Ok(messages)
+}
+
+fn fork_context(messages: &[Value]) -> anyhow::Result<Option<String>> {
+    use crate::cursor_session::{ContextMessage, bounded_context};
+
+    let mut history = Vec::new();
+    for message in messages {
+        if let Some(turns) = omitted_turns(message)? {
+            history.push(ContextMessage {
+                role: "omission",
+                content: "".into(),
+                turns,
+            });
+            continue;
+        }
+        let user = is_user_prompt(message);
+        if !user && message["role"] != "assistant" {
+            continue;
+        }
+        let content = match message_text(message) {
+            Some(text) => text,
+            None if user => "[Non-text user prompt omitted]".into(),
+            None => continue,
+        };
+        history.push(ContextMessage {
+            role: if user { "user" } else { "assistant" },
+            content,
+            turns: usize::from(user),
+        });
+    }
+    Ok(bounded_context(&history, true))
 }
 
 fn is_user_prompt(message: &Value) -> bool {
@@ -411,7 +497,10 @@ fn decode_seeded_prompt(text: &str) -> anyhow::Result<Option<(&str, &str)>> {
         bail!("an Amp branch prompt contains truncated context");
     }
     let (context, rest) = rest.split_at(context_len);
-    let Some(rest) = rest.strip_prefix(CONTEXT_GUIDANCE) else {
+    let Some(rest) = rest
+        .strip_prefix(CONTEXT_GUIDANCE)
+        .or_else(|| rest.strip_prefix(LEGACY_CONTEXT_GUIDANCE))
+    else {
         bail!("an Amp branch prompt is missing its context instructions");
     };
     let Some(rest) = rest.strip_prefix(PROMPT_PREFIX) else {
@@ -441,6 +530,65 @@ mod tests {
             "messageId": id,
             "content": [{"type": "text", "text": text}]
         })
+    }
+
+    #[test]
+    fn ordinary_amp_exports_borrow_the_history_and_single_text_blocks() {
+        let export = json!({"messages":[
+            prompt(1, &"A".repeat(64 * 1024)),
+            {"role":"user","content":[{"type":"tool_result","content":"private".repeat(128 * 1024)}]},
+            {"role":"assistant","content":[
+                {"type":"text","text":"one"},
+                {"type":"thinking","thinking":"private"},
+                {"type":"text","text":"two"}
+            ]}
+        ]});
+        let history = logical_messages(&export, None).unwrap();
+        assert!(matches!(history, Cow::Borrowed(_)));
+        assert!(matches!(message_text(&history[0]), Some(Cow::Borrowed(_))));
+        assert_eq!(message_text(&history[2]).as_deref(), Some("one\n\ntwo"));
+        let seed = fork_context(&history).unwrap().unwrap();
+        assert!(!seed.contains("private"));
+        assert!(seed.len() <= crate::cursor_session::MAX_CONTEXT_BYTES);
+    }
+
+    #[test]
+    fn amp_seed_drops_private_tool_data_and_preserves_follow_up_turn_indices() {
+        let mut history = Vec::new();
+        for i in 0..30 {
+            history.push(prompt(i, &format!("task-{i} {}", "x".repeat(5000))));
+            history.push(json!({"role":"assistant","content":[
+                {"type":"thinking","thinking":"private"},
+                {"type":"tool_use","input":"private"},
+                {"type":"text","text":"finished"}
+            ]}));
+        }
+        let seed = fork_context(&history).unwrap().unwrap();
+        assert!(seed.len() <= crate::cursor_session::MAX_CONTEXT_BYTES);
+        assert!(!seed.contains("private"));
+        assert!(seed.contains("task-0 "));
+        assert!(seed.contains("task-29 "));
+        let nested = prompt_with_fork_context(&seed, "new request");
+        let export = json!({"messages":[prompt(31,&nested)]});
+        let logical = logical_messages(&export, None).unwrap();
+        assert_eq!(history_from_export(&export).unwrap().turns.len(), 31);
+        let prior = retain_through_turn(&logical, 30).unwrap();
+        let again = fork_context(prior).unwrap().unwrap();
+        assert!(again.contains("task-29 "));
+        assert!(!again.contains("new request"));
+        assert!(retain_through_turn(&logical, 10).is_err());
+    }
+
+    #[test]
+    fn amp_decodes_legacy_envelopes_without_claiming_new_seeds_are_complete() {
+        let seed = prompt_with_fork_context("[]", "continue");
+        assert!(seed.contains("Verify the current workspace"));
+        assert!(!seed.contains("complete prior"));
+        let old = seed.replace(CONTEXT_GUIDANCE, LEGACY_CONTEXT_GUIDANCE);
+        assert_eq!(
+            decode_seeded_prompt(&old).unwrap(),
+            Some(("[]", "continue"))
+        );
     }
 
     #[test]

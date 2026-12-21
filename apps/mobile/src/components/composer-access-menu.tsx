@@ -16,7 +16,7 @@ const MODE_ICONS = {
 } as const;
 
 /** Non-iOS fallback. iOS replaces this with a native anchored menu. */
-export function ComposerAccessMenu({ mode, onApply }: ComposerAccessMenuProps) {
+export function ComposerAccessMenu({ provider, mode, onApply }: ComposerAccessMenuProps) {
   const theme = useTheme();
   const [open, setOpen] = useState(false);
 
@@ -30,6 +30,7 @@ export function ComposerAccessMenu({ mode, onApply }: ComposerAccessMenuProps) {
         <AppSymbol name={MODE_ICONS[mode]} size={19} tintColor={theme.textSecondary} />
       </Pressable>
       <AccessSheet
+        provider={provider}
         mode={mode}
         onApply={onApply}
         onDismiss={() => setOpen(false)}

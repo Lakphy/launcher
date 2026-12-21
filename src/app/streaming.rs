@@ -43,7 +43,9 @@ impl Launcher {
         }
         let continuing = previous_phase == Some(StreamPhase::Text);
         append_text_delta_to_session(&mut self.state.sessions, session_id, continuing, delta);
-        self.state.mark_session_dirty(session_id);
+        if !runtime.driver.authoritative_stream() {
+            self.state.mark_session_dirty(session_id);
+        }
         runtime.stream_phase = Some(StreamPhase::Text);
     }
 
@@ -78,7 +80,10 @@ impl Launcher {
         if !continuing {
             self.finish_streaming_assistant(session_id);
         }
-        if let Some(session) = self.state.session_mut(session_id) {
+        if let Some(session) = self
+            .state
+            .session_for_projection(session_id, runtime.driver.authoritative_stream())
+        {
             if continuing
                 && let Some(reasoning) = session
                     .transcript_blocks
@@ -137,6 +142,10 @@ impl Launcher {
                 if let Some(activity) = matching {
                     let has_arguments = item.arguments.is_some();
                     let replaces_changes = !item.file_changes.is_empty();
+                    let replaces_output = item.output_ref.is_some() || item.output.is_some();
+                    let refresh_output = (replaces_output
+                        && activity.output_ref != item.output_ref)
+                        || (!activity.complete && item.complete && activity.output_ref.is_some());
                     let activity_id = activity.id;
                     activity.kind = item.kind;
                     activity.title = item.title;
@@ -154,8 +163,9 @@ impl Launcher {
                     if item.arguments.is_some() {
                         activity.arguments = item.arguments;
                     }
-                    if item.output.is_some() {
+                    if replaces_output {
                         activity.output = item.output;
+                        activity.output_ref = item.output_ref;
                     }
                     if !item.image_urls.is_empty() {
                         activity.image_urls = item.image_urls;
@@ -179,6 +189,9 @@ impl Launcher {
                     session.updated_at = unix_time();
                     if replaces_changes && self.state.selected_session == Some(session_id) {
                         self.refresh_activity_diff(activity_id, block_index, cx);
+                    }
+                    if refresh_output && self.state.selected_session == Some(session_id) {
+                        self.refresh_tool_output(activity_id, block_index, cx);
                     }
                     return;
                 }
@@ -250,8 +263,11 @@ impl Launcher {
         if self.submission_preparations.contains_key(&session_id) {
             return false;
         }
+        // The concrete event marks its own edit if a save is needed.
         self.state
-            .session_mut(session_id)
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == session_id)
             .is_some_and(session_accepts_turn_output)
     }
 
@@ -274,7 +290,9 @@ impl Launcher {
             DriverEvent::RuntimeEventCursorAdvanced(cursor) => {
                 // Hydration can overtake buffered background output. Its
                 // acknowledgement must never rewind the transcript cursor.
-                if let Some(session) = self.state.session_mut(session_id)
+                if let Some(session) = self
+                    .state
+                    .session_for_projection(session_id, runtime.driver.authoritative_stream())
                     && session.runtime_event_cursor.is_none_or(|old| {
                         old.epoch != cursor.epoch
                             || old.runtime_id != cursor.runtime_id
@@ -282,6 +300,11 @@ impl Launcher {
                     })
                 {
                     session.runtime_event_cursor = Some(cursor);
+                }
+            }
+            DriverEvent::ProviderInstanceBound(instance) => {
+                if let Some(session) = self.state.session_for_projection(session_id, true) {
+                    session.provider_instance_id = Some(instance);
                 }
             }
             DriverEvent::Connected { provider_cursor } => {
@@ -337,6 +360,7 @@ impl Launcher {
                 message,
                 turn_id,
                 message_id,
+                context,
             } => {
                 // A prompt reached this runtime: another client's submission,
                 // or the echo of this one. The session decides whether that
@@ -346,7 +370,13 @@ impl Launcher {
                 if let Some(session) = self.state.session_mut(session_id)
                     && session.adopt_submitted_prompt(&message, turn_id, message_id)
                 {
-                    self.state.mark_session_dirty(session_id);
+                    if let Some(context) = context
+                        && let Some(user) = session.messages.iter_mut().find(|m| m.id == message_id)
+                    {
+                        user.display_content = context.display_content;
+                        user.attachments = context.attachments;
+                    }
+                    session.queued_messages.retain(|m| m.id != message_id);
                 }
             }
             DriverEvent::TurnStarted => {
@@ -356,7 +386,9 @@ impl Launcher {
                         // Covers submissions and the optimistic pursuit turn
                         // a `/goal` began: the provider's start confirms it.
                         session.mark_active_turn_provider_started();
-                        session.status = SessionStatus::Working;
+                        if session.status != SessionStatus::Waiting {
+                            session.status = SessionStatus::Working;
+                        }
                     } else if matches!(
                         session.provider,
                         ProviderKind::Codex | ProviderKind::Claude | ProviderKind::OpenCode
@@ -519,17 +551,113 @@ impl Launcher {
                     Self::upsert_computer_use_preview(session_id, runtime, state, cx);
                 }
             }
-            DriverEvent::SteerAccepted { message } => {
-                let submission = runtime
+            DriverEvent::AccessModeAdjusted {
+                requested,
+                effective,
+            } => {
+                if self.state.selected_session == Some(session_id) {
+                    self.show_warning_toast(tr!(
+                        "mode.adjusted",
+                        requested = requested.label(),
+                        effective = effective.label()
+                    ));
+                }
+                runtime.effective_access = Some((requested, effective));
+            }
+            DriverEvent::RequestResolved { request_id } => {
+                if runtime
+                    .pending_permission
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == request_id)
+                {
+                    runtime.pending_permission = None;
+                }
+                if runtime
+                    .pending_user_input
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == request_id)
+                {
+                    runtime.pending_user_input = None;
+                }
+                runtime.controls_changed_at = Instant::now();
+                if runtime.pending_permission.is_none()
+                    && runtime.pending_user_input.is_none()
+                    && let Some(session) = self.state.session_mut(session_id)
+                    && session.status == SessionStatus::Waiting
+                {
+                    session.status = SessionStatus::Working;
+                }
+            }
+            DriverEvent::SteerReceipt(receipt) => {
+                use launcher_protocol::model::SteerOutcome;
+                if receipt.outcome == SteerOutcome::Pending {
+                    if let Some(session) = self.state.session_mut(session_id) {
+                        session.apply_steer_receipt(&receipt);
+                    }
+                    return true;
+                }
+                if matches!(
+                    receipt.outcome,
+                    SteerOutcome::Accepted | SteerOutcome::Unconfirmed
+                ) && self.state.sessions.iter().any(|s| {
+                    s.id == session_id
+                        && s.active_turn_id() == Some(receipt.turn_id)
+                        && !s.messages.iter().any(|m| m.id == receipt.submission.id)
+                }) {
+                    self.finish_streaming_assistant(session_id);
+                    self.complete_reasoning_activity(session_id);
+                    runtime.stream_phase = None;
+                }
+                let mine = runtime
                     .pending_steers
                     .iter()
-                    .position(|submission| submission.prompt == message)
-                    .and_then(|index| runtime.pending_steers.remove(index))
-                    // Providers normally echo the exact transport text, but a
-                    // normalized echo still acknowledges the oldest pending
-                    // steer. Preserve its attachment presentation metadata.
-                    .or_else(|| runtime.pending_steers.pop_front())
-                    .unwrap_or_else(|| ComposerSubmission::plain(message.clone()));
+                    .position(|s| s.queued_message_id == Some(receipt.submission.id))
+                    .and_then(|i| runtime.pending_steers.remove(i));
+                if let Some(session) = self.state.session_mut(session_id) {
+                    session.apply_steer_receipt(&receipt);
+                    if receipt.outcome == SteerOutcome::Queued
+                        && session.status == SessionStatus::Idle
+                        && session.turns.last().is_some_and(|t| {
+                            t.id == receipt.turn_id && t.status == TurnStatus::Completed
+                        })
+                    {
+                        self.pending_queue_drains.push(session_id);
+                    }
+                }
+                if mine.is_some()
+                    && self.state.selected_session == Some(session_id)
+                    && let Some(reason) = &receipt.reason
+                {
+                    if receipt.outcome == SteerOutcome::Unconfirmed {
+                        self.show_warning_toast(reason.clone());
+                    } else {
+                        self.show_toast(tr!(
+                            "session.steer_rejected",
+                            error = compact_driver_error(reason)
+                        ));
+                    }
+                }
+            }
+            DriverEvent::SteerUnconfirmed { message, reason } => {
+                if let Some(submission) = take_legacy_steer(
+                    runtime.driver.authoritative_stream(),
+                    &mut runtime.pending_steers,
+                    &message,
+                ) {
+                    self.restore_paused_submission(session_id, submission, cx);
+                    self.show_warning_toast(reason);
+                }
+            }
+            DriverEvent::SteerAccepted { message } => {
+                let submission = take_legacy_steer(
+                    runtime.driver.authoritative_stream(),
+                    &mut runtime.pending_steers,
+                    &message,
+                )
+                .unwrap_or_else(|| ComposerSubmission::plain(message.clone()));
+                self.finish_streaming_assistant(session_id);
+                self.complete_reasoning_activity(session_id);
+                runtime.stream_phase = None;
                 // The provider folded the message into the live turn. Append
                 // it to the same turn so the transcript mirrors the provider
                 // conversation (no new turn boundary).
@@ -543,13 +671,13 @@ impl Launcher {
                 }
             }
             DriverEvent::SteerRejected { message, reason } => {
-                let submission = runtime
-                    .pending_steers
-                    .iter()
-                    .position(|submission| submission.prompt == message)
-                    .and_then(|index| runtime.pending_steers.remove(index))
-                    .or_else(|| runtime.pending_steers.pop_front())
-                    .unwrap_or_else(|| ComposerSubmission::plain(message));
+                let Some(submission) = take_legacy_steer(
+                    runtime.driver.authoritative_stream(),
+                    &mut runtime.pending_steers,
+                    &message,
+                ) else {
+                    return true;
+                };
                 let (busy, settled_cleanly) = self
                     .state
                     .sessions
@@ -1089,9 +1217,37 @@ pub(super) fn append_text_delta_to_session(
     session.updated_at = unix_time();
 }
 
+// A raw echo may belong to another client. Only an ID-bearing receipt can
+// complete a submission on the authoritative transport.
+fn take_legacy_steer(
+    authoritative: bool,
+    pending: &mut VecDeque<ComposerSubmission>,
+    message: &str,
+) -> Option<ComposerSubmission> {
+    if authoritative {
+        return None;
+    }
+    let index = pending.iter().position(|s| s.prompt == message)?;
+    pending.remove(index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_steer_echo_never_consumes_an_unrelated_or_authoritative_submission() {
+        let mut pending = VecDeque::from([ComposerSubmission::plain("mine".into())]);
+        assert!(take_legacy_steer(true, &mut pending, "mine").is_none());
+        assert!(take_legacy_steer(false, &mut pending, "theirs").is_none());
+        assert_eq!(
+            take_legacy_steer(false, &mut pending, "mine")
+                .unwrap()
+                .prompt,
+            "mine"
+        );
+        assert!(pending.is_empty());
+    }
 
     #[test]
     fn attach_continues_only_an_open_row_in_the_active_turn() {

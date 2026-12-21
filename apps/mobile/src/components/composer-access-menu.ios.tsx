@@ -1,3 +1,4 @@
+import { supportsAccessMode } from '@launcher/client';
 import type { RuntimeMode } from '@launcher/client';
 import * as Haptics from 'expo-haptics';
 import {
@@ -36,17 +37,17 @@ const ACCESS_MODES: Array<{
     description: 'Edits apply automatically; commands still ask.',
     icon: 'pencil',
   },
-  { id: 'auto', description: 'Works autonomously inside the project.', icon: 'sparkles' },
+  { id: 'auto', description: 'Use provider defaults and review outstanding requests.', icon: 'sparkles' },
   {
     id: 'fullAccess',
-    description: 'No approval prompts. The agent acts freely.',
+    description: 'Allow commands and edits without approval.',
     icon: 'lock.open',
   },
 ];
 
 /** The task-page access control uses SwiftUI Menu so it stays attached to the
  * composer trigger and receives the native popover arrow and dismissal model. */
-export function ComposerAccessMenu({ mode, onApply }: ComposerAccessMenuProps) {
+export function ComposerAccessMenu({ provider, mode, onApply }: ComposerAccessMenuProps) {
   const theme = useTheme();
   const selected = ACCESS_MODES.find((item) => item.id === mode) ?? ACCESS_MODES[3]!;
 
@@ -65,7 +66,7 @@ export function ComposerAccessMenu({ mode, onApply }: ComposerAccessMenuProps) {
           accessibilityAddTraits(['isButton']),
         ]}>
         <Section title="Agent access">
-          {ACCESS_MODES.map((item) => (
+          {ACCESS_MODES.filter((item) => supportsAccessMode(provider, item.id)).map((item) => (
             <Toggle
               isOn={item.id === mode}
               key={item.id}

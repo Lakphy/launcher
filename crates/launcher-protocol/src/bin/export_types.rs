@@ -9,12 +9,55 @@ use ts_rs::{Config, TS};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = generated_output();
+    let matrix_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/providers.md");
+    let current = fs::read_to_string(&matrix_path)?;
+    let (before, tail) = current
+        .split_once("<!-- provider-matrix -->")
+        .ok_or("missing provider table")?;
+    let (_, after) = tail
+        .split_once("<!-- /provider-matrix -->")
+        .ok_or("missing end of provider table")?;
+    let mut matrix = String::from(
+        "| Provider | CLI | Access | Mid-turn | Fork | Models | Tier | Window | Computer Use | MCP |\n|---|---|---|---|---|---|---|---|---|---|\n",
+    );
+    let yes = |flag| if flag { "yes" } else { "no" };
+    for k in launcher_protocol::model::ProviderKind::ALL {
+        matrix.push_str(&format!(
+            "| {} | `{}` | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            k.display_name(),
+            k.command(),
+            if k.access_modes().len() == 1 {
+                "Full only"
+            } else {
+                "selectable"
+            },
+            if k.supports_steering() {
+                "steer"
+            } else {
+                "queue"
+            },
+            k.fork_strategy(),
+            yes(k.supports_model_discovery()),
+            yes(k.supports_service_tier()),
+            yes(k.supports_context_selection()),
+            yes(k.supports_computer_use()),
+            yes(k.supports_mcp())
+        ));
+    }
+    let rendered =
+        format!("{before}<!-- provider-matrix -->\n{matrix}<!-- /provider-matrix -->{after}");
     if std::env::args().nth(1).as_deref() == Some("--check") {
         check_generated(&output)?;
+        if rendered != current {
+            return Err("docs/providers.md is out of date".into());
+        }
         println!("TypeScript protocol bindings are current");
         return Ok(());
     }
     export_to(&output)?;
+    if current != rendered {
+        fs::write(matrix_path, rendered)?;
+    }
     println!(
         "generated TypeScript protocol bindings in {}",
         output.display()
@@ -38,10 +81,29 @@ fn export_to(output: &Path) -> Result<(), Box<dyn std::error::Error>> {
     DaemonInfo::export_all(&config)?;
     DaemonReady::export_all(&config)?;
     strip_trailing_whitespace(output)?;
+    let mut capabilities = serde_json::Map::new();
+    for kind in launcher_protocol::model::ProviderKind::ALL {
+        let key = serde_json::to_value(kind)?;
+        capabilities.insert(
+            key.as_str().unwrap().to_owned(),
+            serde_json::json!({
+                "accessModes":kind.access_modes(),
+                "steer":kind.supports_steering(),
+                "fork":kind.fork_strategy(),
+                "modelDiscovery":kind.supports_model_discovery(),
+                "serviceTier":kind.supports_service_tier(),
+                "contextWindow":kind.supports_context_selection(),
+                "computerUse":kind.supports_computer_use(),
+                "mcp":kind.supports_mcp()
+            }),
+        );
+    }
+    let capabilities = serde_json::to_string_pretty(&capabilities)?;
     fs::write(
         output.join("constants.ts"),
         format!(
             "// Generated from launcher-protocol. Do not edit.\n\
+             export const PROVIDER_CAPABILITIES = {capabilities} as const;\n\
              export const PROTOCOL_VERSION = {PROTOCOL_VERSION} as const;\n\
              export const MAX_WIRE_MESSAGE_BYTES = {MAX_WIRE_MESSAGE_BYTES} as const;\n"
         ),
@@ -130,7 +192,7 @@ fn write_index(output: &Path) -> std::io::Result<()> {
         .map(|module| format!("export type {{ {module} }} from \"./{module}\";\n"))
         .collect::<String>();
     let contents = format!(
-        "export {{ MAX_WIRE_MESSAGE_BYTES, PROTOCOL_VERSION }} from \"./constants\";\n\
+        "export {{ MAX_WIRE_MESSAGE_BYTES, PROTOCOL_VERSION, PROVIDER_CAPABILITIES }} from \"./constants\";\n\
          export type {{ JsonValue }} from \"./serde_json/JsonValue\";\n\
          {type_exports}"
     );

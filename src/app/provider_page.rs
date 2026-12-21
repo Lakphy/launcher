@@ -1346,7 +1346,16 @@ impl Launcher {
                                             )
                                         },
                                     ))),
-                            ),
+                            )
+                            .when_some(self.instance_status(provider), |card, status| {
+                                card.child(
+                                    div()
+                                        .mt(px(4.0))
+                                        .text_size(tokens::font::caption())
+                                        .text_color(theme.text_secondary)
+                                        .child(status),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -4325,12 +4334,11 @@ fn inspection_error_card(
                         .flex()
                         .items_start()
                         .gap(px(8.0))
-                        .child(
-                            div()
-                                .mt(px(2.0))
-                                .flex_none()
-                                .child(icon("icons/octagon-alert.svg", 14.0, theme.danger)),
-                        )
+                        .child(div().mt(px(2.0)).flex_none().child(icon(
+                            "icons/octagon-alert.svg",
+                            14.0,
+                            theme.danger,
+                        )))
                         .child(
                             div()
                                 .flex_1()

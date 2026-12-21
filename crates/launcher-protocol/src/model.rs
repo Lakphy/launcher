@@ -45,6 +45,15 @@ impl ProviderKind {
         Self::Pi,
     ];
 
+    /// Upper bound on access modes a driver can enforce. A negotiated
+    /// transport may still refuse a requested mode, never widen it.
+    pub fn access_modes(self) -> &'static [RuntimeMode] {
+        match self {
+            Self::Amp | Self::OhMyPi | Self::Pi => &[RuntimeMode::FullAccess],
+            _ => &RuntimeMode::ACCESS_OPTIONS,
+        }
+    }
+
     pub fn id(self) -> &'static str {
         match self {
             Self::Amp => "amp",
@@ -115,21 +124,30 @@ impl ProviderKind {
         }
     }
 
+    pub fn supports_steering(self) -> bool {
+        !matches!(self, Self::Fx | Self::Kimi)
+    }
+
+    pub fn fork_strategy(self) -> &'static str {
+        match self {
+            Self::Amp | Self::Antigravity | Self::Cursor => "history",
+            Self::Fx | Self::Kimi => "unavailable",
+            Self::Grok => "copy",
+            _ => "native",
+        }
+    }
+
+    pub fn supports_service_tier(self) -> bool {
+        matches!(self, Self::Amp | Self::Cursor | Self::Codex)
+    }
+
+    pub fn supports_context_selection(self) -> bool {
+        matches!(self, Self::Claude | Self::Cursor)
+    }
+
     /// Only providers that can fork at a specific turn are supported.
     pub fn supports_conversation_fork(self) -> bool {
-        matches!(
-            self,
-            Self::Amp
-                | Self::Antigravity
-                | Self::Claude
-                | Self::Codex
-                | Self::Cursor
-                | Self::DeepSeek
-                | Self::OpenCode
-                | Self::Grok
-                | Self::OhMyPi
-                | Self::Pi
-        )
+        self.fork_strategy() != "unavailable"
     }
 
     pub fn supports_model_discovery(self) -> bool {
@@ -158,10 +176,7 @@ impl ProviderKind {
     }
 
     pub fn supports_computer_use(self) -> bool {
-        matches!(
-            self,
-            Self::Codex | Self::OpenCode | Self::Grok | Self::Pi
-        )
+        matches!(self, Self::Codex | Self::OpenCode | Self::Grok | Self::Pi)
     }
 
     /// Providers whose native built-in slash command registry is only reported
@@ -170,12 +185,7 @@ impl ProviderKind {
     pub fn commands_are_session_scoped(self) -> bool {
         matches!(
             self,
-            Self::Antigravity
-                | Self::Cursor
-                | Self::DeepSeek
-                | Self::Fx
-                | Self::Grok
-                | Self::Kimi
+            Self::Antigravity | Self::Cursor | Self::DeepSeek | Self::Fx | Self::Grok | Self::Kimi
         )
     }
 }
@@ -567,11 +577,26 @@ impl ProviderModel {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum CatalogSource {
+    BuiltIn,
+    Cached,
+    Live,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 pub struct ProviderProbe {
     pub provider: ProviderKind,
     pub installed: bool,
     pub path: Option<PathBuf>,
+    /// Opaque daemon-side scope. It is not proof of authentication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub catalog_source: Option<CatalogSource>,
     #[serde(default)]
     pub models: Vec<ProviderModel>,
     #[serde(default)]
@@ -733,6 +758,88 @@ impl SessionStatus {
             self,
             Self::Connecting | Self::Working | Self::Waiting | Self::Background
         )
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerReceipt {
+    pub turn_id: Uuid,
+    pub submission: QueuedMessage,
+    pub outcome: SteerOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<SteerEvidence>,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SteerEvidence {
+    Written,
+    ProviderAccepted,
+    Recorded,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SteerOutcome {
+    Pending,
+    Accepted,
+    Queued,
+    Unconfirmed,
+}
+
+impl AgentSession {
+    /// Apply the same authoritative identity on desktop, daemon and replay.
+    pub fn apply_steer_receipt(&mut self, receipt: &SteerReceipt) {
+        let q = &receipt.submission;
+        if self.messages.iter().any(|m| m.id == q.id) {
+            return;
+        }
+        if matches!(
+            receipt.outcome,
+            SteerOutcome::Pending | SteerOutcome::Accepted
+        ) && self.active_turn_id() != Some(receipt.turn_id)
+        {
+            return;
+        }
+        if receipt.outcome != SteerOutcome::Queued {
+            self.queued_messages.retain(|m| m.id != q.id);
+        }
+        if let Some(pending) = &mut self.pending_steers {
+            pending.retain(|m| m.id != q.id);
+            if pending.is_empty() {
+                self.pending_steers = None;
+            }
+        }
+        match receipt.outcome {
+            SteerOutcome::Pending if self.active_turn_id() == Some(receipt.turn_id) => {
+                self.pending_steers.get_or_insert_default().push(q.clone());
+            }
+            SteerOutcome::Unconfirmed => {
+                let mut note = Message::new_for_turn(
+                    MessageRole::System,
+                    tr!("session.steer_unknown", message = q.visible_content()),
+                    receipt.turn_id,
+                );
+                note.id = q.id;
+                note.created_at = q.created_at;
+                note.attachments = q.attachments.clone();
+                self.messages.push(note);
+            }
+            SteerOutcome::Accepted if self.active_turn_id() == Some(receipt.turn_id) => {
+                let mut message =
+                    Message::new_for_turn(MessageRole::User, q.content.clone(), receipt.turn_id)
+                        .with_presentation(q.display_content.clone(), q.attachments.clone());
+                message.id = q.id;
+                message.created_at = q.created_at;
+                self.messages.push(message);
+            }
+            SteerOutcome::Queued if !self.queued_messages.iter().any(|m| m.id == q.id) => {
+                self.queued_messages.push(q.clone());
+            }
+            _ => {}
+        }
     }
 }
 
@@ -961,6 +1068,10 @@ pub struct AgentSession {
     pub last_reply_at: Option<u64>,
     #[serde(default)]
     pub provider_cursor: Option<ProviderResumeCursor>,
+    /// Origin of the native cursor. Advisory only, never an authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub provider_instance_id: Option<String>,
     /// Slash commands the provider reported for this session's live process,
     /// kept so a resumed session still completes them before its next
     /// handshake.
@@ -990,6 +1101,11 @@ pub struct AgentSession {
     pub turns: Vec<AgentTurn>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_messages: Vec<QueuedMessage>,
+    /// Durable but never eligible for automatic delivery. Recovery moves
+    /// unanswered steers into the transcript as unconfirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub pending_steers: Option<Vec<QueuedMessage>>,
     /// Whether the transcript has been read from the database.
     ///
     /// Startup loads only the columns the session list needs, so a session
@@ -1034,6 +1150,7 @@ impl AgentSession {
             last_reply_at: None,
             detail_loaded: true,
             provider_cursor: None,
+            provider_instance_id: None,
             available_commands: Vec::new(),
             thread_goal: None,
             context_usage: None,
@@ -1043,6 +1160,7 @@ impl AgentSession {
             transcript_blocks: Vec::new(),
             turns: Vec::new(),
             queued_messages: Vec::new(),
+            pending_steers: None,
         }
     }
 
@@ -1070,6 +1188,7 @@ impl AgentSession {
             updated_at: self.updated_at,
             last_reply_at: self.last_reply_at,
             provider_cursor: None,
+            provider_instance_id: None,
             available_commands: Vec::new(),
             thread_goal: None,
             context_usage: None,
@@ -1079,6 +1198,7 @@ impl AgentSession {
             transcript_blocks: Vec::new(),
             turns: Vec::new(),
             queued_messages: Vec::new(),
+            pending_steers: None,
             detail_loaded: false,
         }
     }
@@ -1573,6 +1693,10 @@ impl AgentSession {
             message.streaming = false;
         }
         for block in &mut fork.transcript_blocks {
+            // Detail keys are scoped to the source session. Keep the preview.
+            for activity in &mut block.activities {
+                activity.output_ref = None;
+            }
             if let Some(turn_id) = block.turn_id {
                 block.turn_id = turn_ids.get(&turn_id).copied();
             }
@@ -1590,6 +1714,7 @@ impl AgentSession {
         // A fork snapshots the conversation, not the pending follow-ups its
         // source session is still holding for the live agent.
         fork.queued_messages.clear();
+        fork.pending_steers = None;
         Some(fork)
     }
 }
@@ -1820,6 +1945,8 @@ pub enum DriverEvent {
     /// sequence has been incorporated into the local session projection.
     /// Providers never emit this and the daemon never serializes it.
     RuntimeEventCursorAdvanced(RuntimeEventCursor),
+    /// Local companion to Connected. Shares that event's delivery cursor.
+    ProviderInstanceBound(String),
     /// Client-only attachment snapshot. Replaces child controls without
     /// disturbing background processes or advancing the transcript cursor.
     RestoreSubagents(Vec<BackgroundWorkItem>),
@@ -1847,6 +1974,7 @@ pub enum DriverEvent {
         message: String,
         turn_id: Uuid,
         message_id: Uuid,
+        context: Option<Box<crate::TurnContext>>,
     },
     TurnStarted,
     /// The provider's turn ended while detached work it will wake the
@@ -1881,6 +2009,21 @@ pub enum DriverEvent {
         questions: Vec<UserInputQuestion>,
     },
     ComputerUseUpdated(crate::computer_use::ComputerUseState),
+    /// Withdraw only this question, including on observers which did not answer it.
+    RequestResolved {
+        request_id: String,
+    },
+    AccessModeAdjusted {
+        requested: RuntimeMode,
+        effective: RuntimeMode,
+    },
+    /// No evidence of refusal. Never retry automatically.
+    SteerUnconfirmed {
+        message: String,
+        reason: String,
+    },
+    /// Authoritative outcome for all observers of an identified submission.
+    SteerReceipt(Box<SteerReceipt>),
     /// The provider accepted a steering message into the running turn.
     SteerAccepted {
         message: String,
@@ -2189,6 +2332,10 @@ pub struct ActivityItem {
     pub arguments: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    /// Bounded command output available from this session's daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub output_ref: Option<Uuid>,
     /// Images returned by a tool, kept separate from text so large data URLs
     /// are never truncated or treated as literal activity output.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2237,6 +2384,7 @@ impl ActivityItem {
             detail,
             arguments: None,
             output: None,
+            output_ref: None,
             image_urls: Vec::new(),
             failed: false,
             complete,
@@ -3521,7 +3669,10 @@ mod tests {
         wire.as_object_mut().unwrap().remove("controlId");
         assert!(matches!(
             serde_json::from_value::<BackgroundWorkEvent>(wire).unwrap(),
-            BackgroundWorkEvent::StopFailed { control_id: None, .. }
+            BackgroundWorkEvent::StopFailed {
+                control_id: None,
+                ..
+            }
         ));
     }
 

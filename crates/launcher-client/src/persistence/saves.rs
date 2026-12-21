@@ -563,3 +563,23 @@ impl StateStore {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn committed_stream_frames_neither_copy_history_nor_clear_local_changes() {
+    let mut state = PersistedState::empty();
+    let session = AgentSession::new(Uuid::new_v4(), crate::model::ProviderKind::Codex);
+    let id = session.id;
+    state.sessions.push(session);
+    state
+        .session_for_projection(id, true)
+        .unwrap()
+        .begin_turn("hello");
+    assert!(Patch::capture(&state).sessions.is_empty());
+    state.session_mut(id).unwrap().title = "rename".into();
+    let patch = Patch::capture(&state);
+    state.session_for_projection(id, true).unwrap();
+    assert_eq!(Patch::capture(&state).generations, patch.generations);
+    state.dirty_sessions.acknowledge(&patch.generations);
+    state.session_for_projection(id, false).unwrap();
+    assert_eq!(Patch::capture(&state).sessions.len(), 1);
+}

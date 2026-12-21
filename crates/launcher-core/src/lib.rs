@@ -51,6 +51,7 @@ pub mod pi_session;
 pub mod projectless;
 pub mod provider_config_edit;
 pub mod provider_inspect;
+mod provider_instance;
 mod provider_maintenance;
 mod repo_discovery;
 mod repo_status;

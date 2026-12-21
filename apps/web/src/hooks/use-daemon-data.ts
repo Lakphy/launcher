@@ -21,6 +21,7 @@ import {
   PROVIDER_PROBE_CACHE_STALE_TIME,
   readProviderProbeCache,
   writeProviderProbeCache,
+  validatedProviderProbe,
   type ProviderProbeResult,
 } from '@/lib/provider-probe-cache'
 
@@ -153,6 +154,13 @@ export function useProviderProbe(provider: ProviderKind | undefined) {
       binaryOverride,
     ),
     queryFn: async ({ signal }) => {
+      if (initial?.data.instance_id) {
+        const verified = await validatedProviderProbe(initial, () =>
+          probeProvider(requireClient(client), provider!, settings.data!, { discoverModels: false, probeVersion: false }),
+        )
+        if (verified) return verified
+        if (signal.aborted) throw new Error('Probe cancelled')
+      }
       const data = await probeProvider(requireClient(client), provider!, settings.data!)
       if (signal.aborted) return data
       writeProviderProbeCache(
@@ -167,8 +175,6 @@ export function useProviderProbe(provider: ProviderKind | undefined) {
     enabled:
       phase === 'connected' &&
       Boolean(client && config && provider && settings.data),
-    initialData: initial?.data,
-    initialDataUpdatedAt: initial?.updatedAt,
     staleTime: PROVIDER_PROBE_CACHE_STALE_TIME,
   })
 }
@@ -189,14 +195,19 @@ export function useProviderProbes(enabled = true) {
       return {
         queryKey: daemonKeys.provider(address, id, binaryOverride),
         queryFn: async ({ signal }: { signal: AbortSignal }) => {
+          if (initial?.data.instance_id) {
+            const verified = await validatedProviderProbe(initial, () =>
+              probeProvider(requireClient(client), id, settings.data!, { discoverModels: false, probeVersion: false }),
+            )
+            if (verified) return verified
+            if (signal.aborted) throw new Error('Probe cancelled')
+          }
           const data = await probeProvider(requireClient(client), id, settings.data!)
           if (signal.aborted) return data
           writeProviderProbeCache(storage, address, id, binaryOverride, data)
           return data
         },
         enabled: active,
-        initialData: initial?.data,
-        initialDataUpdatedAt: initial?.updatedAt,
         staleTime: PROVIDER_PROBE_CACHE_STALE_TIME,
       }
     }),

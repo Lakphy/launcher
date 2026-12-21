@@ -29,6 +29,7 @@ while IFS= read -r message; do
             ;;
         *'"method":"session/resume"'*)
             resumed=true
+            chunk agent_message_chunk "unsuccessful resume"
             printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"use session/load"}}\n' "$id"
             ;;
         *'"method":"session/load"'*)

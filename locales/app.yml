@@ -984,7 +984,7 @@ mode.supervised_description:
 mode.auto_accept_edits_description:
   en: Auto-approve edits, ask before other actions
 mode.auto_description:
-  en: An AI reviewer approves routine actions; risky ones still ask
+  en: Use provider defaults for routine actions and review outstanding requests
 mode.full_access_description:
   en: Allow commands and edits without prompts
 agent_preset.standard:
@@ -2586,6 +2586,20 @@ provider_page.section_mcp:
   en: MCP
 provider_page.filter_placeholder:
   en: Filter…
+provider_page.instance:
+  en: "Instance %{id}"
+provider_page.login_verified:
+  en: "Account verified by quota check"
+provider_page.login_unknown:
+  en: "Sign-in unverified"
+provider_page.catalog_live:
+  en: "Live models"
+provider_page.catalog_cached:
+  en: "Cached models"
+provider_page.catalog_builtin:
+  en: "Built-in models"
+provider_page.instance_changed:
+  en: "This task started on instance %{old}. The current instance is %{current} and may not have its history. Check the CLI account before resuming."
 provider_page.status_installed:
   en: Installed
 provider_page.status_not_installed:
@@ -2826,3 +2840,33 @@ commands.rename_unchanged:
   en: "Session title is already \"%{title}\""
 commands.no_active_session:
   en: No active session to update
+codex.file_approval:
+  en: "Approve file changes"
+codex.network_approval:
+  en: "Approve network access"
+codex.stdin_approval:
+  en: "Approve terminal input"
+codex.command_approval:
+  en: "Approve command"
+codex.permissions_approval:
+  en: "Approve network and file access"
+codex.filesystem_approval:
+  en: "Approve file access"
+codex.allow_turn:
+  en: "Allow this turn"
+codex.network_only:
+  en: "Network only this turn"
+codex.files_only:
+  en: "Files only this turn"
+codex.url_done:
+  en: "I finished in the browser"
+codex.steer_unconfirmed:
+  en: "Codex did not confirm delivery before the turn ended. Check the conversation before retrying."
+
+mode.adjusted:
+  en: The provider switched from %{requested} to %{effective}
+session.steer_unknown:
+  en: Delivery unconfirmed. Check the provider before resending. %{message}
+
+codex.skip_optional:
+  en: "Skip this optional field"
