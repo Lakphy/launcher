@@ -16,8 +16,15 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.5.0]
+
+- Keep follow-up messages in sync across desktop, web and mobile. If the agent cannot confirm delivery, Launcher keeps the message for review so it won't run twice automatically.
+- Restore pending approvals and questions when you reconnect, and dismiss them when the agent withdraws the request.
+- Keep model lists and quota readings separate when you use multiple configurations of the same provider.
+- Show the start of a reply sooner and keep long conversations responsive by loading large tool results on demand.
 - Keep Codex replies together when parallel subagents run tools or send updates mid-sentence.
 - Inspect subagent progress on desktop, web and mobile, stop individual tasks when supported, and reopen their details and full recorded output after restarting Launcher.
+- Brighten the glass tint in light mode and deepen it in dark mode on macOS.
 
 ## [0.4.9]
 
