@@ -515,7 +515,7 @@ pub fn configure_sidebar_material(window: &Window, dark: bool) {
 
         // Keep the shell lighter than the dark content card even over black,
         // and darker than the white card even over white.
-        let (gray, alpha) = if dark { (0.19, 0.80) } else { (0.94, 0.82) };
+        let (gray, alpha) = if dark { (0.16, 0.80) } else { (0.97, 0.82) };
         let tint = NSColor::colorWithSRGBRed_green_blue_alpha(gray, gray, gray, alpha);
 
         SHELL_TINT_VIEW.with_borrow_mut(|slot| {
