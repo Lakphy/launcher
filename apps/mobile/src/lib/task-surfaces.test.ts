@@ -4,6 +4,7 @@ import { parseNumstat, splitReviewPatch, taskSurfaceCommands } from "./task-surf
 
 describe("task surface presentation", () => {
   test("only offers Review for a confirmed repository and keeps other tools available", () => {
+    expect(taskSurfaceCommands(null, true).map((item) => item.id)).toEqual(["subagents", "terminal", "files", "quota"]);
     for (const snapshot of [undefined, null]) {
       expect(taskSurfaceCommands(snapshot).map((item) => item.id)).toEqual(["terminal", "files", "quota"]);
     }
@@ -12,6 +13,12 @@ describe("task surface presentation", () => {
       branches: [], additions: 0, deletions: 0,
     });
     expect(commands.map((item) => item.id)).toEqual(["terminal", "files", "review", "quota"]);
+  });
+
+  test("history remains reachable without a runtime, workspace or current subagents", () => {
+    expect(taskSurfaceCommands(undefined, false, true).map((item) => item.id))
+      .toEqual(["subagents", "terminal", "files", "quota"]);
+    expect(taskSurfaceCommands(null, true, true).filter((item) => item.id === "subagents")).toHaveLength(1);
   });
 
   test("splits a multi-file review patch and keeps deleted file names", () => {

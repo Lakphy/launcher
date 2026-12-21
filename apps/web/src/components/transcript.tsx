@@ -40,7 +40,7 @@ import {
   fetchCachedAttachmentImage,
   getCachedImageUrl,
 } from '@/lib/image-cache'
-import type { BackgroundWorkItem } from '@/lib/runtime-context'
+import { backgroundKeyId, type BackgroundWorkItem } from '@launcher/client'
 import type { TranscriptLinkRoute } from '@/lib/transcript-links'
 import { activeNavigationTurn } from '@/lib/transcript-navigation'
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
@@ -757,6 +757,9 @@ function transcriptNavigationTurns(items: readonly TranscriptItem[]): NavTurn[] 
   return turns
 }
 
+const NO_BACKGROUND_ITEMS: BackgroundWorkItem[] = []
+type WorkByActivity = Map<string, BackgroundWorkItem[]>
+
 export interface TranscriptProps {
   session: AgentSession
   cwd: string | null
@@ -783,6 +786,17 @@ export const Transcript = memo(function Transcript({
   onForkFromResponse,
 }: TranscriptProps) {
   const { t } = useI18n()
+  const workByActivity = useMemo(() => {
+    const index: WorkByActivity = new Map()
+    for (const work of backgroundWork) {
+      const id = work.originActivityId
+      if (!id) continue
+      const items = index.get(id)
+      if (items) items.push(work)
+      else index.set(id, [work])
+    }
+    return index
+  }, [backgroundWork])
   const virtuosoRef = useRef<VirtuosoHandle>(null)
   const findInputRef = useRef<HTMLInputElement>(null)
   const [expandedFolds, setExpandedFolds] = useState<Set<string>>(() => new Set())
@@ -991,7 +1005,7 @@ export const Transcript = memo(function Transcript({
                   <TranscriptRow
                     item={item}
                     sessionId={session.id}
-                    backgroundWork={backgroundWork}
+                    workByActivity={workByActivity}
                     onToggleFold={toggleFold}
                     onOpenFile={onOpenFile}
                     onOpenBackgroundWork={onOpenBackgroundWork}
@@ -1081,7 +1095,7 @@ export const Transcript = memo(function Transcript({
 const TranscriptRow = memo(function TranscriptRow({
   item,
   sessionId,
-  backgroundWork,
+  workByActivity,
   onToggleFold,
   onOpenFile,
   onOpenBackgroundWork,
@@ -1091,7 +1105,7 @@ const TranscriptRow = memo(function TranscriptRow({
 }: {
   item: TranscriptItem
   sessionId: string
-  backgroundWork: BackgroundWorkItem[]
+  workByActivity: WorkByActivity
   onToggleFold: (turnId: string) => void
   onOpenFile: (path: string) => void
   onOpenBackgroundWork: (item: BackgroundWorkItem) => void
@@ -1126,7 +1140,7 @@ const TranscriptRow = memo(function TranscriptRow({
     return (
       <ActivityGroup
         activities={item.activities}
-        backgroundWork={backgroundWork}
+        workByActivity={workByActivity}
         onOpenFile={onOpenFile}
         onOpenBackgroundWork={onOpenBackgroundWork}
         onPreviewImage={onPreviewImage}
@@ -1349,13 +1363,13 @@ function AttachmentThumb({
 
 const ActivityGroup = memo(function ActivityGroup({
   activities,
-  backgroundWork,
+  workByActivity,
   onOpenFile,
   onOpenBackgroundWork,
   onPreviewImage,
 }: {
   activities: ActivityItem[]
-  backgroundWork: BackgroundWorkItem[]
+  workByActivity: WorkByActivity
   onOpenFile: (path: string) => void
   onOpenBackgroundWork: (item: BackgroundWorkItem) => void
   onPreviewImage: (src: string, alt: string) => void
@@ -1384,17 +1398,14 @@ const ActivityGroup = memo(function ActivityGroup({
       {expanded ? (
         <div {...stylex.props(styles.activityTree)}>
           {activities.map((activity) => {
-            const bgItem =
-              backgroundWork.find(
-                (w) =>
-                  (activity.source_id && w.originActivityId === activity.source_id) ||
-                  w.originActivityId === activity.id,
-              ) ?? null
+            const bgItems = (activity.source_id ? workByActivity.get(activity.source_id) : undefined)
+              ?? workByActivity.get(activity.id)
+              ?? NO_BACKGROUND_ITEMS
             return (
               <ActivityRow
                 key={activity.id}
                 activity={activity}
-                backgroundItem={bgItem}
+                backgroundItems={bgItems}
                 onOpenFile={onOpenFile}
                 onOpenBackgroundWork={onOpenBackgroundWork}
                 onPreviewImage={onPreviewImage}
@@ -1409,13 +1420,13 @@ const ActivityGroup = memo(function ActivityGroup({
 
 const ActivityRow = memo(function ActivityRow({
   activity,
-  backgroundItem,
+  backgroundItems,
   onOpenFile,
   onOpenBackgroundWork,
   onPreviewImage,
 }: {
   activity: ActivityItem
-  backgroundItem: BackgroundWorkItem | null
+  backgroundItems: BackgroundWorkItem[]
   onOpenFile: (path: string) => void
   onOpenBackgroundWork: (item: BackgroundWorkItem) => void
   onPreviewImage: (src: string, alt: string) => void
@@ -1464,6 +1475,7 @@ const ActivityRow = memo(function ActivityRow({
     : activityDisplayTitle(activity, t)
   const detail = activityRowDetail(activity, t)
   const showDetail = Boolean(detail && detail !== title)
+  const backgroundItem = backgroundItems.length === 1 ? backgroundItems[0] : null
 
   return (
     <div {...stylex.props(styles.activityCard)}>
@@ -1503,6 +1515,25 @@ const ActivityRow = memo(function ActivityRow({
           </button>
         ) : null}
       </div>
+
+      {backgroundItems.length > 1 ? (
+        <div style={{ display: 'grid', gap: 4, padding: '0 8px 8px' }}>
+          {backgroundItems.map((work) => (
+            <button
+              key={backgroundKeyId(work.key)}
+              type="button"
+              onClick={() => onOpenBackgroundWork(work)}
+              {...stylex.props(styles.bgPill)}
+              style={{ minWidth: 0, justifyContent: 'space-between', height: 28 }}
+            >
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {work.title}
+              </span>
+              <span style={{ flexShrink: 0 }}>{t(backgroundStatusKey(work.status))}</span>
+            </button>
+          ))}
+        </div>
+      ) : null}
 
       {open && hasBody ? (
         <div {...stylex.props(styles.activityBody)}>

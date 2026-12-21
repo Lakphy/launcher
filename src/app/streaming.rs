@@ -1,5 +1,25 @@
 use super::*;
 
+/// Hydration carries the current row, but the newly attached driver has no
+/// local stream phase yet. Only the active turn's tail can be continued.
+pub(super) fn restored_stream_phase(session: &AgentSession) -> Option<StreamPhase> {
+    let turn = session.active_turn_id()?;
+    if let Some(block) = session.transcript_blocks.last()
+        && block.turn_id == Some(turn)
+        && block.after_message == session.messages.len()
+    {
+        let activity = block.activities.last()?;
+        return Some(if activity.reasoning.is_some() && !activity.complete {
+            StreamPhase::Reasoning
+        } else {
+            StreamPhase::Activity
+        });
+    }
+    let last = session.messages.last()?;
+    (last.turn_id == Some(turn) && last.role == MessageRole::Assistant && last.streaming)
+        .then_some(StreamPhase::Text)
+}
+
 impl Launcher {
     pub(super) fn finish_streaming_assistant(&mut self, session_id: Uuid) {
         if let Some(session) = self.state.session_mut(session_id) {
@@ -98,19 +118,14 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         let previous_phase = runtime.stream_phase;
-        if previous_phase == Some(StreamPhase::Text) {
-            self.finish_streaming_assistant(session_id);
-        }
-        if previous_phase == Some(StreamPhase::Reasoning) {
-            self.complete_reasoning_activity(session_id);
-        }
-
-        let continuing_work = matches!(
-            previous_phase,
-            Some(StreamPhase::Reasoning | StreamPhase::Activity)
-        );
+        // A delayed result updates the original tool in place. It does not
+        // introduce a new block between two chunks of the current reply.
         if let Some(session) = self.state.session_mut(session_id) {
+            let turn_id = session.active_turn_id();
             for (block_index, block) in session.transcript_blocks.iter_mut().enumerate().rev() {
+                if block.turn_id != turn_id {
+                    break;
+                }
                 let matching = block.activities.iter_mut().rev().find(|activity| {
                     item.source_id
                         .as_ref()
@@ -162,14 +177,24 @@ impl Launcher {
                         activity.reasoning = item.reasoning;
                     }
                     session.updated_at = unix_time();
-                    runtime.stream_phase = Some(StreamPhase::Activity);
                     if replaces_changes && self.state.selected_session == Some(session_id) {
                         self.refresh_activity_diff(activity_id, block_index, cx);
                     }
                     return;
                 }
             }
-
+        }
+        if previous_phase == Some(StreamPhase::Text) {
+            self.finish_streaming_assistant(session_id);
+        }
+        if previous_phase == Some(StreamPhase::Reasoning) {
+            self.complete_reasoning_activity(session_id);
+        }
+        if let Some(session) = self.state.session_mut(session_id) {
+            let continuing_work = matches!(
+                previous_phase,
+                Some(StreamPhase::Reasoning | StreamPhase::Activity)
+            );
             push_transcript_activity(session, item, continuing_work);
             session.updated_at = unix_time();
         }
@@ -247,7 +272,15 @@ impl Launcher {
         runtime.last_active_at = Instant::now();
         match event {
             DriverEvent::RuntimeEventCursorAdvanced(cursor) => {
-                if let Some(session) = self.state.session_mut(session_id) {
+                // Hydration can overtake buffered background output. Its
+                // acknowledgement must never rewind the transcript cursor.
+                if let Some(session) = self.state.session_mut(session_id)
+                    && session.runtime_event_cursor.is_none_or(|old| {
+                        old.epoch != cursor.epoch
+                            || old.runtime_id != cursor.runtime_id
+                            || old.sequence < cursor.sequence
+                    })
+                {
                     session.runtime_event_cursor = Some(cursor);
                 }
             }
@@ -439,6 +472,9 @@ impl Launcher {
                         self.refresh_after_workspace_activity(cx);
                     }
                 }
+            }
+            DriverEvent::RestoreSubagents(items) => {
+                self.restore_subagents(session_id, items);
             }
             DriverEvent::BackgroundWork(event) => {
                 // Background work belongs to the session and can outlive
@@ -1051,4 +1087,47 @@ pub(super) fn append_text_delta_to_session(
         session.messages.push(message);
     }
     session.updated_at = unix_time();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attach_continues_only_an_open_row_in_the_active_turn() {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        session.begin_turn("Question");
+        assert_eq!(restored_stream_phase(&session), None);
+        let id = session.id;
+        append_text_delta_to_session(std::slice::from_mut(&mut session), id, false, "One".into());
+        let continuing = restored_stream_phase(&session) == Some(StreamPhase::Text);
+        append_text_delta_to_session(
+            std::slice::from_mut(&mut session),
+            id,
+            continuing,
+            " two".into(),
+        );
+        assert_eq!(session.messages.last().unwrap().content, "One two");
+        session.messages.last_mut().unwrap().streaming = false;
+        push_transcript_activity(
+            &mut session,
+            ActivityItem::from_reasoning(
+                ReasoningBlock {
+                    content: "Thinking".into(),
+                    started_at_ms: 1,
+                    finished_at_ms: 2,
+                },
+                false,
+            ),
+            false,
+        );
+        assert_eq!(
+            restored_stream_phase(&session),
+            Some(StreamPhase::Reasoning)
+        );
+        session.transcript_blocks[0].activities[0].complete = true;
+        assert_eq!(restored_stream_phase(&session), Some(StreamPhase::Activity));
+        session.finish_active_turn(TurnStatus::Completed);
+        assert_eq!(restored_stream_phase(&session), None);
+    }
 }

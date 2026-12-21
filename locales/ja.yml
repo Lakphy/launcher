@@ -886,6 +886,15 @@ background.title: バックグラウンド
 background.description: エージェントが起動したプロセスとサブエージェントを確認します
 background.processes: バックグラウンドプロセス
 background.agents: サブエージェント
+background.history: サブエージェントの履歴
+background.no_history: サブエージェントの履歴はありません
+background.earlier: 以前の履歴
+background.later: 新しい履歴
+background.previous_page: 前のページ
+background.next_page: 次のページ
+background.back_to_history: 履歴に戻る
+background.page: "%{number} ページ目"
+background.history_unsupported: サブエージェントの履歴を表示するにはデーモンを更新してください。
 background.process: プロセス
 background.monitor: モニター
 background.subagent: サブエージェント

@@ -16,6 +16,9 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+- Keep Codex replies together when parallel subagents run tools or send updates mid-sentence.
+- Inspect subagent progress on desktop, web and mobile, stop individual tasks when supported, and reopen their details and full recorded output after restarting Launcher.
+
 ## [0.4.9]
 
 - Redesign the Quota page with smooth curves, multi-series gradient fills, clock-aligned axis ticks, an interactive crosshair with X/Y axis pointer badges, segmented time-range controls, and interactive series cards showing both exact reset times and remaining countdowns.

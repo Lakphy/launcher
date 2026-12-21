@@ -8,8 +8,8 @@ use uuid::Uuid;
 use crate::attachments::{AttachmentUpload, StoredAttachment};
 use crate::computer_use::ComputerPermissions;
 use crate::model::{
-    AgentSession, GoalOperation, Project, ProviderKind, ProviderProbe, ProviderResumeCursor,
-    ProviderSessionHistory, ProviderSessionSummary, UserInputAnswer,
+    AgentSession, BackgroundWorkItem, GoalOperation, Project, ProviderKind, ProviderProbe,
+    ProviderResumeCursor, ProviderSessionHistory, ProviderSessionSummary, UserInputAnswer,
 };
 use crate::persistence::{
     ComposerDraftChange, ComposerDraftTarget, ComposerDrafts, ConditionalDraftChange,
@@ -182,6 +182,17 @@ pub struct TerminalInfo {
     pub has_writer: bool,
     pub keep_alive: bool,
     pub exited: bool,
+}
+
+/// A read-only history entry. Output is paged separately from metadata,
+/// and the numeric id distinguishes repeated provider ids across runtimes.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentRecord {
+    pub id: u64,
+    pub runtime_id: Uuid,
+    pub item: BackgroundWorkItem,
+    pub output_bytes: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
@@ -419,6 +430,15 @@ pub enum Command {
     },
     HydrateSession {
         session_id: Uuid,
+    },
+    ListSubagents {
+        session_id: Uuid,
+        before: Option<u64>,
+    },
+    ReadSubagentOutput {
+        session_id: Uuid,
+        id: u64,
+        offset: u64,
     },
     SearchSessionMessages {
         query: String,
@@ -709,6 +729,15 @@ pub enum ResponseOutcome {
 )]
 pub enum ResponsePayload {
     Ack,
+    SubagentHistory {
+        entries: Vec<SubagentRecord>,
+        next_before: Option<u64>,
+    },
+    SubagentOutput {
+        text: String,
+        next_offset: Option<u64>,
+        total_bytes: u64,
+    },
     TerminalList {
         terminals: Vec<TerminalInfo>,
     },
@@ -720,6 +749,11 @@ pub enum ResponsePayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pending_challenges: Option<Vec<SequencedEvent>>,
+        /// Latest subagent upserts at the attachment watermark. Do not
+        /// advance the transcript cursor past interleaved text or controls.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        subagents: Option<Vec<SequencedEvent>>,
     },
     Started {
         supports_steer: bool,

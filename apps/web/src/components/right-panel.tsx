@@ -1,6 +1,11 @@
 import * as stylex from '@stylexjs/stylex'
 import {
+  firstSubagentPage,
   listTerminals,
+  subagentHistoryQuery,
+  subagentNavigation,
+  supportsSubagentHistory,
+  type LauncherClient,
   supportsTerminalSessions,
   type ReviewDiffSource,
   type TerminalInfo,
@@ -42,7 +47,7 @@ import {
   type TabNavigationKey,
   type TreeNavigationKey,
 } from '@/lib/right-panel-state'
-import type { BackgroundWorkItem } from '@/lib/runtime-context'
+import { canStopBackgroundWork, isLiveBackgroundStatus, type BackgroundWorkItem } from '@launcher/client'
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
 import type { CodeDiffSurfaceHandle, DiffSurfaceFile } from './code-surfaces'
 import { FileTypeIcon, LauncherIcon, type LauncherIconName } from './launcher-icon'
@@ -75,6 +80,7 @@ export type RightPanelTab =
   | { id: string; kind: 'diff'; source: ReviewDiffSource; repository?: string; workspace?: string }
   | { id: string; kind: 'terminal'; title: string; target: TerminalTarget }
   | { id: string; kind: 'background'; itemKey: string }
+  | { id: string; kind: 'subagentHistory'; sessionId: string }
 
 const styles = stylex.create({
   shell: {
@@ -314,6 +320,30 @@ const styles = stylex.create({
     overflowY: 'auto',
     padding: 20,
   },
+  historyRow: {
+    width: '100%',
+    padding: 10,
+    borderRadius: radii.md,
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    gap: 4,
+    cursor: 'pointer',
+    textAlign: 'left',
+    color: colors.text,
+    fontSize: fonts.subhead,
+    backgroundColor: { default: colors.inset, ':hover': colors.overlay },
+    outline: { default: 'none', ':focus-visible': `2px solid ${colors.inputBorderFocus}` },
+  },
+  historyControls: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 6,
+    color: colors.textSecondary,
+    fontSize: fonts.subhead,
+  },
   bgBody: {
     flex: 1,
     minHeight: 0,
@@ -321,11 +351,12 @@ const styles = stylex.create({
     flexDirection: 'column',
     padding: 14,
     gap: 10,
-    overflow: 'hidden',
+    overflowY: 'auto',
+    overflowWrap: 'anywhere',
   },
   bgLog: {
     flex: 1,
-    minHeight: 0,
+    minHeight: 140,
     margin: 0,
     padding: 10,
     borderRadius: radii.md,
@@ -385,6 +416,7 @@ export interface RightPanelProps {
   onPublish: (root: string, pushOnly: boolean) => void
   onOpenFile?: (path: string, currentDirty: boolean) => void
   onStopBackgroundWork: (item: BackgroundWorkItem) => Promise<void>
+  onOpenSubagentHistory?: () => void
   onClosePanel: () => void
 }
 
@@ -404,13 +436,14 @@ export function RightPanel({
   onPublish,
   onOpenFile,
   onStopBackgroundWork,
+  onOpenSubagentHistory,
   onClosePanel,
 }: RightPanelProps) {
   const { t } = useI18n()
   // Opening Git review unmounts the editor. Keep only modified buffers, not
   // hidden editor instances, and never let Pull discard those buffers.
   const [edits, setEdits] = useState<Map<string, FileEdit>>(() => new Map())
-  const { client, config, connectionCount } = useDaemon()
+  const { client, config, connectionCount, phase } = useDaemon()
   const [adding, setAdding] = useState(false)
   const sessions = useQuery({
     queryKey: ['daemon', config?.address, 'terminal-list', cwd, connectionCount],
@@ -480,6 +513,12 @@ export function RightPanel({
           icon: 'terminalSquare',
           onSelect: () => onAddTab('background'),
         },
+        ...(onOpenSubagentHistory ? [{
+          id: 'subagentHistory',
+          label: t('background.history'),
+          icon: 'bot' as const,
+          onSelect: onOpenSubagentHistory,
+        }] : []),
       ],
     },
   ]
@@ -519,23 +558,27 @@ export function RightPanel({
                   ) ?? backgroundWork[0] ?? null
                 : null
             const icon: LauncherIconName =
-              tab.kind === 'files'
-                ? 'file'
-                : tab.kind === 'diff'
-                  ? 'fileDiff'
-                  : tab.kind === 'terminal'
-                    ? 'terminal'
-                    : bgItem?.key.kind === 'subagent'
-                      ? 'sparkle'
-                      : 'terminalSquare'
+              tab.kind === 'subagentHistory'
+                ? 'bot'
+                : tab.kind === 'files'
+                  ? 'file'
+                  : tab.kind === 'diff'
+                    ? 'fileDiff'
+                    : tab.kind === 'terminal'
+                      ? 'terminal'
+                      : bgItem?.key.kind === 'subagent'
+                        ? 'sparkle'
+                        : 'terminalSquare'
             const label =
-              tab.kind === 'files'
-                ? tab.selectedPath?.split('/').at(-1) ?? t('right_panel.files')
-                : tab.kind === 'diff'
-                  ? reviewDiffSourceLabel(tab.source, t)
-                  : tab.kind === 'terminal'
-                    ? tab.title || t('right_panel.terminal')
-                    : bgItem?.title || t('right_panel.background')
+              tab.kind === 'subagentHistory'
+                ? t('background.history')
+                : tab.kind === 'files'
+                  ? tab.selectedPath?.split('/').at(-1) ?? t('right_panel.files')
+                  : tab.kind === 'diff'
+                    ? reviewDiffSourceLabel(tab.source, t)
+                    : tab.kind === 'terminal'
+                      ? tab.title || t('right_panel.terminal')
+                      : bgItem?.title || t('right_panel.background')
             const isDirty =
               tab.kind === 'files' && Boolean(tab.selectedPath && edits.has(tab.selectedPath))
             return (
@@ -636,8 +679,12 @@ export function RightPanel({
               <ChooserCard
                 icon="terminalSquare"
                 title={t('right_panel.background')}
-                desc={`${backgroundWork.length} items`}
-                onClick={() => onAddTab('background')}
+                desc={!backgroundWork.length && onOpenSubagentHistory
+                  ? t('background.history')
+                  : `${backgroundWork.length} items`}
+                onClick={!backgroundWork.length && onOpenSubagentHistory
+                  ? onOpenSubagentHistory
+                  : () => onAddTab('background')}
               />
             </div>
           </div>
@@ -667,8 +714,22 @@ export function RightPanel({
             onTargetChange={(source, repository) => onUpdateTab(activeTab.id, { source, repository, workspace: cwd })}
             onPublish={onPublish}
           />
+        ) : activeTab.kind === 'subagentHistory' && active ? (
+          phase === 'connected' && client && supportsSubagentHistory(client) ? (
+            <SubagentHistory
+              key={JSON.stringify([activeTab.sessionId, config?.address, connectionCount])}
+              client={client}
+              sessionId={activeTab.sessionId}
+              scope={[config?.address ?? '', connectionCount]}
+            />
+          ) : (
+            <div role="status" {...stylex.props(styles.emptyCenter)}>
+              {t(phase === 'connected' ? 'background.history_unsupported' : 'web.daemon_connection_closed')}
+            </div>
+          )
         ) : activeTab.kind === 'background' ? (
           <BackgroundSurface
+            onOpenHistory={onOpenSubagentHistory}
             items={backgroundWork}
             selectedKey={activeTab.itemKey}
             onSelectItem={(itemKey) => onUpdateTab(activeTab.id, { itemKey })}
@@ -1461,11 +1522,13 @@ function DiffSurface({
 }
 
 function BackgroundSurface({
+  onOpenHistory,
   items,
   selectedKey,
   onSelectItem,
   onStop,
 }: {
+  onOpenHistory?: () => void
   items: BackgroundWorkItem[]
   selectedKey: string
   onSelectItem: (key: string) => void
@@ -1477,9 +1540,7 @@ function BackgroundSurface({
     items.find((entry) => `${entry.key.kind}:${entry.key.providerId}` === selectedKey)
     ?? items[0]
     ?? null
-  const isLive = Boolean(
-    item && (item.status === 'starting' || item.status === 'running' || item.status === 'monitoring'),
-  )
+  const isLive = Boolean(item && isLiveBackgroundStatus(item.status))
 
   useEffect(() => {
     if (!isLive) return
@@ -1487,13 +1548,16 @@ function BackgroundSurface({
     return () => window.clearInterval(timer)
   }, [isLive])
 
+  const history = onOpenHistory && (
+    <Button variant="secondary" size="sm" onClick={onOpenHistory}>{t('background.history')}</Button>
+  )
   if (!item) {
-    return <div {...stylex.props(styles.emptyCenter)}>{t('background.no_work')}</div>
+    return <div {...stylex.props(styles.emptyCenter)}>{t('background.no_work')}{history}</div>
   }
 
   const elapsedSec = Math.max(
     0,
-    Math.floor(((item.durationMs ?? nowMs - item.startedAtMs)) / 1_000),
+    Math.floor(((item.durationMs ?? (isLive ? nowMs : item.updatedAtMs) - item.startedAtMs)) / 1_000),
   )
 
   return (
@@ -1529,12 +1593,27 @@ function BackgroundSurface({
             {item.exitCode != null ? ` · exit ${item.exitCode}` : ''}
           </span>
         </div>
-        {isLive && item.canStop ? (
+        {canStopBackgroundWork(item) ? (
           <Button variant="destructive" size="sm" onClick={() => void onStop(item)}>
             {t('background.stop')}
           </Button>
         ) : null}
       </div>
+      {history}
+      <WorkDetails item={item} />
+      {item.outputTruncated ? (
+        <span style={{ fontSize: 11, color: 'var(--color-warning)' }}>{t('diff.truncated')}</span>
+      ) : null}
+      <pre {...stylex.props(styles.bgLog)}>
+        {item.output ? stripAnsi(item.output) : t('background.no_output')}
+      </pre>
+    </div>
+  )
+}
+
+function WorkDetails({ item }: { item: BackgroundWorkItem }) {
+  return (
+    <>
       {(item.role || item.model || item.cwd) ? (
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: 11, opacity: 0.72 }}>
           {item.role ? <span>{item.role}</span> : null}
@@ -1542,7 +1621,7 @@ function BackgroundSurface({
           {item.cwd ? <span style={{ fontFamily: 'var(--launcher-mono)' }}>{item.cwd}</span> : null}
         </div>
       ) : null}
-      {item.detail ? (
+      {item.detail && item.detail !== item.output ? (
         <div style={{ fontSize: 12, opacity: 0.85 }}>{item.detail}</div>
       ) : null}
       {item.command ? (
@@ -1550,12 +1629,84 @@ function BackgroundSurface({
           {item.command}
         </code>
       ) : null}
-      {item.outputTruncated ? (
-        <span style={{ fontSize: 11, color: 'var(--color-warning)' }}>{t('diff.truncated')}</span>
+    </>
+  )
+}
+
+function SubagentHistory({ client, scope, sessionId }: {
+  client: LauncherClient
+  scope: [string, number]
+  sessionId: string
+}) {
+  const { t, locale } = useI18n()
+  const [page, setPage] = useState(firstSubagentPage)
+  const query = useQuery(subagentHistoryQuery(client, scope, sessionId, page))
+  const data = query.data
+  const nav = subagentNavigation(page, data)
+  const item = page.record?.item
+  const date = (ms: number) => new Date(ms).toLocaleString(locale)
+  return (
+    <div key={page.record?.id ?? 'list'} {...stylex.props(styles.bgBody)}>
+      <div {...stylex.props(styles.historyControls)}>
+        {item ? (
+          <Button variant="ghost" size="sm" onClick={() => setPage(nav.list)}>
+            <LauncherIcon name="arrowLeft" size="xs" />
+            {t('background.back_to_history')}
+          </Button>
+        ) : <strong>{t('background.history')}</strong>}
+        <IconButton
+          icon="rotateCw" size="sm" aria-label={t('common.refresh')}
+          disabled={query.isFetching} onClick={() => void query.refetch()}
+        />
+      </div>
+      {item ? (
+        <>
+          <strong>{item.title}</strong>
+          <span {...stylex.props(styles.historyControls)}>
+            #{page.record?.id} · {t(backgroundStatusKey(item.status))} · {date(item.startedAtMs)}
+          </span>
+          <WorkDetails item={item} />
+          {item.outputTruncated ? <span>{t('background.output_truncated')}</span> : null}
+        </>
       ) : null}
-      <pre {...stylex.props(styles.bgLog)}>
-        {item.output ? stripAnsi(item.output) : t('background.no_output')}
-      </pre>
+      {nav.previous || nav.next ? (
+        <div {...stylex.props(styles.historyControls)}>
+          <Button size="sm" disabled={!nav.previous} onClick={() => nav.previous && setPage(nav.previous)}>
+            {t(item ? 'background.previous_page' : 'background.later')}
+          </Button>
+          <span role="status">{t('background.page', { number: nav.number })}</span>
+          <Button size="sm" disabled={!nav.next} onClick={() => nav.next && setPage(nav.next)}>
+            {t(item ? 'background.next_page' : 'background.earlier')}
+          </Button>
+        </div>
+      ) : null}
+      {query.isError ? (
+        <div role="alert" {...stylex.props(styles.historyControls)}>
+          {query.error.message}
+          <Button size="sm" onClick={() => void query.refetch()}>{t('common.retry')}</Button>
+        </div>
+      ) : null}
+      {query.isPending ? <div role="status">{t('common.loading')}</div> : null}
+      {data?.type === 'subagentHistory' ? (
+        data.entries.length ? data.entries.map((record) => (
+          <button
+            type="button"
+            key={record.id}
+            {...stylex.props(styles.historyRow)}
+            onClick={() => setPage({ ...nav.list, record })}
+          >
+            <strong>{record.item.title}</strong>
+            <span {...stylex.props(styles.historyControls)}>
+              #{record.id} · {[t(backgroundStatusKey(record.item.status)), record.item.role, record.item.model, date(record.item.startedAtMs)]
+                .filter(Boolean).join(' · ')}
+            </span>
+          </button>
+        )) : <div {...stylex.props(styles.emptyCenter)}>{t('background.no_history')}</div>
+      ) : data?.type === 'subagentOutput' ? (
+        <pre key={nav.number} role="region" aria-label={t('background.output')} tabIndex={0} {...stylex.props(styles.bgLog)}>
+          {data.totalBytes ? stripAnsi(data.text) : t('background.no_output')}
+        </pre>
+      ) : null}
     </div>
   )
 }

@@ -31,11 +31,15 @@ use crossbeam_channel::{Sender, unbounded};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use super::activity;
+use super::subagent::field;
+use super::{activity, subagent};
 use crate::driver::{
     DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionOptions,
 };
-use crate::model::{ActivityKind, DriverEvent, ProviderResumeCursor, RuntimeMode};
+use crate::model::{
+    ActivityKind, BackgroundWorkItem, BackgroundWorkStatus, DriverEvent, ProviderResumeCursor,
+    RuntimeMode,
+};
 
 enum CommandMessage {
     Prompt(String),
@@ -400,7 +404,82 @@ fn write_line(writer: &mut impl Write, value: &Value) -> std::io::Result<()> {
 #[derive(Default)]
 struct AmpStreamState {
     tools: HashMap<String, (ActivityKind, String)>,
+    children: HashMap<String, AmpChild>,
     thread_id: Option<String>,
+}
+
+struct AmpChild {
+    item: BackgroundWorkItem,
+    last_text: Option<u64>,
+}
+
+impl AmpStreamState {
+    fn task(&mut self, id: &str, input: &Value, events: &impl DriverEventSink) {
+        let mut child = subagent::new(
+            id,
+            field(input, "description").or_else(|| field(input, "prompt")),
+            Some(id),
+            BackgroundWorkStatus::Running,
+        );
+        child.command = field(input, "prompt").map(str::to_owned);
+        child.parent_id.clone_from(&self.thread_id);
+        subagent::publish(events, child.clone());
+        self.children.insert(
+            id.to_owned(),
+            AmpChild {
+                item: child,
+                last_text: None,
+            },
+        );
+    }
+
+    fn child_message(&mut self, id: &str, frame: &Value, events: &impl DriverEventSink) {
+        if !self.children.contains_key(id) {
+            self.task(id, &Value::Null, events);
+        }
+        let Some(child) = self.children.get_mut(id) else {
+            return;
+        };
+        for block in frame
+            .pointer("/message/content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            match field(block, "type") {
+                Some("text") if frame["type"] == "assistant" => {
+                    if let Some(text) = field(block, "text") {
+                        child.last_text = Some(subagent::text_fingerprint(text));
+                        subagent::append(events, id, text);
+                    }
+                }
+                Some("tool_use") => {
+                    if let Some(name) = field(block, "name") {
+                        subagent::append(events, id, &format!("\n{name}\n"));
+                    }
+                }
+                Some("tool_result") => {
+                    subagent::append_result(events, id, &block["content"]);
+                }
+                _ => {}
+            }
+        }
+        // The parent tool_result is authoritative. A child's end_turn must
+        // never close the parent's turn or consume the parent's tool IDs.
+        if frame.get("is_error").and_then(Value::as_bool) == Some(true) {
+            child.item.status = BackgroundWorkStatus::Failed;
+            child.item.detail = field(frame, "error").map(str::to_owned);
+        } else if frame
+            .pointer("/message/stop_reason")
+            .and_then(Value::as_str)
+            == Some("end_turn")
+        {
+            child.item.status = BackgroundWorkStatus::Completed;
+        } else {
+            return;
+        }
+        subagent::publish(events, child.item.clone());
+    }
 }
 
 fn handle_message(
@@ -409,6 +488,10 @@ fn handle_message(
     turn_active: &Mutex<bool>,
     state: &mut AmpStreamState,
 ) -> bool {
+    if let Some(parent) = field(value, "parent_tool_use_id") {
+        state.child_message(parent, value, events);
+        return false;
+    }
     let mut turn_finished = false;
     match value.get("type").and_then(Value::as_str) {
         Some("system") if value.get("subtype").and_then(Value::as_str) == Some("init") => {
@@ -425,8 +508,7 @@ fn handle_message(
         Some("assistant") => {
             // Amp shares the Claude wire format; only the main thread's usage
             // describes this session's context.
-            if value.get("parent_tool_use_id").is_none_or(Value::is_null)
-                && let Some(usage) = value.pointer("/message/usage")
+            if let Some(usage) = value.pointer("/message/usage")
                 && let Some(tokens) = super::support::claude_context_tokens(usage)
             {
                 let _ = events.send(DriverEvent::UsageUpdated {
@@ -463,6 +545,11 @@ fn handle_message(
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| tr!("activity.tool"));
                             let kind = super::support::classify_tool(&wire_title);
+                            if wire_title == "Task"
+                                && let Some(id) = id.as_deref()
+                            {
+                                state.task(id, &block["input"], events);
+                            }
                             let title =
                                 activity::input_title(block.get("input")).unwrap_or(wire_title);
                             if let Some(id) = &id {
@@ -498,6 +585,7 @@ fn handle_message(
                     summary: None,
                 });
                 turn_finished = true;
+                state.children.clear();
             }
         }
         Some("user") => {
@@ -517,7 +605,7 @@ fn handle_message(
                     .and_then(|id| state.tools.remove(id))
                     .unwrap_or((ActivityKind::Tool, "Tool".to_owned()));
                 let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
-                let _ = events.send(DriverEvent::RichActivity(activity::tool_activity(
+                let item = activity::tool_activity(
                     id,
                     kind,
                     title,
@@ -526,7 +614,26 @@ fn handle_message(
                     block.get("content"),
                     failed,
                     true,
-                )));
+                );
+                if let Some(id) = item.source_id.as_ref()
+                    && let Some(mut child) = state.children.remove(id)
+                {
+                    child.item.status = if failed {
+                        BackgroundWorkStatus::Failed
+                    } else {
+                        BackgroundWorkStatus::Completed
+                    };
+                    // A Task result is the final report, not a replacement
+                    // for earlier child messages or tool output. The activity
+                    // card may also have shortened it for display.
+                    for text in subagent::public_text(&block["content"]) {
+                        if child.last_text != Some(subagent::text_fingerprint(text)) {
+                            subagent::append(events, id, text);
+                        }
+                    }
+                    subagent::publish(events, child.item);
+                }
+                let _ = events.send(DriverEvent::RichActivity(item));
             }
         }
         Some("result") if value.get("is_error").and_then(Value::as_bool) == Some(true) => {
@@ -549,6 +656,40 @@ fn handle_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amp_child_end_turn_and_tool_output_never_settle_the_parent() {
+        use crate::model::BackgroundWorkEvent;
+        let (events, received) = unbounded();
+        let mut state = AmpStreamState::default();
+        let active = Mutex::new(true);
+        for frame in [
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"task","name":"Task","input":{"description":"test","prompt":"run tests"}}],"stop_reason":"tool_use"}}),
+            json!({"type":"assistant","parent_tool_use_id":"task","message":{"content":[{"type":"text","text":"child"}],"stop_reason":"end_turn"}}),
+            json!({"type":"user","parent_tool_use_id":"task","message":{"content":[{"type":"tool_result","tool_use_id":"task","content":"nested"}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"task","content":"result"}]}}),
+        ] {
+            assert!(!handle_message(&frame, &events, &active, &mut state));
+            assert!(*active.lock());
+        }
+        assert!(handle_message(
+            &json!({"type":"assistant","message":{"content":[{"type":"text","text":"parent"}],"stop_reason":"end_turn"}}),
+            &events,
+            &active,
+            &mut state
+        ));
+        let trace: Vec<_> = received.try_iter().collect();
+        assert!(matches!(trace.as_slice(),[
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(child)),DriverEvent::RichActivity(_),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta{key,delta}),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(_)),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta{delta:nested,..}),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta{delta:newline,..}),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta{delta:report,..}),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(end)),DriverEvent::RichActivity(_),
+            DriverEvent::TextDelta(parent),DriverEvent::TurnFinished{success:true,..},
+        ] if child.command.as_deref()==Some("run tests") && key.provider_id=="task" && delta=="child" && nested=="nested" && newline=="\n" && report=="result" && end.output.is_none() && parent=="parent"));
+    }
 
     /// Drives the real CLI through the actual driver, including a second turn
     /// on the same process. Ignored by default: needs the CLI installed,

@@ -1327,3 +1327,207 @@ fn equal_cursor_legacy_echo_cannot_reverse_committed_metadata_or_bump_revision()
         );
     });
 }
+
+#[test]
+fn child_roster_survives_eviction_restart_and_reused_provider_ids() -> io::Result<()> {
+    use super::subagents::ChildChange;
+    use crate::model::{BackgroundWorkItem, BackgroundWorkKind, BackgroundWorkStatus as Status};
+    let tmp = Scratch::new();
+    let store = tmp.store();
+    let mut state = tmp.state();
+    let sid = state.sessions[0].id;
+    let rid = Uuid::new_v4();
+    let generation = Uuid::new_v4();
+    store.save(&mut state)?;
+    let worker = |n: usize| {
+        let mut item = BackgroundWorkItem::new(
+            BackgroundWorkKind::Subagent,
+            n.to_string(),
+            "same title",
+            Status::Running,
+        );
+        item.control_id = Some("live-control".into());
+        item.can_stop = true;
+        item.command = Some(format!("read file {n}"));
+        item.role = Some("reviewer".into());
+        item.model = Some("worker".into());
+        item.output = Some(format!("original {n}"));
+        item
+    };
+    let mut changes = Vec::new();
+    for n in 0..64 {
+        let mut item = worker(n);
+        if n > 0 {
+            item.status = Status::Completed;
+        }
+        changes.push(ChildChange::Upsert(Box::new(item)));
+    }
+    store.write_subagents(sid, rid, generation, changes)?;
+    // An already evicted child can get a late status-only update.
+    let late = BackgroundWorkItem::new(BackgroundWorkKind::Subagent, "1", "", Status::Failed);
+    store.write_subagents(
+        sid,
+        rid,
+        generation,
+        vec![ChildChange::Upsert(Box::new(late))],
+    )?;
+    let mut replacement = worker(0);
+    replacement.output = Some("new incarnation".into());
+    let next_generation = Uuid::new_v4();
+    store.write_subagents(
+        sid,
+        rid,
+        next_generation,
+        vec![ChildChange::Upsert(Box::new(replacement))],
+    )?;
+    let ResponsePayload::SubagentHistory { entries, .. } =
+        store.list_subagents(sid, None, Some(next_generation))?
+    else {
+        unreachable!()
+    };
+    assert_eq!(entries[0].item.status, Status::Running);
+    assert!(!entries[0].item.can_stop && entries[0].item.control_id.is_none());
+    drop(store);
+    let store = tmp.store();
+    let mut state = store.load()?;
+    let mut before = None;
+    let mut all = Vec::new();
+    loop {
+        let ResponsePayload::SubagentHistory {
+            entries,
+            next_before,
+        } = store.list_subagents(sid, before, None)?
+        else {
+            unreachable!()
+        };
+        assert!(entries.len() <= 24 && !entries.is_empty());
+        all.extend(entries);
+        let Some(next) = next_before else { break };
+        assert!(before.is_none_or(|old| next < old));
+        before = Some(next);
+    }
+    assert_eq!(all.len(), 65);
+    assert!(all.windows(2).all(|pair| pair[0].id > pair[1].id));
+    assert!(
+        all.iter()
+            .all(|r| r.item.output.is_none() && !r.item.can_stop && r.item.control_id.is_none())
+    );
+    assert_eq!(all[1].item.status, Status::Completed);
+    let late = &all[63].item;
+    assert_eq!(late.status, Status::Failed);
+    assert_eq!(late.command.as_deref(), Some("read file 1"));
+    assert_eq!(late.role.as_deref(), Some("reviewer"));
+    assert_eq!(late.title, "same title");
+    for (record, expected) in [(&all[0], "new incarnation"), (&all[64], "original 0")] {
+        assert_eq!(record.item.status, Status::Lost);
+        assert_eq!(record.item.command.as_deref(), Some("read file 0"));
+        assert_eq!(record.item.role.as_deref(), Some("reviewer"));
+        assert_eq!(record.item.model.as_deref(), Some("worker"));
+        assert!(
+            matches!(store.read_subagent_output(sid,record.id,0)?,ResponsePayload::SubagentOutput{text,..} if text==expected)
+        );
+        assert!(
+            store
+                .read_subagent_output(Uuid::new_v4(), record.id, 0)
+                .is_err()
+        );
+    }
+    let projects = state.projects.clone();
+    store.update_sessions(&mut state, projects, vec![], Some(sid))?;
+    assert!(store.read_subagent_output(sid, all[0].id, 0).is_err());
+    let db = Connection::open(store.path()).unwrap();
+    for table in ["subagent_history", "subagent_output"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn child_log_pages_seek_utf8_and_replace_snapshots_atomically() -> io::Result<()> {
+    use super::subagents::ChildChange;
+    use crate::model::{BackgroundWorkItem, BackgroundWorkKind, BackgroundWorkStatus};
+    let tmp = Scratch::new();
+    let store = tmp.store();
+    let mut state = tmp.state();
+    let sid = state.sessions[0].id;
+    store.save(&mut state)?;
+    let rid = Uuid::new_v4();
+    let generation = Uuid::new_v4();
+    let save = |changes| store.write_subagents(sid, rid, generation, changes);
+    let mut child = BackgroundWorkItem::new(
+        BackgroundWorkKind::Subagent,
+        "a",
+        "Worker",
+        BackgroundWorkStatus::Running,
+    );
+    child.output = Some("discard this provisional result".into());
+    save(vec![ChildChange::Upsert(Box::new(child.clone()))])?;
+    let prefix = "x".repeat(32767);
+    let long = "子任务🎯".repeat(60_000);
+    child.output = Some(prefix.clone());
+    let mut complete = child.clone();
+    complete.output = None;
+    complete.status = BackgroundWorkStatus::Completed;
+    let append = |text: String| ChildChange::Append {
+        provider_id: "a".to_owned(),
+        text,
+    };
+    save(vec![
+        ChildChange::Upsert(Box::new(child.clone())),
+        append(long.clone()),
+        ChildChange::Upsert(Box::new(complete)),
+        append("结尾".into()),
+    ])?;
+    let ResponsePayload::SubagentHistory { entries, .. } = store.list_subagents(sid, None, None)?
+    else {
+        unreachable!()
+    };
+    assert_eq!(entries.len(), 1);
+    let id = entries[0].id;
+    let expected = format!("{prefix}{long}结尾");
+    assert_eq!(entries[0].output_bytes, expected.len() as u64);
+    let db = Connection::open(store.path()).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_child BEFORE INSERT ON subagent_output BEGIN SELECT RAISE(ABORT,'disk full'); END").unwrap();
+    assert!(save(vec![ChildChange::Upsert(Box::new(child))]).is_err());
+    let mut restored = String::new();
+    loop {
+        let ResponsePayload::SubagentOutput {
+            text,
+            next_offset,
+            total_bytes,
+        } = store.read_subagent_output(sid, id, restored.len() as u64)?
+        else {
+            unreachable!()
+        };
+        assert!(text.len() <= 32 * 1024 && !text.is_empty());
+        assert_eq!(total_bytes, expected.len() as u64);
+        restored.push_str(&text);
+        let Some(next) = next_offset else { break };
+        assert_eq!(next, restored.len() as u64);
+    }
+    assert_eq!(restored, expected);
+    assert!(store.read_subagent_output(sid, id, 32768).is_err());
+    assert!(
+        store
+            .read_subagent_output(sid, id, expected.len() as u64 + 1)
+            .is_err()
+    );
+    assert!(
+        matches!(store.read_subagent_output(sid,id,expected.len() as u64)?,ResponsePayload::SubagentOutput{text,next_offset:None,..} if text.is_empty())
+    );
+    db.execute(
+        "DELETE FROM subagent_output WHERE record_id=?1 AND start_byte=32767",
+        [id],
+    )
+    .unwrap();
+    assert_eq!(
+        store.read_subagent_output(sid, id, 0).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    Ok(())
+}

@@ -579,7 +579,12 @@ impl DaemonClient {
                         exited = true;
                         return true;
                     }
-                    e.epoch != cursor.epoch || e.sequence > cursor.sequence
+                    // HydrateSession only projects the transcript. Background
+                    // frames have their own AttachSession watermark and can
+                    // still be pending during a same-connection resync.
+                    e.event.kind == "backgroundWork"
+                        || e.epoch != cursor.epoch
+                        || e.sequence > cursor.sequence
                 });
             }
             if let Some(tx) = sessions.get(key) {
@@ -1891,7 +1896,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_keeps_the_exit_that_detaches_the_provider() {
+    fn snapshot_keeps_background_frames_and_the_exit_that_detaches_the_provider() {
         let client = DaemonClient::offline();
         let session = Uuid::new_v4();
         let runtime = Uuid::new_v4();
@@ -1904,7 +1909,7 @@ mod tests {
             .insert((session, runtime), sender);
         client.restore_resync_sessions(HashSet::from([session]));
         client.take_resync_sessions();
-        let frames = ["textDelta", "processExited"]
+        let frames = ["backgroundWork", "textDelta", "processExited"]
             .into_iter()
             .enumerate()
             .map(|(i, kind)| SequencedEvent {
@@ -1925,9 +1930,10 @@ mod tests {
             Some(launcher_protocol::model::RuntimeEventCursor {
                 runtime_id: runtime,
                 epoch,
-                sequence: 2,
+                sequence: 3,
             }),
         );
+        assert_eq!(received.try_recv().unwrap().event.kind, "backgroundWork");
         assert_eq!(received.try_recv().unwrap().event.kind, "processExited");
         assert!(received.is_empty());
         assert!(client.last_sequences().is_empty());

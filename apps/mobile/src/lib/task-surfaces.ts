@@ -8,8 +8,13 @@ const SURFACE_MENU_COMMANDS = [
 ] as const;
 const LOCAL_SURFACE_MENU_COMMANDS = SURFACE_MENU_COMMANDS.filter((item) => item.id !== "review");
 
-export function taskSurfaceCommands(snapshot: BranchSnapshot | null | undefined) {
-  return snapshot ? SURFACE_MENU_COMMANDS : LOCAL_SURFACE_MENU_COMMANDS;
+const AGENTS_COMMAND = { id: "subagents", title: "Subagents", symbol: "person.2" } as const;
+
+export function taskSurfaceCommands(
+  snapshot: BranchSnapshot | null | undefined, hasSubagents = false, hasHistory = false,
+) {
+  const tools = snapshot ? SURFACE_MENU_COMMANDS : LOCAL_SURFACE_MENU_COMMANDS;
+  return hasSubagents || hasHistory ? [AGENTS_COMMAND, ...tools] : tools;
 }
 
 export interface ReviewPatchFile {

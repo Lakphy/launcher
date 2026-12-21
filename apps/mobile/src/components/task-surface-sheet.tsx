@@ -9,6 +9,14 @@ import {
 import { MenuView, type MenuAction } from "@expo/ui/community/menu";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import {
+  canStopBackgroundWork,
+  firstSubagentPage,
+  subagentHistoryQuery,
+  subagentNavigation,
+  supportsSubagentHistory,
+  type BackgroundWorkItem,
+  type LauncherClient,
+  isLiveBackgroundStatus,
   listTerminals,
   TerminalSession,
   type AgentSession,
@@ -22,7 +30,6 @@ import {
 import type { TerminalViewProps, TerminalViewRef } from "expo-libghostty";
 import * as Crypto from "expo-crypto";
 import {
-  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -56,6 +63,7 @@ import {
 } from "@/lib/daemon-api";
 import { useDaemon } from "@/lib/daemon-context";
 import { sessionCwd } from "@/lib/mobile-runtime";
+import { useRuntime } from "@/lib/runtime-context";
 import {
   parseNumstat,
   reviewDiffSourceLabel,
@@ -63,7 +71,7 @@ import {
   type ReviewPatchFile,
 } from "@/lib/task-surfaces";
 
-export type TaskSurface = "terminal" | "files" | "review" | "quota";
+export type TaskSurface = "terminal" | "files" | "review" | "quota" | "subagents";
 
 type ReviewPatchSection = ReviewPatchFile & { data: ReviewPatchFile[] };
 
@@ -84,6 +92,11 @@ const SURFACE_DETAILS: Record<
     icon: Parameters<typeof AppSymbol>[0]["name"];
   }
 > = {
+  subagents: {
+    title: "Subagents",
+    subtitle: "Delegated work",
+    icon: { ios: "person.2", android: "group", web: "group" },
+  },
   terminal: {
     title: "Terminal",
     subtitle: "Shell in this task’s workspace",
@@ -149,7 +162,7 @@ export function TaskSurfaceSheet({
       onDismiss={onDismiss}
     >
       <BottomSheetView style={styles.sheet}>
-        {surface && (surface !== "terminal" || visible) ? (
+        {surface && (visible || (surface !== "terminal" && surface !== "subagents")) ? (
           <SurfaceBody project={project} session={session} surface={surface} />
         ) : null}
       </BottomSheetView>
@@ -167,6 +180,9 @@ function SurfaceBody({
   project: Project | undefined;
 }) {
   const root = project ? sessionCwd(session, project) : null;
+  if (surface === "subagents") {
+    return <SubagentSurface key={session.id} sessionId={session.id} />;
+  }
   if (surface === "terminal") {
     return <TerminalSurface root={root} />;
   }
@@ -221,6 +237,187 @@ function SurfaceHeader({
         </Text>
       </View>
       {action}
+    </View>
+  );
+}
+
+function SubagentSurface({ sessionId }: { sessionId: string }) {
+  const theme = useTheme();
+  const insets = useSafeAreaInsets();
+  const { phase, client, connections, activeProfile } = useDaemon();
+  const { subagents, stopSubagent } = useRuntime();
+  const agents = subagents[sessionId] ?? [];
+  const [history, setHistory] = useState(agents.length === 0);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selected = agents.find((agent) => agent.key.providerId === selectedId);
+  const live = agents.filter((agent) => isLiveBackgroundStatus(agent.status)).length;
+  const paddingBottom = Math.max(insets.bottom, 18) + 12;
+  const hasHistory = supportsSubagentHistory(client);
+  if ((history && hasHistory) || !agents.length) {
+    if (!client || phase !== "connected" || !hasHistory) {
+      return (
+        <PanelMessage
+          title="Subagent history"
+          detail={phase === "connected" ? "Update the daemon to view history." : "Reconnect to view history."}
+        />
+      );
+    }
+    return (
+      <SubagentHistory
+        key={JSON.stringify([sessionId, activeProfile?.id, connections])}
+        sessionId={sessionId}
+        client={client}
+        scope={[activeProfile?.id ?? "", connections]}
+        onOpenRecent={agents.length ? () => setHistory(false) : undefined}
+      />
+    );
+  }
+  return (
+    <View style={styles.fill}>
+      <SurfaceHeader
+        surface="subagents"
+        subtitle={selected ? selected.title : `${live} active · ${agents.length} total`}
+        action={selected && phase === "connected" && canStopBackgroundWork(selected) ? (
+          <HeaderTextButton label="Stop" onPress={() => {
+            void stopSubagent(sessionId, selected).catch((error) => Alert.alert("Couldn’t stop subagent", errorMessage(error)));
+          }} />
+        ) : hasHistory && !selected ? (
+          <HeaderTextButton label="History" onPress={() => setHistory(true)} />
+        ) : null}
+      />
+      {selected ? (
+        <>
+          <View style={styles.historyControls}>
+            <HeaderTextButton label="‹ All subagents" onPress={() => setSelectedId(null)} />
+            {hasHistory ? <HeaderTextButton label="History" onPress={() => setHistory(true)} /> : null}
+          </View>
+          <BottomSheetScrollView contentContainerStyle={[styles.fileContent, { paddingBottom, gap: 10 }]}>
+            <SubagentDetails item={selected} output={selected.output} />
+          </BottomSheetScrollView>
+        </>
+      ) : (
+        <BottomSheetFlatList
+          data={agents}
+          keyExtractor={(item) => item.key.providerId}
+          contentContainerStyle={{ paddingBottom }}
+          renderItem={({ item }) => (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setSelectedId(item.key.providerId)}
+              style={({ pressed }) => [styles.header, {
+                backgroundColor: pressed ? theme.overlay : theme.surface,
+                borderBottomColor: theme.border,
+              }]}
+            >
+              <View style={styles.headerCopy}>
+                <Text numberOfLines={2} style={[styles.headerTitle, { color: theme.text }]}>{item.title}</Text>
+                {item.role || item.model ? (
+                  <Text numberOfLines={1} style={[styles.headerSubtitle, { color: theme.textSecondary }]}>
+                    {[item.role, item.model].filter(Boolean).join(" · ")}
+                  </Text>
+                ) : null}
+              </View>
+              <Text style={{ color: theme.textSecondary }}>{item.status}</Text>
+            </Pressable>
+          )}
+        />
+      )}
+    </View>
+  );
+}
+
+function SubagentDetails({ item, output }: { item: BackgroundWorkItem; output: string | null }) {
+  const theme = useTheme();
+  return (
+    <>
+      <Text selectable style={[styles.headerTitle, { color: theme.text }]}>{item.title}</Text>
+      <Text style={{ color: theme.textSecondary }}>
+        {[item.status, item.role, item.model, new Date(item.startedAtMs).toLocaleString()].filter(Boolean).join(" · ")}
+      </Text>
+      {item.cwd ? <Text selectable style={{ color: theme.textSecondary }}>{item.cwd}</Text> : null}
+      {item.command ? <Text selectable style={{ color: theme.textSecondary }}>{item.command}</Text> : null}
+      {item.detail && item.detail !== output ? (
+        <Text selectable style={{ color: theme.textSecondary }}>{item.detail}</Text>
+      ) : null}
+      {item.outputTruncated ? (
+        <Text style={{ color: theme.textSecondary }}>Earlier output was truncated</Text>
+      ) : null}
+      {output ? <Text selectable style={[styles.fileText, { color: theme.text }]}>{output}</Text> : null}
+    </>
+  );
+}
+
+function SubagentHistory({ client, sessionId, scope, onOpenRecent }: {
+  client: LauncherClient;
+  sessionId: string;
+  scope: [string, number];
+  onOpenRecent?: () => void;
+}) {
+  const theme = useTheme();
+  const insets = useSafeAreaInsets();
+  const paddingBottom = Math.max(insets.bottom, 18) + 12;
+  const [page, setPage] = useState(firstSubagentPage);
+  const query = useQuery(subagentHistoryQuery(client, scope, sessionId, page));
+  const data = query.data;
+  const { number, previous, next, list } = subagentNavigation(page, data);
+  const item = page.record?.item;
+  return (
+    <View style={styles.fill}>
+      <SurfaceHeader
+        surface="subagents"
+        subtitle={page.record ? `#${page.record.id} · ${page.record.item.title}` : "History"}
+        action={!query.isFetching ? (
+          <HeaderTextButton label={query.isError ? "Retry" : "Refresh"} onPress={() => void query.refetch()} />
+        ) : null}
+      />
+      {item || onOpenRecent ? (
+        <View style={styles.historyControls}>
+          {item ? <HeaderTextButton label="‹ History" onPress={() => setPage(list)} /> : null}
+          {onOpenRecent ? <HeaderTextButton label="Recent" onPress={onOpenRecent} /> : null}
+        </View>
+      ) : null}
+      {previous || next ? (
+        <View style={styles.historyControls}>
+          {previous ? (
+            <HeaderTextButton label={item ? "‹ Previous page" : "‹ Newer"} onPress={() => setPage(previous)} />
+          ) : null}
+          <Text style={{ color: theme.textSecondary }}>Page {number}</Text>
+          {next ? <HeaderTextButton label={item ? "Next page ›" : "Older ›"} onPress={() => setPage(next)} /> : null}
+        </View>
+      ) : null}
+      {query.isError ? <PanelMessage title="Couldn’t load history" detail={errorMessage(query.error)} />
+        : query.isPending ? <LoadingMessage />
+        : item && data?.type === "subagentOutput" ? (
+          <BottomSheetScrollView key={number} contentContainerStyle={[styles.fileContent, { paddingBottom, gap: 10 }]}>
+            <SubagentDetails item={item} output={data.text} />
+            {!data.totalBytes ? <Text style={{ color: theme.textSecondary }}>No output yet</Text> : null}
+          </BottomSheetScrollView>
+        ) : data?.type === "subagentHistory" && data.entries.length ? (
+          <BottomSheetFlatList
+            key={number}
+            data={data.entries}
+            keyExtractor={(record) => String(record.id)}
+            contentContainerStyle={{ paddingBottom }}
+            renderItem={({ item: record }) => (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setPage({ ...list, record })}
+                style={({ pressed }) => [styles.header, {
+                  backgroundColor: pressed ? theme.overlay : theme.surface,
+                  borderBottomColor: theme.border,
+                }]}
+              >
+                <View style={styles.headerCopy}>
+                  <Text numberOfLines={2} style={[styles.headerTitle, { color: theme.text }]}>{record.item.title}</Text>
+                  <Text numberOfLines={2} style={[styles.headerSubtitle, { color: theme.textSecondary }]}>
+                    #{record.id} · {[record.item.role, record.item.model, new Date(record.item.startedAtMs).toLocaleString()].filter(Boolean).join(" · ")}
+                  </Text>
+                </View>
+                <Text style={{ color: theme.textSecondary }}>{record.item.status}</Text>
+              </Pressable>
+            )}
+          />
+        ) : <PanelMessage title="No subagent history" detail="Saved subagent tasks will appear here." />}
     </View>
   );
 }
@@ -860,6 +1057,14 @@ const styles = StyleSheet.create({
     width: 30,
   },
   headerCopy: { flex: 1, minWidth: 0 },
+  historyControls: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingHorizontal: 10,
+    gap: 8,
+  },
   headerTitle: { fontSize: 15, fontWeight: "600" },
   headerSubtitle: { fontSize: 11.5, marginTop: 1 },
   textButton: { justifyContent: "center", minHeight: 36, paddingHorizontal: 4 },

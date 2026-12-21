@@ -1820,6 +1820,9 @@ pub enum DriverEvent {
     /// sequence has been incorporated into the local session projection.
     /// Providers never emit this and the daemon never serializes it.
     RuntimeEventCursorAdvanced(RuntimeEventCursor),
+    /// Client-only attachment snapshot. Replaces child controls without
+    /// disturbing background processes or advancing the transcript cursor.
+    RestoreSubagents(Vec<BackgroundWorkItem>),
     Connected {
         provider_cursor: Option<ProviderResumeCursor>,
     },
@@ -2041,6 +2044,10 @@ pub enum BackgroundWorkEvent {
     StopRequested(BackgroundWorkKey),
     StopFailed {
         key: BackgroundWorkKey,
+        /// A provider key can be reused across turns. Older daemons sent
+        /// only the key, so clients still accept an unscoped failure.
+        #[serde(default, rename = "controlId", skip_serializing_if = "Option::is_none")]
+        control_id: Option<String>,
         message: String,
     },
 }
@@ -3499,6 +3506,23 @@ mod tests {
 
         assert_eq!(mode, RuntimeMode::Ask);
         assert_eq!(serde_json::to_string(&mode).unwrap(), r#""ask""#);
+    }
+
+    #[test]
+    fn stop_failure_identifies_the_control_and_accepts_legacy_daemons() {
+        let mut wire = serde_json::to_value(BackgroundWorkEvent::StopFailed {
+            key: BackgroundWorkKey::new(BackgroundWorkKind::Subagent, "worker"),
+            control_id: Some("turn-1".into()),
+            message: "denied".into(),
+        })
+        .unwrap();
+        assert_eq!(wire["type"], "stopFailed");
+        assert_eq!(wire["controlId"], "turn-1");
+        wire.as_object_mut().unwrap().remove("controlId");
+        assert!(matches!(
+            serde_json::from_value::<BackgroundWorkEvent>(wire).unwrap(),
+            BackgroundWorkEvent::StopFailed { control_id: None, .. }
+        ));
     }
 
     #[test]

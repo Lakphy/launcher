@@ -353,7 +353,10 @@ impl StateStore {
             .ok_or_else(|| io::Error::other("task database unavailable"))?)
     }
 
-    fn with_db<T>(&self, read: impl FnOnce(&Connection) -> io::Result<T>) -> io::Result<T> {
+    pub(super) fn with_db<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> io::Result<T>,
+    ) -> io::Result<T> {
         self.with_storage(|storage| read(&storage.connection))
     }
 

@@ -54,7 +54,7 @@ use crate::driver::{
 };
 use crate::http_wire::Endpoint;
 use crate::model::{
-    ActivityKind, BackgroundWorkEvent, BackgroundWorkItem, BackgroundWorkKind,
+    ActivityKind, BackgroundWorkEvent, BackgroundWorkItem, BackgroundWorkKey, BackgroundWorkKind,
     BackgroundWorkStatus, DriverEvent, PermissionOption, ProviderResumeCursor, ReportedCommand,
     RuntimeMode, UserInputAnswer, UserInputOption, UserInputQuestion,
 };
@@ -126,6 +126,7 @@ enum DriverCommand {
     Prompt(String),
     Steer(String),
     Cancel,
+    StopChild(BackgroundWorkKey, String),
     Respond {
         request_id: String,
         option_id: String,
@@ -230,8 +231,69 @@ struct PendingInput {
     steer: bool,
 }
 
+struct ChildSession {
+    item: BackgroundWorkItem,
+    permissions: OpenCodePermissionState,
+    // The end snapshot may supply a suffix the live stream missed.
+    streamed: HashMap<(String, u64), super::subagent::StreamedText>,
+}
+
+impl ChildSession {
+    fn new(id: &str, parent: &str) -> Self {
+        let mut item = super::subagent::new(id, None, None, BackgroundWorkStatus::Starting);
+        item.parent_id = Some(parent.to_owned());
+        item.background = true;
+        item.control_id = Some(id.to_owned());
+        Self {
+            item,
+            permissions: OpenCodePermissionState::default(),
+            streamed: HashMap::new(),
+        }
+    }
+
+    fn update(&mut self, status: BackgroundWorkStatus, events: &impl DriverEventSink) {
+        self.item.status = status;
+        self.item.can_stop = status == BackgroundWorkStatus::Running;
+        if !status.is_live() {
+            self.streamed.clear();
+        }
+        super::subagent::publish(events, self.item.clone());
+    }
+
+    fn output(&self, delta: &str, events: &impl DriverEventSink) {
+        super::subagent::append(events, &self.item.key.provider_id, delta);
+    }
+
+    fn interrupt(
+        &self,
+        endpoint: &Endpoint,
+        root: &str,
+        key: &BackgroundWorkKey,
+        id: &str,
+    ) -> opencode_api::Result<bool> {
+        if !self.item.can_stop
+            || &self.item.key != key
+            || id == root
+            || self.item.control_id.as_deref() != Some(id)
+        {
+            return Ok(false);
+        }
+        // An adopted server can restart. Require the same direct parent
+        // now, and never fall back to interrupting the foreground session.
+        let session = opencode_api::get_session(endpoint, id)?;
+        if session.id != id || session.fork.is_some() || session.parent_id != self.item.parent_id {
+            return Ok(false);
+        }
+        opencode_api::interrupt(endpoint, id)
+    }
+}
+
 struct StreamState {
     session_id: String,
+    children: HashMap<String, ChildSession>,
+    /// Permission and form ids are service-wide, but replies use the owning
+    /// session's URL. Children may still be working after our turn settles.
+    child_requests: HashMap<String, String>,
     mode: RuntimeMode,
     parts: HashMap<(String, u64), PartKind>,
     /// The reader opens SSE before publishing Resync. Frames for steps
@@ -279,6 +341,8 @@ impl StreamState {
     ) -> Self {
         Self {
             session_id,
+            children: HashMap::new(),
+            child_requests: HashMap::new(),
             mode,
             parts: HashMap::new(),
             recovered_steps: HashSet::new(),
@@ -620,7 +684,7 @@ impl OpenCodeDriver {
                 // would let a concurrently decoded `session.idle` take the
                 // turn flag before a pending native permission — which proves
                 // the resumed turn is live — could restore it.
-                reconcile(&worker, &mut state, generation);
+                reconcile(&worker, &mut state, generation, resuming);
                 loop {
                     let resume_deadline = state
                         .resume_deadline
@@ -635,6 +699,12 @@ impl OpenCodeDriver {
                         recv(frames) -> frame => {
                             let Ok(frame) = frame else { return };
                             match frame {
+                                HubFrame::Child(envelope) => handle_child_event(
+                                    &envelope,
+                                    &mut state,
+                                    &worker.events,
+                                    &worker.commands,
+                                ),
                                 HubFrame::Event(envelope) => handle_event(
                                     &envelope,
                                     &mut state,
@@ -654,7 +724,7 @@ impl OpenCodeDriver {
                                     {
                                         let _ = worker.events.send(DriverEvent::Error(error.to_string()));
                                     }
-                                    reconcile(&worker, &mut state, generation);
+                                    reconcile(&worker, &mut state, generation, true);
                                 }
                             }
                         }
@@ -696,6 +766,12 @@ impl DriverControl for OpenCodeDriver {
     fn cancel(&self) {
         self.cancel_computer_use();
         let _ = self.commands.send(DriverCommand::Cancel);
+    }
+
+    fn stop_background_work(&self, key: BackgroundWorkKey, control_id: String) {
+        let _ = self
+            .commands
+            .send(DriverCommand::StopChild(key, control_id));
     }
 
     fn cancel_computer_use(&self) {
@@ -1045,24 +1121,59 @@ fn handle_command(worker: &Worker, message: DriverCommand, state: &mut StreamSta
             let interrupted = opencode_api::interrupt(&endpoint, &worker.session_id);
             stop_turn(state, interrupted, events);
         }
+        DriverCommand::StopChild(key, id) => {
+            let Some(child) = state
+                .children
+                .get_mut(&id)
+                .filter(|_| worker.service.owns_child(&worker.session_id, &id))
+            else {
+                super::subagent::stop_failed(events, key, id, tr!("background.stop_not_running"));
+                return true;
+            };
+            match child.interrupt(&endpoint, &worker.session_id, &key, &id) {
+                Ok(true) => child.update(BackgroundWorkStatus::Stopped, events),
+                other => {
+                    let message = other
+                        .err()
+                        .map(|error| error.to_string())
+                        .unwrap_or_else(|| tr!("background.stop_not_running"));
+                    super::subagent::stop_failed(events, key, id, message);
+                }
+            }
+        }
         DriverCommand::Respond {
             request_id,
             option_id,
         } => {
+            let target = state
+                .child_requests
+                .get(&request_id)
+                .unwrap_or(&worker.session_id);
+            let permissions = if target == &worker.session_id {
+                &mut state.permissions
+            } else if let Some(child) = state.children.get_mut(target)
+                && worker.service.owns_child(&worker.session_id, target)
+            {
+                &mut child.permissions
+            } else {
+                return true;
+            };
+            if !permissions.pending.contains_key(&request_id)
+                && !permissions.responding.contains(&request_id)
+            {
+                return true;
+            }
             for (request_id, option_id) in
-                support::permission_responses(&mut state.permissions, &request_id, &option_id)
+                support::permission_responses(permissions, &request_id, &option_id)
             {
                 let reply = match option_id.as_str() {
                     "reject" => PermissionReply::Reject,
                     // Never `always`: see the module doc.
                     _ => PermissionReply::Once,
                 };
-                if let Err(error) = opencode_api::reply_permission(
-                    &endpoint,
-                    &worker.session_id,
-                    &request_id,
-                    reply,
-                ) {
+                if let Err(error) =
+                    opencode_api::reply_permission(&endpoint, target, &request_id, reply)
+                {
                     let _ = events.send(DriverEvent::Error(tr!(
                         "errors.answer_provider_permission",
                         provider = "OpenCode",
@@ -1079,9 +1190,19 @@ fn handle_command(worker: &Worker, message: DriverCommand, state: &mut StreamSta
                 return true;
             };
             let answer = form_answer(&fields, &answers);
-            if let Err(error) =
-                opencode_api::reply_form(&endpoint, &worker.session_id, &request_id, &answer)
+            let target = state.child_requests.remove(&request_id);
+            if target
+                .as_deref()
+                .is_some_and(|id| !worker.service.owns_child(&worker.session_id, id))
             {
+                return true;
+            }
+            if let Err(error) = opencode_api::reply_form(
+                &endpoint,
+                target.as_ref().unwrap_or(&worker.session_id),
+                &request_id,
+                &answer,
+            ) {
                 let _ = events.send(DriverEvent::Error(tr!(
                     "errors.answer_provider_question",
                     provider = "OpenCode",
@@ -1140,6 +1261,55 @@ fn fork_session(
     )
 }
 
+/// Permission and form APIs are scoped to a single session. Query them
+/// on resume/reconnect only, once per active owner.
+fn recover_interactions(
+    worker: &Worker,
+    endpoint: &Endpoint,
+    owner: &str,
+    state: &mut StreamState,
+) -> bool {
+    let mut blocked = false;
+    if let Ok(pending) = opencode_api::list_permissions(endpoint, owner) {
+        blocked = !pending.is_empty();
+        for request in pending {
+            // `PermissionRequest` is a read type; the decoder wants the wire
+            // shape, so the snapshot is re-expressed rather than re-decoded.
+            let value = json!({
+                "id": request.id,
+                "action": request.action,
+                "resources": request.resources,
+                "save": request.save,
+                "message": request.message,
+            });
+            if let Some(child) = state.children.get_mut(owner) {
+                state.child_requests.insert(request.id, owner.to_owned());
+                request_session_permission(
+                    &value,
+                    state.mode,
+                    &mut child.permissions,
+                    &worker.events,
+                    &worker.commands,
+                );
+            } else {
+                request_permission(&value, state, &worker.events, &worker.commands);
+            }
+        }
+    }
+    if let Ok(forms) = opencode_api::list_forms(endpoint, owner) {
+        blocked = blocked || !forms.is_empty();
+        for form in forms {
+            if owner != worker.session_id {
+                state
+                    .child_requests
+                    .insert(form.id.clone(), owner.to_owned());
+            }
+            surface_form(form, state, &worker.events);
+        }
+    }
+    blocked
+}
+
 /// Repairs this session against the server after a stream break, and takes the
 /// initial snapshot when the driver starts.
 ///
@@ -1147,7 +1317,7 @@ fn fork_session(
 /// and replacing it wholesale from `/message` would clobber every other client
 /// that already saved a projection. Full replay stays confined to the cold
 /// import path.
-fn reconcile(worker: &Worker, state: &mut StreamState, generation: u64) {
+fn reconcile(worker: &Worker, state: &mut StreamState, generation: u64, resume: bool) {
     if generation < state.generation {
         return;
     }
@@ -1191,28 +1361,7 @@ fn reconcile(worker: &Worker, state: &mut StreamState, generation: u64) {
     // Permissions BEFORE the turn edge: a pending native request proves the
     // resumed turn is live, and the three-state dedupe absorbs the overlap
     // with frames already buffered in the hub channel.
-    let mut blocked = false;
-    if let Ok(pending) = opencode_api::list_permissions(&endpoint, &worker.session_id) {
-        blocked = !pending.is_empty();
-        for request in pending {
-            // `PermissionRequest` is a read type; the decoder wants the wire
-            // shape, so the snapshot is re-expressed rather than re-decoded.
-            let value = json!({
-                "id": request.id,
-                "action": request.action,
-                "resources": request.resources,
-                "save": request.save,
-                "message": request.message,
-            });
-            request_permission(&value, state, events, &worker.commands);
-        }
-    }
-    if let Ok(forms) = opencode_api::list_forms(&endpoint, &worker.session_id) {
-        blocked = blocked || !forms.is_empty();
-        for form in forms {
-            surface_form(form, state, events);
-        }
-    }
+    let blocked = recover_interactions(worker, &endpoint, &worker.session_id, state);
     if let Ok(inbox) = opencode_api::list_inbox(&endpoint, &worker.session_id) {
         let undelivered = state.pending_input.as_ref().is_some_and(|pending| {
             inbox
@@ -1224,9 +1373,70 @@ fn reconcile(worker: &Worker, state: &mut StreamState, generation: u64) {
         }
     }
 
-    let draining = opencode_api::active_sessions(&endpoint)
-        .map(|active| active.contains(&worker.session_id))
-        .unwrap_or(false);
+    let active = opencode_api::active_sessions(&endpoint).ok();
+    let draining = active
+        .as_ref()
+        .is_some_and(|active| active.contains(&worker.session_id));
+    // A resumed session can have active children before the SSE subscription
+    // was installed. One parent-filtered snapshot repairs the missing starts.
+    if let Some(active) = active.as_ref()
+        && resume
+        && let Ok((children, _)) = opencode_api::list_sessions(
+            &endpoint,
+            None,
+            Some(&worker.session_id),
+            Order::Desc,
+            100,
+            None,
+        )
+    {
+        for info in children {
+            if info.fork.is_some()
+                || info.parent_id.as_ref() != Some(&worker.session_id)
+                || info.id == worker.session_id
+            {
+                continue;
+            }
+            let running = active.contains(&info.id);
+            let known = state
+                .children
+                .get(&info.id)
+                .is_some_and(|child| child.item.status.is_live());
+            let status = if running {
+                BackgroundWorkStatus::Running
+            } else {
+                match info.outcome {
+                    Some(SessionOutcome::Succeeded) => BackgroundWorkStatus::Completed,
+                    Some(SessionOutcome::Failed) => BackgroundWorkStatus::Failed,
+                    Some(SessionOutcome::Interrupted) => BackgroundWorkStatus::Stopped,
+                    None => BackgroundWorkStatus::Lost,
+                }
+            };
+            // A later subagent prompt can reuse an inactive child without
+            // a new session.created event. Route it now but never replay
+            // the old completed work into a fresh registry.
+            worker.service.attach_child(&worker.session_id, &info.id);
+            if !worker.service.owns_child(&worker.session_id, &info.id) {
+                continue;
+            }
+            let child = state
+                .children
+                .entry(info.id.clone())
+                .or_insert_with(|| ChildSession::new(&info.id, &worker.session_id));
+            child.item.title = info.title.unwrap_or_else(|| tr!("background.subagent"));
+            child.item.role = info.agent;
+            child.item.model = info.model.as_ref().map(model_key);
+            child.item.started_at_ms = info.time.created as u64;
+            if running || known {
+                child.update(status, events);
+            } else {
+                child.item.status = status;
+            }
+            if running {
+                recover_interactions(worker, &endpoint, &info.id, state);
+            }
+        }
+    }
     // Before any settle: the app drops output for a turn it has ended.
     // A second read could observe an idle marker written after the body
     // snapshot, closing the turn before its buffered text can be delivered.
@@ -1533,6 +1743,163 @@ fn tool_content(content: &[ToolContent]) -> Value {
     )
 }
 
+fn handle_child_event(
+    envelope: &Value,
+    state: &mut StreamState,
+    events: &impl DriverEventSink,
+    commands: &Sender<DriverCommand>,
+) {
+    let data = envelope.get("data").unwrap_or(&Value::Null);
+    let kind = envelope
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let id = if kind == "form.created" {
+        data.pointer("/form/sessionID")
+    } else {
+        data.get("sessionID")
+    };
+    let Some(id) = id
+        .and_then(Value::as_str)
+        .filter(|id| *id != state.session_id && !id.is_empty())
+    else {
+        return;
+    };
+    if kind == "session.created" {
+        let Some(parent) = data.get("parentID").and_then(Value::as_str) else {
+            return;
+        };
+        if parent != state.session_id && !state.children.contains_key(parent) {
+            return;
+        }
+        state
+            .children
+            .entry(id.to_owned())
+            .or_insert_with(|| ChildSession::new(id, parent));
+    }
+    let Some(child) = state.children.get_mut(id) else {
+        return;
+    };
+    match kind {
+        "session.created"
+        | "session.renamed"
+        | "session.step.started"
+        | "session.agent.selected"
+        | "session.model.selected" => {
+            if let Some(title) = data
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+            {
+                child.item.title = title.to_owned();
+            }
+            if let Some(agent) = data.get("agent").and_then(Value::as_str) {
+                child.item.role = Some(agent.to_owned());
+            }
+            if let Some(model) = data
+                .get("model")
+                .and_then(|v| serde_json::from_value::<ModelRef>(v.clone()).ok())
+            {
+                child.item.model = Some(model_key(&model));
+            }
+            child.update(child.item.status, events);
+        }
+        "session.execution.started" => child.update(BackgroundWorkStatus::Running, events),
+        "session.execution.succeeded" => child.update(BackgroundWorkStatus::Completed, events),
+        "session.execution.failed" => {
+            child.item.detail = Some(error_message(data.get("error")));
+            child.update(BackgroundWorkStatus::Failed, events);
+        }
+        "session.execution.interrupted"
+            if data.get("reason").and_then(Value::as_str) != Some("shutdown") =>
+        {
+            child.update(BackgroundWorkStatus::Stopped, events);
+        }
+        "session.deleted" => {
+            if child.item.status.is_live() {
+                child.update(BackgroundWorkStatus::Lost, events);
+            }
+            state.children.remove(id);
+            state.child_requests.retain(|request, session| {
+                if session == id {
+                    state.forms.remove(request);
+                    return false;
+                }
+                true
+            });
+        }
+        "session.text.delta" | "session.text.ended" => {
+            let Some(message) = data.get("assistantMessageID").and_then(Value::as_str) else {
+                return;
+            };
+            let key = (
+                message.to_owned(),
+                data.get("ordinal").and_then(Value::as_u64).unwrap_or(0),
+            );
+            if kind == "session.text.delta" {
+                if let Some(delta) = data.get("delta").and_then(Value::as_str) {
+                    child.streamed.entry(key).or_default().push(delta);
+                    child.output(delta, events);
+                }
+            } else {
+                let streamed = child.streamed.remove(&key).unwrap_or_default();
+                let text = data.get("text").and_then(Value::as_str).unwrap_or_default();
+                let suffix = streamed.missing_suffix(text).unwrap_or(text);
+                child.output(&format!("{suffix}\n\n"), events);
+            }
+        }
+        "session.tool.input.started" => {
+            if let Some(name) = data.get("name").and_then(Value::as_str) {
+                child.output(&format!("› {name}\n"), events);
+            }
+        }
+        "session.tool.success" => {
+            super::subagent::append_result(events, id, &data["content"]);
+        }
+        "session.tool.failed" => {
+            child.output(&format!("{}\n", error_message(data.get("error"))), events)
+        }
+        "permission.asked" => {
+            if let Some(request) = data.get("id").and_then(Value::as_str) {
+                state
+                    .child_requests
+                    .insert(request.to_owned(), id.to_owned());
+                request_session_permission(
+                    data,
+                    state.mode,
+                    &mut child.permissions,
+                    events,
+                    commands,
+                );
+            }
+        }
+        "permission.replied" | "permission.rejected" => {
+            if let Some(request) = data
+                .get("requestID")
+                .or_else(|| data.get("id"))
+                .and_then(Value::as_str)
+            {
+                state.child_requests.remove(request);
+                child.permissions.pending.remove(request);
+                child.permissions.responding.remove(request);
+            }
+        }
+        "form.created" => {
+            if let Ok(form) = serde_json::from_value::<FormInfo>(data["form"].clone()) {
+                state.child_requests.insert(form.id.clone(), id.to_owned());
+                surface_form(form, state, events);
+            }
+        }
+        "form.replied" | "form.cancelled" => {
+            if let Some(request) = data.get("id").and_then(Value::as_str) {
+                state.child_requests.remove(request);
+                state.forms.remove(request);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn handle_event(
     envelope: &Value,
     state: &mut StreamState,
@@ -1545,6 +1912,27 @@ fn handle_event(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let data = envelope.get("data").unwrap_or(&Value::Null);
+
+    // Completion of the spawn tool is independent of completion of the
+    // child execution. Link only sessions the service confirmed as children.
+    if matches!(kind, "session.tool.progress" | "session.tool.success")
+        && let Some((key, call)) = tool_key(data, state)
+        && let Some(slot) = state.tools.get(&key)
+        && matches!(slot.tool_name.as_deref(), Some("subagent" | "task"))
+        && let Some(id) = data.pointer("/metadata/sessionID").and_then(Value::as_str)
+        && let Some(child) = state.children.get_mut(id)
+    {
+        let input = slot.input.as_ref().unwrap_or(&Value::Null);
+        if let Some(title) = input.get("description").and_then(Value::as_str) {
+            child.item.title = title.to_owned();
+        }
+        child.item.command = input
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        child.item.origin_activity_id = Some(call);
+        child.update(child.item.status, events);
+    }
 
     if !state.recovered_steps.is_empty()
         && data
@@ -2365,6 +2753,16 @@ fn request_permission(
     events: &impl DriverEventSink,
     commands: &Sender<DriverCommand>,
 ) {
+    request_session_permission(data, state.mode, &mut state.permissions, events, commands);
+}
+
+fn request_session_permission(
+    data: &Value,
+    mode: RuntimeMode,
+    permissions: &mut OpenCodePermissionState,
+    events: &impl DriverEventSink,
+    commands: &Sender<DriverCommand>,
+) {
     // `permission.asked` puts the id at `data.id`, and that is the id the
     // reply path takes. `data.source` links the card to the exact tool row,
     // which the driver event has no field for yet.
@@ -2390,13 +2788,11 @@ fn request_permission(
         always: strings("save"),
     };
 
-    if state.permissions.pending.contains_key(request_id)
-        || state.permissions.responding.contains(request_id)
-    {
+    if permissions.pending.contains_key(request_id) || permissions.responding.contains(request_id) {
         return;
     }
-    if auto_replies(state.mode, &request.permission) || state.permissions.is_approved(&request) {
-        state.permissions.responding.insert(request_id.to_owned());
+    if auto_replies(mode, &request.permission) || permissions.is_approved(&request) {
+        permissions.responding.insert(request_id.to_owned());
         // Posted back through the worker's own channel rather than inline so
         // one slow reply cannot stall the decoding of the frames behind it.
         let _ = commands.send(DriverCommand::Respond {
@@ -2406,8 +2802,7 @@ fn request_permission(
         return;
     }
 
-    state
-        .permissions
+    permissions
         .pending
         .insert(request_id.to_owned(), request.clone());
 
@@ -2501,6 +2896,105 @@ mod tests {
         fn drain(&self) -> Vec<DriverEvent> {
             self.seen.try_iter().collect()
         }
+
+        fn child(&mut self, event: Value) {
+            handle_child_event(&event, &mut self.state, &self.events, &self.commands);
+        }
+    }
+
+    #[test]
+    fn child_execution_outlives_spawn_and_cannot_split_the_main_reply() {
+        let mut h = Harness::new(RuntimeMode::Ask);
+        h.feed(json!({"type":"session.execution.started","data":{"sessionID":"ses_1"}}));
+        h.feed(step_started("msg_1"));
+        h.feed(json!({"type":"session.tool.input.started","data":{"assistantMessageID":"msg_1","id":"call","name":"subagent"}}));
+        h.feed(
+            json!({"type":"session.tool.called","data":{"assistantMessageID":"msg_1","id":"call",
+            "input":{"description":"Review","prompt":"Check this change"}}}),
+        );
+        h.child(json!({"type":"session.created","data":{"sessionID":"c","parentID":"ses_1","agent":"explore",
+            "model":{"id":"sonnet","providerID":"anthropic"}}}));
+        h.child(json!({"type":"session.execution.started","data":{"sessionID":"c"}}));
+        h.feed(
+            json!({"type":"session.tool.success","data":{"assistantMessageID":"msg_1","id":"call",
+            "metadata":{"sessionID":"c","status":"running"},"content":[]}}),
+        );
+        let item = &h.state.children["c"].item;
+        assert_eq!(item.origin_activity_id.as_deref(), Some("call"));
+        assert_eq!(item.command.as_deref(), Some("Check this change"));
+        assert_eq!(item.title, "Review");
+        assert_eq!(item.parent_id.as_deref(), Some("ses_1"));
+        assert_eq!(item.role.as_deref(), Some("explore"));
+        assert!(item.can_stop && item.status == BackgroundWorkStatus::Running);
+        assert_eq!(item.control_id.as_deref(), Some("c"));
+        h.drain();
+
+        for event in [
+            json!({"type":"session.text.delta","data":{"sessionID":"c","assistantMessageID":"msg_1","ordinal":1,"delta":"你好"}}),
+            json!({"type":"session.text.ended","data":{"sessionID":"c","assistantMessageID":"msg_1","ordinal":1,"text":"你好！","native":{"private":"secret"}}}),
+            json!({"type":"session.tool.input.started","data":{"sessionID":"c","id":"t","name":"read"}}),
+            json!({"type":"session.tool.success","data":{"sessionID":"c","id":"t",
+                "content":[{"type":"text","text":"content"},{"type":"reasoning","text":"private"}],
+                "metadata":{"resultState":{"reasoningEncryptedContent":"SECRET"}}}}),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"c"}}),
+        ] {
+            h.child(event);
+        }
+        let output = h
+            .drain()
+            .into_iter()
+            .map(|event| match event {
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta { key, delta }) => {
+                    assert_eq!(key.provider_id, "c");
+                    delta
+                }
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(item)) => {
+                    assert_eq!(item.status, BackgroundWorkStatus::Completed);
+                    assert!(!item.can_stop);
+                    String::new()
+                }
+                _ => panic!("child emitted a foreground event"),
+            })
+            .collect::<String>();
+        assert_eq!(output, "你好！\n\n› read\ncontent\n");
+        assert!(matches!(h.state.turn, TurnState::Running { .. }));
+    }
+
+    #[test]
+    fn child_interrupt_revalidates_the_session_before_issuing_a_stop() {
+        let mut child = ChildSession::new("child", "parent");
+        let (events, _rx) = unbounded();
+        child.update(BackgroundWorkStatus::Running, &events);
+        let key = &child.item.key;
+        let mut valid = session_info("child");
+        valid["data"]["parentID"] = json!("parent");
+        let mut stale = valid.clone();
+        stale["data"]["parentID"] = json!("other");
+        let (endpoint, server) = canned_service(vec![
+            (200, stale),
+            (200, valid),
+            (200, json!({"interrupted":true})),
+        ]);
+        assert!(!child.interrupt(&endpoint, "parent", key, "parent").unwrap());
+        assert!(!child.interrupt(&endpoint, "parent", key, "child").unwrap());
+        assert!(child.interrupt(&endpoint, "parent", key, "child").unwrap());
+        assert_eq!(server.join().unwrap(), 3);
+    }
+
+    #[test]
+    fn child_permission_is_answerable_only_in_the_owning_session() {
+        let mut h = Harness::new(RuntimeMode::Ask);
+        h.child(json!({"type":"session.created","data":{"sessionID":"c","parentID":"ses_1"}}));
+        h.child(json!({"type":"permission.asked","data":{"sessionID":"c","id":"p","action":"bash","resources":["pwd"]}}));
+        assert_eq!(h.state.child_requests["p"], "c");
+        assert!(h.state.children["c"].permissions.pending.contains_key("p"));
+        assert!(h.state.permissions.pending.is_empty());
+        assert!(h.drain().iter().any(
+            |event| matches!(event,DriverEvent::Permission{request_id,..} if request_id == "p")
+        ));
+        h.child(json!({"type":"permission.replied","data":{"sessionID":"c","requestID":"p"}}));
+        assert!(h.state.child_requests.is_empty());
+        assert!(h.state.children["c"].permissions.pending.is_empty());
     }
 
     /// Answers each request with the next canned response, in order, and

@@ -208,6 +208,8 @@ impl RequestDispatcher {
             Command::CancelProviderUpdate { .. }
             | Command::GetSettings
             | Command::HydrateSession { .. }
+            | Command::ListSubagents { .. }
+            | Command::ReadSubagentOutput { .. }
             | Command::LoadTaskState
             | Command::LoadComposerDrafts => (&self.quick, false),
             _ => (&self.background, false),

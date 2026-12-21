@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 
 import { activitiesForBlock, reduceRuntimeEvent, reduceRuntimeEventBatch, restoredChallenges } from './event-reducer'
-import { activityDisclosureSections } from './transcript-presentation'
+import { activityDisclosureSections, assistantResponseFooters } from './transcript-presentation'
 import type { AgentSession, SequencedEvent } from './generated'
 
 const clock = {
@@ -162,6 +162,30 @@ test('MCP tool identity survives partial updates and stays separate in expanded 
     { kind: 'tool-name', label: 'Tool', content: 'read_file' },
     { kind: 'detail', label: null, content: 'Permission denied' },
   ])
+})
+
+test('interleaved tool completions preserve the parent message, including whitespace', () => {
+  const tool = (id: string, complete: boolean) => event('activity', { id, title: 'Agent', kind: 'tool', complete })
+  const { session } = reduceRuntimeEventBatch(runningSession(), [
+    tool('first', false), tool('second', false),
+    event('textDelta', '**one'), tool('first', true),
+    event('textDelta', ' '), tool('second', true),
+    event('textDelta', 'two**'), event('turnFinished', { success: true }),
+  ], clock)
+  expect(session.messages.map((message) => message.content)).toEqual(['Go', '**one two**'])
+  expect(assistantResponseFooters(session).get(1)?.content).toBe('**one two**')
+  expect(activitiesForBlock(session.transcript_blocks[0]!).every((item) => item.complete)).toBe(true)
+})
+
+test('a new tool separates parent comments from the answer even if the title repeats', () => {
+  const { session } = reduceRuntimeEventBatch(runningSession(), [
+    event('activity', { id: 'a', title: 'Agent', kind: 'tool' }),
+    event('textDelta', 'Interim progress'),
+    event('activity', { id: 'b', title: 'Agent', kind: 'tool' }),
+    event('textDelta', 'Answer'), event('turnFinished', { success: true }),
+  ], clock)
+  expect(session.transcript_blocks.map((block) => block.after_message)).toEqual([1, 2])
+  expect(assistantResponseFooters(session).get(2)?.content).toBe('Answer')
 })
 
 test('a batch finishes streamed reasoning and text without mutating the previous session', () => {

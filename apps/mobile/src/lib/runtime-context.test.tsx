@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, mock, test } from 'bun:test';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import type { AgentSession, Command, ResponsePayload, SequencedEvent, LauncherClient } from '@launcher/client';
+import type { AgentSession, BackgroundWorkItem, Command, ResponsePayload, SequencedEvent, LauncherClient } from '@launcher/client';
 import { reduceRuntimeEvent } from '@launcher/client/event-reducer';
 import { renderToStaticMarkup } from 'react-dom/server';
 
@@ -140,6 +140,56 @@ function fixture(options: { attached?: boolean } = {}) {
 }
 
 describe('mobile runtime history', () => {
+  test('a refetch during the stream buffer cannot skip work cleanup or replay the main text', async () => {
+    const f = fixture();
+    f.queryClient.setQueryData(f.key, f.history);
+    await f.runtime.attachSession(f.history);
+    const key = { kind: 'subagent', providerId: 'one' };
+    f.emit('backgroundWork', { type: 'upsert', key, title: 'Review', status: 'running' });
+    f.emit('textDelta', ' tail');
+    f.emit('backgroundWork', { type: 'outputDelta', key, delta: 'child result' });
+    // The fetched projection already contains the text and process exit.
+    // The matching runtime entry still needs to be retired.
+    const cursor = f.history.runtime_event_cursor!;
+    f.queryClient.setQueryData(f.key, {
+      ...f.history,
+      messages: f.history.messages.map((message) => message.streaming
+        ? { ...message, content: message.content + ' tail', streaming: false } : message),
+      runtime_event_cursor: { ...cursor, sequence: cursor.sequence + 4 },
+    });
+    f.emit('processExited', null);
+    expect(f.current().messages.at(-1)?.content).toBe('Streaming response tail');
+    expect(f.current().runtime_event_cursor?.sequence).toBe(cursor.sequence + 4);
+    await f.runtime.attachSession(f.current());
+    expect(f.commands.filter((command) => command.type === 'attachSession')).toHaveLength(2);
+  });
+
+  test('routes child output and stop requests separately from a streaming reply', async () => {
+    const f = fixture();
+    f.queryClient.setQueryData(f.key, f.history);
+    await f.runtime.attachSession(f.history);
+    const item: BackgroundWorkItem = {
+      key: { kind: 'subagent', providerId: 'one' }, title: 'Review', status: 'running',
+      role: 'reviewer', model: null, parentId: null, originActivityId: 'spawn',
+      command: 'Review changes', cwd: null, detail: null, exitCode: null,
+      startedAtMs: 10, updatedAtMs: 20, durationMs: null,
+      output: null, outputTruncated: false, background: true, canStop: true, controlId: 'child',
+    };
+    f.emit('backgroundWork', { type: 'upsert', ...item, key: { ...item.key } });
+    f.emit('textDelta', ' continues');
+    f.emit('backgroundWork', { type: 'outputDelta', key: { ...item.key }, delta: 'child result' });
+    await f.runtime.stopSubagent(f.history.id, { ...item, controlId: null });
+    await f.runtime.stopSubagent(f.history.id, { ...item, canStop: false });
+    await f.runtime.stopSubagent(f.history.id, item);
+    expect(f.commands.filter((command) => command.type === 'stopBackgroundWork'))
+      .toEqual([{ type: 'stopBackgroundWork', key: item.key, controlId: 'child' }]);
+    f.emit('turnFinished', { success: true });
+    expect(f.current().messages.map((message) => message.content)).toEqual([
+      'Previous request', 'Previous answer', 'Current request', 'Streaming response continues',
+    ]);
+    expect(f.current().runtime_event_cursor?.sequence).toBe(f.history.runtime_event_cursor!.sequence + 4);
+  });
+
   test('answers a recovered approval and keeps a newer prompt when a reply is in flight', async () => {
     const f = fixture();
     f.queryClient.setQueryData(f.key, f.history);

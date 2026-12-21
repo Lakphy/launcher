@@ -1096,6 +1096,7 @@ impl RightPanelSurface {
         match self {
             Self::Browser(_) => tr!("right_panel.browser"),
             Self::Terminal(_) => tr!("right_panel.terminal"),
+            Self::SubagentHistory => tr!("background.history"),
             Self::BackgroundWork { key, title } => {
                 if title.is_empty() {
                     match key.kind {
@@ -1118,6 +1119,7 @@ impl RightPanelSurface {
             Self::Browser(_) => "icons/globe.svg",
             Self::Terminal(_) => "icons/terminal.svg",
             Self::BackgroundWork { key, .. } => work_kind_icon(key.kind),
+            Self::SubagentHistory => "icons/bot.svg",
             Self::Files => "icons/folder.svg",
             Self::Diff => "icons/file-diff.svg",
             Self::File(path) => file_icon_for_path(path),
@@ -1189,7 +1191,7 @@ fn reusable_surface_index(
         RightPanelSurface::BackgroundWork { key, .. } => surfaces.iter().position(|surface| {
             matches!(surface, RightPanelSurface::BackgroundWork { key: candidate, .. } if candidate == key)
         }),
-        RightPanelSurface::Files | RightPanelSurface::Diff | RightPanelSurface::File(_) => {
+        RightPanelSurface::SubagentHistory | RightPanelSurface::Files | RightPanelSurface::Diff | RightPanelSurface::File(_) => {
             surfaces.iter().position(|surface| surface == requested)
         }
     }
@@ -2225,7 +2227,7 @@ impl Launcher {
         self.right_panel_tabs_scroll_handle.scroll_to_item(index);
     }
 
-    fn active_right_panel_surface(&self) -> Option<&RightPanelSurface> {
+    pub(super) fn active_right_panel_surface(&self) -> Option<&RightPanelSurface> {
         self.right_panel_active_surface
             .and_then(|index| self.right_panel_surfaces.get(index))
     }
@@ -2521,6 +2523,9 @@ impl Launcher {
         if let Some(browser_id) = self.right_panel_surfaces[index].browser_id() {
             self.remove_right_panel_browser(browser_id);
         }
+        if self.right_panel_surfaces[index] == RightPanelSurface::SubagentHistory {
+            self.close_subagent_history();
+        }
         self.right_panel_surfaces.remove(index);
         let closed_active = self.right_panel_active_surface == Some(index);
         let next = active_tab_after_close(
@@ -2630,6 +2635,7 @@ impl Launcher {
             None => self
                 .render_right_panel_chooser(repositories.take(), cx)
                 .into_any_element(),
+            Some(RightPanelSurface::SubagentHistory) => self.render_subagent_history(window, cx),
             Some(RightPanelSurface::BackgroundWork { key, .. }) => self
                 .render_background_work_surface(&key, cx)
                 .into_any_element(),
@@ -5376,6 +5382,13 @@ impl Launcher {
         }
         match self.active_right_panel_surface() {
             Some(RightPanelSurface::Diff) => self.refresh_right_panel_diff(cx),
+            Some(RightPanelSurface::BackgroundWork { .. }) => {
+                // Hidden logs do not keep the event pump awake. Revisit
+                // buffered output when a tab or session becomes visible.
+                if self.background_output_refresh_delay().is_some() {
+                    signal_event_pump(&self.event_wake_tx);
+                }
+            }
             Some(RightPanelSurface::Files | RightPanelSurface::File(_)) => {
                 self.reload_clean_right_panel_file_editors(cx);
                 self.refresh_right_panel_working_tree(cx)

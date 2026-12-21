@@ -1,6 +1,8 @@
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
 import { MenuView, type MenuAction } from '@expo/ui/community/menu';
+import { supportsSubagentHistory } from '@launcher/client';
+import { assistantResponseFooters } from '@launcher/client/transcript-presentation';
 import {
   router,
   Stack,
@@ -91,7 +93,12 @@ export function SessionView({
     ? gitWorkspacePath(project, taskState?.projectlessRoot, session)
     : null;
   const branches = useWorkspaceBranches(reviewRoot);
-  const surfaceCommands = taskSurfaceCommands(branches.data);
+  const hasSubagents = Boolean(session && runtime.subagents[session.id]?.length);
+  const hasHistory = Boolean(session && supportsSubagentHistory(daemon.client));
+  const surfaceCommands = useMemo(
+    () => taskSurfaceCommands(branches.data, hasSubagents, hasHistory),
+    [branches.data, hasSubagents, hasHistory],
+  );
   const canReview = Boolean(branches.data);
   const modelProbe = useProviderModels(session?.provider ?? null);
   const models = modelProbe.data?.models;
@@ -194,11 +201,12 @@ export function SessionView({
   }, []);
 
   const copyLastResponse = useCallback(async () => {
-    const lastAssistant = [...(sessionRef.current?.messages ?? [])]
-      .reverse()
-      .find((message) => message.role === 'assistant' && message.content.trim());
-    if (!lastAssistant) return;
-    await Clipboard.setStringAsync(lastAssistant.content);
+    const current = sessionRef.current;
+    if (!current) return;
+    const index = current.messages.findLastIndex((message) => message.role === 'assistant' && message.content.trim());
+    const content = assistantResponseFooters(current).get(index)?.content || current.messages[index]?.content;
+    if (!content?.trim()) return;
+    await Clipboard.setStringAsync(content);
     await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
   }, []);
 
@@ -235,6 +243,7 @@ export function SessionView({
         command === 'terminal' ||
         command === 'files' ||
         command === 'review' ||
+        command === 'subagents' ||
         command === 'quota'
       ) {
         openTaskSurface(command);

@@ -52,8 +52,21 @@ while IFS= read -r request; do
       done
       [[ -f disconnected ]] || exit 22
       printf '%s\n' '{"id":11,"result":{"turn":{"id":"fixture-turn"}}}' \
-        '{"method":"turn/started","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn"}}}' \
-        '{"method":"item/agentMessage/delta","params":{"threadId":"fixture-thread","delta":"offline-assistant"}}'
+        '{"method":"turn/started","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn"}}}'
+      if [[ -f child ]]; then
+        printf -v padding '%0600000d' 0
+        printf '%s\n' \
+          '{"method":"item/completed","params":{"threadId":"fixture-thread","item":{"type":"subAgentActivity","agentPath":"/root/check","agentThreadId":"helper","kind":"started","id":"spawn"}}}' \
+          '{"method":"turn/started","params":{"threadId":"helper","turn":{"id":"child-turn"}}}' \
+          '{"method":"item/completed","params":{"threadId":"helper","item":{"type":"agentMessage","id":"long-text","text":"开头'"$padding"'末尾"}}}' \
+          '{"method":"item/agentMessage/delta","params":{"threadId":"fixture-thread","itemId":"message","delta":"offline-"}}' \
+          '{"method":"item/started","params":{"threadId":"helper","item":{"type":"commandExecution","command":"pwd","id":"work"}}}' \
+          '{"method":"item/completed","params":{"threadId":"helper","item":{"type":"agentMessage","id":"child-text","text":"found"}}}' \
+          '{"method":"item/agentMessage/delta","params":{"threadId":"fixture-thread","itemId":"message","delta":"assistant"}}' \
+          '{"method":"item/completed","params":{"threadId":"fixture-thread","item":{"type":"agentMessage","id":"message","text":"offline-assistant"}}}'
+      else
+        printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"fixture-thread","delta":"offline-assistant"}}'
+      fi
       if [[ -f approval ]]; then
         printf '%s\n' '{"id":47,"method":"item/commandExecution/requestApproval","params":{"threadId":"fixture-thread","command":"prior"}}'
         printf '%s\n' '{"id":48,"method":"item/commandExecution/requestApproval","params":{"threadId":"fixture-thread","command":"test"}}'
@@ -68,6 +81,9 @@ while IFS= read -r request; do
       fi
       printf '%s\n' '{"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn","status":"completed"}}}'
       : > emitted ;;
+    *'"method":"turn/interrupt"'*)
+      [[ "$request" == *'"threadId":"helper"'* && "$request" == *'"turnId":"child-turn"'* ]] || exit 30
+      printf '%s\n' '{"method":"turn/completed","params":{"threadId":"helper","turn":{"id":"child-turn","status":"interrupted"}}}' ;;
   esac
 done
 "#;
@@ -196,6 +212,7 @@ fn offline_turn() -> Result<()> {
     if std::env::var_os("LAUNCHER_OFFLINE_TEST_CHILD").is_some() {
         let root = std::env::current_dir()?;
         run_fixture(&root, Scenario::Single)?;
+        run_fixture(&root, Scenario::Subagent)?;
         run_fixture(&root, Scenario::OfflineApproval)?;
         run_fixture(&root, Scenario::DelayedQueue)?;
         run_fixture(&root, Scenario::Unseeded)?;
@@ -231,6 +248,7 @@ fn offline_turn() -> Result<()> {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Scenario {
     Single,
+    Subagent,
     OfflineApproval,
     DelayedQueue,
     Unseeded,
@@ -256,6 +274,9 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
     }
     if scenario == Scenario::Queued {
         fs::create_dir(dir.join(".git"))?;
+    }
+    if scenario == Scenario::Subagent {
+        fs::write(dir.join("child"), b"")?;
     }
     let binary = dir.join("fixture-codex");
     fs::write(&binary, FAKE)?;
@@ -590,13 +611,73 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
             observer.close()?;
         }
         let mut second = Wire::open(addr, &token).context("reconnecting after submission")?;
-        ensure!(
-            matches!(
-                second.request(sid, Uuid::nil(), Command::AttachSession)?,
-                ResponsePayload::SessionRuntime { runtime_id: Some(id), .. } if id == rid
-            ),
-            "runtime lost when submitting client disconnected"
-        );
+        let ResponsePayload::SessionRuntime {
+            runtime_id: Some(active),
+            subagents,
+            ..
+        } = second.request(sid, Uuid::nil(), Command::AttachSession)?
+        else {
+            bail!("runtime lost when submitting client disconnected")
+        };
+        ensure!(active == rid);
+        if scenario == Scenario::Subagent {
+            let frames = subagents.context("missing child snapshot")?;
+            ensure!(
+                frames.len() == 1 && frames[0].runtime_id == rid && frames[0].session_id == sid
+            );
+            let item = &frames[0].event.payload;
+            ensure!(item["key"]["providerId"] == "helper" && item["canStop"] == true);
+            ensure!(
+                item["output"]
+                    .as_str()
+                    .is_some_and(|log| log.contains("pwd") && log.contains("found"))
+            );
+            ensure!(item["controlId"] == "child-turn");
+            ensure!(item["outputTruncated"] == true);
+            let stale = second.request(
+                sid,
+                rid,
+                Command::StopBackgroundWork {
+                    key: item["key"].clone(),
+                    control_id: "previous-turn".into(),
+                },
+            );
+            ensure!(matches!(stale, Err(ref error) if error.to_string().starts_with("RPC:")));
+            second.request(
+                sid,
+                rid,
+                Command::StopBackgroundWork {
+                    key: item["key"].clone(),
+                    control_id: "child-turn".into(),
+                },
+            )?;
+            loop {
+                let ResponsePayload::SessionRuntime {
+                    subagents: Some(children),
+                    ..
+                } = second.request(sid, Uuid::nil(), Command::AttachSession)?
+                else {
+                    bail!("missing stop state")
+                };
+                if children.iter().any(|f| {
+                    f.event.payload["status"] == "stopped" && f.event.payload["canStop"] == false
+                }) {
+                    break;
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "only the requested child should be interrupted"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            ensure!(
+                !second
+                    .events
+                    .iter()
+                    .any(|frame| frame.event.kind == "backgroundWork"
+                        && frame.event.payload["type"] == "stopFailed")
+            );
+        }
         let ResponsePayload::Session {
             session: Some(hydrated),
         } = second.request(
@@ -615,7 +696,10 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
             .collect::<Vec<_>>();
         let text = events
             .iter()
-            .any(|e| e.kind == "textDelta" && e.payload == "offline-assistant");
+            .filter(|e| e.kind == "textDelta")
+            .filter_map(|e| e.payload.as_str())
+            .collect::<String>()
+            == "offline-assistant".repeat(expected_turns);
         let done = events
             .iter()
             .any(|e| e.kind == "turnFinished" && e.payload["success"] == true);
@@ -799,6 +883,9 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
         thread::sleep(Duration::from_millis(10));
     }
     drop(backend);
+    if scenario == Scenario::Subagent {
+        verify_restarted_history(&dir, sid, rid)?;
+    }
     let store = StateStore::daemon(db.clone());
     let mut state = store.load()?;
     let saved = state
@@ -828,4 +915,93 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
         "offline output missing or duplicated"
     );
     Ok(())
+}
+
+// A new backend opens the same SQLite database. No connected driver, CLI
+// process or in-memory replay window survives the restart.
+fn verify_restarted_history(dir: &Path, sid: Uuid, rid: Uuid) -> Result<()> {
+    let backend = Arc::new(LauncherBackend::new(
+        DaemonSettingsStore::open(dir.join("settings.json"))?,
+        StateStore::daemon(dir.join("app.db")),
+    )?);
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let token = Uuid::new_v4().to_string();
+    let server = {
+        let shutdown = shutdown.clone();
+        let token = token.clone();
+        thread::spawn(move || serve(listener, token, backend, shutdown, ServerOptions::default()))
+    };
+    let result = (|| -> Result<()> {
+        let mut client = Wire::open(addr, &token)?;
+        ensure!(matches!(
+            client.request(sid, Uuid::nil(), Command::AttachSession)?,
+            ResponsePayload::SessionRuntime {
+                runtime_id: None,
+                ..
+            }
+        ));
+        let ResponsePayload::SubagentHistory {
+            entries,
+            next_before: None,
+        } = client.request(
+            sid,
+            Uuid::nil(),
+            Command::ListSubagents {
+                session_id: sid,
+                before: None,
+            },
+        )?
+        else {
+            bail!("history lookup failed")
+        };
+        ensure!(entries.len() == 1);
+        let entry = &entries[0];
+        ensure!(entry.runtime_id == rid && entry.item.key.provider_id == "helper");
+        ensure!(!entry.item.can_stop && entry.item.control_id.is_none());
+        ensure!(entry.item.status == launcher_protocol::model::BackgroundWorkStatus::Stopped);
+        ensure!(entry.item.output.is_none() && !entry.item.output_truncated);
+        ensure!(entry.item.origin_activity_id.as_deref() == Some("spawn"));
+        let mut output = String::new();
+        loop {
+            let ResponsePayload::SubagentOutput {
+                text,
+                next_offset,
+                total_bytes,
+            } = client.request(
+                sid,
+                Uuid::nil(),
+                Command::ReadSubagentOutput {
+                    session_id: sid,
+                    id: entry.id,
+                    offset: output.len() as u64,
+                },
+            )?
+            else {
+                bail!("missing output page")
+            };
+            ensure!(total_bytes == entry.output_bytes && !text.is_empty());
+            output.push_str(&text);
+            let Some(next) = next_offset else { break };
+            ensure!(next == output.len() as u64 && next < total_bytes);
+        }
+        ensure!(output.len() as u64 == entry.output_bytes);
+        ensure!(output.starts_with(&format!("开头{}末尾", "0".repeat(600_000))));
+        ensure!(
+            output.contains("pwd")
+                && output.contains("found")
+                && !output.contains("offline-assistant")
+        );
+        println!(
+            "Recovered {} child bytes without starting a provider",
+            output.len()
+        );
+        client.close()
+    })();
+    shutdown.store(true, Ordering::Release);
+    server
+        .join()
+        .map_err(|_| anyhow::anyhow!("restarted server panicked"))??;
+    result
 }

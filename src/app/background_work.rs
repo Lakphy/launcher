@@ -1,5 +1,7 @@
 use super::*;
 
+mod history;
+
 const MAX_BACKGROUND_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_SETTLED_BACKGROUND_ITEMS: usize = 24;
 const OUTPUT_CACHE_REFRESH_INTERVAL: Duration = Duration::from_millis(100);
@@ -14,12 +16,17 @@ const AGENT_THREAD_ID_COPY_CONTROL_ID: &str = "background-summary-copy-agent-thr
 
 #[derive(Default)]
 pub(super) struct BackgroundWorkRegistry {
+    history: Option<Box<history::History>>,
     items: HashMap<BackgroundWorkKey, BackgroundWorkItem>,
     order: Vec<BackgroundWorkKey>,
+    // One tool can launch or wait for several agents. Build the index on
+    // updates so each visible activity row only visits its own children.
+    by_activity: HashMap<String, Vec<BackgroundWorkKey>>,
     /// GPUI's shared text makes repainting a long log O(1). It is rebuilt only
     /// when provider output changes, never from the panel's render path.
     rendered_output: HashMap<BackgroundWorkKey, SharedString>,
     dirty_output: HashSet<BackgroundWorkKey>,
+    pending_output: HashMap<BackgroundWorkKey, Uuid>,
     last_output_cache_refresh: Option<Instant>,
     output_viewports: HashMap<BackgroundWorkKey, BackgroundOutputViewport>,
     selection: TranscriptSelection,
@@ -42,7 +49,10 @@ impl Default for BackgroundOutputViewport {
 
 #[derive(Clone)]
 struct BackgroundSummaryEntry {
-    item: BackgroundWorkItem,
+    key: BackgroundWorkKey,
+    title: String,
+    status: BackgroundWorkStatus,
+    can_stop: bool,
     row_focus: FocusHandle,
     stop_focus: FocusHandle,
 }
@@ -63,6 +73,7 @@ struct TaskIdentifiers {
 #[derive(Clone)]
 struct TaskIdentifierSection {
     values: TaskIdentifiers,
+    history_focus: FocusHandle,
     task_id_copy_focus: FocusHandle,
     agent_cli_thread_id_copy_focus: FocusHandle,
     task_id_copied: bool,
@@ -82,20 +93,27 @@ impl BackgroundWorkRegistry {
     fn apply(&mut self, event: BackgroundWorkEvent) {
         match event {
             BackgroundWorkEvent::Upsert(item) => self.upsert(item),
-            BackgroundWorkEvent::OutputDelta { key, delta } => self.append_output(&key, &delta),
+            BackgroundWorkEvent::OutputDelta { key, delta } => {
+                return self.append_output(&key, &delta);
+            }
             BackgroundWorkEvent::ReconcileProcesses { items } => self.reconcile_processes(items),
             BackgroundWorkEvent::ReconcileLive { items } => self.reconcile_live(items),
             BackgroundWorkEvent::StopRequested(key) => {
-                if let Some(item) = self.items.get_mut(&key) {
+                if let Some(item) = self.items.get_mut(&key)
+                    && can_stop_work(item)
+                {
                     item.status = BackgroundWorkStatus::Stopping;
                     item.updated_at_ms = unix_time_millis();
                 }
             }
-            BackgroundWorkEvent::StopFailed { key, message } => {
-                if let Some(item) = self
-                    .items
-                    .get_mut(&key)
-                    .filter(|item| item.status.is_live())
+            BackgroundWorkEvent::StopFailed {
+                key,
+                control_id,
+                message,
+            } => {
+                if let Some(item) = self.items.get_mut(&key)
+                    && item.status.is_live()
+                    && (control_id.is_none() || control_id == item.control_id)
                 {
                     item.status = match item.key.kind {
                         BackgroundWorkKind::Monitor => BackgroundWorkStatus::Monitoring,
@@ -133,11 +151,26 @@ impl BackgroundWorkRegistry {
         }
 
         bound_output(&mut incoming);
+        if let Some(origin) = incoming.origin_activity_id.as_deref()
+            && self
+                .items
+                .get(&key)
+                .and_then(|item| item.origin_activity_id.as_deref())
+                != Some(origin)
+        {
+            self.unlink_activity(&key);
+            self.by_activity
+                .entry(origin.to_owned())
+                .or_default()
+                .push(key.clone());
+        }
         self.output_viewports.entry(key.clone()).or_default();
         let output_changed;
         if let Some(current) = self.items.get_mut(&incoming.key) {
-            let preserve_stopping =
-                current.status == BackgroundWorkStatus::Stopping && incoming.status.is_stoppable();
+            let preserve_stopping = current.status == BackgroundWorkStatus::Stopping
+                && incoming.status.is_stoppable()
+                && (current.control_id == incoming.control_id
+                    || (key.kind != BackgroundWorkKind::Subagent && incoming.control_id.is_none()));
             if incoming.title.is_empty() {
                 incoming.title.clone_from(&current.title);
             }
@@ -145,7 +178,16 @@ impl BackgroundWorkRegistry {
             merge_option(&mut current.detail, incoming.detail);
             merge_option(&mut current.command, incoming.command);
             merge_option(&mut current.cwd, incoming.cwd);
-            if let Some(output) = incoming.output {
+            if let Some(output) = incoming.output
+                && !(key.kind == BackgroundWorkKind::Subagent
+                    && incoming.output_truncated
+                    && current
+                        .output
+                        .as_ref()
+                        .is_some_and(|old| old.ends_with(&output)))
+            {
+                // Attach snapshots have a smaller log budget. A matching
+                // truncated suffix must not discard the longer local log.
                 output_changed = current.output.as_ref() != Some(&output)
                     || current.output_truncated != incoming.output_truncated;
                 current.output = Some(output);
@@ -155,7 +197,12 @@ impl BackgroundWorkRegistry {
             }
             merge_option(&mut current.duration_ms, incoming.duration_ms);
             merge_option(&mut current.exit_code, incoming.exit_code);
-            merge_option(&mut current.control_id, incoming.control_id);
+            if key.kind == BackgroundWorkKind::Subagent {
+                // A snapshot can revoke control of a still-running agent.
+                current.control_id = incoming.control_id;
+            } else {
+                merge_option(&mut current.control_id, incoming.control_id);
+            }
             merge_option(&mut current.origin_activity_id, incoming.origin_activity_id);
             merge_option(&mut current.role, incoming.role);
             merge_option(&mut current.model, incoming.model);
@@ -163,11 +210,9 @@ impl BackgroundWorkRegistry {
             current.started_at_ms = current.started_at_ms.min(incoming.started_at_ms);
             current.updated_at_ms = current.updated_at_ms.max(incoming.updated_at_ms);
             current.background |= incoming.background;
-            current.can_stop = if incoming.status.is_live() {
-                current.can_stop || incoming.can_stop
-            } else {
-                false
-            };
+            current.can_stop = incoming.status.is_live()
+                && (incoming.can_stop
+                    || (key.kind != BackgroundWorkKind::Subagent && current.can_stop));
             if !preserve_stopping {
                 current.status = incoming.status;
             }
@@ -201,6 +246,23 @@ impl BackgroundWorkRegistry {
         self.dirty_output.insert(key.clone());
     }
 
+    fn restore_subagents(&mut self, items: Vec<BackgroundWorkItem>) {
+        // The daemon owns both the current turn id and any in-flight stop.
+        // Mark missing live children lost, and clear stale local "stopping"
+        // before applying authoritative statuses. Leave process controls alone.
+        for item in self.items.values_mut() {
+            if item.key.kind == BackgroundWorkKind::Subagent && item.status.is_live() {
+                item.status = BackgroundWorkStatus::Lost;
+                item.can_stop = false;
+                item.control_id = None;
+            }
+        }
+        for item in items {
+            self.upsert(item);
+        }
+        self.trim_settled();
+    }
+
     fn reconcile_processes(&mut self, items: Vec<BackgroundWorkItem>) {
         let present = items
             .iter()
@@ -232,7 +294,10 @@ impl BackgroundWorkRegistry {
             .collect::<HashSet<_>>();
         let now = unix_time_millis();
         for item in self.items.values_mut() {
-            if item.background && item.status.is_live() && !present.contains(&item.key) {
+            if (item.background || item.key.kind == BackgroundWorkKind::Subagent)
+                && item.status.is_live()
+                && !present.contains(&item.key)
+            {
                 item.status = BackgroundWorkStatus::Lost;
                 item.can_stop = false;
                 item.updated_at_ms = now;
@@ -243,37 +308,51 @@ impl BackgroundWorkRegistry {
         }
     }
 
+    fn unlink_activity(&mut self, key: &BackgroundWorkKey) {
+        if let Some(origin) = self
+            .items
+            .get(key)
+            .and_then(|item| item.origin_activity_id.as_ref())
+            && let Some(keys) = self.by_activity.get_mut(origin)
+        {
+            keys.retain(|candidate| candidate != key);
+            if keys.is_empty() {
+                self.by_activity.remove(origin);
+            }
+        }
+    }
+
     fn remove(&mut self, key: &BackgroundWorkKey) {
+        self.unlink_activity(key);
         self.items.remove(key);
         self.rendered_output.remove(key);
         self.dirty_output.remove(key);
+        self.pending_output.remove(key);
         self.output_viewports.remove(key);
         self.order.retain(|entry| entry != key);
     }
 
     fn trim_settled(&mut self) {
+        if self.items.len() <= MAX_SETTLED_BACKGROUND_ITEMS {
+            return;
+        }
         let mut settled = self
             .order
             .iter()
-            .filter_map(|key| self.items.get(key).map(|item| (key, item)))
-            .filter(|(_, item)| !item.status.is_live())
-            .count();
-        if settled <= MAX_SETTLED_BACKGROUND_ITEMS {
+            .filter_map(|key| self.items.get(key))
+            .filter(|item| !item.status.is_live())
+            .collect::<Vec<_>>();
+        if settled.len() <= MAX_SETTLED_BACKGROUND_ITEMS {
             return;
         }
-        let stale = self.order.clone();
+        // A long-running child may start first and finish last.
+        settled.sort_by_key(|item| item.updated_at_ms);
+        let stale = settled[..settled.len() - MAX_SETTLED_BACKGROUND_ITEMS]
+            .iter()
+            .map(|item| item.key.clone())
+            .collect::<Vec<_>>();
         for key in stale {
-            if settled <= MAX_SETTLED_BACKGROUND_ITEMS {
-                break;
-            }
-            if self
-                .items
-                .get(&key)
-                .is_some_and(|item| !item.status.is_live())
-            {
-                self.remove(&key);
-                settled -= 1;
-            }
+            self.remove(&key);
         }
     }
 
@@ -284,6 +363,7 @@ impl BackgroundWorkRegistry {
             item.can_stop = false;
             item.updated_at_ms = now;
         }
+        self.trim_settled();
     }
 
     fn settle_foreground(&mut self, status: BackgroundWorkStatus) {
@@ -305,6 +385,7 @@ impl BackgroundWorkRegistry {
                 self.remove(&key);
             }
         }
+        self.trim_settled();
     }
 
     fn has_live(&self) -> bool {
@@ -341,34 +422,46 @@ impl BackgroundWorkRegistry {
         self.selection.selection.borrow().selected_text()
     }
 
-    fn refresh_output_cache(&mut self) -> bool {
-        if self.dirty_output.is_empty()
-            || self
-                .last_output_cache_refresh
-                .is_some_and(|last| last.elapsed() < OUTPUT_CACHE_REFRESH_INTERVAL)
-        {
+    fn begin_output_refresh(&mut self, key: &BackgroundWorkKey) -> Option<(Uuid, String)> {
+        if self.output_refresh_delay(key)? != Duration::ZERO {
+            return None;
+        }
+        self.dirty_output.remove(key);
+        let text = self.items.get(key)?.output.clone()?;
+        let request = Uuid::new_v4();
+        self.pending_output.insert(key.clone(), request);
+        self.last_output_cache_refresh = Some(Instant::now());
+        Some((request, text))
+    }
+
+    fn finish_output_refresh(
+        &mut self,
+        key: &BackgroundWorkKey,
+        request: Uuid,
+        text: String,
+    ) -> bool {
+        if self.pending_output.get(key) != Some(&request) {
             return false;
         }
-        let dirty = std::mem::take(&mut self.dirty_output);
-        for key in dirty {
-            if let Some(output) = self.items.get(&key).and_then(|item| item.output.as_deref()) {
-                self.rendered_output
-                    .insert(key.clone(), SharedString::from(strip_ansi(output)));
-                if let Some(viewport) = self.output_viewports.get(&key) {
-                    viewport.scroll_handle.scroll_to_bottom();
-                }
-            }
+        self.pending_output.remove(key);
+        self.rendered_output.insert(key.clone(), text.into());
+        if let Some(viewport) = self.output_viewports.get(key) {
+            viewport.scroll_handle.scroll_to_bottom();
         }
-        self.last_output_cache_refresh = Some(Instant::now());
         true
     }
 
-    fn output_refresh_delay(&self) -> Option<Duration> {
-        (!self.dirty_output.is_empty()).then(|| {
+    fn output_refresh_delay(&self, key: &BackgroundWorkKey) -> Option<Duration> {
+        if !self.dirty_output.contains(key) || self.pending_output.contains_key(key) {
+            return None;
+        }
+        // The first look at a different task should not wait for its sibling.
+        Some(
             self.last_output_cache_refresh
+                .filter(|_| self.rendered_output.contains_key(key))
                 .map(|last| OUTPUT_CACHE_REFRESH_INTERVAL.saturating_sub(last.elapsed()))
-                .unwrap_or_default()
-        })
+                .unwrap_or_default(),
+        )
     }
 }
 
@@ -376,6 +469,15 @@ fn merge_option<T>(target: &mut Option<T>, incoming: Option<T>) {
     if incoming.is_some() {
         *target = incoming;
     }
+}
+
+fn can_stop_work(item: &BackgroundWorkItem) -> bool {
+    item.status.is_stoppable()
+        && item.can_stop
+        && item
+            .control_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
 }
 
 fn output_tail(text: &str, limit: usize) -> &str {
@@ -508,11 +610,60 @@ fn work_elapsed(item: &BackgroundWorkItem) -> String {
 }
 
 impl Launcher {
+    fn visible_background_output(&self) -> Option<(Uuid, &BackgroundWorkKey)> {
+        if !self.right_panel_visible || self.active_page.is_some() {
+            return None;
+        }
+        let RightPanelSurface::BackgroundWork { key, .. } = self.active_right_panel_surface()?
+        else {
+            return None;
+        };
+        Some((self.state.selected_session?, key))
+    }
+
     pub(super) fn background_output_refresh_delay(&self) -> Option<Duration> {
+        let (session_id, key) = self.visible_background_output()?;
         self.background_work
-            .values()
-            .filter_map(BackgroundWorkRegistry::output_refresh_delay)
-            .min()
+            .get(&session_id)?
+            .output_refresh_delay(key)
+    }
+
+    fn refresh_visible_background_output(&mut self, cx: &mut Context<Self>) {
+        let Some((session_id, key)) = self.visible_background_output() else {
+            return;
+        };
+        let key = key.clone();
+        let Some((request, text)) = self
+            .background_work
+            .get_mut(&session_id)
+            .and_then(|registry| registry.begin_output_refresh(&key))
+        else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let output = cx
+                .background_executor()
+                .spawn(async move {
+                    if text.contains('\u{1b}') {
+                        strip_ansi(&text)
+                    } else {
+                        text
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(registry) = this.background_work.get_mut(&session_id)
+                    && registry.finish_output_refresh(&key, request, output)
+                    && this.visible_background_output() == Some((session_id, &key))
+                {
+                    if this.background_output_refresh_delay().is_some() {
+                        signal_event_pump(&this.event_wake_tx);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn observe_foreground_command_activity(
@@ -571,6 +722,13 @@ impl Launcher {
             .apply(event);
     }
 
+    pub(super) fn restore_subagents(&mut self, session_id: Uuid, items: Vec<BackgroundWorkItem>) {
+        self.background_work
+            .entry(session_id)
+            .or_default()
+            .restore_subagents(items);
+    }
+
     pub(super) fn mark_background_work_lost(&mut self, session_id: Uuid) {
         if let Some(registry) = self.background_work.get_mut(&session_id) {
             registry.mark_live_lost();
@@ -610,22 +768,21 @@ impl Launcher {
         &self,
         session_id: Uuid,
         activity_id: &str,
-    ) -> Option<&BackgroundWorkItem> {
-        self.background_work
-            .get(&session_id)?
-            .items
-            .values()
-            .find(|item| item.origin_activity_id.as_deref() == Some(activity_id))
+    ) -> Vec<&BackgroundWorkItem> {
+        let Some(registry) = self.background_work.get(&session_id) else {
+            return Vec::new();
+        };
+        registry
+            .by_activity
+            .get(activity_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|key| registry.items.get(key))
+            .collect()
     }
 
     pub(super) fn maybe_refresh_background_work(&mut self, cx: &mut Context<Self>) {
-        let mut output_changed = false;
-        for registry in self.background_work.values_mut() {
-            output_changed |= registry.refresh_output_cache();
-        }
-        if output_changed {
-            cx.notify();
-        }
+        self.refresh_visible_background_output(cx);
         let selected = self.state.selected_session;
         for (session_id, runtime) in &mut self.runtimes {
             let should_refresh = selected == Some(*session_id)
@@ -699,7 +856,7 @@ impl Launcher {
             .background_work
             .get(&session_id)
             .and_then(|registry| registry.items.get(&key))
-            .filter(|item| item.status.is_stoppable() && item.can_stop)
+            .filter(|item| can_stop_work(item))
             .and_then(|item| item.control_id.clone());
         let Some(control_id) = control_id else {
             return;
@@ -746,6 +903,7 @@ impl Launcher {
         let session_id = session.map(|session| session.id);
         let identifiers = session.map(|session| TaskIdentifierSection {
             values: TaskIdentifiers::from(session),
+            history_focus: self.transcript_control_focus("open-subagent-history", cx),
             task_id_copy_focus: self.transcript_control_focus(TASK_ID_COPY_CONTROL_ID, cx),
             agent_cli_thread_id_copy_focus: self
                 .transcript_control_focus(AGENT_THREAD_ID_COPY_CONTROL_ID, cx),
@@ -758,7 +916,6 @@ impl Launcher {
                 registry
                     .ordered_items()
                     .into_iter()
-                    .cloned()
                     .map(|item| {
                         let kind = item.key.kind as u8;
                         let provider_id = &item.key.provider_id;
@@ -771,7 +928,10 @@ impl Launcher {
                                 format!("background-summary-stop-{provider_id}-{kind}"),
                                 cx,
                             ),
-                            item,
+                            key: item.key.clone(),
+                            title: item.title.clone(),
+                            status: item.status,
+                            can_stop: can_stop_work(item),
                         }
                     })
                     .collect::<Vec<_>>()
@@ -1143,9 +1303,8 @@ impl Launcher {
         let selection = registry
             .map(|registry| registry.selection.clone())
             .unwrap_or_default();
-        let status_color = work_status_color(item.status, theme);
         let stop = session_id.and_then(|session_id| {
-            (item.status.is_stoppable() && item.can_stop).then(|| {
+            can_stop_work(item).then(|| {
                 let focus = self.transcript_control_focus(
                     format!(
                         "background-surface-stop-{}-{}",
@@ -1200,8 +1359,30 @@ impl Launcher {
                     })
             })
         });
-        let card = div()
+        div()
+            .id("background-work-surface")
+            .tab_group()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(12.0))
+            .child(self.render_work_card(item, output, Some(output_viewport), selection, stop, cx))
+    }
+
+    fn render_work_card(
+        &self,
+        item: &BackgroundWorkItem,
+        output: Option<SharedString>,
+        output_viewport: Option<BackgroundOutputViewport>,
+        selection: TranscriptSelection,
+        stop: Option<Stateful<Div>>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = Theme::current(cx);
+        let status_color = work_status_color(item.status, theme);
+        div()
             .w_full()
+            .flex_none()
             .flex()
             .flex_col()
             .rounded(tokens::radius::md())
@@ -1256,28 +1437,14 @@ impl Launcher {
                     )
                     .when_some(stop, |header, stop| header.child(stop)),
             )
-            .child(self.render_background_work_detail(
-                item,
-                output,
-                output_viewport,
-                selection,
-                cx,
-            ));
-        div()
-            .id("background-work-surface")
-            .tab_group()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p(px(12.0))
-            .child(card)
+            .child(self.render_background_work_detail(item, output, output_viewport, selection, cx))
     }
 
     fn render_background_work_detail(
         &self,
         item: &BackgroundWorkItem,
         output: Option<SharedString>,
-        output_viewport: BackgroundOutputViewport,
+        output_viewport: Option<BackgroundOutputViewport>,
         selection: TranscriptSelection,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1373,7 +1540,7 @@ impl Launcher {
                 .child(
                     div()
                         .relative()
-                        .max_h(px(320.0))
+                        .when(output_viewport.is_some(), |el| el.max_h(px(320.0)))
                         .rounded(tokens::radius::sm())
                         .overflow_hidden()
                         .bg(theme.terminal)
@@ -1384,12 +1551,14 @@ impl Launcher {
                                     "background-output-scroll-{}-{}",
                                     item.key.provider_id, item.key.kind as u8
                                 )))
-                                .max_h(px(320.0))
-                                .overflow_y_scroll()
-                                .track_scroll(&output_viewport.scroll_handle)
-                                .on_scroll_wheel({
-                                    let scroll = output_viewport.scroll_handle.clone();
-                                    move |_, _, cx| contain_scroll(&scroll, cx)
+                                .when_some(output_viewport.as_ref(), |el, viewport| {
+                                    let scroll = viewport.scroll_handle.clone();
+                                    el.max_h(px(320.0))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&scroll)
+                                        .on_scroll_wheel(move |_, _, cx| {
+                                            contain_scroll(&scroll, cx)
+                                        })
                                 })
                                 .p(px(8.0))
                                 .text_size(tokens::font::subhead())
@@ -1398,10 +1567,12 @@ impl Launcher {
                                 .text_color(theme.text_secondary)
                                 .child(output_text),
                         )
-                        .child(scrollbar::vertical(
-                            &output_viewport.scroll_handle,
-                            &output_viewport.scrollbar,
-                        ))
+                        .when_some(output_viewport, |el, viewport| {
+                            el.child(scrollbar::vertical(
+                                &viewport.scroll_handle,
+                                &viewport.scrollbar,
+                            ))
+                        })
                         .child(background_work_selection_input(selection)),
                 ),
         )
@@ -1449,12 +1620,12 @@ fn render_background_summary_card(
     let theme = Theme::current(cx);
     let processes = entries
         .iter()
-        .filter(|entry| entry.item.key.kind != BackgroundWorkKind::Subagent)
+        .filter(|entry| entry.key.kind != BackgroundWorkKind::Subagent)
         .cloned()
         .collect::<Vec<_>>();
     let agents = entries
         .iter()
-        .filter(|entry| entry.item.key.kind == BackgroundWorkKind::Subagent)
+        .filter(|entry| entry.key.kind == BackgroundWorkKind::Subagent)
         .cloned()
         .collect::<Vec<_>>();
     let mut content = div()
@@ -1466,8 +1637,7 @@ fn render_background_summary_card(
         .flex_col()
         .gap(px(8.0));
     let has_environment = environment.is_some();
-    let has_background = !processes.is_empty() || !agents.is_empty();
-    let has_identifiers = identifiers.is_some();
+    let has_background = !processes.is_empty() || !agents.is_empty() || identifiers.is_some();
     if let Some(environment) = environment {
         content = content.child(render_environment_summary_section(
             environment,
@@ -1478,6 +1648,26 @@ fn render_background_summary_card(
     }
     if has_environment && has_background {
         content = content.child(div().mx(px(8.0)).h(px(1.0)).bg(theme.border));
+    }
+    if let Some(identifiers) = &identifiers {
+        let history_handle = handle.clone();
+        let history_weak = weak.clone();
+        content = content.child(render_environment_action_row(
+            "open-subagent-history",
+            &identifiers.history_focus,
+            "icons/bot.svg",
+            tr!("background.history"),
+            true,
+            false,
+            Some(icon("icons/chevron-right.svg", 13.0, theme.text_tertiary).into_any_element()),
+            &theme,
+            move |window, cx| {
+                history_handle.close(window, cx);
+                let _ = history_weak.update(cx, |this, cx| {
+                    this.open_subagent_history(session_id, window, cx);
+                });
+            },
+        ));
     }
     if !processes.is_empty() {
         content = content.child(render_background_summary_section(
@@ -1499,10 +1689,8 @@ fn render_background_summary_card(
             &theme,
         ));
     }
-    if has_identifiers && (has_environment || has_background) {
-        content = content.child(div().mx(px(8.0)).h(px(1.0)).bg(theme.border));
-    }
     if let Some(identifiers) = identifiers {
+        content = content.child(div().mx(px(8.0)).h(px(1.0)).bg(theme.border));
         content = content.child(render_task_identifiers_section(identifiers, weak, &theme));
     }
     div()
@@ -1836,7 +2024,7 @@ fn render_background_summary_row(
     weak: WeakEntity<Launcher>,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let item = entry.item;
+    let item = &entry;
     let group_name = SharedString::from(format!(
         "background-summary-group-{}-{}",
         item.key.provider_id, item.key.kind as u8
@@ -1848,7 +2036,7 @@ fn render_background_summary_row(
             .flex()
             .items_center()
             .justify_center()
-            .when(item.status.is_stoppable() && item.can_stop, |status| {
+            .when(item.can_stop, |status| {
                 status.group_hover(group_name.clone(), |style| style.invisible())
             })
             .child(rendered_work_status_icon(
@@ -1857,7 +2045,7 @@ fn render_background_summary_row(
                 work_status_color(item.status, *theme),
             ))
     });
-    let stop = (item.status.is_stoppable() && item.can_stop).then(|| {
+    let stop = item.can_stop.then(|| {
         let click_key = item.key.clone();
         let click_weak = weak.clone();
         let key_key = item.key.clone();
@@ -1962,6 +2150,15 @@ fn render_background_summary_row(
                 })
                 .child(single_line_label(&item.title)),
         )
+        .when(!is_process, |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .text_size(tokens::font::caption())
+                    .text_color(theme.text_secondary)
+                    .child(work_status_label(item.status)),
+            )
+        })
         .children(trailing)
         .on_click(move |_, window, cx| {
             click_handle.close(window, cx);
@@ -2091,11 +2288,129 @@ mod tests {
     fn polling_does_not_reopen_a_pending_stop() {
         let mut registry = BackgroundWorkRegistry::default();
         let key = BackgroundWorkKey::new(BackgroundWorkKind::Process, "one");
-        registry.upsert(item("one", BackgroundWorkStatus::Running, true));
+        let mut process = item("one", BackgroundWorkStatus::Running, true);
+        process.control_id = Some("process".into());
+        process.can_stop = true;
+        registry.upsert(process);
         registry.apply(BackgroundWorkEvent::StopRequested(key.clone()));
         registry.upsert(item("one", BackgroundWorkStatus::Running, true));
         assert_eq!(registry.items[&key].status, BackgroundWorkStatus::Stopping);
         assert!(!registry.items[&key].status.is_stoppable());
+    }
+
+    #[test]
+    fn one_activity_keeps_all_agents_and_refresh_can_revoke_control() {
+        let mut registry = BackgroundWorkRegistry::default();
+        let agent = |id: &str| {
+            let mut work = BackgroundWorkItem::new(
+                BackgroundWorkKind::Subagent,
+                id,
+                id,
+                BackgroundWorkStatus::Running,
+            );
+            work.origin_activity_id = Some("spawn".into());
+            work.background = true;
+            work
+        };
+        let mut first = agent("one");
+        let key = first.key.clone();
+        first.can_stop = true;
+        assert!(!can_stop_work(&first));
+        first.control_id = Some("task-1".into());
+        registry.upsert(first);
+        assert!(can_stop_work(&registry.items[&key]));
+        registry.upsert(agent("two"));
+        registry.append_output(&key, "progress");
+        let mut partial = agent("one");
+        partial.output = Some("gress".into());
+        partial.output_truncated = true;
+        registry.upsert(partial);
+        assert_eq!(registry.items[&key].output.as_deref(), Some("progress"));
+        assert!(!registry.items[&key].output_truncated);
+        registry.upsert(agent("one"));
+        assert!(!can_stop_work(&registry.items[&key]));
+        assert_eq!(registry.items[&key].control_id, None);
+        assert_eq!(registry.by_activity["spawn"].len(), 2);
+        registry.settle_foreground(BackgroundWorkStatus::Completed);
+        assert_eq!(registry.counts(), (0, 2));
+        let mut snapshot = agent("one");
+        snapshot.status = BackgroundWorkStatus::Completed;
+        snapshot.output = Some("final".into());
+        registry.upsert(snapshot);
+        registry.apply(BackgroundWorkEvent::StopFailed {
+            key: key.clone(),
+            control_id: None,
+            message: "late".into(),
+        });
+        assert_eq!(registry.items[&key].output.as_deref(), Some("final"));
+        assert_eq!(registry.items[&key].status, BackgroundWorkStatus::Completed);
+        registry.remove(&key);
+        assert_eq!(registry.by_activity["spawn"], vec![agent("two").key]);
+    }
+
+    #[test]
+    fn replacing_a_stop_target_drops_the_old_request_and_ignores_its_failure() {
+        for kind in [BackgroundWorkKind::Process, BackgroundWorkKind::Subagent] {
+            let mut registry = BackgroundWorkRegistry::default();
+            let mut work =
+                BackgroundWorkItem::new(kind, "id", "Work", BackgroundWorkStatus::Running);
+            let key = work.key.clone();
+            work.control_id = Some("old".into());
+            work.can_stop = true;
+            registry.upsert(work.clone());
+            registry.apply(BackgroundWorkEvent::StopRequested(key.clone()));
+            work.control_id = Some("new".into());
+            registry.upsert(work);
+            assert!(can_stop_work(&registry.items[&key]));
+            registry.apply(BackgroundWorkEvent::StopRequested(key.clone()));
+            registry.apply(BackgroundWorkEvent::StopFailed {
+                key: key.clone(),
+                control_id: Some("old".into()),
+                message: "late".into(),
+            });
+            assert_eq!(registry.items[&key].status, BackgroundWorkStatus::Stopping);
+            assert_eq!(registry.items[&key].detail, None);
+            registry.apply(BackgroundWorkEvent::StopFailed {
+                key: key.clone(),
+                control_id: Some("new".into()),
+                message: "denied".into(),
+            });
+            assert!(can_stop_work(&registry.items[&key]));
+            assert_eq!(registry.items[&key].detail.as_deref(), Some("denied"));
+        }
+    }
+
+    #[test]
+    fn restoring_children_clears_stale_stops_and_leaves_processes_alone() {
+        let mut registry = BackgroundWorkRegistry::default();
+        let mut child = BackgroundWorkItem::new(
+            BackgroundWorkKind::Subagent,
+            "a",
+            "Worker",
+            BackgroundWorkStatus::Running,
+        );
+        child.control_id = Some("old".into());
+        child.can_stop = true;
+        let process = item("shell", BackgroundWorkStatus::Running, true);
+        registry.upsert(process.clone());
+        registry.upsert(child.clone());
+        registry.apply(BackgroundWorkEvent::StopRequested(child.key.clone()));
+        assert_eq!(
+            registry.items[&child.key].status,
+            BackgroundWorkStatus::Stopping
+        );
+        child.control_id = Some("new".into());
+        registry.restore_subagents(vec![child.clone()]);
+        assert!(can_stop_work(&registry.items[&child.key]));
+        registry.restore_subagents(vec![]);
+        assert_eq!(
+            registry.items[&child.key].status,
+            BackgroundWorkStatus::Lost
+        );
+        assert_eq!(
+            registry.items[&process.key].status,
+            BackgroundWorkStatus::Running
+        );
     }
 
     #[test]
@@ -2114,13 +2429,44 @@ mod tests {
     }
 
     #[test]
+    fn only_the_open_log_is_prepared_and_late_output_cannot_repopulate_a_reused_key() {
+        let mut registry = BackgroundWorkRegistry::default();
+        let mut keys = Vec::new();
+        for id in ["one", "two"] {
+            let mut child = BackgroundWorkItem::new(
+                BackgroundWorkKind::Subagent,
+                id,
+                id,
+                BackgroundWorkStatus::Running,
+            );
+            child.output = Some(id.into());
+            keys.push(child.key.clone());
+            registry.upsert(child);
+        }
+        let (request, text) = registry.begin_output_refresh(&keys[0]).unwrap();
+        registry.append_output(&keys[0], " more");
+        assert_eq!(registry.output_refresh_delay(&keys[0]), None);
+        assert!(registry.finish_output_refresh(&keys[0], request, text));
+        assert!(registry.output_refresh_delay(&keys[0]).is_some());
+        assert!(!registry.rendered_output.contains_key(&keys[1]));
+        let (old, text) = registry.begin_output_refresh(&keys[1]).unwrap();
+        let child = registry.items[&keys[1]].clone();
+        registry.remove(&keys[1]);
+        registry.upsert(child);
+        let (new, fresh) = registry.begin_output_refresh(&keys[1]).unwrap();
+        assert!(!registry.finish_output_refresh(&keys[1], old, text));
+        assert!(registry.finish_output_refresh(&keys[1], new, fresh));
+    }
+
+    #[test]
     fn output_cache_strips_split_ansi_sequences() {
         let mut registry = BackgroundWorkRegistry::default();
         let key = BackgroundWorkKey::new(BackgroundWorkKind::Process, "one");
         registry.upsert(item("one", BackgroundWorkStatus::Running, true));
         registry.append_output(&key, "\u{1b}");
         registry.append_output(&key, "[31mred\u{1b}[0m");
-        assert!(registry.refresh_output_cache());
+        let (request, text) = registry.begin_output_refresh(&key).unwrap();
+        assert!(registry.finish_output_refresh(&key, request, strip_ansi(&text)));
         assert_eq!(registry.rendered_output[&key].as_ref(), "red");
     }
 
@@ -2130,16 +2476,17 @@ mod tests {
         let key = BackgroundWorkKey::new(BackgroundWorkKind::Process, "one");
         registry.upsert(item("one", BackgroundWorkStatus::Running, true));
         registry.append_output(&key, "first");
-        assert_eq!(registry.output_refresh_delay(), Some(Duration::ZERO));
-        assert!(registry.refresh_output_cache());
-        assert_eq!(registry.output_refresh_delay(), None);
+        assert_eq!(registry.output_refresh_delay(&key), Some(Duration::ZERO));
+        let (request, text) = registry.begin_output_refresh(&key).unwrap();
+        assert!(registry.finish_output_refresh(&key, request, text));
+        assert_eq!(registry.output_refresh_delay(&key), None);
 
         registry.append_output(&key, " second");
         let delay = registry
-            .output_refresh_delay()
+            .output_refresh_delay(&key)
             .expect("new output should request one cache refresh");
         assert!(delay <= OUTPUT_CACHE_REFRESH_INTERVAL);
-        assert!(!registry.refresh_output_cache());
+        assert!(registry.begin_output_refresh(&key).is_none());
     }
 
     #[test]
@@ -2147,11 +2494,13 @@ mod tests {
         let mut registry = BackgroundWorkRegistry::default();
         let mut process = item("one", BackgroundWorkStatus::Running, true);
         process.output = Some("same output".to_owned());
+        let key = process.key.clone();
         registry.upsert(process.clone());
-        assert!(registry.refresh_output_cache());
+        let (request, text) = registry.begin_output_refresh(&key).unwrap();
+        assert!(registry.finish_output_refresh(&key, request, text));
 
         registry.upsert(process);
-        assert_eq!(registry.output_refresh_delay(), None);
+        assert_eq!(registry.output_refresh_delay(&key), None);
     }
 
     #[test]

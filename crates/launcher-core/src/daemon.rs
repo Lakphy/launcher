@@ -3,6 +3,7 @@
 mod authority;
 pub(crate) mod discovery;
 mod reducer;
+mod subagents;
 use crate::persistence::journal::Operation;
 use authority::Authority;
 
@@ -199,12 +200,16 @@ impl LauncherBackend {
                         runtime_id: None,
                         supports_steer: false,
                         pending_challenges: None,
+                        subagents: None,
                     });
                 };
                 Ok(ResponsePayload::SessionRuntime {
                     runtime_id: Some(runtime_id),
                     supports_steer: driver.supports_steer(),
                     pending_challenges: Some(self.tasks.pending_challenges(session_id)),
+                    subagents: self
+                        .tasks
+                        .subagent_snapshot(session_id, runtime_id, &events)?,
                 })
             }
             Command::GetSettings => Ok(ResponsePayload::Settings {
@@ -820,6 +825,21 @@ impl LauncherBackend {
                 );
                 Ok(ResponsePayload::Session { session })
             }
+            Command::ListSubagents { session_id, before } => {
+                let active = self.tasks.child_generation(session_id);
+                Ok(self
+                    .tasks
+                    .task_store
+                    .list_subagents(session_id, before, active)?)
+            }
+            Command::ReadSubagentOutput {
+                session_id,
+                id,
+                offset,
+            } => Ok(self
+                .tasks
+                .task_store
+                .read_subagent_output(session_id, id, offset)?),
             Command::SearchSessionMessages { query, limit } => {
                 let matches = self.tasks.task_store.session_message_search(query, limit)()?;
                 Ok(ResponsePayload::SessionMessageMatches { matches })
@@ -1215,6 +1235,16 @@ impl LauncherBackend {
                     }
                     driver.clone()
                 };
+                if let Command::StopBackgroundWork { key, control_id } = &command {
+                    let key: crate::model::BackgroundWorkKey = serde_json::from_value(key.clone())?;
+                    if key.kind == crate::model::BackgroundWorkKind::Subagent
+                        && !self.tasks.can_stop_subagent(session_id, &key, control_id)
+                    {
+                        // A stale client command is not an event in the new
+                        // turn. Report it only to the requesting connection.
+                        bail!("{}", tr!("background.stop_not_running"));
+                    }
+                }
                 handle_driver_command(&driver, command)
             }
         }
@@ -2102,6 +2132,8 @@ fn handle_driver_command(
         | Command::CommitSession { .. }
         | Command::RemoveSession
         | Command::HydrateSession { .. }
+        | Command::ListSubagents { .. }
+        | Command::ReadSubagentOutput { .. }
         | Command::SearchSessionMessages { .. }
         | Command::ListProviderSessions { .. }
         | Command::LoadProviderSession { .. }
@@ -2235,8 +2267,8 @@ impl ProviderTiming {
 
 fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
     let (kind, payload) = match event {
-        DriverEvent::RuntimeEventCursorAdvanced(_) => {
-            bail!("client-only runtime cursors cannot be sent by the daemon")
+        DriverEvent::RuntimeEventCursorAdvanced(_) | DriverEvent::RestoreSubagents(_) => {
+            bail!("client-only runtime events cannot be sent by the daemon")
         }
         DriverEvent::Connected { provider_cursor } => {
             ("connected", serde_json::to_value(provider_cursor)?)

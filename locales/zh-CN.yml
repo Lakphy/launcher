@@ -846,6 +846,15 @@ background.title: 后台工作
 background.description: 查看智能体启动的进程和子智能体
 background.processes: 后台进程
 background.agents: 子智能体
+background.history: 子智能体历史记录
+background.no_history: 暂无子智能体历史记录
+background.earlier: 较早记录
+background.later: 较新记录
+background.previous_page: 上一页
+background.next_page: 下一页
+background.back_to_history: 返回历史记录
+background.page: "第 %{number} 页"
+background.history_unsupported: 更新后台服务后即可查看子智能体历史记录。
 background.process: 进程
 background.monitor: 监控
 background.subagent: 子智能体

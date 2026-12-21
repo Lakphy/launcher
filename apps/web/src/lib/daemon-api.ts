@@ -25,7 +25,6 @@ import type {
   RequestOptions,
   RuntimeMode,
   SessionMessageMatch,
-  SequencedEvent,
   SlashCommand,
   UsageHistory,
   UsageWindow,
@@ -37,6 +36,7 @@ import type {
 import type { QueryClient } from '@tanstack/react-query'
 import { isProjectlessProject, PROJECTLESS_NAME } from './project-presentation'
 
+export type RuntimeAttachment = Extract<ResponsePayload, { type: 'sessionRuntime' }>
 export type TaskState = Extract<ResponsePayload, { type: 'taskState' }>
 export type DaemonDirectory = Extract<WorkspaceResult, { type: 'directory' }>
 export type WorkspaceRepositories = Extract<WorkspaceResult, { type: 'repositories' }>
@@ -137,13 +137,13 @@ export async function hydrateSession(
 export async function attachSession(
   client: LauncherClient,
   sessionId: string,
-): Promise<{ runtimeId: string; supportsSteer: boolean; pendingChallenges?: SequencedEvent[] } | null> {
+): Promise<(RuntimeAttachment & { runtimeId: string }) | null> {
   const response = expectResponse(
     await client.request({ type: 'attachSession' }, sessionId),
     'sessionRuntime',
   )
   return response.runtimeId
-    ? { runtimeId: response.runtimeId, supportsSteer: response.supportsSteer, pendingChallenges: response.pendingChallenges }
+    ? { ...response, runtimeId: response.runtimeId }
     : null
 }
 

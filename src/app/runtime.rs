@@ -36,6 +36,7 @@ fn attach_driver(
         runtime_id,
         supports_steer,
         pending_challenges,
+        subagents,
     } = response
     else {
         anyhow::bail!("launcher-daemon returned an invalid runtime attachment response");
@@ -53,7 +54,7 @@ fn attach_driver(
         session_id,
         runtime_id,
         supports_steer,
-        session.runtime_event_cursor,
+        driver::ReplayState::new(session.runtime_event_cursor, subagents),
         event_tx,
     )?;
     Ok(Some((
@@ -1098,6 +1099,10 @@ impl Launcher {
                         self.runtimes.remove(&full.id);
                         continue;
                     }
+                    // A replay gap can skip the transition from a tool to
+                    // streaming text. Continue the hydrated row on this
+                    // already-attached route just as on a fresh attachment.
+                    runtime.stream_phase = restored_stream_phase(full);
                     let controls = if full.active_turn_id().is_none() {
                         Some(Vec::new())
                     } else {
@@ -1281,6 +1286,9 @@ impl Launcher {
                         self.state.sessions[index] = session;
                     }
                     self.install_prepared_driver(session_id, prepared);
+                    if let Some(runtime) = self.runtimes.get_mut(&session_id) {
+                        runtime.stream_phase = restored_stream_phase(&self.state.sessions[index]);
+                    }
                     if self.state.selected_session == Some(session_id) {
                         self.reset_visible_state();
                         self.reset_transcript_rows(self.transcript_row_count());
@@ -3483,7 +3491,7 @@ impl Launcher {
                 let Some(event) = event else {
                     break;
                 };
-                let background_event = matches!(event, DriverEvent::BackgroundWork(_));
+                let background_event = is_background_event(&event);
                 let background_output_delta = matches!(
                     event,
                     DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta { .. })
@@ -3529,7 +3537,7 @@ impl Launcher {
                     DriverEvent::ReasoningDelta(_) => "reasoning",
                     DriverEvent::RichActivity(_) | DriverEvent::Activity { .. } => "activity",
                     DriverEvent::TurnFinished { .. } => "turn_finished",
-                    DriverEvent::BackgroundWork(_) => "background_work",
+                    _ if background_event => "background_work",
                     DriverEvent::PromptSubmitted { .. } => "prompt",
                     DriverEvent::RuntimeEventCursorAdvanced(_) => "cursor",
                     _ => "driver_other",
@@ -3603,12 +3611,16 @@ impl Launcher {
     }
 }
 
+fn is_background_event(event: &DriverEvent) -> bool {
+    matches!(
+        event,
+        DriverEvent::BackgroundWork(_) | DriverEvent::RestoreSubagents(_)
+    )
+}
+
 fn has_buffered_turn_events(events: &VecDeque<DriverEvent>) -> bool {
     events.iter().any(|event| {
-        !matches!(
-            event,
-            DriverEvent::BackgroundWork(_) | DriverEvent::RuntimeEventCursorAdvanced(_)
-        )
+        !is_background_event(event) && !matches!(event, DriverEvent::RuntimeEventCursorAdvanced(_))
     })
 }
 
@@ -3692,6 +3704,7 @@ mod queue_tests {
     fn a_queued_prompt_waits_for_steer_replies_and_exit_but_not_background_work() {
         let mut events = VecDeque::from([
             DriverEvent::BackgroundWork(BackgroundWorkEvent::ReconcileLive { items: vec![] }),
+            DriverEvent::RestoreSubagents(vec![]),
             DriverEvent::SteerRejected {
                 message: "follow-up".into(),
                 reason: "turn ended".into(),

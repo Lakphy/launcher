@@ -17,6 +17,7 @@ pub(crate) mod journal;
 mod recovery;
 #[cfg(test)]
 mod recovery_tests;
+pub(crate) mod subagents;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -1545,6 +1546,7 @@ impl StateStore {
             }
         }
         if let Some(id) = deleted {
+            subagents::prune(&transaction, id, None)?;
             transaction.execute(
                 "INSERT OR IGNORE INTO session_tombstones(session_id, deleted_at) VALUES(?1, unixepoch())",
                 params![id.to_string()],
@@ -1604,6 +1606,11 @@ impl StateStore {
             {
                 journal::record_queue_removals(&transaction, session)?;
             }
+            if change.is_some_and(|c| {
+                c.session_id == session.id && matches!(c.kind, "snapshot" | "rewind")
+            }) {
+                subagents::prune(&transaction, session.id, Some(session))?;
+            }
             let data = session_data(session)?;
             transaction
                 .execute(
@@ -1632,6 +1639,9 @@ impl StateStore {
             .filter(|id| !live.contains(id))
             .collect::<Vec<_>>();
         for id in &removed {
+            if Some(*id) != deleted {
+                subagents::prune(&transaction, *id, None)?;
+            }
             let key = id.to_string();
             transaction
                 .execute("DELETE FROM sessions WHERE id = ?1", params![key])

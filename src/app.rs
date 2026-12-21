@@ -631,6 +631,7 @@ fn fitted_panel_widths(
 enum RightPanelSurface {
     Browser(Uuid),
     Terminal(Uuid),
+    SubagentHistory,
     BackgroundWork {
         key: BackgroundWorkKey,
         title: String,

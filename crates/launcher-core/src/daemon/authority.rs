@@ -2,9 +2,7 @@
 //! No socket subscription owns a session. Workers hold a Weak between events
 //! so the provider channel cannot create a cycle with the owning backend.
 use super::*;
-use crate::model::{
-    BackgroundWorkEvent, BackgroundWorkKey, BackgroundWorkKind, MessageRole, Project,
-};
+use crate::model::{BackgroundWorkEvent, BackgroundWorkKey, MessageRole, Project};
 use crate::persistence::journal::{Change, Operation};
 use launcher_protocol::SequencedEvent;
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
@@ -27,7 +25,7 @@ pub(super) struct Authority {
     pub removed_session_ids: Mutex<HashSet<Uuid>>,
     gates: Mutex<HashMap<Uuid, Weak<RwLock<()>>>>,
     seeds: Mutex<HashMap<Uuid, Seed>>,
-    background: Mutex<HashMap<Uuid, HashSet<BackgroundWorkKey>>>,
+    background: Mutex<HashMap<Uuid, subagents::BackgroundState>>,
     stalled: Mutex<HashMap<Uuid, Uuid>>,
     cancelling: Mutex<HashSet<Uuid>>,
     challenges: Mutex<HashMap<Uuid, Challenges>>,
@@ -60,6 +58,48 @@ fn before_queue_wake(
         remaining.map(|n| n - 1)
     };
     (event, ready)
+}
+
+fn batch_child_output(
+    receiver: &crossbeam_channel::Receiver<DriverEvent>,
+    batch: &mut Vec<DriverEvent>,
+    deadline: Instant,
+) {
+    use crate::model::BackgroundWorkKind;
+    let Some(DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta { key, delta })) =
+        batch.last()
+    else {
+        return;
+    };
+    if key.kind != BackgroundWorkKind::Subagent {
+        return;
+    }
+    let mut bytes = delta.len();
+    while bytes < 128 * 1024 && batch.len() < 256 && Instant::now() < deadline {
+        let Ok(next) = receiver.recv_deadline(deadline) else {
+            break;
+        };
+        let DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta { key, delta }) = &next
+        else {
+            batch.push(next);
+            break;
+        };
+        if key.kind != BackgroundWorkKind::Subagent {
+            batch.push(next);
+            break;
+        }
+        bytes += delta.len();
+        if let Some(DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta {
+            key: previous,
+            delta: text,
+        })) = batch.last_mut()
+            && previous == key
+        {
+            text.push_str(delta);
+        } else {
+            batch.push(next);
+        }
+    }
 }
 
 impl Authority {
@@ -125,7 +165,9 @@ impl Authority {
         // Other requests (including SessionHead barriers) keep write ordering.
         let snapshot = match &request.command {
             Command::AttachSession => Some(request.session_id),
-            Command::HydrateSession { session_id } => Some(*session_id),
+            Command::HydrateSession { session_id }
+            | Command::ListSubagents { session_id, .. }
+            | Command::ReadSubagentOutput { session_id, .. } => Some(*session_id),
             _ => None,
         };
         if let Some(id) = snapshot {
@@ -169,7 +211,7 @@ impl Authority {
         }
         drop(state);
         let (review, queued) = self.task_store.operation_blockers().unwrap_or((1, 0));
-        let background = self.background.lock().values().map(HashSet::len).sum();
+        let background = self.background.lock().values().map(|b| b.live.len()).sum();
         vec![
             ("activeTurns", busy),
             ("waitingForInput", waiting),
@@ -734,33 +776,52 @@ impl Authority {
         Ok(())
     }
 
-    fn observe_background(&self, id: Uuid, event: &BackgroundWorkEvent) {
-        let mut all = self.background.lock();
-        let keys = all.entry(id).or_default();
-        match event {
-            BackgroundWorkEvent::Upsert(item) => {
-                if item.status.is_live() {
-                    keys.insert(item.key.clone());
-                } else {
-                    keys.remove(&item.key);
-                }
-            }
-            BackgroundWorkEvent::ReconcileProcesses { items }
-            | BackgroundWorkEvent::ReconcileLive { items } => {
-                if matches!(event, BackgroundWorkEvent::ReconcileLive { .. }) {
-                    keys.clear();
-                } else {
-                    keys.retain(|k| k.kind != BackgroundWorkKind::Process);
-                }
-                keys.extend(
-                    items
-                        .iter()
-                        .filter(|i| i.status.is_live())
-                        .map(|i| i.key.clone()),
-                );
-            }
-            _ => {}
-        }
+    pub fn child_generation(&self, id: Uuid) -> Option<Uuid> {
+        self.background
+            .lock()
+            .get(&id)
+            .map(|state| state.generation)
+    }
+
+    pub fn can_stop_subagent(&self, id: Uuid, key: &BackgroundWorkKey, control: &str) -> bool {
+        self.background
+            .lock()
+            .get(&id)
+            .is_some_and(|state| state.stoppable(key, control))
+    }
+
+    pub fn subagent_snapshot(
+        &self,
+        id: Uuid,
+        rid: Uuid,
+        sink: &EventSink,
+    ) -> anyhow::Result<Option<Vec<SequencedEvent>>> {
+        // The session read gate keeps this snapshot consistent with the
+        // watermark without advancing replay or broadcasting to other clients.
+        let Some(cursor) = sink.attachment_cursor(rid) else {
+            return Ok(None);
+        };
+        let items = self
+            .background
+            .lock()
+            .get(&id)
+            .map(|state| state.snapshot())
+            .unwrap_or_default();
+        let frames = items
+            .into_iter()
+            .map(|item| {
+                Ok(SequencedEvent {
+                    session_id: id,
+                    runtime_id: rid,
+                    epoch: cursor.epoch,
+                    sequence: cursor.sequence,
+                    event: event_to_wire(DriverEvent::BackgroundWork(
+                        BackgroundWorkEvent::Upsert(item),
+                    ))?,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(Some(frames))
     }
 
     // The caller holds the session write gate across the queue check and
@@ -826,6 +887,9 @@ impl Authority {
         quota: Arc<crate::quota_coordinator::QuotaCoordinator>,
         sink: EventSink,
     ) {
+        // A fresh driver can reuse provider ids and even a client-selected
+        // runtime id. Reattaching to this driver keeps the same generation.
+        let generation = Uuid::new_v4();
         let mut timing = ProviderTiming::default();
         let mut waiting_for_owner = false;
         let mut before_wake = None;
@@ -885,11 +949,18 @@ impl Authority {
                     break;
                 }
             }
+            // Many children can interleave tiny deltas. Commit them together
+            // without reordering different children or waiting past the first
+            // non-output frame. A queued-prompt wake owns its exact backlog.
+            if before_wake.is_none() {
+                batch_child_output(&receiver, &mut batch, deadline);
+            }
             let gate = tasks.gate(id);
             let _guard = gate.write();
             if tasks.driver(id, rid).is_none() || sink.next_cursor().is_none() {
                 return;
             }
+            let mut children = Vec::new();
             for event in &mut batch {
                 if let Some(record) = timing.observe(event, provider, id, rid) {
                     record.emit();
@@ -900,7 +971,20 @@ impl Authority {
                             *plan = merged;
                         }
                     }
-                    DriverEvent::BackgroundWork(work) => tasks.observe_background(id, work),
+                    DriverEvent::BackgroundWork(work) => {
+                        let mut registry = tasks.background.lock();
+                        let state = registry.entry(id).or_default();
+                        state.generation = generation;
+                        state.observe(work, &mut children);
+                    }
+                    DriverEvent::TurnParked | DriverEvent::TurnFinished { .. } => {
+                        if let Some(state) = tasks.background.lock().get_mut(&id) {
+                            state.settle_foreground(
+                                !matches!(event, DriverEvent::TurnFinished { success: false, .. }),
+                                &mut children,
+                            );
+                        }
+                    }
                     DriverEvent::ProcessExited => {
                         tasks.background.lock().remove(&id);
                     }
@@ -909,6 +993,11 @@ impl Authority {
             }
             let mut durable = Vec::new();
             let result = (|| -> anyhow::Result<()> {
+                // Persist before fan-out, under the same session gate as
+                // attach and history reads. Never hold the registry over I/O.
+                tasks
+                    .task_store
+                    .write_subagents(id, rid, generation, children)?;
                 for event in batch {
                     if matches!(
                         event,

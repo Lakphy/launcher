@@ -16,7 +16,10 @@ use serde_json::{Value, json};
 #[cfg(test)]
 use uuid::Uuid;
 
+mod subagents;
+
 use super::computer_use as computer_use_runtime;
+use super::subagent;
 use crate::computer_use;
 use crate::driver::{
     DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionOptions,
@@ -84,14 +87,17 @@ struct CodexTitleGeneration {
 
 #[derive(Default)]
 struct BackgroundRpcState {
+    // The writer must validate both ids, even for a stale remote client.
+    child_turns: HashMap<String, String>,
     lists: HashSet<u64>,
-    stops: HashMap<u64, BackgroundWorkKey>,
+    stops: HashMap<u64, (BackgroundWorkKey, String)>,
     unsupported: bool,
 }
 
 enum PendingBackgroundRpc {
     List,
-    Stop(BackgroundWorkKey),
+    Stop(BackgroundWorkKey, String),
+    Superseded,
 }
 
 /// Launcher-originated `thread/goal/*` requests awaiting their responses, plus
@@ -120,11 +126,44 @@ enum PendingGoalRpc {
 }
 
 impl BackgroundRpcState {
+    fn stop(
+        &mut self,
+        request_id: u64,
+        root: &str,
+        key: BackgroundWorkKey,
+        control_id: &str,
+    ) -> Option<Value> {
+        let request = match key.kind {
+            BackgroundWorkKind::Subagent => {
+                let child = &key.provider_id;
+                if child == root || self.child_turns.get(child)?.as_str() != control_id {
+                    return None;
+                }
+                json!({"method":"turn/interrupt","id":request_id,
+                    "params":{"threadId":child, "turnId":control_id}})
+            }
+            BackgroundWorkKind::Process => json!({
+                "method":"thread/backgroundTerminals/terminate","id":request_id,
+                "params":{"threadId":root,"processId":control_id}
+            }),
+            BackgroundWorkKind::Monitor => return None,
+        };
+        self.stops.insert(request_id, (key, control_id.to_owned()));
+        Some(request)
+    }
+
     fn take(&mut self, id: u64) -> Option<PendingBackgroundRpc> {
         if self.lists.remove(&id) {
             Some(PendingBackgroundRpc::List)
         } else {
-            self.stops.remove(&id).map(PendingBackgroundRpc::Stop)
+            let (key, control) = self.stops.remove(&id)?;
+            if key.kind == BackgroundWorkKind::Subagent
+                && self.child_turns.get(&key.provider_id) != Some(&control)
+            {
+                // Late failures belong to the old turn, just like late acks.
+                return Some(PendingBackgroundRpc::Superseded);
+            }
+            Some(PendingBackgroundRpc::Stop(key, control))
         }
     }
 }
@@ -709,24 +748,29 @@ impl CodexDriver {
                                 let _ = writer_events.send(DriverEvent::BackgroundWork(
                                     BackgroundWorkEvent::StopFailed {
                                         key,
+                                        control_id: Some(control_id),
                                         message: tr!("errors.codex_thread_open_incomplete"),
                                     },
                                 ));
                                 continue;
                             };
                             next_request_id += 1;
-                            writer_background_rpcs
-                                .lock()
-                                .stops
-                                .insert(next_request_id, key);
-                            json!({
-                                "method": "thread/backgroundTerminals/terminate",
-                                "id": next_request_id,
-                                "params": {
-                                    "threadId": thread_id,
-                                    "processId": control_id
-                                }
-                            })
+                            let request = writer_background_rpcs.lock().stop(
+                                next_request_id,
+                                &thread_id,
+                                key.clone(),
+                                &control_id,
+                            );
+                            let Some(request) = request else {
+                                subagent::stop_failed(
+                                    &writer_events,
+                                    key,
+                                    control_id,
+                                    tr!("background.stop_not_running"),
+                                );
+                                continue;
+                            };
+                            request
                         }
                         CommandMessage::GeneratedTitle(title) => {
                             let Some(thread_id) = wait_for_thread_id(&writer_thread_id) else {
@@ -912,6 +956,9 @@ impl CodexDriver {
                         }
                     }
                 }
+                // A killed child can leave a short message with no terminal
+                // frame. Drain its last buffered text before ProcessExited.
+                stream_state.subagents.flush(&reader_events);
             })?;
 
         let last_visible_stderr = Arc::new(Mutex::new(None::<String>));
@@ -1485,11 +1532,83 @@ fn emit_codex_rpc_diagnostic(
 }
 
 #[derive(Default)]
-struct CodexStreamState {
+struct MessageStream {
+    id: Option<String>,
+    raw: String,
+    completed: HashSet<String>,
+}
+
+impl MessageStream {
+    // Only a real change of item can release the previous item's queued
+    // tools. Replays and the first id for an anonymous prefix keep its row.
+    fn switches_item(&self, next: Option<&str>) -> bool {
+        self.id
+            .as_deref()
+            .zip(next)
+            .is_some_and(|(current, next)| current != next && !self.completed.contains(next))
+    }
+
+    fn select(&mut self, id: Option<&str>) -> bool {
+        if let Some(id) = id {
+            if self.completed.contains(id) {
+                return false;
+            }
+            if self.id.as_deref() != Some(id) {
+                // Legacy deltas can omit itemId. Bind that prefix to the
+                // first identified snapshot instead of emitting it again.
+                if self.id.replace(id.to_owned()).is_some() {
+                    self.raw.clear();
+                }
+            }
+        }
+        true
+    }
+
+    fn delta(&mut self, id: Option<&str>, delta: &str) -> bool {
+        if !self.select(id) {
+            return false;
+        }
+        self.raw.push_str(delta);
+        true
+    }
+
+    // The started frame may already contain text. Reconcile the raw prefix
+    // before expanding citations so a final snapshot never repeats deltas.
+    fn snapshot<'a>(&mut self, item: &'a Value, complete: bool) -> Option<&'a str> {
+        let id = non_empty_string(item.get("id"));
+        if !self.select(id) {
+            return None;
+        }
+        let text = item.get("text").and_then(Value::as_str).unwrap_or_default();
+        let suffix = text.strip_prefix(&self.raw).unwrap_or_default();
+        if complete {
+            if let Some(id) = self.id.take() {
+                self.completed.insert(id);
+            }
+            self.raw.clear();
+        } else {
+            self.raw.push_str(suffix);
+        }
+        Some(suffix)
+    }
+}
+
+#[derive(Default)]
+struct Citations {
     citations: HashMap<String, String>,
     citation_numbers: HashMap<String, usize>,
     citation_buffer: String,
     next_citation_number: usize,
+}
+
+#[derive(Default)]
+struct CodexStreamState {
+    citations: Citations,
+    message: MessageStream,
+    // An activity started while an identified message is still open
+    // belongs after its row, even if more deltas arrive after that tool.
+    pending_activities: Vec<ActivityItem>,
+    subagents: subagents::Subagents,
     /// Item id and part index of the reasoning chunk currently streaming.
     reasoning_part: Option<(String, u64)>,
     emitted_text: bool,
@@ -1505,10 +1624,8 @@ struct CodexStreamState {
 
 impl CodexStreamState {
     fn begin_turn(&mut self) {
-        self.citations.clear();
-        self.citation_numbers.clear();
-        self.citation_buffer.clear();
-        self.next_citation_number = 1;
+        self.citations = Citations::default();
+        self.message = MessageStream::default();
         self.reasoning_part = None;
         self.emitted_text = false;
         self.saw_compaction_item = false;
@@ -1519,6 +1636,25 @@ impl CodexStreamState {
         self.retries = 0;
     }
 
+    fn emit_text(&mut self, text: &str, events: &impl DriverEventSink) {
+        if text.is_empty() {
+            return;
+        }
+        let delta = self.citations.rewrite_citation_delta(text);
+        if !delta.is_empty() {
+            self.emitted_text = true;
+            let _ = events.send(DriverEvent::TextDelta(delta));
+        }
+    }
+
+    fn flush_activities(&mut self, events: &impl DriverEventSink) {
+        for item in self.pending_activities.drain(..) {
+            let _ = events.send(DriverEvent::RichActivity(item));
+        }
+    }
+}
+
+impl Citations {
     fn capture_citations(&mut self, item: &Value) {
         if item.get("type").and_then(Value::as_str) != Some("webSearch") {
             return;
@@ -1592,9 +1728,8 @@ impl CodexStreamState {
                 .citation_numbers
                 .entry(reference.into())
                 .or_insert_with(|| {
-                    let number = self.next_citation_number;
                     self.next_citation_number += 1;
-                    number
+                    self.next_citation_number
                 });
             links.push(format!("[{number}]({})", markdown_link_destination(&url)));
         }
@@ -1709,64 +1844,65 @@ fn codex_agent_status(status: &str) -> BackgroundWorkStatus {
 }
 
 fn codex_subagent_work(item: &Value) -> Vec<BackgroundWorkItem> {
-    if item.get("type").and_then(Value::as_str) != Some("collabAgentToolCall") {
-        return Vec::new();
+    let origin = non_empty_string(item.get("id"));
+    let model = non_empty_string(item.get("model"));
+    if item["type"] == "subAgentActivity" {
+        let Some(id) = non_empty_string(item.get("agentThreadId")) else {
+            return vec![];
+        };
+        let path = non_empty_string(item.get("agentPath"));
+        let status = match item["kind"].as_str() {
+            Some("completed") => BackgroundWorkStatus::Completed,
+            Some("interrupted") => BackgroundWorkStatus::Stopped,
+            Some("started" | "interacted") => BackgroundWorkStatus::Starting,
+            _ => return vec![],
+        };
+        let mut work = subagent::new(id, path, origin, status);
+        work.background = true;
+        work.model = model.map(str::to_owned);
+        return vec![work];
     }
-    let origin = item.get("id").and_then(Value::as_str).map(str::to_owned);
-    let prompt = item
-        .get("prompt")
-        .and_then(Value::as_str)
-        .and_then(|prompt| prompt.lines().find(|line| !line.trim().is_empty()))
-        .map(str::trim)
-        .filter(|prompt| !prompt.is_empty())
-        .map(|prompt| {
-            let mut title = prompt.chars().take(96).collect::<String>();
-            if prompt.chars().count() > 96 {
-                title.push('…');
-            }
-            title
-        })
-        .unwrap_or_else(|| tr!("background.subagent"));
-    let model = item.get("model").and_then(Value::as_str).map(str::to_owned);
-    let parent_id = item
-        .get("senderThreadId")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let role = item
-        .get("agentType")
-        .or_else(|| item.get("role"))
-        .or_else(|| item.get("tool"))
-        .and_then(Value::as_str)
-        .map(split_camel_case);
-    item.get("agentsStates")
-        .and_then(Value::as_object)
+    if item["type"] != "collabAgentToolCall" {
+        return vec![];
+    }
+    let states = item.get("agentsStates").and_then(Value::as_object);
+    let receivers = item
+        .get("receiverThreadIds")
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .map(|(thread_id, state)| {
-            let status = codex_agent_status(
-                state
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("running"),
+        .filter_map(Value::as_str);
+    let mut seen = HashSet::new();
+    receivers
+        .chain(
+            states
+                .into_iter()
+                .flat_map(|s| s.keys().map(String::as_str)),
+        )
+        .filter(|id| !id.is_empty() && seen.insert(*id))
+        .filter_map(|id| {
+            let state = states.and_then(|s| s.get(id));
+            let status = state.and_then(|s| s["status"].as_str());
+            if status == Some("notFound") || (status.is_none() && item["tool"] != "spawnAgent") {
+                return None;
+            }
+            let prompt = non_empty_string(item.get("prompt"));
+            let mut work = subagent::new(
+                id,
+                prompt,
+                origin,
+                codex_agent_status(status.unwrap_or("pendingInit")),
             );
-            let mut work = BackgroundWorkItem::new(
-                BackgroundWorkKind::Subagent,
-                thread_id,
-                prompt.clone(),
-                status,
-            );
-            work.detail = state
-                .get("message")
-                .and_then(Value::as_str)
-                .filter(|message| !message.is_empty())
-                .map(str::to_owned);
             work.background = true;
-            work.origin_activity_id = origin.clone();
-            work.role = role.clone();
-            work.model = model.clone();
-            work.parent_id = parent_id.clone();
-            work.updated_at_ms = unix_time_millis();
-            work
+            work.detail = state
+                .and_then(|s| non_empty_string(s.get("message")))
+                .map(|s| Citations::default().rewrite_citation_delta(s));
+            work.command = prompt.map(str::to_owned);
+            work.role = non_empty_string(item.get("agentType").or_else(|| item.get("role")))
+                .map(split_camel_case);
+            work.model = model.map(str::to_owned);
+            work.parent_id = non_empty_string(item.get("senderThreadId")).map(str::to_owned);
+            Some(work)
         })
         .collect()
 }
@@ -1824,23 +1960,22 @@ fn handle_codex_message(
                     ));
                 }
             }
-            PendingBackgroundRpc::Stop(key) => {
+            PendingBackgroundRpc::Superseded => {}
+            PendingBackgroundRpc::Stop(key, control_id) => {
                 if let Some(error) = value.pointer("/error/message").and_then(Value::as_str) {
-                    let _ = events.send(DriverEvent::BackgroundWork(
-                        BackgroundWorkEvent::StopFailed {
-                            key,
-                            message: error.to_owned(),
-                        },
-                    ));
+                    subagent::stop_failed(events, key, control_id, error.to_owned());
+                } else if key.kind == BackgroundWorkKind::Subagent {
+                    // The interrupt only acknowledges delivery. A child turn
+                    // can already be running again by the time this arrives.
                 } else if value.pointer("/result/terminated").and_then(Value::as_bool)
                     == Some(false)
                 {
-                    let _ = events.send(DriverEvent::BackgroundWork(
-                        BackgroundWorkEvent::StopFailed {
-                            key,
-                            message: tr!("background.stop_not_running"),
-                        },
-                    ));
+                    subagent::stop_failed(
+                        events,
+                        key,
+                        control_id,
+                        tr!("background.stop_not_running"),
+                    );
                 } else {
                     let mut item = BackgroundWorkItem::new(
                         key.kind,
@@ -1953,16 +2088,47 @@ fn handle_codex_message(
     };
     let params = value.get("params").cloned().unwrap_or(Value::Null);
 
-    if matches!(method, "turn/started" | "turn/completed" | "error") {
-        if let Some(thread) = params.get("threadId").and_then(Value::as_str)
-            && thread_id
-                .lock()
-                .as_deref()
-                .is_some_and(|active| active != thread)
-        {
+    // Requests (approvals and questions) must still be answered via their
+    // original JSON-RPC id even when the requesting turn is a child.
+    if value.get("id").is_none() {
+        if method == "thread/started" {
+            if let Some(root) = thread_id.lock().clone() {
+                stream_state
+                    .subagents
+                    .observe_thread(&root, &params["thread"], events);
+            }
             return;
         }
-        if method != "turn/started"
+        if let Some(thread) = non_empty_string(params.get("threadId")) {
+            let other = thread_id
+                .lock()
+                .as_ref()
+                .filter(|root| root.as_str() != thread)
+                .cloned();
+            if let Some(root) = other {
+                // A fast child may start before the parent receives the
+                // completed spawn. Only accept a matching root turn.
+                if method == "turn/started"
+                    && let Some(link) = non_empty_string(params.pointer("/turn/rootTurnId"))
+                    && turn_id.lock().as_deref() == Some(link)
+                {
+                    stream_state.subagents.ensure_child(&root, thread);
+                }
+                stream_state.subagents.handle(
+                    &root,
+                    thread,
+                    method,
+                    &params,
+                    background_rpcs,
+                    events,
+                );
+                return;
+            }
+        }
+        if (matches!(
+            method,
+            "turn/completed" | "error" | "thread/tokenUsage/updated"
+        ) || method.starts_with("item/"))
             && let Some(turn) = params
                 .get("turnId")
                 .or_else(|| params.pointer("/turn/id"))
@@ -1978,8 +2144,18 @@ fn handle_codex_message(
 
     match method {
         "turn/started" => {
+            let started = non_empty_string(params.pointer("/turn/id"));
+            // Ignore replays during a live turn. A new turn after idle can
+            // reuse an id, and a resumed thread can already list that turn.
+            if let Some(id) = started
+                && turn_id.lock().is_some()
+                && turn_ids.lock().iter().rev().any(|seen| seen == id)
+            {
+                return;
+            }
+            stream_state.flush_activities(events);
             stream_state.begin_turn();
-            if let Some(id) = params.pointer("/turn/id").and_then(Value::as_str) {
+            if let Some(id) = started {
                 *turn_id.lock() = Some(id.to_owned());
                 // Publish the id before clearing the opening state, so the
                 // writer cannot miss both. Never retarget a deferred cancel.
@@ -1998,10 +2174,12 @@ fn handle_codex_message(
         }
         "item/agentMessage/delta" => {
             if let Some(delta) = params.get("delta").and_then(Value::as_str) {
-                let delta = stream_state.rewrite_citation_delta(delta);
-                if !delta.is_empty() {
-                    stream_state.emitted_text = true;
-                    let _ = events.send(DriverEvent::TextDelta(delta));
+                let id = non_empty_string(params.get("itemId"));
+                if stream_state.message.switches_item(id) {
+                    stream_state.flush_activities(events);
+                }
+                if stream_state.message.delta(id, delta) {
+                    stream_state.emit_text(delta, events);
                 }
             }
         }
@@ -2053,28 +2231,38 @@ fn handle_codex_message(
         }
         "item/started" | "item/completed" => {
             if let Some(item) = params.get("item") {
-                stream_state.capture_citations(item);
+                stream_state.citations.capture_citations(item);
                 let complete = method == "item/completed";
                 if let Some(work) = codex_command_work(item, complete) {
                     let _ = events.send(DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(
                         work,
                     )));
                 }
-                for work in codex_subagent_work(item) {
-                    let _ = events.send(DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(
-                        work,
-                    )));
-                }
                 let item_type = item.get("type").and_then(Value::as_str);
-                if item_type == Some("contextCompaction") {
-                    if let Some(thread) = params.get("threadId").and_then(Value::as_str)
-                        && thread_id
-                            .lock()
-                            .as_deref()
-                            .is_some_and(|active| active != thread)
+                if item_type == Some("agentMessage") {
+                    if stream_state
+                        .message
+                        .switches_item(non_empty_string(item.get("id")))
                     {
-                        return;
+                        stream_state.flush_activities(events);
                     }
+                    if let Some(suffix) = stream_state.message.snapshot(item, complete) {
+                        stream_state.emit_text(suffix, events);
+                        if complete {
+                            stream_state.citations.citation_buffer.clear();
+                            stream_state.flush_activities(events);
+                        }
+                    }
+                    return;
+                }
+                if matches!(item_type, Some("collabAgentToolCall" | "subAgentActivity"))
+                    && let Some(root) = thread_id.lock().clone()
+                {
+                    stream_state
+                        .subagents
+                        .observe_item(&root, &root, item, events);
+                }
+                if item_type == Some("contextCompaction") {
                     stream_state.saw_compaction_item = true;
                     if complete {
                         stream_state.compaction_completed = true;
@@ -2099,8 +2287,8 @@ fn handle_codex_message(
                         .map(str::trim)
                         .filter(|text| !text.is_empty())
                 {
-                    let rewritten = stream_state.rewrite_citation_delta(review_text);
-                    stream_state.citation_buffer.clear();
+                    let rewritten = stream_state.citations.rewrite_citation_delta(review_text);
+                    stream_state.citations.citation_buffer.clear();
                     if !rewritten.is_empty() {
                         stream_state.emitted_text = true;
                         let _ = events.send(DriverEvent::TextDelta(rewritten));
@@ -2134,7 +2322,11 @@ fn handle_codex_message(
                     .with_output(output)
                     .with_image_urls(image_urls)
                     .with_failed(codex_item_failed(item));
-                    let _ = events.send(DriverEvent::RichActivity(activity));
+                    if stream_state.message.id.is_some() && !stream_state.message.raw.is_empty() {
+                        stream_state.pending_activities.push(activity);
+                    } else {
+                        let _ = events.send(DriverEvent::RichActivity(activity));
+                    }
                 }
             }
         }
@@ -2155,7 +2347,9 @@ fn handle_codex_message(
                     stream_state.begin_turn();
                 }
             }
-            stream_state.citation_buffer.clear();
+            stream_state.flush_activities(events);
+            stream_state.message = MessageStream::default();
+            stream_state.citations.citation_buffer.clear();
             stream_state.saw_compaction_item = false;
             stream_state.compaction_completed = false;
             stream_state.compaction_error = None;
@@ -2191,8 +2385,8 @@ fn handle_codex_message(
             // `turn/completed`. Verify `threadId` so subagent threads cannot
             // settle the main turn, and propagate any compaction item failure.
             let current_thread_id = thread_id.lock().clone();
-            let same_thread = params.get("threadId").and_then(Value::as_str)
-                == current_thread_id.as_deref();
+            let same_thread =
+                params.get("threadId").and_then(Value::as_str) == current_thread_id.as_deref();
             if same_thread
                 && params.pointer("/status/type").and_then(Value::as_str) == Some("idle")
                 && (stream_state.active_turn_is_compact || stream_state.compaction_completed)
@@ -2485,7 +2679,9 @@ fn codex_activity_kind(item: &Value) -> Option<ActivityKind> {
         .get("type")
         .and_then(Value::as_str)?
         .to_ascii_lowercase();
-    if item_type.contains("command") {
+    if item_type == "subagentactivity" {
+        (item["kind"] == "started").then_some(ActivityKind::Tool)
+    } else if item_type.contains("command") {
         Some(
             codex_command_action_presentation(item)
                 .map(|(kind, _)| kind)
@@ -2513,6 +2709,11 @@ fn codex_activity_kind(item: &Value) -> Option<ActivityKind> {
 }
 
 fn codex_item_title(item: &Value) -> String {
+    if item["type"] == "subAgentActivity" {
+        return non_empty_string(item.get("agentPath"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| tr!("background.subagent"));
+    }
     if let Some((_, title)) = codex_command_action_presentation(item) {
         return title;
     }
@@ -3984,6 +4185,363 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
     }
 
     #[test]
+    fn concurrent_children_cannot_split_an_answer_or_settle_the_main_turn() {
+        let h = GoalHarness::new();
+        let mut state = CodexStreamState::default();
+        let mut send = |method: &str, params: Value| {
+            h.handle_in_turn(json!({"method":method,"params":params}), &mut state);
+        };
+        send(
+            "turn/started",
+            json!({"threadId":"thread-1","turn":{"id":"root"}}),
+        );
+        send(
+            "item/completed",
+            json!({"threadId":"thread-1","turnId":"root","item":{
+                "type":"collabAgentToolCall","id":"spawn-1","tool":"spawnAgent","status":"completed",
+                "senderThreadId":"thread-1","receiverThreadIds":["a","b"],"agentsStates":{"a":{"status":"pendingInit"}},
+                "prompt":"Inspect files","model":"worker"
+            }}),
+        );
+        send(
+            "item/agentMessage/delta",
+            json!({"threadId":"thread-1","turnId":"root","itemId":"message","delta":"before "}),
+        );
+        for id in ["a", "b"] {
+            send("turn/started", json!({"threadId":id,"turn":{"id":"work"}}));
+            send(
+                "item/started",
+                json!({"threadId":id,"turnId":"work","item":{"type":"commandExecution","id":"shared","command":"pwd"}}),
+            );
+            send(
+                "item/completed",
+                json!({"threadId":id,"turnId":"work","item":{"type":"commandExecution","id":"shared","command":"pwd","aggregatedOutput":"dir"}}),
+            );
+            send(
+                "item/reasoning/summaryTextDelta",
+                json!({"threadId":id,"turnId":"work","delta":"private"}),
+            );
+            send(
+                "thread/tokenUsage/updated",
+                json!({"threadId":id,"tokenUsage":{"last":{"totalTokens":777}}}),
+            );
+            send(
+                "item/agentMessage/delta",
+                json!({"threadId":id,"turnId":"work","itemId":"message","delta":"report "}),
+            );
+            send(
+                "item/completed",
+                json!({"threadId":id,"turnId":"work","item":{"type":"agentMessage","id":"message","text":format!("report {id}")}}),
+            );
+            send(
+                "turn/completed",
+                json!({"threadId":id,"turn":{"id":"work","status":"completed"}}),
+            );
+        }
+        send(
+            "item/agentMessage/delta",
+            json!({"threadId":"thread-1","turnId":"old","itemId":"x","delta":"stale"}),
+        );
+        send(
+            "item/agentMessage/delta",
+            json!({"threadId":"thread-1","turnId":"root","itemId":"message","delta":"after"}),
+        );
+        send(
+            "item/completed",
+            json!({"threadId":"thread-1","turnId":"root","item":{"type":"agentMessage","id":"message","text":"before after"}}),
+        );
+        assert_eq!(h.turn_id.lock().as_deref(), Some("root"));
+        let mut messages = vec![];
+        let mut log = HashMap::<String, String>::new();
+        let mut done = HashSet::new();
+        for event in h.received.try_iter() {
+            match event {
+                DriverEvent::TurnStarted => {}
+                DriverEvent::TextDelta(text) => messages.push(text),
+                DriverEvent::RichActivity(a) => assert_eq!(a.source_id.as_deref(), Some("spawn-1")),
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta { key, delta }) => {
+                    assert_eq!(key.kind, BackgroundWorkKind::Subagent);
+                    log.entry(key.provider_id).or_default().push_str(&delta);
+                }
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(item)) => {
+                    assert_eq!(item.origin_activity_id.as_deref(), Some("spawn-1"));
+                    if item.status == BackgroundWorkStatus::Completed {
+                        done.insert(item.key.provider_id);
+                    }
+                }
+                other => panic!("unexpected foreground event: {other:?}"),
+            }
+        }
+        assert_eq!(messages, ["before ", "after"]);
+        for id in ["a", "b"] {
+            assert!(done.contains(id));
+            assert_eq!(log[id], format!("› pwd\ndir\nreport {id}\n\n"));
+        }
+    }
+
+    #[test]
+    fn child_output_keeps_full_tool_text_and_flushes_partial_messages_at_eof() {
+        let h = GoalHarness::new();
+        let mut state = CodexStreamState::default();
+        let mut send = |method: &str, params: Value| {
+            h.handle_in_turn(json!({"method":method,"params":params}), &mut state);
+        };
+        send(
+            "turn/started",
+            json!({"threadId":"thread-1","turn":{"id":"parent"}}),
+        );
+        send(
+            "turn/started",
+            json!({"threadId":"helper","turn":{"id":"child","rootTurnId":"parent"}}),
+        );
+        let large = "文件内容".repeat(15_000);
+        send(
+            "item/commandExecution/outputDelta",
+            json!({
+                "threadId":"helper","turnId":"child","itemId":"cmd","delta":large
+            }),
+        );
+        send(
+            "item/completed",
+            json!({"threadId":"helper","turnId":"child","item":{
+                "id":"cmd","type":"commandExecution","aggregatedOutput": format!("{large}末尾")
+            }}),
+        );
+        send(
+            "item/completed",
+            json!({"threadId":"helper","turnId":"child","item":{
+                "id":"cmd2","type":"commandExecution","aggregatedOutput":large
+            }}),
+        );
+        send(
+            "item/completed",
+            json!({"threadId":"helper","turnId":"child","item":{
+                "id":"tool","type":"mcpToolCall","result":{"content":[{"type":"text","text":large},
+                    {"type":"image","data":"hidden"}],"_meta":{"private":"secret"}}
+            }}),
+        );
+        send(
+            "item/agentMessage/delta",
+            json!({"threadId":"helper","turnId":"child","itemId":"m","delta":"部分回复"}),
+        );
+        state.subagents.flush(&h.events);
+        let mut output = String::new();
+        for event in h.received.try_iter() {
+            match event {
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta { key, delta }) => {
+                    assert_eq!(key.provider_id, "helper");
+                    assert!(delta.len() <= 64 * 1024);
+                    output.push_str(&delta);
+                }
+                DriverEvent::TurnStarted
+                | DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(_)) => {}
+                _ => panic!("unexpected foreground output"),
+            }
+        }
+        assert_eq!(output, format!("{large}末尾\n{large}\n{large}\n部分回复"));
+    }
+
+    #[test]
+    fn v2_child_can_start_before_spawn_and_only_its_exact_turn_can_be_interrupted() {
+        let h = GoalHarness::new();
+        let mut state = CodexStreamState::default();
+        let mut send = |method: &str, params: Value| {
+            h.handle_in_turn(json!({"method":method,"params":params}), &mut state)
+        };
+        send(
+            "turn/started",
+            json!({"threadId":"thread-1","turn":{"id":"root"}}),
+        );
+        send(
+            "turn/started",
+            json!({"threadId":"agent","turn":{"id":"child-1","rootTurnId":"root"}}),
+        );
+        send(
+            "item/completed",
+            json!({"threadId":"thread-1","turnId":"root","item":{"type":"subAgentActivity","agentThreadId":"agent","agentPath":"/root/check","kind":"started","id":"spawn","model":"worker"}}),
+        );
+        send(
+            "item/completed",
+            json!({"threadId":"agent","turnId":"child-1","item":{"type":"subAgentActivity","agentThreadId":"nested","agentPath":"/root/check/nested","kind":"started","id":"spawn2"}}),
+        );
+        send(
+            "turn/completed",
+            json!({"threadId":"thread-1","turn":{"id":"root","status":"completed"}}),
+        );
+        let key = BackgroundWorkKey::new(BackgroundWorkKind::Subagent, "agent");
+        let stop = |turn: &str| h.background.lock().stop(70, "thread-1", key.clone(), turn);
+        assert!(stop("root").is_none());
+        assert_eq!(
+            stop("child-1").unwrap(),
+            json!({"id":70,"method":"turn/interrupt","params":{"threadId":"agent","turnId":"child-1"}})
+        );
+        send(
+            "turn/completed",
+            json!({"threadId":"agent","turn":{"id":"child-1","status":"interrupted"}}),
+        );
+        assert!(stop("child-1").is_none());
+        send(
+            "turn/started",
+            json!({"threadId":"agent","turn":{"id":"child-2"}}),
+        );
+        send(
+            "turn/started",
+            json!({"threadId":"agent","turn":{"id":"child-1"}}),
+        );
+        send(
+            "turn/completed",
+            json!({"threadId":"agent","turn":{"id":"child-1","status":"completed"}}),
+        );
+        send(
+            "item/completed",
+            json!({"threadId":"thread-1","turnId":"root","item":{"type":"subAgentActivity","agentThreadId":"agent","kind":"interrupted","id":"late"}}),
+        );
+        h.handle_in_turn(
+            json!({"id":70,"error":{"message":"stale interrupt"}}),
+            &mut state,
+        );
+        assert!(stop("child-1").is_none());
+        assert!(stop("child-2").is_some());
+        let items = h
+            .received
+            .try_iter()
+            .filter_map(|event| match event {
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(item)) => Some(item),
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::StopFailed { .. }) => {
+                    panic!("a stale stop failed on the next turn")
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            items
+                .iter()
+                .any(|i| i.key.provider_id == "nested" && i.parent_id.as_deref() == Some("agent"))
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i.status == BackgroundWorkStatus::Stopped)
+        );
+        let latest = items.last().unwrap();
+        assert!(latest.can_stop);
+        assert_eq!(latest.title, "/root/check");
+        assert_eq!(latest.control_id.as_deref(), Some("child-2"));
+    }
+
+    #[test]
+    fn replayed_frames_do_not_split_an_open_message() {
+        for (late_method, late_params) in [
+            (
+                "item/agentMessage/delta",
+                json!({"itemId":"prev","delta":"old"}),
+            ),
+            (
+                "item/started",
+                json!({"item":{"id":"prev","type":"agentMessage","text":"old"}}),
+            ),
+            ("turn/started", json!({"turn":{"id":"now"}})),
+            ("turn/started", json!({"turn":{"id":"old-turn"}})),
+        ] {
+            let h = GoalHarness::new();
+            let mut state = CodexStreamState::default();
+            for (method, params) in [
+                ("turn/started", json!({"turn":{"id":"old-turn"}})),
+                ("turn/completed", json!({"turn":{"id":"old-turn"}})),
+                ("turn/started", json!({"turn":{"id":"now"}})),
+                (
+                    "item/completed",
+                    json!({"item":{"id":"prev","type":"agentMessage","text":"old"}}),
+                ),
+                (
+                    "item/agentMessage/delta",
+                    json!({"itemId":"msg","delta":"前半句"}),
+                ),
+                (
+                    "item/started",
+                    json!({"item":{"id":"cmd","type":"commandExecution","command":"pwd"}}),
+                ),
+                (late_method, late_params),
+                (
+                    "item/agentMessage/delta",
+                    json!({"itemId":"msg","delta":"后半句","turnId":"now"}),
+                ),
+                (
+                    "item/completed",
+                    json!({"item":{"id":"msg","type":"agentMessage","text":"前半句后半句。"},"turnId":"now"}),
+                ),
+            ] {
+                h.handle_in_turn(json!({"method":method,"params":params}), &mut state);
+            }
+            let rows = h
+                .received
+                .try_iter()
+                .filter_map(|e| match e {
+                    DriverEvent::TextDelta(text) => Some(text),
+                    DriverEvent::RichActivity(a) => a.source_id,
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                rows,
+                ["old", "前半句", "后半句", "。", "cmd"],
+                "{late_method}"
+            );
+        }
+    }
+
+    #[test]
+    fn message_item_retains_prefix_and_final_suffix_across_same_thread_tool() {
+        let h = GoalHarness::new();
+        let mut state = CodexStreamState::default();
+        for (method, params) in [
+            (
+                "item/started",
+                json!({"item":{"id":"m","type":"agentMessage","text":"A"}}),
+            ),
+            ("item/agentMessage/delta", json!({"itemId":"m","delta":"B"})),
+            (
+                "item/started",
+                json!({"item":{"id":"cmd","type":"commandExecution","command":"pwd"}}),
+            ),
+            ("item/agentMessage/delta", json!({"itemId":"m","delta":"C"})),
+            (
+                "item/completed",
+                json!({"item":{"id":"m","type":"agentMessage","text":"ABCD"}}),
+            ),
+            (
+                "item/completed",
+                json!({"item":{"id":"m","type":"agentMessage","text":"ABCD"}}),
+            ),
+            (
+                "item/completed",
+                json!({"item":{"id":"m2","type":"agentMessage","text":"E"}}),
+            ),
+        ] {
+            h.handle_in_turn(json!({"method":method,"params":params}), &mut state);
+        }
+        let rows = h
+            .received
+            .try_iter()
+            .filter_map(|e| match e {
+                DriverEvent::TextDelta(text) => Some(text),
+                DriverEvent::RichActivity(a) => a.source_id,
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rows, ["A", "B", "C", "D", "cmd", "E"]);
+    }
+
+    #[test]
+    fn legacy_deltas_without_item_id_are_not_duplicated_by_completion() {
+        let mut stream = MessageStream::default();
+        assert!(stream.delta(None, "前半句"));
+        let snapshot = json!({"id":"message", "text":"前半句和后半句"});
+        assert_eq!(stream.snapshot(&snapshot, true), Some("和后半句"));
+        assert_eq!(stream.snapshot(&snapshot, true), None);
+    }
+
+    #[test]
     fn collab_agent_states_become_subagent_work() {
         let items = codex_subagent_work(&json!({
             "type": "collabAgentToolCall",
@@ -4264,8 +4822,7 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
 
     #[test]
     fn citation_markers_become_stable_markdown_links_across_deltas() {
-        let mut state = CodexStreamState::default();
-        state.begin_turn();
+        let mut state = Citations::default();
         state.capture_citations(&json!({
             "type": "webSearch",
             "results": [
@@ -4286,7 +4843,7 @@ printf '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","
 
     #[test]
     fn unknown_citation_markers_are_removed() {
-        let mut state = CodexStreamState::default();
+        let mut state = Citations::default();
 
         assert_eq!(
             state.rewrite_citation_delta("Claim.\u{e200}cite\u{e202}turn9search0\u{e201} After."),

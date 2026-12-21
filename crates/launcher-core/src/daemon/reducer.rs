@@ -63,8 +63,6 @@ fn append(session: &mut AgentSession, item: ActivityItem) {
 }
 
 fn activity(session: &mut AgentSession, mut item: ActivityItem) {
-    finish_text(session);
-    finish_reasoning(session);
     let turn = session.active_turn_id();
     let existing = session
         .transcript_blocks
@@ -101,6 +99,10 @@ fn activity(session: &mut AgentSession, mut item: ActivityItem) {
         }
         *old = item;
     } else {
+        // A previously started tool can finish halfway through an answer.
+        // Only inserting a new row changes the current stream boundary.
+        finish_text(session);
+        finish_reasoning(session);
         append(session, item);
     }
 }
@@ -336,8 +338,9 @@ mod tests {
         }
         let tool_id = s.transcript_blocks[1].activities[0].id;
         for event in [
-            tool(true),
             DriverEvent::TextDelta("c".into()),
+            tool(true),
+            DriverEvent::TextDelta("d".into()),
             DriverEvent::TurnFinished {
                 success: true,
                 summary: Some("ignored".into()),
@@ -350,7 +353,7 @@ mod tests {
                 .iter()
                 .map(|m| m.content.as_str())
                 .collect::<Vec<_>>(),
-            ["question", "ab", "c"]
+            ["question", "ab", "cd"]
         );
         assert!(
             s.messages

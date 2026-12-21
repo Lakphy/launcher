@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::computer_use::ComputerToolRequest;
 use crate::model::{
-    BackgroundWorkKey, DriverEvent, ProviderKind, ProviderResumeCursor, RuntimeEventCursor,
+    BackgroundWorkEvent, BackgroundWorkItem, BackgroundWorkKey, BackgroundWorkKind, DriverEvent,
+    ProviderKind, ProviderResumeCursor, RuntimeEventCursor,
 };
 use crossbeam_channel::{Sender, bounded, select};
 use parking_lot::Mutex;
@@ -53,10 +54,114 @@ pub(crate) fn start_remote(
         session_id,
         runtime_id,
         supports_steer,
-        None,
+        ReplayState::default(),
         events,
     )?;
     Ok((runtime_id, handle))
+}
+
+#[derive(Default)]
+pub(crate) struct ReplayState {
+    transcript: Option<RuntimeEventCursor>,
+    subagents: Option<Vec<launcher_client::SequencedEvent>>,
+}
+
+impl ReplayState {
+    pub(crate) fn new(
+        transcript: Option<RuntimeEventCursor>,
+        subagents: Option<Vec<launcher_client::SequencedEvent>>,
+    ) -> Self {
+        Self {
+            transcript,
+            subagents,
+        }
+    }
+}
+
+struct ChildReplay {
+    watermark: Option<RuntimeEventCursor>,
+    pending: Option<Vec<BackgroundWorkItem>>,
+}
+
+impl ChildReplay {
+    fn new(
+        session_id: uuid::Uuid,
+        runtime_id: uuid::Uuid,
+        frames: Option<Vec<launcher_client::SequencedEvent>>,
+    ) -> Self {
+        let mut watermark = None;
+        let pending = frames.map(|frames| {
+            frames
+                .into_iter()
+                .filter_map(|frame| {
+                    if frame.session_id != session_id || frame.runtime_id != runtime_id {
+                        return None;
+                    }
+                    let DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(item)) =
+                        launcher_client::event_from_wire(frame.event).ok()?
+                    else {
+                        return None;
+                    };
+                    if item.key.kind != BackgroundWorkKind::Subagent {
+                        return None;
+                    }
+                    watermark = Some(RuntimeEventCursor {
+                        runtime_id,
+                        epoch: frame.epoch,
+                        sequence: frame.sequence,
+                    });
+                    Some(item)
+                })
+                .collect()
+        });
+        Self { watermark, pending }
+    }
+
+    // subscribe() drains the socket backlog before returning. Install the
+    // snapshot after earlier lifecycle events (especially TurnFinished), but
+    // before the first live update. An empty queue can also mean a replay gap.
+    fn flush(&mut self, events: &DriverEventSender) {
+        if let Some(items) = self.pending.take() {
+            let _ = events.send(DriverEvent::RestoreSubagents(items));
+        }
+    }
+
+    fn filter(
+        &mut self,
+        event: &mut DriverEvent,
+        cursor: RuntimeEventCursor,
+        events: &DriverEventSender,
+    ) -> bool {
+        if !self.watermark.is_some_and(|mark| {
+            mark.runtime_id == cursor.runtime_id
+                && mark.epoch == cursor.epoch
+                && mark.sequence >= cursor.sequence
+        }) {
+            self.flush(events);
+            return false;
+        }
+        match event {
+            DriverEvent::BackgroundWork(work) => match work {
+                BackgroundWorkEvent::OutputDelta { key, .. }
+                | BackgroundWorkEvent::StopRequested(key)
+                | BackgroundWorkEvent::StopFailed { key, .. } => {
+                    key.kind == BackgroundWorkKind::Subagent
+                }
+                BackgroundWorkEvent::Upsert(item) => item.key.kind == BackgroundWorkKind::Subagent,
+                BackgroundWorkEvent::ReconcileLive { items } => {
+                    // Preserve process snapshots without marking the freshly
+                    // restored agents lost during the replay window.
+                    items.retain(|i| i.key.kind != BackgroundWorkKind::Subagent);
+                    *work = BackgroundWorkEvent::ReconcileProcesses {
+                        items: std::mem::take(items),
+                    };
+                    false
+                }
+                BackgroundWorkEvent::ReconcileProcesses { .. } => false,
+            },
+            _ => false,
+        }
+    }
 }
 
 pub(crate) fn attach_remote(
@@ -65,7 +170,7 @@ pub(crate) fn attach_remote(
     session_id: uuid::Uuid,
     runtime_id: uuid::Uuid,
     supports_steer: bool,
-    replay_cursor: Option<RuntimeEventCursor>,
+    replay: ReplayState,
     events: DriverEventSender,
 ) -> anyhow::Result<DriverHandle> {
     connect_remote(
@@ -74,7 +179,7 @@ pub(crate) fn attach_remote(
         session_id,
         runtime_id,
         supports_steer,
-        replay_cursor,
+        replay,
         events,
     )
 }
@@ -85,7 +190,7 @@ fn connect_remote(
     session_id: uuid::Uuid,
     runtime_id: uuid::Uuid,
     supports_steer: bool,
-    replay_cursor: Option<RuntimeEventCursor>,
+    replay: ReplayState,
     events: DriverEventSender,
 ) -> anyhow::Result<DriverHandle> {
     let client_updates = daemon.subscribe_clients();
@@ -101,10 +206,14 @@ fn connect_remote(
         .name(format!("launcher-daemon-session-{session_id}"))
         .spawn(move || {
             let mut client = thread_initial_client;
-            let mut replay_cursor = replay_cursor;
+            let mut replay_cursor = replay.transcript;
+            let mut children = ChildReplay::new(session_id, runtime_id, replay.subagents);
             let mut remote_events = client.subscribe(session_id, runtime_id);
             loop {
                 let disconnected = loop {
+                    if children.pending.is_some() && remote_events.is_empty() {
+                        children.flush(&forwarding_events);
+                    }
                     select! {
                         recv(forwarding_shutdown) -> _ => return,
                         recv(remote_events) -> sequenced => {
@@ -123,14 +232,15 @@ fn connect_remote(
                                 epoch: sequenced.epoch,
                                 sequence: sequenced.sequence,
                             };
-                            let event = match launcher_client::event_from_wire(sequenced.event) {
+                            let mut event = match launcher_client::event_from_wire(sequenced.event) {
                                 Ok(event) => event,
                                 Err(error) => DriverEvent::Error(format!(
                                     "launcher-daemon sent an invalid event: {error}"
                                 )),
                             };
                             let process_exited = matches!(&event, DriverEvent::ProcessExited);
-                            if forwarding_events.send(event).is_err()
+                            let covered = children.filter(&mut event, cursor, &forwarding_events);
+                            if (!covered && forwarding_events.send(event).is_err())
                                 || forwarding_events
                                     .send(DriverEvent::RuntimeEventCursorAdvanced(cursor))
                                     .is_err()
@@ -174,8 +284,11 @@ fn connect_remote(
                 match attached {
                     Ok(launcher_client::ResponsePayload::SessionRuntime {
                         runtime_id: Some(attached_runtime_id),
+                        subagents,
                         ..
-                    }) if attached_runtime_id == runtime_id => {}
+                    }) if attached_runtime_id == runtime_id => {
+                        children = ChildReplay::new(session_id, runtime_id, subagents);
+                    }
                     Ok(launcher_client::ResponsePayload::SessionRuntime { .. }) => {
                         let _ = forwarding_events.send(DriverEvent::ProcessExited);
                         break;
@@ -235,18 +348,38 @@ struct RemoteDriverControl {
 
 impl RemoteDriverControl {
     fn request(&self, command: launcher_client::Command) {
+        self.request_control(command, None);
+    }
+
+    fn request_control(
+        &self,
+        command: launcher_client::Command,
+        stop: Option<(BackgroundWorkKey, String)>,
+    ) {
         let client = self.client.lock().clone();
         let session = self.session_id;
         let operation = command.operation_name();
         // Enqueue before spawning: a fast Cancel cannot overtake its Prompt.
         let reply = client.request_control(session, self.runtime_id, command);
         let daemon = self.daemon.clone();
+        let stop = stop.map(|(key, id)| (self.events.clone(), key, id));
         smol::spawn(async move {
             let result = match reply {
                 Ok(reply) => reply.await,
                 Err(error) => Err(error),
             };
             if let Err(error) = result {
+                // The panel optimistically marked this target as stopping.
+                // A refused RPC produces no provider event to undo that.
+                if let Some((events, key, control_id)) = stop {
+                    let _ = events.send(DriverEvent::BackgroundWork(
+                        BackgroundWorkEvent::StopFailed {
+                            key,
+                            control_id: Some(control_id),
+                            message: error.to_string(),
+                        },
+                    ));
+                }
                 // A concurrent client may already own the turn. Report the
                 // command failure separately, then rehydrate authoritative
                 // state. Never synthesize a provider error or turn end.
@@ -287,14 +420,22 @@ impl DriverControl for RemoteDriverControl {
     }
 
     fn stop_background_work(&self, key: BackgroundWorkKey, control_id: String) {
-        match serde_json::to_value(key) {
-            Ok(key) => {
-                self.request(launcher_client::Command::StopBackgroundWork { key, control_id })
-            }
+        match serde_json::to_value(&key) {
+            Ok(encoded) => self.request_control(
+                launcher_client::Command::StopBackgroundWork {
+                    key: encoded,
+                    control_id: control_id.clone(),
+                },
+                Some((key, control_id)),
+            ),
             Err(error) => {
-                let _ = self.events.send(DriverEvent::Error(format!(
-                    "could not encode background-work command: {error}"
-                )));
+                let _ = self.events.send(DriverEvent::BackgroundWork(
+                    BackgroundWorkEvent::StopFailed {
+                        key,
+                        control_id: Some(control_id),
+                        message: format!("could not encode background-work command: {error}"),
+                    },
+                ));
             }
         }
     }
@@ -395,5 +536,78 @@ impl Drop for RemoteDriverControl {
         let _ = self.shutdown.try_send(());
         let client = self.client.lock().clone();
         client.unsubscribe(self.session_id, self.runtime_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::BackgroundWorkStatus;
+    use uuid::Uuid;
+
+    #[test]
+    fn child_snapshot_follows_old_turn_end_and_precedes_live_output() {
+        let (tx, rx) = event_channel(smol::channel::bounded(1).0);
+        let mark = RuntimeEventCursor {
+            runtime_id: Uuid::new_v4(),
+            epoch: Uuid::new_v4(),
+            sequence: 5,
+        };
+        let agent = BackgroundWorkItem::new(
+            BackgroundWorkKind::Subagent,
+            "a",
+            "Worker",
+            BackgroundWorkStatus::Running,
+        );
+        let mut replay = ChildReplay {
+            watermark: Some(mark),
+            pending: Some(vec![agent.clone()]),
+        };
+        let mut end = DriverEvent::TurnFinished {
+            success: true,
+            summary: None,
+        };
+        assert!(!replay.filter(
+            &mut end,
+            RuntimeEventCursor {
+                sequence: 4,
+                ..mark
+            },
+            &tx
+        ));
+        tx.send(end).unwrap();
+        let mut delta = DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta {
+            key: agent.key,
+            delta: "progress".into(),
+        });
+        assert!(replay.filter(&mut delta, mark, &tx));
+        let mut process =
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::ReconcileLive { items: vec![] });
+        assert!(!replay.filter(&mut process, mark, &tx));
+        assert!(matches!(
+            process,
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::ReconcileProcesses { .. })
+        ));
+        assert!(!replay.filter(
+            &mut delta,
+            RuntimeEventCursor {
+                sequence: 6,
+                ..mark
+            },
+            &tx
+        ));
+        tx.send(delta.clone()).unwrap();
+        assert!(!replay.filter(
+            &mut delta,
+            RuntimeEventCursor {
+                epoch: Uuid::new_v4(),
+                ..mark
+            },
+            &tx
+        ));
+        replay.flush(&tx);
+        assert!(
+            matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [DriverEvent::TurnFinished{..},DriverEvent::RestoreSubagents(items),DriverEvent::BackgroundWork(_)] if items.len()==1)
+        );
     }
 }

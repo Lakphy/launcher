@@ -5,7 +5,7 @@
 //! share it through `deepseek_pool`, while this module owns startup, typed RPC
 //! envelopes, stream fan-out, and process-tree teardown.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::Path;
@@ -110,7 +110,7 @@ pub fn list_provider_sessions(
     Ok(parse_provider_summaries(&value, limit))
 }
 
-fn visible_text(value: &Value) -> Option<String> {
+pub(crate) fn visible_text(value: &Value) -> Option<String> {
     let text = value
         .as_array()?
         .iter()
@@ -305,14 +305,87 @@ use std::os::unix::process::CommandExt as _;
 
 #[derive(Default)]
 struct EventHub {
-    subscribers: Mutex<HashMap<String, Vec<Sender<Value>>>>,
+    routes: Mutex<SessionRoutes>,
+}
+
+#[derive(Default)]
+struct SessionRoutes {
+    subscribers: HashMap<String, Vec<Sender<Value>>>,
+    children: crate::driver::session_routes::ChildRoutes,
+    // host and mux arrive on separate sockets. A descriptor, pending prompt
+    // or subscribed cursor may beat the Host's authoritative lineage frame.
+    early: VecDeque<(String, Value)>,
+}
+
+impl SessionRoutes {
+    fn attach(&mut self, parent: &str, child: &str) {
+        self.children.attach(&self.subscribers, parent, child);
+    }
+
+    fn flush_early(&mut self, child: &str) {
+        let Some(targets) = self
+            .children
+            .root(child)
+            .and_then(|root| self.subscribers.get(root))
+        else {
+            return;
+        };
+        self.early.retain(|(id, frame)| {
+            if id != child {
+                return true;
+            }
+            for target in targets {
+                let _ = target.send(frame.clone());
+            }
+            false
+        });
+    }
+
+    fn remember_early(&mut self, id: String, mut envelope: Value) {
+        let payload = &envelope["payload"];
+        // Retain only the small routing signals and actionable requests.
+        // Never cache unowned transcript, tool, or reasoning streams.
+        match payload["type"].as_str() {
+            Some("session/subscribed" | "question/requested" | "approval/requested") => {}
+            Some("session/projection")
+                if payload["key"] == "subagent" && !payload["value"].is_null() => {}
+            Some("session/event") if payload["event"]["type"] == "subagent/descriptor" => {
+                if let Some(data) = envelope["payload"]["event"]["data"].as_object_mut() {
+                    data.retain(|field, _| {
+                        matches!(field.as_str(), "label" | "mode" | "agentModel")
+                    });
+                }
+            }
+            Some("question/resolved" | "approval/resolved") => {
+                self.early.retain(|(owner, frame)| {
+                    owner != &id
+                        || !(payload["questionRpcId"]
+                            .as_str()
+                            .is_some_and(|rpc| frame["rpcId"] == rpc)
+                            || payload["approvalId"]
+                                .as_str()
+                                .is_some_and(|key| frame["payload"]["approvalId"] == key))
+                });
+                return;
+            }
+            _ => return,
+        }
+        if self.early.len() == 128 {
+            self.early.pop_front();
+        }
+        self.early.push_back((id, envelope));
+    }
 }
 
 impl EventHub {
     fn subscribe(&self, session_id: &str) -> Receiver<Value> {
         let (sender, receiver) = unbounded();
-        self.subscribers
-            .lock()
+        let mut routes = self.routes.lock();
+        if routes.children.root(session_id).is_some() {
+            routes.children.detach(session_id);
+        }
+        routes
+            .subscribers
             .entry(session_id.to_owned())
             .or_default()
             .push(sender);
@@ -324,21 +397,69 @@ impl EventHub {
             .pointer("/payload/sessionId")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let mut subscribers = self.subscribers.lock();
+        let mut routes = self.routes.lock();
         match session_id {
             Some(session_id) => {
-                if let Some(targets) = subscribers.get_mut(&session_id) {
+                // A fork also has a parent. Only the Host's explicit origin
+                // or a verified subagent.list row admits a child stream.
+                let payload = &envelope["payload"];
+                let kind = payload.get("type").and_then(Value::as_str);
+                let added = kind == Some("host/session-added");
+                let removed = kind == Some("host/session-removed");
+                if added
+                    && payload.get("origin").and_then(Value::as_str) == Some("subagent")
+                    && let Some(parent) = payload.get("parentSessionId").and_then(Value::as_str)
+                {
+                    routes.attach(parent, &session_id);
+                }
+                let root = if routes.subscribers.contains_key(&session_id) {
+                    session_id.clone()
+                } else if let Some(root) = routes.children.root(&session_id) {
+                    root.to_owned()
+                } else {
+                    if added || removed {
+                        routes.early.retain(|(owner, _)| owner != &session_id);
+                    } else {
+                        routes.remember_early(session_id, envelope);
+                    }
+                    return;
+                };
+                if let Some(targets) = routes.subscribers.get_mut(&root) {
                     targets.retain(|target| target.send(envelope.clone()).is_ok());
                     if targets.is_empty() {
-                        subscribers.remove(&session_id);
+                        routes.subscribers.remove(&root);
+                        routes.children.detach(&root);
                     }
+                }
+                if added {
+                    routes.flush_early(&session_id);
+                }
+                if removed {
+                    routes.children.detach(&session_id);
                 }
             }
             None => {
-                for targets in subscribers.values_mut() {
+                if !matches!(
+                    envelope.pointer("/payload/type").and_then(Value::as_str),
+                    Some("stream/error" | "launcher/process-exited" | "host/remote-event")
+                ) {
+                    return;
+                }
+                for targets in routes.subscribers.values_mut() {
                     targets.retain(|target| target.send(envelope.clone()).is_ok());
                 }
-                subscribers.retain(|_, targets| !targets.is_empty());
+                let SessionRoutes {
+                    subscribers,
+                    children,
+                    ..
+                } = &mut *routes;
+                subscribers.retain(|id, targets| {
+                    if targets.is_empty() {
+                        children.detach(id);
+                        return false;
+                    }
+                    true
+                });
             }
         }
     }
@@ -555,6 +676,16 @@ impl DeepSeekServer {
 
     pub(crate) fn subscribe(&self, session_id: &str) -> Receiver<Value> {
         self.events.subscribe(session_id)
+    }
+
+    pub(crate) fn owns_child(&self, root: &str, child: &str) -> bool {
+        self.events.routes.lock().children.root(child) == Some(root)
+    }
+
+    pub(crate) fn attach_child(&self, parent: &str, child: &str) {
+        let mut routes = self.events.routes.lock();
+        routes.attach(parent, child);
+        routes.flush_early(child);
     }
 
     pub(crate) fn rpc(&self, method: &str, payload: Value) -> anyhow::Result<Value> {
@@ -1032,6 +1163,50 @@ mod tests {
         assert!(!web_help_supports_no_open(
             b"  --port <port>  listen port\n"
         ));
+    }
+
+    #[test]
+    fn child_mux_waits_for_host_lineage_and_forks_are_isolated() {
+        let hub = EventHub::default();
+        let root = hub.subscribe("main");
+        let unrelated = hub.subscribe("other");
+        for payload in [
+            json!({"type":"host/session-added","sessionId":"fork","parentSessionId":"main"}),
+            json!({"type":"session/event","sessionId":"fork","event":{"type":"turn/start"}}),
+            json!({"type":"session/event","event":{"type":"turn/start"}}),
+            json!({"type":"session/event","sessionId":"child","event":{"type":"subagent/descriptor",
+                "seq":1,"data":{"label":"test","mode":"continuable","persona":"private"}}}),
+            json!({"type":"question/requested","sessionId":"child","questions":[]}),
+        ] {
+            hub.publish(json!({"payload":payload}));
+        }
+        assert!(root.is_empty());
+        for payload in [
+            json!({"type":"host/session-added","sessionId":"child","parentSessionId":"main","origin":"subagent"}),
+            json!({"type":"session/event","sessionId":"child","event":{"type":"turn/start"}}),
+            json!({"type":"host/session-added","sessionId":"nested","parentSessionId":"child","origin":"subagent"}),
+            json!({"type":"host/session-status","sessionId":"nested","running":true}),
+        ] {
+            hub.publish(json!({"payload":payload}));
+        }
+        let seen = root
+            .try_iter()
+            .map(|entry| entry["payload"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(seen.len(), 6);
+        assert_eq!(seen[0]["type"], "host/session-added");
+        assert_eq!(
+            seen[1]["event"]["data"],
+            json!({"mode":"continuable","label":"test"})
+        );
+        assert_eq!(seen[2]["type"], "question/requested");
+        assert_eq!(seen[5]["sessionId"], "nested");
+        assert!(unrelated.is_empty());
+        let direct = hub.subscribe("child");
+        hub.publish(json!({"payload":{"type":"approval/requested","sessionId":"nested"}}));
+        hub.publish(json!({"payload":{"type":"host/session-added","sessionId":"next","parentSessionId":"child","origin":"subagent"}}));
+        assert!(root.is_empty());
+        assert_eq!(direct.try_recv().unwrap()["payload"]["sessionId"], "next");
     }
 
     #[test]

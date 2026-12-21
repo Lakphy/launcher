@@ -536,10 +536,10 @@ function upsertActivity(
   incoming: ActivityItem,
   _clock: ReducerClock,
 ) {
-  finishStreamingMessages(draft)
-  completeReasoning(draft)
   const { session } = draft
+  const turnId = activeTurn(session)?.id
   for (let b = session.transcript_blocks.length - 1; b >= 0; b--) {
+    if (session.transcript_blocks[b]!.turn_id !== turnId) break
     const rawActivities = activitiesForBlock(session.transcript_blocks[b]!)
     let matchIndex = -1
     for (let a = rawActivities.length - 1; a >= 0; a--) {
@@ -582,6 +582,10 @@ function upsertActivity(
     }
     return
   }
+  // Only new activities introduce a boundary. A late tool result can
+  // arrive in the middle of an unrelated text or reasoning stream.
+  finishStreamingMessages(draft)
+  completeReasoning(draft)
   pushActivity(draft, incoming)
 }
 

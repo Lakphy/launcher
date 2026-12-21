@@ -56,7 +56,7 @@ pub use protocol::{
     MAX_RESUME_PAGES, MAX_WIRE_MESSAGE_BYTES, OperationReview, PROTOCOL_VERSION,
     ProviderUpdateFailure, ProviderUpdateStage, REQUEST_QUEUE_FULL, RESUME_PAGE_SIZE, ReplayCursor,
     Request, ResponseOutcome, ResponsePayload, RpcError, SequencedEvent, ServerMessage,
-    TerminalInfo, WireComputerToolRequest, WireDriverEvent, WireDriverStartOptions,
+    SubagentRecord, TerminalInfo, WireComputerToolRequest, WireDriverEvent, WireDriverStartOptions,
     WireSessionOptions,
 };
 pub use settings::DaemonSettings;

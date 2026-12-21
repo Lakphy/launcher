@@ -11,6 +11,8 @@ mod opencode;
 mod opencode_computer_use;
 pub(crate) mod output;
 mod pi;
+pub(crate) mod session_routes;
+mod subagent;
 mod support;
 mod title_refresh;
 

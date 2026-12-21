@@ -77,7 +77,8 @@ import {
   useAppRouter,
   type SettingsPageId,
 } from '@/lib/router'
-import { useRuntime, type BackgroundWorkItem } from '@/lib/runtime-context'
+import { useRuntime } from '@/lib/runtime-context'
+import { canStopBackgroundWork, isLiveBackgroundStatus, supportsSubagentHistory, type BackgroundWorkItem } from '@launcher/client'
 import { pressEscapeStop, type EscapeStopArm } from '@/lib/escape-stop'
 import {
   browserComposerPreferenceStorage,
@@ -232,6 +233,8 @@ const styles = stylex.create({
   },
   envPopover: {
     width: 300,
+    maxHeight: 'min(70vh, 520px)',
+    overflowY: 'auto',
     padding: 12,
     display: 'flex',
     flexDirection: 'column',
@@ -685,11 +688,13 @@ export function LauncherApp() {
             : tab.kind === 'diff'
               ? existing.tabs.find((item) => item.kind === 'diff' && item.id === existing.activeTabId)
                 ?? existing.tabs.find((item) => item.kind === 'diff')
-              : tab.kind === 'background'
-                ? existing.tabs.find(
-                    (item) => item.kind === 'background' && item.itemKey === tab.itemKey,
-                  )
-                : undefined
+              : tab.kind === 'subagentHistory'
+                ? existing.tabs.find((item) => item.kind === 'subagentHistory')
+                : tab.kind === 'background'
+                  ? existing.tabs.find(
+                      (item) => item.kind === 'background' && item.itemKey === tab.itemKey,
+                    )
+                  : undefined
         if (reusable) {
           return {
             ...prev,
@@ -750,6 +755,12 @@ export function LauncherApp() {
     },
     [openRightPanelTab],
   )
+
+  const openSubagentHistory = effectiveSessionId && supportsSubagentHistory(client)
+    ? () => openRightPanelTab({
+        id: 'subagent-history', kind: 'subagentHistory', sessionId: effectiveSessionId,
+      })
+    : undefined
 
   const handleOpenTranscriptLink = useCallback(
     (target: TranscriptLinkRoute) => {
@@ -949,10 +960,7 @@ export function LauncherApp() {
   ])
 
   const sessionBgWork = activeSession ? (runtime.backgroundWork[activeSession.id] ?? []) : []
-  const liveBgCount = sessionBgWork.filter(
-    (item) =>
-      item.status === 'starting' || item.status === 'running' || item.status === 'monitoring',
-  ).length
+  const liveBgCount = sessionBgWork.filter((item) => isLiveBackgroundStatus(item.status)).length
 
   const activeDraftTarget = useMemo(() => {
     if (!activeSession) return null
@@ -1364,6 +1372,12 @@ export function LauncherApp() {
                       </Button>
                     </div>
                   ) : null}
+                  {openSubagentHistory ? (
+                    <Button size="sm" variant="secondary" onClick={openSubagentHistory}>
+                      <LauncherIcon name="bot" size="xs" />
+                      {t('background.history')}
+                    </Button>
+                  ) : null}
                   {sessionBgWork.length > 0 ? (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                       <span style={{ fontSize: 11, fontWeight: 600, opacity: 0.7 }}>
@@ -1371,10 +1385,7 @@ export function LauncherApp() {
                         {liveBgCount > 0 ? ` (${liveBgCount})` : ''}
                       </span>
                       {sessionBgWork.map((item) => {
-                        const itemLive =
-                          item.status === 'starting' ||
-                          item.status === 'running' ||
-                          item.status === 'monitoring'
+                        const itemLive = isLiveBackgroundStatus(item.status)
                         return (
                           <div
                             key={`${item.key.kind}:${item.key.providerId}`}
@@ -1403,7 +1414,7 @@ export function LauncherApp() {
                                 {t(backgroundStatusKey(item.status))}
                               </span>
                             </button>
-                            {itemLive && item.canStop ? (
+                            {canStopBackgroundWork(item) ? (
                               <IconButton
                                 icon="stop"
                                 size="xs"
@@ -1736,6 +1747,7 @@ export function LauncherApp() {
                 tabs={panelState.tabs}
                 activeTabId={panelState.activeTabId}
                 backgroundWork={runtime.backgroundWork[sid] ?? []}
+                onOpenSubagentHistory={visible ? openSubagentHistory : undefined}
                 onSelectTab={(tabId) =>
                   setRightPanelBySession((prev) => ({
                     ...prev,

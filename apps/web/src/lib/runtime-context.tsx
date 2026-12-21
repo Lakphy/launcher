@@ -1,5 +1,13 @@
 import { useQueryClient } from '@tanstack/react-query'
 import {
+  canStopBackgroundWork,
+  createBackgroundWorkReplay,
+  restoreSubagents,
+  isLiveBackgroundStatus,
+  markBackgroundWorkLost,
+  reduceBackgroundWork,
+  type BackgroundWorkItem,
+  type BackgroundWorkUpdate,
   mergeLivePlanUsage,
   restoredChallenges,
   type AgentSession,
@@ -37,6 +45,7 @@ import {
   persistSession,
   probeProvider,
   sessionCwd,
+  type RuntimeAttachment,
   type TaskState,
 } from './daemon-api'
 import {
@@ -61,6 +70,7 @@ const BATCHABLE_EVENT_KINDS = new Set<string>([
   'activity',
   'richActivity',
   'usageUpdated',
+  'backgroundWork',
 ])
 
 function summaryChanged(previous: AgentSession, next: AgentSession): boolean {
@@ -89,52 +99,6 @@ interface RuntimeEntry extends RuntimeSummary {
   lastDriverError: string | null
   unsubscribe: () => void
 }
-
-export type BackgroundWorkKind = 'process' | 'monitor' | 'subagent'
-export type BackgroundWorkStatus =
-  | 'starting'
-  | 'running'
-  | 'monitoring'
-  | 'stopping'
-  | 'completed'
-  | 'failed'
-  | 'stopped'
-  | 'lost'
-
-export interface BackgroundWorkKey {
-  kind: BackgroundWorkKind
-  providerId: string
-}
-
-export interface BackgroundWorkItem {
-  key: BackgroundWorkKey
-  title: string
-  detail: string | null
-  command: string | null
-  cwd: string | null
-  output: string | null
-  outputTruncated: boolean
-  startedAtMs: number
-  updatedAtMs: number
-  durationMs: number | null
-  exitCode: number | null
-  background: boolean
-  canStop: boolean
-  controlId: string | null
-  originActivityId: string | null
-  role: string | null
-  model: string | null
-  parentId: string | null
-  status: BackgroundWorkStatus
-}
-
-type BackgroundWorkEvent =
-  | { type: 'upsert'; item: BackgroundWorkItem }
-  | { type: 'outputDelta'; key: BackgroundWorkKey; delta: string }
-  | { type: 'reconcileProcesses'; items: BackgroundWorkItem[] }
-  | { type: 'reconcileLive'; items: BackgroundWorkItem[] }
-  | { type: 'stopRequested'; key: BackgroundWorkKey }
-  | { type: 'stopFailed'; key: BackgroundWorkKey; message: string }
 
 interface RuntimeContextValue {
   restartingProviders: ReadonlySet<ProviderKind>
@@ -413,14 +377,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   )
 
   const subscribe = useCallback(
-    function subscribe(session: AgentSession, runtimeId: string, pendingChallenges?: SequencedEvent[], supportsSteer?: boolean): RuntimeEntry {
+    function subscribe(session: AgentSession, runtimeId: string, attachment?: RuntimeAttachment): RuntimeEntry {
       if (!client || !config) {
         throw new Error(translate(localeRef.current, 'errors.daemon_disconnected'))
       }
       const entry: RuntimeEntry = {
         runtimeId,
-        supportsSteer: supportsSteer ?? false,
-        starting: supportsSteer === undefined,
+        supportsSteer: attachment?.supportsSteer ?? false,
+        starting: !attachment,
         lastDriverError: null,
         unsubscribe: () => {},
       }
@@ -438,14 +402,33 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           setUserInputs((values) => ({ ...values, [session.id]: userInput ?? undefined }))
         }
       }
-      const restore = (snapshot: AgentSession, pending: readonly SequencedEvent[]) => {
+      const workReplay = createBackgroundWorkReplay(session.id, runtimeId)
+      const restore = (snapshot: AgentSession, attached: RuntimeAttachment) => {
         if (entries.current.get(session.id) !== entry) return
-        const { permission, userInput } = restoredChallenges(snapshot, runtimeId, pending)
-        applyChallenges(permission ?? null, userInput ?? null)
+        const items = attached.subagents && workReplay.restore(attached.subagents)
+        if (items) {
+          setBackgroundWork((values) => {
+            if (!items.length && !values[session.id]?.length) return values
+            return { ...values, [session.id]: restoreSubagents(values[session.id] ?? [], items) }
+          })
+        }
+        if (attached.pendingChallenges || snapshot.turns.at(-1)?.status !== 'running') {
+          const { permission, userInput } = restoredChallenges(snapshot, runtimeId, attached.pendingChallenges ?? [])
+          applyChallenges(permission ?? null, userInput ?? null)
+        }
       }
-      if (pendingChallenges) restore(session, pendingChallenges)
+      if (attachment) restore(session, attachment)
       const pendingDeltaQueue: SequencedEvent[] = []
       let flushTimer: number | null = null
+
+      const commitWork = (work: BackgroundWorkUpdate[]) => {
+        if (!work.length) return
+        setBackgroundWork((values) => {
+          const items = work.reduce(reduceBackgroundWork, values[session.id] ?? [])
+          if (!items.length && !values[session.id]?.length) return values
+          return { ...values, [session.id]: items }
+        })
+      }
 
       const flushPendingDeltas = () => {
         if (flushTimer !== null) {
@@ -456,9 +439,16 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         const batch = pendingDeltaQueue.splice(0, pendingDeltaQueue.length)
         const key = daemonKeys.session(config.address, session.id)
         const current = queryClient.getQueryData<AgentSession>(key)
-        if (!current) return
-        const filtered = batch.filter((item) => !runtimeEventAlreadyApplied(current, item))
-        if (filtered.length === 0) return
+        const filtered: SequencedEvent[] = []
+        const work: BackgroundWorkUpdate[] = []
+        for (const event of batch) {
+          if (client.serverEpoch && event.epoch !== client.serverEpoch) continue
+          const update = workReplay.read(event)
+          if (update) work.push(update)
+          if (current && !runtimeEventAlreadyApplied(current, event)) filtered.push(event)
+        }
+        commitWork(work)
+        if (!current || !filtered.length) return
         const result = reduceRuntimeEventBatch(current, filtered, undefined, entry.lastDriverError)
         cacheSession(result.session, undefined, true)
         scheduleProjectionPersist(session.id)
@@ -476,9 +466,15 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
         flushPendingDeltas()
 
+        if (client.serverEpoch && event.epoch !== client.serverEpoch) return
+        const work = workReplay.read(event)
+        if (work) commitWork([work])
         const key = daemonKeys.session(config.address, session.id)
         let current = queryClient.getQueryData<AgentSession>(key)
-        if (!current || runtimeEventAlreadyApplied(current, event)) return
+        if (!current || runtimeEventAlreadyApplied(current, event)) {
+          if (event.event.kind === 'processExited') removeRuntime(session.id)
+          return
+        }
         if (event.event.kind === 'connected' || event.event.kind === 'turnStarted' || event.event.kind === 'turnFinished') {
           entry.lastDriverError = null
         } else if (event.event.kind === 'error' && typeof event.event.payload === 'string') {
@@ -489,15 +485,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             daemonKeys.planUsage(config.address, current.provider),
             (previous) => mergeLivePlanUsage(previous, incoming),
           )
-        }
-        if (event.event.kind === 'backgroundWork') {
-          const backgroundEvent = decodeBackgroundWorkEvent(event.event.payload)
-          if (backgroundEvent) {
-            setBackgroundWork((current) => ({
-              ...current,
-              [session.id]: reduceBackgroundWork(current[session.id] ?? [], backgroundEvent),
-            }))
-          }
         }
         if (event.event.kind === 'steerAccepted') {
           const payload = event.event.payload as { message?: string }
@@ -638,10 +625,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         if (attached.runtimeId !== runtimeId) {
           removeRuntime(session.id)
           if (attached.runtimeId) {
-            subscribe(snapshot, attached.runtimeId, attached.pendingChallenges, attached.supportsSteer)
+            subscribe(snapshot, attached.runtimeId, attached)
           }
-        } else if (attached.pendingChallenges || snapshot.turns.at(-1)?.status !== 'running') {
-          restore(snapshot, attached.pendingChallenges ?? [])
+        } else {
+          restore(snapshot, attached)
         }
       })
       const unsubscribe = () => {
@@ -697,7 +684,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           return entries.current.has(session.id)
         }
         const current = queryClient.getQueryData<AgentSession>(key) ?? session
-        const runtime = subscribe(current, attached.runtimeId, attached.pendingChallenges, attached.supportsSteer)
+        const runtime = subscribe(current, attached.runtimeId, attached)
         if (entries.current.get(session.id) !== runtime) return false
         void client
           .notify({ type: 'refreshBackgroundWork' }, session.id, runtime.runtimeId)
@@ -758,7 +745,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   )
 
   const liveWork = useRef(backgroundWork)
-  liveWork.current = backgroundWork
+  useEffect(() => {
+    liveWork.current = backgroundWork
+  }, [backgroundWork])
   const restartProvider = useCallback<RuntimeContextValue['restartProvider']>(
     async (provider) => {
       if (!client || !config || restartRequests.current.has(provider)) return
@@ -1316,7 +1305,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   const stopBackgroundWork = useCallback(
     async (sessionId: string, item: BackgroundWorkItem) => {
-      if (!client || phase !== 'connected' || !item.controlId) return
+      if (!client || phase !== 'connected' || !canStopBackgroundWork(item)) return
       const runtime = entries.current.get(sessionId)
       if (!runtime) {
         setBackgroundWork((current) => ({
@@ -1330,28 +1319,31 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         [sessionId]: reduceBackgroundWork(current[sessionId] ?? [], {
           type: 'stopRequested',
           key: item.key,
+          controlId: item.controlId,
         }),
       }))
       try {
-        await client.notify(
+        await client.request(
           {
             type: 'stopBackgroundWork',
-            key: item.key as never,
+            key: item.key,
             controlId: item.controlId,
           },
           sessionId,
           runtime.runtimeId,
         )
       } catch (error) {
+        if (entries.current.get(sessionId) !== runtime) return
         setBackgroundWork((current) => ({
           ...current,
           [sessionId]: reduceBackgroundWork(current[sessionId] ?? [], {
             type: 'stopFailed',
             key: item.key,
+            controlId: item.controlId,
             message: errorMessage(error),
           }),
         }))
-        throw error
+        toast.error(errorMessage(error))
       }
     },
     [client, phase],
@@ -1396,35 +1388,21 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   // Poll daemon background work while any live process/subagent exists.
   const hasLiveBackgroundWork = useMemo(
     () =>
-      Object.values(backgroundWork).some((items) =>
-        items.some(
-          (item) =>
-            item.status === 'starting' ||
-            item.status === 'running' ||
-            item.status === 'monitoring',
-        ),
-      ),
+      Object.values(backgroundWork).some((items) => items.some((item) => isLiveBackgroundStatus(item.status))),
     [backgroundWork],
   )
 
   useEffect(() => {
     if (!client || phase !== 'connected' || !hasLiveBackgroundWork) return
     const timer = window.setInterval(() => {
-      for (const [sessionId, items] of Object.entries(backgroundWork)) {
-        if (
-          items.some(
-            (item) =>
-              item.status === 'starting' ||
-              item.status === 'running' ||
-              item.status === 'monitoring',
-          )
-        ) {
+      for (const [sessionId, items] of Object.entries(liveWork.current)) {
+        if (items.some((item) => isLiveBackgroundStatus(item.status))) {
           void refreshBackgroundWork(sessionId).catch(() => {})
         }
       }
     }, 5_000)
     return () => window.clearInterval(timer)
-  }, [client, phase, hasLiveBackgroundWork, backgroundWork, refreshBackgroundWork])
+  }, [client, phase, hasLiveBackgroundWork, refreshBackgroundWork])
 
   useEffect(() => client?.service?.registerSaveGuard(() =>
     !persistenceTails.current.size && !settlingTurns.current.size &&
@@ -1653,244 +1631,4 @@ function providerName(provider: AgentSession['provider']) {
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error)
-}
-
-const MAX_BACKGROUND_OUTPUT_CHARS = 512 * 1024
-const MAX_SETTLED_BACKGROUND_ITEMS = 24
-
-function decodeBackgroundWorkEvent(payload: unknown): BackgroundWorkEvent | null {
-  const value = asObject(payload)
-  if (!value || typeof value.type !== 'string') return null
-  if (value.type === 'outputDelta') {
-    const key = backgroundKey(value.key)
-    return key && typeof value.delta === 'string'
-      ? { type: 'outputDelta', key, delta: value.delta }
-      : null
-  }
-  if (value.type === 'stopFailed') {
-    const key = backgroundKey(value.key)
-    return key && typeof value.message === 'string'
-      ? { type: 'stopFailed', key, message: value.message }
-      : null
-  }
-  if (value.type === 'upsert') {
-    const item = backgroundItem(value.item ?? value.data ?? value['0'] ?? value)
-    return item ? { type: 'upsert', item } : null
-  }
-  if (value.type === 'reconcileProcesses' || value.type === 'reconcileLive') {
-    const rawItems = value.items ?? value.data ?? value['0']
-    const items = Array.isArray(rawItems)
-      ? rawItems.map(backgroundItem).filter((item): item is BackgroundWorkItem => Boolean(item))
-      : []
-    return { type: value.type, items }
-  }
-  if (value.type === 'stopRequested') {
-    const key = backgroundKey(value.key ?? value.data ?? value['0'] ?? value)
-    return key ? { type: 'stopRequested', key } : null
-  }
-  return null
-}
-
-function reduceBackgroundWork(
-  current: BackgroundWorkItem[],
-  event: BackgroundWorkEvent,
-): BackgroundWorkItem[] {
-  let next = current.map((item) => ({ ...item, key: { ...item.key } }))
-  if (event.type === 'upsert') {
-    next = upsertBackgroundItem(next, event.item)
-  } else if (event.type === 'outputDelta') {
-    next = next.map((item) => sameBackgroundKey(item.key, event.key)
-      ? {
-          ...item,
-          output: boundBackgroundOutput(`${item.output ?? ''}${event.delta}`),
-          outputTruncated: item.outputTruncated
-            || `${item.output ?? ''}${event.delta}`.length > MAX_BACKGROUND_OUTPUT_CHARS,
-          updatedAtMs: Date.now(),
-        }
-      : item)
-  } else if (event.type === 'reconcileProcesses') {
-    next = reconcileBackgroundItems(next, event.items, false)
-  } else if (event.type === 'reconcileLive') {
-    next = reconcileBackgroundItems(next, event.items, true)
-  } else if (event.type === 'stopRequested') {
-    next = next.map((item) => sameBackgroundKey(item.key, event.key)
-      ? { ...item, status: 'stopping', updatedAtMs: Date.now() }
-      : item)
-  } else {
-    next = next.map((item) => {
-      if (!sameBackgroundKey(item.key, event.key) || !isLiveBackgroundStatus(item.status)) {
-        return item
-      }
-      return {
-        ...item,
-        detail: event.message,
-        status: item.key.kind === 'monitor' ? 'monitoring' : 'running',
-        updatedAtMs: Date.now(),
-      }
-    })
-  }
-  return trimSettledBackgroundItems(next)
-}
-
-function upsertBackgroundItem(
-  current: BackgroundWorkItem[],
-  incoming: BackgroundWorkItem,
-): BackgroundWorkItem[] {
-  const index = current.findIndex((item) => sameBackgroundKey(item.key, incoming.key))
-  const existing = index >= 0 ? current[index] : undefined
-  if (
-    incoming.key.kind !== 'subagent'
-    && !incoming.background
-    && !existing?.background
-    && !isLiveBackgroundStatus(incoming.status)
-  ) {
-    return existing ? current.filter((_, itemIndex) => itemIndex !== index) : current
-  }
-  const output = incoming.output == null
-    ? existing?.output ?? null
-    : boundBackgroundOutput(incoming.output)
-  const merged: BackgroundWorkItem = existing
-    ? {
-        ...existing,
-        ...incoming,
-        title: incoming.title || existing.title,
-        detail: incoming.detail ?? existing.detail,
-        command: incoming.command ?? existing.command,
-        cwd: incoming.cwd ?? existing.cwd,
-        output,
-        outputTruncated: incoming.output == null
-          ? existing.outputTruncated
-          : incoming.outputTruncated || incoming.output.length > MAX_BACKGROUND_OUTPUT_CHARS,
-        startedAtMs: Math.min(existing.startedAtMs, incoming.startedAtMs),
-        updatedAtMs: Math.max(existing.updatedAtMs, incoming.updatedAtMs),
-        durationMs: incoming.durationMs ?? existing.durationMs,
-        exitCode: incoming.exitCode ?? existing.exitCode,
-        background: existing.background || incoming.background,
-        canStop: isLiveBackgroundStatus(incoming.status)
-          ? existing.canStop || incoming.canStop
-          : false,
-        controlId: incoming.controlId ?? existing.controlId,
-        originActivityId: incoming.originActivityId ?? existing.originActivityId,
-        role: incoming.role ?? existing.role,
-        model: incoming.model ?? existing.model,
-        parentId: incoming.parentId ?? existing.parentId,
-        status: existing.status === 'stopping' && isStoppableBackgroundStatus(incoming.status)
-          ? 'stopping'
-          : incoming.status,
-      }
-    : {
-        ...incoming,
-        output,
-        outputTruncated: incoming.outputTruncated
-          || (incoming.output?.length ?? 0) > MAX_BACKGROUND_OUTPUT_CHARS,
-      }
-  if (index < 0) return [...current, merged]
-  const next = [...current]
-  next[index] = merged
-  return next
-}
-
-function reconcileBackgroundItems(
-  current: BackgroundWorkItem[],
-  incoming: BackgroundWorkItem[],
-  allKinds: boolean,
-): BackgroundWorkItem[] {
-  const present = new Set(incoming.map((item) => backgroundKeyId(item.key)))
-  let next = current.map((item) => {
-    const includedKind = allKinds || item.key.kind !== 'subagent'
-    if (
-      includedKind
-      && item.background
-      && isLiveBackgroundStatus(item.status)
-      && !present.has(backgroundKeyId(item.key))
-    ) {
-      return { ...item, status: 'lost' as const, canStop: false, updatedAtMs: Date.now() }
-    }
-    return item
-  })
-  for (const item of incoming) next = upsertBackgroundItem(next, item)
-  return next
-}
-
-function markBackgroundWorkLost(current: BackgroundWorkItem[]): BackgroundWorkItem[] {
-  return current.map((item) => isLiveBackgroundStatus(item.status)
-    ? { ...item, status: 'lost', canStop: false, updatedAtMs: Date.now() }
-    : item)
-}
-
-function trimSettledBackgroundItems(items: BackgroundWorkItem[]): BackgroundWorkItem[] {
-  const settled = items.filter((item) => !isLiveBackgroundStatus(item.status))
-  if (settled.length <= MAX_SETTLED_BACKGROUND_ITEMS) return items
-  const remove = new Set(
-    settled
-      .slice(0, settled.length - MAX_SETTLED_BACKGROUND_ITEMS)
-      .map((item) => backgroundKeyId(item.key)),
-  )
-  return items.filter((item) => !remove.has(backgroundKeyId(item.key)))
-}
-
-function backgroundItem(value: unknown): BackgroundWorkItem | null {
-  const item = asObject(value)
-  const key = backgroundKey(item?.key)
-  if (
-    !item
-    || !key
-    || typeof item.title !== 'string'
-    || !isBackgroundStatus(item.status)
-  ) return null
-  return item as unknown as BackgroundWorkItem
-}
-
-function backgroundKey(value: unknown): BackgroundWorkKey | null {
-  const key = asObject(value)
-  if (!key || !isBackgroundKind(key.kind) || typeof key.providerId !== 'string') return null
-  return { kind: key.kind, providerId: key.providerId }
-}
-
-function asObject(value: unknown): Record<string, unknown> | null {
-  return value != null && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null
-}
-
-function backgroundKeyId(key: BackgroundWorkKey) {
-  return `${key.kind}:${key.providerId}`
-}
-
-function sameBackgroundKey(left: BackgroundWorkKey, right: BackgroundWorkKey) {
-  return left.kind === right.kind && left.providerId === right.providerId
-}
-
-function isBackgroundKind(value: unknown): value is BackgroundWorkKind {
-  return value === 'process' || value === 'monitor' || value === 'subagent'
-}
-
-function isBackgroundStatus(value: unknown): value is BackgroundWorkStatus {
-  return [
-    'starting',
-    'running',
-    'monitoring',
-    'stopping',
-    'completed',
-    'failed',
-    'stopped',
-    'lost',
-  ].includes(String(value))
-}
-
-function isLiveBackgroundStatus(status: BackgroundWorkStatus) {
-  return status === 'starting'
-    || status === 'running'
-    || status === 'monitoring'
-    || status === 'stopping'
-}
-
-function isStoppableBackgroundStatus(status: BackgroundWorkStatus) {
-  return status === 'starting' || status === 'running' || status === 'monitoring'
-}
-
-function boundBackgroundOutput(output: string) {
-  return output.length > MAX_BACKGROUND_OUTPUT_CHARS
-    ? output.slice(output.length - MAX_BACKGROUND_OUTPUT_CHARS)
-    : output
 }

@@ -1,8 +1,16 @@
 import { useQueryClient } from '@tanstack/react-query';
 import {
+  canStopBackgroundWork,
+  createBackgroundWorkReplay,
+  restoreSubagents,
+  markBackgroundWorkLost,
   mergeLivePlanUsage,
+  reduceBackgroundWork,
   restoredChallenges,
   type AgentSession,
+  type BackgroundWorkEvent,
+  type BackgroundWorkItem,
+  type BackgroundWorkUpdate,
   type GoalOperation,
   type MessageAttachment,
   type PendingPermission,
@@ -35,6 +43,7 @@ import {
   persistSession,
   probeProvider,
   removeDaemonSession,
+  type RuntimeAttachment,
   type TaskState,
 } from './daemon-api';
 import { persistentStorageSync } from './composer-preferences-store';
@@ -68,6 +77,7 @@ export interface MobileRuntime {
 interface RuntimeEntry extends MobileRuntime {
   permission?: PendingPermission;
   userInput?: PendingUserInput;
+  restoreSubagents?: (events: readonly SequencedEvent[]) => void;
   /** Latest full projection, retained while subscribed even if the screen's
    * query is evicted. Never fall back to the snapshot captured on attach. */
   session: AgentSession;
@@ -92,10 +102,12 @@ const STREAM_COMMIT_MS = 120;
 
 function deferrableEvent(event: SequencedEvent): boolean {
   const kind = event.event.kind;
-  return kind === 'textDelta' || kind === 'reasoningDelta' || kind === 'usageUpdated';
+  return kind === 'textDelta' || kind === 'reasoningDelta' || kind === 'usageUpdated' || kind === 'backgroundWork';
 }
 
 interface RuntimeContextValue {
+  subagents: Record<string, BackgroundWorkItem[] | undefined>;
+  stopSubagent: (sessionId: string, item: BackgroundWorkItem) => Promise<void>;
   runtimes: Record<string, MobileRuntime | undefined>;
   permissions: Record<string, PendingPermission | undefined>;
   userInputs: Record<string, PendingUserInput | undefined>;
@@ -147,6 +159,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const daemon = useDaemon();
   const queryClient = useQueryClient();
   const [runtimes, setRuntimes] = useState<Record<string, MobileRuntime | undefined>>({});
+  const [subagents, setSubagents] = useState<RuntimeContextValue['subagents']>({});
   const [permissions, setPermissions] = useState<Record<string, PendingPermission | undefined>>({});
   const [userInputs, setUserInputs] = useState<Record<string, PendingUserInput | undefined>>({});
   const [errors, setErrors] = useState<Record<string, string | undefined>>({});
@@ -271,6 +284,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     const entry = entries.current.get(sessionId);
     entry?.unsubscribe();
     entries.current.delete(sessionId);
+    setSubagents((current) => current[sessionId]
+      ? { ...current, [sessionId]: markBackgroundWorkLost(current[sessionId]) }
+      : current);
     setPermissions((values) => removeKey(values, sessionId));
     setUserInputs((values) => removeKey(values, sessionId));
     pendingSteers.current.delete(sessionId);
@@ -308,9 +324,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const subscribe = useCallback(function subscribe(
     session: AgentSession,
     runtimeId: string,
-    supportsSteer = false,
-    starting = true,
-    pendingChallenges?: SequencedEvent[],
+    attachment?: RuntimeAttachment,
   ): RuntimeEntry {
     const client = daemon.client;
     const profileId = daemon.activeProfile?.id;
@@ -321,8 +335,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     const entry: RuntimeEntry = {
       session,
       runtimeId,
-      supportsSteer,
-      starting,
+      supportsSteer: attachment?.supportsSteer ?? false,
+      starting: !attachment,
       running: sessionIsRunning(session),
       lastDriverError: null,
       unsubscribe: () => {},
@@ -343,12 +357,26 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         setUserInputs((values) => ({ ...values, [session.id]: userInput ?? undefined }));
       }
     };
-    const restore = (snapshot: AgentSession, pending: readonly SequencedEvent[]) => {
-      if (entries.current.get(session.id) !== entry) return;
-      const { permission, userInput } = restoredChallenges(snapshot, runtimeId, pending);
-      applyChallenges(permission ?? null, userInput ?? null);
+    let replayChallenges = true;
+    const workReplay = createBackgroundWorkReplay(session.id, runtimeId, true);
+    entry.restoreSubagents = (events) => {
+      const items = workReplay.restore(events);
+      if (!items) return;
+      setSubagents((values) => {
+        if (!items.length && !values[session.id]?.length) return values;
+        return { ...values, [session.id]: restoreSubagents(values[session.id] ?? [], items) };
+      });
     };
-    if (pendingChallenges) restore(session, pendingChallenges);
+    const restore = (snapshot: AgentSession, attached: RuntimeAttachment) => {
+      if (entries.current.get(session.id) !== entry) return;
+      replayChallenges = attached.pendingChallenges === undefined;
+      if (attached.subagents) entry.restoreSubagents?.(attached.subagents);
+      if (attached.pendingChallenges || snapshot.turns.at(-1)?.status !== 'running') {
+        const { permission, userInput } = restoredChallenges(snapshot, runtimeId, attached.pendingChallenges ?? []);
+        applyChallenges(permission ?? null, userInput ?? null);
+      }
+    };
+    if (attachment) restore(session, attachment);
     cacheSession(session);
     setRuntimes((current) => ({ ...current, [session.id]: publicRuntime(entry) }));
 
@@ -356,11 +384,20 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
      * side effects; the caller commits once per flush. */
     interface FlushState {
       current: AgentSession;
+      work: BackgroundWorkUpdate[];
       mutated: boolean;
       settled: boolean;
       removeRuntime: boolean;
     }
     const reduceOne = (state: FlushState, event: SequencedEvent) => {
+      if (event.event.kind === 'backgroundWork') {
+        // Only the cursor is part of the transcript projection.
+        state.current = { ...state.current, runtime_event_cursor: {
+          runtime_id: event.runtimeId, epoch: event.epoch, sequence: event.sequence,
+        } };
+        state.mutated = true;
+        return;
+      }
       if (event.event.kind === 'connected' || event.event.kind === 'turnStarted' || event.event.kind === 'turnFinished') {
         entry.lastDriverError = null;
       } else if (event.event.kind === 'error' && typeof event.event.payload === 'string') {
@@ -441,6 +478,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       const key = daemonKeys.session(profileId, session.id);
       const state: FlushState = {
         current: queryClient.getQueryData<AgentSession>(key) ?? entry.session,
+        work: [],
         mutated: false,
         settled: false,
         removeRuntime: false,
@@ -452,7 +490,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         run = null;
       };
       for (const event of batch) {
-        if (!shouldApplyRuntimeEvent(state.current, event, pendingChallenges === undefined)) continue;
+        if (client.serverEpoch && event.epoch !== client.serverEpoch) continue;
+        const work = workReplay.read(event);
+        if (work) state.work.push(work);
+        if (!shouldApplyRuntimeEvent(state.current, event, replayChallenges)) {
+          if (event.event.kind === 'processExited') state.removeRuntime = true;
+          continue;
+        }
         const kind = event.event.kind;
         if ((kind === 'textDelta' || kind === 'reasoningDelta') && typeof event.event.payload === 'string') {
           if (run && run.kind === kind) {
@@ -468,7 +512,17 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         reduceOne(state, event);
       }
       flushRun();
-      if (!state.mutated) return;
+      if (state.work.length) {
+        setSubagents((current) => {
+          const items = state.work.reduce(reduceBackgroundWork, current[session.id] ?? []);
+          if (!items.length) return current;
+          return { ...current, [session.id]: items };
+        });
+      }
+      if (!state.mutated) {
+        if (state.removeRuntime) removeRuntime(session.id);
+        return;
+      }
       cacheSession(state.current);
       if (state.settled) {
         const timer = persistTimers.current.get(session.id);
@@ -506,10 +560,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       if (attached.runtimeId !== runtimeId) {
         removeRuntime(session.id);
         if (attached.runtimeId) {
-          subscribe(snapshot, attached.runtimeId, attached.supportsSteer, false, attached.pendingChallenges);
+          subscribe(snapshot, attached.runtimeId, attached);
         }
-      } else if (attached.pendingChallenges || snapshot.turns.at(-1)?.status !== 'running') {
-        restore(snapshot, attached.pendingChallenges ?? []);
+      } else {
+        restore(snapshot, attached);
       }
     });
     const teardown = () => {
@@ -542,7 +596,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       const current = queryClient.getQueryData<AgentSession>(
         daemonKeys.session(profileId, session.id),
       ) ?? hydrated;
-      subscribe(current, attached.runtimeId, attached.supportsSteer, false, attached.pendingChallenges);
+      subscribe(current, attached.runtimeId, attached);
       return true;
     })().finally(() => {
       if (attachRequests.current.get(session.id) === request) attachRequests.current.delete(session.id);
@@ -796,6 +850,28 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     await client.request({ type: 'goal', operation }, current.id, runtime.runtimeId);
   }, [attachSession, cacheSession, daemon.client, daemon.phase, loadFullSession, persistOrdered, removeRuntime, subscribe]);
 
+  const stopSubagent = useCallback(async (sessionId: string, item: BackgroundWorkItem) => {
+    const client = daemon.client;
+    const runtime = entries.current.get(sessionId);
+    if (item.key.kind !== 'subagent' || !canStopBackgroundWork(item)) return;
+    if (!client || !runtime || daemon.phase !== 'connected') throw new Error('Task is disconnected');
+    const update = (event: BackgroundWorkEvent) => {
+      if (entries.current.get(sessionId) !== runtime) return;
+      setSubagents((current) => ({
+        ...current, [sessionId]: reduceBackgroundWork(current[sessionId] ?? [], event),
+      }));
+    };
+    update({ type: 'stopRequested', key: item.key, controlId: item.controlId });
+    try {
+      await client.request({
+        type: 'stopBackgroundWork', key: item.key, controlId: item.controlId,
+      }, sessionId, runtime.runtimeId);
+    } catch (cause) {
+      update({ type: 'stopFailed', key: item.key, controlId: item.controlId, message: errorMessage(cause) });
+      throw cause;
+    }
+  }, [daemon.client, daemon.phase]);
+
   const cancel = useCallback(async (sessionId: string) => {
     const client = daemon.client;
     if (!client) throw new Error('launcher-daemon is disconnected');
@@ -918,6 +994,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     persistTimers.current.delete(sessionId);
     await persistTails.current.get(sessionId)?.catch(() => {});
     await removeDaemonSession(client, sessionId);
+    setSubagents((values) => removeKey(values, sessionId));
     queryClient.removeQueries({ queryKey: daemonKeys.session(profileId, sessionId) });
     queryClient.setQueryData<TaskState>(daemonKeys.taskState(profileId), (current) => (
       current
@@ -969,13 +1046,16 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     for (const [sessionId, entry] of entries.current) {
       void attachDaemonSession(client, sessionId).then((attached) => {
         if (entries.current.get(sessionId) !== entry) return;
-        if (attached?.runtimeId === entry.runtimeId) return;
+        if (attached?.runtimeId === entry.runtimeId) {
+          if (attached.subagents) entry.restoreSubagents?.(attached.subagents);
+          return;
+        }
         removeRuntime(sessionId);
         if (attached) {
           const current = queryClient.getQueryData<AgentSession>(
             daemonKeys.session(profileId, sessionId),
           );
-          if (current) subscribe(current, attached.runtimeId, attached.supportsSteer, false, attached.pendingChallenges);
+          if (current) subscribe(current, attached.runtimeId, attached);
         }
         void queryClient.invalidateQueries({
           queryKey: daemonKeys.session(profileId, sessionId),
@@ -1017,6 +1097,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     setRuntimes({});
+    setSubagents({});
     setPermissions({});
     setUserInputs({});
     setErrors({});
@@ -1035,6 +1116,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   return (
     <RuntimeContext.Provider value={{
+      subagents,
+      stopSubagent,
       runtimes,
       permissions,
       userInputs,

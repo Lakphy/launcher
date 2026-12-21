@@ -22,7 +22,7 @@ use crate::driver::{
     DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionOptions,
 };
 use crate::model::{
-    ActivityKind, BackgroundWorkEvent, BackgroundWorkItem, BackgroundWorkKind,
+    ActivityKind, BackgroundWorkEvent, BackgroundWorkItem, BackgroundWorkKey, BackgroundWorkKind,
     BackgroundWorkStatus, DriverEvent, PermissionOption, ProviderResumeCursor, ReportedCommand,
     RuntimeMode, UserInputAnswer, UserInputOption, UserInputQuestion,
 };
@@ -31,6 +31,7 @@ enum CommandMessage {
     Prompt(String),
     Steer(String),
     Cancel,
+    StopChild(BackgroundWorkKey, String),
     Respond {
         request_id: String,
         option_id: String,
@@ -45,10 +46,12 @@ enum CommandMessage {
 
 enum PendingInteraction {
     Approval {
+        session_id: String,
         rpc_id: String,
         approval_id: String,
     },
     Question {
+        session_id: String,
         rpc_id: String,
         questions: Vec<DeepSeekPendingQuestion>,
     },
@@ -68,6 +71,7 @@ struct ToolCallState {
 }
 
 struct StreamState {
+    children: HashMap<String, ChildSession>,
     last_seq: i64,
     turn_active: bool,
     command_names: HashSet<String>,
@@ -212,6 +216,7 @@ impl DeepSeekDriver {
             .name("launcher-deepseek-driver".into())
             .spawn(move || {
                 let mut state = StreamState {
+                    children: HashMap::new(),
                     last_seq: history.last_seq,
                     turn_active: history.turn_active,
                     command_names,
@@ -220,6 +225,14 @@ impl DeepSeekDriver {
                     tools: HashMap::new(),
                     pending: HashMap::new(),
                 };
+                if resuming {
+                    recover_children(
+                        &worker_server,
+                        &worker_session_id,
+                        &worker_events,
+                        &mut state,
+                    );
+                }
                 loop {
                     crossbeam_channel::select! {
                         recv(command_rx) -> message => {
@@ -278,6 +291,12 @@ impl DriverControl for DeepSeekDriver {
 
     fn cancel(&self) {
         let _ = self.commands.send(CommandMessage::Cancel);
+    }
+
+    fn stop_background_work(&self, key: BackgroundWorkKey, control_id: String) {
+        let _ = self
+            .commands
+            .send(CommandMessage::StopChild(key, control_id));
     }
 
     fn respond(&self, request_id: String, option_id: String) {
@@ -435,6 +454,33 @@ fn handle_command(
                 )));
             }
         }
+        CommandMessage::StopChild(key, id) => {
+            let Some((child, payload)) = state.children.get_mut(&id).and_then(|child| {
+                if !server.owns_child(session_id, &id) {
+                    return None;
+                }
+                let payload = child.interrupt_request(session_id, &key, &id)?;
+                Some((child, payload))
+            }) else {
+                super::subagent::stop_failed(events, key, id, tr!("background.stop_not_running"));
+                return true;
+            };
+            // Unlike session.cancel this RPC checks the durable parent-child
+            // relationship. Only a continuable child accepts it.
+            let result = server.rpc("subagent.interrupt", payload);
+            match result {
+                Ok(value) if value.get("accepted") == Some(&Value::Bool(true)) => {
+                    child.update(BackgroundWorkStatus::Stopping, events);
+                }
+                result => {
+                    let message = result
+                        .err()
+                        .map(|error| error.to_string())
+                        .unwrap_or_else(|| tr!("background.stop_not_running"));
+                    super::subagent::stop_failed(events, key, id, message);
+                }
+            }
+        }
         CommandMessage::Respond {
             request_id,
             option_id,
@@ -442,10 +488,18 @@ fn handle_command(
             let Some(pending) = state.pending.remove(&request_id) else {
                 return true;
             };
+            let owner = match &pending {
+                PendingInteraction::Approval { session_id, .. }
+                | PendingInteraction::Question { session_id, .. } => session_id,
+            };
+            if owner != session_id && !server.owns_child(session_id, owner) {
+                return true;
+            }
             let response = match pending {
                 PendingInteraction::Approval {
                     rpc_id,
                     approval_id,
+                    session_id,
                 } => server.respond(
                     &rpc_id,
                     json!({
@@ -469,16 +523,22 @@ fn handle_command(
             request_id,
             answers,
         } => {
-            let Some(PendingInteraction::Question { rpc_id, questions }) =
-                state.pending.remove(&request_id)
+            let Some(PendingInteraction::Question {
+                rpc_id,
+                questions,
+                session_id: owner,
+            }) = state.pending.remove(&request_id)
             else {
                 return true;
             };
+            if owner != session_id && !server.owns_child(session_id, &owner) {
+                return true;
+            }
             let answers = deepseek_question_answers(&questions, &answers);
             if let Err(error) = server.respond(
                 &rpc_id,
                 json!({
-                    "sessionId": session_id,
+                    "sessionId": owner,
                     "answer": {"answers": answers}
                 }),
             ) {
@@ -537,6 +597,190 @@ fn deepseek_question_answers(
         .collect()
 }
 
+/// Harness has two separate registries: jobs and session-backed children.
+/// A job id is never a child-session interrupt handle.
+struct ChildSession {
+    item: BackgroundWorkItem,
+    mode: Option<String>,
+    last_seq: Option<u64>,
+    streamed: HashMap<(u64, u64), super::subagent::StreamedText>,
+}
+
+impl ChildSession {
+    fn new(id: &str, parent: &str) -> Self {
+        let mut item = super::subagent::new(id, None, None, BackgroundWorkStatus::Starting);
+        item.parent_id = Some(parent.to_owned());
+        item.background = true;
+        Self {
+            item,
+            mode: None,
+            last_seq: None,
+            streamed: HashMap::new(),
+        }
+    }
+
+    fn describe(&mut self, value: &Value) {
+        if let Some(mode @ ("continuable" | "one-shot")) = value.get("mode").and_then(Value::as_str)
+        {
+            self.mode = Some(mode.to_owned());
+            self.item.control_id =
+                (mode == "continuable").then(|| self.item.key.provider_id.clone());
+        }
+        if let Some(label) = value
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|label| !label.is_empty())
+        {
+            self.item.title = label.to_owned();
+        }
+        if let Some(model) = value.get("agentModel").and_then(Value::as_str) {
+            self.item.model = Some(model.to_owned());
+        }
+    }
+
+    fn update(&mut self, status: BackgroundWorkStatus, events: &impl DriverEventSink) {
+        self.item.status = status;
+        self.item.can_stop =
+            status == BackgroundWorkStatus::Running && self.item.control_id.is_some();
+        if !status.is_live() {
+            self.streamed.clear();
+        }
+        super::subagent::publish(events, self.item.clone());
+    }
+
+    fn output(&self, delta: &str, events: &impl DriverEventSink) {
+        super::subagent::append(events, &self.item.key.provider_id, delta);
+    }
+
+    fn interrupt_request(&self, root: &str, key: &BackgroundWorkKey, id: &str) -> Option<Value> {
+        if id == root
+            || &self.item.key != key
+            || !self.item.can_stop
+            || self.item.control_id.as_deref() != Some(id)
+            || self.mode.as_deref() != Some("continuable")
+        {
+            return None;
+        }
+        Some(json!({
+            "parentSessionId": self.item.parent_id.as_deref()?,
+            "childSessionId": id,
+            "mode": "continuable",
+        }))
+    }
+
+    fn event(&mut self, event: &Value, events: &impl DriverEventSink) {
+        let Some(seq) = event.get("seq").and_then(Value::as_u64) else {
+            return;
+        };
+        if self.last_seq.is_some_and(|last| seq <= last) {
+            return;
+        }
+        self.last_seq = Some(seq);
+        let data = &event["data"];
+        let step = (
+            data["turn"].as_u64().unwrap_or(0),
+            data["step"].as_u64().unwrap_or(0),
+        );
+        match event["type"].as_str() {
+            Some("subagent/descriptor") => {
+                // The descriptor also contains private configuration. Extract
+                // only the public label, model name and control capability.
+                self.describe(data);
+                self.update(self.item.status, events);
+            }
+            Some("user/message") if data["source"]["kind"] == "user" => {
+                if let Some(prompt) = crate::deepseek_session::visible_text(&data["content"]) {
+                    self.item.command = Some(prompt);
+                    self.update(self.item.status, events);
+                }
+            }
+            Some("turn/start") => self.update(BackgroundWorkStatus::Running, events),
+            Some("turn/end") => {
+                let reason = data.pointer("/reason/kind").and_then(Value::as_str);
+                let status = match reason {
+                    Some("completed" | "max-tokens") => BackgroundWorkStatus::Completed,
+                    Some("aborted" | "interrupted") => BackgroundWorkStatus::Stopped,
+                    _ => BackgroundWorkStatus::Failed,
+                };
+                self.item.detail = turn_end_summary(data, reason);
+                self.update(status, events);
+            }
+            Some("tool/call") => {
+                if let Some(name) = data["name"].as_str() {
+                    self.output(&format!("› {name}\n"), events);
+                }
+            }
+            Some("tool/result") => {
+                for block in data["message"]["content"].as_array().into_iter().flatten() {
+                    if block["type"] == "tool-result" {
+                        super::subagent::append_result(
+                            events,
+                            &self.item.key.provider_id,
+                            &block["content"],
+                        );
+                    }
+                }
+            }
+            Some("assistant/chunk") if data["chunk"]["type"] == "text-delta" => {
+                if let Some(delta) = data["chunk"]["text"].as_str() {
+                    self.streamed.entry(step).or_default().push(delta);
+                    self.output(delta, events);
+                }
+            }
+            Some("assistant/message") => {
+                let text = data["message"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| block["type"] == "text")
+                    .filter_map(|block| block["text"].as_str())
+                    .collect::<String>();
+                let streamed = self.streamed.remove(&step);
+                if !text.is_empty() || streamed.is_some() {
+                    let suffix = streamed
+                        .unwrap_or_default()
+                        .missing_suffix(&text)
+                        .unwrap_or(&text);
+                    self.output(&format!("{suffix}\n\n"), events);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn recover_children(
+    server: &PooledDeepSeekServer,
+    parent: &str,
+    events: &impl DriverEventSink,
+    state: &mut StreamState,
+) {
+    let Ok(list) = server.rpc("subagent.list", json!({"parentSessionId": parent})) else {
+        return;
+    };
+    for entry in list["entries"].as_array().into_iter().flatten() {
+        if entry["kind"] != "child" || entry["activity"] != "running" {
+            continue;
+        }
+        let Some(id) = entry["id"]
+            .as_str()
+            .filter(|id| *id != parent && !id.is_empty())
+        else {
+            continue;
+        };
+        server.attach_child(parent, id);
+        if !server.owns_child(parent, id) {
+            continue;
+        }
+        let child = state
+            .children
+            .entry(id.to_owned())
+            .or_insert_with(|| ChildSession::new(id, parent));
+        child.describe(entry);
+        child.update(BackgroundWorkStatus::Running, events);
+    }
+}
+
 fn handle_envelope(
     envelope: &Value,
     server: &PooledDeepSeekServer,
@@ -546,7 +790,92 @@ fn handle_envelope(
     state: &mut StreamState,
 ) -> bool {
     let payload = envelope.get("payload").unwrap_or(envelope);
-    match payload.get("type").and_then(Value::as_str) {
+    let kind = payload.get("type").and_then(Value::as_str);
+    let owner = payload
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or(session_id);
+    if owner != session_id
+        && matches!(
+            kind,
+            Some(
+                "approval/requested"
+                    | "approval/resolved"
+                    | "question/requested"
+                    | "question/resolved"
+            )
+        )
+    {
+        // A question from a known child still needs a visible card. Keep
+        // the original scope all the way through the human's reply.
+        if !state.children.contains_key(owner) || !server.owns_child(session_id, owner) {
+            return true;
+        }
+    } else if owner != session_id {
+        if kind == Some("host/session-added")
+            && payload["origin"] == "subagent"
+            && let Some(parent) = payload["parentSessionId"].as_str()
+            && (parent == session_id || state.children.contains_key(parent))
+        {
+            let child = state
+                .children
+                .entry(owner.to_owned())
+                .or_insert_with(|| ChildSession::new(owner, parent));
+            child.item.role = payload["agentPreset"].as_str().map(str::to_owned);
+            child.item.cwd = payload["cwd"].as_str().map(str::to_owned);
+            child.update(child.item.status, events);
+        }
+        let Some(child) = state.children.get_mut(owner) else {
+            return true;
+        };
+        match kind {
+            Some("session/event") => child.event(&payload["event"], events),
+            Some("session/projection") if payload["key"] == "subagent" => {
+                if payload["value"].is_null() {
+                    child.mode = None;
+                    child.item.control_id = None;
+                }
+                child.describe(&payload["value"]);
+                child.update(child.item.status, events);
+            }
+            Some("host/session-status")
+                if payload["running"] == true
+                    && child.item.status == BackgroundWorkStatus::Starting =>
+            {
+                child.update(BackgroundWorkStatus::Running, events);
+            }
+            Some("host/agent-error") => {
+                child.item.detail = payload["message"].as_str().map(str::to_owned);
+                child.update(BackgroundWorkStatus::Failed, events);
+            }
+            Some("host/session-removed") => {
+                if child.item.status.is_live() {
+                    child.update(BackgroundWorkStatus::Lost, events);
+                }
+                state.children.remove(owner);
+            }
+            Some("session/subscribed")
+                if payload["lastSeq"]
+                    .as_u64()
+                    .is_some_and(|seq| child.last_seq.is_none_or(|seen| seq > seen))
+                    && let Some(mode) = child.mode.as_ref()
+                    && let Ok(history) = server.rpc(
+                        "subagent.history",
+                        json!({
+                            "parentSessionId": child.item.parent_id, "childSessionId": owner,
+                            "mode": mode, "maxMessages": 20,
+                        }),
+                    ) =>
+            {
+                for entry in history["events"].as_array().into_iter().flatten() {
+                    child.event(&entry["event"], events);
+                }
+            }
+            _ => return true,
+        }
+        return true;
+    }
+    match kind {
         Some("session/event") => {
             if let Some(event) = payload.get("event") {
                 handle_session_event(event, payload.get("view"), events, state);
@@ -575,24 +904,27 @@ fn handle_envelope(
             }
         }
         Some("approval/requested") => {
-            handle_approval_request(envelope, payload, server, session_id, events, mode, state);
+            handle_approval_request(envelope, payload, server, owner, events, mode, state);
         }
         Some("approval/resolved") => {
             if let Some(approval_id) = payload.get("approvalId").and_then(Value::as_str) {
                 state.pending.retain(|_, pending| {
-                    !matches!(pending, PendingInteraction::Approval { approval_id: pending_id, .. } if pending_id == approval_id)
+                    !matches!(pending, PendingInteraction::Approval { approval_id: pending_id, session_id, .. }
+                        if pending_id == approval_id && session_id == owner)
                 });
             }
         }
         Some("question/requested") => {
-            handle_question_request(envelope, payload, server, session_id, events, state);
+            handle_question_request(envelope, payload, server, owner, events, state);
         }
         Some("question/resolved") => {
-            if let Some(question_rpc_id) = payload.get("questionRpcId").and_then(Value::as_str) {
+            if let Some(question_rpc_id) = payload.get("questionRpcId").and_then(Value::as_str)
+                && matches!(state.pending.get(question_rpc_id), Some(PendingInteraction::Question {session_id, ..}) if session_id == owner)
+            {
                 state.pending.remove(question_rpc_id);
             }
         }
-        Some("session/jobs") => emit_jobs(payload, events),
+        Some("session/jobs") => emit_jobs(payload, events, state),
         Some("session/projection") => {
             if let (Some(key), Some(value)) = (
                 payload.get("key").and_then(Value::as_str),
@@ -924,6 +1256,7 @@ fn handle_approval_request(
     state.pending.insert(
         rpc_id.to_owned(),
         PendingInteraction::Approval {
+            session_id: session_id.to_owned(),
             rpc_id: rpc_id.to_owned(),
             approval_id: approval_id.to_owned(),
         },
@@ -1042,6 +1375,7 @@ fn handle_question_request(
     state.pending.insert(
         rpc_id.to_owned(),
         PendingInteraction::Question {
+            session_id: session_id.to_owned(),
             rpc_id: rpc_id.to_owned(),
             questions: pending_questions,
         },
@@ -1050,13 +1384,9 @@ fn handle_question_request(
         request_id: rpc_id.to_owned(),
         questions: visible_questions,
     });
-
-    // Keep the argument intentionally used: every answer includes the exact
-    // session the Host used to scope this question.
-    let _ = session_id;
 }
 
-fn emit_jobs(payload: &Value, events: &impl DriverEventSink) {
+fn emit_jobs(payload: &Value, events: &impl DriverEventSink, state: &StreamState) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
@@ -1095,12 +1425,24 @@ fn emit_jobs(payload: &Value, events: &impl DriverEventSink) {
             item.duration_ms =
                 finished_at.map(|finished| finished.saturating_sub(item.started_at_ms));
             item.command = matches!(provider_kind, "bash" | "pwsh").then(|| label.to_owned());
+            if kind == BackgroundWorkKind::Subagent {
+                item.parent_id = payload["sessionId"].as_str().map(str::to_owned);
+            }
             item.background = true;
             // rc.6 exposes no general job-stop RPC. Do not pretend a UI stop
             // button can control work the Host has not made controllable.
             item.can_stop = false;
             Some(item)
         })
+        // The job roster does not include continuable child sessions. Keep
+        // their registrations alive when a shell changes state.
+        .chain(
+            state
+                .children
+                .values()
+                .filter(|child| child.item.status.is_live())
+                .map(|child| child.item.clone()),
+        )
         .collect();
     let _ = events.send(DriverEvent::BackgroundWork(
         BackgroundWorkEvent::ReconcileLive { items },
@@ -1476,6 +1818,7 @@ mod tests {
     ) {
         let (events, event_rx) = unbounded();
         let state = StreamState {
+            children: HashMap::new(),
             last_seq: -1,
             turn_active: false,
             command_names: HashSet::new(),
@@ -1485,6 +1828,86 @@ mod tests {
             pending: HashMap::new(),
         };
         (events, event_rx, state)
+    }
+
+    #[test]
+    fn child_replay_repairs_partial_output_without_advancing_the_parent_cursor() {
+        let (events, rx, mut state) = harness();
+        let mut child = ChildSession::new("child", "root");
+        for event in [
+            json!({"type":"subagent/descriptor","seq":1,"data":{
+                "mode":"continuable","label":"Review","agentModel":"model","persona":"private"}}),
+            json!({"type":"turn/start","seq":2,"data":{"turn":1}}),
+            json!({"type":"assistant/chunk","seq":3,"data":{"turn":1,"step":0,"chunk":{"type":"text-delta","text":"结果"}}}),
+            json!({"type":"assistant/chunk","seq":3,"data":{"turn":1,"step":0,"chunk":{"type":"text-delta","text":"结果"}}}),
+            json!({"type":"assistant/message","seq":4,"data":{"turn":1,"step":0,
+                "message":{"content":[{"type":"reasoning","text":"private"},{"type":"text","text":"结果正确"}]}}}),
+            json!({"type":"tool/call","seq":5,"data":{"name":"read"}}),
+            json!({"type":"tool/result","seq":6,"data":{"message":{"content":[
+                {"type":"tool-result","content":[{"type":"text","text":"read me"},{"type":"reasoning","text":"secret"}]}
+            ]}}}),
+        ] {
+            child.event(&event, &events);
+        }
+        assert!(child.item.can_stop);
+        assert_eq!(child.item.control_id.as_deref(), Some("child"));
+        assert_eq!(child.item.parent_id.as_deref(), Some("root"));
+        assert_eq!(child.item.title, "Review");
+        assert_eq!(child.item.model.as_deref(), Some("model"));
+        assert_eq!(
+            child.interrupt_request("root", &child.item.key, "child"),
+            Some(json!({"mode":"continuable","parentSessionId":"root","childSessionId":"child"}))
+        );
+        assert!(
+            child
+                .interrupt_request("root", &child.item.key, "root")
+                .is_none()
+        );
+        state.children.insert("child".into(), child);
+        emit_jobs(&json!({"sessionId":"root","jobs":[]}), &events, &state);
+        let child = state.children.get_mut("child").unwrap();
+        child.event(
+            &json!({"type":"turn/end","seq":7,"data":{"reason":{"kind":"aborted"}}}),
+            &events,
+        );
+        assert_eq!(child.item.status, BackgroundWorkStatus::Stopped);
+        assert!(!child.item.can_stop);
+        assert_eq!(state.last_seq, -1);
+        let mut output = String::new();
+        for event in rx.try_iter() {
+            match event {
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta { key, delta }) => {
+                    assert_eq!(key.kind, BackgroundWorkKind::Subagent);
+                    output.push_str(&delta);
+                }
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(item)) => {
+                    assert_eq!(item.key.provider_id, "child")
+                }
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::ReconcileLive { items }) => {
+                    assert_eq!(items.len(), 1);
+                    assert!(items[0].can_stop);
+                }
+                _ => panic!("child emitted a foreground event"),
+            }
+        }
+        assert_eq!(output, "结果正确\n\n› read\nread me\n");
+    }
+
+    #[test]
+    fn one_shot_and_unknown_children_have_no_interrupt_handle() {
+        let (events, _rx, _) = harness();
+        for mode in ["one-shot", "unknown"] {
+            let mut child = ChildSession::new("child", "parent");
+            child.describe(&json!({"mode":mode}));
+            child.update(BackgroundWorkStatus::Running, &events);
+            assert!(!child.item.can_stop);
+            assert!(child.item.control_id.is_none());
+            assert!(
+                child
+                    .interrupt_request("parent", &child.item.key, "child")
+                    .is_none()
+            );
+        }
     }
 
     #[test]

@@ -12,7 +12,7 @@
  * fetched only when a session is opened.
  */
 
-import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const projects = sqliteTable("projects", {
   id: text("id").primaryKey(),
@@ -160,4 +160,34 @@ export const operations = sqliteTable(
     index("operations_by_turn").on(table.sessionId, table.turnId),
     index("operations_by_phase").on(table.phase, table.sessionId),
   ],
+);
+
+/** Read-only child roster. A new driver may reuse both runtime and child ids. */
+export const subagentHistory = sqliteTable(
+  "subagent_history",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    sessionId: text("session_id").notNull(),
+    runtimeId: text("runtime_id").notNull(),
+    generation: text("generation").notNull(),
+    providerId: text("provider_id").notNull(),
+    turnId: text("turn_id"),
+    metadata: text("metadata").notNull(),
+    outputBytes: integer("output_bytes").notNull().default(0),
+  },
+  (table) => [
+    index("subagents_by_session").on(table.sessionId, table.id),
+    uniqueIndex("subagent_instance").on(table.sessionId, table.generation, table.providerId),
+  ],
+);
+
+/** UTF-8 byte offsets allow seeking without reading an entire child log. */
+export const subagentOutput = sqliteTable(
+  "subagent_output",
+  {
+    recordId: integer("record_id").notNull(),
+    startByte: integer("start_byte").notNull(),
+    content: text("content").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.recordId, table.startByte] })],
 );

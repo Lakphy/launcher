@@ -14,13 +14,13 @@ import type {
   ReviewDiffData,
   ReviewDiffSource,
   ResponsePayload,
-  SequencedEvent,
   SlashCommand,
   LauncherClient,
   WorkingTreeEntry,
   WorkspaceResult,
 } from '@launcher/client';
 
+export type RuntimeAttachment = Extract<ResponsePayload, { type: 'sessionRuntime' }>;
 export type TaskState = Extract<ResponsePayload, { type: 'taskState' }>;
 export type DaemonDirectory = Extract<WorkspaceResult, { type: 'directory' }>;
 
@@ -146,13 +146,13 @@ export function providerSessionKey(cursor: ProviderSessionSummary['cursor']): st
 export async function attachDaemonSession(
   client: LauncherClient,
   sessionId: string,
-): Promise<{ runtimeId: string; supportsSteer: boolean; pendingChallenges?: SequencedEvent[] } | null> {
+): Promise<(RuntimeAttachment & { runtimeId: string }) | null> {
   const response = expectResponse(
     await client.request({ type: 'attachSession' }, sessionId),
     'sessionRuntime',
   );
   return response.runtimeId
-    ? { runtimeId: response.runtimeId, supportsSteer: response.supportsSteer, pendingChallenges: response.pendingChallenges }
+    ? { ...response, runtimeId: response.runtimeId }
     : null;
 }
 

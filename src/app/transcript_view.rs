@@ -491,11 +491,6 @@ impl Launcher {
                 .right_panel_active_surface
                 .and_then(|index| self.right_panel_surfaces.get(index))
                 .is_some_and(|surface| matches!(surface, RightPanelSurface::Diff));
-        let reviewing_background_work = self.right_panel_visible
-            && self
-                .right_panel_active_surface
-                .and_then(|index| self.right_panel_surfaces.get(index))
-                .is_some_and(|surface| matches!(surface, RightPanelSurface::BackgroundWork { .. }));
         let selected = reviewing_diff
             .then(|| {
                 self.right_panel_diff_selection
@@ -505,14 +500,18 @@ impl Launcher {
             })
             .flatten()
             .or_else(|| {
-                reviewing_background_work
-                    .then(|| {
-                        self.state
-                            .selected_session
-                            .and_then(|session_id| self.background_work.get(&session_id))
-                            .and_then(BackgroundWorkRegistry::selected_text)
-                    })
-                    .flatten()
+                if !self.right_panel_visible {
+                    return None;
+                }
+                let registry = self.background_work.get(&self.state.selected_session?)?;
+                match self
+                    .right_panel_surfaces
+                    .get(self.right_panel_active_surface?)?
+                {
+                    RightPanelSurface::BackgroundWork { .. } => registry.selected_text(),
+                    RightPanelSurface::SubagentHistory => registry.history_selected_text(),
+                    _ => None,
+                }
             })
             .or_else(|| self.toast_selection.selection.borrow().selected_text())
             .or_else(|| self.transcript_selection.selection.borrow().selected_text());
@@ -1769,49 +1768,80 @@ impl Launcher {
             .gap(px(8.0));
         for activity in activities {
             let id = activity.id;
-            let background_work = self
+            let mut badges = self
                 .state
                 .selected_session
                 .zip(activity.source_id.as_deref())
-                .and_then(|(session_id, source_id)| {
-                    self.background_work_for_activity(session_id, source_id)
-                        .map(|item| (session_id, item.key.clone(), item.status))
-                });
-            let background_badge = background_work.map(|(session_id, key, status)| {
-                let click_key = key.clone();
-                let focus = self.transcript_control_focus(format!("activity-background-{id}"), cx);
-                let color = work_status_color(status, *theme);
-                div()
-                    .id(SharedString::from(format!("activity-background-{id}")))
-                    .track_focus(&focus)
-                    .tab_index(0)
-                    .h(tokens::size::control_xs())
-                    .px(px(6.0))
-                    .rounded(tokens::radius::xs())
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(tokens::font::caption())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color)
-                    .focus_visible(|style| style.border_color(theme.accent))
-                    .hover(|style| style.bg(theme.overlay_strong))
-                    .child(work_status_label(status))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.open_background_work_surface(session_id, click_key.clone(), cx);
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.open_background_work_surface(session_id, key.clone(), cx);
+                .into_iter()
+                .flat_map(|(session_id, source_id)| {
+                    let items = self.background_work_for_activity(session_id, source_id);
+                    let multiple = items.len() > 1;
+                    items
+                        .into_iter()
+                        .map(move |item| (session_id, item, multiple))
+                })
+                .map(|(session_id, work, multiple)| {
+                    let key = work.key.clone();
+                    let status = work.status;
+                    let click_key = key.clone();
+                    let control = format!(
+                        "activity-background-{id}-{}-{}",
+                        key.kind as u8, key.provider_id
+                    );
+                    let focus = self.transcript_control_focus(control.clone(), cx);
+                    let color = work_status_color(status, *theme);
+                    div()
+                        .id(SharedString::from(control))
+                        .track_focus(&focus)
+                        .tab_index(0)
+                        .h(tokens::size::control_xs())
+                        .px(px(6.0))
+                        .rounded(tokens::radius::xs())
+                        .border_1()
+                        .border_color(theme.border)
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(tokens::font::caption())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color)
+                        .focus_visible(|style| style.border_color(theme.accent))
+                        .hover(|style| style.bg(theme.overlay_strong))
+                        .when(multiple, |button| {
+                            button
+                                .w_full()
+                                .h(tokens::size::control_md())
+                                .gap(px(6.0))
+                                .child(icon(work_kind_icon(key.kind), 12.0, theme.text_secondary))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(theme.text_secondary)
+                                        .child(single_line_label(&work.title)),
+                                )
+                        })
+                        .child(work_status_label(status))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                        }
-                    }))
-            });
+                            this.open_background_work_surface(session_id, click_key.clone(), cx);
+                        }))
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                this.open_background_work_surface(session_id, key.clone(), cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                })
+                .collect::<Vec<_>>();
+            let background_badge = if badges.len() == 1 {
+                badges.pop()
+            } else {
+                None
+            };
             let reasoning = activity.reasoning.as_ref();
             let reasoning_live = live_reasoning_id == Some(id);
             let sections = if reasoning.is_some() {
@@ -1972,7 +2002,17 @@ impl Launcher {
                                 cx.stop_propagation();
                             }
                         })),
-                );
+                )
+                .when(!badges.is_empty(), |item| {
+                    item.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .p(px(6.0))
+                            .children(badges),
+                    )
+                });
             if item_expanded && let Some(reasoning) = reasoning {
                 // Reasoning remains model prose even though it now shares the
                 // activity stream, so keep selectable markdown rather than

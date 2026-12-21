@@ -26,6 +26,61 @@ session that spans the whole conversation**:
 DeepSeek Harness has no dedicated section below yet; its driver's module
 comment is the current reference.
 
+## Subagents
+
+The provider creates the children. Launcher associates each child with its
+parent and, where available, the tool call that dispatched it. A single call
+can launch several children. The parent's tool card records the call, while
+each child's output and status travel separately as `BackgroundWork` events.
+Late updates to an existing card leave the current text or reasoning open.
+Approvals and questions still use the provider's original request identifiers.
+
+| Provider | Source of child details | Individual stop |
+| --- | --- | --- |
+| Codex CLI | App-server collaboration calls, `subAgentActivity` and descendant thread events | `turn/interrupt` for the child's active thread and turn |
+| Claude Code | Agent or Task calls, task notifications and forwarded child messages | `stop_task` with a live task ID |
+| OpenCode | Child sessions, task metadata and session-scoped event streams | Abort after verifying the child belongs to the parent |
+| DeepSeek Harness | Child descriptors, history and multiplexed session events | `subagent.interrupt` for a running continuable session |
+| Pi | The subagent extension's single, parallel or chained tool results | No separate stop in these tool results |
+| Oh My Pi | Subagent event subscription, with task results as a fallback | `cancel_subagent` for a subscribed child with a session |
+| Amp | Task calls, child messages with `parent_tool_use_id` and results | No separate stop in this stream |
+| Cursor CLI | ACP child sessions, including Cursor's legacy capability negotiation | When the child advertises cancellation |
+| Grok Build | ACP child sessions or the xAI subagent extension | When child cancellation is supported |
+| Antigravity | ACP child sessions or the delegated batch and its member tasks | When the child advertises cancellation |
+| Kimi Code | ACP child sessions or agent tool calls and results | When the child advertises cancellation |
+| Fx | ACP child sessions or delegation and the later agent report | When the child advertises cancellation |
+
+Details depend on the installed CLI, model and extensions. A tool-only
+integration can report a task and its result without providing live text or
+a child control. Launcher never substitutes a parent interrupt for a missing
+child control.
+
+### Subagent history
+
+Open **Subagent history** in the desktop session information menu or the
+web right panel. On mobile, open **Subagents** and choose **History**.
+The history view works without a running provider. It offers no controls
+for old tasks. A child whose last status was live when its runtime ended
+appears as lost until the provider reports a new run.
+
+The daemon stores each child's metadata in `subagent_history` and the public
+output it receives in `subagent_output` in the session database. Each driver
+instance has a fresh generation so that repeated provider IDs cannot overwrite
+older runs. A full output snapshot replaces earlier output for that run,
+deltas append, and status updates preserve the output. The daemon commits
+these changes before broadcasting them. Deleting the session also deletes its
+child records and output. Existing sessions keep their parent transcripts.
+The upgrade cannot recover output discarded by earlier versions or withheld
+by a provider.
+
+Clients check the `subagentHistory` capability. `listSubagents` reads up to
+24 metadata rows at a time, newest first. `readSubagentOutput` seeks by
+record ID and UTF-8 byte offset in pages of up to 32 KiB. Use the returned
+offset to continue. Neither page size limits how much history is saved.
+An attachment still supplies a separate live snapshot for fast reconnects.
+It includes active children, up to 24 recently settled children, and at most
+128 KiB of output per child. Its sequence prevents duplicate replay.
+
 ## The driver contract
 
 `driver::start(provider, DriverStartOptions, Sender<DriverEvent>)` returns a

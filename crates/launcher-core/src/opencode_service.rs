@@ -212,6 +212,8 @@ pub(crate) enum Ownership {
 pub(crate) enum HubFrame {
     /// One `/api/event` envelope, verbatim.
     Event(Value),
+    /// A descendant of the subscribed session, never foreground output.
+    Child(Value),
     /// The stream came back after a break. Drivers reconcile against the
     /// server before resuming their event loop; `generation` orders that
     /// repair against any older in-flight one.
@@ -223,8 +225,22 @@ pub(crate) enum HubFrame {
 /// Fan-out from the one event stream to the sessions Launcher owns.
 #[derive(Default)]
 pub(crate) struct EventHub {
-    subscribers: Mutex<HashMap<String, Vec<(usize, Sender<HubFrame>)>>>,
+    routes: Mutex<SessionRoutes>,
     next_id: AtomicUsize,
+}
+
+#[derive(Default)]
+struct SessionRoutes {
+    subscribers: HashMap<String, Vec<(usize, Sender<HubFrame>)>>,
+    // Only the service's session records establish ancestry. A tool result,
+    // user prompt or fork referring to another session is not authority.
+    children: crate::driver::session_routes::ChildRoutes,
+}
+
+impl SessionRoutes {
+    fn attach(&mut self, parent: &str, child: &str) {
+        self.children.attach(&self.subscribers, parent, child);
+    }
 }
 
 impl EventHub {
@@ -238,8 +254,12 @@ impl EventHub {
     fn subscribe(&self, session_id: &str) -> (usize, Receiver<HubFrame>) {
         let (tx, rx) = unbounded();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.subscribers
-            .lock()
+        let mut routes = self.routes.lock();
+        if routes.children.root(session_id).is_some() {
+            routes.children.detach(session_id);
+        }
+        routes
+            .subscribers
             .entry(session_id.to_owned())
             .or_default()
             .push((id, tx));
@@ -247,13 +267,14 @@ impl EventHub {
     }
 
     fn unsubscribe(&self, session_id: &str, rx_id: usize) {
-        let mut subscribers = self.subscribers.lock();
-        let Some(session) = subscribers.get_mut(session_id) else {
+        let mut routes = self.routes.lock();
+        let Some(session) = routes.subscribers.get_mut(session_id) else {
             return;
         };
         session.retain(|(id, _)| *id != rx_id);
         if session.is_empty() {
-            subscribers.remove(session_id);
+            routes.subscribers.remove(session_id);
+            routes.children.detach(session_id);
         }
     }
 
@@ -264,9 +285,23 @@ impl EventHub {
         match route(&envelope) {
             Route::Drop => {}
             Route::Session(session_id) => {
-                let subscribers = self.subscribers.lock();
-                if let Some(session) = subscribers.get(&session_id) {
+                let mut routes = self.routes.lock();
+                let kind = envelope.get("type").and_then(Value::as_str);
+                if kind == Some("session.created")
+                    && let Some(parent) = envelope.pointer("/data/parentID").and_then(Value::as_str)
+                {
+                    routes.attach(parent, &session_id);
+                }
+                let deleted = kind == Some("session.deleted");
+                if let Some(session) = routes.subscribers.get(&session_id) {
                     send_to(session, HubFrame::Event(envelope));
+                } else if let Some(root) = routes.children.root(&session_id)
+                    && let Some(session) = routes.subscribers.get(root)
+                {
+                    send_to(session, HubFrame::Child(envelope));
+                }
+                if deleted {
+                    routes.children.detach(&session_id);
                 }
             }
             Route::Broadcast => self.broadcast(HubFrame::Event(envelope)),
@@ -274,8 +309,8 @@ impl EventHub {
     }
 
     fn broadcast(&self, frame: HubFrame) {
-        let subscribers = self.subscribers.lock();
-        for session in subscribers.values() {
+        let routes = self.routes.lock();
+        for session in routes.subscribers.values() {
             send_to(session, frame.clone());
         }
     }
@@ -286,7 +321,7 @@ impl EventHub {
     /// itself — and exercised by this module's tests.
     #[allow(dead_code)]
     fn session_count(&self) -> usize {
-        self.subscribers.lock().len()
+        self.routes.lock().subscribers.len()
     }
 }
 
@@ -343,6 +378,12 @@ fn route(envelope: &Value) -> Route {
     }
     match envelope.pointer("/data/sessionID").and_then(Value::as_str) {
         Some(session_id) => Route::Session(session_id.to_owned()),
+        None if kind.starts_with("session.")
+            || kind.starts_with("permission.")
+            || kind.starts_with("form.") =>
+        {
+            Route::Drop
+        }
         // Session-less envelopes are catalog invalidation — `model.updated`,
         // `provider.updated`, `agent.updated`, `command.updated`,
         // `skill.updated`, `config.updated`, `models-dev.refreshed`,
@@ -454,6 +495,14 @@ impl OpenCodeService {
             rx_id,
             rx,
         }
+    }
+
+    pub(crate) fn owns_child(&self, root: &str, child: &str) -> bool {
+        self.hub.routes.lock().children.root(child) == Some(root)
+    }
+
+    pub(crate) fn attach_child(&self, parent: &str, child: &str) {
+        self.hub.routes.lock().attach(parent, child);
     }
 
     fn adopt_registration(&self, registration: ServiceRegistration, endpoint: Endpoint) {
@@ -982,6 +1031,57 @@ mod tests {
                 "{kind} is a remote-control command, not session traffic"
             );
         }
+    }
+
+    #[test]
+    fn only_confirmed_descendants_share_the_parent_channel() {
+        let hub = EventHub::default();
+        let (id, mine) = hub.subscribe("root");
+        let (_, other) = hub.subscribe("other");
+        for event in [
+            json!({"type":"session.forked","data":{"parentID":"root","sessionID":"fork"}}),
+            json!({"type":"session.text.delta","data":{"sessionID":"fork","delta":"elsewhere"}}),
+            json!({"type":"session.text.delta","data":{"delta":"missing owner"}}),
+            json!({"type":"session.created","data":{"sessionID":"child","parentID":"root"}}),
+            json!({"type":"session.created","data":{"sessionID":"nested","parentID":"child"}}),
+            json!({"type":"form.created","data":{"form":{"id":"f","sessionID":"nested"}}}),
+            json!({"type":"session.text.delta","data":{"sessionID":"child","delta":"child text"}}),
+        ] {
+            hub.publish(event);
+        }
+        let frames = mine.try_iter().collect::<Vec<_>>();
+        assert_eq!(frames.len(), 4);
+        assert!(
+            frames
+                .iter()
+                .all(|frame| matches!(frame, HubFrame::Child(_)))
+        );
+        assert!(other.is_empty());
+        hub.unsubscribe("root", id);
+        let (_, fresh) = hub.subscribe("root");
+        hub.publish(json!({"type":"session.text.delta","data":{"sessionID":"nested"}}));
+        assert!(fresh.is_empty());
+    }
+
+    #[test]
+    fn directly_opening_a_child_removes_the_previous_roots_nested_routes() {
+        let hub = EventHub::default();
+        let (_, previous) = hub.subscribe("root");
+        for (parent, child) in [("root", "child"), ("child", "nested")] {
+            hub.publish(
+                json!({"type":"session.created","data":{"sessionID":child,"parentID":parent}}),
+            );
+        }
+        assert_eq!(previous.try_iter().count(), 2);
+        let (_, current) = hub.subscribe("child");
+        hub.publish(
+            json!({"type":"session.text.delta","data":{"sessionID":"nested","delta":"private"}}),
+        );
+        hub.publish(
+            json!({"type":"session.created","data":{"sessionID":"next","parentID":"child"}}),
+        );
+        assert!(previous.is_empty());
+        assert!(matches!(current.try_recv(), Ok(HubFrame::Child(_))));
     }
 
     #[test]

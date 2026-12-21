@@ -1730,6 +1730,24 @@ background.processes:
   en: Background processes
 background.agents:
   en: Subagents
+background.history:
+  en: Subagent history
+background.no_history:
+  en: No subagent history
+background.earlier:
+  en: Earlier
+background.later:
+  en: Later
+background.previous_page:
+  en: Previous page
+background.next_page:
+  en: Next page
+background.back_to_history:
+  en: Back to history
+background.page:
+  en: "Page %{number}"
+background.history_unsupported:
+  en: Update the daemon to view subagent history.
 background.process:
   en: Process
 background.monitor:

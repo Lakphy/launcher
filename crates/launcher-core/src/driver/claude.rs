@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::activity;
+use super::subagent::{self, text_fingerprint};
 use crate::driver::{
     DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionOptions,
 };
@@ -249,20 +250,20 @@ impl ClaudeDriver {
         let (commands, command_rx) = unbounded();
         let auto_approve = mode != RuntimeMode::Ask;
         let turn_active = Arc::new(Mutex::new(false));
-        let pending_task_stops = Arc::new(Mutex::new(HashMap::<String, BackgroundWorkKey>::new()));
+        let task_controls = Arc::new(Mutex::new(TaskControls::default()));
         let pending_user_inputs = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
 
         let reader_events = events.clone();
         let reader_commands = commands.clone();
         let reader_turn = turn_active.clone();
         let reader_session = session_id.clone();
-        let reader_pending_task_stops = pending_task_stops.clone();
+        let reader_task_controls = task_controls.clone();
         let reader_pending_user_inputs = pending_user_inputs.clone();
         let reader_thread = thread::Builder::new()
             .name("launcher-claude-reader".into())
             .spawn(move || {
                 let mut state = ClaudeStreamState {
-                    pending_task_stops: reader_pending_task_stops,
+                    task_controls: reader_task_controls,
                     pending_user_inputs: reader_pending_user_inputs,
                     ..ClaudeStreamState::default()
                 };
@@ -287,7 +288,6 @@ impl ClaudeDriver {
 
         let writer_events = events.clone();
         let writer_turn = turn_active;
-        let writer_pending_task_stops = pending_task_stops;
         let writer_title_refresh = super::title_refresh::NativeTitleRefresh::default();
         let title_session_id = session_id;
         thread::Builder::new()
@@ -296,6 +296,14 @@ impl ClaudeDriver {
                 let mut stdin = stdin;
                 let mut next_request_id = 0_u64;
                 let mut current_model = launch_model;
+                // Without this SDK opt-in the CLI sends just the subagent's
+                // tool blocks. The response uses its own id, never a stop id.
+                if let Err(error) = write_line(&mut stdin, &initialize_request()) {
+                    let _ = writer_events.send(DriverEvent::Error(tr!(
+                        "errors.provider_transport_write", provider = "Claude", error = error
+                    )));
+                    return;
+                }
                 while let Ok(message) = command_rx.recv() {
                     let written = match message {
                         CommandMessage::Prompt(text) => {
@@ -458,9 +466,10 @@ impl ClaudeDriver {
                         CommandMessage::StopBackgroundWork { key, control_id } => {
                             next_request_id += 1;
                             let request_id = format!("launcher-{next_request_id}");
-                            writer_pending_task_stops
-                                .lock()
-                                .insert(request_id, key.clone());
+                            if !task_controls.lock().request(request_id, &key, &control_id) {
+                                subagent::stop_failed(&writer_events, key, control_id, tr!("background.stop_not_running"));
+                                continue;
+                            }
                             write_line(&mut stdin, &stop_task_request(next_request_id, &control_id))
                         }
                         CommandMessage::Shutdown => break,
@@ -589,10 +598,42 @@ impl Drop for ClaudeDriver {
     }
 }
 
+fn initialize_request() -> Value {
+    json!({
+        "type": "control_request",
+        "request_id": "launcher-initialize",
+        "request": {"subtype":"initialize", "hooks":null, "forwardSubagentText":true}
+    })
+}
+
 fn write_line(writer: &mut impl Write, value: &Value) -> std::io::Result<()> {
     serde_json::to_writer(&mut *writer, value)?;
     writer.write_all(b"\n")?;
     writer.flush()
+}
+
+/// Claude's stop_task RPC has only one ID namespace, unlike Launcher.
+/// Match both the ID and kind of a currently live task before writing it.
+#[derive(Default)]
+struct TaskControls {
+    live: HashMap<String, BackgroundWorkKind>,
+    pending: HashMap<String, BackgroundWorkKey>,
+}
+
+impl TaskControls {
+    fn request(&mut self, request_id: String, key: &BackgroundWorkKey, control_id: &str) -> bool {
+        if control_id != key.provider_id || self.live.get(control_id) != Some(&key.kind) {
+            return false;
+        }
+        self.pending.insert(request_id, key.clone());
+        true
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.live.remove(id);
+        // A late stop acknowledgement must not change a completed task.
+        self.pending.retain(|_, key| key.provider_id != id);
+    }
 }
 
 #[derive(Default)]
@@ -619,12 +660,15 @@ struct ClaudeStreamState {
     /// `description` field for the agent's current activity line, which
     /// belongs in the detail row, never the title.
     task_descriptions: HashMap<String, String>,
-    /// Tasks whose output pane already carries streamed transcript; the
-    /// settle notification's summary would only duplicate it.
-    streamed_task_output: HashSet<String>,
+    /// A tool heartbeat alone must not suppress a later final report.
+    /// Keep only a fingerprint of the last text, not another transcript.
+    streamed_task_output: HashMap<String, Option<u64>>,
+    /// Partial text survives a cancellation even if no assistant snapshot
+    /// follows. Match the prefix when the complete message does arrive.
+    task_partials: HashMap<String, subagent::StreamedText>,
     /// Stop handles for native Bash output files currently being tailed.
     task_output_tails: ClaudeTaskOutputTails,
-    pending_task_stops: Arc<Mutex<HashMap<String, BackgroundWorkKey>>>,
+    task_controls: Arc<Mutex<TaskControls>>,
     pending_user_inputs: Arc<Mutex<HashMap<String, Value>>>,
     /// Model of the latest main-thread assistant message, so the settled
     /// turn's `modelUsage` map can be read for that model's context window
@@ -896,6 +940,9 @@ fn claude_task_kind(value: &Value, state: &ClaudeStreamState) -> BackgroundWorkK
         || task_type.contains("teammate")
         || task_type.contains("workflow")
         || task_type == "remote"
+        || ["subagent_type", "subagentType", "agentType"]
+            .iter()
+            .any(|field| super::subagent::field(value, field).is_some())
     {
         return BackgroundWorkKind::Subagent;
     }
@@ -903,14 +950,18 @@ fn claude_task_kind(value: &Value, state: &ClaudeStreamState) -> BackgroundWorkK
         .get("tool_use_id")
         .or_else(|| value.get("toolUseId"))
         .and_then(Value::as_str);
-    if tool_use_id
+    match tool_use_id
         .and_then(|id| state.tools.get(id))
-        .is_some_and(|(_, _, wire_name, _)| wire_name.eq_ignore_ascii_case("monitor"))
+        .map(|(_, _, name, _)| name.as_str())
     {
-        BackgroundWorkKind::Monitor
-    } else {
-        BackgroundWorkKind::Process
+        Some(name) if name.eq_ignore_ascii_case("monitor") => BackgroundWorkKind::Monitor,
+        Some(name) if is_agent_tool(name) => BackgroundWorkKind::Subagent,
+        _ => BackgroundWorkKind::Process,
     }
+}
+
+fn is_agent_tool(name: &str) -> bool {
+    name.eq_ignore_ascii_case("task") || name.eq_ignore_ascii_case("agent")
 }
 
 /// Progress summaries and errors may span paragraphs; the detail row under a
@@ -969,6 +1020,7 @@ fn claude_task_item(
     item.background = value
         .get("is_backgrounded")
         .or_else(|| value.get("isBackgrounded"))
+        .or_else(|| value.pointer("/patch/is_backgrounded"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
     item.can_stop = status.is_live();
@@ -1011,7 +1063,7 @@ fn claude_task_item(
     // streamed there.
     if subtype == "task_notification"
         && kind == BackgroundWorkKind::Subagent
-        && !state.streamed_task_output.contains(&task_id)
+        && !state.streamed_task_output.contains_key(&task_id)
     {
         item.output = value
             .get("summary")
@@ -1073,6 +1125,7 @@ fn handle_claude_system(
             .unwrap_or_default();
         // The level signal is authoritative for what can still wake the
         // session; ambient housekeeping never parks a turn.
+        let previous = std::mem::take(&mut state.live_tasks);
         state.live_tasks = tasks
             .iter()
             .filter(|entry| !claude_task_is_ambient(entry))
@@ -1083,7 +1136,7 @@ fn handle_claude_system(
                     .or_else(|| claude_task_id(entry).map(str::to_owned))
             })
             .collect();
-        let items = tasks
+        let mut items: Vec<_> = tasks
             .iter()
             .filter_map(|entry| {
                 if claude_task_is_ambient(entry) {
@@ -1102,10 +1155,14 @@ fn handle_claude_system(
                 let mut item = BackgroundWorkItem::new(
                     kind,
                     task_id.clone(),
-                    match kind {
-                        BackgroundWorkKind::Subagent => tr!("background.subagent"),
-                        BackgroundWorkKind::Monitor => tr!("background.monitor"),
-                        BackgroundWorkKind::Process => tr!("background.process"),
+                    if known_kind.is_some() {
+                        String::new()
+                    } else {
+                        match kind {
+                            BackgroundWorkKind::Subagent => tr!("background.subagent"),
+                            BackgroundWorkKind::Monitor => tr!("background.monitor"),
+                            BackgroundWorkKind::Process => tr!("background.process"),
+                        }
                     },
                     match kind {
                         BackgroundWorkKind::Monitor => BackgroundWorkStatus::Monitoring,
@@ -1120,6 +1177,32 @@ fn handle_claude_system(
                 Some(item)
             })
             .collect();
+        {
+            let mut controls = state.task_controls.lock();
+            for id in previous.difference(&state.live_tasks) {
+                controls.forget(id);
+            }
+            for item in &items {
+                controls
+                    .live
+                    .insert(item.key.provider_id.clone(), item.key.kind);
+            }
+            // This signal lists detached tasks only. ReconcileLive covers
+            // all children, including concurrent foreground agents.
+            for (id, &kind) in &controls.live {
+                if kind == BackgroundWorkKind::Subagent && !state.live_tasks.contains(id) {
+                    let mut item = BackgroundWorkItem::new(
+                        kind,
+                        id.clone(),
+                        "",
+                        BackgroundWorkStatus::Running,
+                    );
+                    item.control_id = Some(id.clone());
+                    item.can_stop = true;
+                    items.push(item);
+                }
+            }
+        }
         let _ = events.send(DriverEvent::BackgroundWork(
             BackgroundWorkEvent::ReconcileLive { items },
         ));
@@ -1134,6 +1217,7 @@ fn handle_claude_system(
             .background_task_kinds
             .insert(task_id.clone(), item.key.kind);
         if subtype == "task_started"
+            && item.key.kind == BackgroundWorkKind::Subagent
             && let Some(tool_use_id) = item.origin_activity_id.clone()
         {
             state.subagent_tasks.insert(tool_use_id, task_id.clone());
@@ -1147,8 +1231,33 @@ fn handle_claude_system(
             == Some(true);
         if !item.status.is_live() {
             state.live_tasks.remove(&task_id);
-        } else if (subtype == "task_started" && item.background) || backgrounded_by_patch {
-            state.live_tasks.insert(task_id.clone());
+            state.task_controls.lock().forget(&task_id);
+            // task_updated may settle first. Keep the guard until the
+            // notification arrives, or its summary replaces the whole log.
+            if subtype == "task_notification"
+                && let Some(last_text) = state.streamed_task_output.remove(&task_id)
+                && let Some(summary) = super::subagent::field(value, "summary").map(str::trim)
+                && last_text != Some(text_fingerprint(summary))
+            {
+                let rest = state
+                    .task_partials
+                    .remove(&task_id)
+                    .and_then(|prefix| prefix.missing_suffix(summary))
+                    .unwrap_or(summary);
+                subagent::append(events, &task_id, rest);
+            }
+            if subtype == "task_notification" {
+                state.task_partials.remove(&task_id);
+            }
+        } else {
+            state
+                .task_controls
+                .lock()
+                .live
+                .insert(task_id.clone(), item.key.kind);
+            if (subtype == "task_started" && item.background) || backgrounded_by_patch {
+                state.live_tasks.insert(task_id.clone());
+            }
         }
         let output_tail_item = (subtype == "task_started"
             && item.key.kind == BackgroundWorkKind::Process)
@@ -1197,17 +1306,23 @@ fn forward_subagent_transcript(
         return;
     };
     let mut delta = String::new();
+    let mut last_text = None;
     for block in content {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
                 if let Some(text) = block
                     .get("text")
                     .and_then(Value::as_str)
-                    .map(str::trim)
                     .filter(|text| !text.is_empty())
                 {
-                    delta.push_str(text);
+                    let rest = state
+                        .task_partials
+                        .remove(&task_id)
+                        .and_then(|prefix| prefix.missing_suffix(text))
+                        .unwrap_or(text);
+                    delta.push_str(rest);
                     delta.push_str("\n\n");
+                    last_text = Some(text_fingerprint(text));
                 }
             }
             Some("tool_use") => {
@@ -1240,18 +1355,14 @@ fn forward_subagent_transcript(
     if delta.is_empty() {
         return;
     }
-    let kind = state
-        .background_task_kinds
-        .get(&task_id)
-        .copied()
-        .unwrap_or(BackgroundWorkKind::Subagent);
-    state.streamed_task_output.insert(task_id.clone());
-    let _ = events.send(DriverEvent::BackgroundWork(
-        BackgroundWorkEvent::OutputDelta {
-            key: BackgroundWorkKey::new(kind, task_id),
-            delta,
-        },
-    ));
+    let prior = state
+        .streamed_task_output
+        .entry(task_id.clone())
+        .or_default();
+    if last_text.is_some() {
+        *prior = last_text;
+    }
+    subagent::append(events, &task_id, &delta);
 }
 
 /// Claude Code wakes itself. When detached work — a backgrounded shell
@@ -1328,7 +1439,7 @@ fn handle_message(
             else {
                 return;
             };
-            let Some(key) = state.pending_task_stops.lock().remove(request_id) else {
+            let Some(key) = state.task_controls.lock().pending.remove(request_id) else {
                 return;
             };
             let subtype = value.pointer("/response/subtype").and_then(Value::as_str);
@@ -1346,9 +1457,14 @@ fn handle_message(
                     .map(str::to_owned)
                     .unwrap_or_else(|| tr!("background.stop_not_running"));
                 let _ = events.send(DriverEvent::BackgroundWork(
-                    BackgroundWorkEvent::StopFailed { key, message },
+                    BackgroundWorkEvent::StopFailed {
+                        control_id: Some(key.provider_id.clone()),
+                        key,
+                        message,
+                    },
                 ));
             } else {
+                state.task_controls.lock().forget(&key.provider_id);
                 let mut item = BackgroundWorkItem::new(
                     key.kind,
                     key.provider_id.clone(),
@@ -1356,20 +1472,31 @@ fn handle_message(
                     BackgroundWorkStatus::Stopped,
                 );
                 item.key = key;
-                item.background = true;
+                item.background = state.live_tasks.contains(&item.key.provider_id);
                 let _ = events.send(DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(
                     item,
                 )));
             }
         }
         Some("stream_event") => {
-            // A subagent's partial stream must not feed — or re-arm — the
-            // main message; its transcript lands via the completed messages.
-            if value
-                .get("parent_tool_use_id")
-                .and_then(Value::as_str)
-                .is_some()
-            {
+            if let Some(parent) = value.get("parent_tool_use_id").and_then(Value::as_str) {
+                let Some(id) = state.subagent_tasks.get(parent) else {
+                    return;
+                };
+                let event = &value["event"];
+                if event["type"] == "message_start" {
+                    state.task_partials.remove(id);
+                } else if event["delta"]["type"] == "text_delta"
+                    && let Some(text) = event["delta"]["text"].as_str().filter(|s| !s.is_empty())
+                {
+                    state.streamed_task_output.entry(id.clone()).or_default();
+                    state
+                        .task_partials
+                        .entry(id.clone())
+                        .or_default()
+                        .push(text);
+                    subagent::append(events, id, text);
+                }
                 return;
             }
             begin_unprompted_turn(turn_active, state, events);
@@ -1459,22 +1586,26 @@ fn handle_message(
                         // without this the row reads as a bare "Agent".
                         let title = activity::input_title(block.get("input"))
                             .or_else(|| {
-                                (wire_title.eq_ignore_ascii_case("task")
-                                    || wire_title.eq_ignore_ascii_case("agent"))
-                                .then(|| {
-                                    block
-                                        .pointer("/input/description")
-                                        .and_then(Value::as_str)
-                                        .map(str::trim)
-                                        .filter(|text| !text.is_empty())
-                                        .map(str::to_owned)
-                                })
-                                .flatten()
+                                is_agent_tool(&wire_title)
+                                    .then(|| {
+                                        block
+                                            .pointer("/input/description")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|text| !text.is_empty())
+                                            .map(str::to_owned)
+                                    })
+                                    .flatten()
                             })
                             .unwrap_or_else(|| wire_title.clone());
                         if let Some(id) = &id {
                             let command = block
                                 .pointer("/input/command")
+                                .or_else(|| {
+                                    is_agent_tool(&wire_title)
+                                        .then(|| block.pointer("/input/prompt"))
+                                        .flatten()
+                                })
                                 .and_then(Value::as_str)
                                 .map(str::trim)
                                 .filter(|command| !command.is_empty())
@@ -1503,15 +1634,6 @@ fn handle_message(
             }
         }
         Some("user") => {
-            // A subagent's tool results echo on the main channel too; its
-            // transcript lives in the task's output pane, not here.
-            if value
-                .get("parent_tool_use_id")
-                .and_then(Value::as_str)
-                .is_some()
-            {
-                return;
-            }
             // `--replay-user-messages` echoes Launcher's own prompts back; they are
             // an acknowledgement, not transcript content.
             if value.get("isReplay").and_then(Value::as_bool) == Some(true) {
@@ -1520,6 +1642,19 @@ fn handle_message(
             let Some(content) = value.pointer("/message/content").and_then(Value::as_array) else {
                 return;
             };
+            if let Some(parent) = value.get("parent_tool_use_id").and_then(Value::as_str) {
+                let Some(id) = state.subagent_tasks.get(parent) else {
+                    return;
+                };
+                for block in content {
+                    if block["type"] == "tool_result"
+                        && subagent::append_result(events, id, &block["content"])
+                    {
+                        state.streamed_task_output.entry(id.clone()).or_default();
+                    }
+                }
+                return;
+            }
             for block in content {
                 if block.get("type").and_then(Value::as_str) != Some("tool_result") {
                     continue;
@@ -1602,6 +1737,13 @@ fn handle_message(
                 return;
             }
             state.parked = false;
+            {
+                let mut controls = state.task_controls.lock();
+                controls.live.retain(|id, _| state.live_tasks.contains(id));
+                controls
+                    .pending
+                    .retain(|_, key| state.live_tasks.contains(&key.provider_id));
+            }
             *turn_active.lock() = false;
             let _ = events.send(DriverEvent::TurnFinished {
                 success: !failed,
@@ -2059,12 +2201,69 @@ mod tests {
     }
 
     #[test]
+    fn detached_snapshots_preserve_foreground_agents_and_scoped_stop_requests() {
+        let (events, event_rx, commands, _command_rx, turn, mut state) = harness();
+        for message in [
+            json!({"type":"system","subtype":"task_started","task_id":"front",
+                   "task_type":"local_agent","description":"Check tests"}),
+            json!({"type":"system","subtype":"task_started","task_id":"back","is_backgrounded":true,
+                   "task_type":"local_agent","description":"Check builds"}),
+            json!({"type":"system","subtype":"background_tasks_changed","tasks":["back"]}),
+        ] {
+            handle_message(&message, "s", &events, &commands, &turn, true, &mut state);
+        }
+        let Some(DriverEvent::BackgroundWork(BackgroundWorkEvent::ReconcileLive { items })) =
+            event_rx.try_iter().last()
+        else {
+            panic!("expected live snapshot")
+        };
+        assert_eq!(items.len(), 2);
+        assert!(
+            items
+                .iter()
+                .all(|item| item.title.is_empty() && item.can_stop)
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| item.key.provider_id == "front" && !item.background)
+        );
+        assert_eq!(state.live_tasks, HashSet::from(["back".to_owned()]));
+        let key = BackgroundWorkKey::new(BackgroundWorkKind::Subagent, "front");
+        {
+            let mut controls = state.task_controls.lock();
+            let process = BackgroundWorkKey::new(BackgroundWorkKind::Process, "front");
+            assert!(!controls.request("wrong-kind".into(), &process, "front"));
+            assert!(!controls.request("wrong-id".into(), &key, "back"));
+            assert!(controls.request("launcher-1".into(), &key, "front"));
+        }
+        for message in [
+            json!({"type":"system","subtype":"task_notification","task_id":"front","status":"completed"}),
+            json!({"type":"control_response","response":{"request_id":"launcher-1","subtype":"success"}}),
+        ] {
+            handle_message(&message, "s", &events, &commands, &turn, true, &mut state);
+        }
+        assert!(
+            matches!(event_rx.try_iter().collect::<Vec<_>>().as_slice(), [
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(item))
+        ] if item.status == BackgroundWorkStatus::Completed)
+        );
+        assert!(
+            !state
+                .task_controls
+                .lock()
+                .request("late".into(), &key, "front")
+        );
+    }
+
+    #[test]
     fn stop_task_control_errors_restore_the_live_item() {
         let (events, event_rx, commands, _command_rx, turn, mut state) = harness();
         let key = BackgroundWorkKey::new(BackgroundWorkKind::Subagent, "agent-42");
         state
-            .pending_task_stops
+            .task_controls
             .lock()
+            .pending
             .insert("launcher-8".into(), key.clone());
         handle_message(
             &json!({
@@ -2322,6 +2521,62 @@ mod tests {
     }
 
     #[test]
+    fn initialize_opts_in_to_subagent_narrative_without_spoofing_a_prompt() {
+        let request = initialize_request();
+        assert_eq!(request["type"], "control_request");
+        assert_eq!(request["request"]["subtype"], "initialize");
+        assert_eq!(request["request"]["forwardSubagentText"], true);
+        assert_ne!(
+            request["request_id"],
+            stop_task_request(1, "task")["request_id"]
+        );
+    }
+
+    #[test]
+    fn subagent_tool_heartbeat_does_not_suppress_the_final_report() {
+        let (events, rx, commands, _command_rx, turn, mut state) = harness();
+        for value in [
+            json!({"type":"assistant", "message":{"content":[{
+                "type":"tool_use", "name":"Agent", "id":"launch",
+                "input":{"prompt":"Review changes", "description":"Review"}
+            }]}}),
+            json!({"type":"system","subtype":"task_started","task_id":"child",
+                "tool_use_id":"launch", "description":"Review"}),
+            json!({"type":"assistant","parent_tool_use_id":"launch","message":{"content":[
+                {"type":"thinking","thinking":"private"},
+                {"type":"tool_use","name":"Read","id":"nested","input":{"file_path":"README"}}
+            ]}}),
+            json!({"type":"system","subtype":"task_notification","task_id":"child",
+                "status":"completed","summary":"Report"}),
+        ] {
+            handle_message(&value, "s", &events, &commands, &turn, true, &mut state);
+        }
+        let messages = rx.try_iter().collect::<Vec<_>>();
+        assert!(messages.iter().any(|event| matches!(event,
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(item))
+                if item.key.kind == BackgroundWorkKind::Subagent && item.can_stop
+                    && item.command.as_deref() == Some("Review changes")
+        )));
+        let output = messages
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta { key, delta })
+                    if key.provider_id == "child" =>
+                {
+                    Some(delta.as_str())
+                }
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(output.contains("Read") && output.ends_with("Report"));
+        assert!(!output.contains("private"));
+        assert_eq!(
+            claude_task_kind(&json!({"subagent_type":"Explore"}), &state),
+            BackgroundWorkKind::Subagent
+        );
+    }
+
+    #[test]
     fn subagent_messages_stream_into_the_tasks_output_pane() {
         let (events, event_rx, commands, _command_rx, turn, mut state) = harness();
         handle_message(
@@ -2370,22 +2625,23 @@ mod tests {
             true,
             &mut state,
         );
-        let mut seen = Vec::new();
-        while let Ok(event) = event_rx.try_recv() {
-            seen.push(event);
-        }
+        let output = event_rx
+            .try_iter()
+            .map(|event| {
+                let DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta { key, delta }) =
+                    event
+                else {
+                    panic!("subagent content must not reach the transcript or usage meter");
+                };
+                assert_eq!(key.provider_id, "agent-42");
+                assert_eq!(key.kind, BackgroundWorkKind::Subagent);
+                delta
+            })
+            .collect::<String>();
         assert_eq!(
-            seen.len(),
-            1,
-            "subagent content must not reach the transcript or usage meter"
+            output,
+            "Scanning the panel.\n\n› Bash · rg overlay src\nhits\n"
         );
-        let DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta { key, delta }) = &seen[0]
-        else {
-            panic!("the subagent message should stream into its task output");
-        };
-        assert_eq!(key.provider_id, "agent-42");
-        assert_eq!(key.kind, BackgroundWorkKind::Subagent);
-        assert_eq!(delta, "Scanning the panel.\n\n› Bash · rg overlay src\n");
 
         // The settle notification's summary would duplicate the streamed
         // transcript; the pane keeps what it already has.
@@ -2410,6 +2666,38 @@ mod tests {
             panic!("task_notification should settle the background item");
         };
         assert!(settled.output.is_none());
+    }
+
+    #[test]
+    fn subagent_partial_and_terminal_frames_preserve_one_log() {
+        let (events, rx, commands, _commands, turn, mut state) = harness();
+        for value in [
+            json!({"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"c","tool_use_id":"launch"}),
+            json!({"type":"stream_event","parent_tool_use_id":"launch","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"初步"}}}),
+            json!({"type":"stream_event","parent_tool_use_id":"launch","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"private"}}}),
+            json!({"type":"assistant","parent_tool_use_id":"launch","message":{"content":[{"type":"text","text":"初步检查"}]}}),
+            json!({"type":"user","parent_tool_use_id":"launch","message":{"content":[
+                {"type":"text","text":"private prompt"},
+                {"type":"tool_result","content":[{"type":"text","text":"test output"},{"type":"thinking","text":"private"}]}
+            ]}}),
+            json!({"type":"system","subtype":"task_updated","task_id":"c","patch":{"status":"completed"}}),
+            json!({"type":"system","subtype":"task_notification","task_id":"c","status":"completed","summary":"report"}),
+        ] {
+            handle_message(&value, "s", &events, &commands, &turn, true, &mut state);
+        }
+        let mut output = String::new();
+        for event in rx.try_iter() {
+            match event {
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta { delta, .. }) => {
+                    output.push_str(&delta)
+                }
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(item)) => {
+                    assert!(item.output.is_none())
+                }
+                _ => panic!("unexpected foreground event"),
+            }
+        }
+        assert_eq!(output, "初步检查\n\ntest output\nreport");
     }
 
     #[test]

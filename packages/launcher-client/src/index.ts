@@ -13,6 +13,8 @@ export {
 } from "./client";
 export * from "./generated";
 export * from "./event-reducer";
+export * from "./background-work";
+export * from "./subagent-history";
 export * from "./transcript-presentation";
 export * from "./composer-preferences";
 export { ComposerDraftWriter } from "./composer-drafts";

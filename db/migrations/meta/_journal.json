@@ -36,6 +36,13 @@
       "when": 1797191261001,
       "tag": "0004_session_authority",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797869235474,
+      "tag": "0005_subagent_history",
+      "breakpoints": true
     }
   ]
 }

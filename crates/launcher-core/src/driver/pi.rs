@@ -19,12 +19,14 @@ use crossbeam_channel::{Sender, bounded, unbounded};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use super::{activity, computer_use as computer_use_runtime};
+use super::subagent::field;
+use super::{activity, computer_use as computer_use_runtime, subagent};
 use crate::driver::{
     DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionOptions,
 };
 use crate::model::{
-    ActivityItem, ActivityKind, DriverEvent, ProviderResumeCursor, ReportedCommand, RuntimeMode,
+    ActivityItem, ActivityKind, BackgroundWorkItem, BackgroundWorkKey, BackgroundWorkKind,
+    BackgroundWorkStatus, DriverEvent, ProviderResumeCursor, ReportedCommand, RuntimeMode,
 };
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -163,6 +165,7 @@ enum CommandMessage {
     Prompt(String),
     Steer(String),
     Cancel,
+    StopChild(BackgroundWorkKey, String),
     CancelExtensionRequest(String),
     Options(SessionOptions),
     Fork {
@@ -183,7 +186,10 @@ enum PendingResponse {
 
 impl PendingResponse {
     fn is_turn_response(&self) -> bool {
-        matches!(self, Self::Prompt | Self::Compact(_) | Self::SessionStats(_))
+        matches!(
+            self,
+            Self::Prompt | Self::Compact(_) | Self::SessionStats(_)
+        )
     }
 }
 
@@ -322,13 +328,18 @@ impl PiDriver {
 
         let (commands, command_rx) = unbounded();
         let pending = Arc::new(Mutex::new(HashMap::new()));
+        let omp_live = Arc::new(Mutex::new(HashMap::<String, BackgroundWorkItem>::new()));
+        let reader_live = omp_live.clone();
         let reader_pending = pending.clone();
         let reader_commands = commands.clone();
         let reader_events = events.clone();
         let reader_thread = thread::Builder::new()
             .name("launcher-pi-reader".into())
             .spawn(move || {
-                let mut stream_state = PiStreamState::default();
+                let mut stream_state = PiStreamState {
+                    omp_live: reader_live,
+                    ..Default::default()
+                };
                 let mut chunks = ChunkAssembly::default();
                 for line in BufReader::new(stdout).lines() {
                     match line {
@@ -500,6 +511,12 @@ impl PiDriver {
                     });
                     return;
                 };
+                if flavor == PiFlavor::OhMyPi {
+                    // Optional on older servers. Keep startup independent of its reply.
+                    let _ = write_json_line(&mut stdin, &json!({
+                        "id":"launcher-subagent-subscription","type":"set_subagent_subscription","level":"events"
+                    }));
+                }
                 let initial_usage = send_request(
                     &mut stdin,
                     &writer_pending,
@@ -649,6 +666,36 @@ impl PiDriver {
                                         reason: error,
                                     });
                                 }
+                            }
+                        }
+                        CommandMessage::StopChild(key, id) => {
+                            if flavor != PiFlavor::OhMyPi
+                                || key.kind != BackgroundWorkKind::Subagent
+                                || key.provider_id != id
+                                || !omp_live.lock().get(&id).is_some_and(|item| item.can_stop)
+                            {
+                                subagent::stop_failed(
+                                    &writer_events,
+                                    key,
+                                    id,
+                                    tr!("background.stop_not_running"),
+                                );
+                                continue;
+                            }
+                            match send_request(
+                                &mut stdin,
+                                &writer_pending,
+                                &mut next_request_id,
+                                json!({"type": "cancel_subagent", "subagentId": id}),
+                            ) {
+                                Ok(response) if response["data"]["cancelled"] == true => {}
+                                Ok(_) => subagent::stop_failed(
+                                    &writer_events,
+                                    key,
+                                    id,
+                                    tr!("background.stop_not_running"),
+                                ),
+                                Err(error) => subagent::stop_failed(&writer_events, key, id, error),
                             }
                         }
                         CommandMessage::Cancel => {
@@ -870,6 +917,12 @@ impl DriverControl for PiDriver {
         let _ = self.commands.send(CommandMessage::Steer(prompt));
     }
 
+    fn stop_background_work(&self, key: BackgroundWorkKey, control_id: String) {
+        let _ = self
+            .commands
+            .send(CommandMessage::StopChild(key, control_id));
+    }
+
     fn cancel(&self) {
         let _ = self.commands.send(CommandMessage::Cancel);
     }
@@ -1043,14 +1096,23 @@ fn format_pi_session_stats(data: &Value) -> String {
     if !data.is_object() {
         return tr!("pi_stats.unavailable");
     }
-    let user = data.get("userMessages").and_then(Value::as_u64).unwrap_or(0);
+    let user = data
+        .get("userMessages")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let assistant = data
         .get("assistantMessages")
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let tools = data.get("toolCalls").and_then(Value::as_u64).unwrap_or(0);
-    let input = data.pointer("/tokens/input").and_then(Value::as_u64).unwrap_or(0);
-    let output = data.pointer("/tokens/output").and_then(Value::as_u64).unwrap_or(0);
+    let input = data
+        .pointer("/tokens/input")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = data
+        .pointer("/tokens/output")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let cache_read = data
         .pointer("/tokens/cacheRead")
         .and_then(Value::as_u64)
@@ -1059,8 +1121,14 @@ fn format_pi_session_stats(data: &Value) -> String {
         .pointer("/tokens/cacheWrite")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let total = data.pointer("/tokens/total").and_then(Value::as_u64).unwrap_or(0);
-    let cost = format!("{:.4}", data.get("cost").and_then(Value::as_f64).unwrap_or(0.0));
+    let total = data
+        .pointer("/tokens/total")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cost = format!(
+        "{:.4}",
+        data.get("cost").and_then(Value::as_f64).unwrap_or(0.0)
+    );
     format!(
         "**{}**\n\n- {}\n- {}\n- {}",
         tr!("pi_stats.title"),
@@ -1451,8 +1519,23 @@ fn clone_ohmypi_session(
     result
 }
 
+// Pi appends finalized messages to each task on message_end and
+// tool_result_end. Track the consumed position rather than copying every
+// sibling's accumulated output at each progress notification.
+struct PiChild {
+    item: BackgroundWorkItem,
+    messages: usize,
+    has_output: bool,
+}
+
 #[derive(Default)]
 struct PiStreamState {
+    // Detached OMP tasks can outlive a turn. Retain only their metadata
+    // and an incremental fingerprint of the current assistant message.
+    omp_live: Arc<Mutex<HashMap<String, BackgroundWorkItem>>>,
+    omp_streamed: HashMap<String, subagent::StreamedText>,
+    omp_subscribed: bool,
+    pi_calls: HashMap<String, HashMap<usize, PiChild>>,
     run_started: bool,
     message_saw_text: bool,
     message_saw_reasoning: bool,
@@ -1461,6 +1544,320 @@ struct PiStreamState {
     active_compaction_id: Option<String>,
     compaction_started_turn: bool,
     tools: HashMap<String, (ActivityKind, String)>,
+}
+
+impl PiStreamState {
+    fn reset_turn(&mut self) {
+        // Native OMP children can outlive the requesting turn.
+        let omp_live = self.omp_live.clone();
+        let omp_streamed = std::mem::take(&mut self.omp_streamed);
+        let omp_subscribed = self.omp_subscribed;
+        *self = Self {
+            omp_live,
+            omp_streamed,
+            omp_subscribed,
+            ..Self::default()
+        };
+    }
+
+    fn omp_child(&mut self, event_type: &str, payload: &Value, events: &impl DriverEventSink) {
+        let progress = &payload["progress"];
+        let Some(id) = field(
+            if event_type == "subagent_progress" {
+                progress
+            } else {
+                payload
+            },
+            "id",
+        ) else {
+            return;
+        };
+        match event_type {
+            "subagent_event" => {
+                if !self.omp_live.lock().contains_key(id) {
+                    return;
+                }
+                let event = &payload["event"];
+                match field(event, "type") {
+                    Some("message_update") => {
+                        let part = &event["assistantMessageEvent"];
+                        if field(part, "type") == Some("text_delta")
+                            && let Some(delta) = part["delta"].as_str()
+                        {
+                            self.omp_streamed
+                                .entry(id.to_owned())
+                                .or_default()
+                                .push(delta);
+                            subagent::append(events, id, delta);
+                        }
+                    }
+                    Some("message_end") if event["message"]["role"] == "assistant" => {
+                        let text =
+                            subagent::public_text(&event["message"]["content"]).collect::<String>();
+                        let streamed = self.omp_streamed.remove(id).unwrap_or_default();
+                        subagent::append(
+                            events,
+                            id,
+                            streamed.missing_suffix(&text).unwrap_or(&text),
+                        );
+                    }
+                    Some("tool_execution_start") => {
+                        if let Some(name) = field(event, "toolName") {
+                            subagent::append(events, id, &format!("\n{name}\n"));
+                        }
+                    }
+                    Some("tool_execution_end") => {
+                        subagent::append_result(events, id, &event["result"]["content"]);
+                    }
+                    _ => {}
+                }
+            }
+            "subagent_lifecycle" => {
+                let status = match field(payload, "status") {
+                    Some("started") => BackgroundWorkStatus::Running,
+                    Some("completed") => BackgroundWorkStatus::Completed,
+                    Some("aborted") => BackgroundWorkStatus::Stopped,
+                    Some("failed") => BackgroundWorkStatus::Failed,
+                    _ => return,
+                };
+                self.omp_streamed.remove(id);
+                let mut live = self.omp_live.lock();
+                let item = if status.is_live() {
+                    let mut item = subagent::new(
+                        id,
+                        field(payload, "description").or(Some(id)),
+                        field(payload, "parentToolCallId"),
+                        status,
+                    );
+                    item.role = field(payload, "agent").map(str::to_owned);
+                    item.background = payload["detached"] == true;
+                    // OMP requires a roster entry with a session file owned by
+                    // this session. Never read the file or forward the path.
+                    item.can_stop = self.omp_subscribed && field(payload, "sessionFile").is_some();
+                    item.control_id = item.can_stop.then(|| id.to_owned());
+                    item.parent_id = id.rsplit_once('.').and_then(|(parent, _)| {
+                        live.contains_key(parent).then(|| parent.to_owned())
+                    });
+                    live.insert(id.to_owned(), item.clone());
+                    item
+                } else {
+                    let Some(mut item) = live.remove(id) else {
+                        return;
+                    };
+                    item.status = status;
+                    item.control_id = None;
+                    item
+                };
+                drop(live);
+                subagent::publish(events, item);
+            }
+            "subagent_progress" => {
+                let mut live = self.omp_live.lock();
+                let Some(item) = live.get_mut(id) else { return };
+                let task = field(payload, "assignment").or_else(|| field(payload, "task"));
+                let description = field(progress, "description");
+                let can_stop = self.omp_subscribed
+                    && (item.can_stop || field(payload, "sessionFile").is_some());
+                if task.is_none_or(|s| item.command.as_deref() == Some(s))
+                    && description.is_none_or(|s| item.title == s)
+                    && can_stop == item.can_stop
+                {
+                    return;
+                }
+                if let Some(task) = task {
+                    item.command = Some(task.to_owned());
+                }
+                if let Some(description) = description {
+                    item.title = description.chars().take(120).collect();
+                }
+                item.can_stop = can_stop;
+                item.control_id = can_stop.then(|| id.to_owned());
+                let update = item.clone();
+                drop(live);
+                subagent::publish(events, update);
+            }
+            _ => {}
+        }
+    }
+
+    // The upstream Pi example extension reports accumulated snapshots, with a
+    // stable position per task even for parallel runs using the same agent.
+    fn tool_children(&mut self, flavor: PiFlavor, frame: &Value, events: &impl DriverEventSink) {
+        let Some(call) = field(frame, "toolCallId") else {
+            return;
+        };
+        let name = field(frame, "toolName");
+        let event = field(frame, "type");
+        let done = event == Some("tool_execution_end");
+        let result = if done {
+            &frame["result"]
+        } else {
+            &frame["partialResult"]
+        };
+        let details = &result["details"];
+        if flavor == PiFlavor::OhMyPi {
+            if self.omp_subscribed || name != Some("task") {
+                return;
+            }
+            // Older servers expose only tool results. An async acknowledgement
+            // is not a completion and has no cancellation handle.
+            for record in details["results"].as_array().into_iter().flatten() {
+                let (Some(id), Some(role)) = (field(record, "id"), field(record, "agent")) else {
+                    continue;
+                };
+                let mut item = subagent::new(id, Some(id), Some(call), exit_status(record, done));
+                item.command = field(record, "task").map(str::to_owned);
+                item.role = Some(role.to_owned());
+                item.output = field(record, "output").map(str::to_owned);
+                item.duration_ms = record["durationMs"].as_u64();
+                subagent::publish(events, item);
+            }
+            return;
+        }
+        if name != Some("subagent") && !self.pi_calls.contains_key(call) {
+            return;
+        }
+        if event == Some("tool_execution_start") {
+            let args = &frame["args"];
+            let records = args["tasks"]
+                .as_array()
+                .or_else(|| args["chain"].as_array())
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(args));
+            for (index, record) in records.iter().enumerate() {
+                if let (Some(agent), Some(task)) = (field(record, "agent"), field(record, "task")) {
+                    let mut item = subagent::new(
+                        &format!("{call}:{index}"),
+                        Some(agent),
+                        Some(call),
+                        BackgroundWorkStatus::Starting,
+                    );
+                    item.role = Some(agent.to_owned());
+                    item.command = Some(task.to_owned());
+                    subagent::publish(events, item.clone());
+                    self.pi_calls.entry(call.to_owned()).or_default().insert(
+                        index,
+                        PiChild {
+                            item,
+                            messages: 0,
+                            has_output: false,
+                        },
+                    );
+                }
+            }
+            return;
+        }
+        if matches!(
+            field(details, "mode"),
+            Some("single" | "parallel" | "chain")
+        ) {
+            for (index, record) in details["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let (Some(role), Some(task)) = (field(record, "agent"), field(record, "task"))
+                else {
+                    continue;
+                };
+                let mut item = subagent::new(
+                    &format!("{call}:{index}"),
+                    Some(role),
+                    Some(call),
+                    exit_status(record, done),
+                );
+                item.command = Some(task.to_owned());
+                item.role = Some(role.to_owned());
+                item.model = field(record, "model").map(str::to_owned);
+                item.detail = field(record, "errorMessage").map(str::to_owned);
+                let calls = self.pi_calls.entry(call.to_owned()).or_default();
+                let previous = calls.get(&index);
+                let messages = record["messages"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let consumed = previous.map_or(0, |p| p.messages);
+                let has_output = previous.is_some_and(|p| p.has_output);
+                if let Some(p) = previous {
+                    item.started_at_ms = p.item.started_at_ms;
+                    if consumed >= messages.len()
+                        && p.item.status == item.status
+                        && p.item.command == item.command
+                        && p.item.role == item.role
+                        && p.item.model == item.model
+                        && p.item.detail == item.detail
+                    {
+                        continue;
+                    }
+                }
+                let mut text = String::new();
+                for message in messages.get(consumed..).unwrap_or_default() {
+                    let role = field(message, "role");
+                    if !matches!(role, Some("assistant" | "toolResult")) {
+                        continue;
+                    }
+                    for block in message["content"].as_array().into_iter().flatten() {
+                        let value = match field(block, "type") {
+                            Some("text") => field(block, "text"),
+                            Some("toolCall") if role == Some("assistant") => field(block, "name"),
+                            _ => None,
+                        };
+                        if let Some(value) = value {
+                            if has_output || !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(value);
+                        }
+                    }
+                }
+                if done {
+                    calls.remove(&index);
+                } else {
+                    calls.insert(
+                        index,
+                        PiChild {
+                            item: item.clone(),
+                            messages: messages.len().max(consumed),
+                            has_output: has_output || !text.is_empty(),
+                        },
+                    );
+                }
+                if has_output {
+                    subagent::append(events, &item.key.provider_id, &text);
+                } else if !text.is_empty() {
+                    item.output = Some(text);
+                }
+                subagent::publish(events, item);
+            }
+        }
+        if done && let Some(remaining) = self.pi_calls.remove(call) {
+            for PiChild { mut item, .. } in remaining.into_values() {
+                item.status = if frame["isError"] == true {
+                    BackgroundWorkStatus::Failed
+                } else {
+                    BackgroundWorkStatus::Stopped
+                };
+                subagent::publish(events, item);
+            }
+        }
+    }
+}
+
+fn exit_status(record: &Value, done: bool) -> BackgroundWorkStatus {
+    if !done {
+        return if record["exitCode"] == -1 {
+            BackgroundWorkStatus::Starting
+        } else {
+            BackgroundWorkStatus::Running
+        };
+    }
+    match field(record, "stopReason") {
+        Some("aborted") => BackgroundWorkStatus::Stopped,
+        Some("error") => BackgroundWorkStatus::Failed,
+        _ if record["exitCode"] == 0 => BackgroundWorkStatus::Completed,
+        _ => BackgroundWorkStatus::Failed,
+    }
 }
 
 fn handle_pi_message(
@@ -1475,6 +1872,20 @@ fn handle_pi_message(
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    if flavor == PiFlavor::OhMyPi {
+        if matches!(
+            event_type,
+            "subagent_event" | "subagent_lifecycle" | "subagent_progress"
+        ) {
+            state.omp_child(event_type, &value["payload"], events);
+            return;
+        }
+        if event_type == "response" && field(&value, "id") == Some("launcher-subagent-subscription")
+        {
+            state.omp_subscribed = value["success"] == true && value["data"]["level"] == "events";
+            return;
+        }
+    }
     if event_type == "response" {
         let Some(id) = value.get("id").and_then(Value::as_str) else {
             return;
@@ -1531,7 +1942,9 @@ fn handle_pi_message(
                 }
                 return;
             }
-            PendingResponse::Prompt | PendingResponse::Compact(_) | PendingResponse::SessionStats(_) => {
+            PendingResponse::Prompt
+            | PendingResponse::Compact(_)
+            | PendingResponse::SessionStats(_) => {
                 let rpc_success = value.get("success").and_then(Value::as_bool) == Some(true);
                 let success = rpc_success && !state.failed;
                 if !state.run_started {
@@ -1539,7 +1952,10 @@ fn handle_pi_message(
                 }
                 match &entry {
                     PendingResponse::Compact(started) if !success => {
-                        let hint = value.get("error").and_then(Value::as_str).unwrap_or("compaction failed");
+                        let hint = value
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("compaction failed");
                         emit_pi_rpc_diagnostic(
                             flavor,
                             "driver.rpc_failed",
@@ -1556,7 +1972,10 @@ fn handle_pi_message(
                                 .unwrap_or_else(|| tr!("pi_stats.unavailable"));
                             let _ = events.send(DriverEvent::TextDelta(body));
                         } else {
-                            let hint = value.get("error").and_then(Value::as_str).unwrap_or("stats failed");
+                            let hint = value
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("stats failed");
                             emit_pi_rpc_diagnostic(
                                 flavor,
                                 "driver.rpc_failed",
@@ -1589,7 +2008,7 @@ fn handle_pi_message(
                     success,
                     summary: error,
                 });
-                *state = PiStreamState::default();
+                state.reset_turn();
                 return;
             }
         }
@@ -1636,7 +2055,7 @@ fn handle_pi_message(
                 }),
             });
         }
-        *state = PiStreamState::default();
+        state.reset_turn();
         return;
     }
 
@@ -1698,13 +2117,16 @@ fn handle_pi_message(
             // If background auto-compaction opened a synthetic turn with no
             // pending RPC waiting to settle it, close the turn here so
             // `run_started` does not stay wedged.
-            let has_pending_turn = pending.lock().values().any(PendingResponse::is_turn_response);
+            let has_pending_turn = pending
+                .lock()
+                .values()
+                .any(PendingResponse::is_turn_response);
             if state.compaction_started_turn && !has_pending_turn {
                 let _ = events.send(DriverEvent::TurnFinished {
                     success: !failed,
                     summary: error,
                 });
-                *state = PiStreamState::default();
+                state.reset_turn();
             }
         }
         "command_output" => {
@@ -1779,6 +2201,7 @@ fn handle_pi_message(
             }
         }
         "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => {
+            state.tool_children(flavor, &value, events);
             let id = value
                 .get("toolCallId")
                 .and_then(Value::as_str)
@@ -1806,11 +2229,25 @@ fn handle_pi_message(
             let arguments = (event_type == "tool_execution_start")
                 .then(|| value.get("args"))
                 .flatten();
-            let output = match event_type {
+            let result = match event_type {
                 "tool_execution_update" => value.get("partialResult"),
                 "tool_execution_end" => value.get("result"),
                 _ => None,
             };
+            // Pi's details may contain the entire child transcript, including
+            // private thinking blocks. Only its public tool content belongs
+            // on the parent activity.
+            let output = result.and_then(|result| {
+                if matches!(
+                    (flavor, tool_name),
+                    (PiFlavor::Pi, Some("subagent")) | (PiFlavor::OhMyPi, Some("task"))
+                ) && result["details"]["results"].is_array()
+                {
+                    result.get("content")
+                } else {
+                    Some(result)
+                }
+            });
             let complete = event_type == "tool_execution_end";
             let failed = value.get("isError").and_then(Value::as_bool) == Some(true);
             let item = activity::tool_activity(
@@ -1973,6 +2410,162 @@ fn tool_title(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omp_child_stream_never_settles_main_and_can_outlive_it() {
+        use crate::model::BackgroundWorkEvent;
+        let (pending, commands, _rx, mut state) = harness();
+        let (events, received) = unbounded();
+        for frame in [
+            json!({"type":"response","id":"launcher-subagent-subscription","success":true,"data":{"level":"events"}}),
+            json!({"type":"agent_start"}),
+            json!({"type":"subagent_lifecycle","payload":{"id":"a","agent":"scout","status":"started","parentToolCallId":"call","sessionFile":"child.jsonl","detached":true}}),
+            json!({"type":"subagent_event","payload":{"id":"a","event":{"type":"agent_end","isTerminal":true}}}),
+            json!({"type":"subagent_event","payload":{"id":"a","event":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"child"}}}}),
+            json!({"type":"subagent_event","payload":{"id":"a","event":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"child"}]}}}}),
+            json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"parent"}}),
+            json!({"type":"agent_end","isTerminal":true}),
+            json!({"type":"subagent_lifecycle","payload":{"id":"a","agent":"scout","status":"aborted","detached":true}}),
+        ] {
+            handle_pi_message(
+                PiFlavor::OhMyPi,
+                frame,
+                &pending,
+                &commands,
+                &events,
+                &mut state,
+            );
+        }
+        let trace: Vec<_> = received.try_iter().collect();
+        assert!(matches!(trace.as_slice(),[
+            DriverEvent::TurnStarted,DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(child)),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta{key,delta}),
+            DriverEvent::TextDelta(parent),DriverEvent::TurnFinished{success:true,..},
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(end))
+        ] if child.background && child.can_stop && child.origin_activity_id.as_deref()==Some("call") && key.provider_id=="a" && delta=="child" && parent=="parent" && !end.can_stop && end.status==BackgroundWorkStatus::Stopped));
+        assert!(state.omp_live.lock().is_empty());
+    }
+
+    #[test]
+    fn repeated_child_progress_only_publishes_changes() {
+        use crate::model::BackgroundWorkEvent;
+        let mut state = PiStreamState::default();
+        let (events, received) = unbounded();
+        let mut frame = json!({
+            "type":"tool_execution_update","toolName":"subagent","toolCallId":"t",
+            "partialResult":{"details":{"mode":"parallel","results":[
+                {"agent":"helper","task":"test","exitCode":0,
+                    "messages":[{"role":"assistant","content":[{"type":"text","text":"ok"}]}]},
+                {"agent":"helper","task":"build","exitCode":-1,"messages":[]}
+            ]}}
+        });
+        state.tool_children(PiFlavor::Pi, &frame, &events);
+        state.tool_children(PiFlavor::Pi, &frame, &events);
+        assert_eq!(received.try_iter().count(), 2);
+        frame["partialResult"]["details"]["results"][1]["exitCode"] = json!(0);
+        state.tool_children(PiFlavor::Pi, &frame, &events);
+        assert!(matches!(
+            received.try_iter().collect::<Vec<_>>().as_slice(),
+            [DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(item))]
+                if item.key.provider_id == "t:1" && item.status == BackgroundWorkStatus::Running
+        ));
+
+        state.omp_subscribed = true;
+        let start = json!({"id":"a","status":"started","agent":"helper"});
+        let progress = json!({
+            "progress":{"id":"a","description":"check"},
+            "task":"formatted prompt","assignment":"test","sessionFile":"child.jsonl"
+        });
+        state.omp_child("subagent_lifecycle", &start, &events);
+        state.omp_child("subagent_progress", &progress, &events);
+        state.omp_child("subagent_progress", &progress, &events);
+        assert!(matches!(
+            received.try_iter().collect::<Vec<_>>().as_slice(),
+            [DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(child)),
+             DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(updated))]
+                if !child.can_stop && updated.can_stop && updated.command.as_deref() == Some("test")
+        ));
+    }
+
+    #[test]
+    fn pi_cumulative_messages_keep_large_public_output_in_order_once() {
+        use crate::model::BackgroundWorkEvent;
+        let (events, received) = unbounded();
+        let mut state = PiStreamState::default();
+        let long = "日志".repeat(50_000);
+        let mut record = json!({"agent":"test","task":"review","exitCode":0,"messages":[
+            {"role":"user","content":[{"type":"text","text":"private request"}]},
+            {"role":"assistant","content":[{"type":"thinking","text":"private reasoning"},
+                {"type":"text","text":"started"},{"type":"toolCall","name":"read"}]},
+        ]});
+        let mut feed = |record: &Value, done| {
+            let details = json!({"mode":"single","results":[record]});
+            let mut frame = json!({"toolName":"subagent","toolCallId":"t"});
+            frame["type"] = if done {
+                json!("tool_execution_end")
+            } else {
+                json!("tool_execution_update")
+            };
+            frame[if done { "result" } else { "partialResult" }] = json!({"details":details});
+            state.tool_children(PiFlavor::Pi, &frame, &events);
+        };
+        feed(&record, false);
+        record["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"toolResult","content":[
+                {"type":"text","text":long},{"type":"image","data":"hidden"}
+            ]}));
+        feed(&record, false);
+        feed(&record, false);
+        record["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"assistant","content":[{"type":"text","text":"done"}]}));
+        feed(&record, true);
+        let mut output = String::new();
+        for event in received.try_iter() {
+            match event {
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(item)) => {
+                    assert!(!item.output_truncated);
+                    if let Some(text) = item.output {
+                        output = text;
+                    }
+                }
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta { delta, .. }) => {
+                    output.push_str(&delta)
+                }
+                _ => panic!("unexpected event"),
+            }
+        }
+        assert_eq!(output, format!("started\nread\n{long}\ndone"));
+    }
+
+    #[test]
+    fn pi_parallel_subagent_snapshots_keep_independent_sibling_results() {
+        use crate::model::BackgroundWorkEvent;
+        let (pending, commands, _rx, mut state) = harness();
+        let (events, received) = unbounded();
+        for frame in [
+            json!({"type":"tool_execution_start","toolName":"subagent","toolCallId":"t","args":{"tasks":[{"agent":"helper","task":"test"},{"agent":"helper","task":"build"}]}}),
+            json!({"type":"tool_execution_end","toolName":"subagent","toolCallId":"t","result":{"details":{"mode":"parallel","results":[{"agent":"helper","task":"test","exitCode":0,"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"hidden"},{"type":"text","text":"ok"}]}]},{"agent":"helper","task":"build","exitCode":1,"errorMessage":"failed"}]}}}),
+        ] {
+            handle_pi_message(
+                PiFlavor::Pi,
+                frame,
+                &pending,
+                &commands,
+                &events,
+                &mut state,
+            );
+        }
+        let trace: Vec<_> = received.try_iter().collect();
+        assert!(matches!(trace.as_slice(),[
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(a)),DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(b)), DriverEvent::RichActivity(_),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(done)),DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(failed)),DriverEvent::RichActivity(parent),
+        ] if a.key!=b.key && a.key==done.key && b.key==failed.key && done.output.as_deref()==Some("ok") && done.status==BackgroundWorkStatus::Completed && failed.status==BackgroundWorkStatus::Failed && parent.output.is_none()));
+    }
+
     use crossbeam_channel::TryRecvError;
 
     #[test]
@@ -2922,8 +3515,7 @@ mod tests {
             PiPromptDispatch::SessionStats
         );
 
-        let overrides =
-            std::collections::HashSet::from(["compact".to_owned(), "stats".to_owned()]);
+        let overrides = std::collections::HashSet::from(["compact".to_owned(), "stats".to_owned()]);
         assert_eq!(
             classify_pi_prompt(PiFlavor::Pi, "/compact keep todos", &overrides),
             PiPromptDispatch::Prompt

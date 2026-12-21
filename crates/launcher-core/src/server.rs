@@ -284,20 +284,28 @@ impl EventSink {
                 })
     }
 
-    pub(crate) fn next_cursor(&self) -> Option<crate::model::RuntimeEventCursor> {
+    pub(crate) fn attachment_cursor(
+        &self,
+        runtime_id: Uuid,
+    ) -> Option<crate::model::RuntimeEventCursor> {
         let state = self.hub.state.lock();
-        (state.active_runtimes.get(&self.session_id) == Some(&self.runtime_id)).then(|| {
+        (state.active_runtimes.get(&self.session_id) == Some(&runtime_id)).then(|| {
             crate::model::RuntimeEventCursor {
-                runtime_id: self.runtime_id,
+                runtime_id,
                 epoch: self.hub.epoch,
                 sequence: state
                     .next_sequences
-                    .get(&(self.session_id, self.runtime_id))
+                    .get(&(self.session_id, runtime_id))
                     .copied()
-                    .unwrap_or_default()
-                    .saturating_add(1),
+                    .unwrap_or_default(),
             }
         })
+    }
+
+    pub(crate) fn next_cursor(&self) -> Option<crate::model::RuntimeEventCursor> {
+        let mut cursor = self.attachment_cursor(self.runtime_id)?;
+        cursor.sequence = cursor.sequence.saturating_add(1);
+        Some(cursor)
     }
 
     pub fn send(&self, event: WireDriverEvent) -> anyhow::Result<()> {
@@ -1263,6 +1271,7 @@ fn handle_connection(
                 "versionedFiles".into(),
                 "pagedResume".into(),
                 "sessionHeads".into(),
+                "subagentHistory".into(),
                 "resyncRequired".into(),
                 "responseChunks".into(),
                 "operationReview".into(),
@@ -1392,7 +1401,9 @@ fn handle_connection(
                             request_id,
                             ResponseOutcome::Error {
                                 error: RpcError {
-                                    message: "Unsupported request. Check the client and daemon versions.".into(),
+                                    message:
+                                        "Unsupported request. Check the client and daemon versions."
+                                            .into(),
                                 },
                             },
                         );
@@ -2052,6 +2063,7 @@ mod tests {
                     runtime_id: self.runtimes.lock().get(&session_id).copied(),
                     supports_steer: true,
                     pending_challenges: None,
+                    subagents: None,
                 }),
                 Command::GetSettings => Ok(ResponsePayload::Settings {
                     settings: DaemonSettings::default(),
@@ -2948,6 +2960,7 @@ mod tests {
                 "versionedFiles",
                 "pagedResume",
                 "sessionHeads",
+                "subagentHistory",
                 "resyncRequired",
                 "responseChunks",
                 "operationReview",

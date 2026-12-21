@@ -28,12 +28,14 @@ use anyhow::{Context as _, anyhow};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use super::activity;
+use super::subagent::field;
+use super::{activity, subagent};
 use crate::driver::{
     DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionOptions,
 };
 use crate::model::{
-    ActivityKind, DriverEvent, PermissionOption, ProviderKind, ProviderResumeCursor, RuntimeMode,
+    ActivityKind, BackgroundWorkItem, BackgroundWorkKey, BackgroundWorkKind, BackgroundWorkStatus,
+    DriverEvent, PermissionOption, ProviderKind, ProviderResumeCursor, RuntimeMode,
     UserInputAnswer, UserInputOption, UserInputQuestion,
 };
 use launcher_protocol::model_catalog::{
@@ -45,6 +47,10 @@ enum CommandMessage {
     Prompt(String),
     Steer(String),
     Cancel,
+    StopChild {
+        key: BackgroundWorkKey,
+        control_id: String,
+    },
     Respond {
         request_id: String,
         option_id: String,
@@ -374,7 +380,11 @@ async fn run_sdk_connection(
     events: DriverEventSender,
 ) -> agent_client_protocol::Result<()> {
     let suppress_session_updates = Arc::new(AtomicBool::new(false));
-    let stream_state = Arc::new(Mutex::new(AcpStreamState::default()));
+    let stream_state = Arc::new(Mutex::new(AcpStreamState {
+        root_id: resume_session_id.clone(),
+        resume_updates: resume_session_id.as_ref().map(|_| Vec::new()),
+        ..Default::default()
+    }));
     let pending_permissions: PendingPermissions = Arc::new(Mutex::new(HashMap::new()));
     let pending_user_inputs: PendingAcpUserInputs = Arc::new(Mutex::new(HashMap::new()));
     let prompt_requests = Arc::new(Mutex::new(PendingPrompts::default()));
@@ -396,28 +406,19 @@ async fn run_sdk_connection(
                 let events = events.clone();
                 let suppress_session_updates = suppress_session_updates.clone();
                 let stream_state = stream_state.clone();
-                async move |notification: SessionNotification, _connection| {
-                    if !suppress_session_updates.load(Ordering::Acquire) {
-                        handle_session_update(
-                            provider,
-                            notification,
-                            &events,
-                            &mut stream_state.lock(),
-                        )?;
-                    }
-                    Ok(())
-                }
-            },
-            agent_client_protocol::on_receive_notification!(),
-        )
-        .on_receive_notification(
-            {
-                let events = events.clone();
                 let prompt_requests = prompt_requests.clone();
                 let grok_title_home = grok_title_home.clone();
                 let title_refresh = title_refresh.clone();
                 async move |notification: UntypedMessage, _connection| {
-                    if notification.method() == "_x.ai/session/prompt_complete" {
+                    if notification.method() == "session/update" {
+                        let (_, params) = notification.into_parts();
+                        stream_state.lock().receive(
+                            provider,
+                            params,
+                            suppress_session_updates.load(Ordering::Acquire),
+                            &events,
+                        )?;
+                    } else if notification.method() == "_x.ai/session/prompt_complete" {
                         if let Some(session_id) = finish_xai_prompt_complete(
                             notification.params(),
                             &prompt_requests,
@@ -440,7 +441,20 @@ async fn run_sdk_connection(
             {
                 let events = events.clone();
                 let pending_permissions = pending_permissions.clone();
-                async move |request: RequestPermissionRequest, responder, _connection| {
+                let stream_state = stream_state.clone();
+                let suppress_session_updates = suppress_session_updates.clone();
+                async move |request: RequestPermissionRequest,
+                            responder: PermissionResponder,
+                            _connection| {
+                    if suppress_session_updates.load(Ordering::Acquire)
+                        || !stream_state
+                            .lock()
+                            .accepts_interaction(&request.session_id.to_string())
+                    {
+                        return responder.respond(RequestPermissionResponse::new(
+                            RequestPermissionOutcome::Cancelled,
+                        ));
+                    }
                     handle_permission_request(
                         request,
                         responder,
@@ -456,6 +470,8 @@ async fn run_sdk_connection(
             {
                 let events = events.clone();
                 let pending = pending_user_inputs.clone();
+                let stream_state = stream_state.clone();
+                let suppress_session_updates = suppress_session_updates.clone();
                 async move |request: UntypedMessage, responder, _connection| {
                     let kind = match request.method() {
                         "cursor/ask_question" => AcpUserInputKind::Cursor,
@@ -476,6 +492,18 @@ async fn run_sdk_connection(
                             unwrap_xai_question_params(request.params()).clone()
                         }
                     };
+                    // Both extensions may omit the session on the root.
+                    // An explicit owner, including an outer xAI wrapper, must
+                    // belong to this live driver.
+                    if suppress_session_updates.load(Ordering::Acquire)
+                        || [request.params(), &params].into_iter().any(|p| {
+                            field(p, "sessionId")
+                                .is_some_and(|id| !stream_state.lock().accepts_interaction(id))
+                        })
+                    {
+                        responder.respond(cancelled_user_input_response(kind))?;
+                        return Ok(Handled::Yes);
+                    }
                     let questions = match kind {
                         AcpUserInputKind::Cursor => cursor_user_input_questions(&params),
                         AcpUserInputKind::Xai => xai_user_input_questions(&params),
@@ -510,8 +538,10 @@ async fn run_sdk_connection(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(agent, async move |connection: ConnectionTo<Agent>| {
+            // Only the live client can consume child traffic. Catalog probes
+            // and history imports must keep their original capabilities.
             let initialize = connection
-                .send_request(crate::acp_session::initialize_request(Some(provider)))
+                .send_request(live_initialize_request(provider))
                 .block_task()
                 .await?;
             let (session_id, modes, config_options) = establish_session(
@@ -520,9 +550,16 @@ async fn run_sdk_connection(
                 resume_session_id.as_deref(),
                 &cwd,
                 &suppress_session_updates,
+                &stream_state,
             )
             .await?;
 
+            stream_state
+                .lock()
+                .attach(provider, session_id.to_string(), &events)?;
+            if provider == ProviderKind::Grok {
+                probe_grok_child_cancel(&connection, stream_state.clone());
+            }
             if let Some(mode_id) = desired_access_mode(provider, modes.as_ref(), mode) {
                 // Mode selection is opportunistic: an agent can advertise a
                 // mode but reject a later transition without invalidating the
@@ -561,6 +598,18 @@ async fn run_sdk_connection(
             while let Ok(command) = commands.recv().await {
                 match command {
                     CommandMessage::Prompt(text) => {
+                        {
+                            let mut state = stream_state.lock();
+                            state.delegations.clear();
+                            state.kimi_headers.clear();
+                            state.fx_calls.clear();
+                            state.grok_spawns.clear();
+                            // Standard children can be reused. Grok IDs instead
+                            // identify individual runs, including detached ones.
+                            state
+                                .children
+                                .retain(|_, c| !c.grok || c.item.status.is_live());
+                        }
                         let text = fork_context
                             .take()
                             .map(|context| {
@@ -619,6 +668,13 @@ async fn run_sdk_connection(
                                     reason: error.to_string(),
                                 });
                             }
+                        }
+                    }
+                    CommandMessage::StopChild { key, control_id } => {
+                        if let Err(error) =
+                            stop_acp_child(&connection, &stream_state, &events, &key, &control_id)
+                        {
+                            subagent::stop_failed(&events, key, control_id, error);
                         }
                     }
                     CommandMessage::Cancel => {
@@ -689,12 +745,30 @@ async fn run_sdk_connection(
         .await
 }
 
+fn live_initialize_request(
+    provider: ProviderKind,
+) -> agent_client_protocol::v1::schema::InitializeRequest {
+    let mut request = crate::acp_session::initialize_request(Some(provider));
+    request.client_capabilities.subagents = Some(Default::default());
+    if provider == ProviderKind::Cursor {
+        // Cursor 2026.11's ACP parser strips the standard capability. Its
+        // legacy sessionCapabilities.subagents requires the _meta opt-in.
+        request
+            .client_capabilities
+            .meta
+            .get_or_insert_with(Default::default)
+            .insert("subagents".into(), json!({}));
+    }
+    request
+}
+
 async fn establish_session(
     connection: &ConnectionTo<Agent>,
     initialize: &InitializeResponse,
     resume_session_id: Option<&str>,
     cwd: &Path,
     suppress_session_updates: &AtomicBool,
+    stream_state: &Mutex<AcpStreamState>,
 ) -> agent_client_protocol::Result<(
     SessionId,
     Option<SessionModeState>,
@@ -718,6 +792,8 @@ async fn establish_session(
             ));
         }
 
+        // A failed resume must not grant control of any reported children.
+        stream_state.lock().resume_updates = None;
         if initialize.agent_capabilities.load_session {
             suppress_session_updates.store(true, Ordering::Release);
             let response = connection
@@ -733,6 +809,7 @@ async fn establish_session(
                 ));
             }
         }
+        *stream_state.lock() = AcpStreamState::default();
     }
 
     let response = connection
@@ -764,7 +841,10 @@ fn desired_access_mode(
                 (desired == "auto")
                     .then(|| {
                         modes.available_modes.iter().find(|candidate| {
-                            candidate.id.to_string().eq_ignore_ascii_case("accept-edits")
+                            candidate
+                                .id
+                                .to_string()
+                                .eq_ignore_ascii_case("accept-edits")
                         })
                     })
                     .flatten()
@@ -1912,13 +1992,657 @@ fn handle_permission_request(
     Ok(())
 }
 
+// Cursor and Grok shipped lifecycle names before ACP v1 standardized
+// subagent_update. Decode just those variants before the closed SDK enum.
+fn handle_acp_notification(
+    provider: ProviderKind,
+    params: Value,
+    events: &impl DriverEventSink,
+    state: &mut AcpStreamState,
+) -> agent_client_protocol::Result<()> {
+    let Some(session) = field(&params, "sessionId") else {
+        return Ok(());
+    };
+    let update = &params["update"];
+    if matches!(
+        (provider, field(update, "sessionUpdate")),
+        (
+            ProviderKind::Cursor,
+            Some("subagent_spawned" | "subagent_state_update")
+        ) | (
+            ProviderKind::Grok,
+            Some("subagent_spawned" | "subagent_progress" | "subagent_finished")
+        )
+    ) {
+        state.route_child(provider, session, update, events);
+    } else if let Ok(notification) = serde_json::from_value::<SessionNotification>(params) {
+        handle_session_update(provider, notification, events, state)?;
+    }
+    Ok(())
+}
+
+struct AcpChild {
+    item: BackgroundWorkItem,
+    cancel: bool,
+    grok: bool,
+}
+
+fn child_status(status: &str) -> Option<BackgroundWorkStatus> {
+    use BackgroundWorkStatus::*;
+    match status {
+        "pending" => Some(Starting),
+        "running" | "requires_action" => Some(Running),
+        "completed" | "success" => Some(Completed),
+        "failed" | "error" => Some(Failed),
+        "cancelled" | "killed" | "stopped" => Some(Stopped),
+        "disconnected" | "unknown" => Some(Lost),
+        _ => None,
+    }
+}
+
+impl AcpStreamState {
+    fn accepts_interaction(&self, session: &str) -> bool {
+        self.resume_updates.is_none()
+            && self.root_id.as_deref().is_some_and(|root| {
+                root == session
+                    || self.children.get(session).is_some_and(|child| {
+                        // Grok IDs are run handles, not ACP session IDs.
+                        !child.grok && child.item.status.is_live()
+                    })
+            })
+    }
+
+    fn receive(
+        &mut self,
+        provider: ProviderKind,
+        mut params: Value,
+        loading_history: bool,
+        events: &impl DriverEventSink,
+    ) -> agent_client_protocol::Result<()> {
+        let kind = field(&params["update"], "sessionUpdate");
+        if loading_history {
+            // A replayed association can be the only announcement of a
+            // parent. Neither historical activity nor grants are current.
+            if kind == Some("subagent_update")
+                && let Some(update) = params.get_mut("update").and_then(Value::as_object_mut)
+            {
+                update.remove("state");
+                update.remove("capabilities");
+                let child_id = update
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                handle_acp_notification(provider, params, &super::detached_events(), self)?;
+                if let Some(child) = child_id.and_then(|id| self.children.get_mut(&id)) {
+                    child.item.status = BackgroundWorkStatus::Lost;
+                }
+            }
+            return Ok(());
+        }
+        if let Some(early) = &mut self.resume_updates
+            && (field(&params, "sessionId") != self.root_id.as_deref()
+                || kind.is_some_and(|k| k.starts_with("subagent_")))
+        {
+            // session/resume has no replay. Live children can precede its
+            // response; keep their order until the parent is confirmed.
+            early.push(params);
+            return Ok(());
+        }
+        handle_acp_notification(provider, params, events, self)
+    }
+
+    fn attach(
+        &mut self,
+        provider: ProviderKind,
+        root: String,
+        events: &impl DriverEventSink,
+    ) -> agent_client_protocol::Result<()> {
+        let pending = self.resume_updates.take();
+        if self.root_id.as_ref() != Some(&root) {
+            self.children.clear();
+            self.root_id = Some(root);
+        } else {
+            for update in pending.into_iter().flatten() {
+                handle_acp_notification(provider, update, events, self)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Only a parent can register a child. Updates carrying a different
+    /// session ID must never turn into text, tools or metadata of the root.
+    fn route_child(
+        &mut self,
+        provider: ProviderKind,
+        session: &str,
+        update: &Value,
+        events: &impl DriverEventSink,
+    ) -> bool {
+        let Some(root) = self.root_id.as_deref() else {
+            return false;
+        };
+        let is_root = session == root;
+        if !is_root && !self.children.contains_key(session) {
+            return true;
+        }
+        let kind = field(update, "sessionUpdate").unwrap_or_default();
+        // Fx sends approval check cards on the parent session and encodes
+        // their owner in the call ID. Permission RPCs remain untouched.
+        if is_root
+            && provider == ProviderKind::Fx
+            && matches!(kind, "tool_call" | "tool_call_update")
+            && let Some((name, _)) = field(update, "toolCallId")
+                .and_then(|id| id.strip_prefix("subagent:"))
+                .and_then(|id| id.split_once(':'))
+            && let Some(id) = self.fx_calls.get(name)
+        {
+            if let Some(title) = field(update, "title") {
+                subagent::append(events, id, &format!("\n{title}\n"));
+            }
+            return true;
+        }
+        let (id, grok) = match (provider, kind) {
+            (_, "subagent_update") => (field(update, "sessionId"), false),
+            (ProviderKind::Cursor, "subagent_spawned" | "subagent_state_update") => {
+                (field(update, "subagentSessionId"), false)
+            }
+            (
+                ProviderKind::Grok,
+                "subagent_spawned" | "subagent_progress" | "subagent_finished",
+            ) => (field(update, "subagent_id"), true),
+            _ if is_root => return false,
+            _ => {
+                match kind {
+                    // A session_message is a replaceable snapshot in the
+                    // enclosing transcript. Keep it as the latest update;
+                    // never synthesize a second entry on the other side.
+                    "session_message" if update.get("content").is_some() => {
+                        let text = update["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|b| b.get("text")?.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if let Some(child) = self.children.get(session) {
+                            let mut item = child.item.clone();
+                            item.detail = Some(text);
+                            subagent::publish(events, item);
+                        }
+                    }
+                    "agent_message_chunk" | "session_message_chunk" => {
+                        if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
+                        {
+                            subagent::append(events, session, text);
+                        }
+                    }
+                    "tool_call" | "tool_call_update" => {
+                        if kind == "tool_call"
+                            && let Some(title) = field(update, "title")
+                        {
+                            subagent::append(events, session, &format!("\n{title}\n"));
+                        }
+                        if matches!(field(update, "status"), Some("completed" | "failed")) {
+                            for block in update["content"].as_array().into_iter().flatten() {
+                                if let Some(text) =
+                                    block.pointer("/content/text").and_then(Value::as_str)
+                                {
+                                    subagent::append(events, session, text);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return true;
+            }
+        };
+        let Some(id) = id.filter(|id| *id != session && *id != root) else {
+            return true;
+        };
+        let child = self.children.entry(id.to_owned()).or_insert_with(|| {
+            let mut item = subagent::new(id, None, None, BackgroundWorkStatus::Starting);
+            item.parent_id = Some(session.to_owned());
+            item.background = true;
+            AcpChild {
+                item,
+                cancel: false,
+                grok,
+            }
+        });
+        let item = &mut child.item;
+        if item.parent_id.as_deref() != Some(session) || child.grok != grok {
+            return true;
+        }
+        if update.get("capabilities").is_some() {
+            child.cancel = update["capabilities"]["cancel"].is_object();
+        }
+        let mut output = None;
+        match kind {
+            "subagent_update" => {
+                if update.get("title").is_some() {
+                    item.title = field(update, "title")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| tr!("background.subagent"));
+                }
+                if update.get("description").is_some() {
+                    item.command = field(update, "description").map(str::to_owned);
+                }
+                if update.get("cwd").is_some() {
+                    item.cwd = field(update, "cwd").map(str::to_owned);
+                }
+                if let Some(state) = update.get("state") {
+                    item.detail = state
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    item.status = match field(state, "state") {
+                        Some("idle") => match field(state, "stopReason") {
+                            Some("error" | "refusal" | "max_tokens" | "max_turn_requests") => {
+                                BackgroundWorkStatus::Failed
+                            }
+                            Some("cancelled") => BackgroundWorkStatus::Stopped,
+                            _ => BackgroundWorkStatus::Completed,
+                        },
+                        Some(other) => child_status(other).unwrap_or(BackgroundWorkStatus::Lost),
+                        None => BackgroundWorkStatus::Lost,
+                    };
+                }
+            }
+            "subagent_spawned" => {
+                let role = field(update, if grok { "subagent_type" } else { "name" });
+                item.role = role.map(str::to_owned);
+                item.command =
+                    field(update, if grok { "description" } else { "task" }).map(str::to_owned);
+                if let Some(label) = role.or(item.command.as_deref()) {
+                    item.title = label.chars().take(120).collect();
+                }
+                if !grok {
+                    let cursor = &update["_meta"]["cursor"];
+                    item.origin_activity_id = field(cursor, "toolCallId").map(str::to_owned);
+                    item.model = field(cursor, "model").map(str::to_owned);
+                }
+                item.status = BackgroundWorkStatus::Running;
+            }
+            "subagent_progress" if item.status.is_live() => {
+                if item.status == BackgroundWorkStatus::Running {
+                    return true;
+                }
+                item.status = BackgroundWorkStatus::Running;
+            }
+            "subagent_state_update" | "subagent_finished" => {
+                if let Some(status) =
+                    field(update, if grok { "status" } else { "state" }).and_then(child_status)
+                {
+                    item.status = status;
+                }
+                if grok {
+                    output = field(update, "output").and_then(grok_child_output);
+                }
+            }
+            _ => return true,
+        }
+        item.can_stop =
+            item.status.is_stoppable() && if grok { self.grok_cancel } else { child.cancel };
+        item.control_id = item.can_stop.then(|| id.to_owned());
+        let mut published = item.clone();
+        published.output = output;
+        subagent::publish(events, published);
+        true
+    }
+
+    // Grok can also identify the task in a spawn tool reply. Correlate
+    // only a native spawn, never an arbitrary tool printing a child ID.
+    fn observe_grok_spawn(&mut self, update: &mut Value, events: &impl DriverEventSink) {
+        let Some(call) = field(update, "toolCallId") else {
+            return;
+        };
+        if field(update, "name") == Some("spawn_subagent") {
+            let args = &update["rawInput"];
+            self.grok_spawns.entry(call.to_owned()).or_insert_with(|| {
+                (
+                    field(args, "description").map(str::to_owned),
+                    field(args, "prompt").map(str::to_owned),
+                )
+            });
+        }
+        if !matches!(field(update, "status"), Some("completed" | "failed")) {
+            return;
+        }
+        let Some((description, prompt)) = self.grok_spawns.remove(call) else {
+            return;
+        };
+        let raw = &update["rawOutput"];
+        let completed = field(raw, "type") == Some("SubagentCompleted");
+        let id = if completed {
+            field(raw, "subagent_id")
+        } else if field(raw, "type") == Some("Text") {
+            field(raw, "text").and_then(|text| {
+                text.lines().find_map(|line| {
+                    let id = line.strip_prefix("subagent_id:")?.trim();
+                    (!id.is_empty() && !id.contains(char::is_whitespace)).then_some(id)
+                })
+            })
+        } else {
+            None
+        };
+        let (Some(id), Some(root)) = (id, self.root_id.as_deref()) else {
+            return;
+        };
+        if id == root || update["status"] != "completed" {
+            return;
+        }
+        let child = self.children.entry(id.to_owned()).or_insert_with(|| {
+            let mut item = subagent::new(
+                id,
+                description.as_deref().or(prompt.as_deref()),
+                Some(call),
+                BackgroundWorkStatus::Running,
+            );
+            item.background = true;
+            item.parent_id = Some(root.to_owned());
+            AcpChild {
+                item,
+                cancel: false,
+                grok: true,
+            }
+        });
+        if !child.grok || child.item.parent_id.as_deref() != Some(root) {
+            return;
+        }
+        let item = &mut child.item;
+        item.origin_activity_id = Some(call.to_owned());
+        if prompt.is_some() {
+            item.command = prompt;
+        }
+        if completed && item.status.is_live() {
+            item.status = BackgroundWorkStatus::Completed;
+        }
+        item.can_stop = self.grok_cancel && item.status.is_stoppable();
+        item.control_id = item.can_stop.then(|| id.to_owned());
+        let mut published = item.clone();
+        if completed {
+            published.output = field(raw, "output").and_then(grok_child_output);
+            // The same machine-readable blocks can appear on the parent
+            // activity, either in content or in the raw output fallback.
+            if let Some(blocks) = update.get_mut("content").and_then(Value::as_array_mut) {
+                for block in blocks {
+                    if let Some(text) = block.pointer_mut("/content/text")
+                        && let Some(value) = text.as_str()
+                    {
+                        *text = Value::String(grok_child_output(value).unwrap_or_default());
+                    }
+                }
+            }
+            update["rawOutput"] = json!(published.output);
+        }
+        subagent::publish(events, published);
+    }
+
+    // Older agents expose the delegation only as an ordinary parent tool.
+    // Keep the tool in the transcript and project exactly its reported scope.
+    fn observe_delegation(
+        &mut self,
+        provider: ProviderKind,
+        update: &Value,
+        events: &impl DriverEventSink,
+    ) {
+        let Some(id) = field(update, "toolCallId") else {
+            return;
+        };
+        let input = &update["rawInput"];
+        let name = field(update, "name");
+        let running = BackgroundWorkStatus::Running;
+        let mut new = Vec::new();
+        if !self.delegations.contains_key(id) {
+            match provider {
+                ProviderKind::Kimi => {
+                    // Kimi emits an initial Agent header followed by an upgrade
+                    // whose human title includes the resolved profile.
+                    let title = field(update, "title").unwrap_or_default();
+                    let announced =
+                        name == Some("Agent") || title == "Agent" || self.kimi_headers.contains(id);
+                    let launch = title.starts_with("Launching ") && title.contains(" agent: ");
+                    if (announced || launch)
+                        && let (Some(description), Some(prompt)) =
+                            (field(input, "description"), field(input, "prompt"))
+                    {
+                        let mut item = subagent::new(id, Some(description), Some(id), running);
+                        item.command = Some(prompt.to_owned());
+                        item.role = field(input, "subagent_type").map(str::to_owned);
+                        new.push(item);
+                    } else if announced {
+                        self.kimi_headers.insert(id.to_owned());
+                    }
+                }
+                ProviderKind::Antigravity if name == Some("invoke_subagent") => {
+                    for (index, spec) in input["Subagents"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                    {
+                        let Some(prompt) = field(spec, "Prompt") else {
+                            continue;
+                        };
+                        let role = field(spec, "Role").or_else(|| field(spec, "TypeName"));
+                        let mut item =
+                            subagent::new(&format!("{id}:{index}"), role, Some(id), running);
+                        item.command = Some(prompt.to_owned());
+                        item.role = role.map(str::to_owned);
+                        item.cwd = field(spec, "Workspace").map(str::to_owned);
+                        new.push(item);
+                    }
+                }
+                ProviderKind::Fx
+                    if name == Some("subagent")
+                        && update.pointer("/_meta/fx/toolCall/mcp").is_none() =>
+                {
+                    let args = input.get("request").unwrap_or(input);
+                    if field(args, "action") == Some("message")
+                        && let (Some(agent), Some(message)) =
+                            (field(args, "agent"), field(args, "message"))
+                    {
+                        let mut item = subagent::new(id, Some(agent), Some(id), running);
+                        item.command = Some(message.to_owned());
+                        item.role = Some(agent.to_owned());
+                        self.fx_calls.insert(agent.to_owned(), id.to_owned());
+                        new.push(item);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !new.is_empty() {
+            for item in &new {
+                subagent::publish(events, item.clone())
+            }
+            self.delegations.insert(id.to_owned(), new);
+        }
+        if let Some(status @ ("completed" | "failed")) = field(update, "status") {
+            self.kimi_headers.remove(id);
+            let Some(mut items) = self.delegations.remove(id) else {
+                return;
+            };
+            // Fx's first completion acknowledges dispatch. A later completion
+            // on that same call carries the report.
+            if provider == ProviderKind::Fx
+                && status == "completed"
+                && field(update, "title").is_some_and(|s| s.starts_with("sent to "))
+            {
+                self.delegations.insert(id.to_owned(), items);
+                return;
+            }
+            let single = items.len() == 1;
+            for mut item in items.drain(..) {
+                item.status = if status == "completed" {
+                    BackgroundWorkStatus::Completed
+                } else {
+                    BackgroundWorkStatus::Failed
+                };
+                if single {
+                    item.output = update["content"].as_array().and_then(|blocks| {
+                        let text = blocks
+                            .iter()
+                            .filter_map(|b| b.pointer("/content/text")?.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        (!text.is_empty()).then_some(text)
+                    });
+                    // Fx already forwarded the delegated tools under this
+                    // call id. The final report extends that same log.
+                    if provider == ProviderKind::Fx
+                        && let Some(report) = item.output.take()
+                    {
+                        subagent::append(events, &item.key.provider_id, &report);
+                    }
+                }
+                subagent::publish(events, item);
+            }
+        }
+    }
+}
+
+// Grok may wrap private metadata or a duplicate machine-readable result
+// around the display text. An unterminated control block stays hidden.
+fn grok_child_output(output: &str) -> Option<String> {
+    let mut clean = String::new();
+    let mut rest = output;
+    while let Some(index) = rest.find("<subagent_") {
+        clean.push_str(&rest[..index]);
+        rest = &rest[index..];
+        let end = if rest.starts_with("<subagent_meta>") {
+            "</subagent_meta>"
+        } else if rest.starts_with("<subagent_result>") {
+            "</subagent_result>"
+        } else {
+            clean.push('<');
+            rest = &rest[1..];
+            continue;
+        };
+        rest = rest.split_once(end).map_or("", |(_, tail)| tail);
+    }
+    clean.push_str(rest);
+    (!clean.trim().is_empty()).then(|| clean.trim().to_owned())
+}
+
+const GROK_CANCEL: &str = "_x.ai/subagent/cancel";
+
+// No server capability describes this extension. A missing-argument error
+// identifies servers that accept it without targeting an actual session.
+fn probe_grok_child_cancel(connection: &ConnectionTo<Agent>, state: Arc<Mutex<AcpStreamState>>) {
+    if let Ok(probe) = UntypedMessage::new(GROK_CANCEL, json!({})) {
+        let _ = connection
+            .send_request(probe)
+            .on_receiving_result(async move |reply| {
+                if let Err(error) = reply {
+                    state.lock().grok_cancel = error.code
+                        == agent_client_protocol::ErrorCode::INVALID_PARAMS
+                        && error
+                            .data
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.contains("missing field `subagentId`"));
+                }
+                Ok(())
+            });
+    }
+}
+
+fn stop_acp_child(
+    connection: &ConnectionTo<Agent>,
+    state: &Arc<Mutex<AcpStreamState>>,
+    events: &DriverEventSender,
+    key: &BackgroundWorkKey,
+    id: &str,
+) -> Result<(), String> {
+    let root = {
+        let guard = state.lock();
+        let Some(child) = guard.children.get(id).filter(|c| {
+            key.kind == BackgroundWorkKind::Subagent
+                && c.item.key == *key
+                && c.item.can_stop
+                && c.item.status.is_stoppable()
+                && c.item.control_id.as_deref() == Some(id)
+                && guard.root_id.as_deref() != Some(id)
+        }) else {
+            return Err(tr!("background.stop_not_running"));
+        };
+        if !child.grok {
+            return connection
+                .send_notification(CancelNotification::new(SessionId::new(id.to_owned())))
+                .map_err(|error| error.to_string());
+        }
+        guard
+            .root_id
+            .clone()
+            .ok_or_else(|| tr!("background.stop_not_running"))?
+    };
+    let request = UntypedMessage::new(GROK_CANCEL, json!({"sessionId":root,"subagentId":id}))
+        .map_err(|error| error.to_string())?;
+    let state = state.clone();
+    let events = events.clone();
+    let key = key.clone();
+    let control_id = id.to_owned();
+    connection
+        .send_request(request)
+        .on_receiving_result(async move |reply| {
+            let mut state = state.lock();
+            let Some(child) = state
+                .children
+                .get_mut(&key.provider_id)
+                .filter(|child| child.item.status.is_live())
+            else {
+                return Ok(());
+            };
+            match reply {
+                Ok(response)
+                    if field(&response, "subagentId") == Some(key.provider_id.as_str()) =>
+                {
+                    let outcome = &response["outcome"];
+                    let status = match field(outcome, "kind") {
+                        Some("already_finished") => field(outcome, "status").and_then(child_status),
+                        Some("not_found") => Some(BackgroundWorkStatus::Lost),
+                        Some("cancelled") => Some(BackgroundWorkStatus::Stopped),
+                        _ if response["cancelled"] == true => Some(BackgroundWorkStatus::Stopped),
+                        _ => None,
+                    };
+                    if let Some(status) = status {
+                        child.item.status = status;
+                        subagent::publish(&events, child.item.clone());
+                    } else {
+                        subagent::stop_failed(
+                            &events,
+                            key,
+                            control_id,
+                            tr!("background.stop_not_running"),
+                        );
+                    }
+                }
+                Err(error) => subagent::stop_failed(&events, key, control_id, error.to_string()),
+                _ => subagent::stop_failed(
+                    &events,
+                    key,
+                    control_id,
+                    tr!("background.stop_not_running"),
+                ),
+            }
+            Ok(())
+        })
+        .map_err(|error| error.to_string())
+}
+
 fn handle_session_update(
     provider: ProviderKind,
     notification: SessionNotification,
     events: &impl DriverEventSink,
     state: &mut AcpStreamState,
 ) -> agent_client_protocol::Result<()> {
-    let update = serde_json::to_value(notification.update)?;
+    let mut update = serde_json::to_value(notification.update)?;
+    let session_id = notification.session_id.to_string();
+    if state.route_child(provider, &session_id, &update, events) {
+        return Ok(());
+    }
     let kind = update.get("sessionUpdate").and_then(Value::as_str);
     if provider == ProviderKind::Fx
         && !state.produced_content
@@ -1961,7 +2685,13 @@ fn handle_session_update(
                 let _ = events.send(DriverEvent::ReasoningDelta(text.to_owned()));
             }
         }
-        Some("tool_call" | "tool_call_update") => tool_activity(&update, events, state),
+        Some("tool_call" | "tool_call_update") => {
+            if provider == ProviderKind::Grok {
+                state.observe_grok_spawn(&mut update, events);
+            }
+            state.observe_delegation(provider, &update, events);
+            tool_activity(&update, events, state);
+        }
         Some("plan") => {
             let _ = events.send(DriverEvent::Activity {
                 id: Some("acp-plan".into()),
@@ -2033,6 +2763,14 @@ fn fx_context_notice(text: &str) -> bool {
 
 #[derive(Default)]
 struct AcpStreamState {
+    root_id: Option<String>,
+    resume_updates: Option<Vec<Value>>,
+    children: HashMap<String, AcpChild>,
+    grok_cancel: bool,
+    grok_spawns: HashMap<String, (Option<String>, Option<String>)>,
+    delegations: HashMap<String, Vec<BackgroundWorkItem>>,
+    kimi_headers: std::collections::HashSet<String>,
+    fx_calls: HashMap<String, String>,
     tools: HashMap<String, (ActivityKind, String)>,
     /// Whether the running turn has produced anything visible. A turn that
     /// ends having produced nothing is the shape a swallowed provider error
@@ -2169,6 +2907,12 @@ impl DriverControl for AcpDriver {
         let _ = self.commands.try_send(CommandMessage::Cancel);
     }
 
+    fn stop_background_work(&self, key: BackgroundWorkKey, control_id: String) {
+        let _ = self
+            .commands
+            .try_send(CommandMessage::StopChild { key, control_id });
+    }
+
     fn cancel_computer_use(&self) {
         if let Some(computer_use) = self.computer_use.as_ref() {
             computer_use.stop();
@@ -2209,6 +2953,378 @@ impl Drop for AcpDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_advertises_both_child_dialects_without_losing_the_model_picker() {
+        let request = serde_json::to_value(live_initialize_request(ProviderKind::Cursor)).unwrap();
+        let caps = &request["clientCapabilities"];
+        assert!(caps["subagents"].is_object());
+        assert!(caps["_meta"]["subagents"].is_object());
+        assert_eq!(caps["_meta"]["parameterizedModelPicker"], true);
+        let other = serde_json::to_value(live_initialize_request(ProviderKind::Kimi)).unwrap();
+        assert!(other["clientCapabilities"]["subagents"].is_object());
+        assert!(
+            other
+                .pointer("/clientCapabilities/_meta/subagents")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn fx_agent_report_updates_the_delegation_after_the_dispatch_ack() {
+        use crate::model::BackgroundWorkEvent;
+        let (events, received) = crossbeam_channel::unbounded();
+        let mut state = AcpStreamState {
+            root_id: Some("root".into()),
+            ..Default::default()
+        };
+        for update in [
+            json!({"sessionUpdate":"tool_call","toolCallId":"t","name":"subagent","title":"reviewer · Test","rawInput":{"request":{"agent":"reviewer","action":"message","message":"Test"}}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"t","title":"sent to reviewer · Test","status":"completed"}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"subagent:reviewer:bash","title":"reviewer: run tests"}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed","content":[{"type":"content","content":{"type":"text","text":"report"}}]}),
+        ] {
+            handle_acp_notification(
+                ProviderKind::Fx,
+                json!({"sessionId":"root","update":update}),
+                &events,
+                &mut state,
+            )
+            .unwrap();
+        }
+        let trace: Vec<_> = received.try_iter().collect();
+        assert!(matches!(trace.as_slice(),[
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(child)),
+            DriverEvent::RichActivity(_),DriverEvent::RichActivity(_),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta{key,..}),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta{delta:report,..}),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(end)),DriverEvent::RichActivity(_),
+        ] if child.key==*key && child.key==end.key && child.command.as_deref()==Some("Test") && report=="report" && end.output.is_none() && !child.can_stop));
+    }
+
+    #[test]
+    fn antigravity_delegation_groups_children_without_duplicating_the_batch_result() {
+        use crate::model::BackgroundWorkEvent;
+        let (events, received) = crossbeam_channel::unbounded();
+        let mut state = AcpStreamState {
+            root_id: Some("root".into()),
+            ..Default::default()
+        };
+        for update in [
+            json!({"sessionUpdate":"tool_call","toolCallId":"t","name":"invoke_subagent","title":"Spawn","rawInput":{"Subagents":[{"Prompt":"test","TypeName":"test"},{"Role":"review","Prompt":"review"}]}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed","content":[{"type":"content","content":{"type":"text","text":"batch ack"}}]}),
+        ] {
+            handle_acp_notification(
+                ProviderKind::Antigravity,
+                json!({"sessionId":"root","update":update}),
+                &events,
+                &mut state,
+            )
+            .unwrap();
+        }
+        let trace: Vec<_> = received.try_iter().collect();
+        assert!(matches!(trace.as_slice(),[
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(a)),DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(b)), DriverEvent::RichActivity(_),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(first)),DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(second)),DriverEvent::RichActivity(_),
+        ] if a.key!=b.key && a.key==first.key && b.key==second.key && first.output.is_none() && second.output.is_none()));
+    }
+
+    #[test]
+    fn acp_subagents_are_scoped_and_cancellation_requires_explicit_child_capability() {
+        use crate::model::BackgroundWorkEvent;
+        for provider in [
+            ProviderKind::Cursor,
+            ProviderKind::Antigravity,
+            ProviderKind::Kimi,
+            ProviderKind::Fx,
+            ProviderKind::Grok,
+        ] {
+            let (events, received) = crossbeam_channel::unbounded();
+            let mut state = AcpStreamState {
+                root_id: Some("main".into()),
+                ..Default::default()
+            };
+            for (session, update) in [
+                (
+                    "main",
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"A"}}),
+                ),
+                (
+                    "main",
+                    json!({"sessionUpdate":"subagent_update","sessionId":"c","title":"Worker","state":{"state":"running"},"capabilities":{"cancel":{}}}),
+                ),
+                (
+                    "c",
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"private child"}}),
+                ),
+                (
+                    "c",
+                    json!({"sessionUpdate":"tool_call","toolCallId":"call","title":"Read file","kind":"read"}),
+                ),
+                (
+                    "c",
+                    json!({"sessionUpdate":"subagent_update","sessionId":"nested","title":"Nested","state":{"state":"running"}}),
+                ),
+                (
+                    "c",
+                    json!({"sessionUpdate":"subagent_update","sessionId":"main","capabilities":{"cancel":{}}}),
+                ),
+                (
+                    "other",
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"unrelated"}}),
+                ),
+                (
+                    "main",
+                    json!({"sessionUpdate":"subagent_update","sessionId":"c","capabilities":null}),
+                ),
+                (
+                    "main",
+                    json!({"sessionUpdate":"subagent_update","sessionId":"c","state":{"state":"idle","stopReason":"cancelled"}}),
+                ),
+                (
+                    "main",
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"B"}}),
+                ),
+            ] {
+                handle_acp_notification(
+                    provider,
+                    json!({"sessionId":session,"update":update}),
+                    &events,
+                    &mut state,
+                )
+                .unwrap();
+            }
+            let trace: Vec<_> = received.try_iter().collect();
+            assert!(
+                matches!(trace.as_slice(),[
+                DriverEvent::TextDelta(a),
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(child)),
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta{key,delta}),
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta{delta:tool,..}),
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(nested)),
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(revoked)),
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(stopped)),
+                DriverEvent::TextDelta(b),
+            ] if a=="A" && b=="B" && child.can_stop && child.control_id.as_deref()==Some("c")
+               && key.provider_id=="c" && delta=="private child" && tool.contains("Read file")
+               && nested.parent_id.as_deref()==Some("c") && !nested.can_stop
+               && revoked.title=="Worker" && !revoked.can_stop && stopped.status==BackgroundWorkStatus::Stopped),
+                "{trace:?}"
+            );
+            assert!(!state.children.contains_key("main"));
+        }
+    }
+
+    #[test]
+    fn acp_legacy_cursor_and_grok_updates_route_by_their_native_ids() {
+        use crate::model::BackgroundWorkEvent;
+        for (provider, start, finish) in [
+            (
+                ProviderKind::Cursor,
+                json!({"sessionUpdate":"subagent_spawned","subagentSessionId":"c","name":"explorer","task":"inspect","capabilities":{},"_meta":{"cursor":{"toolCallId":"task"}}}),
+                json!({"sessionUpdate":"subagent_state_update","subagentSessionId":"c","state":"completed"}),
+            ),
+            (
+                ProviderKind::Grok,
+                json!({"sessionUpdate":"subagent_spawned","subagent_id":"c","description":"inspect","subagent_type":"explorer"}),
+                json!({"sessionUpdate":"subagent_finished","subagent_id":"c","status":"success","output":"done<subagent_meta>secret</subagent_meta>"}),
+            ),
+        ] {
+            let (events, received) = crossbeam_channel::unbounded();
+            let mut state = AcpStreamState {
+                root_id: Some("main".into()),
+                grok_cancel: true,
+                ..Default::default()
+            };
+            for update in [start, finish] {
+                handle_acp_notification(
+                    provider,
+                    json!({"sessionId":"main","update":update}),
+                    &events,
+                    &mut state,
+                )
+                .unwrap();
+            }
+            let trace: Vec<_> = received.try_iter().collect();
+            assert!(matches!(trace.as_slice(),[
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(child)),
+                DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(end)),
+            ] if child.key.provider_id=="c" && child.role.as_deref()==Some("explorer") && child.can_stop==(provider==ProviderKind::Grok) && !end.can_stop && end.status==BackgroundWorkStatus::Completed
+            && if provider==ProviderKind::Grok {end.output.as_deref()==Some("done")} else {end.origin_activity_id.as_deref()==Some("task")}));
+        }
+    }
+
+    #[test]
+    fn acp_load_recovers_only_ownership_and_resume_waits_for_success() {
+        use crate::model::BackgroundWorkEvent;
+        let provider = ProviderKind::Cursor;
+        let (events, received) = crossbeam_channel::unbounded();
+        let mut state = AcpStreamState {
+            root_id: Some("root".into()),
+            resume_updates: Some(Vec::new()),
+            ..Default::default()
+        };
+        let registration = json!({"sessionId":"root","update":{
+            "sessionUpdate":"subagent_update","sessionId":"c","title":"worker",
+            "state":{"state":"running"},"capabilities":{"cancel":{}}
+        }});
+        let text = json!({"sessionId":"c","update":{
+            "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"child"}
+        }});
+        state
+            .receive(provider, registration.clone(), false, &events)
+            .unwrap();
+        state
+            .receive(provider, text.clone(), false, &events)
+            .unwrap();
+        assert!(received.is_empty());
+        assert!(!state.accepts_interaction("root"));
+        assert!(!state.accepts_interaction("c"));
+        state.attach(provider, "root".into(), &events).unwrap();
+        assert!(state.accepts_interaction("root"));
+        assert!(state.accepts_interaction("c"));
+        assert!(!state.accepts_interaction("foreign"));
+        assert!(
+            matches!(received.try_iter().collect::<Vec<_>>().as_slice(), [
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(child)),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::OutputDelta{delta,..})
+        ] if child.can_stop && delta=="child")
+        );
+
+        let mut state = AcpStreamState {
+            root_id: Some("root".into()),
+            ..Default::default()
+        };
+        state
+            .receive(provider, registration, true, &events)
+            .unwrap();
+        state.receive(provider, text, true, &events).unwrap();
+        state.attach(provider, "root".into(), &events).unwrap();
+        assert!(received.is_empty());
+        assert!(!state.accepts_interaction("c"));
+        state
+            .receive(
+                provider,
+                json!({"sessionId":"root","update":{
+                    "sessionUpdate":"subagent_update","sessionId":"c","state":{"state":"running"}
+                }}),
+                false,
+                &events,
+            )
+            .unwrap();
+        assert!(matches!(received.try_recv().unwrap(),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(child))
+                if !child.can_stop && child.title=="worker"
+        ));
+        assert!(state.accepts_interaction("c"));
+    }
+
+    #[test]
+    fn grok_spawn_results_are_scoped_and_hide_private_markers() {
+        use crate::model::BackgroundWorkEvent;
+        let (events, received) = crossbeam_channel::unbounded();
+        let mut state = AcpStreamState {
+            root_id: Some("main".into()),
+            grok_cancel: true,
+            ..Default::default()
+        };
+        for update in [
+            json!({"sessionUpdate":"tool_call","toolCallId":"t","name":"spawn_subagent","title":"Delegate","rawInput":{"prompt":"review"}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed","rawOutput":{"type":"SubagentCompleted","subagent_id":"c","output":"report<subagent_meta>secret</subagent_meta>"},"content":[{"type":"content","content":{"type":"text","text":"report<subagent_result>secret</subagent_result>"}}]}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"o","name":"shell","title":"ordinary","status":"completed","rawOutput":{"type":"Text","text":"subagent_id: fake"}}),
+        ] {
+            handle_acp_notification(
+                ProviderKind::Grok,
+                json!({"sessionId":"main","update":update}),
+                &events,
+                &mut state,
+            )
+            .unwrap();
+        }
+        let trace = received.try_iter().collect::<Vec<_>>();
+        assert!(matches!(trace.as_slice(), [
+            DriverEvent::RichActivity(_),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(item)),
+            DriverEvent::RichActivity(parent), DriverEvent::RichActivity(_),
+        ] if item.key.provider_id == "c" && item.status == BackgroundWorkStatus::Completed
+            && item.command.as_deref()==Some("review") && item.output.as_deref()==Some("report")
+            && !item.can_stop && !parent.output.as_deref().unwrap_or_default().contains("secret")
+        ));
+        assert!(!state.children.contains_key("fake"));
+    }
+
+    #[test]
+    fn acp_session_message_replaces_only_the_child_latest_update() {
+        use crate::model::BackgroundWorkEvent;
+        let (events, received) = crossbeam_channel::unbounded();
+        let mut state = AcpStreamState {
+            root_id: Some("root".into()),
+            ..Default::default()
+        };
+        for (session, update) in [
+            (
+                "root",
+                json!({"sessionUpdate":"subagent_update","sessionId":"c","state":{"state":"running"}}),
+            ),
+            (
+                "c",
+                json!({"sessionUpdate":"session_message","messageId":"m","senderSessionId":"root","content":[{"type":"text","text":"first"}]}),
+            ),
+            (
+                "c",
+                json!({"sessionUpdate":"session_message","messageId":"m","content":[{"type":"text","text":"revised"}]}),
+            ),
+            (
+                "c",
+                json!({"sessionUpdate":"session_message","messageId":"m","recipientSessionId":"c"}),
+            ),
+        ] {
+            handle_acp_notification(
+                ProviderKind::Cursor,
+                json!({"sessionId":session,"update":update}),
+                &events,
+                &mut state,
+            )
+            .unwrap();
+        }
+        assert!(
+            matches!(received.try_iter().collect::<Vec<_>>().as_slice(), [
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(_)),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(first)),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(next)),
+        ] if first.detail.as_deref()==Some("first") && next.detail.as_deref()==Some("revised") && next.key==first.key)
+        );
+    }
+
+    #[test]
+    fn kimi_agent_task_is_correlated_by_tool_id_after_its_title_changes() {
+        use crate::model::BackgroundWorkEvent;
+        let (events, received) = crossbeam_channel::unbounded();
+        let mut state = AcpStreamState {
+            root_id: Some("root".into()),
+            ..Default::default()
+        };
+        for update in [
+            json!({"sessionUpdate":"tool_call","toolCallId":"t","title":"Agent","rawInput":{"description":"review","prompt":"review my changes"}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"t","title":"done","status":"completed","content":[{"type":"content","content":{"type":"text","text":"done"}}]}),
+        ] {
+            handle_acp_notification(
+                ProviderKind::Kimi,
+                json!({"sessionId":"root","update":update}),
+                &events,
+                &mut state,
+            )
+            .unwrap();
+        }
+        let trace: Vec<_> = received.try_iter().collect();
+        assert!(matches!(trace.as_slice(),[
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(child)),
+            DriverEvent::RichActivity(_),
+            DriverEvent::BackgroundWork(BackgroundWorkEvent::Upsert(end)),
+            DriverEvent::RichActivity(_),
+        ] if child.command.as_deref()==Some("review my changes") && end.output.as_deref()==Some("done") && !child.can_stop));
+    }
+
     use agent_client_protocol::v1::schema::{
         SessionConfigSelectOption, SessionMode, SessionModeState, ToolCallUpdate,
         ToolCallUpdateFields,
@@ -2438,11 +3554,7 @@ mod tests {
             "model",
             SessionConfigOptionCategory::Model,
             "gemini-4-neon",
-            &[
-                "gemini-4-neon",
-                "claude-opus-5-5",
-                "gpt-oss-120b-medium",
-            ],
+            &["gemini-4-neon", "claude-opus-5-5", "gpt-oss-120b-medium"],
         );
         assert_eq!(
             antigravity_model_and_effort(&option, "gemini-4-neon"),
@@ -2456,7 +3568,10 @@ mod tests {
             antigravity_model_and_effort(&option, "gpt-oss-120b-medium"),
             Some(("gpt-oss-120b-medium", None))
         );
-        assert_eq!(reasoning_effort_config_id(ProviderKind::Antigravity), "thought_level");
+        assert_eq!(
+            reasoning_effort_config_id(ProviderKind::Antigravity),
+            "thought_level"
+        );
     }
 
     #[test]
@@ -3145,8 +4260,7 @@ mod tests {
                 .expect("Antigravity should emit Connected")
             {
                 DriverEvent::Connected {
-                    provider_cursor:
-                        Some(ProviderResumeCursor::Antigravity { session_id, .. }),
+                    provider_cursor: Some(ProviderResumeCursor::Antigravity { session_id, .. }),
                 } => break session_id,
                 DriverEvent::Error(error) => panic!("Antigravity reported error: {error}"),
                 _ => {}
@@ -3201,10 +4315,14 @@ mod tests {
         drop(driver);
         let _ = std::fs::remove_dir_all(&temp_dir);
         let mut clean = crate::command_env::command(&binary);
-        let _ = crate::command_env::output(clean.args(["conversations", "clean", "-y", &session_id]));
+        let _ =
+            crate::command_env::output(clean.args(["conversations", "clean", "-y", &session_id]));
 
         assert_eq!(finished, Some(true), "turn should succeed");
-        assert!(saw_permission, "Ask mode should prompt for command permission");
+        assert!(
+            saw_permission,
+            "Ask mode should prompt for command permission"
+        );
         assert!(saw_activity, "tool execution should emit RichActivity");
         assert!(saw_title, "Antigravity should push AutoTitleUpdated");
         assert!(saw_usage, "Antigravity should push UsageUpdated");
