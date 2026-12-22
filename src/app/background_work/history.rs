@@ -1,4 +1,4 @@
-//! On-demand, read-only pages. Live controls and their bounded output tail
+//! Current and past runs share one paged, read-only log. Live controls and output
 //! stay in the registry. Each open history tab holds only one list page and
 //! one output page, and closing the tab drops both.
 use super::*;
@@ -9,8 +9,8 @@ const ROW_HEIGHT: f32 = 54.0;
 
 #[derive(Default)]
 struct Pages {
-    // Server cursors are opaque. In particular UTF-8 output pages need not
-    // have the same byte length; keep the exact offsets when going back.
+    // List pages use an exclusive record ID, output pages use UTF-8 byte
+    // offsets. Always keep the exact server cursors for navigation.
     starts: Vec<u64>,
     next: Option<u64>,
 }
@@ -36,6 +36,7 @@ impl Pages {
     }
 }
 
+#[derive(Clone)]
 struct Entry {
     record: SubagentRecord,
     date: String,
@@ -94,6 +95,9 @@ struct Detail {
     output: Option<SharedString>,
     viewport: BackgroundOutputViewport,
     selection: TranscriptSelection,
+    // While inspecting a live run we only update that row. Catch up with
+    // other runs when the user returns to the list.
+    refresh_on_back: bool,
 }
 
 pub(super) struct History {
@@ -104,6 +108,9 @@ pub(super) struct History {
     pages: Pages,
     detail: Option<Detail>,
     pending: Option<Uuid>,
+    // A background list update must not block navigation or steal focus.
+    refreshing: Option<Uuid>,
+    pub(super) list_dirty: bool,
     error: Option<String>,
 }
 
@@ -117,6 +124,8 @@ impl Default for History {
             pages: Pages::default(),
             detail: None,
             pending: None,
+            refreshing: None,
+            list_dirty: false,
             error: None,
         }
     }
@@ -125,6 +134,9 @@ impl Default for History {
 impl History {
     fn request(&mut self, session_id: Uuid) -> (Uuid, Command) {
         let request_id = Uuid::new_v4();
+        if self.refreshing.take().is_some() {
+            self.list_dirty = true;
+        }
         self.pending = Some(request_id);
         self.error = None;
         let command = if let Some(detail) = &self.detail {
@@ -134,6 +146,7 @@ impl History {
                 offset: detail.pages.current().unwrap_or_default(),
             }
         } else {
+            self.list_dirty = false;
             Command::ListSubagents {
                 session_id,
                 before: self.pages.current(),
@@ -142,17 +155,76 @@ impl History {
         (request_id, command)
     }
 
+    fn refresh_list(&mut self, session_id: Uuid) -> Option<(Uuid, Command)> {
+        if !self.list_dirty
+            || self.pending.is_some()
+            || self.refreshing.is_some()
+            || self.error.is_some()
+        {
+            return None;
+        }
+        let before = if let Some(detail) = &mut self.detail {
+            let record = &self.entries[self.cursor].record;
+            if !record.item.status.is_live() {
+                return None;
+            }
+            detail.refresh_on_back = true;
+            // ListSubagents returns id < before in descending order. Pin this
+            // read to the open run even if it has moved off the first page.
+            record.id.checked_add(1)
+        } else {
+            self.pages.current()
+        };
+        let request_id = Uuid::new_v4();
+        self.list_dirty = false;
+        self.refreshing = Some(request_id);
+        Some((request_id, Command::ListSubagents { session_id, before }))
+    }
+
     fn apply(&mut self, request_id: Uuid, result: Result<Page, String>) -> bool {
-        if self.pending != Some(request_id) {
+        let refresh = self.refreshing == Some(request_id);
+        if refresh {
+            self.refreshing = None;
+            // A failed background read must not hide the last good page or
+            // prevent a retry on the next lifecycle change.
+            let Ok(Page::List(_, _)) = &result else {
+                return true;
+            };
+        } else if self.pending == Some(request_id) {
+            self.pending = None;
+        } else {
             return false;
         }
-        self.pending = None;
         match (result, self.detail.as_mut()) {
+            (Ok(Page::List(entries, _)), Some(_)) if refresh => {
+                let id = self.entries[self.cursor].record.id;
+                if let Some(entry) = entries.into_iter().find(|entry| entry.record.id == id) {
+                    Rc::make_mut(&mut self.entries)[self.cursor] = entry;
+                }
+            }
             (Ok(Page::List(entries, next)), None) => {
                 self.pages.next = next;
-                self.cursor = 0;
+                // Provider ids can be reused. Anchor the cursor and the top
+                // visible row to persistent record ids as new runs arrive.
+                let position = |index: usize| {
+                    let id = self.entries.get(index)?.record.id;
+                    entries.iter().position(|entry| entry.record.id == id)
+                };
+                let mut top = self.list.logical_scroll_top();
+                self.cursor = if refresh {
+                    position(self.cursor).unwrap_or(0)
+                } else {
+                    0
+                };
                 self.list
                     .reset_with_uniform_height(entries.len(), px(ROW_HEIGHT));
+                if refresh
+                    && top.item_ix > 0
+                    && let Some(index) = position(top.item_ix)
+                {
+                    top.item_ix = index;
+                    self.list.scroll_to(top);
+                }
                 self.entries = Rc::new(entries);
             }
             (Ok(Page::Output(text, next)), Some(detail)) => {
@@ -169,8 +241,12 @@ impl History {
 
     fn back(&mut self) {
         self.pending = None;
+        self.refreshing = None;
         self.error = None;
-        self.detail = None;
+        self.list_dirty |= self
+            .detail
+            .take()
+            .is_some_and(|detail| detail.refresh_on_back);
     }
 }
 
@@ -225,6 +301,18 @@ impl Launcher {
             return;
         };
         let (request_id, command) = history.request(id);
+        self.fetch_history_page(id, request_id, command, cx);
+        window.focus(&self.transcript_control_focus(CONTENT, cx), cx);
+        cx.notify();
+    }
+
+    fn fetch_history_page(
+        &self,
+        id: Uuid,
+        request_id: Uuid,
+        command: Command,
+        cx: &mut Context<Self>,
+    ) {
         let daemon = self.daemon.clone();
         cx.spawn(async move |this, cx| {
             let page = cx
@@ -243,8 +331,6 @@ impl Launcher {
             });
         })
         .detach();
-        window.focus(&self.transcript_control_focus(CONTENT, cx), cx);
-        cx.notify();
     }
 
     fn inspect_history_entry(
@@ -369,7 +455,7 @@ impl Launcher {
     }
 
     pub(in crate::app) fn render_subagent_history(
-        &self,
+        &mut self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -377,6 +463,13 @@ impl Launcher {
         let Some(id) = self.state.selected_session else {
             return div().into_any_element();
         };
+        if self.right_panel_visible
+            && self.active_page.is_none()
+            && let Some((request_id, command)) =
+                self.history_mut(id).and_then(|h| h.refresh_list(id))
+        {
+            self.fetch_history_page(id, request_id, command, cx);
+        }
         let Some(history) = self
             .background_work
             .get(&id)
@@ -387,49 +480,61 @@ impl Launcher {
         let focus = self.transcript_control_focus(CONTENT, cx);
         let detail = history.detail.as_ref();
         let pages = detail.map_or(&history.pages, |detail| &detail.pages);
-        let mut toolbar = div()
-            .w_full()
-            .h(sp(40.0))
-            .px(px(8.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .border_b_1()
-            .border_color(theme.border);
-        if detail.is_some() {
-            toolbar = toolbar.child(
-                icon_button("history-back", "icons/arrow-left.svg", theme)
-                    .track_focus(&self.transcript_control_focus("history-back", cx))
-                    .tab_index(0)
-                    .tooltip(Tooltip::text(tr!("background.back_to_history")))
-                    .on_activation(cx, Self::history_back),
-            );
-        }
-        toolbar = toolbar
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(tokens::font::subhead())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text_secondary)
-                    .child(if detail.is_some() {
-                        history.entries[history.cursor].date.clone()
-                    } else {
-                        tr!("background.history")
-                    }),
-            )
-            .child(
-                icon_button("history-refresh", "icons/rotate-cw.svg", theme)
-                    .track_focus(&self.transcript_control_focus("history-refresh", cx))
-                    .tab_index(0)
+        let paginated = pages.current().is_some() || pages.next.is_some();
+        // The tab already names this list. Only an open record needs a header.
+        let refresh = |cx: &mut Context<Self>| {
+            let key = "history-refresh";
+            let control = if paginated || detail.is_some() {
+                icon_button(key, "icons/rotate-cw.svg", theme)
                     .tooltip(Tooltip::text(tr!("common.refresh")))
-                    .on_activation(cx, move |this, window, cx| {
-                        this.load_history(id, window, cx)
-                    }),
-            );
+            } else {
+                button(key, ButtonVariant::Ghost, ButtonSize::Sm, false, &theme)
+                    .child(icon("icons/rotate-cw.svg", 13.0, theme.text_secondary))
+                    .child(tr!("common.refresh"))
+            };
+            control
+                .track_focus(&self.transcript_control_focus(key, cx))
+                .tab_index(0)
+                .on_activation(cx, move |this, window, cx| {
+                    if let Some(history) = this.history_mut(id)
+                        && history.detail.is_some()
+                    {
+                        history.list_dirty = true;
+                    }
+                    this.load_history(id, window, cx)
+                })
+        };
+        let toolbar = detail.map(|_| {
+            div()
+                .w_full()
+                .h(sp(32.0))
+                .px(px(8.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    icon_button("history-back", "icons/arrow-left.svg", theme)
+                        .track_focus(&self.transcript_control_focus("history-back", cx))
+                        .tab_index(0)
+                        .tooltip(Tooltip::text(tr!("background.back_to_history")))
+                        .on_activation(cx, Self::history_back),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(tokens::font::subhead())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .child(history.entries[history.cursor].date.clone()),
+                )
+                .child(refresh(cx))
+        });
+        let empty = detail.is_none() && history.entries.is_empty() && !paginated;
         let body = div()
             .id(CONTENT)
             .flex_1()
@@ -464,7 +569,7 @@ impl Launcher {
                             button(
                                 "history-retry",
                                 ButtonVariant::Secondary,
-                                ButtonSize::Md,
+                                ButtonSize::Sm,
                                 false,
                                 &theme,
                             )
@@ -475,6 +580,10 @@ impl Launcher {
                             }),
                         )
                     })
+                    .when(
+                        empty && history.pending.is_none() && history.error.is_none(),
+                        |el| el.child(refresh(cx)),
+                    )
             } else if let Some(detail) = detail {
                 // A page has a single scroll viewport. Long prompts, the output,
                 // and the last line are all reachable from the keyboard.
@@ -578,18 +687,23 @@ impl Launcher {
             .on_action(cx.listener(|this, _: &CancelTurn, window, cx| {
                 this.history_back(window, cx);
             }))
-            .child(toolbar)
+            .children(toolbar)
             .child(body);
-        if pages.current().is_some() || pages.next.is_some() {
+        if paginated || (detail.is_none() && !empty) {
             let mut pager = div()
                 .flex_none()
-                .min_h(sp(40.0))
+                .min_h(sp(34.0))
                 .px(px(8.0))
                 .border_t_1()
                 .border_color(theme.border)
                 .flex()
                 .items_center()
                 .gap(px(6.0));
+            if !paginated {
+                return panel
+                    .child(pager.justify_end().child(refresh(cx)))
+                    .into_any_element();
+            }
             for forward in [false, true] {
                 let (button_id, action) = match (detail.is_some(), forward) {
                     (true, false) => ("history-previous", tr!("background.previous_page")),
@@ -632,6 +746,9 @@ impl Launcher {
                             .child(tr!("background.page", number = pages.starts.len() + 1)),
                     );
                 }
+            }
+            if detail.is_none() {
+                pager = pager.child(refresh(cx));
             }
             panel = panel.child(pager);
         }
@@ -701,6 +818,147 @@ mod tests {
         assert_eq!(history.pages.current(), Some(2));
         assert!(history.pages.advance(false));
         assert_eq!(history.pages.current(), None);
+    }
+
+    #[test]
+    fn live_and_finished_runs_share_one_list_and_keep_selection_across_updates() {
+        let id = Uuid::new_v4();
+        let mut history = History::default();
+        let mut running = entry(6);
+        running.record.item.status = BackgroundWorkStatus::Running;
+        let (initial, _) = history.request(id);
+        history.apply(initial, Ok(Page::List(vec![running, entry(5)], None)));
+        assert_eq!(history.list.item_count(), 2);
+        assert!(history.refresh_list(id).is_none());
+        history.list_dirty = true;
+        let (update, _) = history.refresh_list(id).unwrap();
+        history.list_dirty = true;
+        assert!(history.refresh_list(id).is_none());
+        history.apply(
+            update,
+            Ok(Page::List(vec![entry(7), entry(6), entry(5)], None)),
+        );
+        assert_eq!(history.entries[history.cursor].record.id, 6);
+        assert_eq!(
+            history.entries[history.cursor].record.item.status,
+            BackgroundWorkStatus::Completed
+        );
+        let (late, _) = history.refresh_list(id).unwrap();
+        history.detail = Some(Detail::default());
+        let (output, command) = history.request(id);
+        assert!(matches!(command, Command::ReadSubagentOutput { id: 6, .. }));
+        assert!(!history.apply(late, Ok(Page::List(Vec::new(), None))));
+        assert!(history.apply(output, Ok(Page::Output("done".into(), None))));
+        assert!(history.refresh_list(id).is_none());
+        history.back();
+        assert!(history.refresh_list(id).is_some());
+    }
+
+    #[test]
+    fn a_live_detail_updates_by_record_id_without_replacing_its_output_page() {
+        let id = Uuid::new_v4();
+        let mut history = History::default();
+        let mut running = entry(6);
+        running.record.item.status = BackgroundWorkStatus::Running;
+        let (list, _) = history.request(id);
+        history.apply(list, Ok(Page::List(vec![entry(7), running], Some(6))));
+        history.cursor = 1;
+        history.detail = Some(Detail::default());
+        let (first, _) = history.request(id);
+        history.apply(first, Ok(Page::Output("first".into(), Some(32_767))));
+        assert!(history.detail.as_mut().unwrap().pages.advance(true));
+        let (output, _) = history.request(id);
+        history.list_dirty = true;
+        assert!(history.refresh_list(id).is_none());
+        history.apply(output, Ok(Page::Output("second".into(), Some(65_533))));
+        let detail = history.detail.as_ref().unwrap();
+        detail.selection.selection.borrow_mut().begin_with_span(
+            crate::md::selection::TextKey::new("output", 0),
+            "second".into(),
+            0..3,
+        );
+        let viewport = detail.viewport.scrollbar.clone();
+
+        let (update, command) = history.refresh_list(id).unwrap();
+        assert!(matches!(command, Command::ListSubagents {
+            session_id, before: Some(7)
+        } if session_id == id));
+        history.apply(update, Ok(Page::List(vec![entry(6), entry(5)], Some(5))));
+        assert_eq!(history.entries[0].record.id, 7);
+        let record = &history.entries[history.cursor].record;
+        assert_eq!(record.id, 6);
+        assert_eq!(record.item.status, BackgroundWorkStatus::Completed);
+        assert_eq!(history.pages.next, Some(6));
+        let detail = history.detail.as_ref().unwrap();
+        assert_eq!(detail.pages.current(), Some(32_767));
+        assert_eq!(detail.pages.next, Some(65_533));
+        assert_eq!(detail.output.as_deref(), Some("second"));
+        assert_eq!(
+            detail
+                .selection
+                .selection
+                .borrow()
+                .selected_text()
+                .as_deref(),
+            Some("sec")
+        );
+        assert!(Rc::ptr_eq(&viewport, &detail.viewport.scrollbar));
+        assert!(history.refresh_list(id).is_none());
+        history.back();
+        assert!(matches!(
+            history.refresh_list(id).unwrap().1,
+            Command::ListSubagents { before: None, .. }
+        ));
+    }
+
+    #[test]
+    fn a_missing_or_late_detail_update_never_replaces_the_list() {
+        let id = Uuid::new_v4();
+        let mut history = History::default();
+        let mut running = entry(6);
+        running.record.item.status = BackgroundWorkStatus::Running;
+        let (list, _) = history.request(id);
+        history.apply(list, Ok(Page::List(vec![running], None)));
+        history.detail = Some(Detail::default());
+        history.list_dirty = true;
+        let (missing, _) = history.refresh_list(id).unwrap();
+        history.apply(missing, Ok(Page::List(vec![entry(5)], None)));
+        assert_eq!(history.entries[0].record.id, 6);
+        assert_eq!(
+            history.entries[0].record.item.status,
+            BackgroundWorkStatus::Running
+        );
+        history.list_dirty = true;
+        let (late, _) = history.refresh_list(id).unwrap();
+        history.back();
+        let (current, _) = history.refresh_list(id).unwrap();
+        assert!(!history.apply(late, Ok(Page::List(vec![entry(5)], None))));
+        assert!(history.apply(current, Ok(Page::List(vec![entry(7), entry(6)], None))));
+        assert_eq!(history.entries[0].record.id, 7);
+    }
+
+    #[test]
+    fn background_failure_preserves_the_list_and_allows_the_next_update() {
+        let id = Uuid::new_v4();
+        let mut history = History::default();
+        let (list, _) = history.request(id);
+        history.apply(list, Ok(Page::List(vec![entry(6), entry(5)], Some(5))));
+        history.cursor = 1;
+        history.list_dirty = true;
+        let (refresh, _) = history.refresh_list(id).unwrap();
+        assert!(history.apply(refresh, Err("offline".into())));
+        assert!(history.error.is_none());
+        assert_eq!(history.entries[history.cursor].record.id, 5);
+        assert_eq!(history.pages.next, Some(5));
+        assert!(history.refresh_list(id).is_none());
+        history.list_dirty = true;
+        let (next, _) = history.refresh_list(id).unwrap();
+        assert!(history.apply(
+            next,
+            Ok(Page::List(vec![entry(7), entry(6), entry(5)], None))
+        ));
+        assert_eq!(history.entries[0].record.id, 7);
+        assert_eq!(history.entries[history.cursor].record.id, 5);
     }
 
     #[test]

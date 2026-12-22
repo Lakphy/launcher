@@ -2,10 +2,21 @@ import { describe, expect, test } from 'vitest'
 import {
   mergeReviewDiffFiles,
   openFileInPanel,
+  rightPanelWidthForTab,
   tabNavigationIndex,
   treeNavigationAction,
   type FilePanelTabShape,
 } from './right-panel-state'
+
+test('review width is temporary, respects wider panels and belongs only to a resized review tab', () => {
+  const review = { kind: 'diff' }
+  expect(rightPanelWidthForTab(460, review)).toBe(820)
+  expect(rightPanelWidthForTab(900, review)).toBe(900)
+  expect(rightPanelWidthForTab(460, { ...review, reviewWidth: 560 })).toBe(560)
+  expect(rightPanelWidthForTab(460, { kind: 'files' })).toBe(460)
+  expect(rightPanelWidthForTab(460)).toBe(460)
+  expect(rightPanelWidthForTab(460, review)).toBe(820)
+})
 
 describe('review diff file merge', () => {
   test('includes binary and numstat-only files', () => {

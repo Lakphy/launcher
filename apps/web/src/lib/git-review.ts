@@ -26,6 +26,25 @@ export function reviewRepository(
     ?? entries[0]
 }
 
+// The workspace command may include unstaged files, so never use it as a
+// fallback while a checkout is loading, missing, or explicitly targeted.
+export function reviewCommitTarget(
+  entries: readonly Repository[] | null | undefined,
+  workspaceRoot: string | undefined,
+  selected: string | undefined,
+  requested: string | undefined,
+): { repository?: string } | undefined {
+  if (entries === null) {
+    // A branch-only daemon can still commit the workspace after Compare.
+    if (workspaceRoot && !requested && (!selected || selected === workspaceRoot)) return {}
+    return undefined
+  }
+  const target = selected ?? workspaceRoot
+  const row = entries?.find((entry) => entry.root === target)
+  if (!row?.status || (requested && requested !== row.root)) return undefined
+  return { repository: row.root }
+}
+
 export function pullBlockedReason(status: RepoStatus | null, unsaved: boolean) {
   if (!status) return 'repositories.unavailable'
   if (unsaved) return 'repositories.save_first'

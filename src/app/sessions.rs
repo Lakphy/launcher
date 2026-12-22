@@ -562,8 +562,8 @@ impl Launcher {
         if visible {
             self.refresh_workspace_surfaces(cx);
         }
-        // The greeting already keeps its overview visible. During a chat,
-        // there is no scan while the panel is closed, so refresh on reveal.
+        // The greeting and overview share the same repository snapshot.
+        // During a chat the panel is the only site, so refresh on reveal.
         if !visible {
             self.repository_card.activity_refresh = None;
         } else if !render::should_render_empty_state(self.selected_session())
@@ -629,7 +629,11 @@ impl Launcher {
             self.sidebar_visible || self.sidebar_slide.is_some(),
             right_panel_active,
             self.sidebar_width,
-            self.right_panel_width,
+            right_panel_width_for_surface(
+                self.right_panel_width,
+                self.active_right_panel_surface(),
+                self.right_panel_review_width,
+            ),
         )
     }
 
@@ -651,7 +655,6 @@ impl Launcher {
             }
             PanelResizeTarget::RightPanel => {
                 self.right_panel_slide = None;
-                self.right_panel_width = right_panel_width;
                 right_panel_width
             }
             PanelResizeTarget::FileTree => {
@@ -698,10 +701,14 @@ impl Launcher {
                     .min(viewport_width - MAIN_PANEL_MIN_WIDTH - sidebar_width)
                     .max(RIGHT_PANEL_MIN_WIDTH);
                 let width = (drag.start_width - delta).clamp(RIGHT_PANEL_MIN_WIDTH, maximum);
-                if (self.right_panel_width - width).abs() < 0.5 {
+                if (right_panel_width - width).abs() < 0.5 {
                     return;
                 }
-                self.right_panel_width = width;
+                if self.active_right_panel_surface() == Some(&RightPanelSurface::Diff) {
+                    self.right_panel_review_width = Some(width);
+                } else {
+                    self.right_panel_width = width;
+                }
             }
             PanelResizeTarget::FileTree => {
                 let maximum = FILE_TREE_MAX_WIDTH
@@ -879,6 +886,7 @@ impl Launcher {
         self.activities_expanded.clear();
         self.clear_expanded_activities();
         self.expanded_turns.clear();
+        self.repository_card.expanded.clear();
         self.transcript_control_focuses.borrow_mut().clear();
         self.user_message_viewports.borrow_mut().clear();
         self.hovered_response_row = None;

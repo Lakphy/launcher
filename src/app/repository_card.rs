@@ -1,6 +1,5 @@
-//! Shared by the new-task greeting and the workspace pane. Both sites share
-//! one background snapshot and query cache, with independent list/scroll/focus
-//! slots so the card can appear in the right sidebar even on an empty task.
+//! The new-task greeting and workspace overview share a repository card.
+//! Review uses the same cached data for its own repository picker.
 
 use super::*;
 use launcher_client::git::{RepoStatus, Repository};
@@ -9,107 +8,50 @@ use launcher_client::{WorkspaceOperation, WorkspaceResult};
 mod actions;
 mod picker;
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub(super) enum CardSite {
     Greeting,
     Overview,
-    Tool,
 }
 
 impl CardSite {
     pub(super) fn right_panel(
         session: Option<&AgentSession>,
         visible: bool,
-        overview: bool,
+        active: Option<&RightPanelSurface>,
     ) -> Option<Self> {
-        if !visible || session.is_some_and(|session| !session.detail_loaded) {
-            return None;
-        }
-        Some(if overview { Self::Overview } else { Self::Tool })
+        (visible && active.is_none() && session.is_none_or(|session| session.detail_loaded))
+            .then_some(Self::Overview)
     }
 
     pub(super) fn slot_prefix(self) -> &'static str {
         match self {
             Self::Greeting => "greeting",
-            Self::Overview | Self::Tool => "right-panel",
-        }
-    }
-
-    fn visible_rows(self, height: f32, count: usize) -> usize {
-        // Reserve space for the active tool pane when opened as a drawer.
-        let (reserve, limit) = match self {
-            Self::Greeting => (356.0, 4),
-            Self::Overview => (444.0, 4),
-            Self::Tool => (330.0, 2),
-        };
-        (((height - reserve) / 62.0) as usize)
-            .clamp(1, limit)
-            .min(count)
-    }
-
-    fn expands_inline(self) -> bool {
-        matches!(self, Self::Greeting | Self::Overview)
-    }
-}
-
-struct CardSlot {
-    disclosure: FocusHandle,
-    list: ListState,
-    row_height: Pixels,
-    scrollbar: Rc<ScrollbarState>,
-    focus: FocusHandle,
-    refresh: FocusHandle,
-}
-
-impl CardSlot {
-    fn new(cx: &mut Context<Launcher>) -> Self {
-        Self {
-            disclosure: cx.focus_handle(),
-            list: ListState::new(0, ListAlignment::Top, px(72.0)),
-            row_height: px(0.0),
-            scrollbar: ScrollbarState::new(),
-            focus: cx.focus_handle(),
-            refresh: cx.focus_handle(),
+            Self::Overview => "right-panel",
         }
     }
 }
 
 pub(super) struct RepositoryCard {
     pub(super) activity_refresh: Option<gpui::Task<()>>,
+    pub(super) expanded: HashMap<CardSite, PathBuf>,
     operations: HashMap<PathBuf, actions::Operation>,
     picker: picker::RepositoryPicker,
     queries: QueryCache<PathBuf, Snapshot>,
     requests: DiscoveryRequests<PathBuf>,
     visible: Option<(PathBuf, Arc<Snapshot>)>,
-    greeting: CardSlot,
-    right_panel: CardSlot,
 }
 
 impl RepositoryCard {
     pub(super) fn new(cx: &mut Context<Launcher>) -> Self {
         Self {
             activity_refresh: None,
+            expanded: HashMap::new(),
             operations: HashMap::new(),
             picker: picker::RepositoryPicker::new(cx),
             queries: QueryCache::new(MAX_CACHED_WORKSPACES),
             requests: DiscoveryRequests::new(),
             visible: None,
-            greeting: CardSlot::new(cx),
-            right_panel: CardSlot::new(cx),
-        }
-    }
-
-    fn slot(&self, site: CardSite) -> &CardSlot {
-        match site {
-            CardSite::Greeting => &self.greeting,
-            CardSite::Overview | CardSite::Tool => &self.right_panel,
-        }
-    }
-
-    fn slot_mut(&mut self, site: CardSite) -> &mut CardSlot {
-        match site {
-            CardSite::Greeting => &mut self.greeting,
-            CardSite::Overview | CardSite::Tool => &mut self.right_panel,
         }
     }
 
@@ -122,6 +64,12 @@ impl RepositoryCard {
 
     pub(super) fn has_snapshot(&self, workspace: &Path) -> bool {
         self.snapshot(workspace).is_some()
+    }
+
+    pub(super) fn checkout_branch(&self, workspace: &Path, root: &Path) -> Option<&str> {
+        let snapshot = self.snapshot(workspace)?;
+        let row = snapshot.rows.get(snapshot.index_of(root)?)?;
+        Some(&row.status.as_ref()?.branch)
     }
 
     pub(super) fn review_checkout<'a>(
@@ -168,116 +116,50 @@ impl RepositoryCard {
 struct Snapshot {
     rows: Vec<Row>,
     incomplete: bool,
+    // Older daemons support task-level Git operations only. Keep the root
+    // out of the repository picker and all repository-scoped RPCs.
+    legacy_checkout: Option<PathBuf>,
 }
 
 struct Row {
     root: PathBuf,
     path: SharedString,
     label: SharedString,
-    name: SharedString,
     depth: usize,
-    continuations: u8,
     status: Option<RepoStatus>,
 }
 
-struct DisplayRow {
-    row_index: usize,
-    pinned: bool,
-    display_name: SharedString,
-    depth: usize,
-    continuations: u8,
-}
-
-/// Orders pinned repositories ahead of unpinned ones while keeping tree guide
-/// lines valid: pinned repositories render flat with their workspace-relative
-/// label, and any unpinned child whose ancestor was pinned out promotes cleanly
-/// instead of showing a dangling branch line.
-fn ordered_display_rows(rows: &[Row], pinned: &[PathBuf]) -> Vec<DisplayRow> {
-    let mut pinned_indices = Vec::new();
-    let mut is_pinned = vec![false; rows.len()];
-    for path in pinned {
-        if let Some(idx) = rows.iter().position(|row| &row.root == path)
-            && !is_pinned[idx]
-        {
-            is_pinned[idx] = true;
-            pinned_indices.push(idx);
-        }
-    }
-
-    if pinned_indices.is_empty() {
-        return rows
-            .iter()
-            .enumerate()
-            .map(|(row_index, row)| DisplayRow {
-                row_index,
-                pinned: false,
-                display_name: row.name.clone(),
-                depth: row.depth,
-                continuations: row.continuations,
-            })
-            .collect();
-    }
-
-    let mut result = Vec::with_capacity(rows.len());
-    for row_index in pinned_indices {
-        let row = &rows[row_index];
-        result.push(DisplayRow {
-            row_index,
-            pinned: true,
-            display_name: row.label.clone(),
-            depth: 0,
-            continuations: 0,
-        });
-    }
-
-    let unpinned_start = result.len();
-    let mut ancestors = Vec::<&Path>::new();
-    for (row_index, row) in rows.iter().enumerate() {
-        if is_pinned[row_index] {
-            continue;
-        }
-        while ancestors
-            .last()
-            .is_some_and(|parent| !row.root.starts_with(parent))
-        {
-            ancestors.pop();
-        }
-        let depth = ancestors.len();
-        let display_name = if let Some(parent) = ancestors.last() {
-            row.root
-                .strip_prefix(parent)
-                .ok()
-                .filter(|relative| !relative.as_os_str().is_empty())
-                .map(|relative| SharedString::from(relative.to_string_lossy().into_owned()))
-                .unwrap_or_else(|| row.name.clone())
-        } else if row.depth > 0 {
-            row.label.clone()
-        } else {
-            row.name.clone()
-        };
-        result.push(DisplayRow {
-            row_index,
-            pinned: false,
-            display_name,
-            depth,
-            continuations: 0,
-        });
-        ancestors.push(row.root.as_path());
-    }
-
-    let mut guides = 0u8;
-    for entry in result[unpinned_start..].iter_mut().rev() {
-        let depth = entry.depth.min(3);
-        guides &= (1 << depth) - 1;
-        entry.continuations = guides;
-        if depth > 0 {
-            guides |= 1 << (depth - 1);
-        }
-    }
-    result
+struct CardRows {
+    indices: Vec<usize>,
+    pinned_count: usize,
+    remaining: usize,
 }
 
 impl Snapshot {
+    /// Keep the snapshot in path order for review and binary search. Only
+    /// build controls for the rows visible on this card.
+    fn card_rows(&self, pinned: &[PathBuf], expanded: bool) -> CardRows {
+        let mut seen = HashSet::new();
+        let mut indices: Vec<_> = pinned
+            .iter()
+            .filter_map(|path| self.index_of(path))
+            .filter(|index| seen.insert(*index))
+            .collect();
+        let pinned_count = indices.len();
+        let remaining = self.rows.len().saturating_sub(pinned_count.max(1));
+        if expanded {
+            indices.extend((0..self.rows.len()).filter(|index| !seen.contains(index)));
+        } else if pinned_count == 0 && self.has_repositories() {
+            // Discovery puts the enclosing checkout first when one exists.
+            indices.push(0);
+        }
+        CardRows {
+            indices,
+            pinned_count,
+            remaining,
+        }
+    }
+
     /// An incomplete scan can just mean an unreadable subdirectory or a
     /// time limit. It is only useful to surface once we have found a checkout.
     fn has_repositories(&self) -> bool {
@@ -297,6 +179,15 @@ impl Snapshot {
             .or_else(|| self.rows.first())
     }
 
+    fn legacy(workspace: &Path, checkout: Option<PathBuf>) -> Self {
+        Self {
+            incomplete: checkout.is_some(),
+            legacy_checkout: checkout
+                .filter(|root| !root.as_os_str().is_empty() && workspace.starts_with(root)),
+            ..Self::default()
+        }
+    }
+
     fn load(workspace: launcher_client::WorkspaceClient, cwd: PathBuf) -> Self {
         match workspace.request(WorkspaceOperation::InspectBranches {
             cwd: cwd.clone(),
@@ -308,23 +199,21 @@ impl Snapshot {
             }) => Self {
                 rows: tree_rows(&cwd, entries),
                 incomplete,
+                legacy_checkout: None,
             },
-            // A daemon predating recursive branch inspection still serves
-            // the regular picker. Leave the optional overview out in that case.
-            Ok(WorkspaceResult::Branches { snapshot }) => Self {
-                rows: vec![],
-                incomplete: snapshot.is_some(),
-            },
+            Ok(WorkspaceResult::Branches { snapshot }) => {
+                Self::legacy(&cwd, snapshot.map(|branch| branch.repository))
+            }
             _ => Self {
-                rows: vec![],
                 incomplete: true,
+                ..Self::default()
             },
         }
     }
 }
 
-/// Parent-first path order lets us compact intermediate folders into a
-/// relative path, while preserving separate rows for actual nested checkouts.
+/// The two cards use flat workspace-relative labels. Keep the checkout
+/// depth for indentation in the review picker.
 fn tree_rows(cwd: &Path, entries: Vec<Repository>) -> Vec<Row> {
     let folder_root = entries
         .first()
@@ -338,46 +227,35 @@ fn tree_rows(cwd: &Path, entries: Vec<Repository>) -> Vec<Row> {
         {
             ancestors.pop();
         }
-        let parent = ancestors.last().map_or(cwd, PathBuf::as_path);
-        let name = root
-            .strip_prefix(parent)
-            .ok()
-            .filter(|relative| !relative.as_os_str().is_empty())
-            .map(Path::as_os_str)
-            .or_else(|| root.file_name())
-            .unwrap_or(root.as_os_str());
         let label = root
             .strip_prefix(cwd)
             .ok()
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::as_os_str)
-            .unwrap_or(name);
+            .or_else(|| root.file_name())
+            .unwrap_or(root.as_os_str());
         rows.push(Row {
             root: root.clone(),
             label: label.to_string_lossy().into_owned().into(),
             path: root.to_string_lossy().into_owned().into(),
-            name: name.to_string_lossy().into_owned().into(),
             depth: ancestors.len() + usize::from(folder_root),
-            continuations: 0,
             status,
         });
         ancestors.push(root);
-    }
-    // The visible guides show which ancestors still have following
-    // siblings. Three levels leave room for names even in a narrow panel.
-    let mut guides = 0;
-    for row in rows.iter_mut().rev() {
-        let depth = row.depth.min(3);
-        guides &= (1 << depth) - 1;
-        row.continuations = guides;
-        if depth > 0 {
-            guides |= 1 << (depth - 1);
-        }
     }
     rows
 }
 
 impl Launcher {
+    fn legacy_workspace_checkout(&self, path: &Path) -> Option<&Path> {
+        let root = self
+            .repository_card
+            .snapshot(path)?
+            .legacy_checkout
+            .as_deref()?;
+        (self.workspace_has_checkout() && self.repository_root(path) == root).then_some(root)
+    }
+
     pub(super) fn toggle_pinned_repository(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         if let Some(index) = self
             .state
@@ -416,13 +294,11 @@ impl Launcher {
 
     fn show_repository_snapshot(&mut self, path: &Path, snapshot: Arc<Snapshot>) {
         let card = &mut self.repository_card;
-        match card.snapshot(path) {
-            Some(current) if Arc::ptr_eq(current, &snapshot) => return,
-            None => {
-                card.greeting.list.scroll_to(ListOffset::default());
-                card.right_panel.list.scroll_to(ListOffset::default());
-            }
-            _ => {}
+        if card
+            .snapshot(path)
+            .is_some_and(|current| Arc::ptr_eq(current, &snapshot))
+        {
+            return;
         }
         card.visible = Some((path.to_owned(), snapshot));
     }
@@ -484,6 +360,19 @@ impl Launcher {
         refreshing
     }
 
+    pub(super) fn request_workspace_repositories(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(PathBuf, bool)> {
+        let project = self.selected_project().filter(|p| !p.is_projectless())?;
+        let path = self
+            .selected_workspace_path()
+            .unwrap_or(&project.path)
+            .to_owned();
+        let refreshing = self.request_repository_snapshot(&path, cx);
+        Some((path, refreshing))
+    }
+
     pub(super) fn render_repository_card(
         &mut self,
         site: CardSite,
@@ -491,31 +380,28 @@ impl Launcher {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let project = self.selected_project().filter(|p| !p.is_projectless())?;
-        let path = self
-            .selected_workspace_path()
-            .unwrap_or(&project.path)
-            .to_owned();
-        let refreshing = self.request_repository_snapshot(&path, cx);
+        let (path, refreshing) = self.request_workspace_repositories(cx)?;
         // Keep the previous results while refreshing, but never reuse another
         // workspace's tree (including when switching to a projectless draft).
         let card = &self.repository_card;
         let snapshot = card.snapshot(&path)?.clone();
-        if !snapshot.has_repositories() {
+        let legacy = if snapshot.has_repositories() {
+            None
+        } else if site == CardSite::Overview {
+            Some(self.legacy_workspace_checkout(&path)?)
+        } else {
             return None;
-        }
+        };
         let count = snapshot.rows.len();
 
         let theme = Theme::current(cx);
         let rem = window.rem_size();
-        let compact = px(width) < sp(394.0).to_pixels(rem);
-        let tool = site == CardSite::Tool;
-        let collapsed = tool && !self.right_panel_repositories_expanded;
+        let layout = actions::RowLayout::for_width(site, width / f32::from(sp(1.0).to_pixels(rem)));
+        let compact = layout.compact();
         let single = count == 1
             && !snapshot.incomplete
             && snapshot.rows[0].path.as_ref() == path.to_string_lossy().as_ref()
             && snapshot.rows[0].status.is_some();
-        let slot = self.repository_card.slot(site);
         let prefix = site.slot_prefix();
         let refresh_path = path.clone();
         let refresh = icon_button(
@@ -523,7 +409,7 @@ impl Launcher {
             "icons/rotate-cw.svg",
             theme,
         )
-        .track_focus(&slot.refresh)
+        .track_focus(&self.transcript_control_focus(format!("{prefix}-refresh-repositories"), cx))
         .tab_index(0)
         .tab_stop(true)
         .flex_none()
@@ -544,93 +430,52 @@ impl Launcher {
             .flex_none()
             .w_full()
             .h(sp(36.0))
-            .pl(if tool {
-                px(6.0)
-            } else {
-                sp(14.0).to_pixels(rem)
-            })
+            .pl(sp(14.0))
             .pr(px(6.0))
             .gap(sp(6.0))
             .bg(theme.overlay)
-            .rounded_t(px(tokens::radius::concentric(
-                if tool {
-                    tokens::radius::LG
-                } else {
-                    tokens::radius::MD
-                },
-                1.0,
-            )))
-            .border_b_1()
-            .border_color(theme.border)
-            .when(tool, |heading| {
-                let glyph = if collapsed {
-                    "icons/chevron-right.svg"
-                } else {
-                    "icons/chevron-down.svg"
-                };
-                let label = if collapsed {
-                    tr!("right_panel.show_repositories")
-                } else {
-                    tr!("right_panel.hide_repositories")
-                };
-                heading
-                    .track_focus(&slot.disclosure)
-                    .tab_index(0)
-                    .tab_stop(true)
-                    .cursor_pointer()
-                    .hover(|el| el.bg(theme.overlay_strong))
-                    .focus_visible(|el| el.border_color(theme.accent).bg(theme.overlay_strong))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{prefix}-repository-disclosure")))
-                            .flex_none()
-                            .size(tokens::size::control_sm())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .tooltip(Tooltip::text(label))
-                            .child(icon(glyph, tokens::size::ICON_SM, theme.text_secondary)),
-                    )
-                    // The refresh control handles its own activation and stops
-                    // propagation. The rest of the strip is one large target.
-                    .on_activation(cx, |this, _, cx| {
-                        this.right_panel_repositories_expanded =
-                            !this.right_panel_repositories_expanded;
-                        if this.right_panel_repositories_expanded {
-                            this.refresh_revealed_repositories();
-                        }
-                        cx.notify();
-                    })
-            });
+            .rounded_t(px(tokens::radius::concentric(tokens::radius::MD, 1.0)))
+            .when(legacy.is_none(), |el| el.border_b_1())
+            .border_color(theme.border);
         let mut container = div()
             .w_full()
             .when(site == CardSite::Greeting, |el| {
                 el.mt(sp(20.0)).max_w(px(CONTENT_MAX_WIDTH))
             })
-            .when(site != CardSite::Greeting, |el| el.flex_none())
+            .flex_none()
+            .tab_group()
+            .tab_stop(false)
             .flex()
             .flex_col()
             .min_h_0()
-            .when(tool, |el| {
-                el.rounded_t(px(tokens::radius::concentric(tokens::radius::LG, 1.0)))
-            })
-            .when(!tool, |el| {
-                el.rounded(tokens::radius::md())
-                    .border_1()
-                    .border_color(theme.border_strong)
-            })
-            .when(tool && !collapsed, |el| {
-                el.border_b_1().border_color(theme.border)
-            })
+            .rounded(tokens::radius::md())
+            .border_1()
+            .border_color(theme.border_strong)
             .bg(theme.surface)
             .text_size(tokens::font::subhead())
             .line_height(tokens::font::subhead_line())
             .text_color(theme.text_secondary);
 
-        if single {
+        if let Some(root) = legacy {
+            let label: SharedString = root
+                .file_name()
+                .unwrap_or(root.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+                .into();
+            let menu = self.repository_actions_menu(root, label.clone(), None, theme, cx)?;
+            container = container.child(
+                heading
+                    .rounded_b(px(tokens::radius::concentric(tokens::radius::MD, 1.0)))
+                    .child(icon("icons/git-branch.svg", 15.0, theme.text_secondary))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(menu)
+                    .child(refresh),
+            );
+        } else if single {
             let row = &snapshot.rows[0];
             let status = row.status.as_ref().unwrap();
-            let controls = self.repository_controls(site, row, status, 0, compact, theme, cx);
+            let controls = self.repository_controls(site, row, status, 0, layout, theme, cx);
             container = container
                 .child(
                     heading
@@ -638,17 +483,14 @@ impl Launcher {
                         .child(controls.remote)
                         .child(refresh),
                 )
-                .when(!collapsed, |el| {
-                    el.child(div().px(sp(14.0)).py(sp(11.0)).child(metrics(
-                        prefix,
-                        0,
-                        status,
-                        compact,
-                        0.0,
-                        controls.reviews,
-                        theme,
-                    )))
-                });
+                .child(div().px(sp(14.0)).py(sp(11.0)).child(metrics(
+                    prefix,
+                    0,
+                    status,
+                    compact,
+                    controls.reviews,
+                    theme,
+                )));
         } else {
             container = container.child(
                 heading
@@ -677,17 +519,6 @@ impl Launcher {
                             .child(count.to_string()),
                     )
                     .child(div().flex_1())
-                    .when(collapsed && !snapshot.incomplete, |el| {
-                        let root = self
-                            .active_review_repository()
-                            .and_then(|path| snapshot.index_of(path))
-                            .and_then(|i| snapshot.rows.get(i))
-                            .or_else(|| snapshot.rows.first().filter(|row| row.depth == 0));
-                        el.when_some(root.and_then(|row| row.status.as_ref()), |el, status| {
-                            el.child(icon("icons/git-branch.svg", 13.0, theme.text_tertiary))
-                                .child(div().min_w_0().truncate().child(status.branch.clone()))
-                        })
-                    })
                     .when(snapshot.incomplete, |el| {
                         el.child(
                             div()
@@ -698,241 +529,112 @@ impl Launcher {
                     })
                     .child(refresh),
             );
-            if !collapsed {
-                let display_rows =
-                    Arc::new(ordered_display_rows(&snapshot.rows, &self.state.pinned_repositories));
-                let pinned_count = display_rows.iter().filter(|entry| entry.pinned).count();
-                let row_height = sp(62.0).to_pixels(rem).ceil();
-                let build_pin = |this: &Self,
-                                 row: &Row,
-                                 pinned: bool,
-                                 display_index: usize,
-                                 cx: &mut Context<Self>| {
-                    let root = row.root.clone();
-                    let focus = this.transcript_control_focus(
-                        format!("{prefix}-repository-pin-{display_index}"),
-                        cx,
-                    );
-                    let tip = if pinned {
-                        tr!("repositories.unpin")
-                    } else {
-                        tr!("repositories.pin")
-                    };
-                    let glyph_color = if pinned {
-                        theme.favorite
-                    } else {
-                        theme.text_ghost
-                    };
-                    div()
-                        .id(SharedString::from(format!(
-                            "{prefix}-repository-pin-{display_index}"
-                        )))
-                        .track_focus(&focus)
-                        .tab_index(0)
-                        .tab_stop(true)
-                        .flex_none()
-                        .size(sp(23.0))
-                        .rounded(tokens::radius::sm())
-                        .border_1()
-                        .border_color(gpui::transparent_black())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .when(pinned, |el| el.bg(theme.overlay))
-                        .hover(|style| style.bg(theme.overlay_strong))
-                        .active(|style| style.bg(theme.overlay_strong))
-                        .focus_visible(|style| style.border_color(theme.accent))
-                        .tooltip(Tooltip::text(tip))
-                        .child(icon("icons/pin.svg", 13.0, glyph_color))
-                        .on_activation(cx, move |this, _, cx| {
-                            this.toggle_pinned_repository(root.clone(), cx);
-                        })
-                };
-
-                if site.expands_inline() {
-                    let mut rows = div()
-                        .id(SharedString::from(format!("{prefix}-repository-tree")))
-                        .w_full()
-                        .flex()
-                        .flex_col();
-                    for (display_index, entry) in display_rows.iter().enumerate() {
-                        let row = &snapshot.rows[entry.row_index];
-                        let controls = row.status.as_ref().map(|status| {
-                            self.repository_controls(
-                                site,
-                                row,
-                                status,
-                                display_index,
-                                compact,
-                                theme,
-                                cx,
-                            )
-                        });
-                        let pin = (count > 1)
-                            .then(|| build_pin(self, row, entry.pinned, display_index, cx));
-                        let group_break = pinned_count > 0 && display_index == pinned_count;
-                        rows = rows.child(repository_row(
-                            prefix,
-                            row,
-                            entry,
-                            display_index,
-                            row_height,
-                            compact,
-                            group_break,
-                            controls,
-                            pin,
-                            theme,
-                        ));
-                    }
-                    container = container.child(rows);
+            let expanded = card.expanded.get(&site) == Some(&path);
+            let display = snapshot.card_rows(&self.state.pinned_repositories, expanded);
+            let row_height = sp(62.0).to_pixels(rem).ceil();
+            let build_pin = |this: &Self, row: &Row, pinned: bool, cx: &mut Context<Self>| {
+                let root = row.root.clone();
+                let id = format!("{prefix}-repository-pin-{}", row.path);
+                let focus = this.transcript_control_focus(&id, cx);
+                let tip = if pinned {
+                    tr!("repositories.unpin")
                 } else {
-                    let slot = self.repository_card.slot_mut(site);
-                    if slot.list.item_count() != count || slot.row_height != row_height {
-                        slot.list.reset_with_uniform_height(count, row_height);
-                        slot.row_height = row_height;
-                    }
-                    let visible = site.visible_rows(
-                        f32::from(window.viewport_size().height) / f32::from(sp(1.0).to_pixels(rem)),
-                        count,
-                    );
-                    let list_state = slot.list.clone();
-                    let slot_focus = slot.focus.clone();
-                    let slot_scrollbar = slot.scrollbar.clone();
-                    let data = snapshot.clone();
-                    let ordered = Arc::clone(&display_rows);
-                    let launcher = cx.entity().downgrade();
-                    let height = row_height * visible as f32;
-                    let rows = div()
-                        .id(SharedString::from(format!("{prefix}-repository-tree")))
-                        .relative()
+                    tr!("repositories.pin")
+                };
+                let glyph_color = if pinned {
+                    theme.favorite
+                } else {
+                    theme.text_ghost
+                };
+                div()
+                    .id(SharedString::from(id))
+                    .track_focus(&focus)
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .flex_none()
+                    .size(sp(23.0))
+                    .rounded(tokens::radius::sm())
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .when(pinned, |el| el.bg(theme.overlay))
+                    .hover(|style| style.bg(theme.overlay_strong))
+                    .active(|style| style.bg(theme.overlay_strong))
+                    .focus_visible(|style| style.border_color(theme.accent))
+                    .tooltip(Tooltip::text(tip))
+                    .child(icon("icons/pin.svg", 13.0, glyph_color))
+                    .on_activation(cx, move |this, _, cx| {
+                        this.toggle_pinned_repository(root.clone(), cx);
+                    })
+            };
+
+            for (position, index) in display.indices.into_iter().enumerate() {
+                let row = &snapshot.rows[index];
+                let controls = row.status.as_ref().map(|status| {
+                    self.repository_controls(site, row, status, index, layout, theme, cx)
+                });
+                let pin =
+                    (count > 1).then(|| build_pin(self, row, position < display.pinned_count, cx));
+                let separator = match position {
+                    0 => None,
+                    i if i == display.pinned_count => Some((0.0, theme.border_strong)),
+                    _ => Some((14.0, theme.border)),
+                };
+                container = container.child(repository_row(
+                    prefix, row, index, row_height, layout, separator, controls, pin, theme,
+                ));
+            }
+            if display.remaining > 0 {
+                let id = format!("{prefix}-toggle-repositories");
+                let focus = self.transcript_control_focus(&id, cx);
+                let (glyph, label) = if expanded {
+                    ("icons/chevron-up.svg", tr!("repositories.collapse"))
+                } else {
+                    (
+                        "icons/chevron-down.svg",
+                        tr!("repositories.expand", count = display.remaining),
+                    )
+                };
+                let toggle = div()
+                    .id(SharedString::from(id))
+                    .track_focus(&focus)
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .w_full()
+                    .h(sp(32.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(sp(4.0))
+                    .rounded_b(px(tokens::radius::concentric(tokens::radius::MD, 1.0)))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.overlay))
+                    .active(|style| style.bg(theme.overlay_strong))
+                    .focus_visible(|style| style.border_color(theme.accent).bg(theme.overlay))
+                    .child(icon(glyph, 14.0, theme.text_secondary))
+                    .child(label)
+                    .on_activation(cx, move |this, _, cx| {
+                        if expanded {
+                            this.repository_card.expanded.remove(&site);
+                        } else {
+                            this.repository_card.expanded.insert(site, path.clone());
+                        }
+                        cx.notify();
+                    });
+                container = container.child(
+                    div()
                         .w_full()
-                        .min_h_0()
-                        .h(height)
-                        .rounded_b(tokens::radius::md())
-                        .when(count > 1, |el| {
-                            el.track_focus(&slot_focus)
-                                .tab_index(0)
-                                .tab_stop(true)
-                                .focus_visible(|style| style.bg(theme.overlay))
-                                .on_key_down(cx.listener(
-                                    move |this, event: &KeyDownEvent, window, cx| {
-                                        let list = &this.repository_card.slot(site).list;
-                                        if event.keystroke.modifiers.modified() {
-                                            return;
-                                        }
-                                        match event.keystroke.key.as_str() {
-                                            "up" => list.scroll_by(-row_height),
-                                            "down" => list.scroll_by(row_height),
-                                            "pageup" => list.scroll_by(-height),
-                                            "pagedown" => list.scroll_by(height),
-                                            "home" => list.scroll_to(ListOffset::default()),
-                                            "end" => list.scroll_to_end(),
-                                            "escape" => window.focus(&this.composer_focus(cx), cx),
-                                            _ => return,
-                                        }
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    },
-                                ))
-                        })
-                        .child(
-                            list(list_state.clone(), move |display_index, _, cx| {
-                                let Some(entry) = ordered.get(display_index) else {
-                                    return div().into_any_element();
-                                };
-                                let Some(row) = data.rows.get(entry.row_index) else {
-                                    return div().into_any_element();
-                                };
-                                let (controls, pin) = launcher
-                                    .update(cx, |this, cx| {
-                                        let controls = row.status.as_ref().map(|status| {
-                                            this.repository_controls(
-                                                site,
-                                                row,
-                                                status,
-                                                display_index,
-                                                compact,
-                                                theme,
-                                                cx,
-                                            )
-                                        });
-                                        let pin = (count > 1).then(|| {
-                                            let root = row.root.clone();
-                                            let focus = this.transcript_control_focus(
-                                                format!("{prefix}-repository-pin-{display_index}"),
-                                                cx,
-                                            );
-                                            let tip = if entry.pinned {
-                                                tr!("repositories.unpin")
-                                            } else {
-                                                tr!("repositories.pin")
-                                            };
-                                            let glyph_color = if entry.pinned {
-                                                theme.favorite
-                                            } else {
-                                                theme.text_ghost
-                                            };
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "{prefix}-repository-pin-{display_index}"
-                                                )))
-                                                .track_focus(&focus)
-                                                .tab_index(0)
-                                                .tab_stop(true)
-                                                .flex_none()
-                                                .size(sp(23.0))
-                                                .rounded(tokens::radius::sm())
-                                                .border_1()
-                                                .border_color(gpui::transparent_black())
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .when(entry.pinned, |el| el.bg(theme.overlay))
-                                                .hover(|style| style.bg(theme.overlay_strong))
-                                                .active(|style| style.bg(theme.overlay_strong))
-                                                .focus_visible(|style| {
-                                                    style.border_color(theme.accent)
-                                                })
-                                                .tooltip(Tooltip::text(tip))
-                                                .child(icon("icons/pin.svg", 13.0, glyph_color))
-                                                .on_activation(cx, move |this, _, cx| {
-                                                    this.toggle_pinned_repository(
-                                                        root.clone(),
-                                                        cx,
-                                                    );
-                                                })
-                                        });
-                                        (controls, pin)
-                                    })
-                                    .unwrap_or((None, None));
-                                let group_break = pinned_count > 0 && display_index == pinned_count;
-                                repository_row(
-                                    prefix,
-                                    row,
-                                    entry,
-                                    display_index,
-                                    row_height,
-                                    compact,
-                                    group_break,
-                                    controls,
-                                    pin,
-                                    theme,
-                                )
-                            })
-                            .size_full(),
-                        )
-                        .when(count > 1, |el| {
-                            el.child(scrollbar::edge_fade(
-                                list_state.clone(),
-                                scrollbar::FadeEdge::Bottom,
-                                theme.surface,
-                            ))
-                            .child(scrollbar::vertical(&list_state, &slot_scrollbar))
-                        });
-                    container = container.child(rows);
-                }
+                        .flex_none()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(toggle),
+                );
             }
         }
         Some(container.into_any_element())
@@ -946,12 +648,24 @@ fn branch_label(
     show_upstream: bool,
     theme: Theme,
 ) -> Stateful<Div> {
+    // A detached checkout uses "HEAD · <short oid>". Keep the identifying
+    // part visible even when there is only room for a few characters.
+    let branch = if show_upstream {
+        status.branch.as_str()
+    } else {
+        status
+            .branch
+            .strip_prefix("HEAD · ")
+            .unwrap_or(&status.branch)
+    };
     let label = match &status.upstream {
         Some(upstream) => format!("{} → {upstream}", status.branch),
         None => status.branch.clone(),
     };
     div()
-        .id(SharedString::from(format!("{prefix}-repository-branch-{index}")))
+        .id(SharedString::from(format!(
+            "{prefix}-repository-branch-{index}"
+        )))
         .tooltip(Tooltip::text(label))
         .flex()
         .flex_1()
@@ -965,7 +679,7 @@ fn branch_label(
                 .truncate()
                 .text_color(theme.text)
                 .font_weight(FontWeight::MEDIUM)
-                .child(status.branch.clone()),
+                .child(branch.to_owned()),
         )
         .when_some(
             status.upstream.as_ref().filter(|_| show_upstream),
@@ -986,18 +700,15 @@ fn branch_label(
 fn repository_row(
     prefix: &'static str,
     row: &Row,
-    entry: &DisplayRow,
     index: usize,
     height: Pixels,
-    compact: bool,
-    group_break: bool,
+    layout: actions::RowLayout,
+    separator: Option<(f32, Hsla)>,
     controls: Option<actions::RowControls>,
     pin: Option<Stateful<Div>>,
     theme: Theme,
 ) -> AnyElement {
-    let step = if compact { 9.0 } else { 14.0 };
-    let depth = entry.depth.min(3);
-    let indent = step * depth as f32;
+    let compact = layout.compact();
     let mut body = div()
         .id(SharedString::from(format!("{prefix}-repository-{index}")))
         .relative()
@@ -1006,69 +717,34 @@ fn repository_row(
         .justify_center()
         .w_full()
         .h(height)
+        .flex_none()
         .px(sp(14.0))
         .gap(sp(3.0))
-        .when(index > 0, |el| {
+        .when_some(separator, |el, (inset, color)| {
             el.child(
                 div()
                     .absolute()
                     .top_0()
-                    .left(if group_break {
-                        sp(0.0)
-                    } else {
-                        sp(14.0 + indent)
-                    })
-                    .right(if group_break { sp(0.0) } else { sp(14.0) })
+                    .left(sp(inset))
+                    .right(sp(inset))
                     .h(px(1.0))
-                    .bg(if group_break {
-                        theme.border_strong
-                    } else {
-                        theme.border
-                    }),
+                    .bg(color),
             )
         });
-
-    for level in 0..depth {
-        let x = sp(15.0 + step * level as f32);
-        if entry.continuations & (1 << level) != 0 {
-            body = body.child(
-                div()
-                    .absolute()
-                    .left(x)
-                    .top_0()
-                    .bottom_0()
-                    .w(px(1.0))
-                    .bg(theme.border_strong),
-            );
-        }
-        if level + 1 == depth {
-            body = body.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left(x)
-                    .h(sp(20.0))
-                    .w(sp(step - 4.0))
-                    .border_l_1()
-                    .border_b_1()
-                    .rounded_bl(tokens::radius::xs())
-                    .border_color(theme.border_strong),
-            );
-        }
-    }
     let name = div()
-        .id(SharedString::from(format!("{prefix}-repository-name-{index}")))
+        .id(SharedString::from(format!(
+            "{prefix}-repository-name-{index}"
+        )))
         .flex()
         .items_center()
         .gap(sp(6.0))
         .min_w_0()
         .w(gpui::relative(if compact { 0.40 } else { 0.37 }))
-        .pl(sp(indent))
         .text_color(theme.text)
         .font_weight(FontWeight::SEMIBOLD)
         .tooltip(Tooltip::text(row.path.clone()))
         .child(icon("icons/folder.svg", 14.0, theme.text_tertiary))
-        .child(div().min_w_0().truncate().child(entry.display_name.clone()));
+        .child(div().min_w_0().truncate().child(row.label.clone()));
     let line = div()
         .flex()
         .w_full()
@@ -1076,9 +752,10 @@ fn repository_row(
         .gap(sp(if compact { 3.0 } else { 6.0 }))
         .child(name);
     if let (Some(status), Some(controls)) = (&row.status, controls) {
+        let show_upstream = layout == actions::RowLayout::Full;
         body = body
             .child(
-                line.child(branch_label(prefix, index, status, !compact, theme).justify_end())
+                line.child(branch_label(prefix, index, status, show_upstream, theme).justify_end())
                     .child(controls.remote)
                     .children(pin),
             )
@@ -1087,18 +764,15 @@ fn repository_row(
                 index,
                 status,
                 compact,
-                indent,
                 controls.reviews,
                 theme,
             ));
     } else {
-        body = body
-            .child(line.child(div().flex_1()).children(pin))
-            .child(
-                div()
-                    .text_color(theme.warning)
-                    .child(tr_cow!("repositories.failed")),
-            );
+        body = body.child(line.child(div().flex_1()).children(pin)).child(
+            div()
+                .text_color(theme.warning)
+                .child(tr_cow!("repositories.failed")),
+        );
     }
     body.into_any_element()
 }
@@ -1110,7 +784,6 @@ fn metrics(
     index: usize,
     status: &RepoStatus,
     compact: bool,
-    indent: f32,
     reviews: Div,
     theme: Theme,
 ) -> Div {
@@ -1133,13 +806,13 @@ fn metrics(
                     .child(value.to_string()),
             )
     };
-    // Keep the divider and file counts in the same columns at every depth.
     let gutter = sp(if compact { 7.0 } else { 17.0 });
     let mut commits = div()
-        .id(SharedString::from(format!("{prefix}-upstream-commits-{index}")))
+        .id(SharedString::from(format!(
+            "{prefix}-upstream-commits-{index}"
+        )))
         .min_w_0()
         .w(gpui::relative(if compact { 0.37 } else { 0.46 }))
-        .pl(sp(indent))
         .pr(gutter)
         .flex()
         .items_center()
@@ -1211,42 +884,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn right_panel_card_shows_for_visible_panel_including_empty_sessions() {
+    fn only_a_visible_loaded_overview_shows_the_panel_card() {
         let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
         assert_eq!(
-            CardSite::right_panel(None, true, true),
+            CardSite::right_panel(None, true, None),
             Some(CardSite::Overview)
         );
-        assert_eq!(CardSite::right_panel(None, false, true), None);
-        assert_eq!(
-            CardSite::right_panel(Some(&session), true, true),
-            Some(CardSite::Overview)
-        );
-        assert_eq!(
-            CardSite::right_panel(Some(&session), true, false),
-            Some(CardSite::Tool)
-        );
-        session.begin_turn("check the branch");
-        assert_eq!(CardSite::right_panel(Some(&session), false, true), None);
-        assert_eq!(
-            CardSite::right_panel(Some(&session), true, true),
-            Some(CardSite::Overview)
-        );
-        assert_eq!(
-            CardSite::right_panel(Some(&session), true, false),
-            Some(CardSite::Tool)
-        );
+        assert_eq!(CardSite::right_panel(None, false, None), None);
+        for started in [false, true] {
+            if started {
+                session.begin_turn("check the branch");
+            }
+            assert_eq!(
+                CardSite::right_panel(Some(&session), true, None),
+                Some(CardSite::Overview)
+            );
+            assert_eq!(CardSite::right_panel(Some(&session), false, None), None);
+        }
         session.detail_loaded = false;
-        assert_eq!(CardSite::right_panel(Some(&session), true, true), None);
+        assert_eq!(CardSite::right_panel(Some(&session), true, None), None);
     }
 
     #[test]
-    fn repository_list_keeps_room_for_tools_and_small_windows() {
-        assert_eq!(CardSite::Greeting.visible_rows(900.0, 0), 0);
-        assert_eq!(CardSite::Overview.visible_rows(400.0, 12), 1);
-        assert_eq!(CardSite::Overview.visible_rows(900.0, 12), 4);
-        assert_eq!(CardSite::Tool.visible_rows(900.0, 12), 2);
-        assert_eq!(CardSite::Tool.visible_rows(900.0, 1), 1);
+    fn every_tool_tab_uses_the_full_surface_without_a_repository_strip() {
+        use RightPanelSurface::*;
+        let session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        for tab in [
+            Files,
+            File("src/main.rs".into()),
+            Diff,
+            Terminal(Uuid::new_v4()),
+            Browser(Uuid::new_v4()),
+            SubagentHistory,
+            BackgroundWork {
+                key: BackgroundWorkKey::new(BackgroundWorkKind::Process, "process-1"),
+                title: "build".into(),
+            },
+        ] {
+            assert_eq!(
+                CardSite::right_panel(Some(&session), true, Some(&tab)),
+                None,
+                "{tab:?}"
+            );
+        }
     }
 
     fn rows(root: &str, paths: &[&str]) -> Vec<Row> {
@@ -1263,13 +943,34 @@ mod tests {
     }
 
     #[test]
+    fn legacy_checkout_only_exposes_task_actions_for_an_enclosing_repository() {
+        let workspace = Path::new("work/app");
+        for root in ["work", "work/app"] {
+            let snapshot = Snapshot::legacy(workspace, Some(root.into()));
+            assert_eq!(snapshot.legacy_checkout.as_deref(), Some(Path::new(root)));
+            assert!(snapshot.incomplete);
+            assert!(!snapshot.has_repositories());
+            assert!(snapshot.preferred().is_none());
+        }
+        for root in [
+            None,
+            Some("".into()),
+            Some("work/app/child".into()),
+            Some("other".into()),
+        ] {
+            assert!(Snapshot::legacy(workspace, root).legacy_checkout.is_none());
+        }
+    }
+
+    #[test]
     fn empty_discovery_never_shows_git_controls_even_if_the_scan_was_partial() {
         for incomplete in [false, true] {
             let mut snapshot = Snapshot {
-                rows: Vec::new(),
                 incomplete,
+                ..Snapshot::default()
             };
             assert!(!snapshot.has_repositories());
+            assert!(snapshot.legacy_checkout.is_none());
             snapshot.rows = rows("work", &["work/client"]);
             assert!(snapshot.has_repositories());
         }
@@ -1282,7 +983,7 @@ mod tests {
                 "work",
                 &["work/apps/ui", "work/apps/ui/shared", "work/tools/ui"],
             ),
-            incomplete: false,
+            ..Snapshot::default()
         };
         assert_eq!(
             snapshot.preferred().unwrap().root,
@@ -1308,50 +1009,84 @@ mod tests {
         );
         assert_eq!(
             tree.iter()
-                .map(|row| row.name.as_ref())
+                .map(|row| row.label.as_ref())
                 .collect::<Vec<&str>>(),
-            ["app", "api", "vendor/core", "api-v2", "frontend/core"]
+            ["app", "api", "api/vendor/core", "api-v2", "frontend/core"]
         );
         assert_eq!(
             tree.iter().map(|row| row.depth).collect::<Vec<_>>(),
             [0, 1, 2, 1, 1]
         );
-        assert_eq!(
-            tree.iter().map(|row| row.continuations).collect::<Vec<_>>(),
-            [0, 1, 1, 1, 0]
-        );
     }
 
     #[test]
-    fn pinned_repositories_move_to_top_without_dangling_tree_guides() {
-        let tree = rows(
-            "app",
-            &[
+    fn cards_default_to_the_enclosing_checkout_or_first_available_repository() {
+        for (workspace, paths) in [
+            ("app", ["app", "app/api"]),
+            ("app/src", ["app", "app/src/tools"]),
+            ("work", ["work/apps/ui", "work/tools/ui"]),
+        ] {
+            let snapshot = Snapshot {
+                rows: rows(workspace, &paths),
+                ..Snapshot::default()
+            };
+            let stale = [PathBuf::from("other/project")];
+            let collapsed = snapshot.card_rows(&stale, false);
+            assert_eq!(collapsed.indices, [0]);
+            assert_eq!(collapsed.pinned_count, 0);
+            assert_eq!(collapsed.remaining, 1);
+            assert_eq!(snapshot.card_rows(&stale, true).indices, [0, 1]);
+        }
+    }
+
+    #[test]
+    fn both_card_states_show_all_valid_pins_once_and_in_pin_order() {
+        let snapshot = Snapshot {
+            rows: rows(
                 "app",
-                "app/api",
-                "app/api/vendor/core",
-                "app/frontend/core",
-            ],
-        );
-        let ordered = ordered_display_rows(
-            &tree,
-            &[PathBuf::from("app/frontend/core"), PathBuf::from("app/api")],
-        );
-        assert_eq!(
-            ordered
-                .iter()
-                .map(|r| (r.pinned, r.display_name.as_ref(), r.depth, r.continuations))
-                .collect::<Vec<_>>(),
-            vec![
-                (true, "frontend/core", 0, 0),
-                (true, "api", 0, 0),
-                (false, "app", 0, 0),
-                (false, "api/vendor/core", 1, 0),
-            ]
-        );
-        assert!(CardSite::Greeting.expands_inline());
-        assert!(CardSite::Overview.expands_inline());
-        assert!(!CardSite::Tool.expands_inline());
+                &[
+                    "app",
+                    "app/a",
+                    "app/a/core",
+                    "app/b",
+                    "app/c",
+                    "app/d",
+                    "app/e",
+                ],
+            ),
+            incomplete: true,
+            ..Snapshot::default()
+        };
+        let pins = [
+            "app/e", "other", "app/d", "app/e", "app/a", "app/b", "app/c",
+        ]
+        .map(PathBuf::from);
+        let collapsed = snapshot.card_rows(&pins, false);
+        assert_eq!(collapsed.indices, [6, 5, 1, 3, 4]);
+        assert_eq!(collapsed.pinned_count, 5);
+        assert_eq!(collapsed.remaining, 2);
+        let expanded = snapshot.card_rows(&pins, true);
+        assert_eq!(expanded.indices, [6, 5, 1, 3, 4, 0, 2]);
+        assert_eq!(expanded.pinned_count, 5);
+        assert_eq!(expanded.remaining, 2);
+        assert_eq!(snapshot.rows[2].label.as_ref(), "a/core");
+        assert_eq!(snapshot.card_rows(&[], false).indices, [0]);
+    }
+
+    #[test]
+    fn no_disclosure_when_every_repository_is_already_visible() {
+        for expanded in [false, true] {
+            let mut snapshot = Snapshot::default();
+            assert_eq!(snapshot.card_rows(&[], expanded).remaining, 0);
+            snapshot.rows = rows("app", &["app"]);
+            let single = snapshot.card_rows(&[], expanded);
+            assert_eq!(single.indices, [0]);
+            assert_eq!(single.remaining, 0);
+            snapshot.rows = rows("app", &["app", "app/api"]);
+            let all = snapshot.card_rows(&["app/api".into(), "app".into()], expanded);
+            assert_eq!(all.indices, [1, 0]);
+            assert_eq!(all.remaining, 0);
+        }
     }
 
     #[test]
@@ -1359,11 +1094,11 @@ mod tests {
         assert!(rows("empty", &[]).is_empty());
         let folder = rows("work", &["work/client", "work/server"]);
         assert_eq!(folder[0].depth, 1);
-        assert_eq!(folder[1].name.as_ref(), "server");
+        assert_eq!(folder[1].label.as_ref(), "server");
         let inner = rows("work/client/src", &["work/client", "work/client/src/lib"]);
         assert_eq!(inner[0].depth, 0);
-        assert_eq!(inner[0].name.as_ref(), "client");
+        assert_eq!(inner[0].label.as_ref(), "client");
         assert_eq!(inner[1].depth, 1);
-        assert_eq!(inner[1].name.as_ref(), "src/lib");
+        assert_eq!(inner[1].label.as_ref(), "lib");
     }
 }

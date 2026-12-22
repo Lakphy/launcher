@@ -344,6 +344,8 @@ repositories.changes: "変更ファイル %{total} 件、未ステージ（未�
 repositories.partial: "一部未検索"
 repositories.failed: "Git の状態を取得できません"
 repositories.refresh: "リポジトリを更新"
+repositories.expand: "残りの %{count} 件を表示"
+repositories.collapse: "折りたたむ"
 repositories.pin: "リポジトリを先頭に固定"
 repositories.unpin: "固定を解除"
 onboarding.open_project_to_begin: プロジェクトを開いて始めましょう
@@ -807,8 +809,6 @@ session.forked_from_response: この回答からタスクをフォークしま�
 right_panel.overview: "ワークスペースの概要"
 right_panel.quick_access: "クイックアクセス"
 right_panel.copy_path: "ワークスペースのパスをコピー"
-right_panel.show_repositories: "Git の詳細を表示"
-right_panel.hide_repositories: "Git の詳細を隠す"
 right_panel.browser: ブラウザ
 right_panel.terminal: ターミナル
 right_panel.files: ファイル
@@ -848,7 +848,7 @@ open_in.open: "プロジェクトを %{app} で開く"
 open_in.choose: プロジェクトを開くアプリを選択…
 
 environment.title: 環境
-environment.summary: 環境とバックグラウンド作業
+environment.session_info: セッション情報
 environment.changes: 変更
 environment.commit_or_push: コミットまたはプッシュ
 environment.compare_branch: ブランチを比較
@@ -886,15 +886,17 @@ background.title: バックグラウンド
 background.description: エージェントが起動したプロセスとサブエージェントを確認します
 background.processes: バックグラウンドプロセス
 background.agents: サブエージェント
-background.history: サブエージェントの履歴
-background.no_history: サブエージェントの履歴はありません
+background.finished: 終了済み
+background.more: もっと見る
+background.history: サブエージェントの実行記録
+background.no_history: サブエージェントの実行記録はありません
 background.earlier: 以前の履歴
 background.later: 新しい履歴
 background.previous_page: 前のページ
 background.next_page: 次のページ
-background.back_to_history: 履歴に戻る
+background.back_to_history: 実行記録に戻る
 background.page: "%{number} ページ目"
-background.history_unsupported: サブエージェントの履歴を表示するにはデーモンを更新してください。
+background.history_unsupported: すべての実行記録を表示するにはデーモンを更新してください。
 background.process: プロセス
 background.monitor: モニター
 background.subagent: サブエージェント

@@ -42,12 +42,14 @@ import { backgroundStatusKey, useI18n } from '@/lib/i18n'
 import { useMacLikePlatform } from '@/lib/platform'
 import { reviewDiffSourceLabel } from '@/lib/review-diff'
 import {
+  liveBackgroundCount,
+  showInBackgroundList,
   tabNavigationIndex,
   treeNavigationAction,
   type TabNavigationKey,
   type TreeNavigationKey,
 } from '@/lib/right-panel-state'
-import { canStopBackgroundWork, isLiveBackgroundStatus, type BackgroundWorkItem } from '@launcher/client'
+import { backgroundKeyId, canStopBackgroundWork, isLiveBackgroundStatus, type BackgroundWorkItem } from '@launcher/client'
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
 import type { CodeDiffSurfaceHandle, DiffSurfaceFile } from './code-surfaces'
 import { FileTypeIcon, LauncherIcon, type LauncherIconName } from './launcher-icon'
@@ -77,7 +79,7 @@ const LazyTerminalSurface = lazy(() =>
 
 export type RightPanelTab =
   | { id: string; kind: 'files'; selectedPath: string | null }
-  | { id: string; kind: 'diff'; source: ReviewDiffSource; repository?: string; workspace?: string }
+  | { id: string; kind: 'diff'; source: ReviewDiffSource; repository?: string; workspace?: string; reviewWidth?: number }
   | { id: string; kind: 'terminal'; title: string; target: TerminalTarget }
   | { id: string; kind: 'background'; itemKey: string }
   | { id: string; kind: 'subagentHistory'; sessionId: string }
@@ -175,10 +177,25 @@ const styles = stylex.create({
   },
   chooserWrap: {
     flex: 1,
+    minHeight: 0,
+    overflowY: 'auto',
     display: 'flex',
+    flexDirection: 'column',
     alignItems: 'center',
-    justifyContent: 'center',
-    padding: 20,
+    gap: 12,
+    padding: 16,
+  },
+  quickActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    width: 'min(420px, 100%)',
+    gap: 6,
+  },
+  checkoutLabel: {
+    width: '100%',
+    overflowWrap: 'anywhere',
+    fontSize: fonts.subhead,
+    color: colors.textSecondary,
   },
   chooserGrid: {
     width: 'min(420px, 100%)',
@@ -335,6 +352,7 @@ const styles = stylex.create({
     backgroundColor: { default: colors.inset, ':hover': colors.overlay },
     outline: { default: 'none', ':focus-visible': `2px solid ${colors.inputBorderFocus}` },
   },
+  refreshHistory: { marginLeft: 'auto' },
   historyControls: {
     display: 'flex',
     alignItems: 'center',
@@ -343,6 +361,45 @@ const styles = stylex.create({
     gap: 6,
     color: colors.textSecondary,
     fontSize: fonts.subhead,
+  },
+  workOverview: {
+    width: 'min(420px, 100%)',
+    flexShrink: 0,
+  },
+  agentHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
+  },
+  workGroup: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    height: 30,
+    margin: 0,
+    paddingInline: 9,
+  },
+  workRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    paddingBlock: 2,
+  },
+  workButton: {
+    flex: 1,
+    minWidth: 0,
+    height: 28,
+  },
+  workHeading: {
+    fontSize: fonts.subhead,
+    color: colors.textSecondary,
+    fontWeight: 600,
+    paddingBlock: 6,
+  },
+  disclosure: {
+    cursor: 'pointer',
+    outline: { default: 'none', ':focus-visible': `2px solid ${colors.inputBorderFocus}` },
   },
   bgBody: {
     flex: 1,
@@ -413,9 +470,11 @@ export interface RightPanelProps {
   onAddTab: (kind: 'files' | 'diff' | 'terminal' | 'background', terminal?: TerminalInfo) => void
   openTerminalIds?: ReadonlySet<string>
   onUpdateTab: (id: string, patch: Partial<RightPanelTab>) => void
+  workspaceGit?: { root: string; branch: string | null; commit: () => void; compare: () => void }
   onPublish: (root: string, pushOnly: boolean) => void
   onOpenFile?: (path: string, currentDirty: boolean) => void
   onStopBackgroundWork: (item: BackgroundWorkItem) => Promise<void>
+  onOpenBackgroundWork?: (item: BackgroundWorkItem) => void
   onOpenSubagentHistory?: () => void
   onClosePanel: () => void
 }
@@ -433,9 +492,11 @@ export function RightPanel({
   onAddTab,
   openTerminalIds,
   onUpdateTab,
+  workspaceGit,
   onPublish,
   onOpenFile,
   onStopBackgroundWork,
+  onOpenBackgroundWork,
   onOpenSubagentHistory,
   onClosePanel,
 }: RightPanelProps) {
@@ -494,6 +555,18 @@ export function RightPanel({
     onCloseTab(tab.id)
   }
 
+  const hasWork = activeTab && onOpenBackgroundWork
+    && backgroundWork.some((entry) => showInBackgroundList(entry, Boolean(onOpenSubagentHistory)))
+  const liveCount = liveBackgroundCount(backgroundWork)
+  // Review already has a repository picker and repository-scoped controls.
+  const checkout = canReview && activeTab?.kind !== 'diff' ? workspaceGit : undefined
+  const checkoutLabel = checkout
+    ? [repositoryLabel(cwd, checkout.root), checkout.branch].filter(Boolean).join(' · ')
+    : ''
+  const gitActions = checkout ? [
+    { id: 'commit', icon: 'gitCommitHorizontal', label: t('environment.commit_or_push'), onSelect: checkout.commit },
+    { id: 'branch', icon: 'gitBranch', label: t('environment.compare_branch'), onSelect: checkout.compare },
+  ] as const : []
   const addMenuSections: ActionMenuSection[] = [
     {
       items: [
@@ -507,13 +580,14 @@ export function RightPanel({
           icon: 'terminal',
           onSelect: () => onAddTab('terminal'),
         },
-        {
+        ...(hasWork ? [{
           id: 'background',
           label: t('right_panel.background'),
-          icon: 'terminalSquare',
+          suffix: liveCount ? String(liveCount) : undefined,
+          icon: 'terminalSquare' as const,
           onSelect: () => onAddTab('background'),
-        },
-        ...(onOpenSubagentHistory ? [{
+        }] : []),
+        ...(activeTab && onOpenSubagentHistory ? [{
           id: 'subagentHistory',
           label: t('background.history'),
           icon: 'bot' as const,
@@ -522,6 +596,8 @@ export function RightPanel({
       ],
     },
   ]
+
+  if (activeTab && checkout) addMenuSections.push({ label: checkoutLabel, items: [...gitActions] })
 
   if (adding && client && supportsTerminalSessions(client)) {
     const available = (sessions.data ?? []).filter((shell) => !openTerminalIds?.has(shell.terminalId))
@@ -553,9 +629,7 @@ export function RightPanel({
             const isTabActive = tab.id === activeTab?.id
             const bgItem =
               tab.kind === 'background'
-                ? backgroundWork.find(
-                    (item) => `${item.key.kind}:${item.key.providerId}` === tab.itemKey,
-                  ) ?? backgroundWork[0] ?? null
+                ? backgroundWork.find((item) => backgroundKeyId(item.key) === tab.itemKey)
                 : null
             const icon: LauncherIconName =
               tab.kind === 'subagentHistory'
@@ -655,6 +729,9 @@ export function RightPanel({
       <div {...stylex.props(styles.card)}>
         {!activeTab ? (
           <div {...stylex.props(styles.chooserWrap)}>
+            <div {...stylex.props(styles.quickActions)}>
+              <strong {...stylex.props(styles.workHeading)}>{t('right_panel.overview')}</strong>
+            </div>
             <div {...stylex.props(styles.chooserGrid)}>
               <ChooserCard
                 icon="file"
@@ -676,17 +753,28 @@ export function RightPanel({
                 desc={t('right_panel.terminal_desc')}
                 onClick={() => onAddTab('terminal')}
               />
-              <ChooserCard
-                icon="terminalSquare"
-                title={t('right_panel.background')}
-                desc={!backgroundWork.length && onOpenSubagentHistory
-                  ? t('background.history')
-                  : `${backgroundWork.length} items`}
-                onClick={!backgroundWork.length && onOpenSubagentHistory
-                  ? onOpenSubagentHistory
-                  : () => onAddTab('background')}
-              />
             </div>
+            {checkout ? (
+              <div role="group" aria-label={checkoutLabel} {...stylex.props(styles.quickActions)}>
+                <strong title={checkout.root} {...stylex.props(styles.checkoutLabel)}>{checkoutLabel}</strong>
+                {gitActions.map((action) => (
+                  <Button key={action.id} size="sm" onClick={action.onSelect}>
+                    <LauncherIcon name={action.icon} size="xs" />
+                    {action.label}
+                  </Button>
+                ))}
+              </div>
+            ) : null}
+            {onOpenBackgroundWork ? (
+              <div {...stylex.props(styles.workOverview)}>
+                <BackgroundGroups
+                  items={backgroundWork}
+                  onOpenHistory={onOpenSubagentHistory}
+                  onOpenItem={onOpenBackgroundWork}
+                  onStop={onStopBackgroundWork}
+                />
+              </div>
+            ) : null}
           </div>
         ) : activeTab.kind === 'files' ? (
           <FilesSurface
@@ -710,6 +798,7 @@ export function RightPanel({
             active={active}
             cwd={cwd}
             source={activeTab.source}
+            workspaceRoot={workspaceGit?.root}
             selected={activeTab.workspace === cwd ? activeTab.repository : undefined}
             onTargetChange={(source, repository) => onUpdateTab(activeTab.id, { source, repository, workspace: cwd })}
             onPublish={onPublish}
@@ -720,6 +809,7 @@ export function RightPanel({
               key={JSON.stringify([activeTab.sessionId, config?.address, connectionCount])}
               client={client}
               sessionId={activeTab.sessionId}
+              backgroundWork={backgroundWork}
               scope={[config?.address ?? '', connectionCount]}
             />
           ) : (
@@ -732,7 +822,15 @@ export function RightPanel({
             onOpenHistory={onOpenSubagentHistory}
             items={backgroundWork}
             selectedKey={activeTab.itemKey}
-            onSelectItem={(itemKey) => onUpdateTab(activeTab.id, { itemKey })}
+            onSelectItem={(itemKey) => {
+              const existing = tabs.find((tab) => tab.kind === 'background' && tab.itemKey === itemKey)
+              if (existing) {
+                onSelectTab(existing.id)
+                tabRefs.current.get(existing.id)?.focus()
+              } else {
+                onUpdateTab(activeTab.id, { itemKey })
+              }
+            }}
             onStop={onStopBackgroundWork}
           />
         ) : null}
@@ -1262,12 +1360,13 @@ function parseNumstatTotals(numstat: string): { additions: number; deletions: nu
 const REVIEW_SOURCES: ReviewDiffSource[] = ['uncommitted', 'unstaged', 'staged', 'committed', 'branch']
 
 function DiffSurface({
-  active, cwd, source, selected, onTargetChange, onPublish,
+  active, cwd, source, selected, workspaceRoot, onTargetChange, onPublish,
 }: {
   active: boolean
   cwd: string
   source: ReviewDiffSource
   selected?: string
+  workspaceRoot?: string
   onTargetChange: (source: ReviewDiffSource, repository?: string) => void
   onPublish: RightPanelProps['onPublish']
 }) {
@@ -1277,9 +1376,10 @@ function DiffSurface({
   const connected = Boolean(active && client && config && cwd && phase === 'connected')
   const queryClient = useQueryClient()
   const repos = useWorkspaceRepositories(cwd, connected)
-  const current = reviewRepository(repos.data?.entries ?? [], cwd, selected)
+  const target = selected ?? workspaceRoot
+  const current = reviewRepository(repos.data?.entries ?? [], cwd, target)
   const root = current?.root
-  const missing = Boolean(selected && !root)
+  const missing = Boolean(target && !root)
   const { busy, run } = useGitOperation(client, root)
   const unsaved = useUnsavedFiles(client, root)
   // Pin even the default checkout. If it disappears a refresh must never
@@ -1295,7 +1395,8 @@ function DiffSurface({
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null)
   const [filter, setFilter] = useState('')
   const [treeWidth, setTreeWidth] = useState(220)
-  const readable = Boolean(root) || (repos.data === null && !selected)
+  // Legacy daemons can only read the workspace checkout, never a nested target.
+  const readable = Boolean(root) || (repos.data === null && (!selected || selected === workspaceRoot))
   const diffQuery = useQuery({
     queryKey: daemonKeys.workspaceDiff(address, cwd, source, root),
     queryFn: () => collectWorkspaceDiff(client!, cwd, source, root),
@@ -1356,7 +1457,7 @@ function DiffSurface({
     {
       items: REVIEW_SOURCES.map((kind) => ({
         id: kind,
-        label: reviewDiffSourceLabel(kind, t),
+        label: kind === 'branch' ? t('environment.compare_branch') : reviewDiffSourceLabel(kind, t),
         selected: source === kind,
         onSelect: () => {
           onTargetChange(kind, selected ?? root)
@@ -1521,6 +1622,83 @@ function DiffSurface({
   )
 }
 
+function BackgroundGroups({
+  items,
+  onOpenHistory,
+  onOpenItem,
+  onStop,
+}: {
+  items: BackgroundWorkItem[]
+  onOpenHistory?: () => void
+  onOpenItem: (item: BackgroundWorkItem) => void
+  onStop: RightPanelProps['onStopBackgroundWork']
+}) {
+  const { t } = useI18n()
+  const processes: BackgroundWorkItem[] = []
+  const agents: BackgroundWorkItem[] = []
+  const finished: BackgroundWorkItem[] = []
+  for (const entry of items) {
+    if (!showInBackgroundList(entry, Boolean(onOpenHistory))) continue
+    if (!isLiveBackgroundStatus(entry.status)) finished.push(entry)
+    else if (entry.key.kind === 'subagent') agents.push(entry)
+    else processes.push(entry)
+  }
+
+  function row(entry: BackgroundWorkItem) {
+    const key = backgroundKeyId(entry.key)
+    return (
+      <div key={key} {...stylex.props(styles.workRow)}>
+        <Button variant="ghost" size="sm" xstyle={styles.workButton}
+          title={entry.title} onClick={() => onOpenItem(entry)}>
+          <LauncherIcon name={entry.key.kind === 'subagent' ? 'sparkle' : 'terminalSquare'} size="xs" />
+          <span {...stylex.props(styles.tabTitle)}>{entry.title}</span>
+          <span>{t(backgroundStatusKey(entry.status))}</span>
+        </Button>
+        {canStopBackgroundWork(entry) ? (
+          <IconButton icon="stop" size="sm" aria-label={t('background.stop_named', { name: entry.title })}
+            onClick={() => void onStop(entry)} />
+        ) : null}
+      </div>
+    )
+  }
+
+  return (
+    <>
+      <section>
+        <div {...stylex.props(styles.agentHeader)}>
+          <h3 {...stylex.props(styles.workHeading, styles.workGroup)}>
+            <LauncherIcon name="sparkle" size="sm" />
+            {t('background.agents')} ({agents.length})
+          </h3>
+          {onOpenHistory ? (
+            <Button variant="ghost" size="sm" onClick={onOpenHistory}
+              title={t('background.history')} aria-label={t('background.history')}>
+              {t('background.more')}
+              <LauncherIcon name="chevronRight" size="xs" />
+            </Button>
+          ) : null}
+        </div>
+        {agents.map(row)}
+      </section>
+      <section>
+        <h3 {...stylex.props(styles.workHeading, styles.workGroup)}>
+          <LauncherIcon name="terminalSquare" size="sm" />
+          {t('background.processes')} ({processes.length})
+        </h3>
+        {processes.map(row)}
+      </section>
+      {finished.length ? (
+        <details>
+          <summary {...stylex.props(styles.workHeading, styles.disclosure)}>
+            {t('background.finished')} ({finished.length})
+          </summary>
+          {finished.map(row)}
+        </details>
+      ) : null}
+    </>
+  )
+}
+
 function BackgroundSurface({
   onOpenHistory,
   items,
@@ -1536,10 +1714,7 @@ function BackgroundSurface({
 }) {
   const { t } = useI18n()
   const [nowMs, setNowMs] = useState(() => Date.now())
-  const item =
-    items.find((entry) => `${entry.key.kind}:${entry.key.providerId}` === selectedKey)
-    ?? items[0]
-    ?? null
+  const item = items.find((entry) => backgroundKeyId(entry.key) === selectedKey)
   const isLive = Boolean(item && isLiveBackgroundStatus(item.status))
 
   useEffect(() => {
@@ -1548,11 +1723,17 @@ function BackgroundSurface({
     return () => window.clearInterval(timer)
   }, [isLive])
 
-  const history = onOpenHistory && (
-    <Button variant="secondary" size="sm" onClick={onOpenHistory}>{t('background.history')}</Button>
-  )
   if (!item) {
-    return <div {...stylex.props(styles.emptyCenter)}>{t('background.no_work')}{history}</div>
+    return (
+      <div {...stylex.props(styles.bgBody)}>
+        <BackgroundGroups
+          items={items}
+          onOpenHistory={onOpenHistory}
+          onOpenItem={(entry) => onSelectItem(backgroundKeyId(entry.key))}
+          onStop={onStop}
+        />
+      </div>
+    )
   }
 
   const elapsedSec = Math.max(
@@ -1562,28 +1743,15 @@ function BackgroundSurface({
 
   return (
     <div {...stylex.props(styles.bgBody)}>
-      {items.length > 1 ? (
-        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-          {items.map((candidate) => {
-            const key = `${candidate.key.kind}:${candidate.key.providerId}`
-            const selected = key === `${item.key.kind}:${item.key.providerId}`
-            return (
-              <Button
-                key={key}
-                size="sm"
-                variant={selected ? 'secondary' : 'ghost'}
-                onClick={() => onSelectItem(key)}
-              >
-                <LauncherIcon
-                  name={candidate.key.kind === 'subagent' ? 'sparkle' : 'terminalSquare'}
-                  size="xs"
-                />
-                <span>{candidate.title}</span>
-              </Button>
-            )
-          })}
-        </div>
-      ) : null}
+      <div {...stylex.props(styles.historyControls)}>
+        <Button size="sm" variant="ghost" onClick={() => onSelectItem('')}>
+          <LauncherIcon name="arrowLeft" size="xs" />
+          {t('background.title')}
+        </Button>
+        {onOpenHistory ? (
+          <Button variant="secondary" size="sm" onClick={onOpenHistory}>{t('background.history')}</Button>
+        ) : null}
+      </div>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
           {isLive ? <PulseDot /> : null}
@@ -1599,7 +1767,6 @@ function BackgroundSurface({
           </Button>
         ) : null}
       </div>
-      {history}
       <WorkDetails item={item} />
       {item.outputTruncated ? (
         <span style={{ fontSize: 11, color: 'var(--color-warning)' }}>{t('diff.truncated')}</span>
@@ -1633,17 +1800,59 @@ function WorkDetails({ item }: { item: BackgroundWorkItem }) {
   )
 }
 
-function SubagentHistory({ client, scope, sessionId }: {
+function SubagentHistory({ client, scope, sessionId, backgroundWork }: {
   client: LauncherClient
   scope: [string, number]
   sessionId: string
+  backgroundWork: BackgroundWorkItem[]
 }) {
   const { t, locale } = useI18n()
   const [page, setPage] = useState(firstSubagentPage)
   const query = useQuery(subagentHistoryQuery(client, scope, sessionId, page))
+  const recordId = page.record?.id
+  // Output pages carry no metadata. The exclusive before cursor seeks straight
+  // to this run even after newer runs have pushed it off the original page.
+  const lookup = subagentHistoryQuery(client, scope, sessionId, {
+    before: recordId === undefined ? [] : [recordId + 1], offsets: [],
+  })
+  const metadata = useQuery({
+    ...lookup,
+    queryKey: [...lookup.queryKey, 'record'],
+    enabled: false,
+    queryFn: async () => {
+      const result = await lookup.queryFn()
+      const row = result.type === 'subagentHistory'
+        ? result.entries.find((entry) => entry.id === recordId) : undefined
+      if (!row) throw new Error(t('background.unavailable'))
+      return row
+    },
+  })
+  const item = metadata.data?.item ?? page.record?.item
+  const fetching = query.isFetching || metadata.isFetching
+  const error = query.error ?? metadata.error
+  function refresh() {
+    void query.refetch()
+    if (recordId !== undefined) void metadata.refetch()
+  }
+
+  // The daemon pages both active and finished runs by durable record ID.
+  // Local children signal lifecycle changes only, never supply additional rows.
+  const runs = JSON.stringify(backgroundWork
+    .filter((entry) => entry.key.kind === 'subagent')
+    .map((entry) => [entry.key.providerId, entry.startedAtMs, entry.status]))
+  const previousRuns = useRef(runs)
+  const { refetch } = query
+  const { refetch: refreshMetadata } = metadata
+  useEffect(() => {
+    if (previousRuns.current === runs || fetching) return
+    previousRuns.current = runs
+    // Leave the current output page and its text selection intact.
+    if (!item) void refetch()
+    else if (isLiveBackgroundStatus(item.status)) void refreshMetadata()
+  }, [runs, fetching, item, refetch, refreshMetadata])
+
   const data = query.data
   const nav = subagentNavigation(page, data)
-  const item = page.record?.item
   const date = (ms: number) => new Date(ms).toLocaleString(locale)
   return (
     <div key={page.record?.id ?? 'list'} {...stylex.props(styles.bgBody)}>
@@ -1653,10 +1862,10 @@ function SubagentHistory({ client, scope, sessionId }: {
             <LauncherIcon name="arrowLeft" size="xs" />
             {t('background.back_to_history')}
           </Button>
-        ) : <strong>{t('background.history')}</strong>}
+        ) : null}
         <IconButton
-          icon="rotateCw" size="sm" aria-label={t('common.refresh')}
-          disabled={query.isFetching} onClick={() => void query.refetch()}
+          icon="rotateCw" size="sm" aria-label={t('common.refresh')} xstyle={styles.refreshHistory}
+          disabled={fetching} onClick={refresh}
         />
       </div>
       {item ? (
@@ -1680,10 +1889,10 @@ function SubagentHistory({ client, scope, sessionId }: {
           </Button>
         </div>
       ) : null}
-      {query.isError ? (
+      {error ? (
         <div role="alert" {...stylex.props(styles.historyControls)}>
-          {query.error.message}
-          <Button size="sm" onClick={() => void query.refetch()}>{t('common.retry')}</Button>
+          {error.message}
+          <Button size="sm" disabled={fetching} onClick={refresh}>{t('common.retry')}</Button>
         </div>
       ) : null}
       {query.isPending ? <div role="status">{t('common.loading')}</div> : null}

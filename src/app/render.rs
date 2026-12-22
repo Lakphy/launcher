@@ -332,12 +332,16 @@ impl Launcher {
             .flex_col()
             .child(if empty {
                 let width = self.chat_viewport_width(window);
-                let repositories = self.render_repository_card(
-                    repository_card::CardSite::Greeting,
-                    (width - 2.0 * tokens::space::XL).min(CONTENT_MAX_WIDTH),
-                    window,
-                    cx,
-                );
+                let repositories = if self.right_panel_visible || self.right_panel_slide.is_some() {
+                    None
+                } else {
+                    self.render_repository_card(
+                        repository_card::CardSite::Greeting,
+                        (width - 2.0 * tokens::space::XL).min(CONTENT_MAX_WIDTH),
+                        window,
+                        cx,
+                    )
+                };
                 self.render_empty_state(width, repositories, window, cx)
                     .into_any_element()
             } else {

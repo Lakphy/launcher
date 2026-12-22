@@ -1,3 +1,23 @@
+import { canStopBackgroundWork, isLiveBackgroundStatus, type BackgroundWorkItem } from '@launcher/client'
+
+// Foreground command output remains reachable from its transcript activity.
+export function showInBackgroundList(item: BackgroundWorkItem, hasSubagentRuns = false) {
+  // Older daemons have no run archive. Keep their completed children accessible.
+  if (item.key.kind === 'subagent' && hasSubagentRuns) return isLiveBackgroundStatus(item.status)
+  // A pending stop revokes the button before the process actually exits.
+  return item.key.kind !== 'process' || item.background || item.status === 'stopping' || canStopBackgroundWork(item)
+}
+
+export function liveBackgroundCount(items: BackgroundWorkItem[]) {
+  return items.filter((item) => isLiveBackgroundStatus(item.status) && showInBackgroundList(item)).length
+}
+
+// A review owns its manual width for the life of its tab. Opening it must
+// never write an automatic expansion into the normal panel preference.
+export function rightPanelWidthForTab(normal: number, tab?: { kind: string; reviewWidth?: number }) {
+  return tab?.kind === 'diff' ? tab.reviewWidth ?? Math.max(normal, 820) : normal
+}
+
 export interface FilePanelTabShape {
   id: string
   surface: string

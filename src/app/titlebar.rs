@@ -1,5 +1,7 @@
 use super::*;
 
+mod controls;
+
 pub(super) fn page_title(page: AppPage) -> String {
     match page {
         AppPage::General => tr!("settings.general"),
@@ -355,7 +357,7 @@ impl Launcher {
                         .flex()
                         .items_center()
                         .gap(px(4.0))
-                        .child(self.render_background_work_summary(cx))
+                        .child(self.render_session_controls(cx))
                         .when(!self.right_panel_visible, |controls| {
                             controls
                                 .when(self.fps_counter_visible, |controls| {

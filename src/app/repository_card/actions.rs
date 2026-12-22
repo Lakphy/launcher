@@ -1,6 +1,74 @@
 //! Row actions keep the clicked checkout independent of the task's cwd.
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RowLayout {
+    Full,
+    LocalBranch,
+    Compact,
+    MenuOnly,
+}
+
+impl RowLayout {
+    pub(super) fn for_width(site: CardSite, width: f32) -> Self {
+        if site == CardSite::Overview && width < 320.0 {
+            Self::MenuOnly
+        } else if width < 394.0 {
+            Self::Compact
+        } else if width < 480.0 {
+            // A repository name and text buttons leave room for the local
+            // branch here. The remote is still available in the tooltip.
+            Self::LocalBranch
+        } else {
+            Self::Full
+        }
+    }
+
+    pub(super) fn compact(self) -> bool {
+        matches!(self, Self::Compact | Self::MenuOnly)
+    }
+}
+
+/// A pinned row can move while its menu is open. Never resolve a click by
+/// display index, or infer the workspace checkout from the first visible row.
+#[derive(Clone)]
+struct RowTarget {
+    session: Option<Uuid>,
+    workspace: PathBuf,
+    root: PathBuf,
+    legacy: bool,
+}
+
+impl RowTarget {
+    fn is_current(&self, app: &Launcher) -> bool {
+        app.state.selected_session == self.session
+            && app.active_right_panel_surface().is_none()
+            && app
+                .selected_workspace_path()
+                .or_else(|| app.selected_project().map(|project| project.path.as_path()))
+                == Some(self.workspace.as_path())
+            && if self.legacy {
+                app.legacy_workspace_checkout(&self.workspace) == Some(self.root.as_path())
+            } else {
+                app.repository_card
+                    .review_checkout(&self.workspace, Some(&self.root))
+                    .is_some()
+            }
+    }
+
+    fn workspace_checkout(&self) -> bool {
+        self.workspace.starts_with(&self.root)
+    }
+
+    fn can_commit(&self, app: &Launcher) -> bool {
+        app.pending_commit_repository().is_none()
+            && !app.repository_busy(&self.root)
+            && (!self.workspace_checkout()
+                || (app.workspace_has_checkout()
+                    && app.repository_root(&self.workspace) == self.root))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum RemoteAction {
     Fetch,
@@ -56,17 +124,146 @@ pub(super) struct RowControls {
 }
 
 impl Launcher {
+    pub(super) fn repository_actions_menu(
+        &self,
+        root: &Path,
+        label: SharedString,
+        remote: Option<&RepoStatus>,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let workspace = self.selected_workspace_path().or_else(|| {
+            self.selected_project()
+                .map(|project| project.path.as_path())
+        })?;
+        let target = RowTarget {
+            session: self.state.selected_session,
+            workspace: workspace.to_owned(),
+            root: root.to_owned(),
+            legacy: self
+                .repository_card
+                .snapshot(workspace)?
+                .legacy_checkout
+                .is_some(),
+        };
+        let menu_only = remote.is_some();
+        let handle = self.menu_handle(format!("repository-actions-{}", root.display()), cx);
+        let commit_pending = self.pending_commit_repository() == Some(root);
+        let commit_label = if commit_pending {
+            self.commit_operation_status_label()?
+        } else if target.workspace_checkout() {
+            tr!("environment.commit_or_push")
+        } else {
+            tr!("commit.commit")
+        };
+        let compare_label = tr!("environment.compare_branch");
+        let busy = self.repository_busy(root);
+        let trigger = button(
+            SharedString::from(format!("repository-more-{}", root.display())),
+            ButtonVariant::Ghost,
+            ButtonSize::Sm,
+            false,
+            &theme,
+        )
+        .size(sp(23.0))
+        .px(px(0.0))
+        .when(handle.is_open(), |el| el.bg(theme.overlay_strong))
+        .tooltip(Tooltip::text(format!(
+            "{label} · {commit_label} · {compare_label}"
+        )))
+        .child(if commit_pending || (menu_only && busy) {
+            motion::spin_slow(icon("icons/loader-circle.svg", 14.0, theme.text_secondary))
+        } else {
+            icon("icons/ellipsis.svg", 14.0, theme.text_secondary).into_any_element()
+        });
+        let can_commit = target.can_commit(self);
+        let can_pull =
+            !busy && remote.is_some_and(|status| RemoteAction::Pull.unavailable(status).is_none());
+        let weak = cx.entity().downgrade();
+        Some(dropdown_menu(
+            trigger,
+            SharedString::from(format!("repository-actions-menu-{}", root.display())),
+            &handle,
+            MenuAlign::BelowRight,
+            move |_| {
+                let commit_target = target.clone();
+                let commit_weak = weak.clone();
+                let compare_target = target.clone();
+                let compare_weak = weak.clone();
+                let mut items = vec![
+                    MenuItem::Header(label.clone()),
+                    MenuItem::new(commit_label.clone(), move |window, cx| {
+                        let _ = commit_weak.update(cx, |app, cx| {
+                            if !commit_target.is_current(app) || !commit_target.can_commit(app) {
+                                return;
+                            }
+                            if commit_target.workspace_checkout() {
+                                app.open_commit_dialog(window, cx);
+                            } else {
+                                app.open_review_commit_dialog(
+                                    commit_target.workspace.clone(),
+                                    commit_target.root.clone(),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
+                    })
+                    .icon("icons/git-commit-horizontal.svg")
+                    .disabled(!can_commit),
+                    MenuItem::new(compare_label.clone(), move |_, cx| {
+                        let _ = compare_weak.update(cx, |app, cx| {
+                            if compare_target.is_current(app) {
+                                app.open_review(
+                                    (!compare_target.legacy).then(|| compare_target.root.clone()),
+                                    ReviewDiffSource::Branch,
+                                    cx,
+                                );
+                            }
+                        });
+                    })
+                    .icon("icons/git-branch.svg"),
+                ];
+                if menu_only {
+                    items.push(MenuItem::Separator);
+                    for (op, glyph, enabled) in [
+                        (RemoteAction::Fetch, "icons/cloud-download.svg", !busy),
+                        (RemoteAction::Pull, "icons/download.svg", can_pull),
+                    ] {
+                        let target = target.clone();
+                        let weak = weak.clone();
+                        items.push(
+                            MenuItem::new(op.label(), move |_, cx| {
+                                let _ = weak.update(cx, |app, cx| {
+                                    if target.is_current(app) {
+                                        app.sync_repository(&target.root, op, cx);
+                                    }
+                                });
+                            })
+                            .icon(glyph)
+                            .disabled(!enabled),
+                        );
+                    }
+                }
+                items
+            },
+        ))
+    }
+
     pub(super) fn repository_controls(
         &self,
         site: CardSite,
         row: &Row,
         status: &RepoStatus,
         index: usize,
-        compact: bool,
+        layout: RowLayout,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> RowControls {
         let prefix = site.slot_prefix();
+        let compact = layout.compact();
+        let menu_only = layout == RowLayout::MenuOnly;
         let session = self.state.selected_session;
         let pending = self.repository_card.operations.get(&row.root);
         let disabled_by_operation = self.repository_busy(&row.root);
@@ -78,6 +275,7 @@ impl Launcher {
             .children(
                 [RemoteAction::Fetch, RemoteAction::Pull]
                     .into_iter()
+                    .filter(|_| !menu_only)
                     .map(|op| {
                         let root = row.root.clone();
                         let disabled = op.unavailable(status);
@@ -145,7 +343,16 @@ impl Launcher {
                                 }
                             })
                     }),
-            );
+            )
+            .when(site == CardSite::Overview, |bar| {
+                bar.children(self.repository_actions_menu(
+                    &row.root,
+                    row.label.clone(),
+                    menu_only.then_some(status),
+                    theme,
+                    cx,
+                ))
+            });
         let reviews = div()
             .flex()
             .min_w_0()
@@ -173,8 +380,7 @@ impl Launcher {
                 .into_iter()
                 .map(|(id, source, label, count, tone)| {
                     let root = row.root.clone();
-                    let focus = self
-                        .transcript_control_focus(format!("{prefix}-{id}-{index}"), cx);
+                    let focus = self.transcript_control_focus(format!("{prefix}-{id}-{index}"), cx);
                     let tip = tr!(
                         "repositories.review",
                         repo = row.label.clone(),
@@ -464,5 +670,41 @@ impl Launcher {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overview_folds_remote_actions_only_when_the_row_is_narrow() {
+        let inset = tokens::size::WINDOW_EDGE_INSET + 2.0 + 2.0 * tokens::space::LG;
+        let overview = |width: f32| RowLayout::for_width(CardSite::Overview, width - inset);
+        assert_eq!(overview(280.0), RowLayout::MenuOnly);
+        assert_eq!(overview(410.0), RowLayout::Compact);
+        assert_eq!(overview(460.0), RowLayout::LocalBranch);
+        assert_eq!(overview(540.0), RowLayout::Full);
+        assert_eq!(
+            RowLayout::for_width(CardSite::Greeting, 240.0),
+            RowLayout::Compact
+        );
+    }
+
+    #[test]
+    fn only_the_enclosing_checkout_can_include_unstaged_files() {
+        let workspace_checkout = |workspace: &str, root: &str| {
+            RowTarget {
+                session: None,
+                workspace: workspace.into(),
+                root: root.into(),
+                legacy: false,
+            }
+            .workspace_checkout()
+        };
+        assert!(workspace_checkout("app", "app"));
+        assert!(workspace_checkout("app/src", "app"));
+        assert!(!workspace_checkout("app", "app/.launcher-cache/cua-host"));
+        assert!(!workspace_checkout("parent", "parent/only-child"));
     }
 }

@@ -4,6 +4,7 @@ import {
   containsWorkspace,
   pullBlockedReason,
   repositoryLabel,
+  reviewCommitTarget,
   reviewFiles,
   reviewRepository,
   syncFailure,
@@ -30,6 +31,18 @@ test('keeps the selected checkout even with a parent or an unavailable status', 
 test('workspace membership respects path boundaries', () => {
   expect(containsWorkspace('/project', '/project-backup')).toBe(false)
   expect(containsWorkspace('/project/', '/project/src')).toBe(true)
+})
+
+test('review publishes only the selected checkout and allows legacy workspace comparison', () => {
+  expect(reviewCommitTarget(null, root.root, root.root, undefined)).toEqual({})
+  expect(reviewCommitTarget(null, root.root, child.root, undefined)).toBeUndefined()
+  expect(reviewCommitTarget(null, root.root, root.root, child.root)).toBeUndefined()
+  expect(reviewCommitTarget(undefined, root.root, undefined, undefined)).toBeUndefined()
+  expect(reviewCommitTarget([root], root.root, child.root, undefined)).toBeUndefined()
+  expect(reviewCommitTarget([root, child], root.root, child.root, root.root)).toBeUndefined()
+  expect(reviewCommitTarget([child], undefined, undefined, undefined)).toBeUndefined()
+  expect(reviewCommitTarget([child], undefined, child.root, undefined)).toEqual({ repository: child.root })
+  expect(reviewCommitTarget([root, child], root.root, undefined, undefined)).toEqual({ repository: root.root })
 })
 
 test('pull requires a known upstream and a clean checkout and editor', () => {

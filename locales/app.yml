@@ -674,6 +674,10 @@ repositories.failed:
   en: "Could not read Git status"
 repositories.refresh:
   en: "Refresh repositories"
+repositories.expand:
+  en: "Show more (%{count})"
+repositories.collapse:
+  en: "Collapse"
 repositories.pin:
   en: "Pin repository to top"
 repositories.unpin:
@@ -1576,10 +1580,6 @@ right_panel.quick_access:
   en: "Quick access"
 right_panel.copy_path:
   en: "Copy workspace path"
-right_panel.show_repositories:
-  en: "Show Git details"
-right_panel.hide_repositories:
-  en: "Hide Git details"
 right_panel.browser:
   en: Browser
 right_panel.terminal:
@@ -1656,8 +1656,8 @@ open_in.choose:
 
 environment.title:
   en: Environment
-environment.summary:
-  en: Environment and background work
+environment.session_info:
+  en: Session info
 environment.changes:
   en: Changes
 environment.commit_or_push:
@@ -1730,10 +1730,14 @@ background.processes:
   en: Background processes
 background.agents:
   en: Subagents
+background.finished:
+  en: Finished
+background.more:
+  en: More
 background.history:
-  en: Subagent history
+  en: Subagent runs
 background.no_history:
-  en: No subagent history
+  en: No subagent runs
 background.earlier:
   en: Earlier
 background.later:
@@ -1743,11 +1747,11 @@ background.previous_page:
 background.next_page:
   en: Next page
 background.back_to_history:
-  en: Back to history
+  en: Back to runs
 background.page:
   en: "Page %{number}"
 background.history_unsupported:
-  en: Update the daemon to view subagent history.
+  en: Update the daemon to view all subagent runs.
 background.process:
   en: Process
 background.monitor:

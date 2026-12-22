@@ -1985,7 +1985,7 @@ mod tests {
         let mut terminal_state = RightPanelSessionState::empty(true);
         terminal_state.surfaces = vec![RightPanelSurface::Terminal(terminal_id)];
         terminal_state.active_surface = Some(0);
-        terminal_state.repositories_expanded = true;
+        terminal_state.review_width = Some(612.0);
         let target = ReviewTarget::new(
             "app".into(),
             Some("app/child".into()),
@@ -1997,7 +1997,7 @@ mod tests {
 
         let other_state = RightPanelSessionState::take_or_closed(&mut states, other_session);
         assert!(!other_state.visible);
-        assert!(!other_state.repositories_expanded);
+        assert_eq!(other_state.review_width, None);
         assert_eq!(other_state.diff_target, ReviewTarget::default());
         assert!(other_state.surfaces.is_empty());
         assert_eq!(other_state.active_surface, None);
@@ -2005,7 +2005,7 @@ mod tests {
 
         let restored = RightPanelSessionState::take_or_closed(&mut states, session_with_terminal);
         assert!(restored.visible);
-        assert!(restored.repositories_expanded);
+        assert_eq!(restored.review_width, Some(612.0));
         assert_eq!(restored.diff_target, target);
         assert_eq!(
             restored.surfaces,
@@ -2173,7 +2173,7 @@ impl Launcher {
             visible: self.right_panel_visible,
             surfaces: std::mem::take(&mut self.right_panel_surfaces),
             active_surface: self.right_panel_active_surface.take(),
-            repositories_expanded: self.right_panel_repositories_expanded,
+            review_width: self.right_panel_review_width.take(),
             tabs_scroll_handle: std::mem::replace(
                 &mut self.right_panel_tabs_scroll_handle,
                 ScrollHandle::new(),
@@ -2194,7 +2194,7 @@ impl Launcher {
         self.right_panel_visible = state.visible;
         self.right_panel_surfaces = state.surfaces;
         self.right_panel_active_surface = state.active_surface;
-        self.right_panel_repositories_expanded = state.repositories_expanded;
+        self.right_panel_review_width = state.review_width;
         self.right_panel_tabs_scroll_handle = state.tabs_scroll_handle;
         self.right_panel_pending_tab_reveal = state.pending_tab_reveal;
         self.right_panel_expanded_paths = state.expanded_paths;
@@ -2322,9 +2322,6 @@ impl Launcher {
         let reusable_index = reusable_surface_index(&self.right_panel_surfaces, &surface);
         if matches!(&surface, RightPanelSurface::File(_)) {
             self.ensure_initial_right_panel_file_editor_width();
-        }
-        if surface == RightPanelSurface::Diff && reusable_index.is_none() {
-            self.right_panel_width = widened_panel_width_for_review(self.right_panel_width);
         }
         if let Some(terminal_id) = surface.terminal_id() {
             self.ensure_right_panel_terminal(terminal_id, cx);
@@ -2526,6 +2523,9 @@ impl Launcher {
         if self.right_panel_surfaces[index] == RightPanelSurface::SubagentHistory {
             self.close_subagent_history();
         }
+        if self.right_panel_surfaces[index] == RightPanelSurface::Diff {
+            self.right_panel_review_width = None;
+        }
         self.right_panel_surfaces.remove(index);
         let closed_active = self.right_panel_active_surface == Some(index);
         let next = active_tab_after_close(
@@ -2586,11 +2586,28 @@ impl Launcher {
 
     pub(super) fn render_right_panel_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = Theme::current(cx);
+        let activity = self.background_activity_summary();
+        let toggle = tr!("right_panel.toggle");
+        let tip = if activity.is_empty() {
+            toggle
+        } else {
+            format!("{toggle} · {activity}")
+        };
         toolbar_icon_button("toggle-right-panel", "icons/panel-right.svg", theme)
+            .relative()
+            .when(!activity.is_empty(), |button| {
+                button.child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .right(px(4.0))
+                        .child(pulse_dot(5.0, theme.accent)),
+                )
+            })
             .track_focus(&self.transcript_control_focus("toggle-right-panel", cx))
             .tab_index(0)
             .tab_stop(true)
-            .tooltip(Tooltip::text(tr!("right_panel.toggle")))
+            .tooltip(Tooltip::text(tip))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_activation(cx, |this, _, cx| {
                 this.set_right_panel_visible(!this.right_panel_visible, cx);
@@ -2616,24 +2633,31 @@ impl Launcher {
             self.right_panel_pending_terminal_focus = None;
         }
         let active = self.active_right_panel_surface().cloned();
-        let mut repositories = repository_card::CardSite::right_panel(
+        // Review needs its picker even when opened directly. In a plain
+        // parent directory, discovery also enables Review in the add-tab menu.
+        if self.right_panel_visible
+            && active.is_some()
+            && (active == Some(RightPanelSurface::Diff) || !self.workspace_has_checkout())
+            && self
+                .selected_session()
+                .is_none_or(|session| session.detail_loaded)
+        {
+            self.request_workspace_repositories(cx);
+        }
+        let repositories = repository_card::CardSite::right_panel(
             self.selected_session(),
             self.right_panel_visible,
-            active.is_none(),
+            active.as_ref(),
         )
         .and_then(|site| {
             let inner = width - tokens::size::WINDOW_EDGE_INSET - 2.0;
-            let available = if active.is_none() {
-                (inner - 2.0 * tokens::space::LG)
-                    .min(f32::from(sp(560.0).to_pixels(window.rem_size())))
-            } else {
-                inner
-            };
+            let available = (inner - 2.0 * tokens::space::LG)
+                .min(f32::from(sp(560.0).to_pixels(window.rem_size())));
             self.render_repository_card(site, available, window, cx)
         });
         let body = match active {
             None => self
-                .render_right_panel_chooser(repositories.take(), cx)
+                .render_right_panel_chooser(repositories, cx)
                 .into_any_element(),
             Some(RightPanelSurface::SubagentHistory) => self.render_subagent_history(window, cx),
             Some(RightPanelSurface::BackgroundWork { key, .. }) => self
@@ -2713,7 +2737,6 @@ impl Launcher {
                             .border_color(theme.border)
                             .overflow_hidden()
                             .relative()
-                            .children(repositories)
                             .child(body),
                     ),
             )
@@ -3419,7 +3442,8 @@ impl Launcher {
                     )
                     .child(tools),
             )
-            .children(repositories);
+            .children(repositories)
+            .children(self.render_background_overview(cx));
 
         div()
             .flex_1()
@@ -4574,13 +4598,10 @@ impl Launcher {
             .active(|style| style.bg(theme.overlay_strong))
             .child(refresh_icon)
             .tooltip(|window, cx| Tooltip::new(tr!("diff.refresh")).build(window, cx))
-            .on_click(cx.listener(|this, _, _, cx| this.refresh_right_panel_diff(cx)))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.refresh_right_panel_diff(cx);
-                    cx.stop_propagation();
-                }
-            }));
+            .on_activation(cx, |this, _, cx| {
+                this.refresh_revealed_repositories();
+                this.refresh_right_panel_diff(cx);
+            });
 
         let tools = div()
             .h(px(42.0))

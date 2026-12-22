@@ -30,7 +30,6 @@ import {
   useTaskState,
   useWorkspaceGitAccess,
 } from '@/hooks/use-daemon-data'
-import { useCopyFeedback } from '@/hooks/use-copy-feedback'
 import { invalidateGitQueries, useUnsavedFiles } from '@/hooks/use-git-operation'
 import { useDocumentTitle } from '@/hooks/use-document-title'
 import {
@@ -50,8 +49,8 @@ import {
   type WorkspaceRepositories,
 } from '@/lib/daemon-api'
 import { useDaemon } from '@/lib/daemon-context'
-import { reviewRepository } from '@/lib/git-review'
-import { backgroundStatusKey, useI18n } from '@/lib/i18n'
+import { reviewCommitTarget } from '@/lib/git-review'
+import { useI18n } from '@/lib/i18n'
 import {
   composerDraftFor,
   composerDraftId,
@@ -69,7 +68,7 @@ import {
   writeRememberedNavigation,
 } from '@/lib/navigation-memory'
 import { isProjectlessProject, projectDisplayName } from '@/lib/project-presentation'
-import { openFileInPanel } from '@/lib/right-panel-state'
+import { liveBackgroundCount, openFileInPanel, rightPanelWidthForTab } from '@/lib/right-panel-state'
 import {
   isProviderSettingsPage,
   providerKindFromSettingsPage,
@@ -78,7 +77,7 @@ import {
   type SettingsPageId,
 } from '@/lib/router'
 import { useRuntime } from '@/lib/runtime-context'
-import { canStopBackgroundWork, isLiveBackgroundStatus, supportsSubagentHistory, type BackgroundWorkItem } from '@launcher/client'
+import { backgroundKeyId, supportsSubagentHistory, type BackgroundWorkItem } from '@launcher/client'
 import { pressEscapeStop, type EscapeStopArm } from '@/lib/escape-stop'
 import {
   browserComposerPreferenceStorage,
@@ -96,12 +95,12 @@ import { LauncherIcon, providerMeta } from './launcher-icon'
 import { PanelResizeHandle } from './panel-resize-handle'
 import {
   Button,
-  FloatingPopover,
   HintTooltip,
   IconButton,
   PulseDot,
 } from './primitives'
 import { RightPanel, type RightPanelTab } from './right-panel'
+import { SessionInfo } from './session-info'
 import { SettingsView } from './settings-view'
 import { Sidebar } from './sidebar'
 import { TaskSwitcher } from './task-switcher'
@@ -231,57 +230,15 @@ const styles = stylex.create({
     lineHeight: fonts.bodyLine,
     color: colors.textTertiary,
   },
-  envPopover: {
-    width: 300,
-    maxHeight: 'min(70vh, 520px)',
-    overflowY: 'auto',
-    padding: 12,
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 10,
+  panelButton: {
+    display: 'inline-flex',
+    position: 'relative',
   },
-  envRow: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    fontSize: fonts.subhead,
-    color: colors.textSecondary,
-  },
-  envMono: {
-    fontFamily: fonts.mono,
-    fontSize: fonts.caption,
-    color: colors.textTertiary,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    maxWidth: 170,
-  },
-  bgItemRow: {
-    width: '100%',
-    paddingBlock: 6,
-    paddingInline: 8,
-    borderRadius: radii.sm,
-    backgroundColor: {
-      default: colors.surface,
-      ':hover': colors.overlay,
-    },
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.border,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    fontSize: fonts.subhead,
-    cursor: 'pointer',
-    textAlign: 'left',
-    transitionProperty: 'background-color, border-color, transform',
-    transitionDuration: '120ms',
-    transform: {
-      default: 'scale(1)',
-      ':active': 'scale(0.99)',
-    },
+  liveIndicator: {
+    position: 'absolute',
+    top: 4,
+    right: 4,
+    pointerEvents: 'none',
   },
 })
 
@@ -310,7 +267,6 @@ export function LauncherApp() {
   const composerDraftsQuery = useComposerDrafts()
   const probes = useProviderProbes()
   const detections = useProviderDetections()
-  const { copyText } = useCopyFeedback()
 
   const projects = taskStateQuery.data?.projects ?? EMPTY_PROJECTS
   const sessions = taskStateQuery.data?.sessions ?? EMPTY_SESSIONS
@@ -335,7 +291,7 @@ export function LauncherApp() {
   const [rightPanelOpen, setRightPanelOpenState] = useState(() =>
     readStoredBool('launcher.layout.right-panel-open', false),
   )
-  const [rightPanelWidth, setRightPanelWidthState] = useState(() =>
+  const [normalPanelWidth, setRightPanelWidthState] = useState(() =>
     readStoredWidth('launcher.layout.right-panel-width', 460, 280, 1000),
   )
 
@@ -386,21 +342,6 @@ export function LauncherApp() {
       return value
     })
   }, [])
-
-  const clampedWidths = useMemo(() => {
-    const available = Math.max(0, viewportWidth - MAIN_PANEL_MIN_WIDTH)
-    let sw = sidebarOpen ? sidebarWidth : 0
-    let rw = rightPanelOpen ? rightPanelWidth : 0
-    if (sw + rw > available) {
-      if (rw > 0) {
-        rw = Math.max(240, Math.min(rw, Math.max(0, available - (sw > 0 ? Math.min(sw, 240) : 0))))
-      }
-      if (sw > 0 && sw + rw > available) {
-        sw = Math.max(180, Math.min(sw, Math.max(0, available - rw)))
-      }
-    }
-    return { sidebar: sw, rightPanel: rw }
-  }, [viewportWidth, sidebarOpen, sidebarWidth, rightPanelOpen, rightPanelWidth])
 
   const [rightPanelBySession, setRightPanelBySession] = useState<
     Record<string, SessionRightPanelState>
@@ -543,6 +484,40 @@ export function LauncherApp() {
   const { branches: { data: branchSnapshot }, canReview, outsideCheckout } = git
   const hasUnsavedFiles = useUnsavedFiles(client, branchSnapshot?.repository ?? activeCwd)
 
+  const currentPanel = effectiveSessionId ? rightPanelBySession[effectiveSessionId] : undefined
+  const activePanelTab = currentPanel?.tabs.find((tab) => tab.id === currentPanel.activeTabId)
+    ?? currentPanel?.tabs[0]
+  const reviewing = isChatRoute && rightPanelOpen && canReview && activePanelTab?.kind === 'diff'
+  const rightPanelWidth = rightPanelWidthForTab(normalPanelWidth, reviewing ? activePanelTab : undefined)
+  function resizeRightPanel(width: number) {
+    if (!reviewing || !effectiveSessionId) {
+      setRightPanelWidth(width)
+      return
+    }
+    setRightPanelBySession((prev) => {
+      const panel = prev[effectiveSessionId]
+      if (!panel) return prev
+      const tabs = panel.tabs.map((tab) => tab.id === activePanelTab.id && tab.kind === 'diff'
+        ? { ...tab, reviewWidth: width } : tab)
+      return { ...prev, [effectiveSessionId]: { ...panel, tabs } }
+    })
+  }
+
+  const clampedWidths = useMemo(() => {
+    const available = Math.max(0, viewportWidth - MAIN_PANEL_MIN_WIDTH)
+    let sw = sidebarOpen ? sidebarWidth : 0
+    let rw = rightPanelOpen ? rightPanelWidth : 0
+    if (sw + rw > available) {
+      if (rw > 0) {
+        rw = Math.max(240, Math.min(rw, Math.max(0, available - (sw > 0 ? Math.min(sw, 240) : 0))))
+      }
+      if (sw > 0 && sw + rw > available) {
+        sw = Math.max(180, Math.min(sw, Math.max(0, available - rw)))
+      }
+    }
+    return { sidebar: sw, rightPanel: rw }
+  }, [viewportWidth, sidebarOpen, sidebarWidth, rightPanelOpen, rightPanelWidth])
+
   if (effectiveDraftSession?.workspace?.kind === 'newWorktree' && (projectless || outsideCheckout)) {
     setDraftSession({ ...effectiveDraftSession, workspace: { kind: 'local' } })
   }
@@ -677,8 +652,7 @@ export function LauncherApp() {
     (tab: RightPanelTab) => {
       if (!effectiveSessionId) return
       setRightPanelOpen(true)
-      if (tab.kind === 'diff') setRightPanelWidth((w) => Math.max(w, 820))
-      if (tab.kind === 'files') setRightPanelWidth((w) => Math.max(w, 500))
+      if (tab.kind === 'files' && !reviewing) setRightPanelWidth((w) => Math.max(w, 500))
       setRightPanelBySession((prev) => {
         const existing = prev[effectiveSessionId] ?? { tabs: [], activeTabId: null }
         const reusable =
@@ -686,8 +660,11 @@ export function LauncherApp() {
             ? existing.tabs.find((item) => item.kind === 'files' && item.selectedPath === tab.selectedPath)
               ?? existing.tabs.find((item) => item.kind === 'files' && !item.selectedPath)
             : tab.kind === 'diff'
-              ? existing.tabs.find((item) => item.kind === 'diff' && item.id === existing.activeTabId)
-                ?? existing.tabs.find((item) => item.kind === 'diff')
+              ? tab.repository
+                ? existing.tabs.find((item) => item.kind === 'diff'
+                    && item.workspace === tab.workspace && item.repository === tab.repository)
+                : existing.tabs.find((item) => item.kind === 'diff' && item.id === existing.activeTabId)
+                  ?? existing.tabs.find((item) => item.kind === 'diff')
               : tab.kind === 'subagentHistory'
                 ? existing.tabs.find((item) => item.kind === 'subagentHistory')
                 : tab.kind === 'background'
@@ -719,7 +696,7 @@ export function LauncherApp() {
         }
       })
     },
-    [effectiveSessionId, setRightPanelOpen, setRightPanelWidth],
+    [effectiveSessionId, reviewing, setRightPanelOpen, setRightPanelWidth],
   )
 
   const handleOpenFile = useCallback(
@@ -734,15 +711,17 @@ export function LauncherApp() {
   )
 
   const handleOpenDiff = useCallback(
-    (source: ReviewDiffSource) => {
+    (source: ReviewDiffSource, repository?: string) => {
       if (!canReview) return
       openRightPanelTab({
         id: `diff-${crypto.randomUUID()}`,
         kind: 'diff',
         source,
+        repository,
+        workspace: activeCwd ?? undefined,
       })
     },
-    [canReview, openRightPanelTab],
+    [activeCwd, canReview, openRightPanelTab],
   )
 
   const handleOpenBackgroundWork = useCallback(
@@ -750,7 +729,7 @@ export function LauncherApp() {
       openRightPanelTab({
         id: `bg-${crypto.randomUUID()}`,
         kind: 'background',
-        itemKey: `${item.key.kind}:${item.key.providerId}`,
+        itemKey: backgroundKeyId(item.key),
       })
     },
     [openRightPanelTab],
@@ -960,7 +939,10 @@ export function LauncherApp() {
   ])
 
   const sessionBgWork = activeSession ? (runtime.backgroundWork[activeSession.id] ?? []) : []
-  const liveBgCount = sessionBgWork.filter((item) => isLiveBackgroundStatus(item.status)).length
+  const liveBgCount = liveBackgroundCount(sessionBgWork)
+  const panelLabel = liveBgCount > 0
+    ? `${t('shortcuts.toggle_right_panel')} · ${t('background.title')} (${liveBgCount})`
+    : t('shortcuts.toggle_right_panel')
 
   const activeDraftTarget = useMemo(() => {
     if (!activeSession) return null
@@ -1060,9 +1042,8 @@ export function LauncherApp() {
   }, [activeSession, settings, probes.data])
 
   function openCommit(repository?: string, pushOnly = false) {
-    if (!config || !activeCwd || !canReview || (!repository && !branchSnapshot)) return
-    const panel = effectiveSessionId ? rightPanelBySession[effectiveSessionId] : undefined
-    const tab = rightPanelOpen ? panel?.tabs.find((item) => item.id === panel.activeTabId) : undefined
+    if (!config || !activeCwd || !canReview) return
+    const tab = reviewing ? activePanelTab : undefined
     // Never fall back to a broad workspace commit while a checkout is
     // loading, gone, or no longer a valid target of the active review.
     if (tab?.kind === 'diff') {
@@ -1070,14 +1051,16 @@ export function LauncherApp() {
         daemonKeys.workspaceRepositories(config.address, activeCwd),
       )
       const selected = tab.workspace === activeCwd ? tab.repository : undefined
-      if (overview !== null || selected || repository) {
-        const row = reviewRepository(overview?.entries ?? [], activeCwd, selected)
-        if (!row?.status || (repository && repository !== row.root)) {
-          toast.error(t(overview === undefined ? 'diff.loading' : 'repositories.unavailable'))
-          return
-        }
-        repository = row.root
+      const target = reviewCommitTarget(
+        overview === null ? null : overview?.entries, branchSnapshot?.repository, selected, repository,
+      )
+      if (!target) {
+        toast.error(t(overview === undefined ? 'diff.loading' : 'repositories.unavailable'))
+        return
       }
+      repository = target.repository
+    } else if (!branchSnapshot || repository) {
+      return
     }
     setCommitTarget({
       address: config.address,
@@ -1292,153 +1275,20 @@ export function LauncherApp() {
                 </HintTooltip>
               ) : null}
 
-              {activeSession ? (
-                <FloatingPopover
-                  align="end"
-                  xstyle={styles.envPopover}
-                  trigger={
-                    <span style={{ position: 'relative', display: 'inline-flex' }}>
-                      <IconButton
-                        icon="info"
-                        size="md"
-                        aria-label={t('header.environment')}
-                      />
-                      {liveBgCount > 0 ? (
-                        <span
-                          style={{
-                            position: 'absolute',
-                            top: 4,
-                            right: 4,
-                            pointerEvents: 'none',
-                          }}
-                        >
-                          <PulseDot />
-                        </span>
-                      ) : null}
-                    </span>
-                  }
-                >
-                  <div {...stylex.props(styles.envRow)}>
-                    <span>{t('environment.task_id')}</span>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
-                      <span {...stylex.props(styles.envMono)}>{activeSession.id}</span>
-                      <IconButton
-                        icon="copy"
-                        size="xs"
-                        aria-label={t('actions.copy')}
-                        onClick={() => {
-                          void copyText(activeSession.id)
-                          toast.success(t('common.copied'))
-                        }}
-                      />
-                    </span>
-                  </div>
-                  {activeSession.provider_cursor ? (
-                    <div {...stylex.props(styles.envRow)}>
-                      <span>{t('environment.agent_cli_thread_id')}</span>
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
-                        <span {...stylex.props(styles.envMono)}>
-                          {providerCursorId(activeSession.provider_cursor)}
-                        </span>
-                        <IconButton
-                          icon="copy"
-                          size="xs"
-                          aria-label={t('actions.copy')}
-                          onClick={() => {
-                            void copyText(providerCursorId(activeSession.provider_cursor!))
-                            toast.success(t('common.copied'))
-                          }}
-                        />
-                      </span>
-                    </div>
-                  ) : null}
-                  {branchSnapshot ? (
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => openCommit()}
-                      >
-                        <LauncherIcon name="gitCommitHorizontal" size="xs" />
-                        <span>{t('commit.action')}</span>
-                      </Button>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => handleOpenDiff('branch')}
-                      >
-                        <LauncherIcon name="gitBranch" size="xs" />
-                        <span>{t('diff.source_branch')}</span>
-                      </Button>
-                    </div>
-                  ) : null}
-                  {openSubagentHistory ? (
-                    <Button size="sm" variant="secondary" onClick={openSubagentHistory}>
-                      <LauncherIcon name="bot" size="xs" />
-                      {t('background.history')}
-                    </Button>
-                  ) : null}
-                  {sessionBgWork.length > 0 ? (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      <span style={{ fontSize: 11, fontWeight: 600, opacity: 0.7 }}>
-                        {t('background.title')}
-                        {liveBgCount > 0 ? ` (${liveBgCount})` : ''}
-                      </span>
-                      {sessionBgWork.map((item) => {
-                        const itemLive = isLiveBackgroundStatus(item.status)
-                        return (
-                          <div
-                            key={`${item.key.kind}:${item.key.providerId}`}
-                            style={{ display: 'flex', alignItems: 'center', gap: 4 }}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => handleOpenBackgroundWork(item)}
-                              {...stylex.props(styles.bgItemRow)}
-                              style={{ flex: 1, minWidth: 0 }}
-                            >
-                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                                {itemLive ? (
-                                  <PulseDot />
-                                ) : (
-                                  <LauncherIcon
-                                    name={item.key.kind === 'subagent' ? 'sparkle' : 'terminalSquare'}
-                                    size="xs"
-                                  />
-                                )}
-                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                  {item.title}
-                                </span>
-                              </span>
-                              <span style={{ fontSize: 11, opacity: 0.65, flexShrink: 0 }}>
-                                {t(backgroundStatusKey(item.status))}
-                              </span>
-                            </button>
-                            {canStopBackgroundWork(item) ? (
-                              <IconButton
-                                icon="stop"
-                                size="xs"
-                                aria-label={t('background.stop')}
-                                onClick={() => void runtime.stopBackgroundWork(activeSession.id, item)}
-                              />
-                            ) : null}
-                          </div>
-                        )
-                      })}
-                    </div>
-                  ) : null}
-                </FloatingPopover>
-              ) : null}
+              {activeSession ? <SessionInfo key={activeSession.id} session={activeSession} /> : null}
 
               {!rightPanelOpen && activeCwd ? (
-                <HintTooltip label={t('shortcuts.toggle_right_panel')} shortcut="mod+shift+b">
-                  <IconButton
-                    icon="panelRight"
-                    size="md"
-                    aria-label={t('shortcuts.toggle_right_panel')}
-                    onClick={() => setRightPanelOpen(true)}
-                  />
-                </HintTooltip>
+                <span {...stylex.props(styles.panelButton)}>
+                  <HintTooltip label={panelLabel} shortcut="mod+shift+b">
+                    <IconButton
+                      icon="panelRight"
+                      size="md"
+                      aria-label={panelLabel}
+                      onClick={() => setRightPanelOpen(true)}
+                    />
+                  </HintTooltip>
+                  {liveBgCount > 0 ? <PulseDot xstyle={styles.liveIndicator} /> : null}
+                </span>
               ) : null}
             </div>
           ) : null}
@@ -1703,7 +1553,7 @@ export function LauncherApp() {
           min={280}
           max={1000}
           label={t('right_panel.resize')}
-          onChange={setRightPanelWidth}
+          onChange={resizeRightPanel}
         />
       ) : null}
 
@@ -1715,6 +1565,7 @@ export function LauncherApp() {
         return Array.from(panelSessionIds).map((sid) => {
           const panelState = rightPanelBySession[sid] ?? { tabs: [], activeTabId: null }
           const visible = isChatRoute && rightPanelOpen && sid === effectiveSessionId
+          const hasCurrentSession = visible && !isBlankDraft && activeSession?.id === sid
           const targetSession =
             sid === activeSession?.id
               ? activeSession
@@ -1742,13 +1593,20 @@ export function LauncherApp() {
                 cwd={panelCwd}
                 active={visible}
                 canReview={!visible || (canReview && panelCwd === activeCwd)}
+                workspaceGit={visible && branchSnapshot && panelCwd === activeCwd ? {
+                  root: branchSnapshot.repository,
+                  branch: branchSnapshot.current ?? branchSnapshot.detached_head,
+                  commit: () => openCommit(),
+                  compare: () => handleOpenDiff('branch', branchSnapshot.repository),
+                } : undefined}
                 onPublish={(root, pushOnly) => {
                   if (visible && panelCwd === activeCwd) openCommit(root, pushOnly)
                 }}
                 tabs={panelState.tabs}
                 activeTabId={panelState.activeTabId}
                 backgroundWork={runtime.backgroundWork[sid] ?? []}
-                onOpenSubagentHistory={visible ? openSubagentHistory : undefined}
+                onOpenBackgroundWork={hasCurrentSession ? handleOpenBackgroundWork : undefined}
+                onOpenSubagentHistory={hasCurrentSession ? openSubagentHistory : undefined}
                 onSelectTab={(tabId) =>
                   setRightPanelBySession((prev) => ({
                     ...prev,
@@ -1759,12 +1617,10 @@ export function LauncherApp() {
                   }))
                 }
                 onCloseTab={(tabId) => {
-                  let remainingCount = 0
                   setRightPanelBySession((prev) => {
                     const prevState = prev[sid] ?? { tabs: [], activeTabId: null }
                     const closedIdx = prevState.tabs.findIndex((tab) => tab.id === tabId)
                     const list = prevState.tabs.filter((tab) => tab.id !== tabId)
-                    remainingCount = list.length
                     const nextActiveId =
                       prevState.activeTabId === tabId
                         ? (list[Math.min(closedIdx, list.length - 1)]?.id ?? null)
@@ -1777,29 +1633,23 @@ export function LauncherApp() {
                       },
                     }
                   })
-                  if (remainingCount === 0 && sid === effectiveSessionId) {
+                  if (panelState.tabs.length === 1 && sid === effectiveSessionId) {
                     setRightPanelOpen(false)
                     window.setTimeout(() => composerRef.current?.focus(), 0)
                   }
                 }}
                 openTerminalIds={openTerminalIds}
                 onAddTab={(kind, shell) => {
-                  const bgItems = runtime.backgroundWork[sid] ?? []
-                  const firstBg = bgItems[0]
+                  if (kind === 'background') {
+                    openRightPanelTab({ id: `bg-${crypto.randomUUID()}`, kind, itemKey: '' })
+                    return
+                  }
                   const newTab: RightPanelTab =
                     kind === 'files'
                       ? { id: `files-${crypto.randomUUID()}`, kind: 'files', selectedPath: null }
                       : kind === 'diff'
                         ? { id: `diff-${crypto.randomUUID()}`, kind: 'diff', source: 'uncommitted' }
-                        : kind === 'background'
-                          ? {
-                              id: `bg-${crypto.randomUUID()}`,
-                              kind: 'background',
-                              itemKey: firstBg
-                                ? `${firstBg.key.kind}:${firstBg.key.providerId}`
-                                : '',
-                            }
-                          : terminalTab(panelCwd, t('right_panel.terminal'), shell)
+                        : terminalTab(panelCwd, t('right_panel.terminal'), shell)
                   setRightPanelBySession((prev) => {
                     const existing = prev[sid]?.tabs ?? []
                     return {

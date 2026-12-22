@@ -921,6 +921,7 @@ mod tests {
             "icons/download.svg",
             "icons/x.svg",
             "icons/bot.svg",
+            "icons/terminal-square.svg",
             "icons/rotate-cw.svg",
             "icons/trash.svg",
             "icons/eraser.svg",

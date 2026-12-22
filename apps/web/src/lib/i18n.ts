@@ -117,7 +117,6 @@ const KEY_ALIASES: Record<string, string> = {
   'find.placeholder': 'input.find',
   'find.previous': 'find.previous_match',
   'goal.placeholder': 'goal.objective_placeholder',
-  'header.environment': 'environment.title',
   'models.search_placeholder': 'input.search_models',
   'palette.commands': 'command_palette.commands',
   'palette.no_results': 'command_palette.no_results',

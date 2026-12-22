@@ -1,4 +1,4 @@
-//! Modal Git commit/push flow opened from the Environment summary or review.
+//! Modal Git commit/push flow opened from a repository, the composer, or review.
 //!
 //! Git inspection, mutation, and one-shot agent CLI generation all run on the
 //! background executor. UI surfaces only paint the cached state below.
@@ -56,7 +56,12 @@ impl CommitTarget {
     }
 
     fn label(&self) -> Option<String> {
-        let root = self.repository.as_ref()?;
+        self.repository
+            .as_deref()
+            .map(|root| self.checkout_label(root))
+    }
+
+    fn checkout_label(&self, root: &Path) -> String {
         let label = root
             .strip_prefix(&self.workspace)
             .ok()
@@ -64,7 +69,7 @@ impl CommitTarget {
             .map(Path::as_os_str)
             .or_else(|| root.file_name())
             .unwrap_or(root.as_os_str());
-        Some(label.to_string_lossy().into_owned())
+        label.to_string_lossy().into_owned()
     }
 
     fn inspect(&self) -> WorkspaceOperation {
@@ -255,6 +260,9 @@ pub(super) struct CommitDialogState {
     /// Background validation may finish after the user dismisses the dialog.
     lifetime: Arc<()>,
     target: CommitTarget,
+    /// The task may be a subdirectory of the checkout. Capture its actual
+    /// root for the header and operation lock without changing the Git cwd.
+    checkout: PathBuf,
     invocation: Option<crate::git_commit::AgentInvocation>,
     push_only: bool,
     message: Entity<TextInput>,
@@ -392,14 +400,19 @@ impl Launcher {
                 reasoning_effort: session.reasoning_effort.clone(),
             })
         });
+        let checkout = self.repository_root(target.root()).to_owned();
         let cached_branch = self
             .visible_branch_snapshot
             .as_ref()
-            .filter(|(path, _)| path == target.root())
+            .filter(|(path, snapshot)| path == &target.workspace && snapshot.repository == checkout)
             .map(|(_, snapshot)| snapshot);
         let snapshot = crate::git_commit::Snapshot {
             branch: cached_branch
                 .and_then(|snapshot| snapshot.display_branch())
+                .or_else(|| {
+                    self.repository_card
+                        .checkout_branch(&target.workspace, &checkout)
+                })
                 .unwrap_or("HEAD")
                 .to_owned(),
             additions: cached_branch.map_or(0, |snapshot| snapshot.additions),
@@ -426,6 +439,7 @@ impl Launcher {
             id,
             lifetime: Arc::new(()),
             target: target.clone(),
+            checkout,
             invocation,
             push_only,
             message,
@@ -536,7 +550,7 @@ impl Launcher {
 
         let id = dialog.id;
         let target = dialog.target.clone();
-        let lock_root = self.repository_root(target.root()).to_owned();
+        let lock_root = dialog.checkout.clone();
         let include_unstaged = dialog.include_unstaged;
         let invocation = dialog.invocation.clone();
         let message = dialog.message.read(cx).content().trim().to_owned();
@@ -826,7 +840,7 @@ impl Launcher {
         let branch = dialog.snapshot.branch.clone();
         let push_only = dialog.push_only;
         let review = dialog.target.repository.is_some();
-        let repository = dialog.target.label();
+        let repository = dialog.target.checkout_label(&dialog.checkout);
         let busy = self.repository_busy(dialog.target.root());
         let message = dialog.message.clone();
         let include_unstaged = dialog.include_unstaged;
@@ -1066,28 +1080,34 @@ impl Launcher {
                     .text_size(tokens::font::headline())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
-                    .when_some(repository, |row, label| {
-                        row.child(icon(
-                            "icons/folder.svg",
-                            tokens::size::ICON_MD,
-                            theme.text_secondary,
-                        ))
-                        .child(
-                            div()
-                                .id("commit-repository")
-                                .min_w_0()
-                                .max_w(gpui::relative(0.55))
-                                .truncate()
-                                .tooltip(Tooltip::text(dialog.target.root().display().to_string()))
-                                .child(label),
-                        )
-                    })
+                    .child(icon(
+                        "icons/folder.svg",
+                        tokens::size::ICON_MD,
+                        theme.text_secondary,
+                    ))
+                    .child(
+                        div()
+                            .id("commit-repository")
+                            .min_w_0()
+                            .max_w(gpui::relative(0.55))
+                            .truncate()
+                            .tooltip(Tooltip::text(dialog.checkout.display().to_string()))
+                            .child(repository),
+                    )
                     .child(icon(
                         "icons/git-branch.svg",
                         tokens::size::ICON_MD,
                         theme.text_secondary,
                     ))
-                    .child(div().flex_1().min_w_0().truncate().child(branch))
+                    .child(
+                        div()
+                            .id("commit-branch")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .tooltip(Tooltip::text(branch.clone()))
+                            .child(branch),
+                    )
                     .child(
                         icon_button("commit-close", "icons/x.svg", theme)
                             .track_focus(&dialog.close_focus)
@@ -1349,6 +1369,15 @@ mod tests {
             workspace: workspace.clone(),
             repository: None,
         };
+        assert_eq!(target.checkout_label(&workspace), "project");
+        assert_eq!(
+            CommitTarget {
+                workspace: workspace.join("src"),
+                repository: None,
+            }
+            .checkout_label(&workspace),
+            "project"
+        );
         assert!(matches!(
             target.operation(CommitAction::Commit, "message".into(), true, Some("seen".into())),
             WorkspaceOperation::Commit { cwd, include_unstaged: true, push: false, expected_revision: Some(revision), .. }

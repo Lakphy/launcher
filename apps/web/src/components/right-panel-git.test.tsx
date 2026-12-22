@@ -132,6 +132,7 @@ async function renderPanel(legacy = false, editPath = 'packages/nested/' + path)
         tabs={[tab, { id: 'edit', kind: 'files', selectedPath: editPath }]}
         activeTabId={activeId}
         backgroundWork={[]}
+        workspaceGit={{ root: cwd, branch: 'main', commit: vi.fn(), compare: vi.fn() }}
         onUpdateTab={(_, patch) => setTab((current) => ({ ...current, ...patch } as RightPanelTab))}
         onPublish={onPublish}
         onSelectTab={setActiveId}
@@ -164,6 +165,17 @@ test('switching to a plain folder hides existing diff tabs and the add action', 
   expect(button('Commit')).toBeUndefined()
   expect(operations.map((operation) => operation.type)).not.toContain('collectReviewDiff')
   expect(operations.map((operation) => operation.type)).not.toContain('inspectBranches')
+})
+
+test('review only offers Git actions on the selected checkout, including branch comparison', async () => {
+  const { click, host, operations, button, onPublish } = await renderPanel()
+  expect(button('Commit or push')).toBeUndefined()
+  expect(host.textContent?.match(/Compare branch/g)).toHaveLength(1)
+  await click('Compare branch')
+  expect(operations).toContainEqual({ type: 'collectReviewDiff', cwd, repository, source: 'branch' })
+  await click('Commit')
+  await click('Push')
+  expect(onPublish.mock.calls).toEqual([[repository, false], [repository, true]])
 })
 
 test('staging refreshes the selected checkout and passes it to both publish actions', async () => {

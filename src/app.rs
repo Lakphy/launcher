@@ -577,6 +577,20 @@ fn widened_panel_width_for_review(panel_width: f32) -> f32 {
     .max(REVIEW_INITIAL_WIDTH)
 }
 
+// Review needs room for a tree and a diff. Its temporary width belongs to
+// the tab, so neither auto-expansion nor a drag overwrites the overview width.
+fn right_panel_width_for_surface(
+    width: f32,
+    active: Option<&RightPanelSurface>,
+    review_width: Option<f32>,
+) -> f32 {
+    if matches!(active, Some(RightPanelSurface::Diff)) {
+        review_width.unwrap_or_else(|| widened_panel_width_for_review(width))
+    } else {
+        width
+    }
+}
+
 fn fitted_panel_widths(
     viewport_width: f32,
     sidebar_visible: bool,
@@ -855,7 +869,7 @@ struct RightPanelSessionState {
     visible: bool,
     surfaces: Vec<RightPanelSurface>,
     active_surface: Option<usize>,
-    repositories_expanded: bool,
+    review_width: Option<f32>,
     tabs_scroll_handle: ScrollHandle,
     pending_tab_reveal: Option<usize>,
     expanded_paths: HashSet<PathBuf>,
@@ -874,7 +888,7 @@ impl RightPanelSessionState {
             visible,
             surfaces: Vec::new(),
             active_surface: None,
-            repositories_expanded: false,
+            review_width: None,
             tabs_scroll_handle: ScrollHandle::new(),
             pending_tab_reveal: None,
             expanded_paths: HashSet::new(),
@@ -1509,7 +1523,7 @@ pub struct Launcher {
     right_panel_session_states: HashMap<Uuid, RightPanelSessionState>,
     right_panel_surfaces: Vec<RightPanelSurface>,
     right_panel_active_surface: Option<usize>,
-    right_panel_repositories_expanded: bool,
+    right_panel_review_width: Option<f32>,
     right_panel_tabs_scroll_handle: ScrollHandle,
     right_panel_files_list: ListState,
     right_panel_files_cursor: usize,
@@ -3052,7 +3066,7 @@ impl Launcher {
                 right_panel_session_states: HashMap::new(),
                 right_panel_surfaces: Vec::new(),
                 right_panel_active_surface: None,
-                right_panel_repositories_expanded: false,
+                right_panel_review_width: None,
                 right_panel_tabs_scroll_handle: ScrollHandle::new(),
                 right_panel_files_list: ListState::new(0, ListAlignment::Top, px(60.0)),
                 right_panel_files_cursor: 0,

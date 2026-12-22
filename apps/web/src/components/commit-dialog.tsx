@@ -222,7 +222,7 @@ function CommitDialogBody({
     submitting.current = true
     setPending(action)
     setFailure(null)
-    const target = repositoryLabel(cwd, repository ?? cwd)
+    const target = repositoryLabel(cwd, repository ?? checkoutRoot ?? cwd)
     let attemptedGit = false
     let validating = false
     try {
@@ -337,7 +337,7 @@ function CommitDialogBody({
           }
         }}
       >
-        {repository && <div {...stylex.props(styles.path)}>{repository}</div>}
+        {(repository ?? checkoutRoot) && <div {...stylex.props(styles.path)}>{repository ?? checkoutRoot}</div>}
         {!pushOnly && (
           <TextArea
             rows={4}

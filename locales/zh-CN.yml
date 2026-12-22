@@ -330,6 +330,8 @@ repositories.changes: "共 %{total} 个文件有变更，未暂存 %{unstaged} �
 repositories.partial: "部分目录未扫描"
 repositories.failed: "无法读取 Git 状态"
 repositories.refresh: "刷新仓库状态"
+repositories.expand: "展开其余 %{count} 个仓库"
+repositories.collapse: "收起"
 repositories.pin: "置顶此仓库"
 repositories.unpin: "取消置顶"
 onboarding.open_project_to_begin: 打开一个项目即可开始
@@ -771,8 +773,6 @@ session.forked_from_response: 已从该回复派生新任务
 right_panel.overview: "工作区概览"
 right_panel.quick_access: "快捷打开"
 right_panel.copy_path: "复制工作区路径"
-right_panel.show_repositories: "展开仓库详情"
-right_panel.hide_repositories: "收起仓库详情"
 right_panel.browser: 浏览器
 right_panel.terminal: 终端
 right_panel.files: 文件
@@ -810,7 +810,7 @@ right_panel.close_tab: 关闭%{title}
 open_in.open: 用%{app}打开项目
 open_in.choose: 选择打开项目的应用…
 environment.title: 环境
-environment.summary: 环境和后台工作
+environment.session_info: 会话信息
 environment.changes: 更改
 environment.commit_or_push: 提交或推送
 environment.compare_branch: 比较分支
@@ -846,15 +846,17 @@ background.title: 后台工作
 background.description: 查看智能体启动的进程和子智能体
 background.processes: 后台进程
 background.agents: 子智能体
-background.history: 子智能体历史记录
-background.no_history: 暂无子智能体历史记录
+background.finished: 已结束
+background.more: 更多
+background.history: 子智能体执行记录
+background.no_history: 暂无子智能体执行记录
 background.earlier: 较早记录
 background.later: 较新记录
 background.previous_page: 上一页
 background.next_page: 下一页
-background.back_to_history: 返回历史记录
+background.back_to_history: 返回执行记录
 background.page: "第 %{number} 页"
-background.history_unsupported: 更新后台服务后即可查看子智能体历史记录。
+background.history_unsupported: 更新后台服务后即可查看全部子智能体执行记录。
 background.process: 进程
 background.monitor: 监控
 background.subagent: 子智能体

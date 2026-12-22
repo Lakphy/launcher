@@ -1,6 +1,7 @@
 use super::*;
 
 mod history;
+mod overview;
 
 const MAX_BACKGROUND_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_SETTLED_BACKGROUND_ITEMS: usize = 24;
@@ -9,14 +10,11 @@ const OUTPUT_CACHE_REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 /// last detached work settled. Claude re-enters the model a few seconds after
 /// the settle; a first token that slow is a wake in progress, not a no-show.
 const BACKGROUND_RESUME_GRACE: Duration = Duration::from_secs(30);
-const BACKGROUND_SUMMARY_MENU_ID: &str = "background-work-summary";
-const OPEN_IN_MENU_ID: &str = "open-in-app";
-const TASK_ID_COPY_CONTROL_ID: &str = "background-summary-copy-task-id";
-const AGENT_THREAD_ID_COPY_CONTROL_ID: &str = "background-summary-copy-agent-thread-id";
 
 #[derive(Default)]
 pub(super) struct BackgroundWorkRegistry {
     history: Option<Box<history::History>>,
+    finished_expanded: bool,
     items: HashMap<BackgroundWorkKey, BackgroundWorkItem>,
     order: Vec<BackgroundWorkKey>,
     // One tool can launch or wait for several agents. Build the index on
@@ -43,48 +41,6 @@ impl Default for BackgroundOutputViewport {
         Self {
             scroll_handle: ScrollHandle::new(),
             scrollbar: ScrollbarState::new(),
-        }
-    }
-}
-
-#[derive(Clone)]
-struct BackgroundSummaryEntry {
-    key: BackgroundWorkKey,
-    title: String,
-    status: BackgroundWorkStatus,
-    can_stop: bool,
-    row_focus: FocusHandle,
-    stop_focus: FocusHandle,
-}
-
-#[derive(Clone)]
-struct EnvironmentSummary {
-    commit_status: Option<String>,
-    commit_focus: FocusHandle,
-    compare_focus: FocusHandle,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct TaskIdentifiers {
-    task_id: Uuid,
-    agent_cli_thread_id: Option<String>,
-}
-
-#[derive(Clone)]
-struct TaskIdentifierSection {
-    values: TaskIdentifiers,
-    history_focus: FocusHandle,
-    task_id_copy_focus: FocusHandle,
-    agent_cli_thread_id_copy_focus: FocusHandle,
-    task_id_copied: bool,
-    agent_cli_thread_id_copied: bool,
-}
-
-impl From<&AgentSession> for TaskIdentifiers {
-    fn from(session: &AgentSession) -> Self {
-        Self {
-            task_id: session.id,
-            agent_cli_thread_id: session.provider_native_id().map(str::to_owned),
         }
     }
 }
@@ -131,6 +87,17 @@ impl BackgroundWorkRegistry {
 
     fn upsert(&mut self, mut incoming: BackgroundWorkItem) {
         let key = incoming.key.clone();
+        // ListSubagents already includes live runs. Re-read its metadata on
+        // lifecycle changes only, never on streamed output or identical polls.
+        if key.kind == BackgroundWorkKind::Subagent
+            && let Some(history) = self.history.as_mut()
+            && self
+                .items
+                .get(&key)
+                .is_none_or(|current| current.status != incoming.status)
+        {
+            history.list_dirty = true;
+        }
         // Short foreground commands belong in the transcript. Show them while
         // running, then remove them instead of turning this surface into a
         // duplicate command history.
@@ -247,6 +214,9 @@ impl BackgroundWorkRegistry {
     }
 
     fn restore_subagents(&mut self, items: Vec<BackgroundWorkItem>) {
+        if let Some(history) = self.history.as_mut() {
+            history.list_dirty = true;
+        }
         // The daemon owns both the current turn id and any in-flight stop.
         // Mark missing live children lost, and clear stale local "stopping"
         // before applying authoritative statuses. Leave process controls alone.
@@ -298,6 +268,11 @@ impl BackgroundWorkRegistry {
                 && item.status.is_live()
                 && !present.contains(&item.key)
             {
+                if item.key.kind == BackgroundWorkKind::Subagent
+                    && let Some(history) = self.history.as_mut()
+                {
+                    history.list_dirty = true;
+                }
                 item.status = BackgroundWorkStatus::Lost;
                 item.can_stop = false;
                 item.updated_at_ms = now;
@@ -359,6 +334,11 @@ impl BackgroundWorkRegistry {
     fn mark_live_lost(&mut self) {
         let now = unix_time_millis();
         for item in self.items.values_mut().filter(|item| item.status.is_live()) {
+            if item.key.kind == BackgroundWorkKind::Subagent
+                && let Some(history) = self.history.as_mut()
+            {
+                history.list_dirty = true;
+            }
             item.status = BackgroundWorkStatus::Lost;
             item.can_stop = false;
             item.updated_at_ms = now;
@@ -376,6 +356,9 @@ impl BackgroundWorkRegistry {
         let now = unix_time_millis();
         for key in keys {
             if key.kind == BackgroundWorkKind::Subagent {
+                if let Some(history) = self.history.as_mut() {
+                    history.list_dirty = true;
+                }
                 if let Some(item) = self.items.get_mut(&key) {
                     item.status = status;
                     item.can_stop = false;
@@ -396,26 +379,6 @@ impl BackgroundWorkRegistry {
         self.items
             .values()
             .any(|item| item.background && item.status.is_live())
-    }
-
-    fn counts(&self) -> (usize, usize) {
-        self.items
-            .values()
-            .filter(|item| item.status.is_live())
-            .fold((0, 0), |(processes, agents), item| match item.key.kind {
-                BackgroundWorkKind::Subagent => (processes, agents + 1),
-                BackgroundWorkKind::Process | BackgroundWorkKind::Monitor => {
-                    (processes + 1, agents)
-                }
-            })
-    }
-
-    fn ordered_items(&self) -> Vec<&BackgroundWorkItem> {
-        self.order
-            .iter()
-            .rev()
-            .filter_map(|key| self.items.get(key))
-            .collect()
     }
 
     pub(super) fn selected_text(&self) -> Option<String> {
@@ -534,27 +497,6 @@ fn work_status_icon(status: BackgroundWorkStatus) -> &'static str {
         BackgroundWorkStatus::Completed => "icons/check.svg",
         BackgroundWorkStatus::Failed => "icons/x.svg",
         BackgroundWorkStatus::Lost => "icons/alert.svg",
-    }
-}
-
-fn background_summary_process_status_icon(
-    kind: BackgroundWorkKind,
-    status: BackgroundWorkStatus,
-) -> Option<&'static str> {
-    if !matches!(
-        kind,
-        BackgroundWorkKind::Process | BackgroundWorkKind::Monitor
-    ) {
-        return None;
-    }
-
-    match status {
-        BackgroundWorkStatus::Starting
-        | BackgroundWorkStatus::Running
-        | BackgroundWorkStatus::Monitoring
-        | BackgroundWorkStatus::Completed
-        | BackgroundWorkStatus::Failed => Some(work_status_icon(status)),
-        _ => None,
     }
 }
 
@@ -757,13 +699,6 @@ impl Launcher {
             .is_some_and(BackgroundWorkRegistry::has_live_detached)
     }
 
-    pub(super) fn background_work_counts(&self, session_id: Uuid) -> (usize, usize) {
-        self.background_work
-            .get(&session_id)
-            .map(BackgroundWorkRegistry::counts)
-            .unwrap_or_default()
-    }
-
     pub(super) fn background_work_for_activity(
         &self,
         session_id: Uuid,
@@ -896,368 +831,6 @@ impl Launcher {
             self.select_session(session_id, cx);
         }
         self.open_right_panel_surface(RightPanelSurface::BackgroundWork { key, title }, cx);
-    }
-
-    pub(super) fn render_background_work_summary(&self, cx: &mut Context<Self>) -> AnyElement {
-        let session = self.selected_session();
-        let session_id = session.map(|session| session.id);
-        let identifiers = session.map(|session| TaskIdentifierSection {
-            values: TaskIdentifiers::from(session),
-            history_focus: self.transcript_control_focus("open-subagent-history", cx),
-            task_id_copy_focus: self.transcript_control_focus(TASK_ID_COPY_CONTROL_ID, cx),
-            agent_cli_thread_id_copy_focus: self
-                .transcript_control_focus(AGENT_THREAD_ID_COPY_CONTROL_ID, cx),
-            task_id_copied: self.control_was_copied(TASK_ID_COPY_CONTROL_ID),
-            agent_cli_thread_id_copied: self.control_was_copied(AGENT_THREAD_ID_COPY_CONTROL_ID),
-        });
-        let entries = session_id
-            .and_then(|session_id| self.background_work.get(&session_id))
-            .map(|registry| {
-                registry
-                    .ordered_items()
-                    .into_iter()
-                    .map(|item| {
-                        let kind = item.key.kind as u8;
-                        let provider_id = &item.key.provider_id;
-                        BackgroundSummaryEntry {
-                            row_focus: self.transcript_control_focus(
-                                format!("background-summary-row-{provider_id}-{kind}"),
-                                cx,
-                            ),
-                            stop_focus: self.transcript_control_focus(
-                                format!("background-summary-stop-{provider_id}-{kind}"),
-                                cx,
-                            ),
-                            key: item.key.clone(),
-                            title: item.title.clone(),
-                            status: item.status,
-                            can_stop: can_stop_work(item),
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let workspace_path = session
-            .and_then(|session| self.workspace_path_for_session(session))
-            .or_else(|| {
-                self.selected_project()
-                    .map(|project| project.path.as_path())
-            });
-        let snapshot = workspace_path.and_then(|path| {
-            self.visible_branch_snapshot
-                .as_ref()
-                .filter(|(snapshot_path, _)| snapshot_path == path)
-                .map(|(_, snapshot)| snapshot)
-        });
-        let change_counts = snapshot
-            .map(|snapshot| (snapshot.additions, snapshot.deletions))
-            .filter(|(additions, deletions)| *additions > 0 || *deletions > 0);
-        let environment = self.workspace_has_checkout().then(|| EnvironmentSummary {
-            commit_status: self.commit_operation_status_label(),
-            commit_focus: self.transcript_control_focus("environment-summary-commit", cx),
-            compare_focus: self.transcript_control_focus("environment-summary-compare", cx),
-        });
-        let (processes, agents) = session_id
-            .map(|session_id| self.background_work_counts(session_id))
-            .unwrap_or_default();
-        let has_live_work = processes > 0 || agents > 0;
-        let summary = background_work_count_summary(processes, agents);
-        let theme = Theme::current(cx);
-        let refresh_weak = cx.entity().downgrade();
-        let handle = self.menu_handle_with(BACKGROUND_SUMMARY_MENU_ID, cx, move |open, _, cx| {
-            if open {
-                let _ = refresh_weak.update(cx, |this, cx| {
-                    this.refresh_selected_branch_snapshot(cx);
-                });
-            }
-        });
-        let trigger = div()
-            .id("environment-summary-trigger")
-            .size(tokens::size::toolbar_button())
-            .relative()
-            .rounded(tokens::radius::sm())
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .focus_visible(|style| style.bg(theme.overlay).border_color(theme.accent))
-            .hover(|style| style.bg(theme.overlay))
-            .when(handle.is_open(), |style| style.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(if summary.is_empty() {
-                tr!("environment.summary")
-            } else {
-                summary
-            }))
-            .child(icon(
-                "icons/info.svg",
-                tokens::size::ICON_MD,
-                theme.text_secondary,
-            ))
-            .when(has_live_work, |trigger| {
-                trigger.child(
-                    div()
-                        .absolute()
-                        .top(px(4.0))
-                        .right(px(4.0))
-                        .child(pulse_dot(5.0, theme.accent)),
-                )
-            });
-        let git_status = change_counts.map(|(additions, deletions)| {
-            let focus = self.transcript_control_focus("header-git-status", cx);
-            div()
-                .id("header-git-status")
-                .track_focus(&focus)
-                .tab_index(0)
-                .h(tokens::size::toolbar_button())
-                .px(tokens::space::sm())
-                .rounded(tokens::radius::sm())
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .text_size(tokens::font::subhead())
-                .font_weight(FontWeight::MEDIUM)
-                .focus_visible(|style| style.bg(theme.overlay).border_color(theme.accent))
-                .hover(|style| style.bg(theme.overlay))
-                .active(|style| style.bg(theme.overlay_strong))
-                .when(additions > 0, |button| {
-                    button.child(
-                        div()
-                            .text_color(theme.success)
-                            .child(format!("+{additions}")),
-                    )
-                })
-                .when(deletions > 0, |button| {
-                    button.child(
-                        div()
-                            .text_color(theme.danger)
-                            .child(format!("-{deletions}")),
-                    )
-                })
-                .tooltip(Tooltip::text(tr!("environment.changes")))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.set_right_panel_diff_source(ReviewDiffSource::Uncommitted, cx);
-                }))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        this.set_right_panel_diff_source(ReviewDiffSource::Uncommitted, cx);
-                        cx.stop_propagation();
-                    }
-                }))
-                .into_any_element()
-        });
-        let open_in = self.render_open_in_control(workspace_path, cx);
-        let entries = Rc::new(entries);
-        let weak = cx.entity().downgrade();
-        let show_info = environment.is_some() || identifiers.is_some() || !entries.is_empty();
-        let info = popover(
-            trigger,
-            &handle,
-            MenuAlign::BelowRight,
-            move |handle, _, cx| {
-                render_background_summary_card(
-                    handle,
-                    session_id.unwrap_or_else(Uuid::nil),
-                    identifiers.clone(),
-                    environment.clone(),
-                    entries.clone(),
-                    weak.clone(),
-                    cx,
-                )
-            },
-        );
-        div()
-            .id("header-environment-controls")
-            .tab_group()
-            .tab_stop(false)
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .children(git_status)
-            .children(open_in)
-            .when(show_info, |el| el.child(info))
-            .into_any_element()
-    }
-
-    /// Resolve the "open project in app" targets once, off-thread; the header
-    /// control and its menu render purely from the stored list.
-    pub(super) fn detect_open_in_apps(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let apps = cx
-                .background_executor()
-                .spawn(async move { crate::platform::detect_open_in_apps() })
-                .await;
-            if apps.is_empty() {
-                return;
-            }
-            let _ = this.update(cx, |this, cx| {
-                this.open_in_apps = Rc::new(apps);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// The app the primary "open in" button targets: the persisted choice
-    /// while it is still installed, otherwise the file manager.
-    fn preferred_open_in_app(&self) -> Option<&crate::platform::ExternalApp> {
-        self.state
-            .open_in_app
-            .as_deref()
-            .and_then(|id| self.open_in_apps.iter().find(|app| app.id == id))
-            .or_else(|| self.open_in_apps.iter().find(|app| app.id == "finder"))
-            .or_else(|| self.open_in_apps.first())
-    }
-
-    /// Open the workspace folder in the catalog app `app_id` and remember it
-    /// as the preferred target. Launch Services delivers the open
-    /// asynchronously, so this one-shot action never blocks a frame.
-    fn open_workspace_in_app(&mut self, path: &Path, app_id: &str, cx: &mut Context<Self>) {
-        let Some(bundle_id) = self
-            .open_in_apps
-            .iter()
-            .find(|app| app.id == app_id)
-            .map(|app| app.bundle_id)
-        else {
-            return;
-        };
-        crate::platform::open_path_in_app(path, bundle_id);
-        if self.state.open_in_app.as_deref() != Some(app_id) {
-            self.state.open_in_app = Some(app_id.to_owned());
-            self.save();
-            cx.notify();
-        }
-    }
-
-    /// The split "open project in app" control: an icon button launching the
-    /// preferred app, and a chevron opening the menu of every installed
-    /// target. Hidden while there is no local folder to open or app detection
-    /// has not landed yet.
-    fn render_open_in_control(
-        &self,
-        workspace_path: Option<&Path>,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if self.daemon.is_remote() {
-            return None;
-        }
-        let path: Rc<Path> = Rc::from(workspace_path?);
-        let preferred = self.preferred_open_in_app()?;
-        let preferred_id = preferred.id;
-        let preferred_label = preferred.label;
-        let preferred_icon = preferred.icon.clone();
-        let apps = self.open_in_apps.clone();
-        let theme = Theme::current(cx);
-        let handle = self.menu_handle(OPEN_IN_MENU_ID, cx);
-        let focus = self.transcript_control_focus("header-open-in", cx);
-
-        let primary_path = path.clone();
-        let key_path = path.clone();
-        let primary = div()
-            .id("header-open-in")
-            .track_focus(&focus)
-            .tab_index(0)
-            .h_full()
-            .px(px(6.0))
-            .rounded_tl(tokens::radius::sm())
-            .rounded_bl(tokens::radius::sm())
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .focus_visible(|style| style.bg(theme.overlay).border_color(theme.accent))
-            .hover(|style| style.bg(theme.overlay))
-            .active(|style| style.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(tr!("open_in.open", app = preferred_label)))
-            .child(img(preferred_icon).size(px(16.0)).flex_none())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.open_workspace_in_app(&primary_path, preferred_id, cx);
-            }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.open_workspace_in_app(&key_path, preferred_id, cx);
-                    cx.stop_propagation();
-                }
-            }));
-
-        let caret = div()
-            .id("header-open-in-caret")
-            .h_full()
-            .w(tokens::size::control_xs())
-            .rounded_tr(tokens::radius::sm())
-            .rounded_br(tokens::radius::sm())
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .focus_visible(|style| style.bg(theme.overlay).border_color(theme.accent))
-            .hover(|style| style.bg(theme.overlay))
-            .active(|style| style.bg(theme.overlay_strong))
-            .when(handle.is_open(), |style| style.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(tr!("open_in.choose")))
-            .child(icon("icons/chevron-down.svg", 11.0, theme.text_tertiary));
-
-        let weak = cx.entity().downgrade();
-        let menu = dropdown_menu(
-            caret,
-            "header-open-in-menu",
-            &handle,
-            MenuAlign::BelowRight,
-            move |_| {
-                apps.iter()
-                    .map(|app| {
-                        let weak = weak.clone();
-                        let path = path.clone();
-                        let app_id = app.id;
-                        MenuItem::new(app.label, move |_, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.open_workspace_in_app(&path, app_id, cx);
-                            });
-                        })
-                        .image(app.icon.clone())
-                        .selected(app.id == preferred_id)
-                    })
-                    .collect()
-            },
-        );
-
-        // One outlined group, so the two segments read as a single split
-        // button even though only the hovered half fills.
-        Some(
-            div()
-                .h(px(28.0))
-                .rounded(tokens::radius::sm())
-                .border_1()
-                .border_color(theme.border_strong)
-                .flex_none()
-                .flex()
-                .items_center()
-                .child(primary)
-                .child(div().w(px(1.0)).h_full().flex_none().bg(theme.border))
-                .child(menu)
-                .into_any_element(),
-        )
     }
 
     pub(super) fn render_background_work_surface(
@@ -1589,596 +1162,6 @@ fn background_work_selection_input(selection: TranscriptSelection) -> impl IntoE
     .h(px(0.0))
 }
 
-fn background_work_count_summary(processes: usize, agents: usize) -> String {
-    let mut parts = Vec::new();
-    if processes > 0 {
-        parts.push(if processes == 1 {
-            tr!("background.process_count_one")
-        } else {
-            tr!("background.process_count", count = processes)
-        });
-    }
-    if agents > 0 {
-        parts.push(if agents == 1 {
-            tr!("background.agent_count_one")
-        } else {
-            tr!("background.agent_count", count = agents)
-        });
-    }
-    parts.join(" · ")
-}
-
-fn render_background_summary_card(
-    handle: &ContextMenuHandle,
-    session_id: Uuid,
-    identifiers: Option<TaskIdentifierSection>,
-    environment: Option<EnvironmentSummary>,
-    entries: Rc<Vec<BackgroundSummaryEntry>>,
-    weak: WeakEntity<Launcher>,
-    cx: &mut App,
-) -> AnyElement {
-    let theme = Theme::current(cx);
-    let processes = entries
-        .iter()
-        .filter(|entry| entry.key.kind != BackgroundWorkKind::Subagent)
-        .cloned()
-        .collect::<Vec<_>>();
-    let agents = entries
-        .iter()
-        .filter(|entry| entry.key.kind == BackgroundWorkKind::Subagent)
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut content = div()
-        .id("background-summary-scroll")
-        .max_h(px(420.0))
-        .overflow_y_scroll()
-        .p(px(8.0))
-        .flex()
-        .flex_col()
-        .gap(px(8.0));
-    let has_environment = environment.is_some();
-    let has_background = !processes.is_empty() || !agents.is_empty() || identifiers.is_some();
-    if let Some(environment) = environment {
-        content = content.child(render_environment_summary_section(
-            environment,
-            handle.clone(),
-            weak.clone(),
-            &theme,
-        ));
-    }
-    if has_environment && has_background {
-        content = content.child(div().mx(px(8.0)).h(px(1.0)).bg(theme.border));
-    }
-    if let Some(identifiers) = &identifiers {
-        let history_handle = handle.clone();
-        let history_weak = weak.clone();
-        content = content.child(render_environment_action_row(
-            "open-subagent-history",
-            &identifiers.history_focus,
-            "icons/bot.svg",
-            tr!("background.history"),
-            true,
-            false,
-            Some(icon("icons/chevron-right.svg", 13.0, theme.text_tertiary).into_any_element()),
-            &theme,
-            move |window, cx| {
-                history_handle.close(window, cx);
-                let _ = history_weak.update(cx, |this, cx| {
-                    this.open_subagent_history(session_id, window, cx);
-                });
-            },
-        ));
-    }
-    if !processes.is_empty() {
-        content = content.child(render_background_summary_section(
-            tr!("background.processes"),
-            processes,
-            session_id,
-            handle.clone(),
-            weak.clone(),
-            &theme,
-        ));
-    }
-    if !agents.is_empty() {
-        content = content.child(render_background_summary_section(
-            tr!("background.agents"),
-            agents,
-            session_id,
-            handle.clone(),
-            weak.clone(),
-            &theme,
-        ));
-    }
-    if let Some(identifiers) = identifiers {
-        content = content.child(div().mx(px(8.0)).h(px(1.0)).bg(theme.border));
-        content = content.child(render_task_identifiers_section(identifiers, weak, &theme));
-    }
-    div()
-        .id("background-summary-card")
-        .track_focus(handle.focus_handle())
-        .w(px(300.0))
-        .rounded(tokens::radius::md())
-        .border_1()
-        .border_color(theme.border_strong)
-        .overflow_hidden()
-        .bg(theme.raised)
-        .child(content)
-        .into_any_element()
-}
-
-fn render_task_identifiers_section(
-    section: TaskIdentifierSection,
-    weak: WeakEntity<Launcher>,
-    theme: &Theme,
-) -> Div {
-    let mut rows = vec![render_task_identifier_row(
-        tr!("environment.task_id"),
-        section.values.task_id.to_string(),
-        TASK_ID_COPY_CONTROL_ID,
-        &section.task_id_copy_focus,
-        section.task_id_copied,
-        weak.clone(),
-        theme,
-    )];
-    if let Some(thread_id) = section.values.agent_cli_thread_id {
-        rows.push(render_task_identifier_row(
-            tr!("environment.agent_cli_thread_id"),
-            thread_id,
-            AGENT_THREAD_ID_COPY_CONTROL_ID,
-            &section.agent_cli_thread_id_copy_focus,
-            section.agent_cli_thread_id_copied,
-            weak,
-            theme,
-        ));
-    }
-
-    div()
-        .w_full()
-        .tab_group()
-        .tab_stop(false)
-        .flex()
-        .flex_col()
-        .gap(px(7.0))
-        .children(rows)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_task_identifier_row(
-    label: String,
-    value: String,
-    control_id: &'static str,
-    focus: &FocusHandle,
-    copied: bool,
-    weak: WeakEntity<Launcher>,
-    theme: &Theme,
-) -> Div {
-    let tooltip = Tooltip::text(if copied {
-        tr!("common.copied")
-    } else {
-        tr!("common.copy_named", name = label.clone())
-    });
-    let copy_value = value.clone();
-    let copy_action = Rc::new(move |cx: &mut App| {
-        cx.write_to_clipboard(ClipboardItem::new_string(copy_value.clone()));
-        let _ = weak.update(cx, |this, cx| {
-            this.show_control_copied(control_id, cx);
-        });
-    });
-    let key_copy_action = copy_action.clone();
-    let copy_button = div()
-        .id(control_id)
-        .track_focus(focus)
-        .tab_index(0)
-        .size(px(24.0))
-        .rounded(tokens::radius::sm())
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .focus_visible(|style| {
-            style
-                .bg(theme.overlay)
-                .border_1()
-                .border_color(theme.accent)
-        })
-        .hover(|style| style.bg(theme.overlay_strong))
-        .active(|style| style.bg(theme.overlay))
-        .tooltip(tooltip)
-        .child(icon(
-            if copied {
-                "icons/check.svg"
-            } else {
-                "icons/copy.svg"
-            },
-            12.0,
-            theme.text_tertiary,
-        ))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| {
-            copy_action(cx);
-            cx.stop_propagation();
-        })
-        .on_key_down(move |event: &KeyDownEvent, _, cx| {
-            if !event.keystroke.modifiers.modified()
-                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-            {
-                key_copy_action(cx);
-                cx.stop_propagation();
-            }
-        });
-
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(3.0))
-        .child(
-            div().h(px(20.0)).px(px(8.0)).flex().items_center().child(
-                div()
-                    .text_size(tokens::font::subhead())
-                    .text_color(theme.text_tertiary)
-                    .child(label),
-            ),
-        )
-        .child(
-            div()
-                .w_full()
-                .h(px(28.0))
-                .pl(px(8.0))
-                .rounded(tokens::radius::sm())
-                .bg(theme.inset)
-                .flex()
-                .items_center()
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .text_size(tokens::font::caption())
-                        .font_family(md::render::MONO_FAMILY)
-                        .text_color(theme.text_secondary)
-                        .child(value),
-                )
-                .child(copy_button),
-        )
-}
-
-fn render_environment_summary_section(
-    environment: EnvironmentSummary,
-    handle: ContextMenuHandle,
-    weak: WeakEntity<Launcher>,
-    theme: &Theme,
-) -> Div {
-    let commit_handle = handle.clone();
-    let commit_weak = weak.clone();
-    let commit_pending = environment.commit_status.is_some();
-    let commit = render_environment_action_row(
-        "environment-summary-commit",
-        &environment.commit_focus,
-        "icons/git-commit-horizontal.svg",
-        environment
-            .commit_status
-            .unwrap_or_else(|| tr!("environment.commit_or_push")),
-        !commit_pending,
-        commit_pending,
-        None,
-        theme,
-        move |window, cx| {
-            commit_handle.close(window, cx);
-            window.refresh();
-            let _ = commit_weak.update(cx, |this, cx| {
-                this.open_commit_dialog(window, cx);
-            });
-        },
-    );
-
-    let compare_handle = handle;
-    let compare_weak = weak;
-    let compare = render_environment_action_row(
-        "environment-summary-compare",
-        &environment.compare_focus,
-        "icons/github.svg",
-        tr!("environment.compare_branch"),
-        true,
-        false,
-        Some(icon("icons/arrow-up-right.svg", 13.0, theme.text_tertiary).into_any_element()),
-        theme,
-        move |window, cx| {
-            compare_handle.close(window, cx);
-            window.refresh();
-            let _ = compare_weak.update(cx, |this, cx| {
-                this.set_right_panel_diff_source(ReviewDiffSource::Branch, cx);
-            });
-        },
-    );
-
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap_0()
-        .child(
-            div()
-                .h(px(30.0))
-                .px(px(8.0))
-                .flex()
-                .items_center()
-                .text_size(tokens::font::headline())
-                .text_color(theme.text_tertiary)
-                .child(tr!("environment.title")),
-        )
-        .child(commit)
-        .child(compare)
-}
-
-fn render_environment_action_row(
-    id: &'static str,
-    focus: &FocusHandle,
-    icon_path: &'static str,
-    label: String,
-    enabled: bool,
-    active: bool,
-    trailing: Option<AnyElement>,
-    theme: &Theme,
-    action: impl Fn(&mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    let foreground = if enabled {
-        theme.text
-    } else if active {
-        theme.text_secondary
-    } else {
-        theme.text_ghost
-    };
-    let icon_foreground = if enabled || active {
-        theme.text_secondary
-    } else {
-        theme.text_ghost
-    };
-    let indicator = if active {
-        motion::spin_slow(icon("icons/loader-circle.svg", 14.0, theme.text_secondary))
-    } else {
-        icon(icon_path, 14.0, icon_foreground).into_any_element()
-    };
-    let action: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(action);
-    let key_action = action.clone();
-    div()
-        .id(id)
-        .track_focus(focus)
-        .when(enabled, |row| row.tab_index(0))
-        .min_h(px(32.0))
-        .w_full()
-        .px(px(8.0))
-        .rounded(tokens::radius::sm())
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .flex()
-        .items_center()
-        .gap(px(10.0))
-        .when(!enabled, |row| row.cursor_default())
-        .focus_visible(|style| style.border_color(theme.accent))
-        .when(enabled, |row| {
-            row.cursor_pointer()
-                .hover(|style| style.bg(theme.overlay))
-                .active(|style| style.bg(theme.overlay_strong))
-        })
-        .child(indicator)
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .truncate()
-                .text_size(tokens::font::headline())
-                .text_color(foreground)
-                .child(label),
-        )
-        .children(trailing)
-        .when(enabled, |row| {
-            row.on_click(move |_, window, cx| action(window, cx))
-                .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        key_action(window, cx);
-                        cx.stop_propagation();
-                    }
-                })
-        })
-}
-
-fn render_background_summary_section(
-    label: String,
-    entries: Vec<BackgroundSummaryEntry>,
-    session_id: Uuid,
-    handle: ContextMenuHandle,
-    weak: WeakEntity<Launcher>,
-    theme: &Theme,
-) -> Div {
-    let mut rows = div().w_full().flex().flex_col().gap(px(2.0));
-    for entry in entries {
-        rows = rows.child(render_background_summary_row(
-            entry,
-            session_id,
-            handle.clone(),
-            weak.clone(),
-            theme,
-        ));
-    }
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(5.0))
-        .child(
-            div()
-                .px(px(8.0))
-                .text_size(tokens::font::body())
-                .text_color(theme.text_tertiary)
-                .child(label),
-        )
-        .child(rows)
-}
-
-fn render_background_summary_row(
-    entry: BackgroundSummaryEntry,
-    session_id: Uuid,
-    handle: ContextMenuHandle,
-    weak: WeakEntity<Launcher>,
-    theme: &Theme,
-) -> Stateful<Div> {
-    let item = &entry;
-    let group_name = SharedString::from(format!(
-        "background-summary-group-{}-{}",
-        item.key.provider_id, item.key.kind as u8
-    ));
-    let status = background_summary_process_status_icon(item.key.kind, item.status).map(|_| {
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(item.can_stop, |status| {
-                status.group_hover(group_name.clone(), |style| style.invisible())
-            })
-            .child(rendered_work_status_icon(
-                item.status,
-                12.0,
-                work_status_color(item.status, *theme),
-            ))
-    });
-    let stop = item.can_stop.then(|| {
-        let click_key = item.key.clone();
-        let click_weak = weak.clone();
-        let key_key = item.key.clone();
-        let key_weak = weak.clone();
-        div()
-            .id(SharedString::from(format!(
-                "background-summary-stop-{}-{}",
-                item.key.provider_id, item.key.kind as u8
-            )))
-            .track_focus(&entry.stop_focus)
-            .tab_index(0)
-            .size(px(24.0))
-            .rounded(tokens::radius::sm())
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .opacity(0.0)
-            .group_hover(group_name.clone(), |style| style.opacity(1.0))
-            .hover(|style| style.bg(theme.overlay_strong))
-            .focus_visible(|style| {
-                style
-                    .opacity(1.0)
-                    .bg(theme.raised)
-                    .border_1()
-                    .border_color(theme.accent)
-            })
-            .tooltip(Tooltip::text(tr!("background.stop")))
-            .child(icon("icons/stop-filled.svg", 12.0, theme.text_tertiary))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                let _ = click_weak.update(cx, |this, cx| {
-                    this.stop_background_work(session_id, click_key.clone(), cx);
-                });
-            })
-            .on_key_down(move |event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    let _ = key_weak.update(cx, |this, cx| {
-                        this.stop_background_work(session_id, key_key.clone(), cx);
-                    });
-                    cx.stop_propagation();
-                }
-            })
-    });
-    let trailing = (status.is_some() || stop.is_some()).then(|| {
-        div()
-            .relative()
-            .size(px(24.0))
-            .flex_none()
-            .children(status)
-            .children(stop)
-    });
-    let is_process = item.key.kind != BackgroundWorkKind::Subagent;
-    let open_key = item.key.clone();
-    let key_key = open_key.clone();
-    let click_handle = handle.clone();
-    let click_weak = weak.clone();
-    let key_handle = handle;
-    let key_weak = weak;
-    div()
-        .id(SharedString::from(format!(
-            "background-summary-row-{}-{}",
-            item.key.provider_id, item.key.kind as u8
-        )))
-        .group(group_name)
-        .track_focus(&entry.row_focus)
-        .tab_index(0)
-        .h(px(32.0))
-        .w_full()
-        .px(px(8.0))
-        .rounded(tokens::radius::sm())
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .flex()
-        .items_center()
-        .gap(px(9.0))
-        .cursor_pointer()
-        .focus_visible(|style| style.border_color(theme.accent))
-        .hover(|style| style.bg(theme.overlay))
-        .active(|style| style.bg(theme.overlay_strong))
-        .child(icon(
-            work_kind_icon(item.key.kind),
-            tokens::size::ICON_MD,
-            theme.text_secondary,
-        ))
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .truncate()
-                .text_size(if is_process {
-                    tokens::font::subhead()
-                } else {
-                    tokens::font::body()
-                })
-                .text_color(if is_process {
-                    theme.text_secondary
-                } else {
-                    theme.text
-                })
-                .child(single_line_label(&item.title)),
-        )
-        .when(!is_process, |row| {
-            row.child(
-                div()
-                    .flex_none()
-                    .text_size(tokens::font::caption())
-                    .text_color(theme.text_secondary)
-                    .child(work_status_label(item.status)),
-            )
-        })
-        .children(trailing)
-        .on_click(move |_, window, cx| {
-            click_handle.close(window, cx);
-            window.refresh();
-            let _ = click_weak.update(cx, |this, cx| {
-                this.open_background_work_surface(session_id, open_key.clone(), cx);
-            });
-        })
-        .on_key_down(move |event: &KeyDownEvent, window, cx| {
-            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                key_handle.close(window, cx);
-                window.refresh();
-                let _ = key_weak.update(cx, |this, cx| {
-                    this.open_background_work_surface(session_id, key_key.clone(), cx);
-                });
-                cx.stop_propagation();
-            }
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2192,76 +1175,6 @@ mod tests {
         );
         item.background = background;
         item
-    }
-
-    #[test]
-    fn info_popover_uses_distinct_process_status_icons() {
-        assert_eq!(
-            background_summary_process_status_icon(
-                BackgroundWorkKind::Process,
-                BackgroundWorkStatus::Completed,
-            ),
-            Some("icons/check.svg")
-        );
-        assert_eq!(
-            background_summary_process_status_icon(
-                BackgroundWorkKind::Monitor,
-                BackgroundWorkStatus::Failed,
-            ),
-            Some("icons/x.svg")
-        );
-        assert_eq!(
-            background_summary_process_status_icon(
-                BackgroundWorkKind::Process,
-                BackgroundWorkStatus::Running,
-            ),
-            Some("icons/loader-circle.svg")
-        );
-        assert_eq!(
-            background_summary_process_status_icon(
-                BackgroundWorkKind::Subagent,
-                BackgroundWorkStatus::Completed,
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn info_popover_background_titles_stay_on_one_line() {
-        let source = include_str!("background_work.rs");
-        let row = source
-            .split_once("\nfn render_background_summary_row(")
-            .expect("background summary row renderer")
-            .1
-            .split_once("\n#[cfg(test)]")
-            .expect("background summary row renderer end")
-            .0;
-
-        assert!(row.contains(".truncate()"));
-        assert!(row.contains(".child(single_line_label(&item.title))"));
-        assert!(!row.contains(".line_clamp(1)"));
-        assert_eq!(
-            single_line_label("/bin/zsh -lc 'set -euo pipefail\n  for n in one two'"),
-            "/bin/zsh -lc 'set -euo pipefail for n in one two'"
-        );
-    }
-
-    #[test]
-    fn info_popover_uses_launcher_task_and_native_agent_ids() {
-        let task_id = Uuid::parse_str("ed28ee51-43cf-4a83-a52f-04c509ca2c09").unwrap();
-        let mut session = AgentSession::new(Uuid::nil(), ProviderKind::Codex);
-        session.id = task_id;
-        session.provider_cursor = Some(ProviderResumeCursor::Codex {
-            thread_id: "019cfd7a-6942-78b1-9d47-30576c562321".into(),
-        });
-
-        assert_eq!(
-            TaskIdentifiers::from(&session),
-            TaskIdentifiers {
-                task_id,
-                agent_cli_thread_id: Some("019cfd7a-6942-78b1-9d47-30576c562321".into()),
-            }
-        );
     }
 
     #[test]
@@ -2332,7 +1245,7 @@ mod tests {
         assert_eq!(registry.items[&key].control_id, None);
         assert_eq!(registry.by_activity["spawn"].len(), 2);
         registry.settle_foreground(BackgroundWorkStatus::Completed);
-        assert_eq!(registry.counts(), (0, 2));
+        assert_eq!(registry.overview_counts(), (0, 2));
         let mut snapshot = agent("one");
         snapshot.status = BackgroundWorkStatus::Completed;
         snapshot.output = Some("final".into());

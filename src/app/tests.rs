@@ -520,6 +520,28 @@ fn first_file_editor_opening_reserves_500_pixels() {
 }
 
 #[test]
+fn review_width_only_applies_while_review_is_active() {
+    use super::{RightPanelSurface, right_panel_width_for_surface};
+
+    let review = Some(&RightPanelSurface::Diff);
+    let history = Some(&RightPanelSurface::SubagentHistory);
+    assert_eq!(right_panel_width_for_surface(280.0, review, None), 820.0);
+    assert_eq!(right_panel_width_for_surface(280.0, None, None), 280.0);
+    assert_eq!(
+        right_panel_width_for_surface(410.0, review, Some(610.0)),
+        610.0
+    );
+    assert_eq!(
+        right_panel_width_for_surface(410.0, history, Some(610.0)),
+        410.0
+    );
+    assert_eq!(
+        right_panel_width_for_surface(410.0, None, Some(610.0)),
+        410.0
+    );
+}
+
+#[test]
 fn first_review_opening_reserves_diff_and_tree_space() {
     assert_eq!(widened_panel_width_for_review(460.0), 820.0);
     assert_eq!(widened_panel_width_for_review(920.0), 920.0);

@@ -52,11 +52,12 @@ child control.
 
 ### Subagent history
 
-Open **Subagent history** in the desktop session information menu or the
-web right panel. On mobile, open **Subagents** and choose **History**.
-The history view works without a running provider. It offers no controls
-for old tasks. A child whose last status was live when its runtime ended
-appears as lost until the provider reports a new run.
+On desktop and web, the right panel overview lists active **Subagents**.
+Choose **More** beside the count to see current and past runs for this
+session, even when the count is zero. On mobile, open **Subagents** and
+choose **History**. Saved runs are read-only and available even when the
+provider is offline. A child whose last status was live when its runtime
+ended appears as lost until the provider reports a new run.
 
 The daemon stores each child's metadata in `subagent_history` and the public
 output it receives in `subagent_output` in the session database. Each driver
