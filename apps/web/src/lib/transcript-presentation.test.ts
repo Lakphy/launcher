@@ -13,6 +13,7 @@ import {
   activityTextRows,
   assistantResponseFooters,
   fencedCode,
+  foldedTranscriptRows,
   reasoningTitle,
   shouldVirtualizeActivityText,
   turnAnswerStart,
@@ -195,6 +196,44 @@ describe('desktop transcript language', () => {
       content: 'First half.\n\nSecond half.',
       timestamp: 200,
     })
+  })
+
+  test('copies each answer separately across a mid-turn steer, even without a tool boundary', () => {
+    const session = transcriptSession()
+    session.messages.push(
+      message('user', 'Follow up', 4),
+      message('assistant', 'Follow-up answer.', 5),
+    )
+    expect([...assistantResponseFooters(session)]).toEqual([
+      [3, { content: 'First half.\n\nSecond half.', timestamp: 104 }],
+      [5, { content: 'Follow-up answer.', timestamp: 200 }],
+    ])
+  })
+
+  test('keeps a tool before a steer with the first response and only the final answer forkable', () => {
+    const session = transcriptSession()
+    session.transcript_blocks[0]!.content = { kind: 'activities', data: [activity('command', true)] }
+    session.messages.push(
+      { ...message('user', 'Follow up', 4), created_at: 90 },
+      message('assistant', 'Follow-up answer.', 5),
+    )
+    session.transcript_blocks.push(
+      { ...session.transcript_blocks[0]!, turn_id: null, after_message: 4 },
+      { ...session.transcript_blocks[0]!, after_message: 5 },
+    )
+    const options = { foldTrailingActivities: true, inferBlockTurn: true }
+    const rows = foldedTranscriptRows(session, new Set(['message-4']), options)
+    expect(rows.map((row) => row.kind === 'fold' ? row.id : `${row.kind}:${row.index}`)).toEqual([
+      'message:0', 'turn', 'message:2', 'message:3',
+      'message:4', 'message-4', 'activities:2', 'message:5',
+    ])
+    expect(rows[3]).toMatchObject({ answer: { final: false, completedAt: 100 } })
+    expect(rows[7]).toMatchObject({ answer: { final: true, completedAt: 200 } })
+    session.turns[0]!.status = 'running'
+    expect(foldedTranscriptRows(session, new Set(), options).map((row) => row.kind)).toEqual([
+      'message', 'message', 'activities', 'message', 'message', 'activities', 'message', 'activities', 'message',
+    ])
+    expect(assistantResponseFooters(session).size).toBe(0)
   })
 
   test('copies fenced code with the same language-marker handling as desktop', () => {

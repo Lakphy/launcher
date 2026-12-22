@@ -84,6 +84,58 @@ fn assert_projection(db: &Connection, session: &AgentSession) -> anyhow::Result<
 }
 
 #[test]
+fn reasoning_separators_do_not_split_persisted_answers() -> anyhow::Result<()> {
+    let tmp = Scratch::new();
+    let store = tmp.store();
+    let mut state = PersistedState::fresh(tmp.0.clone());
+    state.sessions[0].begin_turn("question");
+    for event in [
+        DriverEvent::TurnStarted,
+        DriverEvent::ReasoningDelta("first".into()),
+        DriverEvent::ReasoningDelta("\n\n".into()),
+        DriverEvent::ReasoningDelta("second".into()),
+        DriverEvent::TextDelta("前半句".into()),
+        DriverEvent::ReasoningDelta("\n\n".into()),
+        DriverEvent::TextDelta("后半句".into()),
+        DriverEvent::ReasoningDelta("review".into()),
+        DriverEvent::TextDelta("answer".into()),
+        DriverEvent::TurnFinished {
+            success: true,
+            summary: None,
+        },
+    ] {
+        commit(&store, &mut state, &[event])?;
+    }
+    drop(store);
+    let store = tmp.store();
+    let mut cold = store.load()?;
+    let session = &mut cold.sessions[0];
+    store.hydrate(session)?;
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>(),
+        ["question", "前半句后半句", "answer"]
+    );
+    assert_eq!(
+        session
+            .transcript_blocks
+            .iter()
+            .map(|b| {
+                (
+                    b.after_message,
+                    b.activities[0].reasoning.as_ref().unwrap().content.as_str(),
+                )
+            })
+            .collect::<Vec<_>>(),
+        [(1, "first\n\nsecond"), (2, "review")]
+    );
+    Ok(())
+}
+
+#[test]
 fn text_append_preserves_history_and_rolls_back_with_journal() -> anyhow::Result<()> {
     let tmp = Scratch::new();
     let store = tmp.store();

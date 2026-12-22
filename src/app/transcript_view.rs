@@ -1087,7 +1087,7 @@ impl Launcher {
 
     pub(super) fn toggle_turn_fold(
         &mut self,
-        turn_id: Uuid,
+        response_id: Uuid,
         expanded: bool,
         cx: &mut Context<Self>,
     ) {
@@ -1096,9 +1096,9 @@ impl Launcher {
         let previous_kinds = self.transcript_row_kinds.borrow().clone();
         let anchor_kind = previous_kinds.get(scroll_top.item_ix).copied();
         if expanded {
-            self.expanded_turns.remove(&turn_id);
+            self.expanded_turns.remove(&response_id);
         } else {
-            self.expanded_turns.insert(turn_id);
+            self.expanded_turns.insert(response_id);
         }
         self.transcript_anchor_following.set(false);
         self.splice_transcript_rows_after_visibility_change(&previous_kinds);
@@ -1109,7 +1109,7 @@ impl Launcher {
         let target = anchored_target.or_else(|| {
             next_kinds
                 .iter()
-                .position(|kind| *kind == TranscriptRowKind::TurnFold(turn_id))
+                .position(|kind| *kind == TranscriptRowKind::TurnFold(response_id))
         });
         drop(next_kinds);
         if let Some(item_ix) = target {
@@ -1143,15 +1143,10 @@ impl Launcher {
         {
             return None;
         }
-        let turn_id = message.turn_id?;
-        self.ensure_transcript_index();
-        let index = self.transcript_index.borrow();
-        if index.running_turns.contains(&turn_id)
-            || index.footer_message_by_turn.get(&turn_id) != Some(&message_index)
-        {
-            return None;
-        }
-        let turn_ix = *index.turn_by_id.get(&turn_id)?;
+        let turn_ix = self
+            .transcript_index
+            .borrow()
+            .fork_turn_index(session, message_index)?;
         let turn = session.turns.get(turn_ix)?;
         if !turn.provider_turn_started {
             return None;
@@ -1240,7 +1235,7 @@ impl Launcher {
 
     fn render_response_footer_row(
         &self,
-        turn_id: Uuid,
+        response_id: Uuid,
         message_index: usize,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -1259,8 +1254,8 @@ impl Launcher {
         let action = self.assistant_message_action_for_message(message_index);
         let force_visible = self
             .hovered_response_row
-            .is_some_and(|(hovered_turn_id, _)| hovered_turn_id == turn_id);
-        let group_name = SharedString::from(format!("assistant-response-footer-{turn_id}"));
+            .is_some_and(|(hovered_response_id, _)| hovered_response_id == response_id);
+        let group_name = SharedString::from(format!("assistant-response-footer-{response_id}"));
         div()
             .w_full()
             .min_w_0()
@@ -1284,14 +1279,20 @@ impl Launcher {
     /// folded into a compact divider while the terminal response stays visible.
     pub(super) fn render_turn_fold_row(
         &self,
-        turn_id: Uuid,
+        response_id: Uuid,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let expanded = self.expanded_turns.contains(&turn_id);
+        let expanded = self.expanded_turns.contains(&response_id);
+        let key = format!("turn-fold-{response_id}");
+        let focus = self.transcript_control_focus(key.clone(), cx);
         let label = self
             .selected_session()
-            .map(|session| turn_fold_label(session, turn_id))
+            .map(|session| {
+                self.transcript_index
+                    .borrow()
+                    .turn_fold_label(session, response_id)
+            })
             .unwrap_or_else(|| tr!("transcript.worked"));
         div()
             .w_full()
@@ -1302,7 +1303,10 @@ impl Launcher {
             .child(div().h(px(1.0)).flex_1().bg(theme.border))
             .child(
                 div()
-                    .id(SharedString::from(format!("turn-fold-{turn_id}")))
+                    .id(SharedString::from(key))
+                    .track_focus(&focus)
+                    .tab_index(0)
+                    .focus_visible(|style| style.bg(theme.overlay_strong))
                     .h(px(24.0))
                     .px(px(2.0))
                     .flex_none()
@@ -1325,7 +1329,13 @@ impl Launcher {
                         theme.text_tertiary,
                     ))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_turn_fold(turn_id, expanded, cx);
+                        this.toggle_turn_fold(response_id, expanded, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.toggle_turn_fold(response_id, expanded, cx);
+                            cx.stop_propagation();
+                        }
                     })),
             )
             .child(div().h(px(1.0)).flex_1().bg(theme.border))

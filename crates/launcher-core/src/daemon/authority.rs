@@ -396,6 +396,11 @@ impl Authority {
             return Ok(result);
         }
         let mut state = self.task_state.lock();
+        // A legacy queue repair is itself a committed revision.
+        let mut current = state.sessions.iter_mut().find(|s| s.id == id);
+        if let Some(session) = current.as_deref_mut() {
+            self.task_store.hydrate(session)?;
+        }
         let head = self.task_store.session_head(id)?;
         if head.deleted {
             bail!("the session was deleted at revision {}", head.revision)
@@ -406,12 +411,14 @@ impl Authority {
                 head.revision
             )
         }
-        if self.task_store.discard_retired_queue(&mut session)? {
+        if self
+            .task_store
+            .reconcile_incoming_queue(&mut session, current.as_deref())?
+        {
             bail!("a queued message was removed or duplicated; hydrate session before retry")
         }
         let mut queue_edited = !session.queued_messages.is_empty();
-        if let Some(current) = state.sessions.iter_mut().find(|s| s.id == id) {
-            self.task_store.hydrate(current)?;
+        if let Some(current) = current {
             queue_edited = current
                 .queued_messages
                 .iter()

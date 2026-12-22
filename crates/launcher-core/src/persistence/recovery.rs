@@ -1,6 +1,92 @@
 //! The daemon is the only SQLite writer for a given data directory. Its
 //! in-memory catalog must follow exactly the same commit boundary as SQLite.
 use super::*;
+use crate::model::QueuedMessage;
+
+fn steer_receipts_since(db: &Connection) -> io::Result<u64> {
+    // This was the first schema shipped with ID-bearing steer receipts. A
+    // modern user can legitimately queue and steer the same text in one second.
+    db.query_row(
+        "SELECT applied_at FROM migrations WHERE tag='0005_subagent_history'",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(to_io_error)
+}
+
+/// Before 0.5 the daemon recorded an accepted steer as another user message
+/// with a fresh UUID. A concurrent projection could retain its old queue ID.
+fn discard_delivered(
+    queue: &mut Vec<QueuedMessage>,
+    messages: &[Message],
+    legacy_before: u64,
+) -> bool {
+    let queued: HashSet<_> = queue.iter().map(|q| q.id).collect();
+    let legacy = queue.iter().any(|q| q.created_at < legacy_before);
+    let mut delivered = HashSet::new();
+    let mut prompted = HashSet::new();
+    for message in messages {
+        if message.role != MessageRole::User {
+            continue;
+        }
+        let steer = legacy
+            && message.created_at < legacy_before
+            && message.turn_id.is_some_and(|id| !prompted.insert(id));
+        if queued.contains(&message.id) {
+            delivered.insert(message.id);
+        } else if steer {
+            // Some daemon echoes only stored the transport prompt. An empty
+            // display string alone cannot identify an attachment-only prompt.
+            let mut matches = queue.iter().filter(|q| {
+                if q.created_at > message.created_at {
+                    return false;
+                }
+                let presented = q.attachments == message.attachments
+                    && q.visible_content() == message.visible_content()
+                    && !q.visible_content().trim().is_empty();
+                let raw = message.display_content.is_none()
+                    && message.attachments.is_empty()
+                    && q.content == message.content
+                    && !q.content.trim().is_empty();
+                presented || raw
+            });
+            // Without an ID we cannot choose between identical queued rows.
+            if let Some(only) = matches.next()
+                && matches.next().is_none()
+            {
+                delivered.insert(only.id);
+            }
+        }
+    }
+    queue.retain(|q| !delivered.contains(&q.id));
+    !delivered.is_empty()
+}
+
+pub(super) fn repair_delivered_queue(
+    db: &Connection,
+    session: &mut AgentSession,
+    daemon: bool,
+) -> io::Result<()> {
+    if discard_delivered(
+        &mut session.queued_messages,
+        &session.messages,
+        steer_receipts_since(db)?,
+    ) && daemon
+    {
+        // Retire the old IDs and advance the queue count in the same commit.
+        // Do not rewrite message rows or change the session's recency.
+        let tx = db.unchecked_transaction().map_err(to_io_error)?;
+        journal::record_queue_removals(&tx, session)?;
+        tx.execute(
+            UPSERT_SESSION_DETAIL,
+            params![session.id.to_string(), session_data(session)?],
+        )
+        .map_err(to_io_error)?;
+        journal::record(&tx, session.id, Some(session), None)?;
+        tx.commit().map_err(to_io_error)?;
+    }
+    Ok(())
+}
 
 /// On Unix a fork inherits the locked open file description until exec, even
 /// for a close-on-exec descriptor. Closing only our descriptor would leave
@@ -20,6 +106,27 @@ impl Drop for WriterLease {
 }
 
 impl StateStore {
+    /// An offline client may be the only one still holding a pre-upgrade
+    /// queue ID. There will be no removal marker for it. Use the committed
+    /// messages when available, never a stale client's version of them.
+    pub(crate) fn reconcile_incoming_queue(
+        &self,
+        incoming: &mut AgentSession,
+        current: Option<&AgentSession>,
+    ) -> io::Result<bool> {
+        let retired = self.discard_retired_queue(incoming)?;
+        let queue = &mut incoming.queued_messages;
+        if queue.is_empty() || !incoming.detail_loaded {
+            return Ok(retired);
+        }
+        let cutoff = self.with_db(steer_receipts_since)?;
+        if !queue.iter().any(|q| q.created_at < cutoff) {
+            return Ok(retired);
+        }
+        let history = current.map_or(&incoming.messages, |s| &s.messages);
+        Ok(discard_delivered(queue, history, cutoff) || retired)
+    }
+
     pub fn managed(path: PathBuf) -> Self {
         let mut store = Self::daemon(path);
         store.mode = DatabaseMode::ManagedInit;

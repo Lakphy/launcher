@@ -39,7 +39,7 @@ export const TranscriptRowView = memo(function TranscriptRowView({
   veils: VeilRegistry;
   seeded: boolean;
   markdownStyles: MarkdownStyles;
-  onToggleFold: (turnId: string) => void;
+  onToggleFold: (foldId: string) => void;
 }) {
   const theme = useTheme();
   switch (row.kind) {
@@ -86,7 +86,7 @@ export const TranscriptRowView = memo(function TranscriptRowView({
         <FoldRow
           expanded={row.expanded}
           label={row.label}
-          turnId={row.turn.id}
+          foldId={row.foldId}
           onToggle={onToggleFold}
         />
       );
@@ -97,13 +97,13 @@ export const TranscriptRowView = memo(function TranscriptRowView({
 function FoldRow({
   label,
   expanded,
-  turnId,
+  foldId,
   onToggle,
 }: {
   label: string;
   expanded: boolean;
-  turnId: string;
-  onToggle: (turnId: string) => void;
+  foldId: string;
+  onToggle: (foldId: string) => void;
 }) {
   const theme = useTheme();
   const keepTop = useRowAnchor();
@@ -114,7 +114,7 @@ function FoldRow({
       accessibilityRole="button"
       accessibilityState={{ expanded }}
       hitSlop={{ top: 6, bottom: 6 }}
-      onPress={() => keepTop(() => onToggle(turnId))}
+      onPress={() => keepTop(() => onToggle(foldId))}
       style={({ pressed }) => [styles.foldRow, { opacity: pressed ? 0.6 : 1 }]}>
       <View style={[styles.foldLine, { backgroundColor: theme.border }]} />
       <Text numberOfLines={1} style={[styles.foldLabel, { color: theme.textTertiary }]}>

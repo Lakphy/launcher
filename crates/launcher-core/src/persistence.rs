@@ -1444,6 +1444,10 @@ impl StateStore {
             .map_err(to_io_error)?
             .map(|row| message_from_row(row.map_err(to_io_error)?))
             .collect::<io::Result<_>>()?;
+        drop(statement);
+        if !stored.queued_messages.is_empty() {
+            recovery::repair_delivered_queue(connection, &mut stored, !self.desktop_files)?;
+        }
 
         // Only promoted columns can change on a skeleton. Restore everything
         // else from the stored object, including future non-catalog fields.

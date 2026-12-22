@@ -566,8 +566,6 @@ function appendText(draft: SessionDraft, delta: string, clock: ReducerClock) {
 function appendReasoning(draft: SessionDraft, delta: string, clock: ReducerClock) {
   const { session } = draft
   const existing = lastReasoningPosition(session)
-  if (!delta.trim() && !existing) return
-  finishStreamingMessages(draft)
   if (existing && !existing.activity.complete && existing.activity.reasoning) {
     const activities = mutableBlockActivities(draft, existing.blockIndex)
     activities[existing.activityIndex] = {
@@ -580,6 +578,9 @@ function appendReasoning(draft: SessionDraft, delta: string, clock: ReducerClock
     }
     return
   }
+  // A separator between reasoning parts only belongs to an open reasoning block.
+  if (!delta.trim()) return
+  finishStreamingMessages(draft)
   const now = clock.nowMillis()
   pushActivity(draft, {
     id: clock.randomUUID(),
@@ -748,7 +749,9 @@ function completeActivities(draft: SessionDraft) {
 function lastReasoningPosition(session: AgentSession) {
   const blockIndex = session.transcript_blocks.length - 1
   const block = session.transcript_blocks[blockIndex]
-  if (!block) return null
+  if (!block || block.after_message !== session.messages.length || block.turn_id !== activeTurn(session)?.id) {
+    return null
+  }
   const activities = activitiesForBlock(block)
   const activityIndex = activities.length - 1
   const activity = activities[activityIndex]

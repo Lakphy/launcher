@@ -4,6 +4,7 @@ import type {
   ActivityFileChange,
   ActivityItem,
   AgentSession,
+  AgentTurn,
   Message,
   MessageAttachment,
 } from '@launcher/client'
@@ -16,11 +17,11 @@ import {
   activityRowDetail,
   assistantResponseFooters,
   fencedCode,
-  formatDuration,
+  foldedTranscriptRows,
   formatMessageTime,
   formatWorkingElapsed,
   reasoningTitle,
-  turnAnswerStart,
+  turnFoldLabel,
 } from '@launcher/client/transcript-presentation'
 import { supportsConversationFork } from '@launcher/client/usage'
 import {
@@ -585,9 +586,8 @@ type TranscriptItem =
   | {
       kind: 'turnFold'
       key: string
-      turnId: string
-      durationSeconds: number
-      interrupted: boolean
+      foldId: string
+      turn: AgentTurn
       expanded: boolean
     }
 
@@ -603,140 +603,48 @@ function buildTranscriptItems(
   expandedFolds: ReadonlySet<string>,
 ): TranscriptItem[] {
   const items: TranscriptItem[] = []
-  const blocksByAfter = new Map<
-    number,
-    Array<{ turnId: string | null; activities: ActivityItem[] }>
-  >()
-  for (const block of session.transcript_blocks) {
-    const list = blocksByAfter.get(block.after_message) ?? []
-    list.push({ turnId: block.turn_id ?? null, activities: activitiesForBlock(block) })
-    blocksByAfter.set(block.after_message, list)
-  }
-
+  const rows = foldedTranscriptRows(session, expandedFolds, {
+    foldTrailingActivities: true,
+    inferBlockTurn: true,
+  })
+  const responseFooters = assistantResponseFooters(session, rows)
   const turnById = new Map(session.turns.map((turn) => [turn.id, turn]))
-  const responseFooters = assistantResponseFooters(session)
-  const lastAssistantByTurn = new Map<string, string>()
-
-  // Compute Desktop's `turnAnswerStart` boundary for each settled turn so
-  // interim assistant messages preceding later tool calls fold together with
-  // tool/reasoning blocks under the single "Worked for …" divider.
-  const turnRows = new Map<string, Array<{ msgIndex: number | null }>>()
-  for (let i = 0; i <= session.messages.length; i += 1) {
-    for (const block of blocksByAfter.get(i) ?? []) {
-      const tid = block.turnId ?? session.messages[i - 1]?.turn_id ?? null
-      if (!tid) continue
-      const list = turnRows.get(tid) ?? []
-      list.push({ msgIndex: null })
-      turnRows.set(tid, list)
-    }
-    const msg = session.messages[i]
-    if (msg?.turn_id) {
-      if (msg.role === 'assistant') {
-        lastAssistantByTurn.set(msg.turn_id, msg.id)
-        const list = turnRows.get(msg.turn_id) ?? []
-        list.push({ msgIndex: i })
-        turnRows.set(msg.turn_id, list)
-      }
-    }
-  }
-  const foldedInterimMessageIndexes = new Set<number>()
-  for (const [turnId, rows] of turnRows) {
-    const turn = turnById.get(turnId)
-    if (!turn || turn.status === 'running' || expandedFolds.has(turnId)) continue
-    const answerStart = turnAnswerStart(
-      rows,
-      (row) => row.msgIndex !== null && Boolean(session.messages[row.msgIndex]?.content.trim()),
-    )
-    for (let i = 0; i < answerStart; i += 1) {
-      const idx = rows[i]?.msgIndex
-      if (idx !== null && idx !== undefined) {
-        foldedInterimMessageIndexes.add(idx)
-      }
-    }
-  }
-
-  const foldedTurnsEmitted = new Set<string>()
-
-  const emitBlocksAt = (afterIndex: number) => {
-    const groups = blocksByAfter.get(afterIndex)
-    if (!groups) return
-    groups.forEach(({ turnId: blockTurnId, activities }, gIdx) => {
-      if (activities.length === 0) return
-      const turnId = blockTurnId ?? session.messages[afterIndex - 1]?.turn_id ?? null
-      const turn = turnId ? turnById.get(turnId) : undefined
-      if (turn && turn.status !== 'running' && !expandedFolds.has(turn.id)) {
-        if (!foldedTurnsEmitted.has(turn.id)) {
-          foldedTurnsEmitted.add(turn.id)
-          const duration = Math.max(1, (turn.completed_at ?? turn.started_at) - turn.started_at)
-          items.push({
-            kind: 'turnFold',
-            key: `fold:${turn.id}`,
-            turnId: turn.id,
-            durationSeconds: duration,
-            interrupted: turn.status === 'interrupted',
-            expanded: false,
-          })
-        }
-        return
-      }
-      if (turn && turn.status !== 'running' && !foldedTurnsEmitted.has(turn.id)) {
-        foldedTurnsEmitted.add(turn.id)
-        const duration = Math.max(1, (turn.completed_at ?? turn.started_at) - turn.started_at)
-        items.push({
-          kind: 'turnFold',
-          key: `fold:${turn.id}`,
-          turnId: turn.id,
-          durationSeconds: duration,
-          interrupted: turn.status === 'interrupted',
-          expanded: true,
-        })
-      }
-      items.push({
-        kind: 'activities',
-        key: `act:${afterIndex}:${gIdx}:${activities[0]!.id}`,
-        activities,
-      })
-    })
-  }
-
   const canFork =
     supportsConversationFork(session.provider) &&
     (session.status === 'idle' || session.status === 'failed') &&
     session.provider_cursor?.provider === session.provider
 
-  emitBlocksAt(0)
-  session.messages.forEach((msg, idx) => {
-    const turn = msg.turn_id ? turnById.get(msg.turn_id) : undefined
-    if (foldedInterimMessageIndexes.has(idx) && turn) {
-      if (!foldedTurnsEmitted.has(turn.id)) {
-        foldedTurnsEmitted.add(turn.id)
-        const duration = Math.max(1, (turn.completed_at ?? turn.started_at) - turn.started_at)
+  for (const row of rows) {
+    if (row.kind === 'fold') {
+      items.push({
+        kind: 'turnFold',
+        key: `fold:${row.id}`,
+        foldId: row.id,
+        turn: row.turn,
+        expanded: row.expanded,
+      })
+    } else if (row.kind === 'activities') {
+      const block = session.transcript_blocks[row.index]!
+      const activities = activitiesForBlock(block)
+      if (activities.length) {
         items.push({
-          kind: 'turnFold',
-          key: `fold:${turn.id}`,
-          turnId: turn.id,
-          durationSeconds: duration,
-          interrupted: turn.status === 'interrupted',
-          expanded: false,
+          kind: 'activities',
+          key: `act:${block.after_message}:${row.index}:${activities[0]!.id}`,
+          activities,
         })
       }
-      emitBlocksAt(idx + 1)
-      return
+    } else {
+      const message = session.messages[row.index]!
+      const turn = message.turn_id ? turnById.get(message.turn_id) : undefined
+      items.push({
+        kind: 'message',
+        key: `msg:${message.id}`,
+        message,
+        forkTurnCount: canFork && row.answer?.final && turn?.provider_turn_started ? turn.turn_count : null,
+        footer: responseFooters.get(row.index) ?? null,
+      })
     }
-
-    const footer = responseFooters.get(idx) ?? null
-    items.push({
-      kind: 'message',
-      key: `msg:${msg.id}`,
-      message: msg,
-      forkTurnCount: canFork && turn?.provider_turn_started && msg.role === 'assistant' &&
-        lastAssistantByTurn.get(turn.id) === msg.id ? turn.turn_count : null,
-      footer,
-    })
-
-    emitBlocksAt(idx + 1)
-  })
-
+  }
   return items
 }
 
@@ -888,11 +796,11 @@ export const Transcript = memo(function Transcript({
     [navTurns, visibleRange.startIndex, atBottom],
   )
 
-  const toggleFold = useCallback((turnId: string) => {
+  const toggleFold = useCallback((foldId: string) => {
     setExpandedFolds((prev) => {
       const next = new Set(prev)
-      if (next.has(turnId)) next.delete(turnId)
-      else next.add(turnId)
+      if (next.has(foldId)) next.delete(foldId)
+      else next.add(foldId)
       return next
     })
   }, [])
@@ -1112,7 +1020,7 @@ const TranscriptRow = memo(function TranscriptRow({
   item: TranscriptItem
   sessionId: string
   workByActivity: WorkByActivity
-  onToggleFold: (turnId: string) => void
+  onToggleFold: (foldId: string) => void
   onOpenFile: (path: string) => void
   onOpenBackgroundWork: (item: BackgroundWorkItem) => void
   onPreviewImage: (src: string, alt: string) => void
@@ -1122,14 +1030,12 @@ const TranscriptRow = memo(function TranscriptRow({
   const { t } = useI18n()
 
   if (item.kind === 'turnFold') {
-    const label = t(
-      item.interrupted ? 'transcript.you_stopped_after' : 'transcript.worked_for',
-      { duration: formatDuration(item.durationSeconds, t) },
-    )
+    const label = turnFoldLabel(item.turn, t)
     return (
       <button
         type="button"
-        onClick={() => onToggleFold(item.turnId)}
+        aria-expanded={item.expanded}
+        onClick={() => onToggleFold(item.foldId)}
         {...stylex.props(styles.foldRow)}
       >
         <span {...stylex.props(styles.foldLine)} />

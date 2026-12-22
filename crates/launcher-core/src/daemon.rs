@@ -617,15 +617,25 @@ impl LauncherBackend {
                     if !seen.insert(incoming.id) {
                         bail!("conflicting task updates")
                     }
-                    let retired = self.tasks.task_store.discard_retired_queue(&mut incoming)?;
+                    // Hydration can retire a pre-upgrade steer. Check this
+                    // writer's snapshot against the resulting queue and head.
+                    let mut existing = state.sessions.iter_mut().find(|s| s.id == incoming.id);
+                    if incoming.detail_loaded
+                        && let Some(current) = existing.as_deref_mut()
+                    {
+                        self.tasks.task_store.hydrate(current)?;
+                    }
+                    let retired = self
+                        .tasks
+                        .task_store
+                        .reconcile_incoming_queue(&mut incoming, existing.as_deref())?;
                     if compact_ack == Some(true) && incoming.detail_loaded {
                         submitted_queues.insert(
                             incoming.id,
                             incoming.queued_messages.iter().map(|m| m.id).collect(),
                         );
                     }
-                    if let Some(existing) = state.sessions.iter_mut().find(|s| s.id == incoming.id)
-                    {
+                    if let Some(existing) = existing {
                         let head = self.tasks.task_store.session_head(incoming.id)?;
                         if !incoming.detail_loaded {
                             if head.explicit_edit && incoming.updated_at <= existing.updated_at {
@@ -636,7 +646,6 @@ impl LauncherBackend {
                             merge_skeleton_metadata(&mut merged, incoming);
                             incoming = merged;
                         } else {
-                            self.tasks.task_store.hydrate(existing)?;
                             let mut confirmed_edit = false;
                             if !existing.queued_messages.is_empty()
                                 || !incoming.queued_messages.is_empty()

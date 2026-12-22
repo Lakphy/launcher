@@ -223,7 +223,6 @@ pub(super) fn apply(session: &mut AgentSession, event: &DriverEvent) -> anyhow::
             }
         }
         ReasoningDelta(text) if active.is_some() => {
-            finish_text(session);
             let now = unix_time_millis();
             if let Some(last) = session
                 .transcript_blocks
@@ -236,6 +235,9 @@ pub(super) fn apply(session: &mut AgentSession, event: &DriverEvent) -> anyhow::
                 last.content.push_str(text);
                 last.finished_at_ms = now;
             } else if !text.trim().is_empty() {
+                // A separator between reasoning parts is only meaningful
+                // inside an open block. It must not cut a text stream in two.
+                finish_text(session);
                 append(
                     session,
                     ActivityItem::from_reasoning(
@@ -285,6 +287,7 @@ pub(super) fn apply(session: &mut AgentSession, event: &DriverEvent) -> anyhow::
         }
         SteerAccepted { message } if active.is_some() => {
             finish_text(session);
+            finish_reasoning(session);
             session.push_message(MessageRole::User, message.clone());
         }
         UsageUpdated {

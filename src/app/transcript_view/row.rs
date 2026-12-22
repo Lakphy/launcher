@@ -22,8 +22,12 @@ pub(super) fn transcript_row(
         (kinds.len(), kind)
     };
     let session = launcher.selected_session();
-    let response_turn_id = session.and_then(|session| response_row_turn_id(session, kind));
-    launcher.ensure_transcript_index();
+    let response_id = session.and_then(|session| {
+        launcher
+            .transcript_index
+            .borrow()
+            .response_id(session, kind)
+    });
     let starts_followup_turn = match kind {
         TranscriptRowKind::Message(message_index) => session.is_some_and(|session| {
             session
@@ -52,9 +56,11 @@ pub(super) fn transcript_row(
                 launcher.render_activities_row(&block.activities, block_index, &theme, window, cx)
             })
             .unwrap_or_else(|| div().into_any_element()),
-        TranscriptRowKind::TurnFold(turn_id) => launcher.render_turn_fold_row(turn_id, &theme, cx),
-        TranscriptRowKind::ResponseFooter(turn_id, message_index) => {
-            launcher.render_response_footer_row(turn_id, message_index, &theme, cx)
+        TranscriptRowKind::TurnFold(response_id) => {
+            launcher.render_turn_fold_row(response_id, &theme, cx)
+        }
+        TranscriptRowKind::ResponseFooter(response_id, message_index) => {
+            launcher.render_response_footer_row(response_id, message_index, &theme, cx)
         }
         TranscriptRowKind::WorkingIndicator => launcher.render_working_indicator_row(&theme),
     };
@@ -74,8 +80,8 @@ pub(super) fn transcript_row(
                 .min_w_0()
                 .child(inner),
         );
-    if let Some(turn_id) = response_turn_id {
-        let hover_target = (turn_id, kind);
+    if let Some(response_id) = response_id {
+        let hover_target = (response_id, kind);
         row = row.on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
             let previous = this.hovered_response_row;
             if *hovering {

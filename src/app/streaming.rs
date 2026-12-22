@@ -654,7 +654,7 @@ impl Launcher {
                     &mut runtime.pending_steers,
                     &message,
                 )
-                .unwrap_or_else(|| ComposerSubmission::plain(message.clone()));
+                .unwrap_or_else(|| ComposerSubmission::plain(message));
                 self.finish_streaming_assistant(session_id);
                 self.complete_reasoning_activity(session_id);
                 runtime.stream_phase = None;
@@ -662,12 +662,7 @@ impl Launcher {
                 // it to the same turn so the transcript mirrors the provider
                 // conversation (no new turn boundary).
                 if let Some(session) = self.state.session_mut(session_id) {
-                    session.push_user_message_with_presentation(
-                        message,
-                        submission.display_content,
-                        submission.attachments,
-                    );
-                    session.updated_at = unix_time();
+                    accept_legacy_steer(session, submission);
                 }
             }
             DriverEvent::SteerRejected { message, reason } => {
@@ -1231,9 +1226,47 @@ fn take_legacy_steer(
     pending.remove(index)
 }
 
+fn accept_legacy_steer(session: &mut AgentSession, submission: ComposerSubmission) {
+    let mut user = Message::new(MessageRole::User, submission.prompt)
+        .with_presentation(submission.display_content, submission.attachments);
+    user.turn_id = session.active_turn_id();
+    // Only a locally matched submission identifies a queue row. A raw echo
+    // from another client can have exactly the same transport text.
+    if let Some(id) = submission.queued_message_id {
+        session.queued_messages.retain(|q| q.id != id);
+        if session.messages.iter().any(|m| m.id == id) {
+            return;
+        }
+        user.id = id;
+    }
+    session.updated_at = user.created_at;
+    session.messages.push(user);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_acceptance_consumes_only_the_matched_queue_identity() {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        let turn = session.begin_turn("question");
+        let first = QueuedMessage::with_presentation("expanded", Some("/typed".into()), vec![]);
+        let second = QueuedMessage::new("expanded");
+        session.queued_messages = vec![first.clone(), second.clone()];
+        let mut pending = VecDeque::from([ComposerSubmission::from_queued_message(first.clone())]);
+        let submission = take_legacy_steer(false, &mut pending, "expanded").unwrap();
+        accept_legacy_steer(&mut session, submission.clone());
+        accept_legacy_steer(&mut session, submission);
+        assert_eq!(session.messages.len(), 2);
+        let user = &session.messages[1];
+        assert_eq!(user.id, first.id);
+        assert_eq!(user.turn_id, Some(turn));
+        assert_eq!(user.visible_content(), "/typed");
+        assert_eq!(user.content, "expanded");
+        assert_eq!(session.queued_messages.len(), 1);
+        assert_eq!(session.queued_messages[0].id, second.id);
+    }
 
     #[test]
     fn raw_steer_echo_never_consumes_an_unrelated_or_authoritative_submission() {

@@ -1,13 +1,12 @@
 import type {
   AgentSession,
-  AgentTurn,
   Message,
   Project,
   ProviderKind,
   RuntimeMode,
   TranscriptBlock,
 } from '@launcher/client';
-import { turnAnswerStart, turnFoldLabel } from '@launcher/client/transcript-presentation';
+import { foldedTranscriptRows, turnFoldLabel } from '@launcher/client/transcript-presentation';
 
 import type { MarkdownBlock } from '../md/parse';
 import { TranscriptMarkdownCache } from '../md/transcript-cache';
@@ -69,7 +68,7 @@ export type TranscriptRow =
       kind: 'fold';
       key: string;
       turnId: string | null;
-      turn: AgentTurn;
+      foldId: string;
       label: string;
       expanded: boolean;
       topGap: number;
@@ -232,26 +231,10 @@ export function findActivityBlock(
 export type TranscriptPipelineRow =
   | { kind: 'message'; key: string; turnId: string | null; message: Message; footerTimestamp: number | null }
   | { kind: 'activities'; key: string; turnId: string | null; block: TranscriptBlock; blockIndex: number; live: boolean }
-  | { kind: 'fold'; key: string; turnId: string | null; turn: AgentTurn; label: string; expanded: boolean };
+  | { kind: 'fold'; key: string; turnId: string; foldId: string; label: string; expanded: boolean };
 
-interface TaggedRow {
-  row: TranscriptPipelineRow;
-  turnId: string | null;
-  foldable: boolean;
-  answerText: boolean;
-}
-
-/**
- * Interleaves messages with activity blocks and, for every settled turn,
- * hides everything before the terminal answer — thoughts, tool work, and
- * intermediate text parts alike — behind a "Worked for X" fold anchored where
- * the hidden work began. This mirrors the desktop transcript's turnFolds:
- * only the trailing run of answer text stays visible. Hidden rows are
- * re-emitted for turn ids present in `expandedFolds`.
- *
- * Linear in messages + blocks + turns: a commit lands at up to ~8 Hz and the
- * largest real sessions carry thousands of messages.
- */
+/** Keep original turn ids on rows for live updates, and expand each response
+ * independently when a steer shares the same provider turn. */
 export function buildTranscriptPipeline(
   session: AgentSession,
   expandedFolds: ReadonlySet<string> = new Set(),
@@ -259,101 +242,40 @@ export function buildTranscriptPipeline(
   const runningTurnId = session.turns.find((turn) => turn.status === 'running')?.id ?? null;
   const latestBlock = session.transcript_blocks.at(-1);
 
-  const blocksByAnchor = new Map<number, Array<{ block: TranscriptBlock; index: number }>>();
-  session.transcript_blocks.forEach((block, index) => {
-    const bucket = blocksByAnchor.get(block.after_message);
-    if (bucket) bucket.push({ block, index });
-    else blocksByAnchor.set(block.after_message, [{ block, index }]);
-  });
-
-  const tagged: TaggedRow[] = [];
-  const foldableByTurn = new Map<string, TaggedRow[]>();
-  const tag = (item: TaggedRow) => {
-    tagged.push(item);
-    if (!item.turnId || !item.foldable) return;
-    const bucket = foldableByTurn.get(item.turnId);
-    if (bucket) bucket.push(item);
-    else foldableByTurn.set(item.turnId, [item]);
-  };
-  for (let messageIndex = 0; messageIndex <= session.messages.length; messageIndex += 1) {
-    for (const { block, index } of blocksByAnchor.get(messageIndex) ?? []) {
-      tag({
-        row: {
-          kind: 'activities',
-          key: `activity:${index}:${block.turn_id ?? 'none'}:${block.after_message}`,
-          turnId: block.turn_id,
-          block,
-          blockIndex: index,
-          live: Boolean(
-            runningTurnId && block.turn_id === runningTurnId && block === latestBlock &&
-              block.after_message === session.messages.length,
-          ),
-        },
-        turnId: block.turn_id,
-        foldable: true,
-        answerText: false,
-      });
-    }
-    const message = session.messages[messageIndex];
-    if (message) {
-      tag({
-        row: {
-          kind: 'message',
-          key: `message:${message.id}`,
-          turnId: message.turn_id,
-          message,
-          footerTimestamp: null,
-        },
-        turnId: message.turn_id,
-        foldable: message.role === 'assistant',
-        answerText: message.role === 'assistant' && Boolean(message.content.trim()),
-      });
-    }
-  }
-
-  // Per settled turn: which rows hide behind the fold and where it anchors.
-  const hidden = new Set<TaggedRow>();
-  const anchors = new Map<TaggedRow, AgentTurn>();
-  for (const turn of session.turns) {
-    if (turn.status === 'running') continue;
-    const turnRows = foldableByTurn.get(turn.id);
-    if (!turnRows) continue;
-    const answerStart = turnAnswerStart(turnRows, (item) => item.answerText);
-    const work = turnRows.slice(0, answerStart);
-    if (!work.length) continue;
-    anchors.set(work[0]!, turn);
-    for (const item of work) hidden.add(item);
-  }
-
-  const turnsById = new Map(session.turns.map((turn) => [turn.id, turn]));
-  const rows: TranscriptPipelineRow[] = [];
-  const answerRowByTurn = new Map<string, Extract<TranscriptPipelineRow, { kind: 'message' }>>();
-  for (const item of tagged) {
-    const anchorTurn = anchors.get(item);
-    if (anchorTurn) {
-      rows.push({
+  return foldedTranscriptRows(session, expandedFolds).map((row): TranscriptPipelineRow => {
+    if (row.kind === 'fold') {
+      return {
         kind: 'fold',
-        key: `fold:${anchorTurn.id}`,
-        turnId: anchorTurn.id,
-        turn: anchorTurn,
-        label: turnFoldLabel(anchorTurn),
-        expanded: expandedFolds.has(anchorTurn.id),
-      });
+        key: `fold:${row.id}`,
+        turnId: row.turn.id,
+        foldId: row.id,
+        label: turnFoldLabel(row.turn),
+        expanded: row.expanded,
+      };
     }
-    if (!hidden.has(item)) {
-      rows.push(item.row);
-      if (item.answerText && item.row.kind === 'message' && item.turnId) {
-        answerRowByTurn.set(item.turnId, item.row);
-      }
-    } else if (item.turnId && expandedFolds.has(item.turnId)) {
-      rows.push(item.row);
+    if (row.kind === 'activities') {
+      const block = session.transcript_blocks[row.index]!;
+      return {
+        kind: 'activities',
+        key: `activity:${row.index}:${block.turn_id ?? 'none'}:${block.after_message}`,
+        turnId: block.turn_id,
+        block,
+        blockIndex: row.index,
+        live: Boolean(
+          runningTurnId && block.turn_id === runningTurnId && block === latestBlock &&
+            block.after_message === session.messages.length,
+        ),
+      };
     }
-  }
-  for (const [turnId, row] of answerRowByTurn) {
-    const turn = turnsById.get(turnId);
-    if (turn?.completed_at && !row.message.streaming) row.footerTimestamp = turn.completed_at;
-  }
-  return rows;
+    const message = session.messages[row.index]!;
+    return {
+      kind: 'message',
+      key: `message:${message.id}`,
+      turnId: message.turn_id,
+      message,
+      footerTimestamp: row.answer?.completedAt ?? null,
+    };
+  });
 }
 
 /** Full expansion — every pipeline row into block rows. Tests and small

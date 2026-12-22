@@ -1062,6 +1062,200 @@ fn legacy_queue_count_for_a_discarded_draft_does_not_block_updates() {
 }
 
 #[test]
+fn legacy_steer_is_retired_before_a_stale_client_can_restore_the_queue() {
+    use crate::model::QueuedMessage;
+    let tmp = Scratch::new();
+    let mut state = tmp.state();
+    let session = &mut state.sessions[0];
+    let id = session.id;
+    session.begin_turn("original");
+    session.push_message(MessageRole::Assistant, "before");
+    session.push_message(MessageRole::User, "steer");
+    session.push_message(MessageRole::Assistant, "after");
+    session.finish_active_turn(TurnStatus::Completed);
+    session.begin_turn("later question");
+    session.finish_active_turn(TurnStatus::Completed);
+    for (message, time) in session.messages.iter_mut().zip([4, 6, 8, 10, 12, 14, 16]) {
+        message.created_at = time;
+    }
+    let queued = |time| QueuedMessage {
+        created_at: time,
+        ..QueuedMessage::new("steer")
+    };
+    let delivered = queued(12);
+    let repeat = queued(13);
+    session.queued_messages = vec![delivered, repeat.clone()];
+    let stale = session.clone();
+    tmp.store().save(&mut state).unwrap();
+    let db = Connection::open(tmp.0.join("app.db")).unwrap();
+    db.execute("UPDATE session_heads SET write_mode='daemon'", [])
+        .unwrap();
+    drop(db);
+
+    // The first request after restart can be an offline save, before either
+    // client opens the transcript. The server must repair its own copy first.
+    with_clients(&tmp, |a, b| {
+        a.request(
+            Uuid::nil(),
+            Uuid::nil(),
+            Command::SaveTaskState {
+                projects: vec![],
+                live_session_ids: vec![],
+                sessions: vec![stale.clone()],
+                compact_ack: Some(true),
+            },
+        )
+        .unwrap();
+        let ResponsePayload::Session {
+            session: Some(saved),
+        } = b
+            .request(id, Uuid::nil(), Command::HydrateSession { session_id: id })
+            .unwrap()
+        else {
+            panic!("missing repaired session")
+        };
+        assert_eq!(saved.queued_messages.len(), 1);
+        assert_eq!(saved.queued_messages[0].id, repeat.id);
+        assert_eq!(saved.messages.len(), stale.messages.len());
+        assert_eq!(saved.updated_at, stale.updated_at);
+    });
+    let store = tmp.store();
+    let mut cold = store.load().unwrap();
+    assert_eq!(store.operation_blockers().unwrap(), (0, 1));
+    let mut replay = stale;
+    assert!(store.discard_retired_queue(&mut replay).unwrap());
+    assert_eq!(replay.queued_messages[0].id, repeat.id);
+    let revision = store.session_head(id).unwrap().revision;
+    store.hydrate(&mut cold.sessions[0]).unwrap();
+    assert_eq!(store.session_head(id).unwrap().revision, revision);
+    assert_eq!(cold.sessions[0].queued_messages.len(), 1);
+}
+
+#[test]
+fn queue_repair_distinguishes_legacy_steers_from_repeated_prompts_and_modern_receipts() {
+    use crate::model::QueuedMessage;
+    let tmp = Scratch::new();
+    let mut state = tmp.state();
+    let store = tmp.store();
+    store.load().unwrap();
+    let s = &mut state.sessions[0];
+    s.begin_turn("repeat prompt");
+    s.push_message(MessageRole::User, "ambiguous");
+    s.push_user_message_with_presentation("expanded", Some("/skill".into()), vec![]);
+    for message in &mut s.messages {
+        message.created_at = 10;
+    }
+    let old = |text| QueuedMessage {
+        created_at: 9,
+        ..QueuedMessage::new(text)
+    };
+    let mut exact = old("accepted");
+    exact.id = s.push_message(MessageRole::User, "accepted");
+    s.push_message(MessageRole::User, "modern");
+    s.finish_active_turn(TurnStatus::Completed);
+    let mut legacy = old("/skill");
+    legacy.display_content = Some("/skill".into());
+    s.queued_messages = vec![
+        old("repeat prompt"),
+        old("ambiguous"),
+        old("ambiguous"),
+        legacy,
+        exact,
+        QueuedMessage::new("modern"),
+        old("answer"),
+    ];
+    store.save(&mut state).unwrap();
+    let mut cold = store.load().unwrap();
+    store.hydrate(&mut cold.sessions[0]).unwrap();
+    assert_eq!(
+        cold.sessions[0]
+            .queued_messages
+            .iter()
+            .map(|q| q.content.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "repeat prompt",
+            "ambiguous",
+            "ambiguous",
+            "modern",
+            "answer"
+        ]
+    );
+}
+
+#[test]
+fn offline_queue_without_removal_markers_uses_the_committed_transcript() {
+    use crate::model::QueuedMessage;
+    let tmp = Scratch::new();
+    let store = tmp.store();
+    let mut state = tmp.state();
+    let current = &mut state.sessions[0];
+    current.begin_turn("ask");
+    current.push_message(MessageRole::User, "already sent");
+    for message in &mut current.messages {
+        message.created_at = 11;
+    }
+    current.finish_active_turn(TurnStatus::Completed);
+    store.save(&mut state).unwrap();
+    let current = &state.sessions[0];
+    let mut offline = current.clone();
+    offline.messages.last_mut().unwrap().content = "still queued".into();
+    for text in ["already sent", "still queued"] {
+        offline.queued_messages.push(QueuedMessage {
+            created_at: 10,
+            ..QueuedMessage::new(text)
+        });
+    }
+    assert!(!store.discard_retired_queue(&mut offline).unwrap());
+    assert!(
+        store
+            .reconcile_incoming_queue(&mut offline, Some(current))
+            .unwrap()
+    );
+    assert_eq!(offline.queued_messages.len(), 1);
+    assert_eq!(offline.queued_messages[0].content, "still queued");
+}
+
+#[test]
+fn failed_steer_repair_keeps_the_original_queue_and_can_retry() {
+    let tmp = Scratch::new();
+    let mut state = tmp.state();
+    let s = &mut state.sessions[0];
+    s.begin_turn("ask");
+    s.push_message(MessageRole::User, "expanded @file");
+    s.finish_active_turn(TurnStatus::Completed);
+    for message in &mut s.messages {
+        message.created_at = 11;
+    }
+    s.queued_messages.push(crate::model::QueuedMessage {
+        created_at: 10,
+        ..crate::model::QueuedMessage::with_presentation(
+            "expanded @file",
+            Some("typed".into()),
+            vec![],
+        )
+    });
+    let store = tmp.store();
+    store.save(&mut state).unwrap();
+    let db = Connection::open(store.path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_repair BEFORE INSERT ON session_events
+        BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+    )
+    .unwrap();
+    let mut cold = store.load().unwrap();
+    let session = &mut cold.sessions[0];
+    assert!(store.hydrate(session).is_err());
+    assert!(!session.detail_loaded);
+    assert_eq!(store.operation_blockers().unwrap(), (0, 1));
+    assert!(!store.discard_retired_queue(&mut state.sessions[0]).unwrap());
+    db.execute_batch("DROP TRIGGER fail_repair").unwrap();
+    store.hydrate(session).unwrap();
+    assert!(session.queued_messages.is_empty());
+    assert_eq!(store.operation_blockers().unwrap(), (0, 0));
+}
+
+#[test]
 fn cancelled_queue_ids_stay_retired_across_same_second_saves_and_restart() {
     use crate::model::QueuedMessage;
     let tmp = Scratch::new();

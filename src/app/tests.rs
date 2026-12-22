@@ -8,18 +8,17 @@ use super::{
     ESCAPE_STOP_CONFIRMATION_TIMEOUT, EscapeStopConfirmation, EscapeStopPress, EscapeStopTarget,
     NAVIGATION_RAIL_TICK_HEIGHT, NAVIGATION_RAIL_TURN_HEIGHT, PendingUserInput, SessionNavigation,
     StreamDeltaKind, TranscriptRowKind::*, active_navigation_turn_index,
-    append_text_delta_to_session, assistant_response_footer, assistant_response_footer_index,
-    assistant_response_footer_time, compact_driver_error, disclosure_leading_space, fenced_code,
-    fitted_file_tree_width, fitted_panel_widths, folded_transcript_row_kinds,
-    format_worked_duration, format_working_elapsed, maintain_transcript_anchor,
-    message_starts_followup_turn, navigation_preview_snippet, navigation_rail_fade_visibility,
-    navigation_rail_height, navigation_rail_scale, paused_toast_duration, pop_stream_batch,
-    push_transcript_activity, response_row_turn_id, session_accepts_turn_output,
-    session_is_reapable, should_refresh_branch_after_activity, should_show_navigation_rail,
-    should_show_scroll_to_bottom, task_id_from_notification_tag, task_notification_tag,
-    transcript_anchor_end_space, transcript_navigation_turns, transcript_rests_at_tail,
-    transcript_row_kinds, transcript_row_splice, transcript_rows_fingerprint,
-    widened_panel_width_for_file_editor, widened_panel_width_for_review,
+    append_text_delta_to_session, compact_driver_error, disclosure_leading_space, fenced_code,
+    fitted_file_tree_width, fitted_panel_widths, fold_transcript, format_worked_duration,
+    format_working_elapsed, maintain_transcript_anchor, message_starts_followup_turn,
+    navigation_preview_snippet, navigation_rail_fade_visibility, navigation_rail_height,
+    navigation_rail_scale, paused_toast_duration, pop_stream_batch, push_transcript_activity,
+    session_accepts_turn_output, session_is_reapable, should_refresh_branch_after_activity,
+    should_show_navigation_rail, should_show_scroll_to_bottom, task_id_from_notification_tag,
+    task_notification_tag, transcript_anchor_end_space, transcript_navigation_turns,
+    transcript_rests_at_tail, transcript_row_kinds, transcript_row_splice,
+    transcript_rows_fingerprint, widened_panel_width_for_file_editor,
+    widened_panel_width_for_review,
 };
 use crate::git_branch::BranchEntry;
 use crate::model::{
@@ -1013,6 +1012,13 @@ fn splicing_one_row_in_place_preserves_the_list() {
     assert_eq!(list.item_count(), 6);
 }
 
+fn folded_transcript_row_kinds(
+    session: &AgentSession,
+    expanded: &HashSet<Uuid>,
+) -> Vec<super::TranscriptRowKind> {
+    fold_transcript(session, expanded).0
+}
+
 #[test]
 fn row_kinds_and_row_count_describe_the_same_rows() {
     let project_id = Uuid::new_v4();
@@ -1107,16 +1113,17 @@ fn response_hover_owns_every_response_row_but_not_the_prompt() {
     session.push_message(MessageRole::Assistant, "Done.");
     session.finish_active_turn(TurnStatus::Completed);
 
-    assert_eq!(response_row_turn_id(&session, Message(0)), None);
+    let (_, index) = fold_transcript(&session, &HashSet::new());
+    assert_eq!(index.response_id(&session, Message(0)), None);
     for row in [
         TurnBlock(0),
         TurnFold(turn_id),
         Message(1),
         ResponseFooter(turn_id, 1),
     ] {
-        assert_eq!(response_row_turn_id(&session, row), Some(turn_id));
+        assert_eq!(index.response_id(&session, row), Some(turn_id));
     }
-    assert_eq!(response_row_turn_id(&session, WorkingIndicator), None);
+    assert_eq!(index.response_id(&session, WorkingIndicator), None);
 }
 
 #[test]
@@ -1323,6 +1330,133 @@ fn a_settled_turn_folds_all_of_its_work_above_the_answer() {
     );
 }
 
+#[test]
+fn mid_turn_steer_preserves_each_answer_and_folds_each_segment_independently() {
+    let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+    let turn_id = session.begin_turn("Inspect");
+    session.push_message(MessageRole::Assistant, "Looking.");
+    session.push_message(MessageRole::Assistant, "First answer.");
+    let steer_id = session.push_message(MessageRole::User, "Fix it");
+    session.push_message(MessageRole::Assistant, "Second answer.");
+    for after_message in [2, 4] {
+        session.transcript_blocks.push(TranscriptBlock {
+            after_message,
+            turn_id: Some(turn_id),
+            activities: vec![ActivityItem::new(
+                None,
+                ActivityKind::Command,
+                "Test",
+                None,
+                true,
+            )],
+        });
+    }
+    assert_eq!(
+        folded_transcript_row_kinds(&session, &HashSet::new()),
+        vec![
+            Message(0),
+            Message(1),
+            TurnBlock(0),
+            Message(2),
+            Message(3),
+            TurnBlock(1),
+            Message(4)
+        ]
+    );
+    session.finish_active_turn(TurnStatus::Interrupted);
+    session.turns[0].started_at = 100;
+    session.messages[3].created_at = 123;
+    session.turns[0].completed_at = Some(135);
+    let (rows, index) = fold_transcript(&session, &HashSet::new());
+    assert_eq!(
+        rows,
+        vec![
+            Message(0),
+            TurnFold(turn_id),
+            Message(2),
+            ResponseFooter(turn_id, 2),
+            Message(3),
+            TurnFold(steer_id),
+            Message(4),
+            ResponseFooter(steer_id, 4),
+        ]
+    );
+    for (id, position, work) in [
+        (turn_id, 2, vec![Message(1), TurnBlock(0)]),
+        (steer_id, 6, vec![TurnBlock(1)]),
+    ] {
+        let mut expanded = rows.clone();
+        expanded.splice(position..position, work);
+        assert_eq!(
+            folded_transcript_row_kinds(&session, &HashSet::from([id])),
+            expanded
+        );
+    }
+    assert_eq!(index.response_id(&session, TurnBlock(1)), Some(steer_id));
+    assert_eq!(index.response_id(&session, Message(3)), None);
+    assert_eq!(index.response_id(&session, Message(4)), Some(steer_id));
+    assert_eq!(
+        index.turn_fold_label(&session, turn_id),
+        "Worked for 23 seconds"
+    );
+    assert_eq!(
+        index.turn_fold_label(&session, steer_id),
+        "You stopped after 12 seconds"
+    );
+    assert_eq!(
+        index.assistant_response_footer(&session, 2).as_deref(),
+        Some("First answer.")
+    );
+    assert_eq!(
+        index.assistant_response_footer(&session, 4).as_deref(),
+        Some("Second answer.")
+    );
+    assert_eq!(index.assistant_response_footer_time(&session, 2), Some(123));
+    assert_eq!(index.assistant_response_footer_time(&session, 4), Some(135));
+    assert_eq!(index.fork_turn_index(&session, 2), None);
+    assert_eq!(index.fork_turn_index(&session, 4), Some(0));
+}
+
+#[test]
+fn consecutive_steers_do_not_merge_answers_or_move_trailing_work_past_the_prompt() {
+    let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+    let turn_id = session.begin_turn("Inspect");
+    session.push_message(MessageRole::Assistant, "First answer.");
+    session.transcript_blocks.push(TranscriptBlock {
+        after_message: 2,
+        turn_id: Some(turn_id),
+        activities: vec![ActivityItem::new(
+            None,
+            ActivityKind::Command,
+            "Test",
+            None,
+            true,
+        )],
+    });
+    session.push_message(MessageRole::User, "One thing");
+    let steer_id = session.push_message(MessageRole::User, "Another thing");
+    session.push_message(MessageRole::Assistant, "Final answer.");
+    session.finish_active_turn(TurnStatus::Completed);
+    let (rows, index) = fold_transcript(&session, &HashSet::new());
+    assert_eq!(
+        rows,
+        vec![
+            Message(0),
+            Message(1),
+            TurnBlock(0),
+            ResponseFooter(turn_id, 1),
+            Message(2),
+            Message(3),
+            Message(4),
+            ResponseFooter(steer_id, 4),
+        ]
+    );
+    assert_eq!(
+        index.assistant_response_footer(&session, 4).as_deref(),
+        Some("Final answer.")
+    );
+}
+
 /// Providers split one answer across several text parts. They arrive with no
 /// work between them, so they are all answer and none of them folds.
 #[test]
@@ -1423,17 +1557,18 @@ fn assistant_response_footer_is_owned_by_the_terminal_part_and_copies_the_visibl
     session.messages[3].created_at = 100;
     session.turns.last_mut().unwrap().completed_at = Some(200);
 
-    assert_eq!(assistant_response_footer_index(&session, 1), Some(3));
-    assert_eq!(assistant_response_footer_index(&session, 3), Some(3));
-    assert_eq!(assistant_response_footer(&session, 1), None);
+    let (_, index) = fold_transcript(&session, &HashSet::new());
+    assert_eq!(index.assistant_response_footer_index(&session, 1), Some(3));
+    assert_eq!(index.assistant_response_footer_index(&session, 3), Some(3));
+    assert_eq!(index.assistant_response_footer(&session, 1), None);
     // The interim commentary hides behind the "Worked for X" fold, so copying
     // the message must skip it and combine only the trailing answer parts.
     assert_eq!(
-        assistant_response_footer(&session, 3).as_deref(),
+        index.assistant_response_footer(&session, 3).as_deref(),
         Some("First half of the answer.\n\nSecond half of the answer.")
     );
-    assert_eq!(assistant_response_footer_time(&session, 1), None);
-    assert_eq!(assistant_response_footer_time(&session, 3), Some(200));
+    assert_eq!(index.assistant_response_footer_time(&session, 1), None);
+    assert_eq!(index.assistant_response_footer_time(&session, 3), Some(200));
     assert!(
         session.messages[1..]
             .iter()
@@ -1490,8 +1625,9 @@ fn assistant_response_footer_treats_a_blank_part_as_work() {
             ResponseFooter(turn_id, 3),
         ]
     );
+    let (_, index) = fold_transcript(&session, &HashSet::new());
     assert_eq!(
-        assistant_response_footer(&session, 3).as_deref(),
+        index.assistant_response_footer(&session, 3).as_deref(),
         Some("Final text part.")
     );
 }
@@ -1503,8 +1639,9 @@ fn running_assistant_response_withholds_its_footer() {
     session.begin_turn("Keep going");
     session.push_message(MessageRole::Assistant, "Interim text.");
 
-    assert_eq!(assistant_response_footer_index(&session, 1), None);
-    assert_eq!(assistant_response_footer(&session, 1), None);
+    let (_, index) = fold_transcript(&session, &HashSet::new());
+    assert_eq!(index.assistant_response_footer_index(&session, 1), None);
+    assert_eq!(index.assistant_response_footer(&session, 1), None);
 }
 
 #[test]
@@ -1516,12 +1653,13 @@ fn unkeyed_assistant_message_keeps_a_standalone_footer() {
         .push(Message::new(MessageRole::Assistant, "Standalone response."));
     session.messages[0].created_at = 300;
 
-    assert_eq!(assistant_response_footer_index(&session, 0), Some(0));
+    let (_, index) = fold_transcript(&session, &HashSet::new());
+    assert_eq!(index.assistant_response_footer_index(&session, 0), Some(0));
     assert_eq!(
-        assistant_response_footer(&session, 0).as_deref(),
+        index.assistant_response_footer(&session, 0).as_deref(),
         Some("Standalone response.")
     );
-    assert_eq!(assistant_response_footer_time(&session, 0), Some(300));
+    assert_eq!(index.assistant_response_footer_time(&session, 0), Some(300));
 }
 
 #[test]

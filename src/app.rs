@@ -1462,7 +1462,7 @@ pub struct Launcher {
     /// Per-item disclosure overrides. Reasoning starts open while live; tool
     /// details start closed, so the stored bool must preserve either choice.
     expanded_activity_items: HashMap<Uuid, bool>,
-    /// Settled turns whose folded work the user has reopened.
+    /// Response IDs whose folded work the user has reopened (including steers).
     expanded_turns: HashSet<Uuid>,
     /// Stable focus identities for controls inside virtualized transcript and
     /// diff rows. Recreating a handle on every row build would drop keyboard
@@ -1630,21 +1630,11 @@ pub struct Launcher {
     transcript_navigation_turns: RefCell<Rc<Vec<TranscriptNavigationTurn>>>,
     /// The row-kinds fingerprint `transcript_navigation_turns` was built from.
     transcript_navigation_turns_fingerprint: Cell<Option<u64>>,
-    /// Response-footer copy content and completion time per message index,
-    /// rebuilt when the row-kinds fingerprint moves. The row builder asks for
-    /// every visible row on every frame, and the underlying turn walk and
-    /// answer join are O(session). Footers exist only for settled turns,
-    /// whose parts are immutable, and settling moves the fingerprint.
+    /// Lazily joined answer text and completion time per message. Cleared
+    /// whenever the folded rows and their response boundaries change.
     assistant_footer_cache: RefCell<HashMap<usize, (Option<SharedString>, Option<u64>)>>,
-    /// The row-kinds fingerprint `assistant_footer_cache` was built under.
-    assistant_footer_fingerprint: Cell<Option<u64>>,
-    /// O(1) per-session lookup index (turns, settled response footers, first
-    /// user prompt, last provider-started turn) rebuilt only when the row-kinds
-    /// fingerprint moves so per-row builders never scan `session.turns` or
-    /// `session.messages` on scroll frames.
+    /// Per-response metadata built in the same pass as the folded rows.
     transcript_index: RefCell<transcript::TranscriptIndex>,
-    /// The row-kinds fingerprint `transcript_index` was built under.
-    transcript_index_fingerprint: Cell<Option<u64>>,
     /// Fingerprint of the session's sent/queued user prompts so `render_composer`
     /// skips cloning every prompt string in the session on scroll/pulse frames.
     sent_prompts_fingerprint: Cell<Option<u64>>,
@@ -3143,9 +3133,7 @@ impl Launcher {
                 transcript_navigation_turns: RefCell::new(Rc::new(Vec::new())),
                 transcript_navigation_turns_fingerprint: Cell::new(None),
                 assistant_footer_cache: RefCell::new(HashMap::new()),
-                assistant_footer_fingerprint: Cell::new(None),
                 transcript_index: RefCell::new(transcript::TranscriptIndex::default()),
-                transcript_index_fingerprint: Cell::new(None),
                 sent_prompts_fingerprint: Cell::new(None),
                 queued_previews: RefCell::new(Vec::new()),
                 hovered_response_row: None,

@@ -177,6 +177,30 @@ describe('mobile session presentation', () => {
     expect(activities.live).toBe(true);
   });
 
+  test('a mid-turn steer has its own disclosure, duration and terminal answer', () => {
+    const current = session({
+      turns: [turn({ id: 'turn', status: 'interrupted', started_at: 10, completed_at: 50 })],
+      messages: [
+        { id: 'user', turn_id: 'turn', role: 'user', content: 'go', created_at: 10, streaming: false },
+        { id: 'a', turn_id: 'turn', role: 'assistant', content: 'First', created_at: 15, streaming: false },
+        { id: 'steer', turn_id: 'turn', role: 'user', content: 'more', created_at: 20, streaming: false },
+        { id: 'b', turn_id: 'turn', role: 'assistant', content: 'Second', created_at: 35, streaming: false },
+      ],
+      transcript_blocks: [activityBlock(1, 'turn'), activityBlock(3, 'turn')],
+    });
+    const rows = buildTranscriptPipeline(current);
+    expect(rows.map((row) => row.key)).toEqual([
+      'message:user', 'fold:turn', 'message:a', 'message:steer', 'fold:steer', 'message:b',
+    ]);
+    expect(rows.every((row) => row.turnId === 'turn')).toBe(true);
+    expect(rows[1]).toMatchObject({ label: 'Worked for 10 seconds' });
+    expect(rows[2]).toMatchObject({ footerTimestamp: 20 });
+    expect(rows[4]).toMatchObject({ label: 'You stopped after 30 seconds' });
+    expect(rows[5]).toMatchObject({ footerTimestamp: 50 });
+    expect(buildTranscriptPipeline(current, new Set(['steer'])).map((row) => row.kind))
+      .toEqual(['message', 'fold', 'message', 'message', 'fold', 'activities', 'message']);
+  });
+
   test('a completed response ends with the assistant message', () => {
     const current = session({
       turns: [turn({

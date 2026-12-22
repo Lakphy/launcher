@@ -1,4 +1,4 @@
-import type { ActivityItem, AgentSession } from './generated'
+import type { ActivityItem, AgentSession, AgentTurn, Message } from './generated'
 
 export type AssistantResponseFooter = {
   content: string
@@ -438,64 +438,137 @@ export function turnAnswerStart<T>(
   ) + 1
 }
 
-/**
- * The desktop attaches one footer to the terminal assistant part of each
- * settled turn. Its copy value is the complete visible answer, not merely the
- * final provider chunk, and its time is the turn completion time.
- */
-export function assistantResponseFooters(session: AgentSession) {
-  const footers = new Map<number, AssistantResponseFooter>()
-  const turns = new Map(session.turns.map((turn) => [turn.id, turn]))
-  const rowsByTurn = new Map<string, Array<number | null>>()
-  const blocksByAnchor = new Map<number, AgentSession['transcript_blocks']>()
+type ResponseRow =
+  | { kind: 'activities'; index: number }
+  | { kind: 'message'; index: number; answer?: { parts: number[]; completedAt: number | null; final: boolean } }
 
-  for (const block of session.transcript_blocks) {
-    if (!block.turn_id) continue
+type ResponseFold = { kind: 'fold'; id: string; turn: AgentTurn; expanded: boolean }
+
+interface TranscriptResponse {
+  id: string
+  turn?: AgentTurn
+  startedAt: number
+  rows: ResponseRow[]
+}
+
+/**
+ * Blocks at anchor n precede message n, including a steer. Finish the
+ * preceding response there while keeping the provider turn for navigation
+ * and forks. Both folding and copy use the same trailing run of answer text.
+ */
+export function foldedTranscriptRows(
+  session: AgentSession,
+  expandedFolds: ReadonlySet<string> = new Set(),
+  options: { foldTrailingActivities?: boolean; inferBlockTurn?: boolean } = {},
+): Array<ResponseRow | ResponseFold> {
+  const turns = new Map(session.turns.map((turn) => [turn.id, turn]))
+  const active = new Map<string, TranscriptResponse>()
+  const raw: ResponseRow[] = []
+  const anchors = new Map<ResponseRow, ResponseFold>()
+  const hidden = new Set<ResponseRow>()
+  const blocks = new Map<number, number[]>()
+  session.transcript_blocks.forEach((block, index) => {
     const anchor = Math.min(block.after_message, session.messages.length)
-    const blocks = blocksByAnchor.get(anchor) ?? []
-    blocks.push(block)
-    blocksByAnchor.set(anchor, blocks)
+    const group = blocks.get(anchor)
+    if (group) group.push(index)
+    else blocks.set(anchor, [index])
+  })
+
+  function finish({ id, turn, rows, startedAt }: TranscriptResponse, next?: Message) {
+    const completedAt = next
+      ? Math.max(startedAt, Math.min(next.created_at, turn?.completed_at ?? next.created_at))
+      : turn?.completed_at ?? null
+    const answerStart = turnAnswerStart(rows, (row) =>
+      row.kind === 'message' && Boolean(session.messages[row.index]!.content.trim()),
+    )
+    const parts: number[] = []
+    const expanded = expandedFolds.has(id)
+    let anchored = false
+    let last: Extract<ResponseRow, { kind: 'message' }> | undefined
+    for (const [i, row] of rows.entries()) {
+      if (row.kind === 'message' && i >= answerStart && session.messages[row.index]!.content.trim()) {
+        parts.push(row.index)
+        last = row
+      }
+      const work = i < answerStart || (options.foldTrailingActivities && row.kind === 'activities')
+      if (!turn || !work) continue
+      // Empty legacy groups can separate text parts but have nothing to disclose.
+      if (row.kind === 'activities') {
+        const { content } = session.transcript_blocks[row.index]!
+        if (content.kind === 'activities' && !content.data.length) {
+          hidden.add(row)
+          continue
+        }
+      }
+      if (!anchored) {
+        const timing: AgentTurn = next || id !== turn.id
+          ? { ...turn, started_at: startedAt, completed_at: completedAt, status: next ? 'completed' : turn.status }
+          : turn
+        anchors.set(row, { kind: 'fold', id, turn: timing, expanded })
+        anchored = true
+      }
+      if (!expanded) hidden.add(row)
+    }
+    if (last && !session.messages[last.index]!.streaming) {
+      last.answer = { parts, completedAt, final: !next }
+    }
+    return completedAt
   }
+
+  function add(row: ResponseRow, turnId: string | null, message?: Message) {
+    raw.push(row)
+    if (message?.role === 'system') return
+    if (!turnId) {
+      if (row.kind === 'message' && message?.role === 'assistant' && !message.streaming) {
+        row.answer = { parts: [row.index], completedAt: null, final: true }
+      }
+      return
+    }
+    const turn = turns.get(turnId)
+    if (turn?.status === 'running') return
+    let response = active.get(turnId)
+    if (!response) {
+      response = { id: turnId, turn, startedAt: turn?.started_at ?? 0, rows: [] }
+      active.set(turnId, response)
+    } else if (message?.role === 'user') {
+      const startedAt = finish(response, message) ?? response.startedAt
+      response = { id: message.id, turn, startedAt, rows: [] }
+      active.set(turnId, response)
+    }
+    if (message?.role !== 'user') response.rows.push(row)
+  }
+
   for (let index = 0; index <= session.messages.length; index++) {
-    for (const block of blocksByAnchor.get(index) ?? []) {
-      const rows = rowsByTurn.get(block.turn_id!) ?? []
-      rows.push(null)
-      rowsByTurn.set(block.turn_id!, rows)
+    for (const blockIndex of blocks.get(index) ?? []) {
+      const block = session.transcript_blocks[blockIndex]!
+      const fallback = options.inferBlockTurn ? session.messages[index - 1]?.turn_id : null
+      add({ kind: 'activities', index: blockIndex }, block.turn_id ?? fallback ?? null)
     }
     const message = session.messages[index]
-    if (message?.role === 'assistant' && message.turn_id) {
-      const rows = rowsByTurn.get(message.turn_id) ?? []
-      rows.push(index)
-      rowsByTurn.set(message.turn_id, rows)
-    }
+    if (message) add({ kind: 'message', index }, message.turn_id, message)
   }
+  for (const response of active.values()) finish(response)
 
-  for (const [turnId, rows] of rowsByTurn) {
-    const turn = turns.get(turnId)
-    if (turn?.status === 'running') continue
-    const messageIndexes = rows.filter((index): index is number => index !== null)
-    const footerIndex = messageIndexes.at(-1)
-    if (footerIndex === undefined || session.messages[footerIndex]!.streaming) continue
-    const answerStart = turnAnswerStart(rows, (index) => (
-      index !== null && Boolean(session.messages[index]?.content.trim())
-    ))
-    const content = rows
-      .slice(answerStart)
-      .flatMap((index) => index === null ? [] : [session.messages[index]!])
-      .filter((message) => message.content.trim())
-      .map((message) => message.content)
-      .join('\n\n')
-    footers.set(footerIndex, {
-      content,
-      timestamp: turn?.completed_at ?? session.messages[footerIndex]!.created_at,
+  const visible: Array<ResponseRow | ResponseFold> = []
+  for (const row of raw) {
+    const fold = anchors.get(row)
+    if (fold) visible.push(fold)
+    if (!hidden.has(row)) visible.push(row)
+  }
+  return visible
+}
+
+/** Copy only on demand so mobile's streaming pipeline can use timestamps
+ * without rebuilding the text of every historical response. */
+export function assistantResponseFooters(session: AgentSession, rows = foldedTranscriptRows(session)) {
+  const footers = new Map<number, AssistantResponseFooter>()
+  for (const row of rows) {
+    if (row.kind !== 'message' || !row.answer) continue
+    footers.set(row.index, {
+      content: row.answer.parts.map((index) => session.messages[index]!.content).join('\n\n'),
+      timestamp: row.answer.completedAt ?? session.messages[row.index]!.created_at,
     })
   }
-
-  session.messages.forEach((message, index) => {
-    if (message.role === 'assistant' && !message.turn_id && !message.streaming) {
-      footers.set(index, { content: message.content, timestamp: message.created_at })
-    }
-  })
   return footers
 }
 

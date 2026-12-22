@@ -188,6 +188,23 @@ test('a new tool separates parent comments from the answer even if the title rep
   expect(assistantResponseFooters(session).get(2)?.content).toBe('Answer')
 })
 
+test('reasoning separators stay inside live reasoning without splitting an answer', () => {
+  const { session } = reduceRuntimeEventBatch(runningSession(), [
+    event('reasoningDelta', 'First'),
+    event('reasoningDelta', '\n\n'),
+    event('reasoningDelta', 'Second'),
+    event('textDelta', '前半句'),
+    event('reasoningDelta', '\n\n'),
+    event('textDelta', '后半句'),
+    event('reasoningDelta', 'Review'),
+    event('textDelta', 'Final'),
+  ], clock)
+  expect(session.messages.map((message) => message.content)).toEqual(['Go', '前半句后半句', 'Final'])
+  expect(session.transcript_blocks.map((block) => block.after_message)).toEqual([1, 2])
+  expect(session.transcript_blocks.flatMap(activitiesForBlock).map((item) => item.reasoning?.content))
+    .toEqual(['First\n\nSecond', 'Review'])
+})
+
 test('a batch finishes streamed reasoning and text without mutating the previous session', () => {
   const before = apply(runningSession(), 'reasoningDelta', 'First')
   const { session } = reduceRuntimeEventBatch(before, [
