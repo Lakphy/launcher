@@ -704,6 +704,11 @@ fn run(
                 writer.report_loss(DROPPED.load(Relaxed));
                 if stop {
                     writer.record(now_ms(), &Event::new("process.stop"));
+                    // Release the segment lock before acknowledging shutdown.
+                    // Windows blocks reads through other handles while it is held.
+                    drop(writer);
+                    let _ = done.try_send(());
+                    return;
                 }
                 let _ = done.try_send(());
             }
@@ -771,24 +776,51 @@ mod tests {
         event.classify_only("context window exceeded for private input");
         event.at(Level::Error, Location::caller());
         tx.send(Message::Event(101, event)).unwrap();
-        for stop in [false, true] {
+        let flush = |stop| {
             let (done, ack) = bounded(1);
             tx.send(Message::Flush { done, stop }).unwrap();
             ack.recv_timeout(Duration::from_secs(2)).unwrap();
-            let rows = records(&dir.join("test"));
-            assert_eq!(rows.len(), if stop { 3 } else { 2 });
-            assert_eq!(rows[0]["name"], "process.start");
-            assert_eq!(rows[0]["run_id"], rows[1]["run_id"]);
-            assert_eq!(rows[1]["sequence"], 2);
-            assert_eq!(rows[1]["file"], "lib.rs");
-            assert_eq!(rows[1]["level"], "error");
-            assert_eq!(rows[1]["connection"], connection.to_string());
-            assert_eq!(rows[1]["cause"], "context_limit");
-            assert!(!rows[1].to_string().contains("private input"));
-            if stop {
-                assert_eq!(rows[2]["name"], "process.stop");
-            }
-        }
+        };
+        flush(false);
+        // The active segment is exclusively locked, so Windows can inspect
+        // its length but cannot read the records through another handle.
+        let path = fs::read_dir(dir.join("test"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let flushed = fs::metadata(&path).unwrap().len();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(matches!(
+            file.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        flush(true);
+        file.try_lock()
+            .expect("stop must release the segment before acknowledging");
+        drop(file);
+        let text = fs::read_to_string(&path).unwrap();
+        let (prefix, tail) = text.split_at(flushed as usize);
+        assert_eq!(prefix.lines().count(), 2);
+        assert_eq!(tail.lines().count(), 1);
+        let rows: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows[0]["name"], "process.start");
+        assert_eq!(rows[0]["run_id"], rows[1]["run_id"]);
+        assert_eq!(rows[1]["sequence"], 2);
+        assert_eq!(rows[1]["file"], "lib.rs");
+        assert_eq!(rows[1]["level"], "error");
+        assert_eq!(rows[1]["connection"], connection.to_string());
+        assert_eq!(rows[1]["cause"], "context_limit");
+        assert!(!rows[1].to_string().contains("private input"));
+        assert_eq!(rows[2]["name"], "process.stop");
         drop(tx);
         worker.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
