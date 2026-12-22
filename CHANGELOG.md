@@ -16,6 +16,13 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.5.3]
+
+- Find active subagents and background processes in the right panel. Choose **More** beside Subagents to browse current and past runs, check their status and read their output.
+- On desktop, Git cards show the main repository or all your pinned repositories. Expand the card to see every repository. Opening a tool leaves its tab free of the Git card.
+- Copy task and provider thread IDs from Session info. Review remembers its own width without resizing the rest of the right panel.
+- Release the diagnostics log on shutdown so Windows can read the completed log immediately.
+
 ## [0.5.2]
 
 - Trace slow or missing replies from the desktop to the provider and back using local diagnostics. Logs distinguish queue delays, provider response times and storage failures without recording conversation text by default.
