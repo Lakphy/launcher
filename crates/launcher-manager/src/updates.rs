@@ -130,6 +130,43 @@ struct Operation {
 }
 
 impl Operation {
+    fn log_phase(&self) {
+        let mut event = launcher_diagnostics::Event::new("manager.update_phase");
+        event.request = Some(self.request_id);
+        event.operation = Some(match self.state {
+            WaitingForIdle => "waitingForIdle",
+            Staging => "staging",
+            Draining => "draining",
+            BackingUp => "backingUp",
+            Switching => "switching",
+            Verifying => "verifying",
+            RollbackPending => "rollbackPending",
+            RollingBack => "rollingBack",
+            Committing => "committing",
+            Succeeded => "succeeded",
+            RolledBack => "rolledBack",
+            NeedsRecovery => "needsRecovery",
+            Failed => "failed",
+            Cancelled => "cancelled",
+        });
+        event.count = Some(self.blockers.len());
+        event.cause = self.error.as_deref().map(|code| match code {
+            "busy" => "busy",
+            "candidateFailed" => "candidateFailed",
+            "candidateInvalid" => "candidateInvalid",
+            "credentialRevoked" => "credentialRevoked",
+            "updateRevoked" => "updateRevoked",
+            "healthCheckFailed" => "healthCheckFailed",
+            "postCommitCheckFailed" => "postCommitCheckFailed",
+            other => staging_error(other),
+        });
+        match self.state {
+            Failed | NeedsRecovery => event.error(),
+            RollbackPending | RollingBack | RolledBack => event.warn(),
+            _ => event.emit(),
+        }
+    }
+
     fn transition(&mut self, state: Phase) {
         self.state = state;
         self.updated_at = now();
@@ -221,6 +258,7 @@ impl Journal {
 struct Locked<'a> {
     root: &'a Path,
     journal: Journal,
+    previous: Option<(Uuid, Phase)>,
     _guard: File,
 }
 
@@ -261,6 +299,7 @@ impl<'a> Locked<'a> {
         };
         Ok(Self {
             root,
+            previous: journal.operations.last().map(|op| (op.id, op.state)),
             journal,
             _guard: guard,
         })
@@ -284,6 +323,13 @@ impl<'a> Locked<'a> {
             "updateJournalFull"
         );
         replace(&dir.join("journal.json"), &self.journal)?;
+        // Log only durable phase changes. Idle polling, blocker counts
+        // changing and repeated approvals must not produce phase events.
+        if let Some(op) = self.journal.operations.last()
+            && self.previous != Some((op.id, op.state))
+        {
+            op.log_phase();
+        }
         if !active {
             let _ = fs::remove_file(marker);
         }
@@ -551,28 +597,33 @@ fn prepare(root: &Path, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
+fn staging_error(code: &str) -> &'static str {
+    [
+        "invalidSignature",
+        "targetChanged",
+        "staleMetadata",
+        "baselineChanged",
+        "invalidArchive",
+        "candidateSelfTestFailed",
+        "incompatibleUpdate",
+        "expiredUpdate",
+        "damagedCandidate",
+        "updateSourceUnavailable",
+        "insufficientSpace",
+        "backupFailed",
+    ]
+    .into_iter()
+    .find(|&known| known == code)
+    .unwrap_or("stagingFailed")
+}
+
 fn failure(op: &mut Operation, error: &anyhow::Error) {
     let code = error.to_string();
     if code == "updateSourceUnavailable" && op.mode == "whenIdle" {
         op.blocked(&["updateSourceUnavailable".into()]);
         op.retry_at = now() + 30;
     } else {
-        let public = match code.as_str() {
-            "invalidSignature"
-            | "targetChanged"
-            | "staleMetadata"
-            | "baselineChanged"
-            | "invalidArchive"
-            | "candidateSelfTestFailed"
-            | "incompatibleUpdate"
-            | "expiredUpdate"
-            | "damagedCandidate"
-            | "updateSourceUnavailable"
-            | "insufficientSpace"
-            | "backupFailed" => code.as_str(),
-            _ => "stagingFailed",
-        };
-        op.fail(public);
+        op.fail(staging_error(&code));
     }
 }
 

@@ -238,8 +238,18 @@ pub fn run_with_daemon_token(token: Option<String>) {
     let started = std::time::Instant::now();
     let daemon = crate::daemon::start_process(token).unwrap_or_else(|error| {
         launcher_diagnostics::failed("daemon.start_failed", error.root_cause());
+        // Startup is already fatal and there is no event loop to drain on exit.
+        launcher_diagnostics::flush();
         panic!("failed to start launcher-daemon: {error:#}")
     });
+    let mut event = launcher_diagnostics::Event::new("desktop.supervisor_ready");
+    event.source = Some(if daemon.is_remote() {
+        "remote"
+    } else {
+        "local"
+    });
+    event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+    event.emit();
     gpui_platform::application()
         .with_assets(crate::assets::Assets)
         .with_main_window_reopen()
@@ -248,7 +258,11 @@ pub fn run_with_daemon_token(token: Option<String>) {
             // attribution. Other platforms also benefit from one stable
             // process identity.
             cx.set_app_identity(APP_ID, APP_NAME);
-            crate::assets::register_fonts(cx).expect("failed to register bundled fonts");
+            crate::assets::register_fonts(cx)
+                .inspect_err(|error| {
+                    launcher_diagnostics::failed("desktop.fonts_failed", error.root_cause())
+                })
+                .expect("failed to register bundled fonts");
             crate::input::init(cx);
             crate::ui::menu::init(cx);
             crate::app::init_composer_autocomplete(cx);
@@ -478,6 +492,9 @@ pub fn run_with_daemon_token(token: Option<String>) {
                         launcher
                     },
                 )
+                .inspect_err(|error| {
+                    launcher_diagnostics::failed("desktop.window_failed", error.root_cause())
+                })
                 .expect("failed to open Launcher window");
 
             cx.on_system_notification_response({

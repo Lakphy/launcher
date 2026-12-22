@@ -5,6 +5,8 @@ mod storage;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use serde::Serialize;
 use std::fmt::{self, Write as _};
+use std::io::Write as _;
+use std::panic::Location;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,10 +22,21 @@ static DRAINS: AtomicU64 = AtomicU64::new(0);
 static MAX_DRAIN_US: AtomicU64 = AtomicU64::new(0);
 static MAX_PENDING: AtomicU64 = AtomicU64::new(0);
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
+static DESKTOP_TICKS: AtomicU64 = AtomicU64::new(0);
+static MAX_TICK_GAP_MS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Level {
+    Info,
+    Warn,
+    Error,
+}
 
 #[derive(Serialize)]
 pub struct Event {
     name: &'static str,
+    level: Level,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -33,9 +46,17 @@ pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub os_error: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     io_kind: Option<String>,
     #[serde(skip)]
     hint: Option<String>,
+    #[serde(skip)]
+    classification_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error_excerpt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -50,6 +71,8 @@ pub struct Event {
     pub runtime: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -69,6 +92,8 @@ pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stage_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cli_version: Option<String>,
@@ -86,12 +111,17 @@ impl Event {
     pub fn new(name: &'static str) -> Self {
         Self {
             name,
+            level: Level::Info,
             operation: None,
             provider: None,
             cause: None,
             os_error: None,
+            http_status: None,
+            child_pid: None,
+            exit_code: None,
             io_kind: None,
             hint: None,
+            classification_only: false,
             error_excerpt: None,
             sqlite_code: None,
             turn: None,
@@ -99,6 +129,7 @@ impl Event {
             session: None,
             runtime: None,
             request: None,
+            connection: None,
             elapsed_ms: None,
             turn_count: None,
             count: None,
@@ -108,6 +139,7 @@ impl Event {
             source: None,
             fetch_ms: None,
             wait_ms: None,
+            retry_ms: None,
             stage_ms: None,
             cli_version: None,
             handler_ms: None,
@@ -141,15 +173,42 @@ impl Event {
         self.hint = Some(text[..text.floor_char_boundary(text.len().min(768))].to_owned());
     }
 
+    /// For untrusted messages (e.g. remote RPC replies), never include the
+    /// original wording, even in the local error detail mode.
+    pub fn classify_only(&mut self, text: &str) {
+        self.classification_only = true;
+        self.describe(text);
+    }
+
+    pub fn classify_error_only(&mut self, error: &(dyn std::error::Error + 'static)) {
+        self.classification_only = true;
+        self.describe_error(error);
+    }
+
     pub fn describe_error(&mut self, error: &(dyn std::error::Error + 'static)) {
+        use std::io::ErrorKind::*;
         if let Some(io) = error.downcast_ref::<std::io::Error>() {
             self.os_error = io.raw_os_error();
             self.io_kind = Some(format!("{:?}", io.kind()));
-            self.cause = match io.kind() {
-                std::io::ErrorKind::TimedOut => Some("timeout"),
-                std::io::ErrorKind::UnexpectedEof => Some("unexpected_eof"),
-                _ => self.cause,
-            };
+            self.cause = self.cause.or(match io.kind() {
+                TimedOut => Some("timeout"),
+                UnexpectedEof => Some("unexpected_eof"),
+                NotFound => Some("not_found"),
+                PermissionDenied => Some("permission_denied"),
+                ConnectionRefused => Some("connection_refused"),
+                ConnectionReset => Some("connection_reset"),
+                ConnectionAborted | NotConnected => Some("disconnected"),
+                AddrInUse => Some("address_in_use"),
+                NetworkUnreachable | HostUnreachable => Some("network_unreachable"),
+                BrokenPipe => Some("broken_pipe"),
+                StorageFull => Some("disk_full"),
+                ReadOnlyFilesystem => Some("read_only"),
+                OutOfMemory => Some("out_of_memory"),
+                InvalidData => Some("invalid_data"),
+                _ => None,
+            });
+        } else if error.is::<serde_json::Error>() {
+            self.cause.get_or_insert("invalid_json");
         }
         self.hint = Some(error_prefix(error));
     }
@@ -157,7 +216,7 @@ impl Event {
     fn classify(&mut self, include_excerpt: bool) {
         if let Some(hint) = self.hint.take() {
             self.cause.get_or_insert_with(|| cause(&hint));
-            if include_excerpt && !looks_sensitive(&hint) {
+            if include_excerpt && !self.classification_only && !looks_sensitive(&hint) {
                 self.error_excerpt = Some(hint);
             }
         }
@@ -175,6 +234,28 @@ impl Event {
         if let Some(queue) = QUEUE.get() {
             let _ = submit(queue, Message::Event(now_ms(), self), &DROPPED);
         }
+    }
+
+    #[track_caller]
+    pub fn warn(mut self) {
+        self.at(Level::Warn, Location::caller());
+        self.emit();
+    }
+
+    #[track_caller]
+    pub fn error(mut self) {
+        self.at(Level::Error, Location::caller());
+        self.emit();
+    }
+
+    fn at(&mut self, level: Level, location: &Location<'_>) {
+        self.level = level;
+        self.line = Some(location.line());
+        self.file = location
+            .file()
+            .rsplit(['/', '\\'])
+            .next()
+            .map(str::to_owned);
     }
 }
 
@@ -196,6 +277,12 @@ fn looks_sensitive(text: &str) -> bool {
         "sk-",
         "ghp_",
         "github_pat_",
+        "credential",
+        "sessionid",
+        "signature=",
+        "x-auth",
+        "access_key",
+        "data:image/",
         "://",
     ]
     .iter()
@@ -214,6 +301,10 @@ fn cause(message: &str) -> &'static str {
         ),
         ("permission denied", "permission_denied"),
         ("operation not permitted", "permission_denied"),
+        ("no access token", "credentials_missing"),
+        ("credentials missing", "credentials_missing"),
+        ("not logged in", "authentication"),
+        ("sign in required", "authentication"),
         ("unauthorized", "authentication"),
         ("authentication", "authentication"),
         ("401 unauthorized", "authentication"),
@@ -222,18 +313,61 @@ fn cause(message: &str) -> &'static str {
         ("http 403", "forbidden"),
         ("429 too many", "rate_limited"),
         ("http 429", "rate_limited"),
+        ("http 502", "bad_gateway"),
+        ("http 503", "service_unavailable"),
+        ("http 504", "gateway_timeout"),
+        ("http 5", "server_error"),
+        ("http 4", "client_error"),
+        ("too many requests", "rate_limited"),
         ("rate limit", "rate_limited"),
         ("timed out", "timeout"),
         ("timeout", "timeout"),
+        ("deadline exceeded", "timeout"),
+        ("context window", "context_limit"),
+        ("context length", "context_limit"),
+        ("too many tokens", "context_limit"),
+        ("overloaded", "overloaded"),
+        ("queue full", "queue_full"),
+        ("queue is full", "queue_full"),
+        ("no numerical quota", "missing_values"),
         ("quota", "quota"),
         ("no space", "disk_full"),
+        ("database or disk is full", "disk_full"),
         ("database is locked", "database_busy"),
+        ("database is busy", "database_busy"),
+        ("another launcher daemon owns", "database_busy"),
+        ("file is not a database", "invalid_database"),
+        ("non-contiguous migration", "migration_history"),
+        ("disk i/o error", "disk_io"),
+        ("unable to open database", "database_open"),
         ("database disk image is malformed", "database_corrupt"),
         ("read-only", "read_only"),
+        ("readonly database", "read_only"),
+        ("too many open files", "file_limit"),
+        ("out of memory", "out_of_memory"),
+        ("not installed", "not_installed"),
         ("not found", "not_found"),
         ("no such file", "not_found"),
         ("connection refused", "connection_refused"),
         ("connection reset", "connection_reset"),
+        ("connectionfailed", "connection_failed"),
+        ("unknownoperation", "unknown_operation"),
+        ("needsrecovery", "needs_recovery"),
+        ("insufficientspace", "disk_full"),
+        ("staleplan", "stale_plan"),
+        ("updatesourceunavailable", "update_source_unavailable"),
+        ("broken pipe", "broken_pipe"),
+        ("address already in use", "address_in_use"),
+        ("network is unreachable", "network_unreachable"),
+        ("could not resolve host", "dns"),
+        ("failed to lookup address", "dns"),
+        ("dns error", "dns"),
+        ("certificate", "certificate"),
+        ("tls", "tls"),
+        ("unexpected eof", "unexpected_eof"),
+        ("transport write failed", "transport_write"),
+        ("protocol mismatch", "protocol_mismatch"),
+        ("invalid json", "invalid_json"),
         ("disconnected", "disconnected"),
         ("closed", "closed"),
         ("invalid", "invalid_data"),
@@ -268,16 +402,18 @@ fn error_prefix(error: &dyn std::error::Error) -> String {
     prefix.0
 }
 
+#[track_caller]
 pub fn failed(name: &'static str, error: &(dyn std::error::Error + 'static)) {
     let mut event = Event::new(name);
     event.describe_error(error);
-    event.emit();
+    event.error();
 }
 
+#[track_caller]
 pub fn failure(name: &'static str, message: &str) {
     let mut event = Event::new(name);
     event.describe(message);
-    event.emit();
+    event.error();
 }
 
 pub fn rendered(active: bool) {
@@ -294,6 +430,13 @@ pub fn pulse_wake() {
     PULSE_WAKES.fetch_add(1, Relaxed);
 }
 
+/// Piggyback on the desktop's existing one-second maintenance timer. Even
+/// when the event loop stops making progress, the writer can sample zero.
+pub fn desktop_tick(gap: Duration) {
+    DESKTOP_TICKS.fetch_add(1, Relaxed);
+    MAX_TICK_GAP_MS.fetch_max(gap.as_millis() as u64, Relaxed);
+}
+
 pub fn drained(elapsed: Duration) {
     DRAINS.fetch_add(1, Relaxed);
     MAX_DRAIN_US.fetch_max(elapsed.as_micros() as u64, Relaxed);
@@ -308,7 +451,7 @@ pub fn request_handled() {
 
 enum Message {
     Event(u64, Event),
-    Flush(Sender<()>),
+    Flush { done: Sender<()>, stop: bool },
 }
 
 fn submit(queue: &Sender<Message>, msg: Message, dropped: &AtomicU64) -> bool {
@@ -337,57 +480,120 @@ pub fn start_in(role: &'static str, version: &'static str, logs: Option<std::pat
     if QUEUE.set(tx).is_err() {
         return;
     }
-    if std::thread::Builder::new()
+    let started = now_ms();
+    if let Err(error) = std::thread::Builder::new()
         .name("launcher-diagnostics".into())
-        .spawn(move || run(role, version, logs, rx))
-        .is_err()
+        .spawn(move || run(role, version, logs, started, rx))
     {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Launcher diagnostics unavailable ({:?})",
+            error.kind()
+        );
         return;
     }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let mut event = Event::new("process.panic");
+        event.level = Level::Error;
         if let Some(location) = info.location() {
-            event.line = Some(location.line());
-            event.file = location
-                .file()
-                .rsplit(['/', '\\'])
-                .next()
-                .map(str::to_owned);
+            event.at(Level::Error, location);
         }
         event.emit();
         previous(info);
     }));
-    Event::new("process.start").emit();
 }
 
 /// Bound the last drain after the event loop has returned. Never called by a
 /// request, renderer, panic hook or provider worker.
 pub fn finish() {
-    Event::new("process.stop").emit();
+    drain(true);
+}
+
+/// Best-effort barrier before replacing the process image. Shares a single
+/// time budget for queue admission and the writer acknowledgement.
+pub fn flush() {
+    drain(false);
+}
+
+fn drain(stop: bool) {
+    let deadline = Instant::now() + Duration::from_millis(100);
     let (tx, rx) = bounded(1);
     if let Some(queue) = QUEUE.get()
-        && queue.try_send(Message::Flush(tx)).is_ok()
+        && queue
+            .send_deadline(Message::Flush { done: tx, stop }, deadline)
+            .is_ok()
     {
-        let _ = rx.recv_timeout(Duration::from_millis(100));
+        let _ = rx.recv_deadline(deadline);
     }
 }
 
 #[derive(Serialize)]
 struct Record<'a, T> {
     timestamp_ms: u64,
-    process: &'static str,
-    pid: u32,
-    run_id: Uuid,
-    version: &'static str,
+    sequence: u64,
+    #[serde(flatten)]
+    process: &'a Process,
     #[serde(flatten)]
     event: &'a T,
 }
 
 #[derive(Serialize)]
+struct Process {
+    process: &'static str,
+    pid: u32,
+    run_id: Uuid,
+    version: &'static str,
+}
+
+struct Writer {
+    process: Process,
+    files: storage::Files,
+    sequence: u64,
+    reported_loss: (u64, u64),
+}
+
+impl Writer {
+    fn record(&mut self, timestamp_ms: u64, event: &impl Serialize) -> bool {
+        self.sequence += 1;
+        self.files.write(&Record {
+            timestamp_ms,
+            sequence: self.sequence,
+            process: &self.process,
+            event,
+        })
+    }
+
+    // A short-lived process may never reach the next performance sample.
+    // Report the gap on the first successful write after storage recovers.
+    fn report_loss(&mut self, dropped: u64) {
+        let loss = (dropped, self.files.lost);
+        if self.reported_loss == loss {
+            return;
+        }
+        let mut event = serde_json::json!({
+            "name": "diagnostics.loss", "level": Level::Warn,
+            "dropped_queue": dropped, "dropped_writer": self.files.lost,
+        });
+        if let Some(kind) = self.files.last_error {
+            event["io_kind"] = format!("{kind:?}").into();
+        }
+        if self.record(now_ms(), &event) {
+            self.reported_loss = loss;
+            self.files.last_error = None;
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct Sample {
     name: &'static str,
+    level: Level,
     window_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desktop_ticks: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tick_gap_ms: Option<u64>,
     renders: u64,
     inactive_renders: u64,
     pulse_wakes: u64,
@@ -454,31 +660,51 @@ fn run(
     role: &'static str,
     version: &'static str,
     logs: Option<std::path::PathBuf>,
+    started: u64,
     rx: Receiver<Message>,
 ) {
     let Some(dir) = logs.or_else(storage::directory) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Launcher diagnostics directory unavailable"
+        );
         return;
     };
-    let mut files = storage::Files::new(dir.join(role));
+    let mut writer = Writer {
+        process: Process {
+            process: role,
+            pid: std::process::id(),
+            run_id: Uuid::new_v4(),
+            version,
+        },
+        files: storage::Files::new(dir.join(role)),
+        sequence: 0,
+        reported_loss: (0, 0),
+    };
     let include_excerpt =
         std::env::var_os("LAUNCHER_LOG_ERROR_DETAILS").is_some_and(|value| value == "1");
-    let run_id = Uuid::new_v4();
-    let pid = std::process::id();
+    writer.record(
+        started,
+        &serde_json::json!({
+            "name": "process.start", "level": Level::Info,
+            "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
+            "debug": cfg!(debug_assertions), "error_details": include_excerpt,
+        }),
+    );
     let mut last = Instant::now();
     loop {
         match rx.recv_deadline(last + PERIOD) {
             Ok(Message::Event(timestamp_ms, mut event)) => {
                 event.classify(include_excerpt);
-                files.write(&Record {
-                    timestamp_ms,
-                    process: role,
-                    pid,
-                    run_id,
-                    version,
-                    event: &event,
-                });
+                if writer.record(timestamp_ms, &event) && writer.files.last_error.is_some() {
+                    writer.report_loss(DROPPED.load(Relaxed));
+                }
             }
-            Ok(Message::Flush(done)) => {
+            Ok(Message::Flush { done, stop }) => {
+                writer.report_loss(DROPPED.load(Relaxed));
+                if stop {
+                    writer.record(now_ms(), &Event::new("process.stop"));
+                }
                 let _ = done.try_send(());
             }
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
@@ -486,8 +712,18 @@ fn run(
         }
         if last.elapsed() >= PERIOD {
             let inactive_renders = INACTIVE_RENDERS.swap(0, Relaxed);
+            let desktop_ticks = (role == "desktop").then(|| DESKTOP_TICKS.swap(0, Relaxed));
+            let max_tick_gap_ms = (role == "desktop").then(|| MAX_TICK_GAP_MS.swap(0, Relaxed));
             let sample = Sample {
                 name: "performance.window",
+                level: if desktop_ticks == Some(0) || max_tick_gap_ms.is_some_and(|gap| gap >= 5000)
+                {
+                    Level::Warn
+                } else {
+                    Level::Info
+                },
+                desktop_ticks,
+                max_tick_gap_ms,
                 window_ms: last.elapsed().as_millis() as u64,
                 renders: ACTIVE_RENDERS.swap(0, Relaxed) + inactive_renders,
                 inactive_renders,
@@ -497,19 +733,14 @@ fn run(
                 max_pending_events: MAX_PENDING.swap(0, Relaxed),
                 rpc_requests: REQUESTS.swap(0, Relaxed),
                 dropped_queue: DROPPED.load(Relaxed),
-                dropped_writer: files.lost,
+                dropped_writer: writer.files.lost,
                 #[cfg(unix)]
                 process_resources: resources(),
             };
             last = Instant::now();
-            files.write(&Record {
-                timestamp_ms: now_ms(),
-                process: role,
-                pid,
-                run_id,
-                version,
-                event: &sample,
-            });
+            if writer.record(now_ms(), &sample) {
+                writer.report_loss(sample.dropped_queue);
+            }
         }
     }
 }
@@ -517,6 +748,99 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    fn records(dir: &std::path::Path) -> Vec<serde_json::Value> {
+        let file = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+        fs::read_to_string(file)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn writer_orders_events_and_flushes_without_disclosing_remote_data() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let logs = dir.clone();
+        let (tx, rx) = bounded(4);
+        let worker = std::thread::spawn(move || run("test", "v1", Some(logs), 100, rx));
+        let connection = Uuid::new_v4();
+        let mut event = Event::new("rpc.failed");
+        event.connection = Some(connection);
+        event.classify_only("context window exceeded for private input");
+        event.at(Level::Error, Location::caller());
+        tx.send(Message::Event(101, event)).unwrap();
+        for stop in [false, true] {
+            let (done, ack) = bounded(1);
+            tx.send(Message::Flush { done, stop }).unwrap();
+            ack.recv_timeout(Duration::from_secs(2)).unwrap();
+            let rows = records(&dir.join("test"));
+            assert_eq!(rows.len(), if stop { 3 } else { 2 });
+            assert_eq!(rows[0]["name"], "process.start");
+            assert_eq!(rows[0]["run_id"], rows[1]["run_id"]);
+            assert_eq!(rows[1]["sequence"], 2);
+            assert_eq!(rows[1]["file"], "lib.rs");
+            assert_eq!(rows[1]["level"], "error");
+            assert_eq!(rows[1]["connection"], connection.to_string());
+            assert_eq!(rows[1]["cause"], "context_limit");
+            assert!(!rows[1].to_string().contains("private input"));
+            if stop {
+                assert_eq!(rows[2]["name"], "process.stop");
+            }
+        }
+        drop(tx);
+        worker.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn loss_warning_reports_changes_only() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let mut writer = Writer {
+            process: Process {
+                process: "test",
+                pid: 1,
+                run_id: Uuid::new_v4(),
+                version: "v1",
+            },
+            files: storage::Files::new(dir.clone()),
+            sequence: 0,
+            reported_loss: (0, 0),
+        };
+        writer.report_loss(0);
+        writer.files.lost = 2;
+        writer.files.last_error = Some(std::io::ErrorKind::PermissionDenied);
+        writer.report_loss(3);
+        writer.report_loss(3);
+        writer.report_loss(5);
+        drop(writer);
+        let rows = records(&dir);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["name"], "diagnostics.loss");
+        assert_eq!(rows[0]["dropped_writer"], 2);
+        assert_eq!(rows[0]["io_kind"], "PermissionDenied");
+        assert_eq!(rows[1]["dropped_queue"], 5);
+        assert!(rows[1].get("io_kind").is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn typed_causes_ignore_language_and_never_export_classification_only_hints() {
+        let mut event = Event::new("rpc.failed");
+        event.classify_error_only(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "不能访问 private file",
+        ));
+        event.classify(true);
+        assert_eq!(event.cause, Some("permission_denied"));
+        assert!(event.error_excerpt.is_none());
+        let mut event = Event::new("rpc.failed");
+        event.classify_only("could not resolve host private.example");
+        event.classify(true);
+        assert_eq!(event.cause, Some("dns"));
+        assert!(event.error_excerpt.is_none());
+    }
 
     #[test]
     fn client_versions_never_record_freeform_install_output() {
@@ -581,5 +905,10 @@ mod tests {
             "workspace_routing_discovery_failed"
         );
         assert_eq!(cause(&"私".repeat(400)), "unclassified");
+        assert_eq!(cause("file is not a database"), "invalid_database");
+        assert_eq!(
+            cause("another Launcher daemon owns this task database"),
+            "database_busy"
+        );
     }
 }

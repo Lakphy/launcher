@@ -89,6 +89,60 @@ async function connect(client: LauncherClient, sockets: FakeSocket[]): Promise<F
 }
 
 describe("LauncherClient", () => {
+  test("local diagnostics correlate failures without peer text or repeated warnings", async () => {
+    const sockets: FakeSocket[] = [];
+    const events: { name: string; request?: string; connection?: string }[] = [];
+    let now = 0;
+    const client = new LauncherClient({
+      address: "localhost:34123", token: "private-token", now: () => now,
+      onDiagnostic: (event) => events.push(event),
+      webSocketFactory: () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    const failed = client.connect();
+    sockets[0]!.fail("private-reason");
+    await expect(failed).rejects.toThrow();
+    const socket = await connect(client, sockets);
+    const timeout = client.request({ type: "getSettings" }, undefined, undefined, { timeoutMs: 1 });
+    const requestId = JSON.parse(socket.sent.at(-1)!).requestId;
+    await expect(timeout).rejects.toThrow();
+    for (const tick of [1, 2, 10_001]) {
+      now = tick;
+      const request = client.request({ type: "getSettings" });
+      socket.receive({ type: "response", requestId: JSON.parse(socket.sent.at(-1)!).requestId,
+        outcome: { status: "error", error: { message: "private-error" } } });
+      await expect(request).rejects.toThrow("private-error");
+    }
+    socket.fail("private-close");
+    expect(events.map((e) => e.name)).toEqual(["connection.failed", "connection.recovered",
+      "rpc.wait_failed", "rpc.client_failed", "rpc.client_failed", "connection.closed"]);
+    expect(events[2]).toMatchObject({ request: requestId, connection: client.clientId, cause: "timeout" });
+    expect(JSON.stringify(events)).not.toMatch(/private|localhost|:34123/);
+  });
+
+  test("invalid replies settle even when diagnostics throw and IDs are untrusted", async () => {
+    const socket = new FakeSocket();
+    let observed = "";
+    const client = new LauncherClient({
+      address: "localhost", token: "token", randomUUID: () => "private-id",
+      webSocketFactory: () => socket,
+      onDiagnostic: (event) => {
+        observed = JSON.stringify(event);
+        throw new Error("observer failed");
+      },
+    });
+    await connect(client, [socket]);
+    const request = client.request({ type: "getSettings" });
+    socket.receive({ type: "response", requestId: "private-id", outcome: null });
+    await expect(request).rejects.toThrow("Invalid launcher-daemon response");
+    expect(observed).toContain("connection.invalid_response");
+    expect(observed).not.toContain("private-id");
+    client.disconnect();
+  });
+
   test("exposes authenticated release information and resets it on a legacy connection", async () => {
     const { client, sockets } = fixture();
     expect(client.daemonInfo).toBeNull();

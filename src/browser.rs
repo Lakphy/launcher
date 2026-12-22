@@ -1493,7 +1493,7 @@ impl BrowserView {
             Err(error) => {
                 let mut event = launcher_diagnostics::Event::new("browser.scene_overlay_failed");
                 event.describe(&error.to_string());
-                event.emit();
+                event.warn();
             }
         }
 
@@ -1593,7 +1593,7 @@ impl BrowserView {
                 let message = error.to_string();
                 let mut event = launcher_diagnostics::Event::new("browser.webview_create_failed");
                 event.describe(&message);
-                event.emit();
+                event.warn();
                 self.host_error = Some(message);
                 cx.notify();
             }
@@ -1645,7 +1645,7 @@ impl BrowserView {
             let message = "the window has no native handle".to_owned();
             let mut event = launcher_diagnostics::Event::new("browser.webview_create_failed");
             event.describe(&message);
-            event.emit();
+            event.warn();
             self.host_error = Some(message);
             cx.notify();
             return;
@@ -1659,7 +1659,7 @@ impl BrowserView {
                 let message = error.to_string();
                 let mut event = launcher_diagnostics::Event::new("browser.webview_create_failed");
                 event.describe(&message);
-                event.emit();
+                event.warn();
                 self.host_error = Some(message);
                 cx.notify();
                 return;
@@ -1759,7 +1759,7 @@ impl BrowserView {
             Err(error) => {
                 let mut event = launcher_diagnostics::Event::new("browser.webview_create_failed");
                 event.describe(&error);
-                event.emit();
+                event.warn();
                 self.host_error = Some(error);
             }
         }
@@ -1889,7 +1889,7 @@ impl BrowserView {
             let message = error.to_string();
             let mut event = launcher_diagnostics::Event::new("browser.load_url_failed");
             event.describe(&message);
-            event.emit();
+            event.warn();
             self.loading = false;
             self.host_error = Some(message);
             if !self.navigation_requested {

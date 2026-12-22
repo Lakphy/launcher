@@ -1181,14 +1181,29 @@ impl LauncherBackend {
                 let started = std::time::Instant::now();
                 let queue_changed = self.tasks.seed(session_id, provider, &options);
                 self.tasks.observe_runtime(session_id, &events);
+                let start_failed = |operation, error: &anyhow::Error| {
+                    self.tasks.forget(session_id);
+                    let mut record = launcher_diagnostics::Event::scoped(
+                        "provider.driver_start_failed",
+                        session_id,
+                        runtime_id,
+                    );
+                    record.request = Some(request.request_id);
+                    record.provider = Some(provider.id());
+                    record.operation = Some(operation);
+                    record.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+                    record.classify_error_only(error.root_cause());
+                    record.error();
+                };
                 let handle = driver::start_local(provider, options, event_sender)
-                    .inspect_err(|_| self.tasks.forget(session_id))?;
+                    .inspect_err(|error| start_failed("start_local", error))?;
                 let mut metric = launcher_diagnostics::Event::scoped(
                     "provider.driver_started",
                     session_id,
                     runtime_id,
                 );
                 metric.provider = Some(provider.id());
+                metric.request = Some(request.request_id);
                 metric.elapsed_ms = Some(started.elapsed().as_millis() as u64);
                 metric.emit();
                 let supports_steer = handle.supports_steer();
@@ -1208,7 +1223,7 @@ impl LauncherBackend {
                         )
                     })
                     .context("could not start daemon event forwarding thread")
-                    .inspect_err(|_| self.tasks.forget(session_id))?;
+                    .inspect_err(|error| start_failed("start_forwarder", error))?;
                 self.tasks
                     .sessions
                     .lock()
@@ -2234,22 +2249,28 @@ impl ProviderTiming {
         provider: crate::model::ProviderKind,
         session: Uuid,
         runtime: Uuid,
+        submission: Option<(Uuid, std::time::Instant)>,
+        cancelled: bool,
     ) -> Option<launcher_diagnostics::Event> {
+        let turn = submission.map(|(turn, _)| turn);
         if self.first_text(Some(event)) {
             self.awaiting_text = false;
             let mut first =
                 launcher_diagnostics::Event::scoped("provider.first_text", session, runtime);
             first.provider = Some(provider.id());
+            first.turn = turn;
             first.elapsed_ms = self.started.map(|t| t.elapsed().as_millis() as u64);
             first.emit();
         }
         let mut elapsed = None;
         let mut cause = None;
+        let mut exit_cause = None;
         let name = match event {
             DriverEvent::Connected { .. } => "provider.connected",
             // A parked provider can wake and announce the same turn again.
             DriverEvent::TurnStarted if self.started.is_some() => "provider.turn_continued",
             DriverEvent::TurnStarted => {
+                elapsed = submission.map(|(_, time)| time.elapsed());
                 self.started = Some(std::time::Instant::now());
                 self.awaiting_output = true;
                 self.awaiting_text = true;
@@ -2277,7 +2298,9 @@ impl ProviderTiming {
                 self.awaiting_output = false;
                 self.awaiting_text = false;
                 elapsed = self.started.take().map(|t| t.elapsed());
-                if *success {
+                if cancelled {
+                    "provider.turn_cancelled"
+                } else if *success {
                     "provider.turn_completed"
                 } else {
                     cause = summary.as_deref();
@@ -2291,25 +2314,42 @@ impl ProviderTiming {
             }
             DriverEvent::Permission { .. } => "provider.permission_requested",
             DriverEvent::UserInputRequested { .. } => "provider.input_requested",
-            DriverEvent::ProcessExited => "provider.process_exited",
+            DriverEvent::ProcessExited => {
+                elapsed = self.started.map(|time| time.elapsed());
+                if self.started.is_some() || turn.is_some() {
+                    exit_cause = Some(if cancelled {
+                        "cancelled"
+                    } else {
+                        "turn_interrupted"
+                    });
+                }
+                "provider.process_exited"
+            }
             _ => return None,
         };
-        let total_bytes =
-            matches!(event, DriverEvent::TurnFinished { .. }).then_some(self.output_bytes);
+        let total_bytes = matches!(event, DriverEvent::TurnFinished { .. })
+            .then(|| std::mem::take(&mut self.output_bytes));
         let source = match event {
             DriverEvent::ReasoningDelta(_) => Some("reasoning"),
             DriverEvent::TextDelta(_) => Some("text"),
             _ => None,
         };
-        let mut event = launcher_diagnostics::Event::scoped(name, session, runtime);
-        event.output_bytes = total_bytes;
-        event.source = source;
-        event.provider = Some(provider.id());
+        let mut record = launcher_diagnostics::Event::scoped(name, session, runtime);
+        record.turn = turn;
+        record.cause = exit_cause;
+        record.output_bytes = total_bytes;
+        record.source = source;
+        record.provider = Some(provider.id());
         if let Some(message) = cause {
-            event.describe(message);
+            if matches!(event, DriverEvent::TurnFinished { .. }) {
+                // A failed turn's summary may itself be a provider response.
+                record.classify_only(message);
+            } else {
+                record.describe(message);
+            }
         }
-        event.elapsed_ms = elapsed.map(|duration| duration.as_millis() as u64);
-        Some(event)
+        record.elapsed_ms = elapsed.map(|duration| duration.as_millis() as u64);
+        Some(record)
     }
 }
 
@@ -2497,8 +2537,18 @@ mod tests {
         let mut timing = ProviderTiming::default();
         let session = Uuid::new_v4();
         let runtime = Uuid::new_v4();
-        let mut record =
-            |event| timing.observe(&event, crate::model::ProviderKind::Codex, session, runtime);
+        let turn = Uuid::new_v4();
+        let submission = Some((turn, std::time::Instant::now()));
+        let mut record = |event| {
+            timing.observe(
+                &event,
+                ProviderKind::Codex,
+                session,
+                runtime,
+                submission,
+                false,
+            )
+        };
         assert!(record(DriverEvent::TurnStarted).is_some());
         let activity = || DriverEvent::Activity {
             id: None,
@@ -2515,6 +2565,7 @@ mod tests {
         let first = record(DriverEvent::ReasoningDelta("private reasoning".into())).unwrap();
         let first = serde_json::to_value(first).unwrap();
         assert_eq!(first["name"], "provider.first_output");
+        assert_eq!(first["turn"], turn.to_string());
         assert!(!first.to_string().contains("private reasoning"));
         assert!(record(DriverEvent::TextDelta("abc".into())).is_none());
         assert!(record(DriverEvent::TurnParked).is_some());
@@ -2528,6 +2579,35 @@ mod tests {
         assert_eq!(end.output_bytes, Some(24));
         assert_eq!(end.session, Some(session));
         assert_eq!(end.runtime, Some(runtime));
+        assert_eq!(end.turn, Some(turn));
+    }
+
+    #[test]
+    fn diagnostics_separate_cancelled_turns_from_unexpected_exit() {
+        let mut timing = ProviderTiming::default();
+        let id = Uuid::new_v4();
+        let submission = Some((id, std::time::Instant::now()));
+        let observe = |timing: &mut ProviderTiming, event, submitted, cancelled| {
+            timing
+                .observe(&event, ProviderKind::Codex, id, id, submitted, cancelled)
+                .unwrap()
+        };
+        let exit = observe(&mut timing, DriverEvent::ProcessExited, submission, false);
+        assert_eq!(exit.cause, Some("turn_interrupted"));
+        let idle = observe(&mut timing, DriverEvent::ProcessExited, None, false);
+        assert_eq!(idle.cause, None);
+        let cancelled = observe(
+            &mut timing,
+            DriverEvent::TurnFinished {
+                success: false,
+                summary: Some("private provider summary".into()),
+            },
+            submission,
+            true,
+        );
+        let record = serde_json::to_value(cancelled).unwrap();
+        assert_eq!(record["name"], "provider.turn_cancelled");
+        assert!(!record.to_string().contains("private"));
     }
 
     #[test]

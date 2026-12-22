@@ -54,13 +54,13 @@ pub(crate) fn discover(
         event.provider = Some(provider.id());
         event.operation = Some("discover_commands");
         event.elapsed_ms = Some(elapsed_ms);
-        event.emit();
+        event.warn();
     } else if elapsed_ms >= 2_000 {
         let mut event = launcher_diagnostics::Event::new("catalog.discover_slow");
         event.provider = Some(provider.id());
         event.operation = Some("discover_commands");
         event.elapsed_ms = Some(elapsed_ms);
-        event.emit();
+        event.warn();
     }
     result
 }

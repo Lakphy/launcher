@@ -179,7 +179,7 @@ fn emit_editor_failure(provider: ProviderKind, name: &'static str, error: &anyho
     let mut event = launcher_diagnostics::Event::new(name);
     event.provider = Some(provider.id());
     event.describe_error(error.root_cause());
-    event.emit();
+    event.error();
 }
 
 fn defer_focus_two_frames(window: &mut Window, focus: FocusHandle) {

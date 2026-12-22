@@ -1,4 +1,5 @@
 use super::*;
+use launcher_diagnostics::Event as Diagnostic;
 
 fn start_driver(mut request: DriverStartRequest, cwd: PathBuf) -> anyhow::Result<PreparedDriver> {
     request.options.cwd = cwd;
@@ -898,6 +899,7 @@ impl Launcher {
                     };
                 }
             })
+            .inspect_err(|error| launcher_diagnostics::failed("state.sync_start_failed", error))
             .ok();
     }
 
@@ -1000,7 +1002,9 @@ impl Launcher {
                 true
             }
             Err(error) => {
-                eprintln!("could not refresh daemon task state: {error}");
+                let mut event = Diagnostic::new("state.sync_failed");
+                event.classify_only(&error);
+                event.error();
                 false
             }
         }
@@ -1302,6 +1306,15 @@ impl Launcher {
                     return;
                 };
                 if !self.runtimes.contains_key(&session_id) {
+                    let mut event = Diagnostic::scoped(
+                        "desktop.runtime_attached",
+                        session_id,
+                        prepared.runtime_id,
+                    );
+                    event.turn = session.active_turn_id();
+                    event.provider = Some(session.provider.id());
+                    event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+                    event.emit();
                     if self
                         .store
                         .may_replace_session(&self.state, session_id, started)
@@ -1348,7 +1361,11 @@ impl Launcher {
                 }
             }
             Err(error) => {
-                eprintln!("could not attach desktop to daemon session {session_id}: {error:#}");
+                let mut event =
+                    Diagnostic::scoped("desktop.attach_failed", session_id, Uuid::nil());
+                event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+                event.classify_error_only(error.root_cause());
+                event.error();
             }
         }
     }
@@ -1358,6 +1375,11 @@ impl Launcher {
             if !session.status.is_busy() {
                 return;
             }
+            let mut event = Diagnostic::scoped("desktop.runtime_orphaned", session_id, Uuid::nil());
+            event.provider = Some(session.provider.id());
+            event.turn = session.active_turn_id();
+            event.runtime = session.runtime_event_cursor.map(|cursor| cursor.runtime_id);
+            event.warn();
             session.status = SessionStatus::Idle;
             if let Some(turn) = session
                 .turns
@@ -2820,6 +2842,7 @@ impl Launcher {
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
+                self.record_preparation_failure(session_id, "goal_workspace", &error);
                 // The goal is lost but nothing else is: messages queued
                 // behind this start resubmit through the ordinary path,
                 // which starts its own runtime.
@@ -2875,6 +2898,7 @@ impl Launcher {
             }
             None => self.drain_pending_goal_operations(session_id),
             Some(Err(error)) => {
+                self.record_preparation_failure(session_id, "goal_driver", &error);
                 self.pending_goal_operations.remove(&session_id);
                 self.unwind_unconfirmed_pursuit_turn(session_id);
                 self.show_toast(error.to_string());
@@ -2898,6 +2922,7 @@ impl Launcher {
             session_id,
             SessionRuntime {
                 runtime_id: prepared.runtime_id,
+                awaiting_text: None,
                 controls_changed_at: Instant::now(),
                 driver: prepared.handle,
                 options_generation: 0,
@@ -3011,6 +3036,11 @@ impl Launcher {
             Ok(Some(reply)) => reply,
             Ok(None) => return,
             Err((error, draft)) => {
+                let mut event =
+                    Diagnostic::scoped("desktop.steer_enqueue_failed", session_id, runtime_id);
+                event.turn = turn_id;
+                event.classify_error_only(error.root_cause());
+                event.error();
                 // Nothing reached the daemon. An existing queue row is intact.
                 if !retained {
                     self.restore_paused_submission(session_id, *draft, cx);
@@ -3022,6 +3052,11 @@ impl Launcher {
         };
         cx.spawn(async move |launcher, cx| {
             let Err(error) = reply.await else { return };
+            let mut event =
+                Diagnostic::scoped("desktop.steer_reply_failed", session_id, runtime_id);
+            event.turn = turn_id;
+            event.classify_error_only(error.root_cause());
+            event.warn();
             let _ = launcher.update(cx, |this, cx| {
                 let Some(runtime) = this
                     .runtimes
@@ -3108,6 +3143,11 @@ impl Launcher {
             session
                 .queued_messages
                 .push(submission.into_queued_message());
+            let mut event = Diagnostic::scoped("desktop.prompt_queued", session_id, Uuid::nil());
+            event.provider = Some(session.provider.id());
+            event.turn = session.active_turn_id();
+            event.count = Some(session.queued_messages.len());
+            event.emit();
             session.updated_at = unix_time();
         }
         self.save();
@@ -3304,6 +3344,10 @@ impl Launcher {
             .contains(&session.runtime_mode)
         {
             let mode = session.runtime_mode.label();
+            let mut event = Diagnostic::scoped("desktop.prompt_blocked", session_id, Uuid::nil());
+            event.provider = Some(session.provider.id());
+            event.cause = Some("invalid_access_mode");
+            event.warn();
             self.restore_paused_submission(session_id, submission, cx);
             self.show_warning_toast(tr!("commands.invalid_mode", value = mode));
             cx.notify();
@@ -3352,6 +3396,10 @@ impl Launcher {
             .find(|project| project.id == project_id)
             .cloned()
         else {
+            let mut event = Diagnostic::scoped("desktop.prompt_blocked", session_id, Uuid::nil());
+            event.provider = Some(session.provider.id());
+            event.cause = Some("project_not_found");
+            event.error();
             self.restore_paused_submission(session_id, submission, cx);
             self.show_toast(tr!("errors.prepare_task_project_not_found"));
             cx.notify();
@@ -3384,6 +3432,15 @@ impl Launcher {
             }
             session.status = SessionStatus::Connecting;
             session.updated_at = unix_time();
+            let mut event = Diagnostic::scoped("desktop.prompt_accepted", session_id, Uuid::nil());
+            event.turn = Some(turn_id);
+            event.provider = Some(session.provider.id());
+            event.source = Some(if submission.queued_message_id.is_some() {
+                "queue"
+            } else {
+                "composer"
+            });
+            event.emit();
             selected.then_some(TranscriptAnchor {
                 session_id,
                 turn_id,
@@ -3465,6 +3522,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         if !self.submission_preparations.contains_key(&session_id) {
+            Diagnostic::scoped("desktop.preparation_discarded", session_id, Uuid::nil()).warn();
             if let Ok(PreparedSubmission {
                 driver: Some(Ok(unused)),
                 ..
@@ -3478,6 +3536,7 @@ impl Launcher {
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
+                self.record_preparation_failure(session_id, "workspace", &error);
                 self.submission_preparations.remove(&session_id);
                 if selected {
                     self.sync_transcript_rows();
@@ -3532,6 +3591,7 @@ impl Launcher {
                     })
             });
         if !can_start {
+            Diagnostic::scoped("desktop.preparation_discarded", session_id, Uuid::nil()).warn();
             if let Some(Ok(unused)) = prepared.driver {
                 unused.handle.close();
             }
@@ -3569,6 +3629,7 @@ impl Launcher {
             Some(Err(error)) => Err(error),
         };
         if let Some(runtime) = self.runtimes.get_mut(&session_id) {
+            runtime.awaiting_text = None;
             runtime.stream_remeasure_pending = false;
             runtime.stream_phase = None;
             runtime.pending_permission = None;
@@ -3589,16 +3650,22 @@ impl Launcher {
         // The turn and its user message landed at accept time. Their ids go
         // with the prompt so every other client attached to the runtime
         // mirrors the same rows instead of minting its own.
-        let (turn_id, message_id) = self
-            .state
-            .sessions
-            .iter()
-            .find(|session| session.id == session_id)
-            .map(submitted_prompt_identity)
-            .unwrap_or((None, None));
+        let (turn_id, message_id) = submitted_prompt_identity(session);
         match driver {
-            Ok(driver) => driver.prompt(driver_prompt, turn_id, message_id, context),
+            Ok(driver) => {
+                let mut event =
+                    Diagnostic::scoped("desktop.prompt_prepared", session_id, Uuid::nil());
+                event.runtime = self
+                    .runtimes
+                    .get(&session_id)
+                    .map(|runtime| runtime.runtime_id);
+                event.turn = turn_id;
+                event.provider = Some(session.provider.id());
+                event.emit();
+                driver.prompt(driver_prompt, turn_id, message_id, context);
+            }
             Err(error) => {
+                self.record_preparation_failure(session_id, "driver", &error);
                 let message = tr!("errors.start_agent", error = error);
                 if let Some(session) = self.state.session_mut(session_id) {
                     session.status = SessionStatus::Failed;
@@ -3620,6 +3687,22 @@ impl Launcher {
             let _ = launcher.update(cx, |launcher, _| launcher.save());
         })
         .detach();
+    }
+
+    fn record_preparation_failure(
+        &self,
+        session_id: Uuid,
+        operation: &'static str,
+        error: &anyhow::Error,
+    ) {
+        let mut event = Diagnostic::scoped("desktop.preparation_failed", session_id, Uuid::nil());
+        if let Some(session) = self.state.sessions.iter().find(|s| s.id == session_id) {
+            event.turn = session.active_turn_id();
+            event.provider = Some(session.provider.id());
+        }
+        event.operation = Some(operation);
+        event.classify_error_only(error.root_cause());
+        event.error();
     }
 
     pub(super) fn collect_runtime_events(runtime: &mut SessionRuntime) {
@@ -3823,7 +3906,7 @@ impl Launcher {
                 };
                 let started = Instant::now();
                 keep_runtime &= self.handle_driver_event(session_id, &mut runtime, event, true, cx);
-                timer.driver_event(kind, started.elapsed());
+                timer.driver_event(kind, started.elapsed(), session_id, runtime.runtime_id);
                 if !keep_runtime
                     || (Instant::now() >= deadline
                         && !matches!(
@@ -3939,6 +4022,7 @@ struct DrainTimer {
     last: Instant,
     slowest: (&'static str, Duration),
     handler: (&'static str, Duration),
+    handler_scope: Option<(Uuid, Uuid)>,
     count: usize,
 }
 
@@ -3948,6 +4032,7 @@ impl DrainTimer {
             last: Instant::now(),
             slowest: ("", Duration::ZERO),
             handler: ("", Duration::ZERO),
+            handler_scope: None,
             count: 0,
         }
     }
@@ -3961,10 +4046,17 @@ impl DrainTimer {
         }
     }
 
-    fn driver_event(&mut self, name: &'static str, elapsed: Duration) {
+    fn driver_event(
+        &mut self,
+        name: &'static str,
+        elapsed: Duration,
+        session: Uuid,
+        runtime: Uuid,
+    ) {
         self.count += 1;
         if elapsed > self.handler.1 {
             self.handler = (name, elapsed);
+            self.handler_scope = Some((session, runtime));
         }
     }
 
@@ -3978,11 +4070,13 @@ impl DrainTimer {
         event.elapsed_ms = Some(elapsed.as_millis() as u64);
         event.stage_ms = Some(self.slowest.1.as_millis() as u64);
         event.count = Some(self.count);
-        if self.count > 0 {
+        if let Some((session, runtime)) = self.handler_scope {
+            event.session = Some(session);
+            event.runtime = Some(runtime);
             event.source = Some(self.handler.0);
             event.handler_ms = Some(self.handler.1.as_millis() as u64);
         }
-        event.emit();
+        event.warn();
     }
 }
 

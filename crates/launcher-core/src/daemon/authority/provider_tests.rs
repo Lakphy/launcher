@@ -323,7 +323,7 @@ fn only_first_nonempty_text_bypasses_the_batch_window() {
     let text = DriverEvent::TextDelta("body".into());
     let id = Uuid::new_v4();
     let observe = |timing: &mut ProviderTiming, event: &DriverEvent| {
-        timing.observe(event, ProviderKind::Claude, id, id)
+        timing.observe(event, ProviderKind::Claude, id, id, None, false)
     };
     observe(&mut timing, &DriverEvent::TurnStarted);
     observe(&mut timing, &DriverEvent::ReasoningDelta("thinking".into()));
@@ -333,6 +333,51 @@ fn only_first_nonempty_text_bypasses_the_batch_window() {
     observe(&mut timing, &DriverEvent::TurnParked);
     observe(&mut timing, &DriverEvent::TurnStarted);
     assert!(!timing.first_text(Some(&text)));
+}
+
+#[test]
+fn quiet_turn_report_is_once_per_prompt_and_ignores_idle_drivers() -> anyhow::Result<()> {
+    let runtime = Runtime::new(ProviderKind::Codex)?;
+    let check = |delay| {
+        let mut seeds = runtime.backend.tasks.seeds.lock();
+        let seed = seeds.get_mut(&runtime.id).unwrap();
+        seed.quiet_event(runtime.rid, seed.last_active + delay)
+    };
+    assert!(check(MAINTENANCE_INTERVAL).is_none());
+    for _ in 0..2 {
+        let turn = runtime.submit(RuntimeMode::FullAccess, None)?;
+        assert!(check(Duration::from_secs(1)).is_none());
+        let event = check(MAINTENANCE_INTERVAL).unwrap();
+        assert_eq!(event.turn, Some(turn));
+        assert_eq!(event.wait_ms, Some(300_000));
+        assert!(check(MAINTENANCE_INTERVAL * 2).is_none());
+        runtime.emit(DriverEvent::TurnFinished {
+            success: true,
+            summary: None,
+        })?;
+        assert!(check(MAINTENANCE_INTERVAL).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn diagnostics_for_autonomous_wakes_never_reuse_a_settled_prompt() -> anyhow::Result<()> {
+    let runtime = Runtime::new(ProviderKind::Codex)?;
+    let turn = runtime.submit(RuntimeMode::FullAccess, None)?;
+    let tasks = &runtime.backend.tasks;
+    let submitted = || tasks.seeds.lock()[&runtime.id].submitted.map(|(id, _)| id);
+    runtime.emit(DriverEvent::TurnStarted)?;
+    runtime.emit(DriverEvent::TurnParked)?;
+    assert_eq!(submitted(), Some(turn));
+    runtime.emit(DriverEvent::TurnStarted)?;
+    runtime.emit(DriverEvent::TurnFinished {
+        success: true,
+        summary: None,
+    })?;
+    runtime.emit(DriverEvent::TurnStarted)?;
+    assert_eq!(submitted(), None);
+    assert!(tasks.seeds.lock()[&runtime.id].has_dispatched);
+    Ok(())
 }
 
 #[test]

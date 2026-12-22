@@ -11,6 +11,8 @@ use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(300);
+
 struct Seed {
     cwd: PathBuf,
     session: AgentSession,
@@ -18,7 +20,11 @@ struct Seed {
     completed_turn: Option<Uuid>,
     last_active: Instant,
     observers: HashSet<u64>,
+    // An autonomous turn can follow a submitted one on the same driver.
+    // Retain the cold/warm distinction, never the settled prompt's ID.
+    has_dispatched: bool,
     submitted: Option<(Uuid, Instant)>,
+    reported_quiet: bool,
     pending_steers: Vec<SteerReceipt>,
     steer_ids: HashSet<Uuid>,
     legacy_steers: Vec<String>,
@@ -27,6 +33,24 @@ struct Seed {
 }
 
 impl Seed {
+    // Waiting for a user, detached tool or provider can all be legitimate.
+    // Sample once per prompt on the existing maintenance tick.
+    fn quiet_event(&mut self, runtime: Uuid, now: Instant) -> Option<launcher_diagnostics::Event> {
+        let (turn, started) = self.submitted?;
+        let idle = now.saturating_duration_since(self.last_active);
+        if self.reported_quiet || idle < MAINTENANCE_INTERVAL {
+            return None;
+        }
+        self.reported_quiet = true;
+        let mut event =
+            launcher_diagnostics::Event::scoped("provider.turn_quiet", self.session.id, runtime);
+        event.turn = Some(turn);
+        event.provider = Some(self.session.provider.id());
+        event.wait_ms = Some(idle.as_millis() as u64);
+        event.elapsed_ms = Some(now.saturating_duration_since(started).as_millis() as u64);
+        Some(event)
+    }
+
     fn validate_context(
         &self,
         context: Option<&launcher_protocol::TurnContext>,
@@ -153,6 +177,13 @@ impl Authority {
             if let Some(session) = state.sessions.iter().find(|s| s.id == id) {
                 let mut session = session.clone();
                 store.hydrate(&mut session)?;
+                let mut recovery = launcher_diagnostics::Event::scoped(
+                    "provider.operation_recovered",
+                    id,
+                    Uuid::nil(),
+                );
+                recovery.turn = session.active_turn_id();
+                recovery.provider = Some(session.provider.id());
                 reducer::interrupt(&mut session);
                 let projects = state.projects.clone();
                 store.update_with_change(
@@ -169,6 +200,7 @@ impl Authority {
                         terminal: false,
                     }),
                 )?;
+                recovery.warn();
             }
         }
         Ok(Self {
@@ -292,7 +324,9 @@ impl Authority {
                 completed_turn: None,
                 last_active: Instant::now(),
                 observers: HashSet::new(),
+                has_dispatched: false,
                 submitted: None,
+                reported_quiet: false,
                 pending_steers: Vec::new(),
                 steer_ids: HashSet::new(),
                 legacy_steers: Vec::new(),
@@ -344,8 +378,11 @@ impl Authority {
         };
         driver.cancel();
         self.retire_runtime(id, rid);
-        if self.interrupt_active(id).is_err() {
+        if let Err(error) = self.interrupt_active(id) {
             self.stalled.lock().insert(id, rid);
+            let mut event = launcher_diagnostics::Event::scoped("provider.writer_stalled", id, rid);
+            event.classify_error_only(error.root_cause());
+            event.error();
         }
     }
 
@@ -353,9 +390,12 @@ impl Authority {
     /// may clear a failed write, after its interrupted status is durable.
     pub fn settle_stalled(&self, id: Uuid, rid: Option<Uuid>) -> anyhow::Result<()> {
         let stalled = self.stalled.lock().get(&id).copied();
-        if stalled.is_some_and(|active| rid.is_none_or(|requested| requested == active)) {
+        if let Some(active) =
+            stalled.filter(|&active| rid.is_none_or(|requested| requested == active))
+        {
             self.interrupt_active(id)?;
             self.stalled.lock().remove(&id);
+            launcher_diagnostics::Event::scoped("provider.writer_settled", id, active).emit();
         }
         Ok(())
     }
@@ -541,8 +581,17 @@ impl Authority {
                 .and_then(AgentSession::active_turn_id);
         }
         self.task_store.begin_external(&op)?;
+        let operation = command.operation_name();
         let result = (|| -> anyhow::Result<_> {
             let response = handle_driver_command(&driver, command)?;
+            if challenge.is_some() || cancelling {
+                let mut event =
+                    launcher_diagnostics::Event::scoped("provider.control_dispatched", id, rid);
+                event.request = (!request_id.is_nil()).then_some(request_id);
+                event.turn = op.turn_id;
+                event.operation = Some(operation);
+                event.emit();
+            }
             if cancelling && op.turn_id.is_some() {
                 self.cancelling.lock().insert(id);
             }
@@ -1013,16 +1062,14 @@ impl Authority {
         metric.turn = Some(turn_id);
         metric.request = Some(request_id);
         if let Some(seed) = self.seeds.lock().get_mut(&id) {
-            metric.source = Some(if seed.submitted.is_none() {
-                "cold"
-            } else {
-                "warm"
-            });
+            metric.source = Some(if seed.has_dispatched { "warm" } else { "cold" });
+            seed.has_dispatched = true;
             metric.provider = Some(seed.session.provider.id());
             // Keep the completed turn's request IDs through the interval
             // when a late delivery or an explicit queue removal can race.
             seed.steer_ids.clear();
             seed.submitted = Some((turn_id, started));
+            seed.reported_quiet = false;
             sink.update_observers(&mut seed.observers, true);
         }
         driver.prompt(prompt.clone());
@@ -1087,6 +1134,7 @@ impl Authority {
             .any(|event| matches!(event, DriverEvent::ProcessExited));
         let cancelled = terminal && self.cancelling.lock().contains(&id);
         let mut completed_turn = None;
+        let mut batch_turn = None;
         #[derive(Serialize)]
         struct Batch<'a> {
             cursor: &'a crate::model::RuntimeEventCursor,
@@ -1120,6 +1168,7 @@ impl Authority {
                 terminal,
             };
             let mut apply = |session: &mut AgentSession| -> anyhow::Result<()> {
+                batch_turn = session.active_turn_id();
                 if op.is_some()
                     && session.provider_cursor.is_none()
                     && let Some(seed) = self.seeds.lock().get(&id)
@@ -1148,6 +1197,7 @@ impl Authority {
                     session.status = SessionStatus::Waiting;
                 }
                 session.runtime_event_cursor = Some(cursor);
+                batch_turn = batch_turn.or_else(|| session.active_turn_id());
                 Ok(())
             };
             if let Some(index) = state.sessions.iter().position(|s| s.id == id) {
@@ -1208,10 +1258,15 @@ impl Authority {
                     cursor.runtime_id,
                 );
                 metric.wait_ms = Some(waited.as_millis() as u64);
+                metric.turn = batch_turn;
                 metric.stage_ms = Some(elapsed.saturating_sub(waited).as_millis() as u64);
                 metric.count = Some(events.len());
                 metric.output_bytes = Some(payload.len() as u64);
-                metric.emit();
+                if elapsed >= Duration::from_millis(8) {
+                    metric.warn();
+                } else {
+                    metric.emit();
+                }
             }
         }
         self.publish(id, sink, cursor, events, wire, completed_turn)
@@ -1254,11 +1309,31 @@ impl Authority {
                         !set.is_empty()
                     });
                 }
+                DriverEvent::SteerReceipt(receipt) => {
+                    let mut event = launcher_diagnostics::Event::scoped(
+                        "provider.steer_receipt",
+                        id,
+                        cursor.runtime_id,
+                    );
+                    event.turn = Some(receipt.turn_id);
+                    event.source = Some(match receipt.outcome {
+                        SteerOutcome::Pending => "pending",
+                        SteerOutcome::Accepted => "accepted",
+                        SteerOutcome::Queued => "queued",
+                        SteerOutcome::Unconfirmed => "unconfirmed",
+                    });
+                    if receipt.outcome == SteerOutcome::Unconfirmed {
+                        event.warn();
+                    } else {
+                        event.emit();
+                    }
+                }
                 DriverEvent::TurnFinished { .. } | DriverEvent::ProcessExited => {
                     // A replacement driver may publish a fresh cursor for a
                     // session whose last turn belonged to its predecessor.
                     if let Some(seed) = self.seeds.lock().get_mut(&id) {
                         seed.completed_turn = completed_turn;
+                        seed.submitted = None;
                     }
                     self.challenges.lock().remove(&id);
                     self.cancelling.lock().remove(&id);
@@ -1399,9 +1474,21 @@ impl Authority {
         outputs: &mut Vec<ToolOutput>,
     ) -> anyhow::Result<()> {
         let result = self.commit_with_outputs(id, sink, events, None, outputs);
-        if !outputs.is_empty() && result.as_ref().is_err_and(tool_outputs::failed) {
+        if !outputs.is_empty()
+            && let Err(error) = &result
+            && tool_outputs::failed(error)
+        {
             // The optional cache failed inside the transaction, before fan-out.
             // No other error is retryable here, including a failed socket send.
+            let mut event = launcher_diagnostics::Event::scoped(
+                "provider.tool_output_fallback",
+                id,
+                sink.next_cursor()
+                    .map_or(Uuid::nil(), |cursor| cursor.runtime_id),
+            );
+            event.count = Some(outputs.len());
+            event.classify_error_only(error.root_cause());
+            event.warn();
             for output in outputs.drain(..) {
                 output.restore(events);
             }
@@ -1429,7 +1516,7 @@ impl Authority {
         let mut timing = ProviderTiming::default();
         let mut waiting_for_owner = false;
         let mut before_wake = None;
-        let maintenance = crossbeam_channel::tick(Duration::from_secs(300));
+        let maintenance = crossbeam_channel::tick(MAINTENANCE_INTERVAL);
         loop {
             // Check on every iteration. A busy stream of background frames
             // may never time out, and an exit may be queued behind them.
@@ -1463,9 +1550,14 @@ impl Authority {
                         if tasks.driver(id,rid).is_none() {return}
                         if let Some(seed)=tasks.seeds.lock().get_mut(&id){
                             sink.update_observers(&mut seed.observers,false);
+                            if let Some(mut event) = seed.quiet_event(rid, Instant::now()) {
+                                event.count = Some(receiver.len());
+                                event.emit();
+                            }
                         }
                         if receiver.is_empty() && tasks.may_retire(id, Instant::now()) {
                             tasks.retire_runtime(id,rid);
+                            launcher_diagnostics::Event::scoped("provider.idle_retired", id, rid).emit();
                             let _=sink.send(WireDriverEvent::new("processExited",Value::Null));
                             return;
                         }
@@ -1517,6 +1609,7 @@ impl Authority {
             if tasks.driver(id, rid).is_none() || sink.next_cursor().is_none() {
                 return;
             }
+            let mut submission = None;
             if batch.iter().any(|event| {
                 !matches!(
                     event,
@@ -1527,11 +1620,28 @@ impl Authority {
             }) && let Some(seed) = tasks.seeds.lock().get_mut(&id)
             {
                 seed.last_active = Instant::now();
+                submission = seed.submitted;
             }
             let mut children = Vec::new();
             for event in &mut batch {
-                if let Some(record) = timing.observe(event, provider, id, rid) {
-                    record.emit();
+                let cancelled = matches!(
+                    event,
+                    DriverEvent::TurnFinished { .. } | DriverEvent::ProcessExited
+                ) && tasks.cancelling.lock().contains(&id);
+                if let Some(record) =
+                    timing.observe(event, provider, id, rid, submission, cancelled)
+                {
+                    if !cancelled
+                        && (matches!(
+                            event,
+                            DriverEvent::Error(_)
+                                | DriverEvent::TurnFinished { success: false, .. }
+                        ) || record.cause == Some("turn_interrupted"))
+                    {
+                        record.error();
+                    } else {
+                        record.emit();
+                    }
                 }
                 match event {
                     DriverEvent::BackgroundWork(work) => {
@@ -1556,6 +1666,7 @@ impl Authority {
             }
             let mut durable = Vec::new();
             let mut outputs = Vec::new();
+            let mut stage = "write_subagents";
             let result = (|| -> anyhow::Result<()> {
                 // Persist before fan-out, under the same session gate as
                 // attach and history reads. Never hold the registry over I/O.
@@ -1563,6 +1674,7 @@ impl Authority {
                     .task_store
                     .write_subagents(id, rid, generation, children)?;
                 for mut event in batch {
+                    stage = "commit_batch";
                     // A running CLI can outlive a change of account. Do not
                     // merge or fan out stale quota on the new instance.
                     if let DriverEvent::PlanUsageUpdated(plan) = event {
@@ -1588,6 +1700,7 @@ impl Authority {
                             tasks.commit_durable(id, &sink, &mut durable, &mut outputs)?;
                             durable.clear();
                         }
+                        stage = "publish_transient";
                         sink.send(event_to_wire(event)?)?;
                     } else {
                         if let DriverEvent::RequestResolved { request_id } = &event {
@@ -1597,6 +1710,7 @@ impl Authority {
                                 tasks.commit_durable(id, &sink, &mut durable, &mut outputs)?;
                                 durable.clear();
                             }
+                            stage = "resolve_challenge";
                             tasks.resolve_challenge(id, &sink, request_id.clone())?;
                         } else {
                             if let DriverEvent::RichActivity(item) = &mut event
@@ -1614,6 +1728,16 @@ impl Authority {
                 Ok(())
             })();
             if let Err(error) = result {
+                let mut event =
+                    launcher_diagnostics::Event::scoped("provider.writer_failed", id, rid);
+                event.provider = Some(provider.id());
+                event.turn = submission.map(|(turn, _)| turn);
+                event.operation = Some(stage);
+                event.count = Some(receiver.len());
+                event.wait_ms = Some(gate_wait.as_millis() as u64);
+                event.elapsed_ms = Some(gated.elapsed().as_millis() as u64);
+                event.classify_error_only(error.root_cause());
+                event.error();
                 // Stop taking events on storage failure. Dropping the receiver
                 // closes the provider's output path instead of buffering forever.
                 drop(receiver);
@@ -1625,9 +1749,7 @@ impl Authority {
                 let _ = sink.send(WireDriverEvent::new("processExited", Value::Null));
                 return;
             }
-            if first_text
-                && let Some((turn, started)) = tasks.seeds.lock().get(&id).and_then(|s| s.submitted)
-            {
+            if first_text && let Some((turn, started)) = submission {
                 let mut metric =
                     launcher_diagnostics::Event::scoped("provider.first_text_committed", id, rid);
                 metric.provider = Some(provider.id());
@@ -1661,6 +1783,14 @@ impl Authority {
                     && tasks
                         .resume_queue(id, rid, &sink, owner_check)
                         .unwrap_or_else(|error| {
+                            let mut event = launcher_diagnostics::Event::scoped(
+                                "provider.queue_resume_failed",
+                                id,
+                                rid,
+                            );
+                            event.provider = Some(provider.id());
+                            event.classify_error_only(error.root_cause());
+                            event.error();
                             let _ = sink.send(WireDriverEvent::new(
                                 "error",
                                 Value::String(format!("could not finalize task: {error}")),

@@ -13,6 +13,7 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 use uuid::Uuid;
 
+use launcher_diagnostics::Event as Diagnostic;
 use launcher_protocol::MAX_WIRE_MESSAGE_BYTES;
 use launcher_protocol::model::ProviderKind;
 use launcher_protocol::{
@@ -52,6 +53,99 @@ impl std::fmt::Display for MissingReply {
 }
 
 impl std::error::Error for MissingReply {}
+
+// Copy only the identifiers needed after the command moves into the socket
+// queue. Never retain a request, serialize it again, or log a remote message.
+struct RpcTrace {
+    started: Instant,
+    connection: Option<Uuid>,
+    request: Uuid,
+    session: Uuid,
+    runtime: Uuid,
+    turn: Option<Uuid>,
+    operation: &'static str,
+    trace_success: bool,
+}
+
+impl RpcTrace {
+    fn new(
+        client: &DaemonClient,
+        request: Uuid,
+        session: Uuid,
+        runtime: Uuid,
+        command: &Command,
+    ) -> Self {
+        let trace = Self {
+            started: Instant::now(),
+            connection: client.inner.connection,
+            request,
+            session: command.diagnostic_session(session),
+            runtime,
+            turn: command.turn_id(),
+            operation: command.operation_name(),
+            trace_success: command.trace_rpc_success(),
+        };
+        if trace.trace_success && !request.is_nil() {
+            trace.event("rpc.client_started").emit();
+        }
+        trace
+    }
+
+    fn event(&self, name: &'static str) -> Diagnostic {
+        let mut event = Diagnostic::scoped(name, self.session, self.runtime);
+        event.connection = self.connection;
+        event.request = (!self.request.is_nil()).then_some(self.request);
+        event.turn = self.turn;
+        event.operation = Some(self.operation);
+        event.elapsed_ms = Some(self.started.elapsed().as_millis() as u64);
+        event
+    }
+
+    #[track_caller]
+    fn failed(&self, name: &'static str, cause: &'static str) {
+        let mut event = self.event(name);
+        event.cause = Some(cause);
+        event.error();
+    }
+
+    #[track_caller]
+    fn send_failed(&self, full: bool) {
+        self.failed(
+            "rpc.enqueue_failed",
+            if full { "queue_full" } else { "closed" },
+        );
+    }
+
+    #[track_caller]
+    fn replied(&self, result: &anyhow::Result<ResponsePayload>) {
+        match result {
+            Err(error) => {
+                let mut event = self.event(if error.is::<MissingReply>() {
+                    "rpc.wait_failed"
+                } else {
+                    "rpc.client_failed"
+                });
+                event.classify_error_only(error.root_cause());
+                event.error();
+            }
+            Ok(payload) => {
+                let elapsed = self.started.elapsed();
+                if let Some(cause) = payload.diagnostic_failure() {
+                    self.failed("rpc.client_failed", cause);
+                } else if elapsed >= Duration::from_millis(250) {
+                    let event = self.event("rpc.client_slow");
+                    if elapsed >= Duration::from_secs(2) {
+                        event.warn();
+                    } else {
+                        event.emit();
+                    }
+                } else if self.trace_success {
+                    self.event("rpc.client_completed").emit();
+                }
+            }
+        }
+    }
+}
 
 // Fragments live and expire with the outstanding request. No cross-connection
 // cache and no allocations for unknown, cancelled or timed-out request IDs.
@@ -153,6 +247,7 @@ impl Drop for TerminalSubscription {
 }
 
 struct ClientInner {
+    connection: Option<Uuid>,
     info: DaemonInfo,
     transfers: Transfers,
     pending: Mutex<HashMap<Uuid, PendingResponse>>,
@@ -168,6 +263,14 @@ struct ClientInner {
     resync: Mutex<HashSet<Uuid>>,
     awaiting_snapshot: Mutex<HashSet<Uuid>>,
     active_turns: Mutex<HashSet<(Uuid, Uuid)>>,
+}
+
+impl ClientInner {
+    fn diagnostic(&self, name: &'static str) -> Diagnostic {
+        let mut event = Diagnostic::new(name);
+        event.connection = self.connection;
+        event
+    }
 }
 
 // A partially written WebSocket frame cannot yield to a cancel or approval.
@@ -325,6 +428,7 @@ impl DaemonClient {
         transfer_epoch: Option<Uuid>,
     ) -> anyhow::Result<Self> {
         use launcher_protocol::{MAX_RESUME_PAGES, RESUME_PAGE_SIZE};
+        let started = Instant::now();
         let mut resync = HashSet::new();
         if resume_from.len() > MAX_RESUME_PAGES as usize * RESUME_PAGE_SIZE {
             resync.extend(resume_from.drain(..).map(|cursor| cursor.session_id));
@@ -457,12 +561,26 @@ impl DaemonClient {
         if !desktop_child {
             connection = connection.with_heartbeat(Duration::from_secs(20));
         }
-        let inner = Self::inner(info, last_sequences, resync, false, transfers);
+        let snapshot_count = resync.len();
+        let inner = Self::inner(info, last_sequences, resync, Some(client_id), transfers);
         let thread_inner = inner.clone();
         std::thread::Builder::new()
             .name("launcher-daemon-client".into())
             .spawn(move || run_client(connection, thread_inner))
             .context("could not start launcher-daemon client thread")?;
+        if transfer_epoch.is_none() {
+            let mut opened = inner.diagnostic("connection.opened");
+            opened.source = Some(if desktop_child { "local" } else { "remote" });
+            opened.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+            opened.count = Some(resume_from.len());
+            opened.emit();
+            if snapshot_count > 0 {
+                let mut event = inner.diagnostic("replay.resync_required");
+                event.source = Some("handshake");
+                event.count = Some(snapshot_count);
+                event.warn();
+            }
+        }
         Ok(Self { inner, outgoing })
     }
 
@@ -470,10 +588,11 @@ impl DaemonClient {
         info: DaemonInfo,
         last_sequences: HashMap<(Uuid, Uuid), LastSequence>,
         resync: HashSet<Uuid>,
-        disconnected: bool,
+        connection: Option<Uuid>,
         transfers: Transfers,
     ) -> Arc<ClientInner> {
         Arc::new(ClientInner {
+            connection,
             info,
             transfers,
             pending: Mutex::new(HashMap::new()),
@@ -485,7 +604,7 @@ impl DaemonClient {
             provider_config_subscribers: Mutex::new(Vec::new()),
             quota_subscribers: Mutex::new(Vec::new()),
             last_sequences: Mutex::new(last_sequences),
-            disconnected: AtomicBool::new(disconnected),
+            disconnected: AtomicBool::new(connection.is_none()),
             awaiting_snapshot: Mutex::new(resync.clone()),
             resync: Mutex::new(resync),
             active_turns: Mutex::default(),
@@ -511,7 +630,7 @@ impl DaemonClient {
                 },
                 HashMap::new(),
                 HashSet::new(),
-                true,
+                None,
                 Transfers::Inline,
             ),
         }
@@ -775,14 +894,22 @@ impl DaemonClient {
                 if let Some(client) = transfer.upgrade() {
                     client
                 } else {
-                    let client = Arc::new(Self::connect_endpoint(
-                        url.clone(),
-                        token.clone(),
-                        Vec::new(),
-                        *desktop_child,
-                        self.inner.info.instance_id,
-                        Some(*epoch),
-                    )?);
+                    let client = Arc::new(
+                        Self::connect_endpoint(
+                            url.clone(),
+                            token.clone(),
+                            Vec::new(),
+                            *desktop_child,
+                            self.inner.info.instance_id,
+                            Some(*epoch),
+                        )
+                        .inspect_err(|error| {
+                            let mut event = self.inner.diagnostic("connection.transfer_failed");
+                            event.operation = Some(command.operation_name());
+                            describe_connection_failure(&mut event, error);
+                            event.error();
+                        })?,
+                    );
                     *transfer = Arc::downgrade(&client);
                     client
                 }
@@ -854,18 +981,21 @@ impl DaemonClient {
         command: Command,
         progress: Option<UpdateProgress>,
     ) -> anyhow::Result<ResponsePayload> {
+        let trace = RpcTrace::new(self, request_id, session_id, runtime_id, &command);
         if self.inner.disconnected.load(Ordering::Acquire) {
+            trace.failed("rpc.enqueue_failed", "disconnected");
             bail!("launcher-daemon is disconnected");
         }
-        let operation = command.operation_name();
         let timeout = request_timeout(&command);
         let (response, response_rx) = bounded(1);
         let mut pending = self.inner.pending.lock();
         if self.is_disconnected() {
+            trace.failed("rpc.enqueue_failed", "disconnected");
             bail!("launcher-daemon is disconnected");
         }
         if pending.len() >= 112 {
             // Reserve sixteen of the 128 pending slots for controls.
+            trace.failed("rpc.enqueue_failed", "pending_limit");
             bail!(launcher_protocol::REQUEST_QUEUE_FULL);
         }
         pending.insert(
@@ -884,27 +1014,29 @@ impl DaemonClient {
             runtime_id,
             command,
         });
-        if self.outgoing.try_send(message).is_err() {
+        if let Err(error) = self.outgoing.try_send(message) {
             self.inner.pending.lock().remove(&request_id);
+            trace.send_failed(error.is_full());
             if !self.outgoing.is_closed() {
                 bail!(launcher_protocol::REQUEST_QUEUE_FULL);
             }
             bail!("launcher-daemon connection is closed");
         }
         match response_rx.recv_timeout(timeout) {
-            Ok(result) => result,
+            Ok(result) => {
+                trace.replied(&result);
+                result
+            }
             Err(error) => {
                 self.inner.pending.lock().remove(&request_id);
-                let mut event =
-                    launcher_diagnostics::Event::scoped("rpc.wait_failed", session_id, runtime_id);
-                event.operation = Some(operation);
-                event.request = Some(request_id);
-                event.cause = Some(if error.is_timeout() {
-                    "timeout"
-                } else {
-                    "disconnected"
-                });
-                event.emit();
+                trace.failed(
+                    "rpc.wait_failed",
+                    if error.is_timeout() {
+                        "timeout"
+                    } else {
+                        "disconnected"
+                    },
+                );
                 Err(MissingReply(format!("timed out waiting for launcher-daemon: {error}")).into())
             }
         }
@@ -919,11 +1051,21 @@ impl DaemonClient {
         command: Command,
     ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + Send + use<>> {
         let request_id = Uuid::new_v4();
+        let trace = RpcTrace::new(self, request_id, session_id, runtime_id, &command);
         let (tx, rx) = smol::channel::bounded(1);
         let inner = self.inner.clone();
         {
             let mut pending = inner.pending.lock();
-            if self.is_disconnected() || pending.len() >= 128 {
+            let disconnected = self.is_disconnected();
+            if disconnected || pending.len() >= 128 {
+                trace.failed(
+                    "rpc.enqueue_failed",
+                    if disconnected {
+                        "disconnected"
+                    } else {
+                        "pending_limit"
+                    },
+                );
                 bail!("launcher-daemon is disconnected or busy");
             }
             pending.insert(
@@ -936,32 +1078,37 @@ impl DaemonClient {
                 },
             );
         }
-        if self
-            .outgoing
-            .try_send(ClientMessage::Request(Request {
-                request_id,
-                session_id,
-                runtime_id,
-                command,
-            }))
-            .is_err()
-        {
+        if let Err(error) = self.outgoing.try_send(ClientMessage::Request(Request {
+            request_id,
+            session_id,
+            runtime_id,
+            command,
+        })) {
             inner.pending.lock().remove(&request_id);
+            trace.send_failed(error.is_full());
             bail!("launcher-daemon connection is closed");
         }
         Ok(async move {
             smol::future::race(
                 async {
-                    match rx.recv().await {
-                        Ok(Ok(ResponsePayload::Ack)) => Ok(()),
-                        Ok(Ok(_)) => Err(anyhow!("invalid launcher-daemon acknowledgement")),
-                        Ok(Err(error)) => Err(error),
-                        Err(_) => Err(anyhow!("launcher-daemon disconnected")),
+                    let Ok(result) = rx.recv().await else {
+                        trace.failed("rpc.wait_failed", "disconnected");
+                        bail!("launcher-daemon disconnected");
+                    };
+                    if result
+                        .as_ref()
+                        .is_ok_and(|payload| !matches!(payload, ResponsePayload::Ack))
+                    {
+                        trace.failed("rpc.client_failed", "invalid_ack");
+                        bail!("invalid launcher-daemon acknowledgement");
                     }
+                    trace.replied(&result);
+                    result.map(|_| ())
                 },
                 async {
                     smol::Timer::after(REQUEST_TIMEOUT).await;
                     inner.pending.lock().remove(&request_id);
+                    trace.failed("rpc.wait_failed", "timeout");
                     Err(anyhow!("launcher-daemon did not acknowledge the request"))
                 },
             )
@@ -975,7 +1122,9 @@ impl DaemonClient {
         runtime_id: Uuid,
         command: Command,
     ) -> anyhow::Result<()> {
+        let trace = RpcTrace::new(self, Uuid::nil(), session_id, runtime_id, &command);
         if self.inner.disconnected.load(Ordering::Acquire) {
+            trace.failed("rpc.enqueue_failed", "disconnected");
             bail!("launcher-daemon is disconnected");
         }
         self.outgoing
@@ -988,7 +1137,10 @@ impl DaemonClient {
                 runtime_id,
                 command,
             }))
-            .map_err(|_| anyhow!("launcher-daemon connection is closed"))
+            .map_err(|error| {
+                trace.send_failed(error.is_full());
+                anyhow!("launcher-daemon connection is closed")
+            })
     }
 
     pub fn last_sequences(&self) -> Vec<ReplayCursor> {
@@ -1229,20 +1381,66 @@ fn open_probe_socket(
     Err(ProbeError::Connection)
 }
 
+// Handshake errors may carry server-controlled HTTP bodies.
+pub(super) fn describe_connection_failure(event: &mut Diagnostic, error: &anyhow::Error) {
+    if let Some(problem) = error.downcast_ref::<ProbeError>() {
+        event.cause = Some(match problem {
+            ProbeError::InvalidAddress => "invalid_address",
+            ProbeError::Authentication => "authentication",
+            ProbeError::Protocol => "protocol_mismatch",
+            ProbeError::Timeout => "timeout",
+            ProbeError::Connection => "connection_failed",
+            ProbeError::InvalidResponse => "invalid_response",
+            ProbeError::NotManaged => "not_managed",
+            ProbeError::InstanceMismatch => "instance_mismatch",
+        });
+    } else {
+        event.classify_error_only(error.root_cause());
+    }
+}
+
+fn describe_socket_error(event: &mut Diagnostic, error: &tungstenite::Error) {
+    match error {
+        tungstenite::Error::Io(io) => {
+            event.classify_error_only(io);
+            event.cause.get_or_insert("socket_io");
+        }
+        tungstenite::Error::Protocol(_) => event.cause = Some("protocol"),
+        tungstenite::Error::Capacity(_) => event.cause = Some("capacity"),
+        tungstenite::Error::Tls(_) => event.cause = Some("tls"),
+        _ => event.cause = Some("transport_error"),
+    }
+}
+
 fn run_client(
     mut connection: Connection<MaybeTlsStream<ProbeStream>, ClientMessage>,
     inner: Arc<ClientInner>,
 ) {
-    let mut payload_window = std::time::Instant::now();
+    let started = Instant::now();
+    let mut payload_window = started;
     let mut largest_payload = 0;
-    while let Ok(Some(event)) = connection.recv() {
+    let mut closed = inner.diagnostic("connection.closed");
+    loop {
+        let event = match connection.recv() {
+            Ok(Some(event)) => event,
+            Ok(None) => break,
+            Err(error) => {
+                closed.operation = Some("receive");
+                describe_socket_error(&mut closed, &error);
+                break;
+            }
+        };
         match event {
             Event::Outgoing(message) => {
                 let Ok(text) = serde_json::to_string(&message) else {
+                    closed.cause = Some("encode_failed");
                     break;
                 };
                 if matches!(message, ClientMessage::Shutdown) {
-                    let _ = connection.send_text(text);
+                    closed.operation = Some("shutdown");
+                    if let Err(error) = connection.send_text(text) {
+                        describe_socket_error(&mut closed, &error);
+                    }
                     connection.close();
                     break;
                 }
@@ -1254,13 +1452,17 @@ fn run_client(
                 {
                     continue;
                 }
-                if connection.send_queued(text).is_err() {
+                if let Err(error) = connection.send_queued(text) {
+                    closed.operation = Some("send");
+                    describe_socket_error(&mut closed, &error);
                     break;
                 }
             }
             Event::Incoming(text) => {
                 let Ok(message) = serde_json::from_str::<ServerMessage>(text.as_ref()) else {
-                    launcher_diagnostics::Event::new("connection.invalid_response").emit();
+                    let mut event = inner.diagnostic("connection.invalid_response");
+                    event.output_bytes = Some(text.len() as u64);
+                    event.warn();
                     continue;
                 };
                 // Sample only new large high-water marks on the socket thread.
@@ -1272,7 +1474,7 @@ fn run_client(
                     }
                     if text.len() > largest_payload {
                         largest_payload = text.len();
-                        record_large_message(&message, text.len(), inner.pending.lock().len());
+                        record_large_message(&inner, &message, text.len());
                     }
                 }
                 drop(text);
@@ -1309,8 +1511,16 @@ fn run_client(
                         let key = (event.session_id, event.runtime_id);
                         let mut routes = inner.terminals.lock();
                         if let Some(route) = routes.get_mut(&key)
-                            && route.as_ref().is_some_and(|tx| tx.try_send(event).is_err())
+                            && let Some(tx) = route.as_ref()
+                            && let Err(error) = tx.try_send(event)
                         {
+                            if error.is_full() {
+                                let mut event = inner.diagnostic("terminal.reader_overflow");
+                                event.session = Some(key.0);
+                                event.runtime = Some(key.1);
+                                event.cap = tx.capacity();
+                                event.warn();
+                            }
                             *route = None;
                         }
                     }
@@ -1362,6 +1572,11 @@ fn run_client(
                             let buffered = pending.entry(key).or_default();
                             buffered.push_back(event);
                             if buffered.len() > MAX_BUFFERED_EVENTS_PER_RUNTIME {
+                                let mut event = inner.diagnostic("replay.buffer_overflow");
+                                event.session = Some(key.0);
+                                event.runtime = Some(key.1);
+                                event.cap = Some(MAX_BUFFERED_EVENTS_PER_RUNTIME);
+                                event.warn();
                                 buffered.clear();
                                 inner.awaiting_snapshot.lock().insert(key.0);
                                 inner.last_sequences.lock().remove(&key);
@@ -1376,6 +1591,10 @@ fn run_client(
                     }
                     ServerMessage::ResyncRequired { session_ids } => {
                         let ids: HashSet<_> = session_ids.into_iter().collect();
+                        let mut event = inner.diagnostic("replay.resync_required");
+                        event.source = Some("daemon");
+                        event.count = Some(ids.len());
+                        event.warn();
                         let _sessions = inner.sessions.lock();
                         inner.awaiting_snapshot.lock().extend(ids.iter().copied());
                         inner
@@ -1417,17 +1636,31 @@ fn run_client(
                             .lock()
                             .retain(|subscriber| subscriber.send(provider).is_ok());
                     }
-                    ServerMessage::ShuttingDown => break,
-                    ServerMessage::Hello { .. } | ServerMessage::Rejected { .. } => {}
+                    ServerMessage::ShuttingDown => {
+                        closed.operation = Some("daemon_shutdown");
+                        break;
+                    }
+                    ServerMessage::Rejected { message } => {
+                        let mut event = inner.diagnostic("connection.rejected");
+                        event.classify_only(&message);
+                        event.warn();
+                    }
+                    ServerMessage::Hello { .. } => {}
                 }
             }
         }
     }
     drop(connection);
 
-    launcher_diagnostics::Event::new("connection.closed").emit();
     inner.disconnected.store(true, Ordering::Release);
     let pending = std::mem::take(&mut *inner.pending.lock());
+    closed.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+    closed.count = Some(pending.len());
+    if closed.cause.is_some() || closed.os_error.is_some() || !pending.is_empty() {
+        closed.warn();
+    } else if !matches!(&inner.transfers, Transfers::Dedicated(_)) {
+        closed.emit();
+    }
     for (_, response) in pending {
         response.sender.send(Err(
             MissingReply("launcher-daemon disconnected".into()).into()
@@ -1453,8 +1686,8 @@ fn run_client(
     }
 }
 
-fn record_large_message(message: &ServerMessage, bytes: usize, pending: usize) {
-    let mut event = launcher_diagnostics::Event::new("connection.large_payload");
+fn record_large_message(inner: &ClientInner, message: &ServerMessage, bytes: usize) {
+    let mut event = inner.diagnostic("connection.large_payload");
     event.operation = Some(match message {
         ServerMessage::Response {
             request_id,
@@ -1477,9 +1710,9 @@ fn record_large_message(message: &ServerMessage, bytes: usize, pending: usize) {
         _ => "other",
     });
     event.output_bytes = Some(bytes as u64);
-    event.count = Some(pending);
+    event.count = Some(inner.pending.lock().len());
     event.sample_memory();
-    event.emit();
+    event.warn();
 }
 
 fn retryable_io(error: &io::Error) -> bool {

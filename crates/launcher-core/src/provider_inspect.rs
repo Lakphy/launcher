@@ -553,7 +553,7 @@ fn discover_provider_skills(
     if cap_reached || by_name.len() > SKILL_SCAN_CAP {
         let mut event = launcher_diagnostics::Event::new("provider_inspect.skill_cap_reached");
         event.provider = Some(provider.id());
-        event.emit();
+        event.warn();
     }
 
     let mut skills: Vec<ProviderSkillInfo> = by_name.into_values().collect();
@@ -688,7 +688,7 @@ fn read_mcp_config_text(
             event.provider = Some(provider.id());
             event.operation = Some("read_mcp_config");
             event.describe_error(&err);
-            event.emit();
+            event.warn();
             errors.push(format!(
                 "Failed to read {} ({})",
                 display_path(path, home),
@@ -1184,7 +1184,7 @@ fn emit_mcp_probe_failed(
     event.operation = Some(operation);
     event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
     event.describe(cause_hint);
-    event.emit();
+    event.warn();
 }
 
 fn emit_config_parse_failed(provider: ProviderKind, operation: &'static str) {
@@ -1192,7 +1192,7 @@ fn emit_config_parse_failed(provider: ProviderKind, operation: &'static str) {
     event.provider = Some(provider.id());
     event.operation = Some(operation);
     event.describe("invalid data");
-    event.emit();
+    event.warn();
 }
 
 fn discover_codex_mcp_cli(

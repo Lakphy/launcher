@@ -158,7 +158,10 @@ impl Update<'_> {
                 }
             }
         };
-        event.emit();
+        match event.cause {
+            None | Some("cancelled") => event.emit(),
+            Some(_) => event.error(),
+        }
         Ok(payload)
     }
 }

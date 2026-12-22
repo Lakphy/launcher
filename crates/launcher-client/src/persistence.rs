@@ -1017,8 +1017,18 @@ fn service_binding_at(
 }
 
 fn read_app_state_file(path: &Path) -> Option<AppState> {
-    let bytes = fs::read(path).ok()?;
-    let app_state = serde_json::from_slice::<AppState>(&bytes).ok()?;
+    let bytes = fs::read(path)
+        .inspect_err(|error| {
+            if error.kind() != io::ErrorKind::NotFound {
+                launcher_diagnostics::failed("state.read_failed", error);
+            }
+        })
+        .ok()?;
+    let app_state = serde_json::from_slice::<AppState>(&bytes)
+        .inspect_err(|_| {
+            launcher_diagnostics::Event::new("state.invalid_json").warn();
+        })
+        .ok()?;
     (app_state.app_state_version == APP_STATE_VERSION).then_some(app_state)
 }
 
@@ -1034,6 +1044,7 @@ fn recover_preference(path: &Path, valid: impl FnOnce(&[u8]) -> bool) -> io::Res
         Err(e) => return Err(e),
     };
     if !valid(&fs::read(&staged)?) {
+        launcher_diagnostics::Event::new("preferences.recovery_invalid").warn();
         return Ok(());
     }
     if let Ok(current) = fs::symlink_metadata(path) {
@@ -1044,7 +1055,9 @@ fn recover_preference(path: &Path, valid: impl FnOnce(&[u8]) -> bool) -> io::Res
             return fs::remove_file(staged);
         }
     }
-    fs::rename(staged, path)
+    fs::rename(staged, path)?;
+    launcher_diagnostics::Event::new("preferences.recovered").emit();
+    Ok(())
 }
 
 fn load_app_state(path: &Path) -> Option<AppState> {
@@ -1346,11 +1359,11 @@ impl StateStore {
             state.apply_app_state(app_state);
         }
         state.migrate_loaded();
-        if app_settings_missing {
-            let _ = self.write_app_settings(&state.app_settings());
+        if app_settings_missing && let Err(error) = self.write_app_settings(&state.app_settings()) {
+            launcher_diagnostics::failed("settings.initialize_failed", &error);
         }
-        if app_state_missing {
-            let _ = self.write_app_state(&state.app_state());
+        if app_state_missing && let Err(error) = self.write_app_state(&state.app_state()) {
+            launcher_diagnostics::failed("state.initialize_failed", &error);
         }
         Ok(state)
     }

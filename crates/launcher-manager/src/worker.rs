@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use launcher_client::{
     DAEMON_TOKEN_ENV, DaemonClient, DaemonInfo, DaemonReady, InstallationKind, PROTOCOL_VERSION,
 };
+use launcher_diagnostics::Event;
 use launcher_manager::{BUILD, VERSION};
 use std::{
     net::SocketAddr,
@@ -107,6 +108,9 @@ async fn launch(
         command.arg("--no-background-quota");
     }
     let mut child = command.spawn()?;
+    let mut event = Event::new("manager.worker_spawned");
+    event.child_pid = child.id();
+    event.emit();
     let startup = async {
         let mut line = String::new();
         let stdout = child
@@ -165,9 +169,16 @@ async fn stop_child(child: &mut Child, allow_kill: bool) -> Result<()> {
             Ok(status) => {
                 status?;
             }
-            Err(_) if allow_kill => child.kill().await?,
             Err(_) => {
-                child.wait().await?;
+                let mut event = Event::new("manager.worker_stop_timeout");
+                event.child_pid = child.id();
+                event.operation = Some(if allow_kill { "kill" } else { "wait" });
+                event.warn();
+                if allow_kill {
+                    child.kill().await?;
+                } else {
+                    child.wait().await?;
+                }
             }
         }
     }
@@ -189,8 +200,15 @@ pub async fn supervise(
         if *stop.borrow() != Stop::Running {
             break;
         }
+        let launching = Instant::now();
         match launch(&root, &release, instance, quota, &mut stop).await {
             Ok((mut child, worker)) => {
+                let child_pid = child.id();
+                let mut event = Event::new("manager.worker_ready");
+                event.child_pid = child_pid;
+                event.elapsed_ms = Some(launching.elapsed().as_millis() as u64);
+                event.count = Some(failures as usize + 1);
+                event.emit();
                 endpoint.send_replace(Some(worker));
                 if let Some(ready) = started.take() {
                     let _ = ready.send(true);
@@ -205,7 +223,12 @@ pub async fn supervise(
                     }
                     result = child.wait() => {
                         endpoint.send_replace(None);
-                        result?;
+                        let status = result?;
+                        let mut event = Event::new("manager.worker_exited");
+                        event.child_pid = child_pid;
+                        event.exit_code = status.code();
+                        event.elapsed_ms = Some(since.elapsed().as_millis() as u64);
+                        event.warn();
                     }
                 }
                 if since.elapsed() >= Duration::from_secs(60) {
@@ -214,6 +237,10 @@ pub async fn supervise(
             }
             Err(_) if *stop.borrow() != Stop::Running => break,
             Err(error) => {
+                let mut event = super::failure("manager.worker_start_failed", "launch", &error);
+                event.elapsed_ms = Some(launching.elapsed().as_millis() as u64);
+                event.count = Some(failures as usize + 1);
+                event.error();
                 eprintln!("Launcher worker startup failed: {error}");
                 if let Some(ready) = started.take() {
                     let _ = ready.send(false);
@@ -222,13 +249,19 @@ pub async fn supervise(
         }
         failures += 1;
         if failures >= 5 {
+            Event::new("manager.worker_restart_limit").error();
             eprintln!("Launcher worker restart limit reached. Management remains available.");
             let _ = stop.changed().await;
             break;
         }
+        let delay = Duration::from_secs(1 << (failures - 1));
+        let mut event = Event::new("manager.worker_retry");
+        event.count = Some(failures as usize);
+        event.retry_ms = Some(delay.as_millis() as u64);
+        event.emit();
         tokio::select! {
             _ = stop.changed() => break,
-            _ = sleep(Duration::from_secs(1 << (failures - 1))) => {}
+            _ = sleep(delay) => {}
         }
     }
     Ok(())
@@ -246,6 +279,7 @@ pub async fn activate_after_commit(mut worker: watch::Receiver<Option<Endpoint>>
                     break;
                 }
                 if attempt == 2 {
+                    Event::new("manager.scheduler_unavailable").error();
                     eprintln!("Launcher background scheduler unavailable");
                     break;
                 }

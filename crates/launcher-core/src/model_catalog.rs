@@ -371,7 +371,7 @@ fn discover_antigravity_models(binary: &Path, timeout: Duration) -> Vec<Provider
                 Err(error) => event.describe_error(error.root_cause()),
                 Ok(_) => event.cause = Some("process_exit"),
             }
-            event.emit();
+            event.warn();
             return Vec::new();
         }
     };

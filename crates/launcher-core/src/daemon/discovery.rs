@@ -170,7 +170,14 @@ impl Discovery {
             event.count = file_count(result);
             event.elapsed_ms = Some(elapsed.as_millis() as u64);
             event.source = Some(if leader { "direct" } else { "joined" });
-            event.emit();
+            if let Err(message) = result {
+                event.classify_only(message);
+                event.error();
+            } else if elapsed.as_millis() >= 2_000 {
+                event.warn();
+            } else {
+                event.emit();
+            }
         }
         let result = match Arc::try_unwrap(scan) {
             Ok(scan) => scan.result.into_inner().expect("scan completed"),

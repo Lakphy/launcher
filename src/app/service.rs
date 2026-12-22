@@ -112,6 +112,7 @@ impl Launcher {
         let generation = self.service.generation;
         let daemon = self.daemon.clone();
         let original_request = action["requestId"].clone();
+        let started = Instant::now();
         cx.notify();
         cx.spawn(async move |launcher, cx| {
             let result = cx
@@ -170,6 +171,29 @@ impl Launcher {
                         return None;
                     }
                     this.service.pending = false;
+                    // Management uses a separate endpoint. Connect explicit
+                    // requests to the manager's durable phase changes. Only
+                    // report the first poll failure during an outage.
+                    if job != Poll || (result.is_err() && this.service.retry == 0) {
+                        let mut event = launcher_diagnostics::Event::new("desktop.service_query");
+                        event.operation = Some(match job {
+                            Refresh => "refresh",
+                            Check => "check_update",
+                            Apply => "apply_update",
+                            Schedule => "schedule_update",
+                            Cancel => "cancel_update",
+                            Poll => "poll",
+                            Retry => "retry",
+                        });
+                        event.request = original_request.as_str().and_then(|id| Uuid::parse_str(id).ok());
+                        event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+                        if let Err(error) = &result {
+                            event.classify_only(error);
+                            event.warn();
+                        } else {
+                            event.emit();
+                        }
+                    }
                     match result {
                         Ok((status, update, held)) => {
                             if let Some(status) = status {

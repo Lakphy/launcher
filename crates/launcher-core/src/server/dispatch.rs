@@ -255,13 +255,10 @@ impl RequestDispatcher {
         });
         if let Err(job) = pool.submit(job) {
             let request = &job.request;
-            let mut diagnostic = launcher_diagnostics::Event::scoped(
-                "rpc.overloaded",
-                request.session_id,
-                request.runtime_id,
-            );
-            diagnostic.operation = Some(request.command.operation_name());
-            diagnostic.emit();
+            let mut event = job.outgoing.request_diagnostic(request)("rpc.overloaded");
+            event.source = Some(pool.name);
+            event.output_bytes = Some(bytes as u64);
+            event.warn();
             if request.request_id.is_nil() {
                 return Err(OVERLOADED);
             }
@@ -318,6 +315,8 @@ struct Job {
 
 impl Job {
     fn run(self, now: Instant) -> ResponseOutcome {
+        let diagnostic = self.outgoing.request_diagnostic(&self.request);
+        let wait = now.saturating_duration_since(self.queued);
         if let Command::Workspace {
             operation: WorkspaceOperation::AwaitMutation { request_id },
         } = &self.request.command
@@ -329,6 +328,7 @@ impl Job {
                 Some(std::mem::discriminant(&self.request.command)),
             );
             return self.hub.cached_response(key).unwrap_or_else(|| {
+                diagnostic("rpc.receipt_missing").warn();
                 failure("No receipt available. Check the workspace before retrying.")
             });
         }
@@ -336,8 +336,7 @@ impl Job {
         let outgoing = self.outgoing.clone();
         let invalidates = discovery::invalidates(&self.request.command);
         if matches!(&self.request.command, Command::Workspace { .. })
-            && (now.saturating_duration_since(self.queued) >= WORKSPACE_QUEUE_LIMIT
-                || (invalidates && outgoing.messages.is_closed()))
+            && (wait >= WORKSPACE_QUEUE_LIMIT || (invalidates && outgoing.messages.is_closed()))
         {
             // A replay after a disconnection can still retrieve an earlier
             // receipt. A queued mutation that never ran must not start now.
@@ -345,6 +344,14 @@ impl Job {
             if let Some(receipt) = self.hub.cached_response(key) {
                 return receipt;
             }
+            let mut event = diagnostic("rpc.expired");
+            event.wait_ms = Some(wait.as_millis() as u64);
+            event.cause = Some(if wait >= WORKSPACE_QUEUE_LIMIT {
+                "timeout"
+            } else {
+                "disconnected"
+            });
+            event.error();
             let expired = failure("workspace request expired before execution");
             if invalidates && !notification {
                 self.hub.cache_response(key, &expired);
@@ -359,6 +366,7 @@ impl Job {
                 self.source_subscriber_id,
                 self.backend,
                 self.hub,
+                wait,
             )
             .1
         }));
@@ -368,7 +376,7 @@ impl Job {
             hub.discovery_generation.fetch_add(1, Ordering::Release);
         }
         result.unwrap_or_else(|_| {
-            launcher_diagnostics::Event::new("rpc.worker_panicked").emit();
+            diagnostic("rpc.worker_panicked").error();
             if notification {
                 outgoing.messages.close();
             }
@@ -378,6 +386,7 @@ impl Job {
 }
 
 struct Pool {
+    name: &'static str,
     queue: Arc<Queue>,
     max_jobs: usize,
     max_bytes: usize,
@@ -404,8 +413,14 @@ struct State {
 }
 
 impl Pool {
-    fn new(name: &str, workers: usize, max_jobs: usize, max_bytes: usize) -> io::Result<Self> {
+    fn new(
+        name: &'static str,
+        workers: usize,
+        max_jobs: usize,
+        max_bytes: usize,
+    ) -> io::Result<Self> {
         let pool = Self {
+            name,
             queue: Arc::default(),
             max_jobs,
             max_bytes,

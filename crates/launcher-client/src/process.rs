@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use launcher_diagnostics::Event;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::client::describe_connection_failure;
 use crate::{DaemonClient, ProbeError, management};
 use launcher_protocol::{
     APP_EXECUTABLE_ENV, Command, DAEMON_TOKEN_ENV, DaemonReady, DaemonSettings, PROTOCOL_VERSION,
@@ -152,6 +154,7 @@ impl DaemonProcess {
         executable: &Path,
         settings: DaemonExposureSettings,
     ) -> anyhow::Result<Self> {
+        let started = Instant::now();
         let settings = settings.validate()?;
         let token = settings.token.clone();
         let app_executable =
@@ -255,6 +258,10 @@ impl DaemonProcess {
                     return Err(error);
                 }
             };
+        let mut event = Event::new("daemon.child_ready");
+        event.child_pid = Some(child.id());
+        event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+        event.emit();
         Ok(Self {
             client,
             child,
@@ -268,7 +275,15 @@ impl DaemonProcess {
     }
 
     fn has_exited(&mut self) -> bool {
-        !matches!(self.child.try_wait(), Ok(None))
+        let mut event = Event::new("daemon.child_exited");
+        match self.child.try_wait() {
+            Ok(None) => return false,
+            Ok(Some(status)) => event.exit_code = status.code(),
+            Err(error) => event.describe_error(&error),
+        }
+        event.child_pid = Some(self.child.id());
+        event.warn();
+        true
     }
 
     fn stop(&mut self) {
@@ -298,6 +313,10 @@ impl DaemonProcess {
                 Err(_) => break,
             }
         }
+        let mut event = Event::new("daemon.child_force_stop");
+        event.child_pid = Some(self.child.id());
+        event.elapsed_ms = Some(start.elapsed().as_millis() as u64);
+        event.warn();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -772,6 +791,19 @@ fn matching_instance(
     Ok(id)
 }
 
+// A local retry runs twice a second. Sample repeated failures at powers of
+// two so an unattended offline desktop doesn't crowd out its original error.
+fn retry_failed(operation: &'static str, failures: u32, delay: Duration, error: &anyhow::Error) {
+    if failures.is_power_of_two() {
+        let mut event = Event::new("connection.retry_scheduled");
+        event.operation = Some(operation);
+        event.count = Some(failures as usize);
+        event.retry_ms = Some(delay.as_millis() as u64);
+        describe_connection_failure(&mut event, error);
+        event.warn();
+    }
+}
+
 fn monitor_external(weak: std::sync::Weak<SupervisorInner>) {
     let mut failures = 0;
     let mut delay = Duration::ZERO;
@@ -819,6 +851,9 @@ fn monitor_external(weak: std::sync::Weak<SupervisorInner>) {
                 {
                     continue;
                 }
+                let mut event = Event::new("connection.remote_ready");
+                event.count = Some(failures as usize);
+                event.emit();
                 failures = 0;
                 if let Some(id) = instance {
                     *inner.instance.lock() = Some(id);
@@ -852,10 +887,13 @@ fn monitor_external(weak: std::sync::Weak<SupervisorInner>) {
                 ) = error.downcast_ref::<ProbeError>()
                 {
                     *inner.failure.lock() = Some(*problem);
-                    launcher_diagnostics::Event::new("connection.retry_stopped").emit();
+                    let mut event = Event::new("connection.retry_stopped");
+                    describe_connection_failure(&mut event, &error);
+                    event.error();
                 } else {
                     delay = remote_backoff(failures, Uuid::new_v4().as_bytes()[0]);
                     failures = failures.saturating_add(1);
+                    retry_failed("remote", failures, delay, &error);
                 }
             }
         }
@@ -867,6 +905,7 @@ fn monitor_daemon(
     mut active_stamp: Option<ExecutableStamp>,
     watch_for_rebuilds: bool,
 ) {
+    let mut failures = 0u32;
     loop {
         std::thread::sleep(REBUILD_POLL_INTERVAL);
         let Some(inner) = weak_inner.upgrade() else {
@@ -906,15 +945,29 @@ fn monitor_daemon(
                 // across a potentially slow handshake. Reconfiguration may
                 // have replaced this child by the time the socket is ready.
                 drop(inner);
-                let Ok(client) =
-                    DaemonClient::connect_desktop_child(address, token, previous.last_sequences())
-                else {
-                    continue;
+                let client = match DaemonClient::connect_desktop_child(
+                    address,
+                    token,
+                    previous.last_sequences(),
+                ) {
+                    Ok(client) => client,
+                    Err(error) => {
+                        failures = failures.saturating_add(1);
+                        retry_failed("local", failures, REBUILD_POLL_INTERVAL, &error);
+                        continue;
+                    }
                 };
                 if previous.daemon_info().epoch.is_none()
                     || client.daemon_info().epoch != previous.daemon_info().epoch
                     || client.daemon_info().instance_id != previous.daemon_info().instance_id
                 {
+                    failures = failures.saturating_add(1);
+                    retry_failed(
+                        "local",
+                        failures,
+                        REBUILD_POLL_INTERVAL,
+                        &ProbeError::InstanceMismatch.into(),
+                    );
                     continue;
                 }
                 client.restore_resync_sessions(previous.interrupted_snapshots());
@@ -938,7 +991,10 @@ fn monitor_daemon(
                     .lock()
                     .retain(|subscriber| subscriber.send(client.clone()).is_ok());
                 drop(target);
-                launcher_diagnostics::Event::new("connection.local_resumed").emit();
+                let mut event = Event::new("connection.local_resumed");
+                event.count = Some(failures as usize);
+                event.emit();
+                failures = 0;
             }
             continue;
         }
@@ -946,9 +1002,20 @@ fn monitor_daemon(
             return;
         };
         match replace_local_daemon(&inner, executable, &exposure) {
-            Ok(()) => {}
+            Ok(()) => {
+                let mut event = Event::new("daemon.restarted");
+                event.source = Some(if executable_changed {
+                    "rebuild"
+                } else {
+                    "recovery"
+                });
+                event.count = Some(failures as usize);
+                event.emit();
+                failures = 0;
+            }
             Err(error) => {
-                eprintln!("could not restart rebuilt launcher-daemon: {error:#}");
+                failures = failures.saturating_add(1);
+                retry_failed("restart", failures, REBUILD_POLL_INTERVAL, &error);
                 continue;
             }
         }
@@ -1054,12 +1121,9 @@ fn persist_settings(
                     }
                     break;
                 }
-                Ok(_) => {
-                    eprintln!("launcher-daemon returned an invalid settings update response");
-                }
-                Err(error) => {
-                    eprintln!("could not persist launcher-daemon settings: {error:#}");
-                }
+                Ok(_) => Event::new("settings.invalid_response").error(),
+                // The RPC layer already logged the failure with its request ID.
+                Err(_) => {}
             }
             drop(inner);
             std::thread::sleep(REBUILD_POLL_INTERVAL);

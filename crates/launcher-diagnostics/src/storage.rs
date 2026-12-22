@@ -29,6 +29,7 @@ pub(super) struct Files {
     opened: Instant,
     retry: Option<Instant>,
     pub(super) lost: u64,
+    pub(super) last_error: Option<io::ErrorKind>,
 }
 
 impl Files {
@@ -40,19 +41,31 @@ impl Files {
             opened: Instant::now(),
             retry: None,
             lost: 0,
+            last_error: None,
         }
     }
 
-    pub(super) fn write(&mut self, value: &impl Serialize) {
+    pub(super) fn write(&mut self, value: &impl Serialize) -> bool {
         if self.retry.is_some_and(|retry| Instant::now() < retry) {
             self.lost += 1;
-            return;
+            return false;
         }
-        if self.append(value).is_err() {
+        if let Err(error) = self.append(value) {
+            // The sink itself is unavailable. Only print the category, never
+            // the path or the rejected event. Backoff limits repeated notices.
+            let _ = writeln!(
+                io::stderr(),
+                "Launcher diagnostics write failed ({:?}), retry in 30s",
+                error.kind()
+            );
+            self.last_error = Some(error.kind());
             self.current = None;
             self.retry = Some(Instant::now() + Duration::from_secs(30));
             self.lost += 1;
+            return false;
         }
+        self.retry = None;
+        true
     }
 
     fn append(&mut self, value: &impl Serialize) -> io::Result<()> {

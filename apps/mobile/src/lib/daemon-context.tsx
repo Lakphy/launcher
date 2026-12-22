@@ -223,6 +223,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
       }
 
       const next = new LauncherClient({
+        onDiagnostic: (event) => console.warn("Launcher", event),
         address: profile.address,
         token,
         instanceId: profile.instanceId,

@@ -2,7 +2,7 @@
 //! extensions/configuration do not participate in a background account check.
 use super::*;
 use crate::model::ProviderKind;
-use anyhow::{bail, ensure};
+use anyhow::ensure;
 
 pub fn fetch_provider_quota(
     provider: ProviderKind,
@@ -93,24 +93,14 @@ fn request(
     ];
     headers.extend_from_slice(extra);
     let (status, response) = http_request(url, &headers, body)?;
-    match status {
-        200 => serde_json::from_str(&response).context(tr!("usage_error.invalid_json")),
-        401 | 403 => bail!(tr!(
-            "usage_error.signin_cannot_read",
-            provider = provider.display_name(),
-            status = status
-        )),
-        429 => bail!(tr!("usage_error.rate_limited")),
-        _ => bail!(tr!("usage_error.http_status", status = status)),
-    }
+    usage_status(status, provider.display_name())?;
+    serde_json::from_str(&response).context(tr!("usage_error.invalid_json"))
 }
 
 fn plan(windows: Vec<PlanWindow>, balances: Vec<PlanBalance>) -> anyhow::Result<PlanUsage> {
-    ensure!(
-        !windows.is_empty() || !balances.is_empty(),
-        "{}",
-        tr!("quota.no_values")
-    );
+    if windows.is_empty() && balances.is_empty() {
+        return Err(probe_failure("missing_values", tr!("quota.no_values")).into());
+    }
     Ok(PlanUsage {
         banked_resets: Vec::new(),
         plan_label: None,
@@ -241,7 +231,9 @@ fn cursor() -> anyhow::Result<Option<PlanUsage>> {
 }
 
 fn parse_semver_triplet(text: &str) -> Option<[u32; 3]> {
-    for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '+')) {
+    for token in
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '+'))
+    {
         let candidate = token.trim_start_matches(['v', 'V']);
         let core = candidate.split(['-', '+']).next().unwrap_or(candidate);
         let mut parts = core.split('.');
@@ -396,7 +388,8 @@ fn fx() -> anyhow::Result<Option<PlanUsage>> {
         None,
         &[],
     )?;
-    let remaining = number(&data["balance"]).context(tr!("quota.no_values"))?;
+    let remaining = number(&data["balance"])
+        .ok_or_else(|| probe_failure("missing_values", tr!("quota.no_values")))?;
     plan(
         vec![],
         vec![PlanBalance {
@@ -550,7 +543,9 @@ fn pi() -> anyhow::Result<Option<PlanUsage>> {
 }
 
 fn parse_omp(data: &Value) -> anyhow::Result<Option<PlanUsage>> {
-    let reports = data["reports"].as_array().context(tr!("quota.no_values"))?;
+    let reports = data["reports"]
+        .as_array()
+        .ok_or_else(|| probe_failure("missing_values", tr!("quota.no_values")))?;
     if reports.is_empty() {
         return Ok(None);
     }
@@ -677,7 +672,10 @@ mod tests {
     fn semver_triplet_extracts_prefixed_and_prerelease_versions() {
         assert_eq!(parse_semver_triplet("1.1.11"), Some([1, 1, 11]));
         assert_eq!(parse_semver_triplet("agy v1.2.3-beta.1\n"), Some([1, 2, 3]));
-        assert_eq!(parse_semver_triplet("Antigravity CLI 1.1.10"), Some([1, 1, 10]));
+        assert_eq!(
+            parse_semver_triplet("Antigravity CLI 1.1.10"),
+            Some([1, 1, 10])
+        );
         assert_eq!(parse_semver_triplet("1.1"), None);
     }
 

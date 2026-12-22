@@ -217,7 +217,7 @@ impl Launcher {
                                     );
                                     event.provider = Some(provider.id());
                                     event.describe(&error);
-                                    event.emit();
+                                    event.warn();
                                     launcher.slash_commands.abandon(token);
                                     if deferred.is_some() {
                                         launcher.refresh_composer_sources(cx);
@@ -334,7 +334,7 @@ impl Launcher {
                                         "autocomplete.list_files_failed",
                                     );
                                     event.describe(&error);
-                                    event.emit();
+                                    event.warn();
                                     launcher.mention_files.abandon(token);
                                     false
                                 }

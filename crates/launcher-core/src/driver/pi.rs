@@ -404,8 +404,10 @@ fn emit_pi_rpc_diagnostic(
     event.elapsed_ms = elapsed.map(|d| d.as_millis() as u64);
     if let Some(hint) = error_hint {
         event.describe(hint);
+        event.error();
+    } else {
+        event.emit();
     }
-    event.emit();
 }
 
 type PendingResponses = Arc<Mutex<HashMap<String, PendingResponse>>>;

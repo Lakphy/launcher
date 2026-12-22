@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail, ensure};
 use base64::Engine as _;
+use launcher_diagnostics::Event;
 use launcher_protocol::TerminalInfo;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
@@ -106,6 +107,7 @@ fn deliver(
         return true;
     }
     if peer.connected() {
+        Event::scoped("terminal.lagged", info.terminal_id, info.runtime_id).warn();
         peer.enqueue(peer.encode(
             info.terminal_id,
             info.runtime_id,
@@ -213,6 +215,15 @@ impl Stream {
         let mut delivered = true;
         if !self.legacy {
             let gap = after < self.history.floor() || after > self.history.sequence;
+            if gap {
+                let mut event = self.diagnostic("terminal.replay_gap");
+                event.cause = Some(if after > self.history.sequence {
+                    "ahead"
+                } else {
+                    "expired"
+                });
+                event.warn();
+            }
             let mut state = self.state(id);
             state["gap"] = gap.into();
             let mut send = |event: WireDriverEvent| {
@@ -281,12 +292,24 @@ impl Stream {
                     self.broadcast(output(data, seq, seq, false));
                 }
             }
-            PtyEvent::Exited(exit_code) => self.finish(exit_code),
+            PtyEvent::Exited(exit_code) => {
+                let mut event = self.diagnostic("terminal.exited");
+                event.exit_code = exit_code.and_then(|code| i32::try_from(code).ok());
+                event.emit();
+                self.finish(exit_code);
+            }
             PtyEvent::Error(error) => {
+                let mut event = self.diagnostic("terminal.read_failed");
+                event.classify_only(&error);
+                event.error();
                 self.broadcast(WireDriverEvent::new("terminalError", error.into()));
                 self.finish(None);
             }
         }
+    }
+
+    fn diagnostic(&self, name: &'static str) -> Event {
+        Event::scoped(name, self.info.terminal_id, self.info.runtime_id)
     }
 
     fn finish(&mut self, exit_code: Option<u32>) {
@@ -368,6 +391,9 @@ impl Registry {
             if (expired || stream.info.exited)
                 && let Some(process) = entry.process.take()
             {
+                if !stream.info.exited {
+                    stream.diagnostic("terminal.lease_expired").emit();
+                }
                 stopped.push(process);
             }
             !expired
@@ -655,6 +681,7 @@ impl Registry {
         // The creating connection may have gone away during shell startup.
         // Such a shell is still discoverable and subject to the normal TTL.
         if state.attach(peer, 0, false, true).is_err() {
+            state.diagnostic("terminal.initial_attach_failed").warn();
             state.detached = Some(Instant::now());
         }
         drop(state);

@@ -5,9 +5,11 @@ mod coordinator;
 mod gateway;
 mod worker;
 use anyhow::{Context, Result, bail, ensure};
+use launcher_diagnostics::Event;
 use launcher_manager::{BUILD, Config, Selection, VERSION};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use std::{env, fs, io::Write, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
 
@@ -80,6 +82,56 @@ async fn run() -> Result<()> {
         .open(root.join("manager.lock"))?;
     lock.try_lock()
         .context("another manager owns this instance")?;
+    // Keep manager logs out of the worker's database directory and the
+    // desktop log tree. A version probe never starts the writer.
+    let logs = root.join("logs");
+    if !logs.is_symlink() && !logs.join("manager").is_symlink() {
+        launcher_diagnostics::start_in("manager", VERSION, Some(logs));
+    }
+    let mut stage = "verify_release";
+    let result = supervise(root, &mut stage).await;
+    if let Err(error) = &result {
+        failure("manager.failed", stage, error).error();
+    }
+    launcher_diagnostics::finish();
+    result
+}
+
+// Remote errors can include arbitrary headers and credentials. Even when
+// detail logging is enabled, only export types and numeric OS errors here.
+fn cause(error: &anyhow::Error) -> &'static str {
+    if error.is::<tokio::time::error::Elapsed>() {
+        "timeout"
+    } else if error.is::<serde_json::Error>() {
+        "invalid_json"
+    } else if error.is::<tokio_tungstenite::tungstenite::Error>() {
+        "websocket"
+    } else if error.is::<std::io::Error>() {
+        "io"
+    } else {
+        "unclassified"
+    }
+}
+
+fn failure(name: &'static str, stage: &'static str, error: &anyhow::Error) -> Event {
+    let mut event = Event::new(name);
+    event.operation = Some(stage);
+    if error.is::<tokio::time::error::Elapsed>() {
+        event.cause = Some("timeout");
+    }
+    event.classify_error_only(error.root_cause());
+    event
+}
+
+fn handoff(root: &std::path::Path) -> Result<()> {
+    Event::new("manager.handoff").emit();
+    // Successful exec replaces the writer thread without unwinding.
+    launcher_diagnostics::flush();
+    launcher_manager::updates::handoff(root)
+}
+
+async fn supervise(root: PathBuf, stage: &mut &'static str) -> Result<()> {
+    let started_at = Instant::now();
     // An exec may succeed even when the candidate cannot bind, load its
     // credentials or start its CLI. No worker has been spawned at this point.
     // Send the same failure signal as for an unsuccessful worker probe,
@@ -93,10 +145,15 @@ async fn run() -> Result<()> {
                     == env::current_exe()?.canonicalize()?,
             "unexpected manager build"
         );
+        *stage = "load_config";
         let config = Config::load(&root)?;
+        *stage = "configure_tls";
         let tls = config.tls()?;
+        *stage = "bind";
         let listener = TcpListener::bind(config.bind).await?;
+        *stage = "load_access";
         let access = access::Access::load(&root)?;
+        *stage = "cli_self_test";
         let cli = timeout(
             HANDSHAKE,
             tokio::process::Command::new(release.join("launcher-daemon"))
@@ -122,11 +179,14 @@ async fn run() -> Result<()> {
             if launcher_manager::updates::verifying(&root)
                 && matches!(launcher_manager::updates::health(&root, false), Ok(false))
             {
-                launcher_manager::updates::handoff(&root)?;
+                failure("manager.startup_failed", stage, &error).error();
+                *stage = "handoff";
+                handoff(&root)?;
             }
             return Err(error);
         }
     };
+    *stage = "serve";
     let (endpoint, worker) = tokio::sync::watch::channel(None);
     let (stop, stop_rx) = tokio::sync::watch::channel(worker::Stop::Running);
     let (ready, started) = tokio::sync::oneshot::channel();
@@ -176,10 +236,12 @@ async fn run() -> Result<()> {
                 break;
             }
             outcome = &mut monitor => {
+                *stage = "worker_supervision";
                 outcome??;
                 bail!("worker supervisor stopped");
             }
             result = &mut updates, if active => {
+                *stage = "update";
                 result?;
                 upgrade = true;
                 break;
@@ -196,7 +258,8 @@ async fn run() -> Result<()> {
                             tokio::spawn(worker::activate_after_commit(host.worker.clone()));
                         }
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        failure("manager.recovery_required", "validate_startup", &error).error();
                         eprintln!("Launcher update requires recovery. Business admission remains closed.");
                     }
                 }
@@ -211,27 +274,41 @@ async fn run() -> Result<()> {
                 });
                 println!("{announcement}");
                 std::io::stdout().flush()?;
+                let mut event = Event::new("manager.serving");
+                event.operation = Some(if !active { "maintenance" } else if ready { "ready" } else { "worker_unavailable" });
+                event.source = Some(if tls.is_some() { "tls" } else { "loopback" });
+                event.elapsed_ms = Some(started_at.elapsed().as_millis() as u64);
+                event.emit();
                 report_startup = false;
             }
             accepted = listener.accept() => {
                 let (socket, peer) = accepted?;
-                let Ok(permit) = limit.clone().try_acquire_owned() else { continue };
+                let Ok(permit) = limit.clone().try_acquire_owned() else {
+                    host.rates.warn("accept", "connection_limit");
+                    continue;
+                };
                 let host = host.clone();
                 let tls = tls.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _ = socket.set_nodelay(true);
                     if let Some(tls) = tls {
-                        if let Ok(Ok(stream)) = timeout(HANDSHAKE, tls.accept(socket)).await {
-                            let _ = gateway::serve(stream, host, peer.ip()).await;
+                        match timeout(HANDSHAKE, tls.accept(socket)).await {
+                            Ok(Ok(stream)) => gateway::serve(stream, host, peer.ip()).await,
+                            Ok(Err(_)) => host.rates.warn("tls", "handshake_failed"),
+                            Err(_) => host.rates.warn("tls", "timeout"),
                         }
                     } else {
-                        let _ = gateway::serve(socket, host, peer.ip()).await;
+                        gateway::serve(socket, host, peer.ip()).await;
                     }
                 });
             }
         }
     }
+    *stage = "stop_worker";
+    let mut event = Event::new("manager.stopping");
+    event.operation = Some(if upgrade { "upgrade" } else { "shutdown" });
+    event.emit();
     drop(listener);
     host.maintenance.store(true, Ordering::Release);
     stop.send_replace(if upgrade {
@@ -242,7 +319,8 @@ async fn run() -> Result<()> {
     monitor.await??;
     if upgrade {
         // The lock is close-on-exec. Never run a second supervisor in parallel.
-        launcher_manager::updates::handoff(&root)?;
+        *stage = "handoff";
+        handoff(&root)?;
     }
     Ok(())
 }

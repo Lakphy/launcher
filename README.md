@@ -113,7 +113,18 @@ Launcher writes newline-delimited JSON in separate `desktop/` and `daemon/`
 directories. Debug builds use `temp/logs/` in the checkout. Installed builds
 use `logs/` beside the local Launcher database, for example
 `~/Library/Application Support/Launcher/logs/` on macOS. When a desktop connects
-to a remote daemon, each process writes on its own host.
+to a remote daemon, each process writes on its own host. A managed instance
+keeps manager logs under `logs/manager/` and worker logs under `data/logs/daemon/`
+in the instance directory.
+
+From the checkout, use Python 3 to summarize warnings and errors or inspect
+the latest events. The [diagnostics guide](docs/diagnostics.md) covers other
+log locations, tracing a single turn, and interpreting delays.
+
+```sh
+python3 scripts/diagnostics.py --level warn --summary
+python3 scripts/diagnostics.py --level warn --limit 20
+```
 
 If a local draft save goes unacknowledged on quit, check for
 `draft.recovery_saved` in the desktop log. Launcher tries to save unsent draft
@@ -144,9 +155,11 @@ For a failed task, start with `provider.error`, `provider.turn_failed` and
 `rpc.failed`. Match the session and runtime UUIDs across events. A timed-out
 client request and a slow or failed daemon operation also share a request UUID
 when both ends observed the request. Records carry Unix time in milliseconds,
-the component version, PID and a per-process run UUID. Error records can carry
-a cause category, OS error kind and number, or an available SQLite extended
-code. Free-form provider messages contribute only a bounded classification.
+a severity, component version, PID, per-process run UUID and writer sequence
+number. Warnings and errors normally include the source filename and line.
+Error records can carry a cause category, OS error kind and number, or an
+available SQLite extended code. Free-form provider messages contribute only
+a bounded classification by default.
 Default logs exclude conversation text, reasoning, terminal output, RPC bodies
 and tokens. For a local reproduction that needs the original error wording,
 start the relevant process with `LAUNCHER_LOG_ERROR_DETAILS=1`. The writer can
@@ -160,17 +173,21 @@ and executed RPC count. Calculate average CPU use in cores from the change in
 `cpu_total_ms` divided by elapsed milliseconds for the same Unix process.
 Unix samples also include peak RSS, and macOS samples include current resident
 bytes. Provider first-output latency starts at the observed provider turn start
-and ends at the first text or reasoning delta. Successful RPCs taking at least
-250 ms produce individual timings. These timings cover the backend handler.
+and ends at the first text or reasoning delta. The desktop also reports the
+number of one-second maintenance ticks and the longest gap between ticks.
+Selected user actions and RPCs taking at least 250 ms produce individual
+timings. The desktop measures the client round trip. The daemon separates
+queue wait (`wait_ms`) from handler time (`elapsed_ms`).
 
 Each process has a 512-entry queue. Producers use nonblocking submission and
 rendering increments an in-memory counter. A dedicated thread writes private
 files, retries storage failures after 30 seconds, and rotates on 4 MiB or one
 day. On opening a segment it prunes the role's files to eight, expires segments
 last modified over seven days ago, and skips other processes' locked files.
-The cumulative `dropped_queue` and `dropped_writer` fields make gaps visible
-after writing resumes. An abrupt exit can lose the queue tail, including a
-panic location. macOS crash reports remain useful for native crashes.
+The `diagnostics.loss` event reports changes to cumulative `dropped_queue` and
+`dropped_writer` counts once logging is available. An abrupt exit can lose the
+queue tail, including a panic location. macOS crash reports remain useful for
+native crashes.
 
 ## Development
 

@@ -1,4 +1,5 @@
 use super::*;
+use launcher_diagnostics::Event as Diagnostic;
 
 /// Hydration carries the current row, but the newly attached driver has no
 /// local stream phase yet. Only the active turn's tail can be continued.
@@ -367,16 +368,31 @@ impl Launcher {
                 // is news; a mirrored turn is marked for the next save so the
                 // projection this client persists carries the prompt whose
                 // reply it is about to stream.
-                if let Some(session) = self.state.session_mut(session_id)
-                    && session.adopt_submitted_prompt(&message, turn_id, message_id)
-                {
-                    if let Some(context) = context
-                        && let Some(user) = session.messages.iter_mut().find(|m| m.id == message_id)
-                    {
-                        user.display_content = context.display_content;
-                        user.attachments = context.attachments;
+                if let Some(session) = self.state.session_mut(session_id) {
+                    if session.adopt_submitted_prompt(&message, turn_id, message_id) {
+                        if let Some(context) = context
+                            && let Some(user) =
+                                session.messages.iter_mut().find(|m| m.id == message_id)
+                        {
+                            user.display_content = context.display_content;
+                            user.attachments = context.attachments;
+                        }
+                        session.queued_messages.retain(|m| m.id != message_id);
                     }
-                    session.queued_messages.retain(|m| m.id != message_id);
+                    let mut event = Diagnostic::scoped(
+                        "desktop.prompt_received",
+                        session_id,
+                        runtime.runtime_id,
+                    );
+                    event.turn = Some(turn_id);
+                    event.provider = Some(session.provider.id());
+                    if session.active_turn_id() == Some(turn_id) {
+                        runtime.awaiting_text = Some((turn_id, Instant::now()));
+                        event.emit();
+                    } else {
+                        event.cause = Some("turn_mismatch");
+                        event.warn();
+                    }
                 }
             }
             DriverEvent::TurnStarted => {
@@ -402,6 +418,7 @@ impl Launcher {
                         // client prompted. Give the turn a transcript home —
                         // there is no user message for it — so its work
                         // streams in instead of being dropped.
+                        runtime.awaiting_text = None;
                         session.begin_provider_turn();
                         session.mark_active_turn_provider_started();
                         session.status = SessionStatus::Working;
@@ -466,8 +483,22 @@ impl Launcher {
                 }
             }
             DriverEvent::TextDelta(delta) => {
-                if self.accepts_turn_output(session_id) {
+                let accepted = self.accepts_turn_output(session_id);
+                let nonempty = !delta.is_empty();
+                if accepted {
                     self.append_text_delta(session_id, runtime, delta);
+                }
+                if nonempty && let Some((turn, started)) = runtime.awaiting_text.take() {
+                    let mut event =
+                        Diagnostic::scoped("desktop.first_text", session_id, runtime.runtime_id);
+                    event.turn = Some(turn);
+                    event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+                    if accepted {
+                        event.emit();
+                    } else {
+                        event.cause = Some("output_ignored");
+                        event.warn();
+                    }
                 }
             }
             DriverEvent::ReasoningDelta(delta) => {
@@ -774,6 +805,7 @@ impl Launcher {
                 }
             }
             DriverEvent::TurnFinished { success, summary } => {
+                runtime.awaiting_text = None;
                 self.settle_foreground_work(
                     session_id,
                     if success {
@@ -855,14 +887,25 @@ impl Launcher {
                 } else {
                     self.clear_session_unread(session_id);
                 }
-                self.finish_active_turn(
+                if let Some((turn, _)) = self.finish_active_turn(
                     session_id,
                     if success {
                         TurnStatus::Completed
                     } else {
                         TurnStatus::Failed
                     },
-                );
+                ) {
+                    let mut event =
+                        Diagnostic::scoped("desktop.turn_settled", session_id, runtime.runtime_id);
+                    event.turn = Some(turn);
+                    if success {
+                        event.source = Some("completed");
+                        event.emit();
+                    } else {
+                        event.source = Some("failed");
+                        event.error();
+                    }
+                }
                 runtime.pending_permission = None;
                 runtime.pending_user_input = None;
                 runtime.pending_computer_approval = None;
@@ -893,6 +936,16 @@ impl Launcher {
                 }
             }
             DriverEvent::Error(error) => {
+                let mut event =
+                    Diagnostic::scoped("desktop.driver_error", session_id, runtime.runtime_id);
+                event.turn = self
+                    .state
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == session_id)
+                    .and_then(AgentSession::active_turn_id);
+                event.classify_only(&error);
+                event.error();
                 let error = compact_driver_error(&error);
                 runtime.last_driver_error = Some(error.clone());
                 if self.state.selected_session == Some(session_id) {
@@ -958,12 +1011,19 @@ impl Launcher {
                     false
                 };
                 self.clear_session_unread(session_id);
-                let finished_turn = should_finish_turn
-                    && self
-                        .finish_active_turn(session_id, TurnStatus::Failed)
-                        .is_some();
-                if finished_turn && self.state.selected_session == Some(session_id) {
-                    self.workspace_queries_stale = true;
+                if should_finish_turn
+                    && let Some((turn, _)) = self.finish_active_turn(session_id, TurnStatus::Failed)
+                {
+                    let mut event = Diagnostic::scoped(
+                        "desktop.runtime_interrupted",
+                        session_id,
+                        runtime.runtime_id,
+                    );
+                    event.turn = Some(turn);
+                    event.error();
+                    if self.state.selected_session == Some(session_id) {
+                        self.workspace_queries_stale = true;
+                    }
                 }
                 if let Some(previous_kinds) = previous_kinds.as_deref() {
                     self.splice_active_transcript_rows_after_visibility_change(previous_kinds);

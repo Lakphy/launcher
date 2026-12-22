@@ -1322,7 +1322,16 @@ fn title_workers() -> Sender<TitleJob> {
 // an unbounded number of CLI processes during parallel session creation.
 fn queue_title(job: impl FnOnce() + Send + 'static) {
     static QUEUE: std::sync::OnceLock<Sender<TitleJob>> = std::sync::OnceLock::new();
-    let _ = QUEUE.get_or_init(title_workers).try_send(Box::new(job));
+    if let Err(error) = QUEUE.get_or_init(title_workers).try_send(Box::new(job)) {
+        let mut event = launcher_diagnostics::Event::new("provider.title_skipped");
+        event.provider = Some("codex");
+        event.cause = Some(if error.is_full() {
+            "queue_full"
+        } else {
+            "disconnected"
+        });
+        event.warn();
+    }
 }
 
 fn codex_title_thread_params(cwd: &Path) -> Value {
@@ -1374,7 +1383,12 @@ fn generate_codex_title(binary: &Path, cwd: &Path, prompt: &str) -> anyhow::Resu
     metric.provider = Some("codex");
     metric.elapsed_ms = Some(started.elapsed().as_millis() as u64);
     metric.count = tokens;
-    metric.emit();
+    if let Err(error) = &result {
+        metric.classify_error_only(error.root_cause());
+        metric.warn();
+    } else {
+        metric.emit();
+    }
     result
 }
 
@@ -1640,8 +1654,10 @@ fn emit_codex_rpc_diagnostic(
     event.elapsed_ms = elapsed.map(|d| d.as_millis() as u64);
     if let Some(hint) = error_hint {
         event.describe(hint);
+        event.error();
+    } else {
+        event.emit();
     }
-    event.emit();
 }
 
 #[derive(Default)]

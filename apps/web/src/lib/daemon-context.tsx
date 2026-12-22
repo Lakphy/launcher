@@ -120,6 +120,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
         storedInstance = storage.getItem(pinKey) ?? fallback.getItem(pinKey) ?? undefined
       } catch { /* A private browser can still connect with an in-memory pin. */ }
       const next = new LauncherClient({
+        onDiagnostic: (event) => console.warn('Launcher', event),
         instanceId: storedInstance,
         onRecoveredSession: (session) => {
           if (clientRef.current !== next) return

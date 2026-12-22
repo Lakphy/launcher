@@ -580,7 +580,7 @@ impl Launcher {
                         event.operation = Some("inspect_provider");
                         event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
                         event.describe_error(error.root_cause());
-                        event.emit();
+                        event.error();
                         let message = error.to_string();
                         this.provider_page
                             .inspection_errors

@@ -48,8 +48,7 @@ fn main() -> anyhow::Result<()> {
     }
     let token = std::env::var(DAEMON_TOKEN_ENV)
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .context("launcher-daemon authentication token is missing")?;
+        .filter(|s| !s.trim().is_empty());
     let verifier = launcher_protocol::web_password::WEB_PASSWORD_ENV;
     let password = std::env::var_os(verifier);
     // SAFETY: still single-threaded. Strip secrets before diagnostics starts
@@ -63,9 +62,20 @@ fn main() -> anyhow::Result<()> {
         VERSION,
         arguments.data_dir.as_ref().map(|d| d.join("logs")),
     );
-    let outcome = run(arguments, token, password);
+    let started = std::time::Instant::now();
+    let mut stage = "credentials";
+    let outcome = token
+        .context("launcher-daemon authentication token is missing")
+        .and_then(|token| run(arguments, token, password, &mut stage));
     if let Err(error) = &outcome {
-        launcher_diagnostics::failed("daemon.failed", error.root_cause());
+        let mut event = launcher_diagnostics::Event::new("daemon.failed");
+        event.operation = Some(stage);
+        event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+        if stage == "credentials" {
+            event.cause = Some("credentials_missing");
+        }
+        event.classify_error_only(error.root_cause());
+        event.error();
     }
     launcher_diagnostics::finish();
     outcome
@@ -75,7 +85,9 @@ fn run(
     arguments: Arguments,
     token: String,
     password: Option<std::ffi::OsString>,
+    stage: &mut &'static str,
 ) -> anyhow::Result<()> {
+    *stage = "web_ui";
     let web_ui = match password {
         Some(value) => {
             let password =
@@ -96,10 +108,12 @@ fn run(
         }
         None => None,
     };
+    *stage = "bind";
     let listener = TcpListener::bind(&arguments.bind)
         .with_context(|| format!("could not bind launcher-daemon to {}", arguments.bind))?;
     let address = listener.local_addr()?;
     ensure_bind_allowed(address, arguments.allow_non_loopback)?;
+    *stage = "lifecycle";
     let shutdown = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     for signal in [libc::SIGTERM, libc::SIGINT] {
@@ -126,6 +140,7 @@ fn run(
             .spawn(move || {
                 while !monitor_shutdown.load(Ordering::Acquire) {
                     if !process_is_alive(parent_pid) {
+                        launcher_diagnostics::Event::new("daemon.parent_exited").emit();
                         monitor_shutdown.store(true, Ordering::Release);
                         break;
                     }
@@ -134,6 +149,7 @@ fn run(
             })?;
     }
 
+    *stage = "settings";
     let (task_path, settings_path) = if let Some(data) = &arguments.data_dir {
         launcher_core::projectless::set_workspace_root(Some(data.join("projects")));
         launcher_core::model_catalog::set_cache_directory(data.join("model-cache"))?;
@@ -177,6 +193,7 @@ fn run(
     } else {
         launcher_core::persistence::StateStore::daemon(task_path)
     };
+    *stage = "backend";
     let backend = Arc::new(launcher_core::daemon::LauncherBackend::new(
         settings, task_store,
     )?);
@@ -185,6 +202,7 @@ fn run(
         // separately from the short, authenticated network probe.
         announce()?;
     }
+    *stage = "serve";
     launcher_core::serve(
         listener,
         token,

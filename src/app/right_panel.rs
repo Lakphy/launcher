@@ -2887,7 +2887,7 @@ impl Launcher {
                     self.scene_overlay_enabled = false;
                     let mut event = launcher_diagnostics::Event::new("browser.scene_overlay_failed");
                     event.describe(&error.to_string());
-                    event.emit();
+                    event.warn();
                 }
             }
             self.scene_overlay_attempted = true;

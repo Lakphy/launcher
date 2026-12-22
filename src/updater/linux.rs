@@ -154,6 +154,7 @@ impl Updater {
         }
         FEED_URL?;
         if verifying_key().is_none() {
+            launcher_diagnostics::Event::new("updater.invalid_update_key").error();
             eprintln!("Launcher updater: SUPublicEDKey is not a valid ed25519 key");
             return None;
         }
@@ -243,13 +244,17 @@ impl Updater {
                         if report {
                             let _ = events.try_send(UpdaterEvent::Failed(error.to_string()));
                         } else {
-                            eprintln!("Launcher updater: {error:#}");
+                            launcher_diagnostics::failed(
+                                "updater.background_check_failed",
+                                error.root_cause(),
+                            );
                         }
                     }
                 }
                 checking.store(false, Ordering::Release);
             });
-        if spawned.is_err() {
+        if let Err(error) = spawned {
+            launcher_diagnostics::failed("updater.worker_failed", &error);
             self.checking.store(false, Ordering::Release);
         }
     }

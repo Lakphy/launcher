@@ -965,6 +965,8 @@ struct NavigationRailVisualState {
 
 struct SessionRuntime {
     runtime_id: Uuid,
+    /// Time from the daemon's prompt echo to the first desktop text update.
+    awaiting_text: Option<(Uuid, Instant)>,
     /// A snapshot begun before installation or a reply must be retaken.
     controls_changed_at: Instant,
     driver: DriverHandle,
@@ -2093,7 +2095,10 @@ impl Launcher {
             (ComposerDrafts::default(), store.external_startup())
         } else {
             (
-                composer_draft_store.load().unwrap_or_default(),
+                composer_draft_store.load().unwrap_or_else(|error| {
+                    launcher_diagnostics::failed("draft.load_failed", &error);
+                    ComposerDrafts::default()
+                }),
                 store.load_or_fresh(cwd),
             )
         };
@@ -2102,7 +2107,7 @@ impl Launcher {
         if !daemon.is_remote()
             && let Err(error) = daemon.update_settings(state.daemon_settings())
         {
-            eprintln!("could not normalize daemon settings after migration: {error:#}");
+            launcher_diagnostics::failed("settings.migration_failed", error.root_cause());
         }
         crate::i18n::set_language(state.language);
         // Chrome text is authored in `sp` rems against the default UI font
@@ -2807,10 +2812,14 @@ impl Launcher {
             // Maintenance clocks are intentionally independent of provider
             // ingestion and run at the slowest cadence their UI requires.
             cx.spawn(async move |this, cx| {
+                let mut last_tick = Instant::now();
                 loop {
                     cx.background_executor()
                         .timer(BACKGROUND_WORK_TICK_INTERVAL)
                         .await;
+                    let now = Instant::now();
+                    launcher_diagnostics::desktop_tick(now.duration_since(last_tick));
+                    last_tick = now;
                     if this
                         .update(cx, |this, cx| this.maybe_refresh_background_work(cx))
                         .is_err()

@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use launcher_client::management::{Action, MANAGEMENT_VERSION, Reply, Request};
+use launcher_diagnostics::Event;
 use launcher_manager::{BUILD, VERSION, updates};
 use serde_json::{Value, json};
 use std::{
@@ -39,7 +40,7 @@ pub(super) fn active_owner(root: &Path) -> Result<Option<String>> {
     Ok(Some(String::from_utf8(owner)?))
 }
 
-fn public_error(error: &anyhow::Error) -> &'static str {
+pub(super) fn public_error(error: &anyhow::Error) -> &'static str {
     // Never copy arbitrary paths, registry responses or credentials to the wire.
     match error.to_string().as_str() {
         "unauthorized" => "unauthorized",
@@ -363,7 +364,8 @@ impl Host {
         };
         let root = self.root.clone();
         let mut armed = blocking(move || updates::arm(&root, id, &reasons)).await;
-        if armed.is_err() {
+        if let Err(error) = &armed {
+            super::failure("manager.update_arm_failed", "arm", error).warn();
             loop {
                 let root = self.root.clone();
                 match blocking(move || updates::reconcile_arm(&root, id)).await {
@@ -399,6 +401,7 @@ impl Host {
     pub async fn run_updates(self: Arc<Self>) -> Result<()> {
         loop {
             self.scheduler.notified().await;
+            let mut last_error = None;
             loop {
                 let root = self.root.clone();
                 if !blocking(move || Ok(updates::pending(&root))).await? {
@@ -409,9 +412,18 @@ impl Host {
                 sleep(Duration::from_millis(500)).await;
                 match self.prepare_switch().await {
                     Ok(true) => return Ok(()),
-                    Ok(false) => sleep(Duration::from_secs(1)).await,
+                    Ok(false) => {
+                        last_error = None;
+                        sleep(Duration::from_secs(1)).await;
+                    }
                     Err(error) => {
-                        eprintln!("Launcher update paused ({})", public_error(&error));
+                        let code = public_error(&error);
+                        if last_error.replace(code) != Some(code) {
+                            let mut event = Event::new("manager.update_paused");
+                            event.cause = Some(code);
+                            event.warn();
+                        }
+                        eprintln!("Launcher update paused ({code})");
                         sleep(Duration::from_secs(5)).await;
                     }
                 }

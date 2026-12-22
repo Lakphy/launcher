@@ -58,6 +58,18 @@ export interface WebSocketLike {
 
 type WebLogin = "password" | "remember" | "resume";
 
+type ClientDiagnostic = {
+  name: "connection.failed" | "connection.closed" | "connection.recovered" | "connection.invalid_response"
+    | "rpc.wait_failed" | "rpc.send_failed" | "rpc.client_failed" | "replay.buffer_overflow";
+  timestamp_ms: number;
+  cause?: LauncherConnectionFailure;
+  connection?: string;
+  request?: string;
+};
+
+const diagnosticId = (id?: string) => typeof id === "string" &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id) ? id : undefined;
+
 export interface LauncherClientOptions {
   /** A daemon address (`127.0.0.1:34123`) or complete ws(s) URL. */
   address: string;
@@ -68,6 +80,8 @@ export interface LauncherClientOptions {
   instanceId?: string;
   onInstanceId?: (id: string) => void;
   onRecoveredSession?: (session: AgentSession) => void;
+  /** Opt-in local transport diagnostics. No payload, peer text or address. */
+  onDiagnostic?: (event: ClientDiagnostic) => void;
   requestTimeoutMs?: number;
   /** How long a handshake may take before the attempt fails as `timeout`. */
   connectTimeoutMs?: number;
@@ -148,6 +162,7 @@ interface LastSequence {
 
 /** Browser-safe client for Launcher's versioned JSON-over-WebSocket protocol. */
 export class LauncherClient {
+  private report?: (name: ClientDiagnostic["name"], request?: string, cause?: LauncherConnectionFailure) => void;
   readonly clientId: string;
   readonly service: ServiceController;
   private activeTurns = new Set<string>();
@@ -211,6 +226,21 @@ export class LauncherClient {
       });
     this.now = options.now ?? Date.now;
     this.clientId = options.clientId ?? this.randomUUID();
+    const { onDiagnostic } = options;
+    if (onDiagnostic) {
+      // One cooldown per fixed event name, shared with attachment sockets.
+      const last = new Map<ClientDiagnostic["name"], number>();
+      this.report = (name, request, cause) => {
+        try {
+          const now = this.now();
+          const previous = last.get(name);
+          if (previous !== undefined && now >= previous && now - previous < 10_000) return;
+          last.set(name, now);
+          onDiagnostic({ name, timestamp_ms: now, cause,
+            connection: diagnosticId(this.clientId), request: diagnosticId(request) });
+        } catch { /* Diagnostics must never prevent settling an RPC. */ }
+      };
+    }
     this.service = new ServiceController({
       address: this.address, token: () => this.token, socket: this.socketFactory, uuid: this.randomUUID,
       expected: options.instanceId, onPin: options.onInstanceId,
@@ -274,8 +304,14 @@ export class LauncherClient {
 
     this.setConnectionState("connecting");
     const generation = ++this.connectionGeneration;
-    if (!this.transferTarget && this.service.pinned) return this.connectPinned(generation);
-    return this.connectSocket(generation);
+    const attempt = !this.transferTarget && this.service.pinned
+      ? this.connectPinned(generation) : this.connectSocket(generation);
+    if (!this.report) return attempt;
+    return attempt.catch((error) => {
+      const cause = error instanceof LauncherConnectionError ? error.kind : "unreachable";
+      if (cause !== "aborted") this.report?.("connection.failed", undefined, cause);
+      throw error;
+    });
   }
 
   private async connectPinned(generation: number): Promise<void> {
@@ -378,7 +414,9 @@ export class LauncherClient {
         let message: ServerMessage;
         try {
           message = JSON.parse(String(event.data)) as ServerMessage;
+          if (typeof message?.type !== "string") throw new Error("Invalid envelope");
         } catch {
+          if (established) this.report?.("connection.invalid_response");
           failHandshake(
             new LauncherConnectionError("handshake", "launcher-daemon sent invalid JSON"),
           );
@@ -451,6 +489,7 @@ export class LauncherClient {
             established = true;
             clearTimeout(connectTimer);
             if (this.rejectConnect === failHandshake) this.rejectConnect = undefined;
+            if (generation > 1) this.report?.("connection.recovered");
             this.setConnectionState("connected");
             for (const id of this.awaitingSnapshot) this.recoverQueue.add(id);
             void this.recoverSessions();
@@ -485,7 +524,10 @@ export class LauncherClient {
       socket.addEventListener("close", (event) => {
         if (generation !== this.connectionGeneration || this.socket !== socket) return;
         const reason = event.reason?.trim();
-        if (established) this.disconnectReason = reason || null;
+        if (established) {
+          this.disconnectReason = reason || null;
+          this.report?.("connection.closed");
+        }
         failHandshake(
           new LauncherConnectionError(
             "unreachable",
@@ -563,6 +605,7 @@ export class LauncherClient {
     return new Promise((resolve, reject) => {
       // A transfer has one deadline spanning queueing, handshake and I/O.
       const timeout = timeoutMs === undefined ? undefined : setTimeout(() => {
+        this.report?.("rpc.wait_failed", requestId, "timeout");
         this.pending.delete(requestId);
         // Follow the original write on this connection. Never issue it twice.
         if (trackWorkspaceWrite && this.socket === socket) {
@@ -575,6 +618,7 @@ export class LauncherClient {
       try {
         socket.send(wire);
       } catch (error) {
+        this.report?.("rpc.send_failed", requestId);
         clearTimeout(timeout);
         this.pending.delete(requestId);
         reject(asError(error));
@@ -612,6 +656,7 @@ export class LauncherClient {
         randomUUID: this.randomUUID, now: this.now,
       });
       client.transferTarget = { instanceId: info.instanceId, epoch: info.epoch };
+      client.report = this.report;
       this.transfers = { client, queue: [], chars: 0 };
     }
     const lane = this.transfers;
@@ -622,6 +667,7 @@ export class LauncherClient {
         if (this.transfers !== lane) return;
         const index = lane.queue.indexOf(job);
         if (index < 0) return;
+        this.report?.("rpc.wait_failed", requestId, "timeout");
         const reason = new LauncherConnectionError("timeout", "Transfer timed out");
         if (index === 0) return this.closeTransfers(reason);
         lane.queue.splice(index, 1);
@@ -923,11 +969,19 @@ export class LauncherClient {
       this.pending.delete(message.requestId);
       clearTimeout(pending.timeout);
       if (pending.chunks) {
+        this.report?.("connection.invalid_response", message.requestId);
         pending.reject(new LauncherRpcError("Invalid launcher-daemon response chunks"));
         return;
       }
-      if (message.outcome.status === "ok") pending.resolve(message.outcome.payload);
-      else pending.reject(new LauncherRpcError(message.outcome.error.message));
+      const { outcome } = message;
+      if (outcome?.status === "ok" && typeof outcome.payload?.type === "string") pending.resolve(outcome.payload);
+      else if (outcome?.status === "error" && typeof outcome.error?.message === "string") {
+        this.report?.("rpc.client_failed", message.requestId);
+        pending.reject(new LauncherRpcError(outcome.error.message));
+      } else {
+        this.report?.("connection.invalid_response", message.requestId);
+        pending.reject(new LauncherRpcError("Invalid launcher-daemon response"));
+      }
       return;
     }
     if (message.type === "event") {
@@ -968,6 +1022,7 @@ export class LauncherClient {
         const buffered = this.pendingEvents.get(key) ?? [];
         buffered.push(message);
         if (buffered.length > MAX_BUFFERED_EVENTS_PER_RUNTIME) {
+          this.report?.("replay.buffer_overflow");
           this.invalidateSessions([message.sessionId]);
           return;
         }
@@ -1012,6 +1067,7 @@ export class LauncherClient {
     const pending = this.pending.get(requestId);
     if (!pending) return;
     const invalid = () => {
+      this.report?.("connection.invalid_response", requestId);
       this.pending.delete(requestId);
       clearTimeout(pending.timeout);
       pending.reject(new LauncherRpcError("Invalid launcher-daemon response chunks"));

@@ -307,14 +307,14 @@ impl QuotaCoordinator {
         let fetch_id = Uuid::new_v4();
         let result = fetcher();
         let fetch_ms = started.elapsed().as_millis() as u64;
-        if let Err(error) = &result {
+        let failure = result.as_ref().err().map(|error| {
             let mut event = launcher_diagnostics::Event::new("quota.fetch_failed");
             event.provider = Some(provider.id());
             event.fetch_id = Some(fetch_id);
             event.elapsed_ms = Some(fetch_ms);
-            event.describe_error(error.root_cause());
-            event.emit();
-        }
+            crate::usage::describe_probe_failure(&mut event, error);
+            event
+        });
         let _publish = state.publish.lock();
         // A live driver reading received during a slow probe is newer.
         if let Some(live) = &state.slot.lock().last_settled
@@ -362,6 +362,21 @@ impl QuotaCoordinator {
             result: outcome,
         };
         if still_valid {
+            if let Some(mut event) = failure {
+                event.count = Some(failures as usize);
+                event.retry_ms = Some(settled.ttl().as_millis() as u64);
+                event.warn();
+            } else if let Some(previous) = &slot.last_settled
+                && previous.revision == settled.revision
+                && previous.failures > 0
+            {
+                let mut event = launcher_diagnostics::Event::new("quota.fetch_recovered");
+                event.provider = Some(provider.id());
+                event.fetch_id = Some(fetch_id);
+                event.count = Some(previous.failures as usize);
+                event.elapsed_ms = Some(fetch_ms);
+                event.emit();
+            }
             slot.last_settled = Some(settled.clone());
         }
         (settled, notify)
@@ -433,7 +448,7 @@ impl QuotaCoordinator {
             .name("launcher-daemon-quota-scheduler".into())
             .spawn(move || self.run_scheduler(shutdown))
         {
-            eprintln!("launcher-daemon: failed to start quota scheduler: {error}");
+            launcher_diagnostics::failed("quota.scheduler_failed", &error);
         }
     }
 
@@ -520,7 +535,11 @@ impl QuotaCoordinator {
                             };
                             let _ = worker_tx.send((provider, next));
                         });
-                    if spawn_result.is_err() {
+                    if let Err(error) = spawn_result {
+                        let mut event = launcher_diagnostics::Event::new("quota.worker_failed");
+                        event.provider = Some(provider.id());
+                        event.describe_error(&error);
+                        event.error();
                         in_flight.remove(&provider);
                         next_due.insert(provider, NextPoll::after(SCHEDULER_RETRY_INTERVAL));
                     }

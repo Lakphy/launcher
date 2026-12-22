@@ -26,7 +26,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -825,8 +825,42 @@ fn fingerprint(value: &str) -> u64 {
     hash
 }
 
-fn to_io_error(error: impl std::fmt::Display) -> io::Error {
-    io::Error::other(error.to_string())
+fn to_io_error(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
+    io::Error::other(error)
+}
+
+// Retain SQLite's extended result code up to the operation boundary. SQL,
+// paths and malformed database contents must never become log excerpts.
+#[track_caller]
+fn storage_failure(name: &'static str, session: Option<Uuid>, started: Instant, error: &io::Error) {
+    let mut event = launcher_diagnostics::Event::new(name);
+    event.session = session;
+    event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+    event.classify_error_only(error);
+    if let Some(sqlite) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<rusqlite::Error>())
+        .and_then(rusqlite::Error::sqlite_error)
+    {
+        use rusqlite::ErrorCode::*;
+        event.sqlite_code = Some(sqlite.extended_code.get());
+        event.cause = match sqlite.code {
+            DatabaseBusy | DatabaseLocked => Some("database_busy"),
+            DatabaseCorrupt => Some("database_corrupt"),
+            NotADatabase => Some("invalid_database"),
+            ReadOnly => Some("read_only"),
+            DiskFull => Some("disk_full"),
+            CannotOpen => Some("database_open"),
+            PermissionDenied => Some("permission_denied"),
+            SystemIoFailure => Some("disk_io"),
+            ConstraintViolation => Some("database_constraint"),
+            OutOfMemory => Some("out_of_memory"),
+            _ => None,
+        };
+    } else if error.kind() == io::ErrorKind::WouldBlock {
+        event.cause = Some("database_busy");
+    }
+    event.error();
 }
 
 const SESSION_SEARCH_SNIPPET_CHARS: usize = 240;
@@ -1154,7 +1188,16 @@ impl StateStore {
                 "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"
             })
             .map_err(to_io_error)?;
-        apply_migrations(&connection)?;
+        let started = Instant::now();
+        let applied = apply_migrations(&connection).inspect_err(|error| {
+            storage_failure("storage.migration_failed", None, started, error);
+        })?;
+        if applied != 0 {
+            let mut event = launcher_diagnostics::Event::new("storage.migrated");
+            event.count = Some(applied);
+            event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+            event.emit();
+        }
         Ok(connection)
     }
 
@@ -1244,6 +1287,21 @@ impl StateStore {
     }
 
     pub fn load(&self) -> io::Result<PersistedState> {
+        let started = Instant::now();
+        let result = self.load_catalog();
+        match &result {
+            Ok(state) => {
+                let mut event = launcher_diagnostics::Event::new("storage.loaded");
+                event.count = Some(state.sessions.len());
+                event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+                event.emit();
+            }
+            Err(error) => storage_failure("storage.load_failed", None, started, error),
+        }
+        result
+    }
+
+    fn load_catalog(&self) -> io::Result<PersistedState> {
         let connection = self.open()?;
         let mut state = PersistedState::empty();
 
@@ -1479,12 +1537,28 @@ impl StateStore {
         append: Option<streaming::TextAppend>,
         outputs: &[tool_outputs::ToolOutput],
     ) -> io::Result<()> {
+        let started = Instant::now();
         let undo = externalize_blobs(state, &self.blobs, append.as_ref().map(|a| a.session_id));
         if let Err(error) = self.commit_changes(state, removed, change, append, outputs) {
             for ((s, b, a, i), original) in undo {
                 state.sessions[s].transcript_blocks[b].activities[a].image_urls[i] = original;
             }
+            storage_failure(
+                "storage.commit_failed",
+                change.map(|c| c.session_id).or(removed),
+                started,
+                &error,
+            );
             return Err(error);
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= Duration::from_millis(250) {
+            let mut event = launcher_diagnostics::Event::new("storage.commit_slow");
+            event.operation = change.map(|c| c.kind);
+            event.session = change.map(|c| c.session_id).or(removed);
+            event.count = Some(state.dirty_sessions.len());
+            event.elapsed_ms = Some(elapsed.as_millis() as u64);
+            event.warn();
         }
         state.dirty_sessions.clear();
         Ok(())
@@ -1744,23 +1818,23 @@ impl StateStore {
                 .checked_sub(ASSET_SWEEP_GRACE_PERIOD)
                 .unwrap_or(SystemTime::UNIX_EPOCH);
             // A sweep must never recreate a missing database.
-            let Ok(connection) =
-                Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            else {
-                return;
+            let started = Instant::now();
+            let sweep = || -> io::Result<()> {
+                let connection =
+                    Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(to_io_error)?;
+                let mut live = live_blob_references(&connection)?;
+                let mut live_attachments = live_attachment_references(&connection)?;
+                collect_draft_references(&drafts_path, &mut live, &mut live_attachments)?;
+                // The stores are independent. Still try both if the first fails.
+                let images = blobs.retain_unreferenced_older_than(&live, cutoff);
+                let attachments = crate::attachments::AttachmentStore::new(attachments_root)
+                    .retain_unreferenced_older_than(&live_attachments, cutoff);
+                images.and(attachments).map(|_| ())
             };
-            let Ok(mut live) = live_blob_references(&connection) else {
-                return;
-            };
-            let Ok(mut live_attachments) = live_attachment_references(&connection) else {
-                return;
-            };
-            if collect_draft_references(&drafts_path, &mut live, &mut live_attachments).is_err() {
-                return;
+            if let Err(error) = sweep() {
+                storage_failure("storage.sweep_failed", None, started, &error);
             }
-            let _ = blobs.retain_unreferenced_older_than(&live, cutoff);
-            let _ = crate::attachments::AttachmentStore::new(attachments_root)
-                .retain_unreferenced_older_than(&live_attachments, cutoff);
         }
     }
 }

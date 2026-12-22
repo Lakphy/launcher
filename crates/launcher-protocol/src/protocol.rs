@@ -582,6 +582,69 @@ impl Command {
             other => other.into(),
         }
     }
+
+    /// Keep both endpoints on the same low-volume success policy. Reads,
+    /// automatic saves, terminal input and polling only need slow/error logs.
+    pub fn trace_rpc_success(&self) -> bool {
+        match self {
+            Self::Workspace { operation } => {
+                operation.is_mutation()
+                    || matches!(
+                        operation,
+                        WorkspaceOperation::GenerateCommitMessage { .. }
+                            | WorkspaceOperation::CreateProjectlessWorkspace { .. }
+                            | WorkspaceOperation::AwaitMutation { .. }
+                    )
+            }
+            Self::Start { .. }
+            | Self::Prompt { .. }
+            | Self::Steer { .. }
+            | Self::Cancel
+            | Self::CancelComputerUse
+            | Self::StopBackgroundWork { .. }
+            | Self::Respond { .. }
+            | Self::RespondUserInput { .. }
+            | Self::RenameSession { .. }
+            | Self::Fork { .. }
+            | Self::ForkSessionFromResponse { .. }
+            | Self::ForkProviderSession { .. }
+            | Self::UpsertProviderSkill { .. }
+            | Self::DeleteProviderSkill { .. }
+            | Self::UpsertProviderMcp { .. }
+            | Self::DeleteProviderMcp { .. }
+            | Self::SetProviderMcpEnabled { .. }
+            | Self::UpdateProviderClient { .. }
+            | Self::CancelProviderUpdate { .. }
+            | Self::UpdateSettings { .. }
+            | Self::OpenTerminal { .. }
+            | Self::CreateTerminal { .. }
+            | Self::CloseTerminal
+            | Self::CloseSession
+            | Self::RemoveSession => true,
+            _ => false,
+        }
+    }
+
+    /// Some global requests carry the session only in the command.
+    pub fn diagnostic_session(&self, envelope: Uuid) -> Uuid {
+        match self {
+            Self::HydrateSession { session_id }
+            | Self::ListSubagents { session_id, .. }
+            | Self::ReadToolOutput { session_id, .. }
+            | Self::ReadSubagentOutput { session_id, .. }
+            | Self::Workspace {
+                operation: WorkspaceOperation::CreateWorktree { session_id, .. },
+            } => *session_id,
+            _ => envelope,
+        }
+    }
+
+    pub fn turn_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Prompt { turn_id, .. } | Self::Steer { turn_id, .. } => *turn_id,
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
@@ -907,6 +970,21 @@ pub enum ResponsePayload {
     Workspace {
         result: WorkspaceResult,
     },
+}
+
+impl ResponsePayload {
+    /// A successful transport reply can still report a failed operation.
+    pub fn diagnostic_failure(&self) -> Option<&'static str> {
+        match self {
+            Self::ProviderUpdateFailed { failure, .. } => Some(match failure {
+                ProviderUpdateFailure::TimedOut => "timeout",
+                ProviderUpdateFailure::Cancelled => "cancelled",
+                ProviderUpdateFailure::Failed { .. } => "installer_failed",
+            }),
+            Self::DraftConflicts { targets } if !targets.is_empty() => Some("draft_conflict"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]

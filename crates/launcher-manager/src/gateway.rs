@@ -6,21 +6,54 @@ use launcher_client::{
     InstallationKind,
     management::{Action, MANAGEMENT_VERSION, Reply, Request, Status},
 };
+use launcher_diagnostics::Event;
 use std::{
     collections::HashMap,
     net::IpAddr,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 // Bound both request rate and accounting state. The handshake and connection
 // semaphores independently cap concurrent work. Never expose instance metadata
 // or force an expensive password check when rejecting excess requests.
+type WarningKey = (&'static str, &'static str);
+
 #[derive(Default)]
-pub(super) struct Rates(std::sync::Mutex<HashMap<IpAddr, (Instant, u32)>>);
+pub(super) struct Rates {
+    traffic: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    warnings: Mutex<HashMap<WarningKey, (Instant, usize)>>,
+}
 impl Rates {
+    // Never key diagnostics by remote data. A bad client or a busy listener
+    // can produce many failures per second, even before authentication.
+    fn sample(&self, key: WarningKey, now: Instant) -> Option<usize> {
+        let mut warnings = self.warnings.lock().ok()?;
+        let Some((last, count)) = warnings.get_mut(&key) else {
+            warnings.insert(key, (now, 0));
+            return Some(1);
+        };
+        *count += 1;
+        if now.saturating_duration_since(*last) < Duration::from_secs(30) {
+            return None;
+        }
+        *last = now;
+        Some(std::mem::take(count))
+    }
+
+    #[track_caller]
+    pub(super) fn warn(&self, operation: &'static str, cause: &'static str) {
+        if let Some(count) = self.sample((operation, cause), Instant::now()) {
+            let mut event = Event::new("manager.gateway_warning");
+            event.operation = Some(operation);
+            event.cause = Some(cause);
+            event.count = Some(count);
+            event.warn();
+        }
+    }
+
     fn admit(&self, ip: IpAddr, now: Instant) -> bool {
-        let Ok(mut map) = self.0.lock() else {
+        let Ok(mut map) = self.traffic.lock() else {
             return false;
         };
         let window = Duration::from_secs(10);
@@ -97,11 +130,29 @@ pub(crate) async fn manage(host: &Host, request: Request) -> Reply {
         if instance_id != Some(id) {
             return Reply::InstanceMismatch;
         }
-        return Reply::Result(report(host.action(user, action).await, id));
+        let operation = match &action {
+            Action::CheckUpdate { .. } => "check_update",
+            Action::ApplyUpdate { .. } => "apply_update",
+            Action::CancelUpdate { .. } => "cancel_update",
+            Action::GetUpdate { .. } => "get_update",
+            _ => "device_management",
+        };
+        let result = host.action(user, action).await;
+        if let Err(error) = &result {
+            host.rates
+                .warn(operation, crate::coordinator::public_error(error));
+        }
+        return Reply::Result(report(result, id));
     }
     let current = host.endpoint();
     let info = match current {
-        Some(worker) => worker.probe().await.ok(),
+        Some(worker) => worker
+            .probe()
+            .await
+            .inspect_err(|error| {
+                host.rates.warn("worker_probe", super::cause(error));
+            })
+            .ok(),
         None => None,
     };
     let mut status = Status::from_daemon(info.filter(|i| i.instance_id == Some(id)));
@@ -139,7 +190,10 @@ pub(crate) async fn manage(host: &Host, request: Request) -> Reply {
     status.update = match snapshot {
         Ok(Some(v)) => Some(report(Ok(v), id)),
         Ok(None) => None,
-        Err(_) => Some(serde_json::json!({"state":"needsRecovery"})),
+        Err(_) => {
+            host.rates.warn("get_status", "journal_unavailable");
+            Some(serde_json::json!({"state":"needsRecovery"}))
+        }
     };
     status.capabilities.extend(
         [
@@ -182,10 +236,18 @@ fn route(request: &Upgrade, origins: &[String]) -> Option<bool> {
     }
 }
 
-pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, host: Arc<Host>, peer: IpAddr) {
+    let mut stage = "handshake";
+    if let Err(error) = proxy(stream, &host, peer, &mut stage).await {
+        host.rates.warn(stage, super::cause(&error));
+    }
+}
+
+async fn proxy<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
-    host: Arc<Host>,
+    host: &Host,
     peer: IpAddr,
+    stage: &mut &'static str,
 ) -> Result<()> {
     let mut management = false;
     let mut remember = false;
@@ -205,6 +267,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                     resume = req.uri().query() == Some("resume");
                     Ok(res)
                 } else {
+                    *stage = "route";
                     Err(tokio_tungstenite::tungstenite::http::Response::builder()
                         .status(StatusCode::FORBIDDEN)
                         .body(None)
@@ -219,13 +282,25 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     })
     .await??;
     let Message::Text(body) = first else {
+        host.rates.warn("handshake", "expected_text");
         return Ok(());
     };
     if (management || web) && !host.rates.admit(peer, Instant::now()) {
+        host.rates.warn("handshake", "rate_limited");
         return Ok(());
     }
     if management {
-        let reply = manage(&host, serde_json::from_str(&body)?).await;
+        *stage = "manage";
+        let reply = manage(host, serde_json::from_str(&body)?).await;
+        match &reply {
+            Reply::AuthenticationFailed => host.rates.warn("manage", "authentication"),
+            Reply::InstanceMismatch => host.rates.warn("manage", "instance_mismatch"),
+            Reply::Incompatible => host.rates.warn("manage", "protocol_mismatch"),
+            Reply::Result(value) if value["error"]["code"] == "busy" => {
+                host.rates.warn("manage", "busy")
+            }
+            _ => {}
+        }
         timeout(
             HANDSHAKE,
             socket.send(Message::text(serde_json::to_string(&reply)?)),
@@ -236,6 +311,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     // v9 waits for the server hello before sending requests. Only the initial
     // credential is translated. After that, both sides speak the same framed
     // protocol and the proxy needs no transcript-sized buffers or JSON copies.
+    *stage = "hello";
     let mut hello: serde_json::Value = serde_json::from_str(&body)?;
     ensure!(hello["type"] == "hello", "expected handshake");
     let changed = host.access.watch();
@@ -259,6 +335,14 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         _ => None,
     };
     if let Some(message) = denied {
+        host.rates.warn(
+            if web { "web" } else { "native" },
+            match message {
+                "instance mismatch" => "instance_mismatch",
+                "maintenance in progress" => "maintenance",
+                _ => "authentication",
+            },
+        );
         timeout(
             HANDSHAKE,
             socket.send(Message::text(
@@ -272,6 +356,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let object = hello.as_object_mut().context("invalid hello")?;
     object.remove("gatewayTicket");
     if remember {
+        *stage = "remember";
         let access = host.access.clone();
         let owner = identity.clone();
         let ticket = blocking(move || access.remember(&owner)).await?;
@@ -280,8 +365,12 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             serde_json::Value::String(ticket),
         );
     }
-    let endpoint = host.worker.borrow().clone().context("worker unavailable")?;
+    let Some(endpoint) = host.worker.borrow().clone() else {
+        host.rates.warn("worker_lookup", "worker_unavailable");
+        return Ok(());
+    };
     hello["token"] = serde_json::Value::String(endpoint.token);
+    *stage = "worker_connect";
     let mut upstream = timeout(HANDSHAKE, async {
         let local = TcpStream::connect(endpoint.address).await?;
         local.set_nodelay(true)?;
@@ -291,6 +380,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         Ok::<_, anyhow::Error>(ws)
     })
     .await??;
+    *stage = "forward";
     tokio::select! {
         result = tokio::io::copy_bidirectional(socket.get_mut(),upstream.get_mut()) => { result?; }
         _ = host.access.clone().revoked(changed,identity) => {}
@@ -301,6 +391,21 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn warnings_are_bounded_independently_by_operation_and_cause() {
+        let now = Instant::now();
+        let rates = Rates::default();
+        let key = ("manage", "authentication");
+        assert_eq!(rates.sample(key, now), Some(1));
+        for _ in 0..100 {
+            assert_eq!(rates.sample(key, now), None);
+        }
+        assert_eq!(rates.sample(("manage", "busy"), now), Some(1));
+        assert_eq!(rates.sample(("web", "authentication"), now), Some(1));
+        assert_eq!(rates.sample(key, now + Duration::from_secs(30)), Some(101));
+        assert_eq!(rates.sample(key, now + Duration::from_secs(60)), Some(1));
+    }
+
     #[test]
     fn traffic_limits_are_isolated_and_expire() {
         let now = Instant::now();

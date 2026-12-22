@@ -48,6 +48,78 @@ pub use launcher_protocol::usage::{
 };
 pub use providers::fetch_provider_quota;
 
+// Keep the machine-readable reason across translation and anyhow contexts.
+// The display text still belongs to the caller and can include remote content.
+#[derive(Debug)]
+struct ProbeFailure {
+    message: String,
+    cause: &'static str,
+    http_status: Option<u16>,
+    exit_code: Option<i32>,
+}
+
+impl std::fmt::Display for ProbeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProbeFailure {}
+
+fn probe_failure(cause: &'static str, message: String) -> ProbeFailure {
+    ProbeFailure {
+        cause,
+        message,
+        http_status: None,
+        exit_code: None,
+    }
+}
+
+fn usage_status(status: u16, provider: &str) -> anyhow::Result<()> {
+    let (cause, message) = match status {
+        200 => return Ok(()),
+        401 | 403 => (
+            if status == 401 {
+                "authentication"
+            } else {
+                "forbidden"
+            },
+            tr!(
+                "usage_error.signin_cannot_read",
+                provider = provider,
+                status = status
+            ),
+        ),
+        429 => ("rate_limited", tr!("usage_error.rate_limited")),
+        _ => (
+            if status >= 500 {
+                "server_error"
+            } else {
+                "http_status"
+            },
+            tr!("usage_error.http_status", status = status),
+        ),
+    };
+    Err(ProbeFailure {
+        http_status: Some(status),
+        ..probe_failure(cause, message)
+    }
+    .into())
+}
+
+pub(crate) fn describe_probe_failure(
+    event: &mut launcher_diagnostics::Event,
+    error: &anyhow::Error,
+) {
+    if let Some(failure) = error.downcast_ref::<ProbeFailure>() {
+        event.cause = Some(failure.cause);
+        event.http_status = failure.http_status;
+        event.exit_code = failure.exit_code;
+    } else {
+        event.classify_error_only(error.root_cause());
+    }
+}
+
 struct OauthCredentials {
     access_token: String,
     subscription_type: Option<String>,
@@ -86,18 +158,7 @@ fn claude_usage_with_credentials(
         // Some accounts allow the base usage request but reject the optional reset inventory.
         (status, body) = fetch(CLAUDE_USAGE_URL, &user_agent)?;
     }
-    match status {
-        200 => {}
-        401 | 403 => {
-            return Err(anyhow!(tr!(
-                "usage_error.signin_cannot_read",
-                provider = "Claude Code",
-                status = status
-            )));
-        }
-        429 => return Err(anyhow!(tr!("usage_error.rate_limited"))),
-        other => return Err(anyhow!(tr!("usage_error.http_status", status = other))),
-    }
+    usage_status(status, "Claude Code")?;
     let body: Value = serde_json::from_str(&body).context(tr!("usage_error.invalid_json"))?;
     let mut usage = parse_plan_usage(&body, &credentials);
     // The stored credential's tier is login-time metadata and survives plan
@@ -160,7 +221,12 @@ pub fn fetch_codex_plan_usage() -> anyhow::Result<PlanUsage> {
         .pointer("/tokens/access_token")
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
-        .ok_or_else(|| anyhow!(tr!("usage_error.codex_access_token_missing")))?;
+        .ok_or_else(|| {
+            probe_failure(
+                "credentials_missing",
+                tr!("usage_error.codex_access_token_missing"),
+            )
+        })?;
     codex_usage_with_token(
         access_token,
         auth.pointer("/tokens/account_id").and_then(Value::as_str),
@@ -180,20 +246,10 @@ fn codex_usage_with_token(
         headers.push(format!("ChatGPT-Account-Id: {account_id}"));
     }
     let (status, body) = http_get(CODEX_USAGE_URL, &headers)?;
-    match status {
-        200 => {}
-        401 | 403 => {
-            return Err(anyhow!(tr!(
-                "usage_error.signin_cannot_read",
-                provider = "Codex",
-                status = status
-            )));
-        }
-        429 => return Err(anyhow!(tr!("usage_error.rate_limited"))),
-        other => return Err(anyhow!(tr!("usage_error.http_status", status = other))),
-    }
+    usage_status(status, "Codex")?;
     let body: Value = serde_json::from_str(&body).context(tr!("usage_error.invalid_json"))?;
-    let mut usage = parse_codex_plan_usage(&body).ok_or_else(|| anyhow!(tr!("quota.no_values")))?;
+    let mut usage = parse_codex_plan_usage(&body)
+        .ok_or_else(|| probe_failure("missing_values", tr!("quota.no_values")))?;
     if let Some(reset) = usage.banked_resets.first_mut().filter(|r| r.count > 0)
         && let Ok((200, detail)) = http_get(
             "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits",
@@ -221,31 +277,33 @@ pub fn fetch_opencode_go_plan_usage() -> anyhow::Result<Option<PlanUsage>> {
             "User-Agent: launcher".to_owned(),
         ],
     )?;
-    match status {
-        200 => {}
-        // 401 and 403 mean different things here and lead to different fixes.
-        // The key is rejected only on 401; a 403 is a valid key whose account
-        // is not entitled ("OpenCode Go subscription required."), and telling
-        // that user to reconnect sends them round a loop that cannot help.
-        401 => {
-            return Err(anyhow!(tr!(
-                "usage_error.opencode_go_key_rejected",
-                status = status
-            )));
-        }
-        403 => {
-            return Err(anyhow!(
+    // An accepted key without a Go subscription needs a different remedy.
+    if matches!(status, 401 | 403) {
+        let (cause, message) = if status == 401 {
+            (
+                "authentication",
+                tr!("usage_error.opencode_go_key_rejected", status = status),
+            )
+        } else {
+            (
+                "not_entitled",
                 usage_error_detail(&body)
-                    .unwrap_or_else(|| tr!("usage_error.opencode_go_not_entitled"))
-            ));
+                    .unwrap_or_else(|| tr!("usage_error.opencode_go_not_entitled")),
+            )
+        };
+        return Err(ProbeFailure {
+            http_status: Some(status),
+            ..probe_failure(cause, message)
         }
-        429 => return Err(anyhow!(tr!("usage_error.rate_limited"))),
-        other => return Err(anyhow!(tr!("usage_error.http_status", status = other))),
+        .into());
     }
+    usage_status(status, "OpenCode Go")?;
     let body: Value = serde_json::from_str(&body).context(tr!("usage_error.invalid_json"))?;
     parse_opencode_go_plan_usage(&body)
         .map(Some)
-        .ok_or_else(|| anyhow!(tr!("usage_error.no_rate_limit_windows")))
+        .ok_or_else(|| {
+            probe_failure("missing_values", tr!("usage_error.no_rate_limit_windows")).into()
+        })
 }
 
 /// The endpoint's own sentence, when it sent one.
@@ -752,10 +810,14 @@ fn keychain_payload() -> anyhow::Result<String> {
         .output()
         .context(tr!("usage_error.run_security"))?;
     if !output.status.success() {
-        return Err(anyhow!(tr!(
-            "usage_error.keychain_item_missing",
-            service = service
-        )));
+        return Err(ProbeFailure {
+            exit_code: output.status.code(),
+            ..probe_failure(
+                "keychain_unavailable",
+                tr!("usage_error.keychain_item_missing", service = service),
+            )
+        }
+        .into());
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -771,15 +833,23 @@ fn credentials_file_payload() -> anyhow::Result<String> {
 fn parse_credentials(payload: &str) -> anyhow::Result<OauthCredentials> {
     let value: Value = serde_json::from_str(payload.trim())
         .context(tr!("usage_error.claude_credentials_invalid"))?;
-    let oauth = value
-        .get("claudeAiOauth")
-        .ok_or_else(|| anyhow!(tr!("usage_error.claude_oauth_missing")))?;
+    let oauth = value.get("claudeAiOauth").ok_or_else(|| {
+        probe_failure(
+            "credentials_missing",
+            tr!("usage_error.claude_oauth_missing"),
+        )
+    })?;
     let access_token = oauth
         .get("accessToken")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|token| !token.is_empty())
-        .ok_or_else(|| anyhow!(tr!("usage_error.claude_access_token_missing")))?
+        .ok_or_else(|| {
+            probe_failure(
+                "credentials_missing",
+                tr!("usage_error.claude_access_token_missing"),
+            )
+        })?
         .to_owned();
     let field = |name: &str| {
         oauth
@@ -865,7 +935,11 @@ fn http_request(
             .filter(|error| !error.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| tr!("usage_error.unknown_error"));
-        return Err(anyhow!(tr!("usage_error.curl_failed", error = error)));
+        return Err(ProbeFailure {
+            exit_code: output.status.code(),
+            ..probe_failure("curl_failed", tr!("usage_error.curl_failed", error = error))
+        }
+        .into());
     }
     split_status_and_body(&String::from_utf8_lossy(&output.stdout))
 }
@@ -1280,6 +1354,29 @@ mod tests {
         );
         assert_eq!(plan_label(Some("pro"), None).as_deref(), Some("Pro"));
         assert_eq!(plan_label(None, None), None);
+    }
+
+    #[test]
+    fn probe_diagnostics_survive_context_and_translation() {
+        for (status, cause) in [
+            (401, "authentication"),
+            (403, "forbidden"),
+            (429, "rate_limited"),
+            (503, "server_error"),
+        ] {
+            let error = usage_status(status, "private input")
+                .unwrap_err()
+                .context("private context");
+            let mut event = launcher_diagnostics::Event::new("quota.fetch_failed");
+            describe_probe_failure(&mut event, &error);
+            assert_eq!(event.cause, Some(cause));
+            assert_eq!(event.http_status, Some(status));
+            assert!(!serde_json::to_string(&event).unwrap().contains("private"));
+        }
+        let mut event = launcher_diagnostics::Event::new("quota.fetch_failed");
+        let error = parse_credentials("{}").err().unwrap();
+        describe_probe_failure(&mut event, &error);
+        assert_eq!(event.cause, Some("credentials_missing"));
     }
 
     #[test]

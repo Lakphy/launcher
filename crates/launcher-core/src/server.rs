@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use dispatch::RequestDispatcher;
+use launcher_diagnostics::Event as Diagnostic;
 use launcher_protocol::MAX_HANDSHAKE_MESSAGE_BYTES;
 use launcher_transport::{Connection, Event};
 use parking_lot::Mutex;
@@ -401,6 +402,7 @@ impl TerminalPeer {
 // journal and each client's live queue have independent retention budgets.
 #[derive(Clone)]
 struct Outbox {
+    connection: Option<Uuid>,
     observed: Arc<Mutex<QueueObservations>>,
     resumable: bool,
     chunks: bool,
@@ -433,6 +435,7 @@ impl Outbox {
         let (messages, rx) = smol::channel::bounded(capacity);
         (
             Self {
+                connection: None,
                 observed: Arc::default(),
                 resumable: false,
                 chunks: false,
@@ -443,6 +446,31 @@ impl Outbox {
             },
             rx,
         )
+    }
+
+    fn diagnostic(&self, name: &'static str) -> Diagnostic {
+        let mut event = Diagnostic::new(name);
+        event.connection = self.connection;
+        event
+    }
+
+    // Keep just enough context to report an outcome after the backend
+    // consumes the request, including when a worker panics.
+    fn request_diagnostic(&self, request: &Request) -> impl Fn(&'static str) -> Diagnostic + use<> {
+        let session = request.command.diagnostic_session(request.session_id);
+        let runtime = request.runtime_id;
+        let connection = self.connection;
+        let id = request.request_id;
+        let operation = request.command.operation_name();
+        let turn = request.command.turn_id();
+        move |name| {
+            let mut event = Diagnostic::scoped(name, session, runtime);
+            event.connection = connection;
+            event.request = (!id.is_nil()).then_some(id);
+            event.operation = Some(operation);
+            event.turn = turn;
+            event
+        }
     }
 
     fn enqueue(&self, text: Utf8Bytes) -> bool {
@@ -467,9 +495,19 @@ impl Outbox {
         };
         let size = frame.text.len();
         let prior = self.bytes.fetch_add(size, Ordering::Relaxed);
-        if prior + size > MAX_QUEUED_BYTES_PER_SUBSCRIBER || self.messages.try_send(frame).is_err()
-        {
-            self.messages.close();
+        let bytes_exceeded = prior + size > MAX_QUEUED_BYTES_PER_SUBSCRIBER;
+        if bytes_exceeded || self.messages.try_send(frame).is_err() {
+            if self.messages.close() {
+                let mut event = self.diagnostic("connection.outbox_overflow");
+                event.cause = Some(if bytes_exceeded {
+                    "byte_limit"
+                } else {
+                    "queue_full"
+                });
+                event.output_bytes = Some((prior + size) as u64);
+                event.count = Some(self.messages.len());
+                event.warn();
+            }
             return false;
         }
         true
@@ -828,6 +866,7 @@ impl Hub {
         // Register and take a shared snapshot under one lock. Live events
         // accumulate independently while the connection drains the snapshot.
         let provider_receipts = messages.provider_receipts;
+        let connection = messages.connection;
         state.subscribers.insert(id, messages);
         let mut replay = VecDeque::new();
         let mut gaps = Vec::new();
@@ -892,8 +931,13 @@ impl Hub {
             });
         }
         drop(state);
-        for (session_id, runtime_id) in gaps {
-            launcher_diagnostics::Event::scoped("replay.gap", session_id, runtime_id).emit();
+        // An epoch change can invalidate thousands of cursors at once.
+        let count = gaps.len();
+        for (session_id, runtime_id) in gaps.into_iter().take(16) {
+            let mut event = Diagnostic::scoped("replay.gap", session_id, runtime_id);
+            event.connection = connection;
+            event.count = Some(count);
+            event.warn();
         }
         (id, replay)
     }
@@ -1112,6 +1156,9 @@ pub fn serve(
         match listener.get_ref().accept() {
             Ok((stream, _)) => {
                 let Some(tcp) = active_connections.register(&stream)? else {
+                    let mut event = Diagnostic::new("connection.limit_reached");
+                    event.cap = Some(MAX_CONNECTIONS);
+                    event.warn();
                     continue;
                 };
                 let token = token.clone();
@@ -1122,18 +1169,22 @@ pub fn serve(
                 std::thread::Builder::new()
                     .name("launcher-daemon-connection".into())
                     .spawn(move || {
+                        let started = std::time::Instant::now();
+                        let mut failure = Diagnostic::new("connection.failed");
+                        failure.operation = Some("handshake");
                         if let Err(error) = handle_connection(
-                            stream,
-                            tcp,
+                            (stream, tcp),
                             &token,
                             dispatcher,
                             hub,
                             shutdown.clone(),
                             &options,
+                            &mut failure,
                         ) && !shutdown.load(Ordering::Acquire)
                         {
-                            launcher_diagnostics::failed("connection.failed", error.root_cause());
-                            eprintln!("launcher-daemon connection ended: {error:#}");
+                            failure.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+                            failure.classify_error_only(error.root_cause());
+                            failure.error();
                         }
                     })
                     .context("could not start launcher-daemon connection thread")?;
@@ -1151,20 +1202,20 @@ pub fn serve(
     hub.disconnect_all();
     drop(active_connections);
     if !dispatcher.finish_saves(SHUTDOWN_SAVE_GRACE) {
-        launcher_diagnostics::Event::new("daemon.save_drain_timeout").emit();
+        Diagnostic::new("daemon.save_drain_timeout").error();
     }
     backend.shutdown();
     Ok(())
 }
 
 fn handle_connection(
-    stream: TcpStream,
-    tcp: Arc<TcpStream>,
+    (stream, tcp): (TcpStream, Arc<TcpStream>),
     expected_token: &str,
     dispatcher: Arc<RequestDispatcher>,
     hub: Arc<Hub>,
     shutdown: Arc<AtomicBool>,
     options: &ServerOptions,
+    failure: &mut Diagnostic,
 ) -> anyhow::Result<()> {
     // Accepted sockets can inherit the listener's nonblocking flag on some
     // platforms. Only the time-limited handshake uses blocking I/O.
@@ -1245,6 +1296,7 @@ fn handle_connection(
     };
     let ClientMessage::Hello {
         protocol_version,
+        client_id,
         token,
         mut resume_from,
         resume_pages,
@@ -1260,7 +1312,7 @@ fn handle_connection(
         bail!("first daemon message was not a hello");
     };
     if protocol_version != PROTOCOL_VERSION {
-        launcher_diagnostics::Event::new("connection.protocol_mismatch").emit();
+        Diagnostic::new("connection.protocol_mismatch").warn();
         write_json(
             &mut socket,
             &ServerMessage::Rejected {
@@ -1281,7 +1333,7 @@ fn handle_connection(
         None => Err(()),
     };
     let Ok(remembered_session) = login else {
-        launcher_diagnostics::Event::new("connection.authentication_failed").emit();
+        Diagnostic::new("connection.authentication_failed").warn();
         write_json(
             &mut socket,
             &ServerMessage::Rejected {
@@ -1290,9 +1342,12 @@ fn handle_connection(
         )?;
         return Ok(());
     };
+    failure.connection = (!client_id.is_nil()).then_some(client_id);
+    failure.operation = Some("resume");
     let identity = options.identity.as_ref();
     let instance_id = identity.and_then(|info| info.instance_id);
     if expected_instance_id.is_some() && expected_instance_id != instance_id {
+        Diagnostic::new("connection.instance_mismatch").warn();
         write_json(
             &mut socket,
             &ServerMessage::Rejected {
@@ -1310,6 +1365,10 @@ fn handle_connection(
         match permit {
             Ok(permit) => Some(permit),
             Err(message) => {
+                let mut event = Diagnostic::new("connection.transfer_rejected");
+                event.connection = Some(client_id);
+                event.classify_only(message);
+                event.warn();
                 write_json(
                     &mut socket,
                     &ServerMessage::Rejected {
@@ -1386,6 +1445,7 @@ fn handle_connection(
         config.max_frame_size = Some(MAX_WIRE_MESSAGE_BYTES);
     });
     let (mut outgoing, outgoing_rx) = Outbox::bounded(MAX_QUEUED_MESSAGES_PER_SUBSCRIBER);
+    outgoing.connection = failure.connection;
     outgoing.resumable = supports_resync == Some(true);
     outgoing.chunks = supports_chunks == Some(true);
     outgoing.provider_receipts = supports_provider_receipts == Some(true);
@@ -1405,11 +1465,16 @@ fn handle_connection(
         Some(Subscription { id, hub: &hub })
     };
     // Attachment commands never own runtimes or publish catalog changes.
+    failure.operation = Some("active");
     let source_id = subscription.as_ref().map_or(u64::MAX, |s| s.id);
-    launcher_diagnostics::Event::new("connection.accepted").emit();
+    if transfer.is_none() {
+        let mut event = outgoing.diagnostic("connection.accepted");
+        event.count = Some(resume_from.len());
+        event.emit();
+    }
     while !shutdown.load(Ordering::Acquire) {
         if outgoing.messages.is_closed() {
-            launcher_diagnostics::Event::new("connection.subscriber_dropped").emit();
+            outgoing.diagnostic("connection.subscriber_dropped").warn();
             break;
         }
         let Some(event) = connection
@@ -1466,8 +1531,13 @@ fn handle_connection(
                 }
                 Ok(ClientMessage::Hello { .. } | ClientMessage::ResumePage { .. }) => {}
                 Err(error) => {
-                    launcher_diagnostics::Event::new("connection.invalid_message").emit();
-                    if let Some(request_id) = unsupported_request_id(&text) {
+                    let request_id = unsupported_request_id(&text);
+                    let mut event = outgoing.diagnostic("connection.invalid_message");
+                    event.classify_error_only(&error);
+                    event.request = request_id;
+                    event.output_bytes = Some(text.len() as u64);
+                    event.warn();
+                    if let Some(request_id) = request_id {
                         enqueue_response(
                             &outgoing,
                             request_id,
@@ -1479,8 +1549,6 @@ fn handle_connection(
                                 },
                             },
                         );
-                    } else {
-                        eprintln!("launcher-daemon ignored invalid message: {error}");
                     }
                 }
             },
@@ -1649,6 +1717,7 @@ fn process_request(
     source_subscriber_id: u64,
     backend: Arc<dyn Backend>,
     hub: Arc<Hub>,
+    wait: Duration,
 ) -> (HandledRequest, ResponseOutcome) {
     let request_id = request.request_id;
     let key = response_key(&request);
@@ -1690,13 +1759,16 @@ fn process_request(
             | Command::RemoveSession
     );
     let starts_runtime = matches!(&request.command, Command::Start { .. });
+    let diagnostic = outgoing.request_diagnostic(&request);
     let (mut outcome, executed) = if !notification
         && cacheable
         && let Some(cached) = hub.cached_response(key)
     {
+        let mut event = diagnostic("rpc.cached");
+        event.wait_ms = Some(wait.as_millis() as u64);
+        event.emit();
         (cached, false)
     } else {
-        let operation = request.command.operation_name();
         let provider = match &request.command {
             Command::ProbeProvider { provider, .. }
             | Command::UpdateProviderClient { provider, .. }
@@ -1715,23 +1787,7 @@ fn process_request(
             | Command::ListProviderSessions { provider, .. } => Some(provider.id()),
             _ => None,
         };
-        let turn = match &request.command {
-            Command::Prompt { turn_id, .. } => *turn_id,
-            _ => None,
-        };
-        let user_action = matches!(
-            request.command,
-            Command::Prompt { .. }
-                | Command::Cancel
-                | Command::Respond { .. }
-                | Command::RenameSession { .. }
-                | Command::UpsertProviderSkill { .. }
-                | Command::DeleteProviderSkill { .. }
-                | Command::UpsertProviderMcp { .. }
-                | Command::DeleteProviderMcp { .. }
-                | Command::SetProviderMcpEnabled { .. }
-                | Command::CloseSession
-        );
+        let user_action = request.command.trace_rpc_success();
         let started = std::time::Instant::now();
         let mut sink = hub.event_sink(session_id, runtime_id);
         sink.subscriber_id = Some(source_subscriber_id);
@@ -1764,19 +1820,13 @@ fn process_request(
         }
         let elapsed = started.elapsed();
         launcher_diagnostics::request_handled();
-        let update_failure = match &result {
-            Ok(ResponsePayload::ProviderUpdateFailed { failure, .. }) => {
-                use launcher_protocol::ProviderUpdateFailure::*;
-                Some(match failure {
-                    TimedOut => "timeout",
-                    Cancelled => "cancelled",
-                    Failed { .. } => "installer_failed",
-                })
-            }
-            _ => None,
-        };
-        let failed = result.is_err() || update_failure.is_some();
-        if failed || starts_runtime || user_action || elapsed >= Duration::from_millis(250) {
+        let failure = result
+            .as_ref()
+            .ok()
+            .and_then(ResponsePayload::diagnostic_failure);
+        let failed = result.is_err() || failure.is_some();
+        let slow = wait + elapsed >= Duration::from_millis(250);
+        if failed || user_action || slow {
             let name = if failed {
                 "rpc.failed"
             } else if starts_runtime {
@@ -1786,12 +1836,10 @@ fn process_request(
             } else {
                 "rpc.slow"
             };
-            let mut event = launcher_diagnostics::Event::scoped(name, session_id, runtime_id);
+            let mut event = diagnostic(name);
             event.provider = provider;
-            event.cause = update_failure;
-            event.turn = turn;
-            event.operation = Some(operation);
-            event.request = (!notification).then_some(request_id);
+            event.cause = failure;
+            event.wait_ms = Some(wait.as_millis() as u64);
             event.elapsed_ms = Some(elapsed.as_millis() as u64);
             if let Err(error) = &result {
                 event.describe_error(error.root_cause());
@@ -1803,7 +1851,13 @@ fn process_request(
                     .downcast_ref::<std::io::Error>()
                     .and_then(std::io::Error::raw_os_error);
             }
-            event.emit();
+            if failed {
+                event.error();
+            } else if wait >= Duration::from_millis(250) || elapsed >= Duration::from_secs(2) {
+                event.warn();
+            } else {
+                event.emit();
+            }
         }
         let outcome = match result {
             Ok(payload) => ResponseOutcome::Ok { payload },
@@ -1901,6 +1955,7 @@ fn handle_request(
         source_subscriber_id,
         backend,
         hub,
+        Duration::ZERO,
     );
     if !id.is_nil() {
         enqueue_response(&outgoing, id, outcome);
@@ -1942,6 +1997,10 @@ fn enqueue_response(outgoing: &Outbox, request_id: Uuid, outcome: ResponseOutcom
             if text.len() > MAX_QUEUED_BYTES_PER_SUBSCRIBER
                 || (!outgoing.chunks && text.len() > MAX_WIRE_MESSAGE_BYTES) =>
         {
+            let mut event = outgoing.diagnostic("rpc.response_too_large");
+            event.request = Some(request_id);
+            event.output_bytes = Some(text.len() as u64);
+            event.error();
             enqueue_response(outgoing, request_id, ResponseOutcome::Error { error:RpcError {
                 message:"response exceeds negotiated limit; recover with a compatible client or smaller selection".into()
             }});
@@ -1951,6 +2010,9 @@ fn enqueue_response(outgoing: &Outbox, request_id: Uuid, outcome: ResponseOutcom
             outgoing.enqueue_frame(text.into(), split.then_some(request_id));
         }
         Err(_) => {
+            let mut event = outgoing.diagnostic("rpc.response_encode_failed");
+            event.request = Some(request_id);
+            event.error();
             outgoing.messages.close();
         }
     }
@@ -2803,13 +2865,13 @@ mod tests {
             );
             let (tcp, _) = listener.accept().unwrap();
             handle_connection(
-                tcp.try_clone().unwrap(),
-                Arc::new(tcp),
+                (tcp.try_clone().unwrap(), Arc::new(tcp)),
                 "test-token",
                 dispatcher,
                 server_hub,
                 Arc::new(AtomicBool::new(false)),
                 &ServerOptions::default(),
+                &mut Diagnostic::new("connection.failed"),
             )
         });
         let (mut ws, _) = tungstenite::connect(format!("ws://{address}/v1")).unwrap();
@@ -2873,8 +2935,7 @@ mod tests {
             let server = std::thread::spawn(move || {
                 let (tcp, _) = listener.accept().unwrap();
                 handle_connection(
-                    tcp.try_clone().unwrap(),
-                    Arc::new(tcp),
+                    (tcp.try_clone().unwrap(), Arc::new(tcp)),
                     "test-token",
                     dispatcher,
                     hub,
@@ -2883,6 +2944,7 @@ mod tests {
                         allow_shutdown: true,
                         ..Default::default()
                     },
+                    &mut Diagnostic::new("connection.failed"),
                 )
             });
             let tcp = TcpStream::connect(address).unwrap();
@@ -3569,7 +3631,9 @@ mod tests {
             data: vec![b'x'; 64 * 1024],
         });
         let worker = backend.clone();
-        let writer = std::thread::spawn(move || process_request(write, outgoing, id, worker, hub));
+        let writer = std::thread::spawn(move || {
+            process_request(write, outgoing, id, worker, hub, Duration::ZERO)
+        });
         // The child proves the write is underway, then refuses further data
         // and ignores the normal hangup signal.
         read_until(b"busy");
@@ -4202,6 +4266,7 @@ mod tests {
                 1,
                 backend.clone(),
                 hub.clone(),
+                Duration::ZERO,
             );
             match outcome {
                 ResponseOutcome::Ok { payload } => Ok(payload),
@@ -4529,6 +4594,7 @@ mod tests {
                 1,
                 backend.clone(),
                 hub.clone(),
+                Duration::ZERO,
             );
             assert!(matches!(outcome, ResponseOutcome::Ok {
                 payload: ResponsePayload::SessionRuntime { runtime_id: Some(id), .. }

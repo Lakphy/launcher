@@ -42,8 +42,10 @@ fn emit_config_event(
     event.elapsed_ms = started.map(|t| t.elapsed().as_millis() as u64);
     if let Some(error) = error {
         event.describe_error(error.root_cause());
+        event.error();
+    } else {
+        event.emit();
     }
-    event.emit();
 }
 
 fn emit_path_rejected(provider: ProviderKind, operation: &'static str) {
@@ -51,7 +53,7 @@ fn emit_path_rejected(provider: ProviderKind, operation: &'static str) {
     event.provider = Some(provider.id());
     event.operation = Some(operation);
     event.describe("invalid data");
-    event.emit();
+    event.warn();
 }
 
 fn emit_cleanup_failed(provider: ProviderKind, operation: &'static str, error: &anyhow::Error) {
@@ -59,7 +61,7 @@ fn emit_cleanup_failed(provider: ProviderKind, operation: &'static str, error: &
     event.provider = Some(provider.id());
     event.operation = Some(operation);
     event.describe_error(error.root_cause());
-    event.emit();
+    event.warn();
 }
 
 // ── Skills CRUD ────────────────────────────────────────────────────────────

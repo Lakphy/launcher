@@ -2453,6 +2453,9 @@ impl Launcher {
                     }
                 }
                 Err(error) => {
+                    let mut event = launcher_diagnostics::Event::new("attachment.import_failed");
+                    event.classify_error_only(error.root_cause());
+                    event.error();
                     launcher.show_toast(error.to_string());
                     cx.notify();
                 }
@@ -2582,6 +2585,9 @@ impl Launcher {
                     }
                 }
                 Err(error) => {
+                    let mut event = launcher_diagnostics::Event::new("attachment.paste_failed");
+                    event.classify_only(&error);
+                    event.error();
                     launcher.show_toast(tr!("errors.store_pasted_image", error = error));
                     cx.notify();
                 }
@@ -2738,7 +2744,11 @@ impl Launcher {
         );
         event.provider = Some(self.active_composer_provider().id());
         event.operation = Some(operation);
-        event.emit();
+        if failed {
+            event.error();
+        } else {
+            event.emit();
+        }
     }
 
     pub(super) fn rename_session(&mut self, session_id: Uuid, title: &str) -> bool {
