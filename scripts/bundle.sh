@@ -97,6 +97,8 @@ helper_source="resources/computer-use/LauncherComputerUse.swift"
 helper_sdk_source="resources/computer-use/CuaDriver.swift"
 cua_sdk_directory=$(bun scripts/cua-host.ts)
 check_current
+# Refresh the cache entry before any concurrent packager can age it out.
+touch -ch "$cua_sdk_directory" || :
 cua_sdk_library="$cua_sdk_directory/libcua_driver_sdk.dylib"
 helper_fingerprint="$({
   shasum -a 256 \
@@ -157,6 +159,8 @@ if [ ! -d "$cached_helper_bundle" ]; then
   fi
   mkdir -p "$helper_cache_root"
   mv "$helper_cache_staging" "$helper_cache_entry"
+else
+  touch -ch "$helper_cache_entry" || :
 fi
 
 # Sparkle powers in-app updates. The framework is embedded in the bundle and
@@ -304,4 +308,7 @@ PYTHON
   bundle="$destination"
 fi
 
+# Only retire older snapshots after signing and publication have succeeded.
+bun scripts/bundle-cache.ts "$helper_cache_entry" "$cua_sdk_directory" || \
+  echo "Could not trim the helper bundle cache" >&2
 echo "$bundle"

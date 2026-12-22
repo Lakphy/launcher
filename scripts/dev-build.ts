@@ -47,7 +47,69 @@ export function targetForChange(path: string): Change {
   return "all";
 }
 
+const clock = {
+  now: () => performance.now(),
+  after(delay: number, task: () => Promise<void>) {
+    const timer = setTimeout(() => void task(), delay);
+    timer.unref();
+    return () => clearTimeout(timer);
+  },
+};
+
+// Never await maintenance from the build queue. A new save cancels the timer,
+// but an active pruner must finish its filesystem operations under its own locks.
+export class DevCacheCheck {
+  private cancelTimer?: () => void;
+  private pending?: { due: number };
+  private notBefore = 0;
+  private running = false;
+
+  constructor(
+    private readonly check: () => Promise<number>,
+    private readonly time = clock,
+  ) {}
+
+  cancel() {
+    this.cancelTimer?.();
+    this.cancelTimer = undefined;
+    this.pending = undefined;
+  }
+
+  schedule() {
+    this.cancel();
+    this.pending = { due: this.time.now() + 20_000 };
+    this.arm();
+  }
+
+  private arm() {
+    const request = this.pending;
+    if (!request || this.running) return;
+    const due = Math.max(request.due, this.notBefore);
+    this.cancelTimer = this.time.after(Math.max(0, due - this.time.now()), async () => {
+      this.cancelTimer = undefined;
+      this.running = true;
+      let code;
+      try {
+        code = await this.check();
+      } catch (error) {
+        console.warn("[launcher-dev] Could not check build cache.", error);
+      }
+      this.running = false;
+      if (code === 75) {
+        // Cargo was busy. Retry only if the build is still current.
+        this.notBefore = this.time.now() + 60_000;
+      } else {
+        if (code === 0) this.notBefore = this.time.now() + 10 * 60_000;
+        // A successful build during the scan needs its own check after cooldown.
+        if (this.pending === request) this.pending = undefined;
+      }
+      this.arm();
+    });
+  }
+}
+
 type BuildActions = {
+  cache?: DevCacheCheck;
   valid(target: BinaryTarget): boolean;
   compile(target: BinaryTarget): Promise<boolean>;
   bundle(): Promise<boolean>;
@@ -68,6 +130,7 @@ export class DevBuildQueue {
 
   // Mark stale immediately. Only starting the next batch is debounced.
   change(target: Change): void {
+    this.actions.cache?.cancel();
     this.revision++;
     this.requestedAt = performance.now();
     this.ready = false;
@@ -80,6 +143,7 @@ export class DevBuildQueue {
   }
 
   stop(): void {
+    this.actions.cache?.cancel();
     this.stopped = true;
     this.actions.invalidateBundle();
   }
@@ -128,6 +192,7 @@ export class DevBuildQueue {
     try {
       let ok = true;
       while (this.ready && !this.stopped) {
+        this.actions.cache?.cancel();
         this.ready = false;
         const id = this.revision;
         const start = performance.now();
@@ -142,6 +207,8 @@ export class DevBuildQueue {
         const skipped =
           this.stopped || (app ? this.appRequested : this.dirty.has("daemon"));
         const status = !ok ? "failed" : skipped ? "superseded" : "complete";
+        if (ok && !skipped && id === this.revision && !this.ready)
+          this.actions.cache?.schedule();
         console.log(
           `[launcher-dev] #${id} ${targets.join("+")} ${status} (queued ${queued}ms, build ${elapsed}ms)`,
         );

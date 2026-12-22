@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { DevBuildQueue, targetForChange, type BinaryTarget } from "./dev-build";
+import { DevBuildQueue, DevCacheCheck, targetForChange, type BinaryTarget } from "./dev-build";
 
-function harness() {
+function harness(cache?: DevCacheCheck) {
   const calls: string[] = [];
   const missing = new Set<BinaryTarget>();
   const during = new Map<string, () => void>();
@@ -15,6 +15,7 @@ function harness() {
     return name !== fail;
   };
   const queue = new DevBuildQueue({
+    cache,
     valid: (target) => !missing.has(target),
     async compile(target) {
       return step(target);
@@ -185,4 +186,107 @@ test("a failed first build resumes on the next batch", async () => {
   failAt();
   await drain("crates/launcher-core/src/server.rs");
   expect(calls).toEqual(["daemon", "desktop", "bundle", "launch"]);
+});
+
+function cacheHarness(check = async () => 0) {
+  let now = 0;
+  let runs = 0;
+  let timer: { due: number; task: () => Promise<void> } | undefined;
+  const cache = new DevCacheCheck(() => {
+    runs++;
+    return check();
+  }, {
+    now: () => now,
+    after(delay, task) {
+      expect(timer).toBeUndefined();
+      timer = { due: now + delay, task };
+      return () => { timer = undefined; };
+    },
+  });
+  return {
+    ...harness(cache),
+    runs: () => runs,
+    async advance(ms: number) {
+      now += ms;
+      if (!timer || timer.due > now) return;
+      const { task } = timer;
+      timer = undefined;
+      await task();
+    },
+  };
+}
+
+test("cache checks wait for idle and coalesce daemon and bundle saves during cooldown", async () => {
+  const { drain, runs, advance } = cacheHarness();
+  await drain();
+  await advance(19_999);
+  expect(runs()).toBe(0);
+  await advance(1);
+  expect(runs()).toBe(1);
+  await drain("apps/web/index.html");
+  await advance(300_000);
+  await drain("crates/launcher-core/src/server.rs");
+  await advance(299_999);
+  expect(runs()).toBe(1);
+  await advance(1);
+  expect(runs()).toBe(2);
+  await advance(600_000);
+  expect(runs()).toBe(2);
+  await drain("apps/web/index.html");
+  await advance(20_000);
+  expect(runs()).toBe(3);
+});
+
+test("changes immediately cancel checks, and stale or failed builds cannot reschedule", async () => {
+  const { drain, during, queue, failAt, runs, advance } = cacheHarness();
+  await drain();
+  queue.change("daemon");
+  await advance(60_000);
+  expect(runs()).toBe(0);
+  during.set("daemon", () => queue.change("bundle"));
+  await drain();
+  await advance(60_000);
+  expect(runs()).toBe(0);
+  failAt("bundle");
+  expect(await drain()).toBe(false);
+  await advance(60_000);
+  expect(runs()).toBe(0);
+  failAt();
+  await drain();
+  queue.stop();
+  await advance(60_000);
+  expect(runs()).toBe(0);
+});
+
+test("a busy Cargo lock retries after a minute, other errors wait for a new build", async () => {
+  const codes = [75, 1, 0];
+  const { drain, runs, advance } = cacheHarness(async () => codes.shift()!);
+  await drain();
+  await advance(20_000);
+  await advance(59_999);
+  expect(runs()).toBe(1);
+  await advance(1);
+  expect(runs()).toBe(2);
+  await advance(600_000);
+  expect(runs()).toBe(2);
+  expect(await drain("src/theme.rs")).toBe(true);
+  await advance(20_000);
+  expect(runs()).toBe(3);
+});
+
+test("an in-flight scan does not block a build or lose its follow-up check", async () => {
+  let finish!: (code: number) => void;
+  const scanning = new Promise<number>((resolve) => { finish = resolve; });
+  const { drain, runs, advance } = cacheHarness(() => scanning);
+  await drain();
+  const first = advance(20_000);
+  expect(await drain("src/theme.rs")).toBe(true);
+  await advance(60_000);
+  expect(runs()).toBe(1);
+  finish(0);
+  await first;
+  await advance(599_999);
+  expect(runs()).toBe(1);
+  await advance(1);
+  expect(runs()).toBe(2);
 });

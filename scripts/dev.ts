@@ -2,7 +2,7 @@
 
 import { $ } from "bun";
 import { bundleComputerUse } from "./cua-driver";
-import { DevBuildQueue, targetForChange, type BinaryTarget } from "./dev-build";
+import { DevBuildQueue, DevCacheCheck, targetForChange, type BinaryTarget } from "./dev-build";
 import {
   existsSync,
   rmSync,
@@ -345,10 +345,17 @@ function fingerprint(target: BinaryTarget): string | undefined {
   return stamps.join("/");
 }
 
-// On macOS LLDB reads core's line tables from its rlib. Avoid keeping a
-// separate set of .o files per edit without changing the binary's profile.
+// In these macOS builds LLDB can read library line tables from the rlibs.
+// Keep standalone objects for the packages that produce the actual binaries.
+function libraryProfile(...libraries: string[]) {
+  return libraries.flatMap((name) => [
+    "--config", `profile.dev.package.launcher-${name}.split-debuginfo="off"`,
+  ]);
+}
+const sharedLibraries = ["client", "protocol", "transport", "diagnostics"];
+const desktopProfile = libraryProfile(...sharedLibraries);
 const daemonProfile = isMacOS
-  ? ["--config", 'profile.dev.package.launcher-core.split-debuginfo="off"']
+  ? libraryProfile(...sharedLibraries, "core", "manager")
   : [];
 
 async function compile(target: BinaryTarget): Promise<boolean> {
@@ -356,7 +363,7 @@ async function compile(target: BinaryTarget): Promise<boolean> {
   const result = target === "daemon"
     ? await $`cargo build --package launcher-daemon --features dev-binary --bin launcher-debug-daemon ${daemonProfile}`.nothrow()
     : isMacOS
-      ? await $`cargo build --package launcher --bin launcher --bin launcher_js_repl`.nothrow()
+      ? await $`cargo build --package launcher --bin launcher --bin launcher_js_repl ${desktopProfile}`.nothrow()
       : await $`cargo build --package launcher --bin launcher --bin launcher_js_repl --package launcher-computer-use --bin launcher_computer_use`.nothrow();
   const stamp = result.exitCode === 0 && fingerprint(target);
   if (!stamp) {
@@ -374,6 +381,19 @@ function invalidateBundle(): void {
   rmSync(bundleGuard, { force: true });
   bundleGuard = undefined;
 }
+
+// Only the checkout's own macOS Debug directory is eligible for automatic cleanup.
+const cache =
+  isMacOS &&
+  targetDir === join(root, "target") &&
+  !process.env.CARGO_BUILD_TARGET_DIR &&
+  !process.env.CARGO_BUILD_BUILD_DIR &&
+  process.env.LAUNCHER_BUILD_CACHE_LIMIT_GIB !== "0"
+    ? new DevCacheCheck(async () => {
+        const result = await $`/usr/bin/python3 -I scripts/prune_debug_objects.py --budget --apply`.nothrow();
+        return result.exitCode;
+      })
+    : undefined;
 
 async function bundle(): Promise<boolean> {
   const start = performance.now();
@@ -417,6 +437,7 @@ async function bundle(): Promise<boolean> {
 }
 
 const queue = new DevBuildQueue({
+  cache,
   valid: (target) => built.has(target) && built.get(target) === fingerprint(target),
   compile,
   bundle,

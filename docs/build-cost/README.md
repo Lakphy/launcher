@@ -1,8 +1,23 @@
 # Launcher 编译资源调查与实施方案
 
-> [P1 实施结果与回归验证](p1.md)记录了消息行增量编译、冷构建依赖、调试对象增长和本次历史清理。开发构建配置以 P1 为准。
+> [P1 实施结果与回归验证](p1.md)记录了消息行增量编译、冷构建依赖、调试对象增长和历史清理。后续的容量上限和快照保留规则见[开发指南](../../CONTRIBUTING.md#development-cache-retention)。
 
 > [P0 实施结果与回归验证](p0.md)记录了后续实测。全局关闭 ThinLTO 导致运行热点退化，最终保持开发配置，改为隔离调色板构造并优化构建队列。以下为改动前的调查记录。
+
+## 后续验证：共享库的调试对象
+
+macOS 的 [dev watcher](../../scripts/dev.ts) 将 P1 的 `split-debuginfo="off"` 扩展到桌面和 daemon 都使用的 client、protocol、transport、diagnostics，以及 daemon 使用的 manager。保留应用和 daemon 可执行文件的原有调试配置。首次切换会生成新指纹并重编受影响的依赖，旧产物可能暂时并存。
+
+在隔离副本用 Rust 1.97.0 执行 `cargo build --locked --offline --lib -p launcher-client`，先测默认配置，再加上述四个共享库的 watcher 参数。两组各自预热后，交替切换 `client.rs` 中 `could not start launcher-daemon client thread` 的首字母大小写各 10 次，舍弃前两次。用 [measure.py](measure.py) 的 snapshot 按 inode 去重，比较第 2 次和第 10 次完成后的分配块。
+
+| 8 次修改 | debug 目录净增长 | 新增独立对象 | 单次编译耗时中位数 |
+| --- | ---: | ---: | ---: |
+| 原配置 | 40.59 MiB | 136 | 2.83 s |
+| 共享库使用归档内行表 | 0 MiB | 0 | 2.56 s |
+
+两组顺序执行，耗时受机器负载影响。该结果只描述这组热编译，无法推算整个工作区的空间上限或冷编译成本。另用新配置构建了桌面、REPL 和 daemon，在副本中模拟了三天前的缓存并回收 17 个增量目录。回收前后，桌面和 daemon 共六处 LLDB 断点解析结果一致。
+
+## 原始调查
 
 适用范围为提交 `93f86e7` 的 macOS 开发构建。机器为 Apple M5 Pro，18 核、64 GiB，macOS 27.3，Rust / Cargo 1.96.0。以下数据来自同一台机器的开发日志、构建目录和隔离实验。Linux、Windows、从零编译与发布版需要各自测量。
 

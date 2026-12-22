@@ -4,6 +4,7 @@ import { cp, mkdir, mkdtemp, readFile, rename, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { packageManager, patchedDependencies } from "../package.json";
+import { copyCachedWebBundle, pruneBundleCache } from "./bundle-cache";
 
 const root = resolve(import.meta.dir, "..");
 const output = process.argv[2];
@@ -23,7 +24,8 @@ for (const pattern of inputs) {
   for (const file of files) hash.update(file).update("\0").update(await readFile(join(root, file)));
 }
 const built = join(cache, hash.digest("hex"));
-if (!existsSync(join(built, "index.html"))) {
+await mkdir(dirname(destination), { recursive: true });
+if (!await copyCachedWebBundle(built, destination)) {
   // Older Bun versions can't read this lockfile and can hoist Web's React into
   // the mobile workspace. Allow a project-local toolchain for long-lived dev watchers.
   let bun = process.execPath;
@@ -43,10 +45,15 @@ if (!existsSync(join(built, "index.html"))) {
     const expected = await readFile(join(root, "apps/web/src/lib/ghostty-vt.wasm"));
     if (engines.length !== 1 || !(await readFile(join(staging, engines[0]!))).equals(expected))
       throw new Error("The Web bundle must contain only Launcher's patched Ghostty WASM");
-    if (!existsSync(join(built, "index.html"))) await rename(staging, built);
+    await cp(staging, destination, { recursive: true });
+    try {
+      await rename(staging, built);
+    } catch (error) {
+      // Another packager may have published the same bundle first.
+      if (!existsSync(join(built, "index.html"))) throw error;
+    }
   } finally {
     await rm(staging, { recursive: true, force: true });
   }
 }
-await mkdir(dirname(destination), { recursive: true });
-await cp(built, destination, { recursive: true });
+await pruneBundleCache(built);

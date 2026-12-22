@@ -57,6 +57,36 @@ and relaunch the app normally. Keep that watcher running while you work. Do
 not start a second watcher or manually relaunch the debug app. Press `Ctrl-C`,
 or quit the app, to stop it.
 
+### Development cache retention
+
+Web packaging keeps the current snapshot and the most recently used alternative.
+macOS does the same for each helper profile and the native Cua SDK. Recently used
+snapshots get two minutes of grace for concurrent builds. The next successful
+packaging pass can reclaim them. Signing identities, SDK sources, the Cua build
+directory, installation backups and app data are outside these limits.
+
+The macOS watcher has a **20 GiB soft limit** for local development builds.
+It counts `target/debug`, Web snapshots, debug helpers, Cua SDK snapshots and
+the Cua build directory. Shared hard links count once. The watcher skips custom
+Cargo directories. Release bundles, backups, toolchains and app data are outside
+the budget.
+
+After a successful build, including a daemon-only update, the watcher waits
+for 20 seconds of idle time. Checks run in the background at most once every
+10 minutes after a successful check. A busy Cargo lock delays the check by a
+minute. Above the limit, cleanup aims for 80% of the limit (16 GiB by default).
+It takes the oldest completed Launcher incremental caches first, keeping the
+four newest per crate name and everything from the last 24 hours. If needed it
+also removes old, superseded library objects with no references in this debug
+directory. The watcher reports any excess it cannot safely reclaim.
+
+Preview with `python3 -B scripts/prune_debug_objects.py --budget`. Add
+`--apply` to run the same policy immediately. Set
+`LAUNCHER_BUILD_CACHE_LIMIT_GIB` to a positive whole number before starting
+the watcher to change the limit. Set it to `0` to disable budget cleanup,
+for example if you keep old binaries outside the debug directory for debugging.
+Snapshot retention during packaging remains independent of this setting.
+
 The embedded browser and experimental computer-use integration are currently
 macOS-only. On Linux and Windows the browser reports that it is unavailable,
 while the computer-use UI and runtime stay disabled.
