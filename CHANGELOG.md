@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.5.2]
+
+- Trace slow or missing replies from the desktop to the provider and back using local diagnostics. Logs distinguish queue delays, provider response times and storage failures without recording conversation text by default.
+- Diagnose connection drops, failed quota checks and interrupted updates with clearer error categories and retry information.
+- Fix a problem on web and mobile where a malformed response from the daemon could leave a request waiting indefinitely.
+
 ## [0.5.1]
 
 - Clear already delivered follow-ups from the queue when reopening older conversations or reconnecting, so Launcher won't send them again.
