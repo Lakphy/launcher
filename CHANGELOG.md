@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.5.1]
+
+- Clear already delivered follow-ups from the queue when reopening older conversations or reconnecting, so Launcher won't send them again.
+- Keep earlier replies visible when you send a follow-up while the agent is working. Each reply now has its own collapsible activity and timing on desktop, web and mobile.
+- Keep Codex replies in one message when a blank reasoning update arrives mid-sentence.
+
 ## [0.5.0]
 
 - Keep follow-up messages in sync across desktop, web and mobile. If the agent cannot confirm delivery, Launcher keeps the message for review so it won't run twice automatically.
