@@ -590,9 +590,9 @@ impl Authority {
         }
     }
 
-    fn may_retire(&self, id: Uuid) -> bool {
+    fn may_retire(&self, id: Uuid, now: Instant) -> bool {
         if !self.seeds.lock().get(&id).is_some_and(|seed| {
-            seed.last_active.elapsed() >= Duration::from_secs(30 * 60)
+            now.saturating_duration_since(seed.last_active) >= Duration::from_secs(30 * 60)
                 && seed.pending_steers.is_empty()
                 && seed.legacy_steers.is_empty()
                 && seed.observers.len() < 2
@@ -1464,7 +1464,7 @@ impl Authority {
                         if let Some(seed)=tasks.seeds.lock().get_mut(&id){
                             sink.update_observers(&mut seed.observers,false);
                         }
-                        if receiver.is_empty() && tasks.may_retire(id) {
+                        if receiver.is_empty() && tasks.may_retire(id, Instant::now()) {
                             tasks.retire_runtime(id,rid);
                             let _=sink.send(WireDriverEvent::new("processExited",Value::Null));
                             return;

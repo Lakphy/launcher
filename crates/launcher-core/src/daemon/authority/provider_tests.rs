@@ -293,25 +293,27 @@ fn only_resumable_idle_workers_without_pending_work_may_retire() -> anyhow::Resu
     let r = Runtime::new(ProviderKind::Codex)?;
     let tasks = &r.backend.tasks;
     r.submit(RuntimeMode::FullAccess, None)?;
-    tasks.seeds.lock().get_mut(&r.id).unwrap().last_active =
-        Instant::now() - Duration::from_secs(1801);
-    assert!(!tasks.may_retire(r.id));
+    // A recently booted runner may have less than 30 minutes of clock history.
+    let last_active = tasks.seeds.lock()[&r.id].last_active;
+    let deadline = last_active + Duration::from_secs(30 * 60);
+    assert!(!tasks.may_retire(r.id, deadline));
     r.emit(DriverEvent::TurnFinished {
         success: true,
         summary: None,
     })?;
-    assert!(!tasks.may_retire(r.id));
+    assert!(!tasks.may_retire(r.id, deadline));
     r.emit(DriverEvent::Connected {
         provider_cursor: Some(ProviderResumeCursor::from_session_id(
             ProviderKind::Codex,
             "thread".into(),
         )),
     })?;
-    assert!(tasks.may_retire(r.id));
+    assert!(!tasks.may_retire(r.id, deadline - Duration::from_millis(1)));
+    assert!(tasks.may_retire(r.id, deadline));
     tasks.task_state.lock().sessions[0]
         .queued_messages
         .push(QueuedMessage::new("later"));
-    assert!(!tasks.may_retire(r.id));
+    assert!(!tasks.may_retire(r.id, deadline));
     Ok(())
 }
 

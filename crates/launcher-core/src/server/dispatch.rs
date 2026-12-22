@@ -317,7 +317,7 @@ struct Job {
 }
 
 impl Job {
-    fn run(self) -> ResponseOutcome {
+    fn run(self, now: Instant) -> ResponseOutcome {
         if let Command::Workspace {
             operation: WorkspaceOperation::AwaitMutation { request_id },
         } = &self.request.command
@@ -336,7 +336,7 @@ impl Job {
         let outgoing = self.outgoing.clone();
         let invalidates = discovery::invalidates(&self.request.command);
         if matches!(&self.request.command, Command::Workspace { .. })
-            && (self.queued.elapsed() >= WORKSPACE_QUEUE_LIMIT
+            && (now.saturating_duration_since(self.queued) >= WORKSPACE_QUEUE_LIMIT
                 || (invalidates && outgoing.messages.is_closed()))
         {
             // A replay after a disconnection can still retrieve an earlier
@@ -532,7 +532,7 @@ impl Queue {
             let id = job.request.request_id;
             let outgoing = job.outgoing.clone();
             let scan = job.scan.clone();
-            let result = job.run();
+            let result = job.run(Instant::now());
             let followers = scan
                 .and_then(|key| self.state.lock().scans.remove(&key))
                 .unwrap_or_default();
@@ -700,7 +700,9 @@ mod tests {
     fn expired_or_disconnected_queued_checkout_never_reaches_the_backend() {
         let backend = Arc::new(Recorder::default());
         let (outgoing, _replies) = Outbox::bounded(4);
-        let job = |queued| Job {
+        let queued = Instant::now();
+        let deadline = queued + WORKSPACE_QUEUE_LIMIT;
+        let job = || Job {
             _save_permit: None,
             queued,
             scan: None,
@@ -724,19 +726,13 @@ mod tests {
             backend: backend.clone(),
             hub: Arc::default(),
         };
+        assert!(matches!(job().run(deadline), ResponseOutcome::Error { .. }));
         assert!(matches!(
-            job(Instant::now() - WORKSPACE_QUEUE_LIMIT).run(),
-            ResponseOutcome::Error { .. }
-        ));
-        assert!(matches!(
-            job(Instant::now()).run(),
+            job().run(deadline - Duration::from_millis(1)),
             ResponseOutcome::Ok { .. }
         ));
         outgoing.messages.close();
-        assert!(matches!(
-            job(Instant::now()).run(),
-            ResponseOutcome::Error { .. }
-        ));
+        assert!(matches!(job().run(queued), ResponseOutcome::Error { .. }));
         assert_eq!(backend.0.load(Ordering::Relaxed), 1);
     }
 
