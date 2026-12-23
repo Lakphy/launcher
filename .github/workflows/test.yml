@@ -2,7 +2,9 @@ name: Tests
 
 on:
   push:
+    branches: ["**"]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -34,6 +36,13 @@ jobs:
 
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
+
+      - name: Check cross-platform test hygiene and script tests
+        if: runner.os == 'Linux'
+        run: |
+          bun scripts/check-test-hygiene.ts
+          bun test scripts/
+          python3 -B -m unittest discover -s scripts -p "test_*.py"
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'

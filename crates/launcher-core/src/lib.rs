@@ -83,3 +83,5 @@ pub use workspace::{WorkspaceOperation, WorkspaceResult};
 
 mod quota_coordinator;
 mod quota_history;
+#[cfg(test)]
+mod test_git;

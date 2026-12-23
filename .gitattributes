@@ -1,1 +1,13 @@
+# Keep text files on LF across macOS, Linux, and Windows checkouts so patches,
+# shell fixtures, and `include_str!` tests never see CRLF on Windows runners.
+* text=auto eol=lf
 *.patch text eol=lf
+*.sh text eol=lf
+
+*.png binary
+*.ico binary
+*.icns binary
+*.ttf binary
+*.woff2 binary
+*.wasm binary
+*.gz binary

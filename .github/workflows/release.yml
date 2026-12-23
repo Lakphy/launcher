@@ -68,6 +68,12 @@ jobs:
             echo "published=false" >> "$GITHUB_OUTPUT"
           fi
 
+  tests:
+    name: Tests
+    needs: version
+    if: needs.version.outputs.published != 'true'
+    uses: ./.github/workflows/test.yml
+
   linux-x86_64:
     name: Linux x86_64
     needs: version
@@ -498,6 +504,7 @@ jobs:
     needs:
       [
         version,
+        tests,
         linux-x86_64,
         linux-arm64,
         windows-x86_64,

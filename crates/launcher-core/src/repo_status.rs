@@ -404,14 +404,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("launcher-status-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("nested")).unwrap();
         let run = |args: &[&str]| {
-            let output = command_env::output(git(&root).args(args)).unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            let _ = crate::test_git::run(&root, args);
         };
-        run(&["init", "-b", "main"]);
+        crate::test_git::init_repo(&root, "main");
         let file = root.join("tracked");
         fs::write(&file, "first").unwrap();
         run(&["add", "-f", "tracked"]);
@@ -455,24 +450,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("launcher-status-lines-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let run = |args: &[&str]| {
-            let output = command_env::output(
-                git(&root)
-                    .args([
-                        "-c",
-                        "user.name=Launcher",
-                        "-c",
-                        "user.email=test@example.invalid",
-                    ])
-                    .args(args),
-            )
-            .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            let _ = crate::test_git::run(&root, args);
         };
-        run(&["init", "-b", "main"]);
+        crate::test_git::init_repo(&root, "main");
         fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
         run(&["add", "a.txt"]);
         run(&["commit", "-m", "initial"]);

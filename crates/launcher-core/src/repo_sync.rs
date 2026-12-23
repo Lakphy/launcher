@@ -281,27 +281,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn git(cwd: &Path, args: &[&str]) -> String {
-        let out = command_env::output(
-            command_env::plain_command("git")
-                .current_dir(cwd)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", cwd.join("no-global-config"))
-                .env("GIT_ALLOW_PROTOCOL", "file")
-                .args([
-                    "-c",
-                    "user.name=Launcher",
-                    "-c",
-                    "user.email=test@example.invalid",
-                ])
-                .args(args),
-        )
-        .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        crate::test_git::run(cwd, args).trim().to_owned()
     }
 
     struct Fixture {
@@ -316,14 +296,15 @@ mod tests {
             let remote = root.join("source");
             let checkout = root.join("nested");
             fs::create_dir_all(&remote).unwrap();
-            git(&root, &["init", "-b", "parent"]);
-            git(&remote, &["init", "-b", "main"]);
+            crate::test_git::init_repo(&root, "parent");
+            crate::test_git::init_repo(&remote, "main");
             git(&remote, &["commit", "--allow-empty", "-m", "initial"]);
             // A nested working tree using a gitfile, not a .git directory.
             git(
                 &root,
                 &["clone", "--separate-git-dir=metadata", "source", "nested"],
             );
+            crate::test_git::configure_repo(&checkout);
             fs::write(remote.join("update.txt"), "updated").unwrap();
             git(&remote, &["add", "update.txt"]);
             git(&remote, &["commit", "-m", "update"]);

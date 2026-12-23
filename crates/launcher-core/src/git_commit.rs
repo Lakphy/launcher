@@ -962,33 +962,19 @@ mod tests {
     use crate::workspace::{WorkspaceOperation, WorkspaceResult, execute};
 
     fn git_stdout(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
-        let output = crate::repo_sync::plain_git()
-            .current_dir(cwd)
-            .args(args)
-            .output()?;
+        let output = crate::test_git::git_command(cwd).args(args).output()?;
         ensure!(output.status.success(), "Git command failed");
         Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
     }
 
     fn run_git(cwd: &Path, args: &[&str]) {
-        let output = crate::command_env::plain_command("git")
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let _ = crate::test_git::run(cwd, args);
     }
 
     fn repository() -> PathBuf {
         let root = std::env::temp_dir().join(format!("launcher-commit-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
-        run_git(&root, &["init", "-b", "main"]);
-        run_git(&root, &["config", "user.name", "Launcher Tests"]);
-        run_git(&root, &["config", "user.email", "launcher@example.com"]);
+        crate::test_git::init_repo(&root, "main");
         fs::write(root.join("README.md"), "one\n").unwrap();
         run_git(&root, &["add", "."]);
         run_git(&root, &["commit", "-m", "initial"]);
@@ -1031,7 +1017,7 @@ mod tests {
         let cwd = root.join("outer").join("sub [project]");
         let nested = cwd.join("child [1]");
         fs::create_dir_all(&nested).unwrap();
-        run_git(&nested, &["init", "-b", "main"]);
+        crate::test_git::init_repo(&nested, "main");
         fs::write(nested.join("secret"), "other checkout\n").unwrap();
         fs::write(cwd.join("changed.txt"), "in scope\n").unwrap();
         fs::write(root.join("README.md"), "outside scope\n").unwrap();
@@ -1128,7 +1114,7 @@ mod tests {
     #[test]
     fn push_confirmation_is_bound_to_remote_url_branch_and_head() {
         let root = repository();
-        run_git(&root, &["init", "--bare", "other.git"]);
+        crate::test_git::init_bare_repo(&root, "other.git", None);
         run_git(&root, &["remote", "add", "origin", "./unavailable.git"]);
         let before = inspect_review(&root).unwrap();
         assert_eq!(before.push_destination.as_deref(), Some("origin/main"));
@@ -1184,9 +1170,7 @@ mod tests {
         assert!(commit_and_push(&child, "must not reach parent", None, false, None).is_err());
         assert!(push_checkout(&child, None).is_err());
 
-        run_git(&child, &["init", "-b", "main"]);
-        run_git(&child, &["config", "user.name", "Launcher Tests"]);
-        run_git(&child, &["config", "user.email", "launcher@example.com"]);
+        crate::test_git::init_repo(&child, "main");
         run_git(&child, &["remote", "add", "origin", "../missing.git"]);
         run_git(&child, &["config", "branch.main.pushRemote", "origin"]);
         fs::write(child.join("README.md"), "staged\n").unwrap();
@@ -1236,7 +1220,7 @@ mod tests {
     fn review_push_publishes_only_the_selected_branch_to_the_configured_remote() {
         let checkout = repository();
         let remote = checkout.join("publish.git");
-        run_git(&checkout, &["init", "--bare", "-b", "main", "publish.git"]);
+        crate::test_git::init_bare_repo(&checkout, "publish.git", Some("main"));
         run_git(&checkout, &["remote", "add", "origin", "./unused.git"]);
         run_git(&checkout, &["remote", "add", "publish", "./publish.git"]);
         run_git(&checkout, &["config", "branch.main.pushRemote", "publish"]);

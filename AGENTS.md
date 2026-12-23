@@ -107,3 +107,29 @@ upstream branch name and stays as written.
 - Validate visible changes in the freshly rebuilt, signed app managed by the
   dev watcher against the exact provider interaction; a successful Rust build
   alone is insufficient.
+
+## Testing & cross-platform
+
+- Launcher develops primarily on macOS, but CI runs unit tests on macOS, Linux,
+  and Windows (`windows-latest`). Design every new test to pass on all three OSes:
+  - **Git tests (`launcher-core`)**: Always initialize test repositories through
+    `crate::test_git::init_repo` / `init_bare_repo` (and `configure_repo` after
+    `git clone`) instead of hand-rolling `git init`. Windows runners default to
+    `core.autocrlf=true` in system Git config, and local `.git/config` must
+    override `core.autocrlf=false` and `commit.gpgsign=false` so production Git
+    commands under test stay deterministic.
+  - **Monotonic clocks (`Instant`)**: Never subtract a `Duration` from
+    `Instant::now()` (e.g. `Instant::now() - Duration::from_secs(600)`). Fresh
+    Windows CI VMs can have short boot uptimes and panic with `Instant` underflow.
+    Pass an explicit observation `Instant` and advance forward from a recorded
+    start time instead.
+  - **Windows file locking**: Close/drop writers, SQLite handles, and exclusive
+    locks (and join background threads) before reading or removing files/temp
+    directories in tests.
+  - **Line endings & fixtures**: Keep `.gitattributes` enforcing LF for text,
+    `.patch`, and `.sh` files, and never assume Unix-only paths or symlinks
+    outside `#[cfg(unix)]`.
+- Before pushing or cutting a release tag, run `bun run check:hygiene` and the
+  relevant unit test suites (`cargo test --locked`, `bun run test:scripts`, and
+  workspace web/client/mobile tests when touched). Do not tag a release until
+  CI `Tests` is green across macOS, Linux, and Windows.

@@ -1131,37 +1131,17 @@ mod tests {
     use uuid::Uuid;
 
     fn git_ok(cwd: &Path, args: &[&str]) {
-        let output = repo_sync::plain_git()
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let _ = crate::test_git::run(cwd, args);
     }
 
     fn repository() -> PathBuf {
         let root = std::env::temp_dir().join(format!("launcher-workspace-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
-        git_ok(&root, &["init", "-b", "main"]);
+        crate::test_git::init_repo(&root, "main");
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/lib.rs"), "fn baseline() {}\n").unwrap();
         git_ok(&root, &["add", "."]);
-        git_ok(
-            &root,
-            &[
-                "-c",
-                "user.name=Launcher Tests",
-                "-c",
-                "user.email=launcher@example.com",
-                "commit",
-                "-m",
-                "baseline",
-            ],
-        );
+        git_ok(&root, &["commit", "-m", "baseline"]);
         root
     }
 
@@ -1202,7 +1182,7 @@ mod tests {
 
         let child = root.join("packages/service");
         fs::create_dir_all(&child).unwrap();
-        git_ok(&child, &["init", "-b", "feature"]);
+        crate::test_git::init_repo(&child, "feature");
         fs::write(child.join("one"), "staged").unwrap();
         git_ok(&child, &["add", "-f", "one"]);
         fs::write(child.join("one"), "changed again").unwrap();
@@ -1648,7 +1628,7 @@ mod tests {
         let root = repository();
         let child = root.join("child");
         fs::create_dir_all(&child).unwrap();
-        git_ok(&child, &["init", "-b", "main"]);
+        crate::test_git::init_repo(&child, "main");
         fs::write(child.join(name), "first\n").unwrap();
         fs::write(child.join(other), "other\n").unwrap();
         let parent_index = fs::read(root.join(".git/index")).unwrap();
@@ -1702,7 +1682,7 @@ mod tests {
         let root = repository();
         let child = root.join("child");
         fs::create_dir_all(&child).unwrap();
-        git_ok(&child, &["init", "-b", "main"]);
+        crate::test_git::init_repo(&child, "main");
         fs::write(child.join("file"), "child\n").unwrap();
         fs::write(root.join("src/lib.rs"), "edited\n").unwrap();
         let parent_index = fs::read(root.join(".git/index")).unwrap();
@@ -1773,7 +1753,7 @@ mod tests {
         let root = repository();
         let child = root.join("a [child]");
         fs::create_dir_all(child.join("src")).unwrap();
-        git_ok(&child, &["init", "-b", "main"]);
+        crate::test_git::init_repo(&child, "main");
         fs::write(root.join("parent.txt"), "parent only\n").unwrap();
         fs::write(child.join("src/staged.txt"), "index version\n").unwrap();
         git_ok(&child, &["add", "src/staged.txt"]);
@@ -1824,9 +1804,7 @@ mod tests {
         let root = repository();
         let child = root.join("child");
         fs::create_dir_all(&child).unwrap();
-        git_ok(&child, &["init", "-b", "main"]);
-        git_ok(&child, &["config", "user.name", "Tests"]);
-        git_ok(&child, &["config", "user.email", "launcher@example.com"]);
+        crate::test_git::init_repo(&child, "main");
         git_ok(&child, &["commit", "--allow-empty", "-m", "first"]);
         assert!(
             collect(&root, ReviewDiffSource::Uncommitted)
@@ -1844,7 +1822,7 @@ mod tests {
     fn review_of_a_new_checkout_preserves_links_and_skips_custom_helpers() {
         let root = std::env::temp_dir().join(format!("launcher-review-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
-        git_ok(&root, &["init", "-b", "main"]);
+        crate::test_git::init_repo(&root, "main");
         fs::write(root.join("file"), "plain text\n").unwrap();
         fs::write(
             root.join(".git/info/attributes"),
@@ -1997,7 +1975,7 @@ mod tests {
 
         let child = root.join("nested-repo");
         fs::create_dir_all(&child).unwrap();
-        git_ok(&child, &["init", "-b", "main"]);
+        crate::test_git::init_repo(&child, "main");
         fs::write(child.join("child.txt"), "keep child\n").unwrap();
         fs::write(root.join("ignored.txt"), "keep ignored\n").unwrap();
 
@@ -2050,7 +2028,7 @@ mod tests {
     fn discard_repository_changes_works_on_unborn_repositories() {
         let root = std::env::temp_dir().join(format!("launcher-unborn-discard-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
-        git_ok(&root, &["init", "-b", "main"]);
+        crate::test_git::init_repo(&root, "main");
         fs::write(root.join("staged.txt"), "staged\n").unwrap();
         git_ok(&root, &["add", "staged.txt"]);
         fs::write(root.join("untracked.txt"), "untracked\n").unwrap();

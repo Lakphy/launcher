@@ -222,16 +222,7 @@ mod tests {
     use super::*;
 
     fn run_git(cwd: &Path, args: &[&str]) {
-        let output = crate::command_env::plain_command("git")
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let _ = crate::test_git::run(cwd, args);
     }
 
     #[test]
@@ -240,8 +231,7 @@ mod tests {
         let repository = root.join("repository");
         let project = repository.join("packages/app");
         fs::create_dir_all(&project).unwrap();
-        run_git(&repository, &["init", "-b", "main"]);
-        run_git(&repository, &["config", "core.autocrlf", "false"]);
+        crate::test_git::init_repo(&repository, "main");
         fs::write(project.join("README.md"), "main\n").unwrap();
         run_git(&repository, &["add", "."]);
         run_git(

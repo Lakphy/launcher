@@ -347,47 +347,21 @@ fn optional_stdout(cwd: &Path, deadline: Instant, args: &[&str]) -> anyhow::Resu
 }
 
 #[cfg(test)]
-fn command_error(output: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    if stderr.is_empty() {
-        format!("git exited with {}", output.status)
-    } else {
-        stderr
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use uuid::Uuid;
 
     fn run_git(cwd: &Path, args: &[&str]) {
-        let output = crate::repo_sync::plain_git()
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", command_error(&output));
+        let _ = crate::test_git::run(cwd, args);
     }
 
     fn repository() -> PathBuf {
         let root = std::env::temp_dir().join(format!("launcher-branch-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
-        run_git(&root, &["init", "-b", "main"]);
+        crate::test_git::init_repo(&root, "main");
         fs::write(root.join("README.md"), "main\n").unwrap();
         run_git(&root, &["add", "."]);
-        run_git(
-            &root,
-            &[
-                "-c",
-                "user.name=Launcher Tests",
-                "-c",
-                "user.email=launcher@example.com",
-                "commit",
-                "-m",
-                "initial",
-            ],
-        );
+        run_git(&root, &["commit", "-m", "initial"]);
         run_git(&root, &["branch", "feature"]);
         root
     }
@@ -398,7 +372,7 @@ mod tests {
         let child = root.join("src");
         fs::create_dir_all(&child).unwrap();
         assert!(inspect(&child).unwrap().is_none());
-        run_git(&root, &["init", "-b", "main"]);
+        crate::test_git::init_repo(&root, "main");
         assert!(inspect(&child).unwrap().is_some());
         fs::write(root.join(".git/config"), "[bad config").unwrap();
         assert!(inspect(&child).is_err());
