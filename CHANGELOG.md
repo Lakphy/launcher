@@ -16,6 +16,10 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.5.5]
+
+- Fix Windows Git discard tests and add cross-platform test hygiene checks, LF checkout rules, and release test gating across macOS, Linux, and Windows.
+
 ## [0.5.4]
 
 - Discard changes for a single file or an entire repository directly from the Git cards and Review panel on desktop and web, with confirmation prompts and unsaved-edit protection.
