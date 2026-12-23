@@ -16,6 +16,15 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.6.0]
+
+- Browse projects, folders and files on the connected daemon from desktop, web and mobile. Open file links from messages and terminals in Launcher's built-in editor.
+- Paste files and images as inline path tags. Agents receive paths they can read on the host. Launcher reuses verified local files and folders, and transfers temporary or device-only items to the daemon.
+- Recover drafts on another device, save a copy when edits conflict, and upload or download files through the device picker.
+- Reconnect to running tasks and shared terminals on supported hosts. Pending approvals and queued messages stay with the daemon.
+- Review Git changes on mobile and manage provider settings, skills and MCP servers. Launcher checks for conflicting edits before applying changes.
+- Open development previews on demand through a configured preview domain. In development builds, authorized clients can use Computer Use on the daemon's desktop.
+
 ## [0.5.5]
 
 - Fix Windows Git discard tests and add cross-platform test hygiene checks, LF checkout rules, and release test gating across macOS, Linux, and Windows.
