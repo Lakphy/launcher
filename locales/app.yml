@@ -667,7 +667,29 @@ repositories.no_comparison:
 repositories.comparison:
   en: "Compared with %{upstream} at last fetch · %{ahead} ahead, %{behind} behind"
 repositories.changes:
-  en: "%{total} changed files · %{unstaged} unstaged (including untracked) · %{staged} staged"
+  en: "+%{uncommitted_add} -%{uncommitted_del} uncommitted · +%{unstaged_add} -%{unstaged_del} unstaged · +%{staged_add} -%{staged_del} staged"
+repositories.discard_all:
+  en: "Discard all changes"
+repositories.discard_all_tip:
+  en: "Discard all uncommitted changes in %{repo}"
+repositories.discard_all_confirm:
+  en: "Discard all changes in %{repo}?"
+repositories.discard_all_detail:
+  en: "This reverts all staged and unstaged edits and permanently deletes untracked files. This cannot be undone."
+repositories.discard_unstaged_all_tip:
+  en: "Discard all unstaged changes in %{repo}"
+repositories.discard_unstaged_all_confirm:
+  en: "Discard all unstaged changes in %{repo}?"
+repositories.discard_unstaged_all_detail:
+  en: "This reverts all unstaged edits to the index and permanently deletes untracked files. Staged changes are kept. This cannot be undone."
+repositories.discarded_all:
+  en: "Discarded all changes in %{repo}"
+repositories.discarded_unstaged_all:
+  en: "Discarded unstaged changes in %{repo}"
+repositories.discard_failed:
+  en: "Couldn’t discard changes in %{repo}. Refresh and try again."
+repositories.save_before_discard:
+  en: "Save or close unsaved edits before discarding changes"
 repositories.partial:
   en: "Scan incomplete"
 repositories.failed:
@@ -1943,6 +1965,26 @@ diff.stage_failed:
   en: "Couldn’t stage %{path} in %{repo}. Refresh and try again."
 diff.unstage_failed:
   en: "Couldn’t unstage %{path} in %{repo}. Refresh and try again."
+diff.discard:
+  en: "Discard"
+diff.discard_all:
+  en: "Discard all"
+diff.discard_file:
+  en: "Discard all changes in %{path} · %{repo}"
+diff.discard_unstaged_file:
+  en: "Discard unstaged changes in %{path} · %{repo}"
+diff.discard_file_confirm:
+  en: "Discard all changes to %{path}?"
+diff.discard_file_detail:
+  en: "This reverts staged and unstaged changes in %{repo} (or deletes the file if untracked). This cannot be undone."
+diff.discard_unstaged_file_confirm:
+  en: "Discard unstaged changes to %{path}?"
+diff.discard_unstaged_file_detail:
+  en: "This reverts unstaged edits in %{repo} (or deletes the file if untracked). Staged changes are kept. This cannot be undone."
+diff.discarded_file:
+  en: "Discarded changes to %{path}"
+diff.discard_failed:
+  en: "Couldn’t discard %{path} in %{repo}. Refresh and try again."
 diff.review_commit:
   en: "Commit staged changes in %{repo}"
 diff.review_push:

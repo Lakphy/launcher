@@ -159,6 +159,42 @@ impl Launcher {
                                         .child(subtitle),
                                 ),
                         )
+                        .when_some(
+                            row.status.as_ref().filter(|s| {
+                                s.uncommitted > 0
+                                    || s.uncommitted_additions > 0
+                                    || s.uncommitted_deletions > 0
+                            }),
+                            |el, s| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap(sp(3.0))
+                                        .text_size(tokens::font::caption())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(
+                                            div()
+                                                .text_color(if s.uncommitted_additions > 0 {
+                                                    theme.success
+                                                } else {
+                                                    theme.text_tertiary
+                                                })
+                                                .child(format!("+{}", s.uncommitted_additions)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(if s.uncommitted_deletions > 0 {
+                                                    theme.danger
+                                                } else {
+                                                    theme.text_tertiary
+                                                })
+                                                .child(format!("-{}", s.uncommitted_deletions)),
+                                        ),
+                                )
+                            },
+                        )
                         .when(active == Some(index), |el| {
                             el.child(icon("icons/check.svg", 14.0, theme.text))
                         })

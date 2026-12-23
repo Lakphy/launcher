@@ -33,6 +33,7 @@ impl RowLayout {
 /// display index, or infer the workspace checkout from the first visible row.
 #[derive(Clone)]
 struct RowTarget {
+    site: CardSite,
     session: Option<Uuid>,
     workspace: PathBuf,
     root: PathBuf,
@@ -41,8 +42,14 @@ struct RowTarget {
 
 impl RowTarget {
     fn is_current(&self, app: &Launcher) -> bool {
+        let site_active = match self.site {
+            CardSite::Greeting => !app.right_panel_visible,
+            CardSite::Overview => {
+                app.right_panel_visible && app.active_right_panel_surface().is_none()
+            }
+        };
         app.state.selected_session == self.session
-            && app.active_right_panel_surface().is_none()
+            && site_active
             && app
                 .selected_workspace_path()
                 .or_else(|| app.selected_project().map(|project| project.path.as_path()))
@@ -79,6 +86,8 @@ pub(super) enum RemoteAction {
 pub(super) enum Operation {
     Remote(RemoteAction),
     Index { path: String, staged: bool },
+    DiscardFile { path: String },
+    DiscardAll,
     Checkout,
 }
 
@@ -124,11 +133,14 @@ pub(super) struct RowControls {
 }
 
 impl Launcher {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn repository_actions_menu(
         &self,
+        site: CardSite,
         root: &Path,
         label: SharedString,
-        remote: Option<&RepoStatus>,
+        status: Option<&RepoStatus>,
+        include_remote: bool,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -137,6 +149,7 @@ impl Launcher {
                 .map(|project| project.path.as_path())
         })?;
         let target = RowTarget {
+            site,
             session: self.state.selected_session,
             workspace: workspace.to_owned(),
             root: root.to_owned(),
@@ -146,8 +159,8 @@ impl Launcher {
                 .legacy_checkout
                 .is_some(),
         };
-        let menu_only = remote.is_some();
-        let handle = self.menu_handle(format!("repository-actions-{}", root.display()), cx);
+        let prefix = site.slot_prefix();
+        let handle = self.menu_handle(format!("{prefix}-repository-actions-{}", root.display()), cx);
         let commit_pending = self.pending_commit_repository() == Some(root);
         let commit_label = if commit_pending {
             self.commit_operation_status_label()?
@@ -157,9 +170,11 @@ impl Launcher {
             tr!("commit.commit")
         };
         let compare_label = tr!("environment.compare_branch");
+        let discard_label = tr!("repositories.discard_all");
         let busy = self.repository_busy(root);
+        let discard_pending = self.repository_discard_pending(root);
         let trigger = button(
-            SharedString::from(format!("repository-more-{}", root.display())),
+            SharedString::from(format!("{prefix}-repository-more-{}", root.display())),
             ButtonVariant::Ghost,
             ButtonSize::Sm,
             false,
@@ -171,18 +186,20 @@ impl Launcher {
         .tooltip(Tooltip::text(format!(
             "{label} · {commit_label} · {compare_label}"
         )))
-        .child(if commit_pending || (menu_only && busy) {
+        .child(if commit_pending || (include_remote && busy) || (include_remote && discard_pending) {
             motion::spin_slow(icon("icons/loader-circle.svg", 14.0, theme.text_secondary))
         } else {
             icon("icons/ellipsis.svg", 14.0, theme.text_secondary).into_any_element()
         });
         let can_commit = target.can_commit(self);
+        let can_discard = !busy && status.is_some_and(|s| s.uncommitted > 0);
+        let show_discard = status.is_some();
         let can_pull =
-            !busy && remote.is_some_and(|status| RemoteAction::Pull.unavailable(status).is_none());
+            !busy && status.is_some_and(|status| RemoteAction::Pull.unavailable(status).is_none());
         let weak = cx.entity().downgrade();
         Some(dropdown_menu(
             trigger,
-            SharedString::from(format!("repository-actions-menu-{}", root.display())),
+            SharedString::from(format!("{prefix}-repository-actions-menu-{}", root.display())),
             &handle,
             MenuAlign::BelowRight,
             move |_| {
@@ -225,7 +242,31 @@ impl Launcher {
                     })
                     .icon("icons/git-branch.svg"),
                 ];
-                if menu_only {
+                if show_discard {
+                    let discard_target = target.clone();
+                    let discard_weak = weak.clone();
+                    let discard_repo_label = label.to_string();
+                    items.push(MenuItem::Separator);
+                    items.push(
+                        MenuItem::new(discard_label.clone(), move |window, cx| {
+                            let _ = discard_weak.update(cx, |app, cx| {
+                                if discard_target.is_current(app) {
+                                    app.confirm_discard_repository_changes(
+                                        discard_target.workspace.clone(),
+                                        discard_target.root.clone(),
+                                        discard_repo_label.clone(),
+                                        launcher_client::DiscardScope::All,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            });
+                        })
+                        .icon("icons/rewind.svg")
+                        .disabled(!can_discard),
+                    );
+                }
+                if include_remote {
                     items.push(MenuItem::Separator);
                     for (op, glyph, enabled) in [
                         (RemoteAction::Fetch, "icons/cloud-download.svg", !busy),
@@ -267,6 +308,70 @@ impl Launcher {
         let session = self.state.selected_session;
         let pending = self.repository_card.operations.get(&row.root);
         let disabled_by_operation = self.repository_busy(&row.root);
+        let discard_button = (!menu_only && status.uncommitted > 0).then(|| {
+            let root = row.root.clone();
+            let repo_label = row.label.to_string();
+            let busy = pending == Some(&Operation::DiscardAll);
+            let enabled = !disabled_by_operation;
+            let focus = self.transcript_control_focus(
+                format!("{prefix}-repository-discard-{index}"),
+                cx,
+            );
+            let workspace = self
+                .selected_workspace_path()
+                .or_else(|| self.selected_project().map(|project| project.path.as_path()))
+                .map(Path::to_owned);
+            div()
+                .id(SharedString::from(format!("{prefix}-discard-{index}")))
+                .track_focus(&focus)
+                .tab_index(0)
+                .tab_stop(enabled)
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_none()
+                .size(sp(23.0))
+                .rounded(tokens::radius::sm())
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .text_color(theme.text_secondary)
+                .when(enabled, |el| {
+                    el.cursor_pointer()
+                        .hover(|style| {
+                            style
+                                .bg(theme.danger_soft)
+                                .border_color(theme.danger_border())
+                                .text_color(theme.danger)
+                        })
+                        .active(|style| style.bg(theme.danger_soft))
+                })
+                .when(!enabled && !busy, |el| el.cursor_default().opacity(0.5))
+                .focus_visible(|style| style.border_color(theme.accent))
+                .tooltip(Tooltip::text(tr!(
+                    "repositories.discard_all_tip",
+                    repo = row.label.clone()
+                )))
+                .child(if busy {
+                    motion::spin(icon("icons/loader-circle.svg", 13.0, theme.text_tertiary))
+                } else {
+                    icon("icons/rewind.svg", 13.5, theme.text_secondary).into_any_element()
+                })
+                .on_activation(cx, move |this, window, cx| {
+                    if enabled
+                        && this.state.selected_session == session
+                        && let Some(workspace) = workspace.clone()
+                    {
+                        this.confirm_discard_repository_changes(
+                            workspace,
+                            root.clone(),
+                            repo_label.clone(),
+                            launcher_client::DiscardScope::All,
+                            window,
+                            cx,
+                        );
+                    }
+                })
+        });
         let remote = div()
             .flex()
             .items_center()
@@ -344,41 +449,44 @@ impl Launcher {
                             })
                     }),
             )
-            .when(site == CardSite::Overview, |bar| {
-                bar.children(self.repository_actions_menu(
-                    &row.root,
-                    row.label.clone(),
-                    menu_only.then_some(status),
-                    theme,
-                    cx,
-                ))
-            });
+            .children(discard_button)
+            .children(self.repository_actions_menu(
+                site,
+                &row.root,
+                row.label.clone(),
+                Some(status),
+                menu_only,
+                theme,
+                cx,
+            ));
         let reviews = div()
             .flex()
             .min_w_0()
             .flex_1()
             .items_center()
             .justify_between()
-            .gap(sp(2.0))
+            .gap(sp(4.0))
             .children(
                 [
                     (
                         "review-changes",
                         ReviewDiffSource::Uncommitted,
                         tr!("diff.source_uncommitted"),
-                        status.uncommitted,
-                        theme.warning,
+                        status.uncommitted > 0,
+                        status.uncommitted_additions,
+                        status.uncommitted_deletions,
                     ),
                     (
                         "review-staged",
                         ReviewDiffSource::Staged,
                         tr!("diff.source_staged"),
-                        status.staged,
-                        theme.success,
+                        status.staged > 0,
+                        status.staged_additions,
+                        status.staged_deletions,
                     ),
                 ]
                 .into_iter()
-                .map(|(id, source, label, count, tone)| {
+                .map(|(id, source, label, has_changes, additions, deletions)| {
                     let root = row.root.clone();
                     let focus = self.transcript_control_focus(format!("{prefix}-{id}-{index}"), cx);
                     let tip = tr!(
@@ -392,9 +500,12 @@ impl Launcher {
                             tip,
                             tr!(
                                 "repositories.changes",
-                                total = status.uncommitted,
-                                unstaged = status.unstaged,
-                                staged = status.staged
+                                uncommitted_add = status.uncommitted_additions,
+                                uncommitted_del = status.uncommitted_deletions,
+                                unstaged_add = status.unstaged_additions,
+                                unstaged_del = status.unstaged_deletions,
+                                staged_add = status.staged_additions,
+                                staged_del = status.staged_deletions,
                             )
                         )
                     } else {
@@ -410,14 +521,14 @@ impl Launcher {
                         .items_center()
                         .justify_center()
                         .gap(sp(4.0))
-                        .px(sp(if compact { 2.0 } else { 6.0 }))
+                        .px(sp(if compact { 3.0 } else { 6.0 }))
                         .h(sp(23.0))
                         .rounded(tokens::radius::sm())
                         .border_1()
                         .border_color(gpui::transparent_black())
                         .cursor_pointer()
                         .text_color(theme.text_secondary)
-                        .when(count > 0, |el| el.bg(theme.overlay))
+                        .when(has_changes, |el| el.bg(theme.overlay))
                         .hover(|style| style.bg(theme.overlay_strong).text_color(theme.text))
                         .active(|style| style.border_color(theme.border_strong))
                         .focus_visible(|style| style.border_color(theme.accent))
@@ -426,13 +537,28 @@ impl Launcher {
                         .child(
                             div()
                                 .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(sp(3.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if count == 0 {
-                                    theme.text_tertiary
-                                } else {
-                                    tone
-                                })
-                                .child(count.to_string()),
+                                .child(
+                                    div()
+                                        .text_color(if additions > 0 {
+                                            theme.success
+                                        } else {
+                                            theme.text_tertiary
+                                        })
+                                        .child(format!("+{additions}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(if deletions > 0 {
+                                            theme.danger
+                                        } else {
+                                            theme.text_tertiary
+                                        })
+                                        .child(format!("-{deletions}")),
+                                ),
                         )
                         .on_activation(cx, move |this, _, cx| {
                             if this.state.selected_session == session
@@ -500,6 +626,18 @@ impl Launcher {
     pub(in crate::app) fn file_action_pending(&self, root: &Path, file: &str, stage: bool) -> bool {
         matches!(self.repository_card.operations.get(root),
             Some(Operation::Index {path, staged}) if path == file && *staged == stage)
+    }
+
+    pub(in crate::app) fn file_discard_pending(&self, root: &Path, file: &str) -> bool {
+        matches!(self.repository_card.operations.get(root),
+            Some(Operation::DiscardFile { path }) if path == file)
+    }
+
+    pub(in crate::app) fn repository_discard_pending(&self, root: &Path) -> bool {
+        matches!(
+            self.repository_card.operations.get(root),
+            Some(Operation::DiscardAll)
+        )
     }
 
     /// Some tasks start inside a checkout and others contain several. Drop
@@ -591,6 +729,248 @@ impl Launcher {
                     });
                 }
                 this.refresh_changed_repository(&workspace, &root, cx);
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app) fn confirm_discard_review_file(
+        &mut self,
+        workspace: PathBuf,
+        root: PathBuf,
+        label: String,
+        path: String,
+        scope: launcher_client::DiscardScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.repository_busy(&root) || !self.has_review_repository(&root) {
+            return;
+        }
+        if self.repository_file_has_unsaved_edits(&root, &path) {
+            self.show_warning_toast(tr!("repositories.save_before_discard"));
+            cx.notify();
+            return;
+        }
+        let (title, detail) = match scope {
+            launcher_client::DiscardScope::All => (
+                tr!("diff.discard_file_confirm", path = &path),
+                tr!("diff.discard_file_detail", repo = &label),
+            ),
+            launcher_client::DiscardScope::Unstaged => (
+                tr!("diff.discard_unstaged_file_confirm", path = &path),
+                tr!("diff.discard_unstaged_file_detail", repo = &label),
+            ),
+        };
+        let session = self.state.selected_session;
+        let decision = window.prompt(
+            gpui::PromptLevel::Warning,
+            &title,
+            Some(&detail),
+            &[
+                gpui::PromptButton::cancel(tr!("common.cancel")),
+                gpui::PromptButton::new(tr!("diff.discard")),
+            ],
+            cx,
+        );
+        cx.spawn(async move |launcher, cx| {
+            if decision.await != Ok(1) {
+                return;
+            }
+            let _ = launcher.update(cx, |this, cx| {
+                if this.state.selected_session != session {
+                    return;
+                }
+                this.discard_review_file(workspace, root, label, path, scope, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn discard_review_file(
+        &mut self,
+        workspace: PathBuf,
+        root: PathBuf,
+        label: String,
+        path: String,
+        scope: launcher_client::DiscardScope,
+        cx: &mut Context<Self>,
+    ) {
+        if self.repository_busy(&root) || !self.has_review_repository(&root) {
+            return;
+        }
+        if self.repository_file_has_unsaved_edits(&root, &path) {
+            self.show_warning_toast(tr!("repositories.save_before_discard"));
+            cx.notify();
+            return;
+        }
+        let operation = WorkspaceOperation::DiscardReviewFile {
+            cwd: workspace.clone(),
+            repository: root.clone(),
+            relative_path: PathBuf::from(&path),
+            scope,
+        };
+        let client = launcher_client::WorkspaceClient::supervised(&self.daemon);
+        self.repository_card
+            .operations
+            .insert(root.clone(), Operation::DiscardFile { path: path.clone() });
+        cx.notify();
+        cx.spawn(async move |launcher, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.request(operation) })
+                .await;
+            let _ = launcher.update(cx, |this, cx| {
+                this.repository_card.operations.remove(&root);
+                let success = matches!(&result, Ok(WorkspaceResult::Ack));
+                if success {
+                    this.show_success_toast(tr!("diff.discarded_file", path = &path));
+                } else {
+                    let detail = result
+                        .err()
+                        .map(|error| error.to_string())
+                        .unwrap_or_default();
+                    this.show_toast(if detail.contains("Git operation already in progress") {
+                        tr!("repositories.busy")
+                    } else if detail.contains("selected repository") {
+                        tr!("repositories.unavailable")
+                    } else {
+                        tr!("diff.discard_failed", repo = &label, path = &path)
+                    });
+                }
+                this.refresh_changed_repository(&workspace, &root, cx);
+                if success
+                    && this
+                        .selected_workspace_path()
+                        .is_some_and(|current| current.starts_with(&root) || root.starts_with(current))
+                {
+                    this.reload_clean_right_panel_file_editors(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::app) fn confirm_discard_repository_changes(
+        &mut self,
+        workspace: PathBuf,
+        root: PathBuf,
+        label: String,
+        scope: launcher_client::DiscardScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.repository_busy(&root) || !self.has_review_repository(&root) {
+            return;
+        }
+        if self.repository_has_unsaved_files(&root) {
+            self.show_warning_toast(tr!("repositories.save_before_discard"));
+            cx.notify();
+            return;
+        }
+        let (title, detail) = match scope {
+            launcher_client::DiscardScope::All => (
+                tr!("repositories.discard_all_confirm", repo = &label),
+                tr!("repositories.discard_all_detail"),
+            ),
+            launcher_client::DiscardScope::Unstaged => (
+                tr!("repositories.discard_unstaged_all_confirm", repo = &label),
+                tr!("repositories.discard_unstaged_all_detail"),
+            ),
+        };
+        let session = self.state.selected_session;
+        let decision = window.prompt(
+            gpui::PromptLevel::Warning,
+            &title,
+            Some(&detail),
+            &[
+                gpui::PromptButton::cancel(tr!("common.cancel")),
+                gpui::PromptButton::new(tr!("diff.discard_all")),
+            ],
+            cx,
+        );
+        cx.spawn(async move |launcher, cx| {
+            if decision.await != Ok(1) {
+                return;
+            }
+            let _ = launcher.update(cx, |this, cx| {
+                if this.state.selected_session != session {
+                    return;
+                }
+                this.discard_repository_changes(workspace, root, label, scope, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn discard_repository_changes(
+        &mut self,
+        workspace: PathBuf,
+        root: PathBuf,
+        label: String,
+        scope: launcher_client::DiscardScope,
+        cx: &mut Context<Self>,
+    ) {
+        if self.repository_busy(&root) || !self.has_review_repository(&root) {
+            return;
+        }
+        if self.repository_has_unsaved_files(&root) {
+            self.show_warning_toast(tr!("repositories.save_before_discard"));
+            cx.notify();
+            return;
+        }
+        let operation = WorkspaceOperation::DiscardRepositoryChanges {
+            cwd: workspace.clone(),
+            repository: root.clone(),
+            scope,
+        };
+        let client = launcher_client::WorkspaceClient::supervised(&self.daemon);
+        self.repository_card
+            .operations
+            .insert(root.clone(), Operation::DiscardAll);
+        cx.notify();
+        cx.spawn(async move |launcher, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.request(operation) })
+                .await;
+            let _ = launcher.update(cx, |this, cx| {
+                this.repository_card.operations.remove(&root);
+                let success = matches!(&result, Ok(WorkspaceResult::Ack));
+                if success {
+                    let message = match scope {
+                        launcher_client::DiscardScope::All => {
+                            tr!("repositories.discarded_all", repo = &label)
+                        }
+                        launcher_client::DiscardScope::Unstaged => {
+                            tr!("repositories.discarded_unstaged_all", repo = &label)
+                        }
+                    };
+                    this.show_success_toast(message);
+                } else {
+                    let detail = result
+                        .err()
+                        .map(|error| error.to_string())
+                        .unwrap_or_default();
+                    this.show_toast(if detail.contains("Git operation already in progress") {
+                        tr!("repositories.busy")
+                    } else if detail.contains("selected repository") {
+                        tr!("repositories.unavailable")
+                    } else {
+                        tr!("repositories.discard_failed", repo = &label)
+                    });
+                }
+                this.refresh_changed_repository(&workspace, &root, cx);
+                if success
+                    && this
+                        .selected_workspace_path()
+                        .is_some_and(|current| current.starts_with(&root) || root.starts_with(current))
+                {
+                    this.reload_clean_right_panel_file_editors(cx);
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -695,6 +1075,7 @@ mod tests {
     fn only_the_enclosing_checkout_can_include_unstaged_files() {
         let workspace_checkout = |workspace: &str, root: &str| {
             RowTarget {
+                site: CardSite::Overview,
                 session: None,
                 workspace: workspace.into(),
                 root: root.into(),

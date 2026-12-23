@@ -17,7 +17,8 @@ use sha2::{Digest as _, Sha256};
 const MAX_HYDRATED_PATCH_BYTES: usize = 32 * 1024 * 1024;
 
 pub use launcher_protocol::workspace::{
-    ReviewDiffData, ReviewDiffSource, WorkingTreeEntry, WorkspaceOperation, WorkspaceResult,
+    DiscardScope, ReviewDiffData, ReviewDiffSource, WorkingTreeEntry, WorkspaceOperation,
+    WorkspaceResult,
 };
 
 pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult> {
@@ -217,6 +218,25 @@ pub(crate) fn execute_for_client(
         } => {
             let root = review_repository(&cwd, &repository)?;
             set_review_file_staged(&root, &relative_path, staged)?;
+            WorkspaceResult::Ack
+        }
+        WorkspaceOperation::DiscardReviewFile {
+            cwd,
+            repository,
+            relative_path,
+            scope,
+        } => {
+            let root = review_repository(&cwd, &repository)?;
+            discard_review_file(&root, &relative_path, scope)?;
+            WorkspaceResult::Ack
+        }
+        WorkspaceOperation::DiscardRepositoryChanges {
+            cwd,
+            repository,
+            scope,
+        } => {
+            let root = review_repository(&cwd, &repository)?;
+            discard_repository_changes(&root, scope)?;
             WorkspaceResult::Ack
         }
         WorkspaceOperation::ReviewCommit {
@@ -479,7 +499,10 @@ fn review_repository(cwd: &Path, repository: &Path) -> anyhow::Result<PathBuf> {
     Ok(root)
 }
 
-fn set_review_file_staged(root: &Path, relative: &Path, staged: bool) -> anyhow::Result<()> {
+fn validate_review_file_path<'a>(
+    root: &Path,
+    relative: &'a Path,
+) -> anyhow::Result<(&'a str, PathBuf)> {
     let name = relative.to_str().context("invalid review file name")?;
     let invalid = "expected a single file in the selected repository";
     let file = resolve_workspace_path(root, relative)?;
@@ -505,6 +528,12 @@ fn set_review_file_staged(root: &Path, relative: &Path, staged: bool) -> anyhow:
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    Ok((name, file))
+}
+
+fn set_review_file_staged(root: &Path, relative: &Path, staged: bool) -> anyhow::Result<()> {
+    let invalid = "expected a single file in the selected repository";
+    let (name, _file) = validate_review_file_path(root, relative)?;
 
     // Even a literal pathspec can match a whole subtree, including a
     // directory that has just been deleted. Check Git's exact NUL-delimited
@@ -552,6 +581,229 @@ fn set_review_file_staged(root: &Path, relative: &Path, staged: bool) -> anyhow:
         result.status.success(),
         "could not update the selected Git index"
     );
+    Ok(())
+}
+
+fn entry_matches_regular_or_symlink(entry: &[u8], expected_path: &[u8]) -> bool {
+    let Some(tab) = entry.iter().position(|&byte| byte == b'\t') else {
+        return false;
+    };
+    let meta = &entry[..tab];
+    let path = &entry[tab + 1..];
+    path == expected_path && (meta.starts_with(b"100") || meta.starts_with(b"120"))
+}
+
+fn discard_review_file(root: &Path, relative: &Path, scope: DiscardScope) -> anyhow::Result<()> {
+    let invalid = "expected a single file in the selected repository";
+    let (name, file) = validate_review_file_path(root, relative)?;
+    let checkout = Checkout::open(root)?;
+    let _write = checkout.begin_write()?;
+
+    let has_head = checkout
+        .run(&["rev-parse", "--verify", "--quiet", "HEAD"])?
+        .status
+        .success();
+    let in_head = if has_head {
+        let tree = checkout.run(&["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", name])?;
+        if tree.status.success() {
+            let entries: Vec<_> = tree
+                .stdout
+                .split(|&byte| byte == 0)
+                .filter(|entry| !entry.is_empty())
+                .collect();
+            entries.len() == 1 && entry_matches_regular_or_symlink(entries[0], name.as_bytes())
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let stage_list = checkout.run(&[
+        "--literal-pathspecs",
+        "ls-files",
+        "--stage",
+        "-z",
+        "--",
+        name,
+    ])?;
+    let in_index = stage_list.status.success() && {
+        let entries: Vec<_> = stage_list
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        !entries.is_empty()
+            && entries
+                .iter()
+                .all(|entry| entry_matches_regular_or_symlink(entry, name.as_bytes()))
+    };
+
+    let others = checkout.run(&[
+        "--literal-pathspecs",
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--",
+        name,
+    ])?;
+    let is_untracked =
+        others.status.success() && others.stdout.strip_suffix(&[0]) == Some(name.as_bytes());
+
+    // Refuse ignored or unrelated files.
+    ensure!(in_head || in_index || is_untracked, invalid);
+
+    let remove_working_file = || -> anyhow::Result<()> {
+        match file.symlink_metadata() {
+            Ok(metadata) => {
+                ensure!(metadata.is_file() || metadata.is_symlink(), invalid);
+                fs::remove_file(&file).context("could not discard file changes")?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    };
+
+    match scope {
+        DiscardScope::All => {
+            if in_head {
+                let result = checkout.run(&[
+                    "-c",
+                    "submodule.recurse=false",
+                    "--literal-pathspecs",
+                    "checkout",
+                    "--no-recurse-submodules",
+                    "--force",
+                    "HEAD",
+                    "--",
+                    name,
+                ])?;
+                ensure!(result.status.success(), "could not discard file changes");
+            } else {
+                if in_index {
+                    let result = checkout.run(&[
+                        "--literal-pathspecs",
+                        "rm",
+                        "--cached",
+                        "-f",
+                        "--quiet",
+                        "--",
+                        name,
+                    ])?;
+                    ensure!(result.status.success(), "could not discard file changes");
+                }
+                remove_working_file()?;
+            }
+        }
+        DiscardScope::Unstaged => {
+            if in_index {
+                let result = checkout.run(&[
+                    "-c",
+                    "submodule.recurse=false",
+                    "--literal-pathspecs",
+                    "checkout",
+                    "--no-recurse-submodules",
+                    "--force",
+                    "--",
+                    name,
+                ])?;
+                ensure!(result.status.success(), "could not discard file changes");
+            } else if is_untracked {
+                remove_working_file()?;
+            } else {
+                bail!(invalid);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn discard_repository_changes(root: &Path, scope: DiscardScope) -> anyhow::Result<()> {
+    let checkout = Checkout::open(root)?;
+    let _write = checkout.begin_write()?;
+    let has_head = checkout
+        .run(&["rev-parse", "--verify", "--quiet", "HEAD"])?
+        .status
+        .success();
+
+    match scope {
+        DiscardScope::All => {
+            if has_head {
+                let reset = checkout.run(&[
+                    "-c",
+                    "submodule.recurse=false",
+                    "reset",
+                    "--hard",
+                    "--no-recurse-submodules",
+                    "--quiet",
+                    "HEAD",
+                ])?;
+                ensure!(
+                    reset.status.success(),
+                    "could not discard repository changes"
+                );
+            } else {
+                let rm = checkout.run(&[
+                    "rm",
+                    "--cached",
+                    "-rf",
+                    "--quiet",
+                    "--ignore-unmatch",
+                    "--",
+                    ".",
+                ])?;
+                ensure!(rm.status.success(), "could not discard repository changes");
+            }
+            let clean = checkout.run(&[
+                "clean",
+                "-fd",
+                "--quiet",
+                "--",
+                ".",
+                crate::fs_ext::exclude_write_temps(),
+            ])?;
+            ensure!(
+                clean.status.success(),
+                "could not discard repository changes"
+            );
+        }
+        DiscardScope::Unstaged => {
+            let cached = checkout.run(&["ls-files", "--cached", "-z"])?;
+            ensure!(
+                cached.status.success(),
+                "could not discard repository changes"
+            );
+            if !cached.stdout.is_empty() {
+                let restored = checkout.run(&[
+                    "-c",
+                    "submodule.recurse=false",
+                    "checkout",
+                    "--no-recurse-submodules",
+                    "--force",
+                    "--",
+                    ".",
+                ])?;
+                ensure!(
+                    restored.status.success(),
+                    "could not discard repository changes"
+                );
+            }
+            let clean = checkout.run(&[
+                "clean",
+                "-fd",
+                "--quiet",
+                "--",
+                ".",
+                crate::fs_ext::exclude_write_temps(),
+            ])?;
+            ensure!(
+                clean.status.success(),
+                "could not discard repository changes"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1630,6 +1882,196 @@ mod tests {
         assert!(data.patch.contains("+plain text"));
         assert!(!root.join("invoked").exists());
         assert!(!root.join(".git/index").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn discard_review_file_reverts_tracked_staged_deleted_and_untracked_files() {
+        let root = repository();
+        let original = fs::read_to_string(root.join("src/lib.rs")).unwrap();
+        fs::write(root.join(".gitignore"), "ignored.log\n").unwrap();
+        git_ok(&root, &["add", ".gitignore"]);
+        git_ok(
+            &root,
+            &[
+                "-c",
+                "user.name=Launcher Tests",
+                "-c",
+                "user.email=launcher@example.com",
+                "commit",
+                "-m",
+                "add gitignore",
+            ],
+        );
+        fs::write(root.join("ignored.log"), "secret\n").unwrap();
+
+        // Partially staged file: Unstaged discard preserves staged index, All discard reverts to HEAD.
+        fs::write(root.join("src/lib.rs"), "staged\n").unwrap();
+        git_ok(&root, &["add", "src/lib.rs"]);
+        fs::write(root.join("src/lib.rs"), "staged\nunstaged\n").unwrap();
+
+        execute(WorkspaceOperation::DiscardReviewFile {
+            cwd: root.clone(),
+            repository: root.clone(),
+            relative_path: "src/lib.rs".into(),
+            scope: DiscardScope::Unstaged,
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(), "staged\n");
+
+        execute(WorkspaceOperation::DiscardReviewFile {
+            cwd: root.clone(),
+            repository: root.clone(),
+            relative_path: "src/lib.rs".into(),
+            scope: DiscardScope::All,
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(), original);
+        assert!(collect(&root, ReviewDiffSource::Uncommitted).numstat.is_empty());
+
+        // Deleted tracked file (with missing parent dir) is restored.
+        fs::remove_dir_all(root.join("src")).unwrap();
+        execute(WorkspaceOperation::DiscardReviewFile {
+            cwd: root.clone(),
+            repository: root.clone(),
+            relative_path: "src/lib.rs".into(),
+            scope: DiscardScope::All,
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(), original);
+
+        // Untracked and newly-staged files are removed from index and disk.
+        fs::write(root.join("untracked.txt"), "temp\n").unwrap();
+        fs::write(root.join("new-staged.txt"), "added\n").unwrap();
+        git_ok(&root, &["add", "new-staged.txt"]);
+        execute(WorkspaceOperation::DiscardReviewFile {
+            cwd: root.clone(),
+            repository: root.clone(),
+            relative_path: "untracked.txt".into(),
+            scope: DiscardScope::Unstaged,
+        })
+        .unwrap();
+        assert!(!root.join("untracked.txt").exists());
+        execute(WorkspaceOperation::DiscardReviewFile {
+            cwd: root.clone(),
+            repository: root.clone(),
+            relative_path: "new-staged.txt".into(),
+            scope: DiscardScope::All,
+        })
+        .unwrap();
+        assert!(!root.join("new-staged.txt").exists());
+        assert!(collect(&root, ReviewDiffSource::Uncommitted).numstat.is_empty());
+
+        // Ignored files cannot be deleted via discard.
+        assert!(
+            execute(WorkspaceOperation::DiscardReviewFile {
+                cwd: root.clone(),
+                repository: root.clone(),
+                relative_path: "ignored.log".into(),
+                scope: DiscardScope::All,
+            })
+            .is_err()
+        );
+        assert!(root.join("ignored.log").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn discard_repository_changes_preserves_ignored_files_and_nested_repositories() {
+        let root = repository();
+        let original = fs::read_to_string(root.join("src/lib.rs")).unwrap();
+        fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+        git_ok(&root, &["add", ".gitignore"]);
+        git_ok(
+            &root,
+            &[
+                "-c",
+                "user.name=Launcher Tests",
+                "-c",
+                "user.email=launcher@example.com",
+                "commit",
+                "-m",
+                "add gitignore",
+            ],
+        );
+
+        let child = root.join("nested-repo");
+        fs::create_dir_all(&child).unwrap();
+        git_ok(&child, &["init", "-b", "main"]);
+        fs::write(child.join("child.txt"), "keep child\n").unwrap();
+        fs::write(root.join("ignored.txt"), "keep ignored\n").unwrap();
+
+        fs::write(root.join("src/lib.rs"), "staged\n").unwrap();
+        git_ok(&root, &["add", "src/lib.rs"]);
+        fs::write(root.join("src/lib.rs"), "staged\nunstaged\n").unwrap();
+        fs::write(root.join("stray.txt"), "remove me\n").unwrap();
+
+        // Unstaged discard keeps staged changes, removes stray untracked, preserves child & ignored.
+        execute(WorkspaceOperation::DiscardRepositoryChanges {
+            cwd: root.clone(),
+            repository: root.clone(),
+            scope: DiscardScope::Unstaged,
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(), "staged\n");
+        assert!(!root.join("stray.txt").exists());
+        assert_eq!(
+            fs::read_to_string(child.join("child.txt")).unwrap(),
+            "keep child\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("ignored.txt")).unwrap(),
+            "keep ignored\n"
+        );
+
+        // Full discard reverts staged + unstaged + untracked while keeping child & ignored.
+        fs::write(root.join("another.txt"), "remove too\n").unwrap();
+        execute(WorkspaceOperation::DiscardRepositoryChanges {
+            cwd: root.clone(),
+            repository: root.clone(),
+            scope: DiscardScope::All,
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(), original);
+        assert!(!root.join("another.txt").exists());
+        assert!(collect(&root, ReviewDiffSource::Uncommitted).numstat.is_empty());
+        assert_eq!(
+            fs::read_to_string(child.join("child.txt")).unwrap(),
+            "keep child\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("ignored.txt")).unwrap(),
+            "keep ignored\n"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn discard_repository_changes_works_on_unborn_repositories() {
+        let root = std::env::temp_dir().join(format!("launcher-unborn-discard-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-b", "main"]);
+        fs::write(root.join("staged.txt"), "staged\n").unwrap();
+        git_ok(&root, &["add", "staged.txt"]);
+        fs::write(root.join("untracked.txt"), "untracked\n").unwrap();
+
+        execute(WorkspaceOperation::DiscardRepositoryChanges {
+            cwd: root.clone(),
+            repository: root.clone(),
+            scope: DiscardScope::Unstaged,
+        })
+        .unwrap();
+        assert!(root.join("staged.txt").exists());
+        assert!(!root.join("untracked.txt").exists());
+
+        execute(WorkspaceOperation::DiscardRepositoryChanges {
+            cwd: root.clone(),
+            repository: root.clone(),
+            scope: DiscardScope::All,
+        })
+        .unwrap();
+        assert!(!root.join("staged.txt").exists());
+        assert!(collect(&root, ReviewDiffSource::Uncommitted).numstat.is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 }

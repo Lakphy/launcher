@@ -9,4 +9,18 @@ divergence: [number, number] | null,
  * Distinct changed files, including untracked files. A partially staged
  * file belongs to both sets below, but counts only once here.
  */
-uncommitted: number, unstaged: number, staged: number, };
+uncommitted: number, unstaged: number, staged: number,
+/**
+ * Total added and deleted lines across all uncommitted changes (including
+ * untracked text files).
+ */
+uncommitted_additions: number, uncommitted_deletions: number,
+/**
+ * Added and deleted lines in unstaged working-tree changes (including
+ * untracked text files).
+ */
+unstaged_additions: number, unstaged_deletions: number,
+/**
+ * Added and deleted lines currently staged in the index.
+ */
+staged_additions: number, staged_deletions: number, };

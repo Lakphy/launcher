@@ -6,6 +6,7 @@ import type {
   ComposerDraftChange,
   ComposerDrafts,
   DaemonSettings,
+  DiscardScope,
   FileEntry,
   MessageAttachment,
   PlanUsage,
@@ -684,6 +685,38 @@ export async function setReviewFileStaged(
     repository,
     relative_path: relativePath,
     staged,
+  })
+  if (result.type !== 'ack') throw new Error('The daemon returned an unexpected Git response')
+}
+
+export async function discardReviewFile(
+  client: LauncherClient,
+  cwd: string,
+  repository: string,
+  relativePath: string,
+  scope: DiscardScope = 'all',
+): Promise<void> {
+  const result = await workspaceRequest(client, {
+    type: 'discardReviewFile',
+    cwd,
+    repository,
+    relative_path: relativePath,
+    scope,
+  })
+  if (result.type !== 'ack') throw new Error('The daemon returned an unexpected Git response')
+}
+
+export async function discardRepositoryChanges(
+  client: LauncherClient,
+  cwd: string,
+  repository: string,
+  scope: DiscardScope = 'all',
+): Promise<void> {
+  const result = await workspaceRequest(client, {
+    type: 'discardRepositoryChanges',
+    cwd,
+    repository,
+    scope,
   })
   if (result.type !== 'ack') throw new Error('The daemon returned an unexpected Git response')
 }

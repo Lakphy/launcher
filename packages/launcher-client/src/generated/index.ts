@@ -36,6 +36,7 @@ export type { DaemonInfo } from "./DaemonInfo";
 export type { DaemonReady } from "./DaemonReady";
 export type { DaemonSettings } from "./DaemonSettings";
 export type { DaySlice } from "./DaySlice";
+export type { DiscardScope } from "./DiscardScope";
 export type { ExpectedDraft } from "./ExpectedDraft";
 export type { FileEntry } from "./FileEntry";
 export type { GoalOperation } from "./GoalOperation";

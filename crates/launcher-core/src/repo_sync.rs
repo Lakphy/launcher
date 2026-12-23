@@ -425,6 +425,17 @@ mod tests {
                 relative_path: "sub/change".into(),
                 staged: true,
             },
+            WorkspaceOperation::DiscardReviewFile {
+                cwd: fixture.root.clone(),
+                repository: cwd.clone(),
+                relative_path: "sub/change".into(),
+                scope: launcher_protocol::DiscardScope::All,
+            },
+            WorkspaceOperation::DiscardRepositoryChanges {
+                cwd: fixture.root.clone(),
+                repository: cwd.clone(),
+                scope: launcher_protocol::DiscardScope::All,
+            },
             WorkspaceOperation::Commit {
                 cwd: subdir.clone(),
                 message: "busy".into(),

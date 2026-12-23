@@ -463,7 +463,7 @@ impl Launcher {
                 .to_string_lossy()
                 .into_owned()
                 .into();
-            let menu = self.repository_actions_menu(root, label.clone(), None, theme, cx)?;
+            let menu = self.repository_actions_menu(site, root, label.clone(), None, false, theme, cx)?;
             container = container.child(
                 heading
                     .rounded_b(px(tokens::radius::concentric(tokens::radius::MD, 1.0)))
@@ -778,7 +778,7 @@ fn repository_row(
 }
 
 /// The left group is measured in commits; the right group is measured in
-/// files. The latter deliberately counts partial staging in both columns.
+/// added and deleted lines for uncommitted and staged changes.
 fn metrics(
     prefix: &'static str,
     index: usize,
@@ -806,13 +806,13 @@ fn metrics(
                     .child(value.to_string()),
             )
     };
-    let gutter = sp(if compact { 7.0 } else { 17.0 });
+    let gutter = sp(if compact { 6.0 } else { 14.0 });
     let mut commits = div()
         .id(SharedString::from(format!(
             "{prefix}-upstream-commits-{index}"
         )))
         .min_w_0()
-        .w(gpui::relative(if compact { 0.37 } else { 0.46 }))
+        .w(gpui::relative(if compact { 0.34 } else { 0.40 }))
         .pr(gutter)
         .flex()
         .items_center()

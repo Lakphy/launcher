@@ -13,6 +13,9 @@ import {
 const status = {
   branch: 'main', upstream: 'origin/main', divergence: null,
   staged: 0, unstaged: 0, uncommitted: 0,
+  uncommitted_additions: 0, uncommitted_deletions: 0,
+  unstaged_additions: 0, unstaged_deletions: 0,
+  staged_additions: 0, staged_deletions: 0,
 }
 const root: Repository = { root: '/project', status }
 const child: Repository = { root: '/project/packages/lib', status }
@@ -65,12 +68,12 @@ function data(source: ReviewDiffSource): ReviewDiffData {
 
 test('partial staging offers both actions even for an empty HEAD-to-worktree diff', () => {
   const combined = reviewFiles([], data('uncommitted'))
-  expect(combined.map(({ path, canStage, canUnstage }) => [path, canStage, canUnstage]))
-    .toEqual([['same.ts', true, true], ['cancelled.ts', true, true]])
-  expect(reviewFiles([], data('staged'))).toMatchObject([{ canStage: false, canUnstage: true }])
-  expect(reviewFiles([], data('unstaged'))).toMatchObject([{ canStage: true, canUnstage: false }])
+  expect(combined.map(({ path, canStage, canUnstage, canDiscard }) => [path, canStage, canUnstage, canDiscard]))
+    .toEqual([['same.ts', true, true, true], ['cancelled.ts', true, true, true]])
+  expect(reviewFiles([], data('staged'))).toMatchObject([{ canStage: false, canUnstage: true, canDiscard: true }])
+  expect(reviewFiles([], data('unstaged'))).toMatchObject([{ canStage: true, canUnstage: false, canDiscard: true }])
   for (const source of ['branch', 'committed'] as const) {
-    expect(reviewFiles([], data(source))).toMatchObject([{ canStage: false, canUnstage: false }])
+    expect(reviewFiles([], data(source))).toMatchObject([{ canStage: false, canUnstage: false, canDiscard: false }])
   }
 })
 

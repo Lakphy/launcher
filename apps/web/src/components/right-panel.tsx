@@ -29,6 +29,8 @@ import { invalidateGitQueries, useGitOperation, useRegisterEdits, useUnsavedFile
 import {
   collectWorkspaceDiff,
   daemonKeys,
+  discardRepositoryChanges,
+  discardReviewFile,
   fetchRepository,
   pullRepository,
   setReviewFileStaged,
@@ -37,7 +39,7 @@ import {
   writeWorkspaceTextFile,
 } from '@/lib/daemon-api'
 import { useDaemon } from '@/lib/daemon-context'
-import { repositoryLabel, reviewFiles, reviewRepository, syncFailure } from '@/lib/git-review'
+import { repositoryLabel, reviewDiscardScope, reviewFiles, reviewRepository, syncFailure } from '@/lib/git-review'
 import { backgroundStatusKey, useI18n } from '@/lib/i18n'
 import { useMacLikePlatform } from '@/lib/platform'
 import { reviewDiffSourceLabel } from '@/lib/review-diff'
@@ -1414,9 +1416,29 @@ function DiffSurface({
   const disabled = !connected || busy || repos.isFetching || repos.isError || !current?.status
   const stageDisabled = disabled || diffQuery.isFetching || diffQuery.isError
 
-  async function changeRepository(action: 'fetch' | 'pull' | 'stage' | 'unstage', path?: string) {
+  async function changeRepository(
+    action: 'fetch' | 'pull' | 'stage' | 'unstage' | 'discardFile' | 'discardAll',
+    path?: string,
+  ) {
     if (!client || !root || disabled || (action === 'pull' && unsaved)) return
+    if ((action === 'discardFile' || action === 'discardAll') && unsaved) {
+      toast.error(t('repositories.save_before_discard'))
+      return
+    }
     const repo = repositoryLabel(cwd, root)
+    const scope = action === 'discardAll' ? (reviewDiscardScope(source) ?? 'all') : (reviewDiscardScope(source) ?? 'all')
+    if (action === 'discardFile') {
+      if (!path || stageDisabled) return
+      const prompt = scope === 'unstaged'
+        ? `${t('diff.discard_unstaged_file_confirm', { path })}\n\n${t('diff.discard_unstaged_file_detail', { repo })}`
+        : `${t('diff.discard_file_confirm', { path })}\n\n${t('diff.discard_file_detail', { repo })}`
+      if (!window.confirm(prompt)) return
+    } else if (action === 'discardAll') {
+      const prompt = scope === 'unstaged'
+        ? `${t('repositories.discard_unstaged_all_confirm', { repo })}\n\n${t('repositories.discard_unstaged_all_detail')}`
+        : `${t('repositories.discard_all_confirm', { repo })}\n\n${t('repositories.discard_all_detail')}`
+      if (!window.confirm(prompt)) return
+    }
     try {
       await run(async () => {
         try {
@@ -1424,11 +1446,23 @@ function DiffSurface({
             if (action === 'pull') await pullRepository(client, root)
             else await fetchRepository(client, root)
             toast.success(t(action === 'pull' ? 'repositories.pulled' : 'repositories.fetched', { repo }))
+          } else if (action === 'discardAll') {
+            await discardRepositoryChanges(client, cwd, root, scope)
+            toast.success(t(scope === 'unstaged' ? 'repositories.discarded_unstaged_all' : 'repositories.discarded_all', { repo }))
+          } else if (action === 'discardFile' && path) {
+            await discardReviewFile(client, cwd, root, path, scope)
+            toast.success(t('diff.discarded_file', { path }))
           } else if (path && !stageDisabled) {
             await setReviewFileStaged(client, cwd, root, path, action === 'stage')
           }
         } finally {
-          await invalidateGitQueries(queryClient, address, cwd, action === 'pull', root)
+          await invalidateGitQueries(
+            queryClient,
+            address,
+            cwd,
+            action === 'pull' || action === 'discardAll' || action === 'discardFile',
+            root,
+          )
         }
       })
     } catch (error) {
@@ -1436,6 +1470,10 @@ function DiffSurface({
         toast.error(t('repositories.busy'))
       } else if (action === 'stage' || action === 'unstage') {
         toast.error(t(action === 'stage' ? 'diff.stage_failed' : 'diff.unstage_failed', { path: path ?? '', repo }))
+      } else if (action === 'discardFile') {
+        toast.error(t('diff.discard_failed', { path: path ?? '', repo }))
+      } else if (action === 'discardAll') {
+        toast.error(t('repositories.discard_failed', { repo }))
       } else {
         toast.error(t(syncFailure(error), { action: action === 'pull' ? 'Pull' : 'Fetch' }))
       }
@@ -1484,6 +1522,7 @@ function DiffSurface({
           }}
           onPublish={onPublish}
           onSync={(pull) => void changeRepository(pull ? 'pull' : 'fetch')}
+          onDiscardAll={() => void changeRepository('discardAll')}
         />
       ) : null}
       {repos.isError ? <span role="alert">{t('repositories.failed')}</span> : null}
@@ -1595,7 +1634,7 @@ function DiffSurface({
                       <span {...stylex.props(styles.treeName)}>{file.path}</span>
                       <span style={{ fontSize: 10, opacity: 0.65 }}>{file.status}</span>
                     </button>
-                    {root && (file.canStage || file.canUnstage) ? (
+                    {root && (file.canStage || file.canUnstage || file.canDiscard) ? (
                       <>
                         {file.canStage ? (
                           <Button variant="ghost" size="sm" disabled={stageDisabled}
@@ -1608,6 +1647,14 @@ function DiffSurface({
                             title={t('diff.unstage_file', { path: file.path, repo: root })}
                             aria-label={t('diff.unstage_file', { path: file.path, repo: root })}
                             onClick={() => void changeRepository('unstage', file.path)}>−</Button>
+                        ) : null}
+                        {file.canDiscard ? (
+                          <Button variant="ghost" size="sm" disabled={stageDisabled}
+                            title={t(source === 'unstaged' ? 'diff.discard_unstaged_file' : 'diff.discard_file', { path: file.path, repo: root })}
+                            aria-label={t(source === 'unstaged' ? 'diff.discard_unstaged_file' : 'diff.discard_file', { path: file.path, repo: root })}
+                            onClick={() => void changeRepository('discardFile', file.path)}>
+                            <LauncherIcon name="rewind" size="xs" />
+                          </Button>
                         ) : null}
                       </>
                     ) : null}

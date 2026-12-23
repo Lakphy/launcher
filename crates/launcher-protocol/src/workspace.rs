@@ -19,6 +19,16 @@ pub enum ReviewDiffSource {
     Branch,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum DiscardScope {
+    /// Revert both staged and unstaged changes back to HEAD (deleting untracked/new files).
+    #[default]
+    All,
+    /// Revert only unstaged working-tree changes back to the index (deleting untracked files).
+    Unstaged,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewDiffData {
@@ -173,6 +183,24 @@ pub enum WorkspaceOperation {
         relative_path: PathBuf,
         staged: bool,
     },
+    DiscardReviewFile {
+        #[ts(type = "string")]
+        cwd: PathBuf,
+        #[ts(type = "string")]
+        repository: PathBuf,
+        #[ts(type = "string")]
+        relative_path: PathBuf,
+        #[serde(default)]
+        scope: DiscardScope,
+    },
+    DiscardRepositoryChanges {
+        #[ts(type = "string")]
+        cwd: PathBuf,
+        #[ts(type = "string")]
+        repository: PathBuf,
+        #[serde(default)]
+        scope: DiscardScope,
+    },
     ReviewCommit {
         #[ts(type = "string")]
         cwd: PathBuf,
@@ -223,6 +251,8 @@ impl WorkspaceOperation {
                 | Self::Commit { .. }
                 | Self::Push { .. }
                 | Self::SetReviewFileStaged { .. }
+                | Self::DiscardReviewFile { .. }
+                | Self::DiscardRepositoryChanges { .. }
                 | Self::ReviewCommit { .. }
                 | Self::ReviewPush { .. }
                 | Self::Fetch { .. }

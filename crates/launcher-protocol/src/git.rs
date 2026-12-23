@@ -49,6 +49,23 @@ pub struct RepoStatus {
     pub uncommitted: usize,
     pub unstaged: usize,
     pub staged: usize,
+    /// Total added and deleted lines across all uncommitted changes (including
+    /// untracked text files).
+    #[serde(default)]
+    pub uncommitted_additions: u64,
+    #[serde(default)]
+    pub uncommitted_deletions: u64,
+    /// Added and deleted lines in unstaged working-tree changes (including
+    /// untracked text files).
+    #[serde(default)]
+    pub unstaged_additions: u64,
+    #[serde(default)]
+    pub unstaged_deletions: u64,
+    /// Added and deleted lines currently staged in the index.
+    #[serde(default)]
+    pub staged_additions: u64,
+    #[serde(default)]
+    pub staged_deletions: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]

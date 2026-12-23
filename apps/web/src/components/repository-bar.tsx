@@ -39,6 +39,31 @@ const styles = stylex.create({
   },
   warning: { color: colors.warning },
   blocked: { opacity: 0.6 },
+  counts: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 8,
+  },
+  statGroup: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+  },
+  statAdd: {
+    color: colors.success,
+    fontWeight: 600,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  statDel: {
+    color: colors.danger,
+    fontWeight: 600,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  statZero: {
+    color: colors.textTertiary,
+    fontWeight: 600,
+    fontVariantNumeric: 'tabular-nums',
+  },
 })
 
 interface RepositoryBarProps {
@@ -50,11 +75,12 @@ interface RepositoryBarProps {
   disabled: boolean
   onSelect: (root: string) => void
   onSync: (pull: boolean) => void
+  onDiscardAll?: () => void
   onPublish: (root: string, pushOnly: boolean) => void
 }
 
 export function RepositoryBar({
-  cwd, overview, current, missing, unsaved, disabled, onSelect, onSync, onPublish,
+  cwd, overview, current, missing, unsaved, disabled, onSelect, onSync, onDiscardAll, onPublish,
 }: RepositoryBarProps) {
   const { t } = useI18n()
   const status = current?.status
@@ -63,7 +89,7 @@ export function RepositoryBar({
   const pullLabel = pullReason ? t(pullReason) : t('repositories.pull', { repo: label })
 
   function counts(row: RepoStatus) {
-    return `${t('diff.source_staged')} ${row.staged} · ${t('diff.source_unstaged')} ${row.unstaged}`
+    return `${t('diff.source_uncommitted')} +${row.uncommitted_additions} -${row.uncommitted_deletions} · ${t('diff.source_staged')} +${row.staged_additions} -${row.staged_deletions}`
   }
   function comparison(row: RepoStatus) {
     if (!row.upstream) return t('repositories.no_upstream')
@@ -98,8 +124,35 @@ export function RepositoryBar({
       ) : current && !status ? <span role="status">{t('repositories.failed')}</span> : null}
       {current && status ? (
         <>
-          <span title={t('repositories.changes', { total: status.uncommitted, staged: status.staged, unstaged: status.unstaged })}>
-            {counts(status)}
+          <span
+            {...stylex.props(styles.counts)}
+            title={t('repositories.changes', {
+              uncommitted_add: status.uncommitted_additions,
+              uncommitted_del: status.uncommitted_deletions,
+              unstaged_add: status.unstaged_additions,
+              unstaged_del: status.unstaged_deletions,
+              staged_add: status.staged_additions,
+              staged_del: status.staged_deletions,
+            })}
+          >
+            <span {...stylex.props(styles.statGroup)}>
+              <span>{t('diff.source_uncommitted')}</span>
+              <span {...stylex.props(status.uncommitted_additions > 0 ? styles.statAdd : styles.statZero)}>
+                +{status.uncommitted_additions}
+              </span>
+              <span {...stylex.props(status.uncommitted_deletions > 0 ? styles.statDel : styles.statZero)}>
+                -{status.uncommitted_deletions}
+              </span>
+            </span>
+            <span {...stylex.props(styles.statGroup)}>
+              <span>{t('diff.source_staged')}</span>
+              <span {...stylex.props(status.staged_additions > 0 ? styles.statAdd : styles.statZero)}>
+                +{status.staged_additions}
+              </span>
+              <span {...stylex.props(status.staged_deletions > 0 ? styles.statDel : styles.statZero)}>
+                -{status.staged_deletions}
+              </span>
+            </span>
           </span>
           <span title={status.upstream && status.divergence ? t('repositories.comparison', {
             upstream: status.upstream, ahead: status.divergence[0], behind: status.divergence[1],
@@ -119,6 +172,15 @@ export function RepositoryBar({
               onClick={() => { if (pullReason) toast.error(pullLabel); else onSync(true) }}>
               Pull
             </Button>
+            {onDiscardAll && status.uncommitted > 0 ? (
+              <Button size="sm" variant="ghost" disabled={disabled}
+                title={t('repositories.discard_all_tip', { repo: label })}
+                aria-label={t('repositories.discard_all_tip', { repo: label })}
+                onClick={onDiscardAll}>
+                <LauncherIcon name="rewind" size="xs" />
+                {t('diff.discard_all')}
+              </Button>
+            ) : null}
             <Button size="sm" variant="primary" disabled={disabled}
               title={t('diff.review_commit', { repo: label })} onClick={() => onPublish(current.root, false)}>
               <LauncherIcon name="gitCommitHorizontal" size="xs" />

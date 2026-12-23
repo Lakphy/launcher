@@ -128,10 +128,8 @@ pub(crate) fn filter_overrides(root: &Path, deadline: Instant) -> anyhow::Result
 }
 
 pub(crate) fn read(root: &Path, deadline: Instant) -> anyhow::Result<RepoStatus> {
-    let mut command = git(root);
-    for setting in filter_overrides(root, deadline)? {
-        command.arg("-c").arg(setting);
-    }
+    let overrides = filter_overrides(root, deadline)?;
+    let mut command = git_with_overrides(root, &overrides);
     command.args([
         "status",
         "--porcelain=v2",
@@ -146,18 +144,124 @@ pub(crate) fn read(root: &Path, deadline: Instant) -> anyhow::Result<RepoStatus>
         ".",
         crate::fs_ext::exclude_write_temps(),
     ]);
-    let (exit, status) = run(&mut command, deadline, parse)?;
+    let (exit, parsed) = run(&mut command, deadline, parse_with_untracked)?;
     ensure!(exit.success(), "git status failed");
+    let mut status = parsed.status;
+    if status.uncommitted == 0 {
+        return Ok(status);
+    }
+
+    let untracked_additions = if parsed.untracked_paths.is_empty() {
+        0
+    } else {
+        crate::git_branch::untracked_paths_line_additions(
+            root,
+            parsed.untracked_paths.iter().map(Vec::as_slice),
+            deadline,
+        )
+    };
+
+    if status.staged > 0 {
+        if let Ok((exit, (added, deleted))) = diff_numstat(root, &overrides, &["--cached", "--"], deadline)
+            && exit.success()
+        {
+            status.staged_additions = added;
+            status.staged_deletions = deleted;
+        }
+    }
+
+    if status.unstaged > 0 {
+        let (tracked_added, tracked_deleted) =
+            match diff_numstat(root, &overrides, &["--"], deadline) {
+                Ok((exit, counts)) if exit.success() => counts,
+                _ => (0, 0),
+            };
+        status.unstaged_additions = tracked_added.saturating_add(untracked_additions);
+        status.unstaged_deletions = tracked_deleted;
+    }
+
+    if status.staged == 0 {
+        status.uncommitted_additions = status.unstaged_additions;
+        status.uncommitted_deletions = status.unstaged_deletions;
+    } else if status.unstaged == 0 {
+        status.uncommitted_additions = status.staged_additions;
+        status.uncommitted_deletions = status.staged_deletions;
+    } else if let Ok((exit, (added, deleted))) =
+        diff_numstat(root, &overrides, &["HEAD", "--"], deadline)
+        && exit.success()
+    {
+        status.uncommitted_additions = added.saturating_add(untracked_additions);
+        status.uncommitted_deletions = deleted;
+    } else if let Ok((exit, tree)) =
+        output(git(root).args(["hash-object", "-t", "tree", "--stdin"]), deadline)
+        && exit.success()
+    {
+        let empty_tree = String::from_utf8_lossy(&tree).trim().to_owned();
+        if !empty_tree.is_empty()
+            && let Ok((exit, (added, deleted))) =
+                diff_numstat(root, &overrides, &[&empty_tree, "--"], deadline)
+            && exit.success()
+        {
+            status.uncommitted_additions = added.saturating_add(untracked_additions);
+            status.uncommitted_deletions = deleted;
+        }
+    }
+
     Ok(status)
 }
 
-fn parse(mut input: impl BufRead) -> anyhow::Result<RepoStatus> {
+fn git_with_overrides(root: &Path, overrides: &[String]) -> Command {
+    let mut command = git(root);
+    for setting in overrides {
+        command.arg("-c").arg(setting);
+    }
+    command
+}
+
+fn diff_numstat(
+    root: &Path,
+    overrides: &[String],
+    extra: &[&str],
+    deadline: Instant,
+) -> anyhow::Result<(ExitStatus, (u64, u64))> {
+    let mut command = git_with_overrides(root, overrides);
+    command
+        .args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--ignore-submodules=dirty",
+            "--numstat",
+        ])
+        .args(extra);
+    let (exit, stdout) = output(&mut command, deadline)?;
+    let counts = if exit.success() {
+        crate::git_branch::numstat_line_counts(&stdout)
+    } else {
+        (0, 0)
+    };
+    Ok((exit, counts))
+}
+
+struct ParsedStatus {
+    status: RepoStatus,
+    untracked_paths: Vec<Vec<u8>>,
+}
+
+#[cfg(test)]
+fn parse(input: impl BufRead) -> anyhow::Result<RepoStatus> {
+    Ok(parse_with_untracked(input)?.status)
+}
+
+fn parse_with_untracked(mut input: impl BufRead) -> anyhow::Result<ParsedStatus> {
     let mut branch = None;
     let mut oid = None;
     let mut upstream = None;
     let mut divergence = None;
     let (mut staged, mut unstaged, mut uncommitted) = (0, 0, 0);
     let mut deleted = HashSet::new();
+    let mut untracked_paths = Vec::new();
     let mut record = Vec::new();
     while input.read_until(0, &mut record)? != 0 {
         ensure!(record.pop() == Some(0), "truncated git status");
@@ -201,6 +305,7 @@ fn parse(mut input: impl BufRead) -> anyhow::Result<RepoStatus> {
             [b'?', b' ', path @ ..] if !path.ends_with(b"/") => {
                 unstaged += 1;
                 uncommitted += usize::from(!deleted.contains(path));
+                untracked_paths.push(path.to_vec());
             }
             [b'u', b' ', ..] => {
                 // An unresolved conflict has no staged resolution.
@@ -215,13 +320,22 @@ fn parse(mut input: impl BufRead) -> anyhow::Result<RepoStatus> {
     if branch == "(detached)" {
         branch = format!("HEAD · {}", oid.context("missing detached HEAD")?);
     }
-    Ok(RepoStatus {
-        branch,
-        upstream,
-        divergence,
-        staged,
-        unstaged,
-        uncommitted,
+    Ok(ParsedStatus {
+        status: RepoStatus {
+            branch,
+            upstream,
+            divergence,
+            staged,
+            unstaged,
+            uncommitted,
+            uncommitted_additions: 0,
+            uncommitted_deletions: 0,
+            unstaged_additions: 0,
+            unstaged_deletions: 0,
+            staged_additions: 0,
+            staged_deletions: 0,
+        },
+        untracked_paths,
     })
 }
 
@@ -321,6 +435,79 @@ mod tests {
         assert_eq!(status.uncommitted, 3);
         assert_eq!(status.staged, 1);
         assert_eq!(status.unstaged, 3);
+        assert_eq!(
+            (status.staged_additions, status.staged_deletions),
+            (1, 0)
+        );
+        assert_eq!(
+            (status.unstaged_additions, status.unstaged_deletions),
+            (3, 1)
+        );
+        assert_eq!(
+            (status.uncommitted_additions, status.uncommitted_deletions),
+            (3, 0)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reports_staged_unstaged_and_uncommitted_line_counts() {
+        let root = std::env::temp_dir().join(format!("launcher-status-lines-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let run = |args: &[&str]| {
+            let output = command_env::output(
+                git(&root)
+                    .args([
+                        "-c",
+                        "user.name=Launcher",
+                        "-c",
+                        "user.email=test@example.invalid",
+                    ])
+                    .args(args),
+            )
+            .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["init", "-b", "main"]);
+        fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-m", "initial"]);
+
+        // Clean repository reports zero line counts.
+        let clean = read(&root, Instant::now() + Duration::from_secs(15)).unwrap();
+        assert_eq!(clean.uncommitted, 0);
+        assert_eq!(
+            (
+                clean.uncommitted_additions,
+                clean.uncommitted_deletions,
+                clean.staged_additions,
+                clean.staged_deletions,
+                clean.unstaged_additions,
+                clean.unstaged_deletions,
+            ),
+            (0, 0, 0, 0, 0, 0)
+        );
+
+        // Stage one line change, then make an additional unstaged edit + untracked file.
+        fs::write(root.join("a.txt"), "one\nTWO\nthree\nfour\n").unwrap();
+        run(&["add", "a.txt"]);
+        fs::write(root.join("a.txt"), "one\nTWO\nfour\nfive\n").unwrap();
+        fs::write(root.join("new.txt"), "alpha\nbeta\n").unwrap();
+
+        let status = read(&root, Instant::now() + Duration::from_secs(15)).unwrap();
+        assert_eq!((status.staged_additions, status.staged_deletions), (2, 1));
+        assert_eq!(
+            (status.unstaged_additions, status.unstaged_deletions),
+            (3, 1)
+        );
+        assert_eq!(
+            (status.uncommitted_additions, status.uncommitted_deletions),
+            (5, 2)
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

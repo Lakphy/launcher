@@ -9,6 +9,16 @@ pub(super) enum FileActionSite {
     Sticky,
 }
 
+fn review_discard_scope(source: ReviewDiffSource) -> Option<launcher_client::DiscardScope> {
+    match source {
+        ReviewDiffSource::Uncommitted | ReviewDiffSource::Staged => {
+            Some(launcher_client::DiscardScope::All)
+        }
+        ReviewDiffSource::Unstaged => Some(launcher_client::DiscardScope::Unstaged),
+        ReviewDiffSource::Committed | ReviewDiffSource::Branch => None,
+    }
+}
+
 impl Launcher {
     fn review_checkout(&self) -> Option<(&Path, &str)> {
         let target = &self.right_panel_diff_target;
@@ -35,6 +45,55 @@ impl Launcher {
         let generation = self.right_panel_diff_generation;
         let theme = Theme::current(cx);
         let disabled = self.commit_operation.is_some() || self.repository_busy(root);
+        let discard_scope = review_discard_scope(self.right_panel_diff_target.source);
+        let has_files = self
+            .right_panel_diff_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| !snapshot.files.is_empty());
+        let discard_all = discard_scope.filter(|_| has_files).map(|scope| {
+            let root = root.to_owned();
+            let repo_label = label.to_owned();
+            let discard_disabled =
+                disabled || self.right_panel_diff_loading || self.right_panel_diff_error.is_some();
+            let pending = self.repository_discard_pending(&root);
+            let focus = self.transcript_control_focus("review-discard-all", cx);
+            let tip = match scope {
+                launcher_client::DiscardScope::All => {
+                    tr!("repositories.discard_all_tip", repo = label)
+                }
+                launcher_client::DiscardScope::Unstaged => {
+                    tr!("repositories.discard_unstaged_all_tip", repo = label)
+                }
+            };
+            button(
+                "review-discard-all",
+                ButtonVariant::Destructive,
+                ButtonSize::Sm,
+                discard_disabled,
+                &theme,
+            )
+            .track_focus(&focus)
+            .tab_stop(!discard_disabled)
+            .tooltip(Tooltip::text(tip))
+            .child(if pending {
+                motion::spin(icon("icons/loader-circle.svg", 13.0, theme.text_secondary))
+            } else {
+                icon("icons/rewind.svg", 14.0, theme.text_secondary).into_any_element()
+            })
+            .when(!compact, |el| el.child(tr!("diff.discard_all")))
+            .on_activation(cx, move |this, window, cx| {
+                if !discard_disabled && this.current_review_action(generation, &root) {
+                    this.confirm_discard_repository_changes(
+                        this.right_panel_diff_target.workspace.clone(),
+                        root.clone(),
+                        repo_label.clone(),
+                        scope,
+                        window,
+                        cx,
+                    );
+                }
+            })
+        });
         let controls = [
             (
                 "review-commit",
@@ -57,6 +116,7 @@ impl Launcher {
                 .items_center()
                 .flex_none()
                 .gap(px(6.0))
+                .children(discard_all)
                 .children(
                     controls
                         .into_iter()
@@ -188,6 +248,81 @@ impl Launcher {
                 );
             });
             controls = controls.child(item);
+        }
+        if let Some(scope) = review_discard_scope(self.right_panel_diff_target.source) {
+            let id = match site {
+                FileActionSite::Tree => "review-tree-discard",
+                FileActionSite::Header => "review-header-discard",
+                FileActionSite::Sticky => "review-sticky-discard",
+            };
+            let focus = self.transcript_control_focus(format!("{id}-{index}"), cx);
+            let root = root.to_path_buf();
+            let repo_label = label.to_owned();
+            let pending = self.file_discard_pending(&root, &file.path);
+            let tip = match scope {
+                launcher_client::DiscardScope::All => {
+                    tr!("diff.discard_file", path = &file.path, repo = label)
+                }
+                launcher_client::DiscardScope::Unstaged => {
+                    tr!("diff.discard_unstaged_file", path = &file.path, repo = label)
+                }
+            };
+            let discard = button(
+                (id, index),
+                ButtonVariant::Ghost,
+                ButtonSize::Sm,
+                disabled,
+                &theme,
+            )
+            .track_focus(&focus)
+            .tab_stop(!disabled)
+            .when(labels, |el| el.bg(theme.overlay).px(px(7.0)).gap(px(3.0)))
+            .when(!labels, |el| el.px_0().w(px(22.0)).h(px(22.0)))
+            .when(!disabled, |el| {
+                el.hover(|style| {
+                    style
+                        .bg(theme.danger_soft)
+                        .border_color(theme.danger_border())
+                        .text_color(theme.danger)
+                })
+                .active(|style| style.bg(theme.danger_soft))
+            })
+            .tooltip(Tooltip::text(tip))
+            .child(if pending {
+                motion::spin(icon("icons/loader-circle.svg", 13.0, theme.text_secondary))
+            } else {
+                icon("icons/rewind.svg", 13.5, theme.text_secondary).into_any_element()
+            })
+            .when(labels, |el| el.child(tr!("diff.discard")))
+            .on_activation(cx, move |this, window, cx| {
+                if disabled
+                    || this.right_panel_diff_error.is_some()
+                    || !this.current_review_action(generation, &root)
+                {
+                    return;
+                }
+                let Some(file) = this
+                    .right_panel_diff_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.files.get(index))
+                else {
+                    return;
+                };
+                if site == FileActionSite::Tree {
+                    this.transcript_control_focus("right-panel-diff-tree", cx)
+                        .focus(window, cx);
+                }
+                this.confirm_discard_review_file(
+                    this.right_panel_diff_target.workspace.clone(),
+                    root.clone(),
+                    repo_label.clone(),
+                    file.path.clone(),
+                    scope,
+                    window,
+                    cx,
+                );
+            });
+            controls = controls.child(discard);
         }
         Some(controls)
     }

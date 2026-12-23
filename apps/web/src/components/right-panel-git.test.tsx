@@ -47,6 +47,9 @@ const path = 'src/new file.ts'
 const clean: RepoStatus = {
   branch: 'main', upstream: 'origin/main', divergence: [0, 1],
   staged: 0, unstaged: 0, uncommitted: 0,
+  uncommitted_additions: 0, uncommitted_deletions: 0,
+  unstaged_additions: 0, unstaged_deletions: 0,
+  staged_additions: 0, staged_deletions: 0,
 }
 
 function pressSaveShortcut() {
@@ -75,7 +78,15 @@ async function renderPanel(legacy = false, editPath = 'packages/nested/' + path)
       case 'inspectBranches': {
         if (legacy) return { type: 'branches', snapshot: null }
         const status = state.dirty
-          ? { ...clean, uncommitted: 1, staged: Number(state.staged), unstaged: Number(!state.staged) }
+          ? {
+            ...clean,
+            uncommitted: 1,
+            staged: Number(state.staged),
+            unstaged: Number(!state.staged),
+            uncommitted_additions: 1,
+            staged_additions: Number(state.staged),
+            unstaged_additions: Number(!state.staged),
+          }
           : clean
         const entries = [{ root: cwd, status: clean }]
         if (state.available) entries.push({ root: repository, status })
@@ -95,6 +106,11 @@ async function renderPanel(legacy = false, editPath = 'packages/nested/' + path)
       }
       case 'setReviewFileStaged':
         state.staged = operation.staged
+        return { type: 'ack' }
+      case 'discardReviewFile':
+      case 'discardRepositoryChanges':
+        state.dirty = false
+        state.staged = false
         return { type: 'ack' }
       case 'fetch':
       case 'pull':
@@ -371,4 +387,37 @@ test('a second session protects edits to the same checkout across worktree chang
   await first.showWorkspace('/unrelated')
   expect(second.button('Pull')?.getAttribute('aria-disabled')).toBe('true')
   await first.showWorkspace(cwd)
+})
+
+test('discarding a single file or all repository changes requires confirmation and updates status', async () => {
+  const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true)
+  vi.stubGlobal('confirm', confirm)
+  const { click, button, operations, state } = await renderPanel()
+  const discardFileLabel = `Discard all changes in ${path} · ${repository}`
+  expect(button(discardFileLabel)).toBeDefined()
+  await click(discardFileLabel)
+  expect(operations.some((op) => op.type === 'discardReviewFile')).toBe(false)
+  await click(discardFileLabel)
+  expect(operations).toContainEqual({
+    type: 'discardReviewFile',
+    cwd,
+    repository,
+    relative_path: path,
+    scope: 'all',
+  })
+  expect(state.dirty).toBe(false)
+
+  state.dirty = true
+  await click('Refresh')
+  confirm.mockReturnValueOnce(true)
+  const discardAllLabel = 'Discard all uncommitted changes in packages/nested'
+  expect(button(discardAllLabel)).toBeDefined()
+  await click(discardAllLabel)
+  expect(operations).toContainEqual({
+    type: 'discardRepositoryChanges',
+    cwd,
+    repository,
+    scope: 'all',
+  })
+  expect(state.dirty).toBe(false)
 })

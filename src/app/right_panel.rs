@@ -2291,6 +2291,28 @@ impl Launcher {
             })
     }
 
+    pub(super) fn repository_file_has_unsaved_edits(
+        &self,
+        root: &Path,
+        relative_path: &str,
+    ) -> bool {
+        let target = root.join(relative_path);
+        self.right_panel_file_editors
+            .iter()
+            .chain(
+                self.right_panel_session_states
+                    .values()
+                    .flat_map(|panel| &panel.file_editors),
+            )
+            .any(|(path, editor)| {
+                editor.dirty
+                    && editor
+                        .workspace
+                        .as_deref()
+                        .is_some_and(|workspace| workspace.join(path) == target)
+            })
+    }
+
     fn right_panel_surface_is_dirty(&self, surface: &RightPanelSurface) -> bool {
         match surface {
             RightPanelSurface::Files => self
@@ -4522,15 +4544,15 @@ impl Launcher {
     ) -> AnyElement {
         let theme = Theme::current(cx);
         let selected = self.right_panel_diff_target.source;
-        let narrow = panel_width < 660.0;
-        let compact = panel_width < 410.0;
+        let narrow = panel_width < 720.0;
+        let compact = panel_width < 460.0;
         let mut publish = self.review_publish_controls(compact, cx);
         let picker_width = if !narrow {
-            (panel_width * 0.35).min(320.0)
+            (panel_width * 0.32).min(300.0)
         } else if compact {
-            (panel_width - 112.0).max(84.0)
+            (panel_width - 144.0).max(84.0)
         } else {
-            panel_width - 204.0
+            (panel_width - 280.0).max(84.0)
         };
         let mut repository = self.render_review_repository_picker(
             self.right_panel_diff_target.repository.as_deref(),
@@ -5322,7 +5344,10 @@ impl Launcher {
                                     } else {
                                         theme.text_secondary
                                     })
-                                    .tooltip(Tooltip::text(path.clone()))
+                                    .tooltip(Tooltip::text(format!(
+                                        "{path} · +{} -{}",
+                                        file.additions, file.deletions
+                                    )))
                                     .child(name),
                             )
                             .child(

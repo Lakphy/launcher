@@ -60,4 +60,4 @@ pub use protocol::{
     WireDriverStartOptions, WireSessionOptions,
 };
 pub use settings::DaemonSettings;
-pub use workspace::{WorkspaceOperation, WorkspaceResult};
+pub use workspace::{DiscardScope, WorkspaceOperation, WorkspaceResult};

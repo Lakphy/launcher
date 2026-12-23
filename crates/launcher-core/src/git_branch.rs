@@ -160,7 +160,7 @@ fn worktree_line_counts(cwd: &Path, deadline: Instant) -> anyhow::Result<(u64, u
     ))
 }
 
-fn numstat_line_counts(output: &[u8]) -> (u64, u64) {
+pub(crate) fn numstat_line_counts(output: &[u8]) -> (u64, u64) {
     String::from_utf8_lossy(output)
         .lines()
         .fold((0, 0), |(additions, deletions), line| {
@@ -205,13 +205,23 @@ fn untracked_until(repository: &Path, deadline: Instant) -> u64 {
         return 0;
     }
 
+    untracked_paths_line_additions(
+        repository,
+        stdout
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty()),
+        deadline,
+    )
+}
+
+pub(crate) fn untracked_paths_line_additions<'a>(
+    repository: &Path,
+    paths: impl IntoIterator<Item = &'a [u8]>,
+    deadline: Instant,
+) -> u64 {
     let mut remaining_bytes = MAX_UNTRACKED_TOTAL_BYTES;
     let mut additions = 0_u64;
-    for path in stdout
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-        .take(MAX_UNTRACKED_FILES)
-    {
+    for path in paths.into_iter().take(MAX_UNTRACKED_FILES) {
         if remaining_bytes == 0 || Instant::now() >= deadline {
             break;
         }

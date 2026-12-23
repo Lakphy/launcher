@@ -1,4 +1,4 @@
-import type { Repository, RepoStatus, ReviewDiffData } from '@launcher/client'
+import type { DiscardScope, Repository, RepoStatus, ReviewDiffData, ReviewDiffSource } from '@launcher/client'
 import { mergeReviewDiffFiles, type ReviewDiffFileShape } from './right-panel-state'
 
 function directory(path: string) {
@@ -65,12 +65,19 @@ export function syncFailure(cause: unknown) {
   return 'repositories.sync_failed'
 }
 
+export function reviewDiscardScope(source: ReviewDiffSource): DiscardScope | null {
+  if (source === 'uncommitted' || source === 'staged') return 'all'
+  if (source === 'unstaged') return 'unstaged'
+  return null
+}
+
 export function reviewFiles(parsed: readonly ReviewDiffFileShape[], data?: ReviewDiffData) {
   if (!data) return []
   const files = mergeReviewDiffFiles(parsed, data.numstat)
   const combined = data.source === 'uncommitted'
   const staged = new Set(combined ? data.stagedPaths : [])
   const unstaged = new Set(combined ? data.unstagedPaths : [])
+  const discardable = reviewDiscardScope(data.source) !== null
   // A change in the working tree can exactly cancel an indexed change. There
   // is then no HEAD-to-worktree patch, but both actions are still valid.
   if (combined) {
@@ -83,10 +90,13 @@ export function reviewFiles(parsed: readonly ReviewDiffFileShape[], data?: Revie
   }
   return files.map((file) => {
     const safe = !file.path.includes('\uFFFD')
+    const canStage = safe && (data.source === 'unstaged' || unstaged.has(file.path))
+    const canUnstage = safe && (data.source === 'staged' || staged.has(file.path))
     return {
       ...file,
-      canStage: safe && (data.source === 'unstaged' || unstaged.has(file.path)),
-      canUnstage: safe && (data.source === 'staged' || staged.has(file.path)),
+      canStage,
+      canUnstage,
+      canDiscard: safe && discardable && (canStage || canUnstage),
     }
   })
 }
