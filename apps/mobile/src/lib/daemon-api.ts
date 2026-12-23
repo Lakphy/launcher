@@ -239,39 +239,7 @@ export async function browseDaemonDirectory(
   return response.result;
 }
 
-export function createProject(
-  rawPath: string,
-  id: string,
-  createdAt = Math.floor(Date.now() / 1_000),
-): Project {
-  const input = rawPath.trim();
-  if (!input.startsWith('/') && !/^[a-z]:[\\/]/i.test(input)) {
-    throw new Error('Enter an absolute path on the daemon host');
-  }
-  const path = input === '/' ? input : input.replace(/[\\/]+$/, '');
-  const name = path.split(/[\\/]/).filter(Boolean).at(-1) ?? 'Project';
-  return { id, name, path, created_at: createdAt };
-}
-
-export async function persistProject(
-  client: LauncherClient,
-  candidate: Project,
-): Promise<{ project: Project; taskState: TaskState }> {
-  const current = await loadTaskState(client);
-  const existing = current.projects.find((project) => project.path === candidate.path);
-  if (existing) return { project: existing, taskState: current };
-  const projects = [...current.projects, candidate];
-  expectResponse(
-    await client.request({
-      type: 'saveTaskState',
-      projects,
-      liveSessionIds: current.sessions.map((session) => session.id),
-      sessions: [],
-    }),
-    'taskStateSaved',
-  );
-  return { project: candidate, taskState: { ...current, projects } };
-}
+export { persistProject } from '@launcher/client';
 
 export async function createProjectlessWorkspace(client: LauncherClient): Promise<string> {
   const response = expectResponse(
@@ -405,23 +373,11 @@ export async function listComposerFiles(client: LauncherClient, root: string): P
   return response.result.entries;
 }
 
-export async function readWorkspaceTextFile(
-  client: LauncherClient,
-  root: string,
-  relativePath: string,
-): Promise<string> {
-  const response = expectResponse(
-    await client.request({
-      type: 'workspace',
-      operation: { type: 'readTextFile', root, relative_path: relativePath },
-    }),
-    'workspace',
-  );
-  if (response.result.type !== 'textFile') {
-    throw new Error('The daemon returned an unexpected file response');
-  }
-  return response.result.content;
-}
+export {
+  readHostText as readWorkspaceTextFile,
+  writeHostText as writeWorkspaceTextFile,
+  saveHostTextAs as saveWorkspaceTextAs,
+} from '@launcher/client';
 
 export async function collectWorkspaceDiff(
   client: LauncherClient,
@@ -461,7 +417,9 @@ export async function persistSession(
     }),
     'taskStateSaved',
   );
-  return response.sessions.find((item) => item.id === session.id) ?? session;
+  const saved = response.sessions.find((item) => item.id === session.id);
+  if (!saved) throw new Error('The task no longer exists on this daemon.');
+  return saved;
 }
 
 function expectResponse<T extends ResponsePayload['type']>(

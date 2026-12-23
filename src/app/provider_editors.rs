@@ -82,6 +82,7 @@ impl ProviderEditorModal {
 }
 
 pub(super) struct SkillEditorState {
+    source: launcher_client::DaemonClient,
     pub(super) id: Uuid,
     pub(super) provider: ProviderKind,
     pub(super) project_root: Option<PathBuf>,
@@ -99,6 +100,7 @@ pub(super) struct SkillEditorState {
 }
 
 pub(super) struct McpEditorState {
+    source: launcher_client::DaemonClient,
     pub(super) id: Uuid,
     pub(super) provider: ProviderKind,
     pub(super) project_root: Option<PathBuf>,
@@ -411,6 +413,7 @@ impl Launcher {
         let focus = name_input.read(cx).focus();
         self.provider_page.pending_delete = None;
         self.provider_page.editor_modal = Some(ProviderEditorModal::Skill(SkillEditorState {
+            source: self.daemon.client(),
             id: Uuid::new_v4(),
             provider,
             project_root,
@@ -445,6 +448,7 @@ impl Launcher {
         let window_handle = window.window_handle();
         self.provider_page.pending_delete = None;
         self.provider_page.editor_modal = Some(ProviderEditorModal::Skill(SkillEditorState {
+            source: self.daemon.client(),
             id,
             provider,
             project_root: project_root.clone(),
@@ -543,6 +547,13 @@ impl Launcher {
         if editor.loading || editor.load_failed || editor.saving {
             return;
         }
+        let daemon = editor.source.clone();
+        if daemon.is_disconnected() || !daemon.same_connection(&self.daemon.client()) {
+            editor.error =
+                Some("Host connection changed. Reopen this editor before saving.".into());
+            cx.notify();
+            return;
+        }
         let id = editor.id;
         let provider = editor.provider;
         let project_root = editor.project_root.clone();
@@ -569,7 +580,6 @@ impl Launcher {
         }
         cx.notify();
 
-        let daemon = self.daemon.client();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -705,6 +715,7 @@ impl Launcher {
         let focus = name_input.read(cx).focus();
         self.provider_page.pending_delete = None;
         self.provider_page.editor_modal = Some(ProviderEditorModal::Mcp(McpEditorState {
+            source: self.daemon.client(),
             id: Uuid::new_v4(),
             provider,
             project_root,
@@ -748,6 +759,7 @@ impl Launcher {
         let window_handle = window.window_handle();
         self.provider_page.pending_delete = None;
         self.provider_page.editor_modal = Some(ProviderEditorModal::Mcp(McpEditorState {
+            source: self.daemon.client(),
             id,
             provider,
             project_root: project_root.clone(),
@@ -867,6 +879,13 @@ impl Launcher {
         if editor.loading || editor.load_failed || editor.saving {
             return;
         }
+        let daemon = editor.source.clone();
+        if daemon.is_disconnected() || !daemon.same_connection(&self.daemon.client()) {
+            editor.error =
+                Some("Host connection changed. Reopen this editor before saving.".into());
+            cx.notify();
+            return;
+        }
         let id = editor.id;
         let provider = editor.provider;
         let project_root = editor.project_root.clone();
@@ -941,7 +960,6 @@ impl Launcher {
         }
         cx.notify();
 
-        let daemon = self.daemon.client();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()

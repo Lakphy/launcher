@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,19 @@ impl std::fmt::Display for MissingReply {
 }
 
 impl std::error::Error for MissingReply {}
+
+/// Explicit error response. Distinct from a dropped reply or timeout, where
+/// the command may still have been accepted by the daemon.
+#[derive(Debug)]
+struct RejectedReply(String);
+
+impl std::fmt::Display for RejectedReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RejectedReply {}
 
 // Copy only the identifiers needed after the command moves into the socket
 // queue. Never retain a request, serialize it again, or log a remote message.
@@ -179,7 +192,7 @@ struct PendingResponse {
 fn finish_response(pending: PendingResponse, outcome: Option<ResponseOutcome>) {
     let result = match outcome {
         Some(ResponseOutcome::Ok { payload }) => Ok(payload),
-        Some(ResponseOutcome::Error { error }) => Err(anyhow!(error.message)),
+        Some(ResponseOutcome::Error { error }) => Err(RejectedReply(error.message).into()),
         None => Err(MissingReply("invalid launcher-daemon response chunks".into()).into()),
     };
     pending.sender.send(result);
@@ -246,12 +259,53 @@ impl Drop for TerminalSubscription {
     }
 }
 
+/// A preparation and an already installed view can attach to the same
+/// generation on one socket. Dropping either must not close its sibling.
+#[derive(Default)]
+struct RuntimeListeners(Vec<(Uuid, Sender<SequencedEvent>)>);
+
+impl RuntimeListeners {
+    fn deliver(&self, event: SequencedEvent) -> Result<(), SequencedEvent> {
+        let Some(((_, last), rest)) = self.0.split_last() else {
+            return Err(event);
+        };
+        // The ordinary single-view path transfers ownership without cloning.
+        let mut sent = false;
+        for (_, listener) in rest {
+            sent |= listener.send(event.clone()).is_ok();
+        }
+        match last.send(event) {
+            Err(error) if !sent => Err(error.0),
+            _ => Ok(()),
+        }
+    }
+}
+
+pub struct RuntimeSubscription {
+    inner: Arc<ClientInner>,
+    key: (Uuid, Uuid),
+    id: Uuid,
+    events: Receiver<SequencedEvent>,
+}
+
+impl RuntimeSubscription {
+    pub fn events(&self) -> &Receiver<SequencedEvent> {
+        &self.events
+    }
+}
+
+impl Drop for RuntimeSubscription {
+    fn drop(&mut self) {
+        self.inner.remove_listener(self.key, self.id);
+    }
+}
+
 struct ClientInner {
     connection: Option<Uuid>,
     info: DaemonInfo,
     transfers: Transfers,
     pending: Mutex<HashMap<Uuid, PendingResponse>>,
-    sessions: Mutex<HashMap<(Uuid, Uuid), Sender<SequencedEvent>>>,
+    sessions: Mutex<HashMap<(Uuid, Uuid), RuntimeListeners>>,
     terminals: Mutex<TerminalRoutes>,
     pending_events: Mutex<HashMap<(Uuid, Uuid), VecDeque<SequencedEvent>>>,
     task_state_subscribers: Mutex<Vec<Sender<u64>>>,
@@ -260,12 +314,32 @@ struct ClientInner {
     quota_subscribers: Mutex<Vec<Sender<ProviderKind>>>,
     last_sequences: Mutex<HashMap<(Uuid, Uuid), LastSequence>>,
     disconnected: AtomicBool,
+    // The low bit records access. A revocation also retires outstanding
+    // authorization replies which may have been delayed on a worker.
+    computer_access: AtomicUsize,
     resync: Mutex<HashSet<Uuid>>,
     awaiting_snapshot: Mutex<HashSet<Uuid>>,
     active_turns: Mutex<HashSet<(Uuid, Uuid)>>,
 }
 
 impl ClientInner {
+    fn remove_listener(&self, key: (Uuid, Uuid), id: Uuid) {
+        let mut sessions = self.sessions.lock();
+        if let Some(listeners) = sessions.get_mut(&key) {
+            listeners.0.retain(|(owner, _)| *owner != id);
+            if !listeners.0.is_empty() {
+                return;
+            }
+        }
+        sessions.remove(&key);
+        // On disconnect the supervisor still needs the resume cursor.
+        if !self.disconnected.load(Ordering::Acquire) {
+            self.pending_events.lock().remove(&key);
+            self.last_sequences.lock().remove(&key);
+        }
+        self.active_turns.lock().remove(&key);
+    }
+
     fn diagnostic(&self, name: &'static str) -> Diagnostic {
         let mut event = Diagnostic::new(name);
         event.connection = self.connection;
@@ -360,6 +434,7 @@ impl DaemonClient {
             expected_instance_id: None,
             supports_chunks: None,
             supports_provider_receipts: None,
+            supports_daemon_runtime: None,
             transfer_only: None,
             probe_only: Some(true),
         };
@@ -409,14 +484,24 @@ impl DaemonClient {
         token: String,
         resume_from: Vec<ReplayCursor>,
     ) -> anyhow::Result<Self> {
-        Self::connect_endpoint(
+        let client = Self::connect_endpoint(
             url::Url::parse(&format!("ws://{address}/v1"))?,
             token,
             resume_from,
             true,
             None,
             None,
-        )
+        )?;
+        if cfg!(debug_assertions)
+            && client
+                .daemon_info()
+                .capabilities
+                .iter()
+                .any(|c| c == "computerUseDev")
+        {
+            client.authorize_computer(crate::process::computer_use_host_key())?;
+        }
+        Ok(client)
     }
 
     fn connect_endpoint(
@@ -468,6 +553,7 @@ impl DaemonClient {
                 expected_instance_id,
                 supports_chunks: Some(true),
                 supports_provider_receipts: Some(true),
+                supports_daemon_runtime: Some(true),
                 transfer_only: transfer_epoch.map(|_| true),
                 probe_only: None,
             })
@@ -605,6 +691,7 @@ impl DaemonClient {
             quota_subscribers: Mutex::new(Vec::new()),
             last_sequences: Mutex::new(last_sequences),
             disconnected: AtomicBool::new(connection.is_none()),
+            computer_access: AtomicUsize::new(0),
             awaiting_snapshot: Mutex::new(resync.clone()),
             resync: Mutex::new(resync),
             active_turns: Mutex::default(),
@@ -710,8 +797,8 @@ impl DaemonClient {
             }
             if let Some(tx) = sessions.get(key) {
                 while let Some(event) = events.pop_front() {
-                    if let Err(error) = tx.send(event) {
-                        events.push_front(error.0);
+                    if let Err(event) = tx.deliver(event) {
+                        events.push_front(event);
                         break;
                     }
                 }
@@ -751,16 +838,34 @@ impl DaemonClient {
     }
 
     pub fn subscribe(&self, session_id: Uuid, runtime_id: Uuid) -> Receiver<SequencedEvent> {
-        let (events, receiver) = unbounded();
+        self.add_listener((session_id, runtime_id), Uuid::nil())
+    }
+
+    pub fn subscribe_runtime(&self, session_id: Uuid, runtime_id: Uuid) -> RuntimeSubscription {
         let key = (session_id, runtime_id);
+        let id = Uuid::new_v4();
+        RuntimeSubscription {
+            inner: self.inner.clone(),
+            key,
+            id,
+            events: self.add_listener(key, id),
+        }
+    }
+
+    fn add_listener(&self, key: (Uuid, Uuid), id: Uuid) -> Receiver<SequencedEvent> {
+        let (events, receiver) = unbounded();
         let mut sessions = self.inner.sessions.lock();
         if !self.is_disconnected() {
-            sessions.insert(key, events.clone());
+            let listeners = sessions.entry(key).or_default();
+            if id.is_nil() {
+                listeners.0.retain(|(owner, _)| !owner.is_nil());
+            }
+            listeners.0.push((id, events.clone()));
         }
         // Keep the subscription lock while draining the pre-subscription
         // replay queue. The socket thread takes these locks in the same order,
         // so a new live event cannot overtake older replayed events here.
-        if !self.inner.awaiting_snapshot.lock().contains(&session_id)
+        if !self.inner.awaiting_snapshot.lock().contains(&key.0)
             && let Some(buffered) = self.inner.pending_events.lock().remove(&key)
         {
             for event in buffered {
@@ -804,28 +909,63 @@ impl DaemonClient {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    pub fn authorize_computer(&self, credential: Uuid) -> anyhow::Result<()> {
+        let prior = self.inner.computer_access.load(Ordering::Acquire);
+        anyhow::ensure!(
+            cfg!(debug_assertions)
+                && self
+                    .daemon_info()
+                    .capabilities
+                    .iter()
+                    .any(|c| c == "computerUseDev"),
+            "Computer Use is unavailable"
+        );
+        let reply = self.request(
+            Uuid::nil(),
+            Uuid::nil(),
+            Command::AuthorizeComputerUse { credential },
+        )?;
+        anyhow::ensure!(
+            matches!(reply, ResponsePayload::Ack),
+            "Computer Use authorization failed"
+        );
+        anyhow::ensure!(
+            self.inner
+                .computer_access
+                .compare_exchange(prior, prior | 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+                && !self.is_disconnected(),
+            "Computer Use authorization changed"
+        );
+        Ok(())
+    }
+
+    pub fn computer_authorized(&self) -> bool {
+        cfg!(debug_assertions)
+            && !self.is_disconnected()
+            && self.inner.computer_access.load(Ordering::Acquire) & 1 != 0
+    }
+
     pub fn is_disconnected(&self) -> bool {
         self.inner.disconnected.load(Ordering::Acquire)
     }
 
     pub fn unsubscribe(&self, session_id: Uuid, runtime_id: Uuid) {
-        let key = (session_id, runtime_id);
-        let mut sessions = self.inner.sessions.lock();
-        sessions.remove(&key);
-        // The runtime forwarder also releases its subscription when the
-        // transport dies. The supervisor still needs that socket's cursor
-        // to resume this runtime on the replacement connection.
-        if !self.is_disconnected() {
-            self.inner.pending_events.lock().remove(&key);
-            self.inner.last_sequences.lock().remove(&key);
-        }
-        self.inner.active_turns.lock().remove(&key);
+        self.inner
+            .remove_listener((session_id, runtime_id), Uuid::nil());
     }
 
     pub fn subscribe_task_state(&self) -> Receiver<u64> {
         let (events, receiver) = unbounded();
         self.inner.task_state_subscribers.lock().push(events);
         receiver
+    }
+
+    pub(crate) fn refresh_observed_settings(&self) {
+        self.inner
+            .settings_subscribers
+            .lock()
+            .retain(|tx| tx.send(0).is_ok());
     }
 
     pub fn subscribe_settings_changes(&self) -> Receiver<u64> {
@@ -844,6 +984,54 @@ impl DaemonClient {
         let (events, receiver) = unbounded();
         self.inner.quota_subscribers.lock().push(events);
         receiver
+    }
+
+    /// Keep one authenticated connection alive across every chunk. Dropping
+    /// the final lease closes the lane, including its daemon-side staging area.
+    pub fn transfer_connection(&self) -> anyhow::Result<Arc<DaemonClient>> {
+        let Transfers::Primary {
+            url,
+            token,
+            desktop_child,
+            epoch,
+            active,
+        } = &self.inner.transfers
+        else {
+            return Ok(Arc::new(self.clone()));
+        };
+        let client = {
+            let mut transfer = active.lock();
+            if self.is_disconnected() || self.outgoing.is_closed() {
+                bail!("launcher-daemon is disconnected");
+            }
+            if let Some(client) = transfer.upgrade() {
+                client
+            } else {
+                let client = Arc::new(
+                    Self::connect_endpoint(
+                        url.clone(),
+                        token.clone(),
+                        Vec::new(),
+                        *desktop_child,
+                        self.inner.info.instance_id,
+                        Some(*epoch),
+                    )
+                    .inspect_err(|error| {
+                        let mut event = self.inner.diagnostic("connection.transfer_failed");
+                        event.operation = Some("transfer");
+                        describe_connection_failure(&mut event, error);
+                        event.error();
+                    })?,
+                );
+                *transfer = Arc::downgrade(&client);
+                client
+            }
+        };
+        if self.is_disconnected() {
+            client.interrupt_transfer();
+            bail!("launcher-daemon disconnected during attachment transfer");
+        }
+        Ok(client)
     }
 
     pub fn request(
@@ -874,51 +1062,20 @@ impl DaemonClient {
         }
         if matches!(
             command,
-            Command::StoreBlob { .. }
+            Command::Transfer { .. }
+                | Command::StoreBlob { .. }
                 | Command::ImportAttachment { .. }
                 | Command::ReadBlob { .. }
                 | Command::ReadAttachment { .. }
-        ) && let Transfers::Primary {
-            url,
-            token,
-            desktop_child,
-            epoch,
-            active,
-        } = &self.inner.transfers
+        ) && matches!(self.inner.transfers, Transfers::Primary { .. })
         {
-            let client = {
-                let mut transfer = active.lock();
-                if self.is_disconnected() || self.outgoing.is_closed() {
-                    bail!("launcher-daemon is disconnected");
-                }
-                if let Some(client) = transfer.upgrade() {
-                    client
-                } else {
-                    let client = Arc::new(
-                        Self::connect_endpoint(
-                            url.clone(),
-                            token.clone(),
-                            Vec::new(),
-                            *desktop_child,
-                            self.inner.info.instance_id,
-                            Some(*epoch),
-                        )
-                        .inspect_err(|error| {
-                            let mut event = self.inner.diagnostic("connection.transfer_failed");
-                            event.operation = Some(command.operation_name());
-                            describe_connection_failure(&mut event, error);
-                            event.error();
-                        })?,
-                    );
-                    *transfer = Arc::downgrade(&client);
-                    client
-                }
-            };
-            if self.is_disconnected() {
-                client.interrupt_transfer();
-                bail!("launcher-daemon disconnected during attachment transfer");
-            }
-            return client.request_on_socket(Uuid::new_v4(), session_id, runtime_id, command, None);
+            return self.transfer_connection()?.request_on_socket(
+                Uuid::new_v4(),
+                session_id,
+                runtime_id,
+                command,
+                None,
+            );
         }
         let catalog = matches!(command, Command::LoadTaskState);
         let result = self.request_on_socket(Uuid::new_v4(), session_id, runtime_id, command, None);
@@ -1040,6 +1197,10 @@ impl DaemonClient {
                 Err(MissingReply(format!("timed out waiting for launcher-daemon: {error}")).into())
             }
         }
+    }
+
+    pub fn rejected_reply(error: &anyhow::Error) -> bool {
+        error.is::<RejectedReply>()
     }
 
     /// Queue the request synchronously in WebSocket order. The caller can
@@ -1304,7 +1465,7 @@ pub(super) fn connect_probe(
     connect_socket(url, deadline, false, 64 * 1024)
 }
 
-fn connect_socket(
+pub(super) fn connect_socket(
     url: url::Url,
     deadline: Instant,
     desktop_child: bool,
@@ -1507,6 +1668,29 @@ fn run_client(
                             finish_response(pending, complete.then_some(outcome));
                         }
                     }
+                    ServerMessage::Event(event)
+                        if event.sequence == 0 && event.event.kind == "computerUseUpdated" =>
+                    {
+                        if event.session_id.is_nil()
+                            && event.runtime_id.is_nil()
+                            && event.event.payload["accessRevoked"].as_bool() == Some(true)
+                        {
+                            let _ = inner.computer_access.fetch_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |value| Some((value & !1).wrapping_add(2)),
+                            );
+                            continue;
+                        }
+                        if cfg!(debug_assertions)
+                            && let Some(tx) = inner
+                                .sessions
+                                .lock()
+                                .get(&(event.session_id, event.runtime_id))
+                        {
+                            let _ = tx.deliver(event);
+                        }
+                    }
                     ServerMessage::Event(event) if event.event.kind.starts_with("terminal") => {
                         let key = (event.session_id, event.runtime_id);
                         let mut routes = inner.terminals.lock();
@@ -1560,11 +1744,11 @@ fn run_client(
                             let event = if let Some(events) = sessions.get(&key)
                                 && !inner.awaiting_snapshot.lock().contains(&key.0)
                             {
-                                let Err(error) = events.send(event) else {
+                                let Err(event) = events.deliver(event) else {
                                     continue;
                                 };
                                 sessions.remove(&key);
-                                error.0
+                                event
                             } else {
                                 event
                             };
@@ -2094,7 +2278,12 @@ mod tests {
         let cancel = client.request_control(id, id, Command::Cancel).unwrap();
         server.join().unwrap();
         smol::block_on(cancel).unwrap();
-        assert_eq!(smol::block_on(prompt).unwrap_err().to_string(), "busy");
+        let error = smol::block_on(prompt).unwrap_err();
+        assert_eq!(error.to_string(), "busy");
+        assert!(DaemonClient::rejected_reply(&error));
+        assert!(!DaemonClient::rejected_reply(
+            &MissingReply("offline".into()).into()
+        ));
         assert!(client.inner.pending.lock().is_empty());
     }
 
@@ -2132,17 +2321,49 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_preparation_leaves_the_installed_runtime_subscribed() {
+        let client = DaemonClient::offline();
+        client.inner.disconnected.store(false, Ordering::Release);
+        let key = (Uuid::new_v4(), Uuid::new_v4());
+        let installed = client.subscribe_runtime(key.0, key.1);
+        let prepared = client.subscribe_runtime(key.0, key.1);
+        let send = |sequence| {
+            client
+                .inner
+                .sessions
+                .lock()
+                .get(&key)
+                .unwrap()
+                .deliver(SequencedEvent {
+                    session_id: key.0,
+                    runtime_id: key.1,
+                    epoch: Uuid::new_v4(),
+                    sequence,
+                    event: launcher_protocol::WireDriverEvent::new("textDelta", json!("output")),
+                })
+                .unwrap();
+        };
+        send(1);
+        assert_eq!(prepared.events().try_recv().unwrap().sequence, 1);
+        assert_eq!(installed.events().try_recv().unwrap().sequence, 1);
+        drop(prepared);
+        send(2);
+        assert_eq!(installed.events().try_recv().unwrap().sequence, 2);
+        drop(installed);
+        assert!(!client.inner.sessions.lock().contains_key(&key));
+    }
+
+    #[test]
     fn snapshot_keeps_background_frames_and_the_exit_that_detaches_the_provider() {
         let client = DaemonClient::offline();
         let session = Uuid::new_v4();
         let runtime = Uuid::new_v4();
         let epoch = Uuid::new_v4();
         let (sender, received) = unbounded();
-        client
-            .inner
-            .sessions
-            .lock()
-            .insert((session, runtime), sender);
+        client.inner.sessions.lock().insert(
+            (session, runtime),
+            RuntimeListeners(vec![(Uuid::nil(), sender)]),
+        );
         client.restore_resync_sessions(HashSet::from([session]));
         client.take_resync_sessions();
         let frames = ["backgroundWork", "textDelta", "processExited"]
@@ -2182,11 +2403,10 @@ mod tests {
         let runtime = Uuid::new_v4();
         let epoch = Uuid::new_v4();
         let (sender, _received) = unbounded();
-        client
-            .inner
-            .sessions
-            .lock()
-            .insert((session, runtime), sender);
+        client.inner.sessions.lock().insert(
+            (session, runtime),
+            RuntimeListeners(vec![(Uuid::nil(), sender)]),
+        );
         client.restore_resync_sessions(HashSet::from([session]));
         client.take_resync_sessions();
         client.finish_snapshot(

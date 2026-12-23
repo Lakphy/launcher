@@ -1,7 +1,6 @@
 //! Session title bar controls. The info popover contains only session identifiers.
 use super::*;
 
-const OPEN_IN_MENU_ID: &str = "open-in-app";
 const TASK_ID_COPY_CONTROL_ID: &str = "session-info-copy-task-id";
 const AGENT_THREAD_ID_COPY_CONTROL_ID: &str = "session-info-copy-agent-thread-id";
 
@@ -99,7 +98,17 @@ impl Launcher {
                 }))
                 .into_any_element()
         });
-        let open_in = self.render_open_in_control(workspace_path, cx);
+        let files = workspace_path.map(|_| {
+            toolbar_icon_button("header-workspace-files", "icons/folder.svg", theme)
+                .track_focus(&self.transcript_control_focus("header-workspace-files", cx))
+                .tab_index(0)
+                .tab_stop(true)
+                .tooltip(Tooltip::text(tr!("files.workspace_files")))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_activation(cx, |this, _, cx| {
+                    this.open_right_panel_surface(RightPanelSurface::Files, cx);
+                })
+        });
         div()
             .id("header-environment-controls")
             .tab_group()
@@ -109,7 +118,7 @@ impl Launcher {
             .items_center()
             .gap(px(8.0))
             .children(git_status)
-            .children(open_in)
+            .children(files)
             .children(session.map(|session| self.render_session_info(session, cx)))
             .into_any_element()
     }
@@ -152,176 +161,6 @@ impl Launcher {
                     ))
                     .into_any_element()
             },
-        )
-    }
-
-    /// Resolve the "open project in app" targets once, off-thread; the header
-    /// control and its menu render purely from the stored list.
-    pub(in crate::app) fn detect_open_in_apps(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let apps = cx
-                .background_executor()
-                .spawn(async move { crate::platform::detect_open_in_apps() })
-                .await;
-            if apps.is_empty() {
-                return;
-            }
-            let _ = this.update(cx, |this, cx| {
-                this.open_in_apps = Rc::new(apps);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// The app the primary "open in" button targets: the persisted choice
-    /// while it is still installed, otherwise the file manager.
-    fn preferred_open_in_app(&self) -> Option<&crate::platform::ExternalApp> {
-        self.state
-            .open_in_app
-            .as_deref()
-            .and_then(|id| self.open_in_apps.iter().find(|app| app.id == id))
-            .or_else(|| self.open_in_apps.iter().find(|app| app.id == "finder"))
-            .or_else(|| self.open_in_apps.first())
-    }
-
-    /// Open the workspace folder in the catalog app `app_id` and remember it
-    /// as the preferred target. Launch Services delivers the open
-    /// asynchronously, so this one-shot action never blocks a frame.
-    fn open_workspace_in_app(&mut self, path: &Path, app_id: &str, cx: &mut Context<Self>) {
-        let Some(bundle_id) = self
-            .open_in_apps
-            .iter()
-            .find(|app| app.id == app_id)
-            .map(|app| app.bundle_id)
-        else {
-            return;
-        };
-        crate::platform::open_path_in_app(path, bundle_id);
-        if self.state.open_in_app.as_deref() != Some(app_id) {
-            self.state.open_in_app = Some(app_id.to_owned());
-            self.save();
-            cx.notify();
-        }
-    }
-
-    /// The split "open project in app" control: an icon button launching the
-    /// preferred app, and a chevron opening the menu of every installed
-    /// target. Hidden while there is no local folder to open or app detection
-    /// has not landed yet.
-    fn render_open_in_control(
-        &self,
-        workspace_path: Option<&Path>,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if self.daemon.is_remote() {
-            return None;
-        }
-        let path: Rc<Path> = Rc::from(workspace_path?);
-        let preferred = self.preferred_open_in_app()?;
-        let preferred_id = preferred.id;
-        let preferred_label = preferred.label;
-        let preferred_icon = preferred.icon.clone();
-        let apps = self.open_in_apps.clone();
-        let theme = Theme::current(cx);
-        let handle = self.menu_handle(OPEN_IN_MENU_ID, cx);
-        let focus = self.transcript_control_focus("header-open-in", cx);
-
-        let primary_path = path.clone();
-        let key_path = path.clone();
-        let primary = div()
-            .id("header-open-in")
-            .track_focus(&focus)
-            .tab_index(0)
-            .h_full()
-            .px(px(6.0))
-            .rounded_tl(tokens::radius::sm())
-            .rounded_bl(tokens::radius::sm())
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .focus_visible(|style| style.bg(theme.overlay).border_color(theme.accent))
-            .hover(|style| style.bg(theme.overlay))
-            .active(|style| style.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(tr!("open_in.open", app = preferred_label)))
-            .child(img(preferred_icon).size(px(16.0)).flex_none())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.open_workspace_in_app(&primary_path, preferred_id, cx);
-            }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.open_workspace_in_app(&key_path, preferred_id, cx);
-                    cx.stop_propagation();
-                }
-            }));
-
-        let caret = div()
-            .id("header-open-in-caret")
-            .h_full()
-            .w(tokens::size::control_xs())
-            .rounded_tr(tokens::radius::sm())
-            .rounded_br(tokens::radius::sm())
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .focus_visible(|style| style.bg(theme.overlay).border_color(theme.accent))
-            .hover(|style| style.bg(theme.overlay))
-            .active(|style| style.bg(theme.overlay_strong))
-            .when(handle.is_open(), |style| style.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(tr!("open_in.choose")))
-            .child(icon("icons/chevron-down.svg", 11.0, theme.text_tertiary));
-
-        let weak = cx.entity().downgrade();
-        let menu = dropdown_menu(
-            caret,
-            "header-open-in-menu",
-            &handle,
-            MenuAlign::BelowRight,
-            move |_| {
-                apps.iter()
-                    .map(|app| {
-                        let weak = weak.clone();
-                        let path = path.clone();
-                        let app_id = app.id;
-                        MenuItem::new(app.label, move |_, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.open_workspace_in_app(&path, app_id, cx);
-                            });
-                        })
-                        .image(app.icon.clone())
-                        .selected(app.id == preferred_id)
-                    })
-                    .collect()
-            },
-        );
-
-        // One outlined group, so the two segments read as a single split
-        // button even though only the hovered half fills.
-        Some(
-            div()
-                .h(px(28.0))
-                .rounded(tokens::radius::sm())
-                .border_1()
-                .border_color(theme.border_strong)
-                .flex_none()
-                .flex()
-                .items_center()
-                .child(primary)
-                .child(div().w(px(1.0)).h_full().flex_none().bg(theme.border))
-                .child(menu)
-                .into_any_element(),
         )
     }
 }

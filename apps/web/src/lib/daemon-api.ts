@@ -35,7 +35,7 @@ import type {
   WorkspaceResult,
 } from '@launcher/client'
 import type { QueryClient } from '@tanstack/react-query'
-import { isProjectlessProject, PROJECTLESS_NAME } from './project-presentation'
+import { isProjectlessProject } from './project-presentation'
 
 export type RuntimeAttachment = Extract<ResponsePayload, { type: 'sessionRuntime' }>
 export type TaskState = Extract<ResponsePayload, { type: 'taskState' }>
@@ -199,9 +199,13 @@ export async function loadDaemonSettings(
 
 export async function updateDaemonSettings(
   client: LauncherClient,
+  base: DaemonSettings,
   settings: DaemonSettings,
-): Promise<void> {
-  expectResponse(await client.request({ type: 'updateSettings', settings }), 'ack')
+): Promise<DaemonSettings> {
+  if (!client.daemonInfo?.capabilities.includes('conditionalSettings')) {
+    throw new Error('Update the daemon to edit shared settings safely.')
+  }
+  return expectResponse(await client.request({ type: 'patchSettings', base, settings }), 'settings').settings
 }
 
 export async function probeProvider(
@@ -491,7 +495,6 @@ export async function loadQuotaHistory(
 export async function persistSession(
   client: LauncherClient,
   session: AgentSession,
-  project?: Project,
 ): Promise<AgentSession> {
   // The daemon merges these keyed records in place. Sending only the changed
   // session keeps streaming saves to one small RPC and cannot reorder
@@ -499,13 +502,15 @@ export async function persistSession(
   const response = expectResponse(
     await client.request({
       type: 'saveTaskState',
-      projects: project ? [project] : [],
+      projects: [],
       liveSessionIds: [session.id],
       sessions: [session],
     }),
     'taskStateSaved',
   )
-  return response.sessions.find((item) => item.id === session.id) ?? session
+  const saved = response.sessions.find((item) => item.id === session.id)
+  if (!saved) throw new Error('The task no longer exists on this daemon.')
+  return saved
 }
 
 export async function removeSession(
@@ -547,37 +552,10 @@ export async function browseDaemonDirectory(
   return result
 }
 
-export async function readWorkspaceTextFile(
-  client: LauncherClient,
-  root: string,
-  relativePath: string,
-): Promise<{ content: string; version?: string }> {
-  const result = await workspaceRequest(client, {
-    type: 'readTextFile',
-    root,
-    relative_path: relativePath,
-  })
-  if (result.type !== 'textFile') throw new Error('The daemon returned an unexpected file response')
-  return result
-}
-
-export async function writeWorkspaceTextFile(
-  client: LauncherClient,
-  root: string,
-  relativePath: string,
-  content: string,
-  expectedVersion: string,
-): Promise<string> {
-  const result = await workspaceRequest(client, {
-    type: 'writeTextFile',
-    root,
-    relative_path: relativePath,
-    content,
-    expected_version: expectedVersion,
-  })
-  if (result.type !== 'textFileWritten') throw new Error('The daemon returned an unexpected file response')
-  return result.version
-}
+export {
+  readHostText as readWorkspaceTextFile,
+  writeHostText as writeWorkspaceTextFile,
+} from '@launcher/client'
 
 export async function inspectWorkspaceBranches(
   client: LauncherClient,
@@ -689,18 +667,33 @@ export async function setReviewFileStaged(
   if (result.type !== 'ack') throw new Error('The daemon returned an unexpected Git response')
 }
 
+export async function prepareDiscard(
+  client: LauncherClient, cwd: string, repository: string,
+  relative_path: string | null, scope: DiscardScope,
+) {
+  const result = await workspaceRequest(client, {
+    type: 'prepareDiscard', cwd, repository, relative_path, scope,
+  })
+  if (result.type !== 'discardPlan' || !result.paths.length) {
+    throw new Error('The repository changed. Refresh before discarding.')
+  }
+  return result
+}
+
 export async function discardReviewFile(
   client: LauncherClient,
   cwd: string,
   repository: string,
   relativePath: string,
-  scope: DiscardScope = 'all',
+  scope: DiscardScope,
+  expected_revision: string,
 ): Promise<void> {
   const result = await workspaceRequest(client, {
     type: 'discardReviewFile',
     cwd,
     repository,
     relative_path: relativePath,
+    expected_revision,
     scope,
   })
   if (result.type !== 'ack') throw new Error('The daemon returned an unexpected Git response')
@@ -710,12 +703,14 @@ export async function discardRepositoryChanges(
   client: LauncherClient,
   cwd: string,
   repository: string,
-  scope: DiscardScope = 'all',
+  scope: DiscardScope,
+  expected_revision: string,
 ): Promise<void> {
   const result = await workspaceRequest(client, {
     type: 'discardRepositoryChanges',
     cwd,
     repository,
+    expected_revision,
     scope,
   })
   if (result.type !== 'ack') throw new Error('The daemon returned an unexpected Git response')
@@ -782,6 +777,11 @@ export async function commitWorkspace(
   const result = await workspaceRequest(client, repository != null
     ? { type: 'reviewCommit', cwd, repository, message, push, ...guard }
     : { type: 'commit', cwd, message, include_unstaged: includeUnstaged, push, ...guard })
+  if (result.type === 'commitPushFailed') {
+    throw new Error(result.target_changed
+      ? 'commit succeeded but push failed: Git target changed since inspection'
+      : 'commit succeeded but push failed')
+  }
   if (result.type !== 'ack') throw new Error('The daemon returned an unexpected commit response')
 }
 
@@ -874,46 +874,7 @@ export function providerCursorId(cursor: ProviderResumeCursor): string {
   return 'threadId' in cursor ? cursor.threadId : cursor.sessionId
 }
 
-export function createProject(path: string, options: { projectless?: boolean } = {}): Project {
-  const input = path.trim()
-  if (!input.startsWith('/') && !/^[a-z]:[\\/]/i.test(input)) {
-    throw new Error('Enter an absolute path on the daemon host')
-  }
-  const normalized = input === '/' ? input : input.replace(/[\\/]+$/, '')
-  const name = options.projectless
-    ? PROJECTLESS_NAME
-    : normalized.split(/[\\/]/).filter(Boolean).at(-1) ?? 'Project'
-  return {
-    id: crypto.randomUUID(),
-    name,
-    path: normalized,
-    created_at: unixTime(),
-  }
-}
-
-export async function persistProject(
-  client: LauncherClient,
-  candidate: Project,
-): Promise<{ project: Project; taskState: TaskState }> {
-  const current = await loadTaskState(client)
-  const existing = current.projects.find((project) => project.path === candidate.path)
-  if (existing) return { project: existing, taskState: current }
-
-  const projects = [...current.projects, candidate]
-  expectResponse(
-    await client.request({
-      type: 'saveTaskState',
-      projects,
-      liveSessionIds: current.sessions.map((session) => session.id),
-      sessions: [],
-    }),
-    'taskStateSaved',
-  )
-  return {
-    project: candidate,
-    taskState: { ...current, projects },
-  }
-}
+export { persistProject } from '@launcher/client'
 
 export function selectableProjects(
   projects: Project[],
@@ -1013,8 +974,8 @@ export function beginTurn(
 ): AgentSession {
   const now = unixTime()
   const turnId = crypto.randomUUID()
-  const visiblePrompt = prompt.trim()
-  const mentions = attachments.map((attachment) => `@${attachment.mention}`).join(' ')
+  const visiblePrompt = attachments.some((a) => a.tag) ? prompt : prompt.trim()
+  const mentions = attachments.filter((attachment) => !attachment.tag).map((attachment) => `@${attachment.mention}`).join(' ')
   const providerPrompt = providerPromptOverride ?? [visiblePrompt, mentions].filter(Boolean).join(' ')
   const autoTitle =
     session.messages.length === 0 && session.title === 'New task' && !session.auto_title
@@ -1057,9 +1018,9 @@ export function beginTurn(
   }
 }
 
-export function displayTitle(session: AgentSession): string {
+export function displayTitle(session: AgentSession, fallback: string): string {
   if (session.title !== 'New task' && session.title.trim()) return session.title
-  return session.auto_title?.trim() || 'New Task'
+  return session.auto_title?.trim() || fallback
 }
 
 export function sessionCwd(session: AgentSession, project: Project): string {
@@ -1076,10 +1037,6 @@ export async function renameSessionRuntime(
     await client.request({ type: 'renameSession', title }, sessionId, runtimeId),
     'ack',
   )
-}
-
-export async function sweepBlobs(client: LauncherClient): Promise<void> {
-  await client.request({ type: 'sweepBlobs' }).catch(() => {})
 }
 
 export function unixTime() {

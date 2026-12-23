@@ -279,14 +279,16 @@ test('an upload and a rejected send preserve input typed while both are pending'
   await vi.waitFor(() => expect(client.request).toHaveBeenCalledWith(
     expect.objectContaining({ type: 'importAttachment' }),
   ))
-  props.onDraftChange('new typing', [])
+  expect(draft.attachments[0]?.tag?.source).toBe('pending')
+  props.onDraftChange(draft.text + ' new typing', draft.attachments)
   await act(async () => {
     finish({ type: 'attachmentStored', attachment: { name: 'README.txt', path: '/doc', isDir: false } })
   })
-  expect(draft.text).toBe('new typing')
+  expect(draft.text).toBe('/doc new typing')
   expect(draft.attachments.map((file) => file.name)).toEqual(['README.txt'])
   await act(async () => { reject(new Error('send failed')) })
-  expect(draft.text).toBe('submitted\n\nnew typing')
+  expect(draft.text).toBe('submitted\n\n/doc new typing')
+  expect(draft.attachments[0]?.tag?.start).toBe('submitted\n\n'.length)
   expect(draft.attachments.map((file) => file.name)).toEqual(['README.txt'])
 })
 

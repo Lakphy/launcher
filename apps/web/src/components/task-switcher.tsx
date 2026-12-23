@@ -1,6 +1,7 @@
 import * as stylex from '@stylexjs/stylex'
 import type { AgentSession, Project } from '@launcher/client'
 import { displayTitle } from '@/lib/daemon-api'
+import { useI18n } from '@/lib/i18n'
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
 import { LauncherIcon, ProviderIcon } from './launcher-icon'
 
@@ -123,12 +124,13 @@ export function TaskSwitcher({
   onPick: (sessionId: string) => void
   onClose: () => void
 }) {
+  const { t } = useI18n()
   if (!open || sessions.length === 0) return null
   const projectMap = new Map(projects.map((p) => [p.id, p.name]))
   const visible = sessions.slice(0, 10)
 
   return (
-    <div {...stylex.props(styles.overlay)} onClick={onClose} role="dialog" aria-label="Task switcher">
+    <div {...stylex.props(styles.overlay)} onClick={onClose} role="dialog" aria-label={t('session.switcher')}>
       <div {...stylex.props(styles.panel)} onClick={(e) => e.stopPropagation()}>
         {visible.map((session, idx) => {
           const active = idx === selectedIndex
@@ -146,7 +148,7 @@ export function TaskSwitcher({
               <div {...stylex.props(styles.preview)}>{previewText}</div>
               <div {...stylex.props(styles.meta)}>
                 <ProviderIcon provider={session.provider} size="xs" />
-                <span {...stylex.props(styles.title)}>{displayTitle(session)}</span>
+                <span {...stylex.props(styles.title)}>{displayTitle(session, t('session.new_task'))}</span>
                 {session.status === 'working' ? (
                   <LauncherIcon name="loaderCircle" size="xs" spin />
                 ) : null}

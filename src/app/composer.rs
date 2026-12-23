@@ -1,7 +1,6 @@
 use super::*;
 
-use anyhow::Context as _;
-use base64::Engine as _;
+mod paths;
 
 const MODEL_PICKER_ROW_HEIGHT: f32 = 36.0;
 
@@ -102,7 +101,9 @@ fn sent_composer_prompts_fingerprint(session: Option<&AgentSession>) -> u64 {
 /// User-visible text the composer can recall, oldest first: transcript
 /// user messages, then follow-ups still waiting in the queue. Blank
 /// submissions are not stored, so they are not recalled.
-pub(super) fn sent_composer_prompts(session: Option<&AgentSession>) -> Vec<String> {
+pub(super) fn sent_composer_prompts(
+    session: Option<&AgentSession>,
+) -> Vec<crate::persistence::ComposerDraft> {
     let Some(session) = session else {
         return Vec::new();
     };
@@ -111,10 +112,14 @@ pub(super) fn sent_composer_prompts(session: Option<&AgentSession>) -> Vec<Strin
         if message.role != MessageRole::User {
             continue;
         }
-        push_sent_prompt(&mut prompts, message.visible_content());
+        push_sent_prompt(
+            &mut prompts,
+            message.visible_content(),
+            &message.attachments,
+        );
     }
     for queued in &session.queued_messages {
-        push_sent_prompt(&mut prompts, queued.visible_content());
+        push_sent_prompt(&mut prompts, queued.visible_content(), &queued.attachments);
     }
     prompts
 }
@@ -133,9 +138,16 @@ fn queued_message_preview(message: &QueuedMessage) -> SharedString {
         .into()
 }
 
-fn push_sent_prompt(prompts: &mut Vec<String>, text: &str) {
+fn push_sent_prompt(
+    prompts: &mut Vec<crate::persistence::ComposerDraft>,
+    text: &str,
+    attachments: &[MessageAttachment],
+) {
     if !text.trim().is_empty() {
-        prompts.push(text.to_owned());
+        prompts.push(crate::persistence::ComposerDraft {
+            text: text.to_owned(),
+            attachments: attachments.iter().cloned().map(Into::into).collect(),
+        });
     }
 }
 
@@ -197,9 +209,6 @@ impl Launcher {
         if let Some(input) = self.selected_runtime()?.pending_user_input.as_ref() {
             return Some(self.render_user_input(input, cx));
         }
-        if let Some(permission) = self.selected_runtime()?.pending_computer_approval.as_ref() {
-            return Some(self.render_computer_permission(permission, cx));
-        }
         let permission = self.selected_runtime()?.pending_permission.as_ref()?;
         let theme = Theme::current(cx);
         let request_id = permission.request_id.clone();
@@ -212,12 +221,16 @@ impl Launcher {
         for option in &permission.options {
             let request_id = request_id.clone();
             let option_id = option.id.clone();
-            if option_id == "confirmMcpUrl"
-                && permission.detail.starts_with("https://")
-                && self
-                    .selected_session()
-                    .is_some_and(|session| session.provider == ProviderKind::Codex)
-            {
+            if option_id == "confirmMcpUrl" {
+                // Older hosts can still send loopback URL elicitations.
+                if !permission.detail.starts_with("https://")
+                    || !crate::md::host::external(&permission.detail)
+                    || !self
+                        .selected_session()
+                        .is_some_and(|session| session.provider == ProviderKind::Codex)
+                {
+                    continue;
+                }
                 let url = permission.detail.clone();
                 let focus = self.transcript_control_focus("permission-open-url", cx);
                 buttons = buttons.child(
@@ -647,144 +660,6 @@ impl Launcher {
                             .child(continue_button),
                     ),
             )
-    }
-
-    fn render_computer_permission(
-        &self,
-        permission: &PendingComputerApproval,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let theme = Theme::current(cx);
-        let target = &permission.target;
-        let mut buttons = div().mt(px(12.0)).flex().items_center().gap(px(8.0));
-        let mut options = vec![
-            ("task", tr!("computer_use.allow_for_task"), true),
-            ("deny", tr!("common.deny"), false),
-        ];
-        if target.persistable() {
-            options.insert(1, ("always", tr!("computer_use.always_allow_app"), false));
-        }
-        for (decision, label, primary) in options {
-            buttons = buttons.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "computer-permission-{}-{decision}",
-                        permission.request.call_id
-                    )))
-                    .h(tokens::size::control_md())
-                    .px(px(14.0))
-                    .rounded(tokens::radius::sm())
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(tokens::font::body())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(primary, |element| {
-                        element
-                            .bg(theme.inverse)
-                            .text_color(theme.on_inverse)
-                            .hover(|element| element.opacity(0.9))
-                    })
-                    .when(!primary, |element| {
-                        element
-                            .border_1()
-                            .border_color(theme.border_strong)
-                            .text_color(theme.text_secondary)
-                            .hover(|element| element.bg(theme.overlay).text_color(theme.text))
-                    })
-                    .active(|element| element.opacity(0.8))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.respond_computer_permission(decision, cx);
-                    })),
-            );
-        }
-
-        div().px(tokens::space::xl()).pb(tokens::space::sm()).child(
-            div()
-                .w_full()
-                .max_w(px(CONTENT_MAX_WIDTH))
-                .mx_auto()
-                .p(px(14.0))
-                .rounded(tokens::radius::lg())
-                .border_1()
-                .border_color(theme.warning_border())
-                .bg(theme.raised)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(tokens::space::sm())
-                        .child(icon(
-                            "icons/globe.svg",
-                            tokens::size::ICON_MD,
-                            theme.warning,
-                        ))
-                        .child(
-                            div()
-                                .text_size(tokens::font::headline())
-                                .line_height(tokens::font::headline_line())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .child(tr!("computer_use.allow_control", app = &target.app_name)),
-                        ),
-                )
-                .child(
-                    div()
-                        .mt(px(6.0))
-                        .text_size(tokens::font::subhead())
-                        .line_height(tokens::font::subhead_line())
-                        .text_color(theme.text_secondary)
-                        .child(tr!("computer_use.screenshot_shared")),
-                )
-                .child(
-                    div()
-                        .mt(tokens::space::sm())
-                        .p(px(10.0))
-                        .rounded(tokens::radius::md())
-                        .bg(theme.inset)
-                        .child(
-                            div()
-                                .text_size(tokens::font::body())
-                                .line_height(tokens::font::body_line())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text)
-                                .truncate()
-                                .child(SharedString::from(target.window_title.clone())),
-                        )
-                        .child(
-                            div()
-                                .mt(tokens::space::xs())
-                                .text_size(tokens::font::subhead())
-                                .line_height(tokens::font::subhead_line())
-                                .text_color(theme.text_secondary)
-                                .child(SharedString::from(permission.request.summary())),
-                        )
-                        .when(permission.sensitive, |element| {
-                            element.child(
-                                div()
-                                    .mt(px(5.0))
-                                    .text_size(tokens::font::subhead())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.warning)
-                                    .child(tr!("computer_use.sensitive_action")),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .mt(tokens::space::sm())
-                        .text_size(tokens::font::caption())
-                        .line_height(tokens::font::caption_line())
-                        .text_color(theme.text_tertiary)
-                        .child(if target.persistable() {
-                            tr!("computer_use.bundle_id", id = &target.bundle_id)
-                        } else {
-                            tr!("computer_use.no_bundle_id")
-                        }),
-                )
-                .child(buttons),
-        )
     }
 
     pub(super) fn render_computer_use_overlay(
@@ -2379,10 +2254,7 @@ impl Launcher {
         )
     }
 
-    /// Stage files dropped onto the composer as attachment chips. The mention
-    /// each chip will submit takes the autocomplete's form: relative to the
-    /// project root when the file is inside it, absolute otherwise,
-    /// directories with a trailing slash.
+    /// Resolve each dropped device object through the current daemon.
     pub(super) fn stage_dropped_files(
         &mut self,
         paths: &ExternalPaths,
@@ -2397,208 +2269,30 @@ impl Launcher {
     }
 
     fn stage_attachment_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) -> bool {
-        if paths.is_empty() {
-            return false;
+        for path in paths {
+            self.insert_source(paths::Source::Device(path.clone()), cx);
         }
-        let paths = paths.to_vec();
-        let daemon = self.daemon.clone();
-        let draft_owner = self.selected_composer_draft_key();
-        cx.spawn(async move |launcher, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut stored = Vec::with_capacity(paths.len());
-                    for source_path in paths {
-                        let (name, upload, image_bytes) =
-                            attachment_upload_from_path(&source_path)?;
-                        let is_image = image_bytes.is_some();
-                        let preview_image = image_bytes.and_then(|bytes| {
-                            image_preview::image_format_for_name(&name)
-                                .map(|format| Arc::new(gpui::Image::from_bytes(format, bytes)))
-                        });
-                        let response = daemon.client().request(
-                            Uuid::nil(),
-                            Uuid::nil(),
-                            launcher_client::Command::ImportAttachment { name, upload },
-                        )?;
-                        let launcher_client::ResponsePayload::AttachmentStored { attachment } =
-                            response
-                        else {
-                            anyhow::bail!("the daemon returned an invalid attachment response");
-                        };
-                        stored.push((attachment, preview_image, is_image));
-                    }
-                    Ok::<_, anyhow::Error>(stored)
-                })
-                .await;
-            let _ = launcher.update(cx, |launcher, cx| match result {
-                Ok(stored) => {
-                    if launcher.selected_composer_draft_key() != draft_owner {
-                        return;
-                    }
-                    let mut changed = false;
-                    for (attachment, preview_image, is_image) in stored {
-                        changed |= launcher.stage_daemon_attachment(
-                            attachment.path,
-                            attachment.name,
-                            attachment.is_dir,
-                            is_image,
-                            attachment.reference,
-                            preview_image,
-                        );
-                    }
-                    if changed {
-                        launcher.schedule_composer_draft_save(cx);
-                        cx.notify();
-                    }
-                }
-                Err(error) => {
-                    let mut event = launcher_diagnostics::Event::new("attachment.import_failed");
-                    event.classify_error_only(error.root_cause());
-                    event.error();
-                    launcher.show_toast(error.to_string());
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        true
+        !paths.is_empty()
     }
 
-    fn stage_daemon_attachment(
-        &mut self,
-        path: PathBuf,
-        name: String,
-        is_dir: bool,
-        is_image: bool,
-        reference: String,
-        client_preview_image: Option<Arc<gpui::Image>>,
-    ) -> bool {
-        if self.composer_attachments.iter().any(|attachment| {
-            attachment.path == path
-                || attachment.blob_reference.as_deref() == Some(reference.as_str())
-        }) {
-            return false;
-        }
-        let mut mention = path.display().to_string();
-        if is_dir && !mention.ends_with('/') {
-            mention.push('/');
-        }
-        self.composer_attachments.push(ComposerAttachment {
-            path,
-            client_preview_image,
-            mention,
-            name: SharedString::from(name),
-            is_dir,
-            is_image,
-            blob_reference: Some(reference),
-        });
-        true
-    }
-
-    /// Stage the clipboard's primary image/file representation. On-disk paths
-    /// reuse drop handling immediately; raw image bytes are copied into Launcher's
-    /// durable blob store on the background executor before their chip appears.
     pub(super) fn stage_pasted_attachments(
         &mut self,
         entries: Vec<ClipboardEntry>,
         cx: &mut Context<Self>,
     ) {
-        let mut paths = Vec::new();
-        let mut images = Vec::new();
         for entry in entries {
             match entry {
-                ClipboardEntry::Image(image) if !image.bytes.is_empty() => images.push(image),
-                ClipboardEntry::ExternalPaths(external) => {
-                    paths.extend(external.paths().iter().cloned())
+                ClipboardEntry::Image(image) if !image.bytes.is_empty() => {
+                    self.insert_source(paths::Source::Clipboard(image), cx)
                 }
-                ClipboardEntry::String(_) | ClipboardEntry::Image(_) => {}
+                ClipboardEntry::ExternalPaths(paths) => {
+                    self.stage_attachment_paths(paths.paths(), cx);
+                }
+                _ => {}
             }
         }
-        self.stage_attachment_paths(&paths, cx);
-        if images.is_empty() {
-            return;
-        }
-
-        let daemon = self.daemon.clone();
-        let draft_owner = self.selected_composer_draft_key();
-        cx.spawn(async move |launcher, cx| {
-            let stored = cx
-                .background_executor()
-                .spawn(async move {
-                    let image_count = images.len();
-                    images
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, image)| {
-                            let preview_image = Arc::new(image);
-                            let bytes = preview_image.bytes.clone();
-                            let response = daemon
-                                .client()
-                                .request(
-                                    Uuid::nil(),
-                                    Uuid::nil(),
-                                    launcher_client::Command::StoreBlob {
-                                        mime_type: preview_image.format.mime_type().to_owned(),
-                                        bytes,
-                                    },
-                                )
-                                .map_err(|error| error.to_string())?;
-                            let launcher_client::ResponsePayload::BlobStored { reference, path } =
-                                response
-                            else {
-                                return Err("the daemon returned an invalid blob response".into());
-                            };
-                            let extension = path
-                                .extension()
-                                .and_then(|extension| extension.to_str())
-                                .unwrap_or("png");
-                            let name = if image_count == 1 {
-                                format!("image.{extension}")
-                            } else {
-                                format!("image-{}.{extension}", index + 1)
-                            };
-                            Ok::<_, String>((path, name, reference, preview_image))
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .await;
-            let _ = launcher.update(cx, |launcher, cx| match stored {
-                Ok(stored) => {
-                    if launcher.selected_composer_draft_key() != draft_owner {
-                        return;
-                    }
-                    let mut staged = false;
-                    for (path, name, reference, preview_image) in stored {
-                        staged |= launcher.stage_daemon_attachment(
-                            path,
-                            name,
-                            false,
-                            true,
-                            reference,
-                            Some(preview_image),
-                        );
-                    }
-                    if staged {
-                        launcher.schedule_composer_draft_save(cx);
-                        cx.notify();
-                    }
-                }
-                Err(error) => {
-                    let mut event = launcher_diagnostics::Event::new("attachment.paste_failed");
-                    event.classify_only(&error);
-                    event.error();
-                    launcher.show_toast(tr!("errors.store_pasted_image", error = error));
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
-    /// The text and attachment presentation accepted from the composer. The
-    /// stored prompt keeps its `@` mentions and visible command syntax, while
-    /// sent-message UI uses `display_content` and retained attachment metadata.
     pub(super) fn submission_with_attachments(
         &mut self,
         prompt: &str,
@@ -2608,44 +2302,39 @@ impl Launcher {
         if self.response_fork_preparations.contains_key(&session.id) {
             return None;
         }
-        if self.execute_local_composer_command(prompt, false, cx) {
+        let draft = self.composer.read(cx).path_draft(cx);
+        if draft.attachments.iter().any(|item| {
+            item.tag
+                .as_ref()
+                .is_some_and(|t| t.source == launcher_client::attachments::PathSource::Pending)
+        }) {
+            self.show_warning_toast(tr!("composer.path_pending"));
+            cx.notify();
             return None;
         }
-        // Nothing installed or switched on can run this. Refuse before the
-        // draft is consumed, so the text and its attachments survive until a
-        // provider is available — every send route lands here, so `enter`,
-        // the button, and steering are all covered by this one check.
-        if self.model_picker_has_no_providers() {
+        let prompt = if draft.attachments.is_empty() {
+            prompt.trim().to_owned()
+        } else {
+            draft.text
+        };
+        if prompt.is_empty()
+            || (draft.attachments.is_empty()
+                && self.execute_local_composer_command(&prompt, false, cx))
+            || self.model_picker_has_no_providers()
+        {
             return None;
         }
-        for attachment in &self.composer_attachments {
-            if let (Some(reference), Some(image)) = (
-                attachment.blob_reference.as_ref(),
-                attachment.client_preview_image.as_ref(),
-            ) {
-                self.remote_images
-                    .borrow_mut()
-                    .insert(reference.clone(), RemoteImageState::Ready(image.clone()));
-            }
-        }
-        let attachments = self
-            .composer_attachments
-            .drain(..)
-            .map(MessageAttachment::from)
-            .collect::<Vec<_>>();
-        let mentions = attachments
-            .iter()
-            .map(|attachment| attachment.mention.clone())
-            .collect::<Vec<_>>();
-        let submission = merged_submission(prompt, &mentions)?;
-        let display_content = (!attachments.is_empty()).then(|| prompt.trim().to_owned());
         self.composer.update(cx, |input, cx| input.clear(cx));
         self.discard_current_composer_draft(cx);
         Some(ComposerSubmission {
             queued_message_id: None,
-            prompt: submission,
-            display_content,
-            attachments,
+            display_content: (!draft.attachments.is_empty()).then(|| prompt.clone()),
+            prompt,
+            attachments: draft
+                .attachments
+                .into_iter()
+                .map(MessageAttachment::from)
+                .collect(),
         })
     }
 
@@ -3160,196 +2849,14 @@ impl Launcher {
         submission: ComposerSubmission,
         cx: &mut Context<Self>,
     ) {
-        self.composer_attachments = submission
-            .attachments
-            .into_iter()
-            .map(ComposerAttachment::from)
-            .collect();
-        let content = submission.display_content.unwrap_or(submission.prompt);
+        let draft = crate::persistence::ComposerDraft {
+            text: submission.display_content.unwrap_or(submission.prompt),
+            attachments: submission.attachments.into_iter().map(Into::into).collect(),
+        };
         self.composer
-            .update(cx, |input, cx| input.set_content(content, cx));
+            .update(cx, |input, cx| input.set_path_draft(draft, cx));
         self.schedule_composer_draft_save(cx);
         cx.notify();
-    }
-
-    /// The staged-attachment chips above the input: a thumbnail tile per
-    /// image, a file-type icon and basename for everything else, each with a
-    /// floating remove button — T3 Code's attachment row in graphite.
-    fn render_composer_attachments(&self, cx: &mut Context<Self>) -> Div {
-        let theme = Theme::current(cx);
-        let mut row = div()
-            .px(px(14.0))
-            .pt(px(2.0))
-            .pb(px(8.0))
-            .flex()
-            .flex_wrap()
-            .gap(px(8.0));
-        for (index, attachment) in self.composer_attachments.iter().enumerate() {
-            let menu = self.menu_handle(format!("composer-attachment-{index}-menu"), cx);
-            let icon_path = if attachment.is_dir {
-                "icons/folder.svg"
-            } else {
-                super::right_panel::file_icon_for_path(&attachment.mention)
-            };
-            let mut tile = div()
-                .id(SharedString::from(format!("composer-attachment-{index}")))
-                .relative()
-                .w(px(64.0))
-                .h(px(64.0))
-                .rounded(tokens::radius::sm())
-                .overflow_hidden()
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.inset)
-                .track_focus(menu.trigger_focus_handle())
-                .tab_index(0)
-                .focus_visible(|style| style.border_color(theme.accent))
-                .tooltip(Tooltip::text(format!("@{}", attachment.mention)));
-            let attachment_image = attachment.client_preview_image.clone().or_else(|| {
-                attachment
-                    .is_image
-                    .then(|| {
-                        attachment.blob_reference.as_deref().and_then(|reference| {
-                            self.image_for_reference(
-                                reference,
-                                Some(&attachment.path),
-                                Some(attachment.name.as_ref()),
-                                cx,
-                            )
-                        })
-                    })
-                    .flatten()
-            });
-            let can_reveal = !self.daemon.is_remote();
-            let tile_inner_radius = px(tokens::radius::concentric(tokens::radius::SM, 1.0));
-            if attachment.is_image {
-                if let Some(attachment_image) = attachment_image.as_ref() {
-                    let preview_image = attachment_image.clone();
-                    let preview_name = attachment.name.clone();
-                    tile = tile.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "composer-attachment-{index}-preview"
-                            )))
-                            .size_full()
-                            .rounded(tile_inner_radius)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_image_preview(
-                                    preview_image.clone(),
-                                    preview_name.clone(),
-                                    window,
-                                    cx,
-                                );
-                                cx.stop_propagation();
-                            }))
-                            .child(
-                                img(attachment_image.clone())
-                                    .size_full()
-                                    .rounded(tile_inner_radius)
-                                    .object_fit(ObjectFit::Cover),
-                            ),
-                    );
-                } else {
-                    tile = tile.child(
-                        div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("icons/file-types/image.svg", 16.0, theme.text_ghost)),
-                    );
-                }
-            } else {
-                tile = tile.child(
-                    div()
-                        .size_full()
-                        .px(px(5.0))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(5.0))
-                        .child(icon(icon_path, 16.0, theme.text_tertiary))
-                        .child(
-                            div().w_full().flex().justify_center().child(
-                                div()
-                                    .max_w_full()
-                                    .truncate()
-                                    .text_size(tokens::font::subhead())
-                                    .text_color(theme.text_tertiary)
-                                    .child(attachment.name.clone()),
-                            ),
-                        ),
-                );
-            }
-            let key_menu = menu.clone();
-            let key_image = attachment_image.clone();
-            let key_name = attachment.name.clone();
-            let is_image = attachment.is_image;
-            tile = tile.on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                let key = event.keystroke.key.as_str();
-                if is_image
-                    && matches!(key, "enter" | "space")
-                    && let Some(key_image) = key_image.as_ref()
-                {
-                    this.open_image_preview(key_image.clone(), key_name.clone(), window, cx);
-                    cx.stop_propagation();
-                } else if key == "f10" && event.keystroke.modifiers.shift {
-                    key_menu.open_context_menu(window, cx);
-                    cx.stop_propagation();
-                }
-            }));
-            let tile = tile.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "composer-attachment-remove-{index}"
-                    )))
-                    .absolute()
-                    .top(px(3.0))
-                    .right(px(3.0))
-                    .size(tokens::size::control_xs())
-                    .tab_index(0)
-                    .rounded(tokens::radius::xs())
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .bg(theme.canvas.opacity(0.84))
-                    .focus_visible(|style| style.border_color(theme.accent))
-                    .hover(|element| element.bg(theme.canvas.opacity(0.96)))
-                    .active(|element| element.bg(theme.overlay_strong))
-                    .child(icon("icons/x.svg", 9.0, theme.text_secondary))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if index < this.composer_attachments.len() {
-                            this.composer_attachments.remove(index);
-                            this.schedule_composer_draft_save(cx);
-                            cx.notify();
-                        }
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            if index < this.composer_attachments.len() {
-                                this.composer_attachments.remove(index);
-                                this.schedule_composer_draft_save(cx);
-                                cx.notify();
-                            }
-                            cx.stop_propagation();
-                        }
-                    })),
-            );
-            let reveal_path = attachment.path.clone();
-            row = row.child(context_menu(
-                tile,
-                SharedString::from(format!("composer-attachment-{index}-context-menu")),
-                &menu,
-                move |_| image_preview::attachment_menu_items(reveal_path.clone(), can_reveal),
-            ));
-        }
-        row
     }
 
     /// The pending follow-up queue between the transcript and the composer: a
@@ -3556,12 +3063,10 @@ impl Launcher {
         if self.sent_prompts_fingerprint.get() != Some(prompts_fp) {
             self.sent_prompts_fingerprint.set(Some(prompts_fp));
             let sent_prompts = sent_composer_prompts(session);
-            if self.composer.read(cx).sent_prompts(cx) != sent_prompts {
-                let composer = self.composer.clone();
-                cx.defer(move |cx| {
-                    composer.update(cx, |input, cx| input.set_sent_prompts(sent_prompts, cx));
-                });
-            }
+            let composer = self.composer.clone();
+            cx.defer(move |cx| {
+                composer.update(cx, |input, cx| input.set_prompt_history(sent_prompts, cx));
+            });
         }
         let preparing = session.is_some_and(|session| {
             self.submission_preparations.contains_key(&session.id)
@@ -3573,8 +3078,7 @@ impl Launcher {
             self.escape_stop_confirmation
                 .is_armed_for(EscapeStopTarget::for_session(session), Instant::now())
         });
-        let has_draft = !self.composer.read(cx).content(cx).trim().is_empty()
-            || !self.composer_attachments.is_empty();
+        let has_draft = !self.composer.read(cx).content(cx).trim().is_empty();
         // With no provider to run it, a draft has nowhere to go. The button
         // reads as unavailable and the submission path refuses too, so
         // `enter` cannot slip past a disabled control.
@@ -3667,9 +3171,6 @@ impl Launcher {
                         }))
                 })
                 .children(autocomplete)
-                .when(!self.composer_attachments.is_empty(), |card| {
-                    card.child(self.render_composer_attachments(cx))
-                })
                 .child(self.composer.clone())
                 .child(
                     div()
@@ -3680,6 +3181,7 @@ impl Launcher {
                         .gap(tokens::space::xs())
                         .text_size(tokens::font::subhead())
                         .line_height(tokens::font::subhead_line())
+                        .child(self.path_menu(theme, cx))
                         .child(self.render_provider_model_control(cx))
                         .children(self.render_model_traits_control(cx))
                         .children(self.render_agent_preset_control(cx))
@@ -4431,109 +3933,6 @@ pub(super) fn visible_branch_entries(
 /// file is inside it, absolute otherwise, directories with a trailing slash —
 /// the same form the `@` autocomplete inserts. Dropping the root itself keeps
 /// the absolute path rather than producing an empty mention.
-// Base64 keeps the authenticated JSON transport browser-compatible but adds
-// one third of wire overhead. Stay comfortably below tungstenite's default
-// message limit until uploads move to a streaming content endpoint.
-const MAX_ATTACHMENT_BYTES: u64 = launcher_client::attachments::MAX_ATTACHMENT_BYTES as u64;
-
-/// Reads a client-local drop into an upload payload. This is the explicit
-/// client/daemon boundary: none of these source paths are persisted or handed
-/// to a provider.
-fn attachment_upload_from_path(
-    source: &Path,
-) -> anyhow::Result<(
-    String,
-    launcher_client::attachments::AttachmentUpload,
-    Option<Vec<u8>>,
-)> {
-    let metadata = std::fs::symlink_metadata(source)
-        .with_context(|| format!("could not read attachment {}", source.display()))?;
-    if metadata.file_type().is_symlink() {
-        anyhow::bail!(
-            "symbolic-link attachments are not supported: {}",
-            source.display()
-        );
-    }
-    let name = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("attachment has no file name: {}", source.display()))?
-        .to_owned();
-    if metadata.is_file() {
-        if metadata.len() > MAX_ATTACHMENT_BYTES {
-            anyhow::bail!("attachment is larger than 32 MB: {}", source.display());
-        }
-        let bytes = std::fs::read(source)
-            .with_context(|| format!("could not read attachment {}", source.display()))?;
-        let is_image = is_image_attachment_path(source);
-        return Ok((
-            name,
-            launcher_client::attachments::AttachmentUpload::File {
-                data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
-            },
-            is_image.then_some(bytes),
-        ));
-    }
-    if !metadata.is_dir() {
-        anyhow::bail!(
-            "attachment is not a file or directory: {}",
-            source.display()
-        );
-    }
-
-    let mut pending = vec![source.to_path_buf()];
-    let mut entries = Vec::new();
-    let mut total_bytes = 0u64;
-    while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(&directory).with_context(|| {
-            format!(
-                "could not read attachment directory {}",
-                directory.display()
-            )
-        })? {
-            let entry = entry?;
-            let path = entry.path();
-            let metadata = std::fs::symlink_metadata(&path)?;
-            if metadata.file_type().is_symlink() {
-                continue;
-            }
-            if metadata.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            if !metadata.is_file() {
-                continue;
-            }
-            if entries.len() >= launcher_client::attachments::MAX_ATTACHMENT_FILES {
-                anyhow::bail!(
-                    "attachment directory contains more than {} files",
-                    launcher_client::attachments::MAX_ATTACHMENT_FILES
-                );
-            }
-            total_bytes = total_bytes.saturating_add(metadata.len());
-            if total_bytes > MAX_ATTACHMENT_BYTES {
-                anyhow::bail!("attachment directory is larger than 32 MB");
-            }
-            let relative_path = path
-                .strip_prefix(source)
-                .context("attachment entry escaped its source directory")?
-                .to_path_buf();
-            let bytes = std::fs::read(&path)
-                .with_context(|| format!("could not read attachment {}", path.display()))?;
-            entries.push(launcher_client::attachments::AttachmentUploadEntry {
-                relative_path,
-                data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-            });
-        }
-    }
-    Ok((
-        name,
-        launcher_client::attachments::AttachmentUpload::Directory { entries },
-        None,
-    ))
-}
-
 #[cfg(test)]
 pub(super) fn dropped_file_mention(
     root: Option<&std::path::Path>,
@@ -4580,6 +3979,7 @@ fn is_image_attachment_path(path: &Path) -> bool {
 /// The prompt a submission sends: the typed text plus one `@` mention per
 /// staged attachment, appended at the end the way T3 Code appends dropped
 /// files. `None` means there is nothing to send.
+#[cfg(test)]
 pub(super) fn merged_submission(prompt: &str, mentions: &[String]) -> Option<String> {
     let mentions = mentions
         .iter()
@@ -4951,6 +4351,7 @@ mod tests {
             name: "some\nfile.txt".into(),
             is_dir: false,
             is_image: false,
+            tag: None,
             blob_reference: None,
         };
         let message =
@@ -4977,7 +4378,10 @@ mod tests {
         session.queued_messages.push(QueuedMessage::new("queued"));
 
         assert_eq!(
-            sent_composer_prompts(Some(&session)),
+            sent_composer_prompts(Some(&session))
+                .into_iter()
+                .map(|draft| draft.text)
+                .collect::<Vec<_>>(),
             vec![
                 "first".to_string(),
                 "visible".to_string(),

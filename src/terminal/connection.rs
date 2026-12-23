@@ -12,7 +12,34 @@ use futures::channel::mpsc::UnboundedSender;
 use launcher_client::{Command, DaemonClient, DaemonSupervisor, WireDriverEvent};
 use uuid::Uuid;
 
-use super::ghostty::{GhosttyHost, GhosttyWriter, InputGate};
+#[cfg(launcher_ghostty)]
+use super::ghostty::{GhosttyHost as TerminalHost, GhosttyWriter as TerminalWriter};
+#[cfg(not(launcher_ghostty))]
+use super::{TerminalSession as TerminalHost, TerminalWriter};
+
+/// Even generations accept input. Pausing retires every outstanding byte,
+/// including callbacks that are still waiting on the GPUI event queue.
+#[derive(Default)]
+pub(super) struct InputGate(AtomicUsize);
+
+impl InputGate {
+    pub(super) fn generation(&self) -> Option<usize> {
+        let value = self.0.load(Ordering::Acquire);
+        (value & 1 == 0).then_some(value)
+    }
+
+    pub(super) fn pause(&self) {
+        self.0.fetch_or(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn resume(&self) {
+        let _ = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                (value & 1 != 0).then_some(value.wrapping_add(1))
+            });
+    }
+}
 
 const MAX_ACTIONS: usize = 512;
 const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -32,6 +59,8 @@ pub(super) enum Status {
 }
 
 pub(super) enum Update {
+    #[cfg(not(launcher_ghostty))]
+    Grid,
     State(Status),
     Gap,
     InputInterrupted(Option<String>),
@@ -60,7 +89,7 @@ impl Connection {
         existing: Option<Uuid>,
         cwd: PathBuf,
         size: (u16, u16),
-        host: &GhosttyHost,
+        host: &TerminalHost,
         updates: UnboundedSender<Update>,
     ) -> Result<Self> {
         let writer = host.writer();
@@ -161,7 +190,7 @@ struct Stream {
     runtime: Uuid,
     cwd: PathBuf,
     size: (u16, u16),
-    writer: GhosttyWriter,
+    writer: TerminalWriter,
     input_gate: Arc<InputGate>,
     input: Receiver<Action>,
     input_bytes: Arc<AtomicUsize>,
@@ -229,6 +258,10 @@ impl Stream {
             }
             epoch = info.epoch;
             let managed = info.capabilities.iter().any(|c| c == "terminalV2");
+            ensure!(
+                managed || !info.capabilities.iter().any(|c| c == "hostWorkspace"),
+                "This daemon does not support terminals"
+            );
             ensure!(
                 managed || create,
                 "This daemon cannot reconnect to a terminal"

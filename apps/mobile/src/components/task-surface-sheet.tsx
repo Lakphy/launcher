@@ -7,10 +7,12 @@ import {
   type BottomSheetMethods,
 } from "@expo/ui/community/bottom-sheet";
 import { MenuView, type MenuAction } from "@expo/ui/community/menu";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
   canStopBackgroundWork,
   firstSubagentPage,
+  hostReadScope,
+  resolveHostFile,
   subagentHistoryQuery,
   subagentNavigation,
   supportsSubagentHistory,
@@ -30,6 +32,7 @@ import {
 import type { TerminalViewProps, TerminalViewRef } from "expo-libghostty";
 import * as Crypto from "expo-crypto";
 import {
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -44,11 +47,17 @@ import {
   Pressable,
   StyleSheet,
   Text,
+  TextInput,
   View,
   useColorScheme,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { GitReviewPanel } from "./git-review-panel";
+import { useWorkspaceBranches } from "@/hooks/use-daemon-data";
+import { HostLinkContext } from "./host-link";
+import { RemotePathPicker } from "./remote-project-picker";
+import { HostTextEditor, type FileTarget } from "./host-text-editor";
 import { AppSymbol } from "@/components/app-symbol";
 import { DiffView } from "@/components/diff-view";
 import { liquidGlass } from "@/components/glass-surface";
@@ -59,9 +68,9 @@ import {
   collectWorkspaceDiff,
   daemonKeys,
   listWorkspaceTree,
-  readWorkspaceTextFile,
 } from "@/lib/daemon-api";
 import { useDaemon } from "@/lib/daemon-context";
+import { gitReviewFailure } from "@/lib/git-review";
 import { sessionCwd } from "@/lib/mobile-runtime";
 import { useRuntime } from "@/lib/runtime-context";
 import {
@@ -77,12 +86,15 @@ type ReviewPatchSection = ReviewPatchFile & { data: ReviewPatchFile[] };
 
 // Loading expo-libghostty registers a native view, even before the terminal
 // is opened. Web renders the unavailable message in TerminalSurface instead.
-const TerminalView: ComponentType<TerminalViewProps> = Platform.OS === "web"
+type HostTerminalProps = TerminalViewProps & {
+  onHostLink: (event: { nativeEvent: { href: string } }) => void;
+};
+const TerminalView: ComponentType<HostTerminalProps> = Platform.OS === "web"
   ? () => null
   : require("expo-libghostty").TerminalView;
 
 const SNAP_POINTS = Platform.OS === "ios" ? undefined : ["58%", "100%"];
-const MAX_FILE_CHARACTERS = 250_000;
+
 
 const SURFACE_DETAILS: Record<
   TaskSurface,
@@ -132,16 +144,19 @@ export function TaskSurfaceSheet({
   visible,
   session,
   project,
+  initialFile,
   onDismiss,
 }: {
   surface: TaskSurface | null;
   visible: boolean;
   session: AgentSession;
   project: Project | undefined;
+  initialFile?: FileTarget;
   onDismiss: () => void;
 }) {
   const theme = useTheme();
   const sheet = useRef<BottomSheetMethods>(null);
+  const [dirty, setDirty] = useState(false);
 
   useEffect(() => {
     if (visible && surface) sheet.current?.present();
@@ -157,13 +172,14 @@ export function TaskSurfaceSheet({
           : undefined
       }
       enableDynamicSizing={false}
-      enablePanDownToClose
+      enablePanDownToClose={!dirty}
       snapPoints={SNAP_POINTS}
       onDismiss={onDismiss}
     >
       <BottomSheetView style={styles.sheet}>
-        {surface && (visible || (surface !== "terminal" && surface !== "subagents")) ? (
-          <SurfaceBody project={project} session={session} surface={surface} />
+        {surface && (visible || (surface !== "terminal" && surface !== "subagents" && surface !== "review")) ? (
+          <SurfaceBody project={project} session={session} surface={surface}
+            initialFile={initialFile} onDirty={setDirty} />
         ) : null}
       </BottomSheetView>
     </BottomSheetModal>
@@ -174,7 +190,11 @@ function SurfaceBody({
   surface,
   session,
   project,
+  initialFile,
+  onDirty,
 }: {
+  initialFile?: FileTarget;
+  onDirty: (dirty: boolean) => void;
   surface: TaskSurface;
   session: AgentSession;
   project: Project | undefined;
@@ -187,7 +207,7 @@ function SurfaceBody({
     return <TerminalSurface root={root} />;
   }
   if (surface === "files") {
-    return <FilesSurface root={root} />;
+    return <FilesSurface root={root} initialFile={initialFile} onDirty={onDirty} />;
   }
   if (surface === "quota") {
     return (
@@ -518,6 +538,14 @@ function TerminalConsole({ target }: { target: TerminalTarget }) {
   const theme = useTheme();
   const colorScheme = useColorScheme();
   const terminal = useRef<TerminalViewRef>(null);
+  const links = useContext(HostLinkContext);
+  const [link, setLink] = useState<string | null>(null);
+  // The explicit field also supports plain paths that the emulator did
+  // not recognize as links. It never reads the device clipboard itself.
+  const openLink = () => {
+    if (link?.trim()) links.open(link, target.cwd);
+    setLink(null);
+  };
   const size = useRef({ cols: 80, rows: 24 });
   const [status, setStatus] = useState<TerminalStatus>();
 
@@ -546,13 +574,23 @@ function TerminalConsole({ target }: { target: TerminalTarget }) {
 
   return (
     <View style={styles.terminalBody}>
-      {status?.phase !== "ready" || status.resumable ? (
+      {link !== null ? (
+        <View style={[styles.terminalBar, { borderBottomColor: theme.border }]}>
+          <TextInput autoFocus autoCapitalize="none" autoCorrect={false}
+            accessibilityLabel="Terminal file path or URL" placeholder="Paste a file path or URL"
+            placeholderTextColor={theme.textTertiary} style={[styles.fill, { color: theme.text }]}
+            value={link} onChangeText={setLink} onSubmitEditing={openLink} />
+          <HeaderTextButton label="Open" onPress={openLink} />
+          <HeaderTextButton label="Cancel" onPress={() => setLink(null)} />
+        </View>
+      ) : (
         <View style={[styles.terminalBar, { borderBottomColor: theme.border }]}>
           <Text style={[styles.terminalStatusText, { color: theme.textSecondary }]}>{message}</Text>
+          <HeaderTextButton label="Open link" onPress={() => setLink("")} />
           {status?.phase === "error" && status.resumable ? (
             <HeaderTextButton label="Retry" onPress={() => session.retry()} />
           ) : null}
-          {status?.phase === "ready" && (status.writable ? (
+          {status?.phase === "ready" && status.resumable && (status.writable ? (
             <MenuView
               actions={[
                 { id: "keep", title: "Keep alive", state: status.keepAlive ? "on" : "off" },
@@ -579,7 +617,7 @@ function TerminalConsole({ target }: { target: TerminalTarget }) {
             <HeaderTextButton label="Take control" onPress={() => session.takeControl()} />
           ))}
         </View>
-      ) : null}
+      )}
       {status?.gap ? (
         <Text style={[styles.terminalWarning, { color: theme.text }]}>
           Some earlier output expired. The screen may be incomplete.
@@ -595,6 +633,10 @@ function TerminalConsole({ target }: { target: TerminalTarget }) {
           cursorColor: theme.text,
           selectionBackground: colorScheme === "dark" ? "#40546f" : "#c8d8ee",
         }}
+        onHostLink={({ nativeEvent }) => {
+          const text = nativeEvent.href.trim();
+          if (text && !/[\r\n\0]/.test(text)) links.open(text, target.cwd);
+        }}
         onInput={({ nativeEvent }) => session.write(nativeEvent.data)}
         onResize={({ nativeEvent }) => {
           size.current = { cols: nativeEvent.cols, rows: nativeEvent.rows };
@@ -605,37 +647,55 @@ function TerminalConsole({ target }: { target: TerminalTarget }) {
   );
 }
 
-function FilesSurface({ root }: { root: string | null }) {
+function FilesSurface({ root, initialFile, onDirty }: {
+  root: string | null;
+  initialFile?: FileTarget;
+  onDirty: (dirty: boolean) => void;
+}) {
   const daemon = useDaemon();
   const theme = useTheme();
   const insets = useSafeAreaInsets();
   const profileId = daemon.activeProfile?.id ?? "disconnected";
   const [expanded, setExpanded] = useState<string[]>([]);
-  const [selectedPath, setSelectedPath] = useState<string | null>(null);
-
+  const [selected, setSelected] = useState<FileTarget>();
+  const [picking, setPicking] = useState(false);
+  const dirtyRoot = useRef<string | null>(null);
+  const navigation = useRef(0);
+  const editorRoot = dirtyRoot.current ?? root;
   useEffect(() => {
-    setExpanded([]);
-    setSelectedPath(null);
-  }, [root]);
+    navigation.current++;
+    if (dirtyRoot.current === null) {
+      setSelected(initialFile?.directory ? undefined : initialFile);
+      setPicking(Boolean(initialFile?.directory));
+      setExpanded([]);
+      onDirty(false);
+    }
+    return () => { navigation.current++; };
+  }, [initialFile, root, onDirty]);
 
   const tree = useQuery({
-    queryKey: daemonKeys.workspaceTree(profileId, root ?? "none", expanded),
+    queryKey: [...daemonKeys.workspaceTree(profileId, root ?? "none", expanded), ...hostReadScope(daemon.client)],
     queryFn: () => listWorkspaceTree(daemon.client!, root!, expanded),
-    enabled: Boolean(daemon.client && daemon.phase === "connected" && root),
-    placeholderData: keepPreviousData,
+    enabled: Boolean(daemon.client && daemon.phase === "connected" && root && !selected),
   });
-  const file = useQuery({
-    queryKey: daemonKeys.workspaceFile(
-      profileId,
-      root ?? "none",
-      selectedPath ?? "none",
-    ),
-    queryFn: () => readWorkspaceTextFile(daemon.client!, root!, selectedPath!),
-    enabled: Boolean(
-      daemon.client && daemon.phase === "connected" && root && selectedPath,
-    ),
-  });
-
+  // A late picker reply must never replace a file subsequently opened in
+  // the tree. Keep a dirty buffer bound to its original checkout.
+  if (selected && editorRoot) {
+    return (
+      <HostTextEditor key={JSON.stringify([editorRoot, selected.path])}
+        root={editorRoot} moved={editorRoot !== root} target={selected}
+        onDirty={(dirty) => {
+          dirtyRoot.current = dirty ? editorRoot : null;
+          onDirty(dirty);
+        }}
+        onBack={() => {
+          navigation.current++;
+          dirtyRoot.current = null;
+          onDirty(false);
+          setSelected(undefined);
+        }} />
+    );
+  }
   if (!root) {
     return (
       <View style={styles.fill}>
@@ -648,78 +708,28 @@ function FilesSurface({ root }: { root: string | null }) {
     );
   }
 
-  if (selectedPath) {
-    const truncated = (file.data?.length ?? 0) > MAX_FILE_CHARACTERS;
-    return (
-      <View style={styles.fill}>
-        <SurfaceHeader
-          action={
-            <HeaderTextButton
-              label="Refresh"
-              onPress={() => void file.refetch()}
-            />
-          }
-          subtitle={selectedPath}
-          surface="files"
-        />
-        <Pressable
-          accessibilityHint="Returns to the workspace file list"
-          accessibilityRole="button"
-          onPress={() => setSelectedPath(null)}
-          style={({ pressed }) => [
-            styles.backRow,
-            { opacity: pressed ? 0.55 : 1 },
-          ]}
-        >
-          <AppSymbol
-            name={{
-              ios: "chevron.left",
-              android: "arrow_back",
-              web: "arrow_back",
-            }}
-            size={13}
-            tintColor={NativeTint}
-          />
-          <Text style={[styles.backLabel, { color: NativeTint }]}>Files</Text>
-        </Pressable>
-        {file.isPending ? (
-          <LoadingMessage />
-        ) : file.error ? (
-          <PanelMessage
-            detail={errorMessage(file.error)}
-            title="Couldn’t read file"
-          />
-        ) : (
-          <BottomSheetScrollView
-            contentContainerStyle={[
-              styles.fileContent,
-              { paddingBottom: Math.max(insets.bottom, 18) + 12 },
-            ]}
-            horizontal={false}
-            showsVerticalScrollIndicator
-          >
-            <Text selectable style={[styles.fileText, { color: theme.text }]}>
-              {(file.data ?? "").slice(0, MAX_FILE_CHARACTERS)}
-            </Text>
-            {truncated ? (
-              <Text style={[styles.truncated, { color: theme.textTertiary }]}>
-                File truncated in this viewer.
-              </Text>
-            ) : null}
-          </BottomSheetScrollView>
-        )}
-      </View>
-    );
-  }
-
   return (
     <View style={styles.fill}>
+      <RemotePathPicker visible={picking} mode="file" workspacePath={initialFile?.directory ?? root}
+        onDismiss={() => setPicking(false)}
+        onSelect={(path) => {
+          const client = daemon.client;
+          if (!client) return;
+          const request = ++navigation.current;
+          const generation = client.generation;
+          const current = () => request === navigation.current && client.connected && client.generation === generation;
+          void resolveHostFile(client, root, { kind: "file", path }).then((file) => {
+            if (current() && !file.is_dir) setSelected({ path: file.relative_path });
+          }).catch((error) => {
+            if (current()) Alert.alert("Cannot open file", errorMessage(error));
+          });
+        }} />
       <SurfaceHeader
         action={
-          <HeaderTextButton
-            label="Refresh"
-            onPress={() => void tree.refetch()}
-          />
+          <View style={{ flexDirection: "row", gap: 12 }}>
+            <HeaderTextButton label="Open…" onPress={() => { navigation.current++; setPicking(true); }} />
+            <HeaderTextButton label="Refresh" onPress={() => void tree.refetch()} />
+          </View>
         }
         surface="files"
       />
@@ -758,8 +768,9 @@ function FilesSurface({ root }: { root: string | null }) {
                 expanded: item.isDir ? item.expanded : undefined,
               }}
               onPress={() => {
+                navigation.current++;
                 if (!item.isDir) {
-                  setSelectedPath(item.relativePath);
+                  setSelected({ path: item.relativePath });
                   return;
                 }
                 setExpanded((current) =>
@@ -821,12 +832,16 @@ function ReviewSurface({ root }: { root: string | null }) {
   const insets = useSafeAreaInsets();
   const profileId = daemon.activeProfile?.id ?? "disconnected";
   const [source, setSource] = useState<ReviewDiffSource>("uncommitted");
+  const [manage, setManage] = useState(false);
+  const branches = useWorkspaceBranches(root);
+  const repository = branches.data?.repository;
+  const scope = hostReadScope(daemon.client);
+  const writable = daemon.phase === "connected" && !branches.isError && !branches.isPlaceholderData;
 
   const diff = useQuery({
-    queryKey: daemonKeys.workspaceDiff(profileId, root ?? "none", source),
+    queryKey: [...daemonKeys.workspaceDiff(profileId, root ?? "none", source), ...scope],
     queryFn: () => collectWorkspaceDiff(daemon.client!, root!, source),
     enabled: Boolean(daemon.client && daemon.phase === "connected" && root),
-    placeholderData: keepPreviousData,
   });
   const files = useMemo(
     () => splitReviewPatch(diff.data?.patch ?? ""),
@@ -861,14 +876,20 @@ function ReviewSurface({ root }: { root: string | null }) {
     );
   }
 
+  if (manage && writable && daemon.client && repository) {
+    return <GitReviewPanel key={JSON.stringify([profileId, root, repository, ...scope])}
+      client={daemon.client} profileId={profileId} cwd={root} repository={repository}
+      close={() => setManage(false)} />;
+  }
+
   return (
     <View style={styles.fill}>
       <SurfaceHeader
         action={
-          <HeaderTextButton
-            label="Refresh"
-            onPress={() => void diff.refetch()}
-          />
+          <View style={{ flexDirection: "row", gap: 12 }}>
+            {writable && repository && <HeaderTextButton label="Git…" onPress={() => setManage(true)} />}
+            <HeaderTextButton label="Refresh" onPress={() => { void branches.refetch(); void diff.refetch(); }} />
+          </View>
         }
         subtitle={reviewDiffSourceLabel(source)}
         surface="review"
@@ -912,11 +933,16 @@ function ReviewSurface({ root }: { root: string | null }) {
           <Text style={{ color: theme.danger }}>−{stats.deletions}</Text>
         </Text>
       </View>
+      {branches.isError && (
+        <Text accessibilityLiveRegion="polite" style={[styles.contextNote, { color: theme.danger }]}>
+          Git actions unavailable. {gitReviewFailure(branches.error)}
+        </Text>
+      )}
       {diff.isPending ? (
         <LoadingMessage />
       ) : diff.error ? (
         <PanelMessage
-          detail={errorMessage(diff.error)}
+          detail={gitReviewFailure(diff.error)}
           title="Couldn’t load review"
         />
       ) : (

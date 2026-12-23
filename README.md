@@ -67,11 +67,11 @@ Provider sessions run in [`launcher-core`](crates/launcher-core), behind the
 authenticated, versioned WebSocket contract in
 [`launcher-protocol`](crates/launcher-protocol). Launcher Desktop depends on
 [`launcher-client`](crates/launcher-client), not on the daemon implementation. The
-daemon owns task SQLite data, uploaded attachments, provider-native session
-forks, and all workspace filesystem and Git operations; paths returned by it
-always refer to the daemon host. The desktop retains presentation state
-and a disposable preview cache. A failed draft save on quit can also leave
-a [recovery file](#local-diagnostics) for a desktop-managed local daemon.
+daemon owns the task database, workspace files, editor and message drafts,
+uploaded resources, provider processes and Git operations. All three clients
+interpret workspace paths on that host. Device preferences and connection
+credentials remain local. See [working with a daemon](docs/daemon-workspace.md)
+for the host picker, inline paths, explicit transfers and service previews.
 
 The browser client lives at [`apps/web`](apps/web) and uses the generated
 browser transport in [`packages/launcher-client`](packages/launcher-client). Its
@@ -96,8 +96,8 @@ The macOS desktop embeds Ghostty. Its shell runs on the Unix daemon host,
 including when the daemon runs locally. Web, mobile, and macOS can reconnect
 to the same shell, watch it, and transfer input control. See
 [shared terminals](docs/terminal.md) for retention, compatibility and build
-details. Linux and Windows desktops keep the local terminal. The local folder
-picker remains unavailable when using a remotely managed daemon.
+details. Desktop builds never start a local shell as a fallback. Project and
+file selection use the connected daemon even when it runs on another machine.
 
 To use the bundled Web UI, enable daemon exposure in Settings → launcher-daemon, set a
 connection password, enable Web UI, and open the link. The daemon serves the
@@ -126,25 +126,12 @@ python3 scripts/diagnostics.py --level warn --summary
 python3 scripts/diagnostics.py --level warn --limit 20
 ```
 
-If a local draft save goes unacknowledged on quit, check for
-`draft.recovery_saved` in the desktop log. Launcher tries to save unsent draft
-text and attachment references in a private JSON file under `draft-recovery/`
-beside the database (`~/Library/Application Support/Launcher/draft-recovery/`
-on macOS, `temp/draft-recovery/` in Debug). Check the current draft and sent
-messages before copying text back from the file. Launcher skips automatic
-replay because the daemon may have saved the edit after the timeout. Delete
-the recovery file once you have retrieved the text. Desktops connected to
-an externally managed daemon skip this local copy.
-
-For the desktop-managed daemon, also check `input-recovery/` beside the
-database after quitting with pending input. Its private JSON files can contain
-queued messages whose IDs could not be confirmed, prompts still being prepared,
-unconfirmed steering messages, or unsaved file buffers from open and parked
-tasks. Compare them with the current conversation and files before copying
-anything back. A late save may already have succeeded.
-Launcher never submits these copies or writes them into a checkout automatically.
-Delete the copies after recovering your work. They contain plaintext and can
-include sensitive file contents. External daemon connections skip these copies.
+Only drafts acknowledged by the daemon survive a client restart. Keep the
+window open when a save is unconfirmed, reconnect and compare the host copy.
+An operation may have completed after the connection dropped. Launcher does
+not create local recovery files for new work. Existing `draft-recovery/` and
+`input-recovery/` files from older versions are left alone. Treat them as
+private data and compare them with the current task before manual recovery.
 
 The desktop restores complete interrupted preference saves from `app.json.quit`
 and `state.json.quit` beside the corresponding local files at startup. A slow
@@ -203,9 +190,10 @@ bun install --frozen-lockfile
 bun run dev
 ```
 
-The embedded browser and experimental computer-use integration currently
-remain macOS-only. Agent sessions, projects, transcripts, usage,
-diffs, file editing, and the terminal run natively on Linux and Windows.
+The desktop uses platform webviews. [Computer Use](docs/computer-use.md)
+runs on a supported development daemon. Authorized desktop, web and mobile
+clients can operate the same session. A Windows daemon currently has no
+shared terminal backend.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and checks.
 Release maintainers should also read [RELEASING.md](RELEASING.md).

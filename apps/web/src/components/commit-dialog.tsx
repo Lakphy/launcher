@@ -214,6 +214,11 @@ function CommitDialogBody({
     const dialog = activeDialog.current
     if (!dialog || !client || !cwd || !snapshot || targetChanged ||
         busy || submitting.current || !controls[action]) return
+    if (!snapshot.revision || (action !== 'push' && controls.includeUnstaged &&
+        !client.daemonInfo?.capabilities.includes('guardedCommit'))) {
+      setFailure('commit.target_changed')
+      return
+    }
     const needsMessage = action !== 'push' && !message.trim()
     if (needsMessage && !invocation) {
       setFailure('commit.agent_unavailable')

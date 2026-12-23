@@ -21,6 +21,9 @@ pub use launcher_protocol::workspace::{
     WorkspaceResult,
 };
 
+pub(crate) mod editor_draft;
+mod host;
+
 pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult> {
     execute_for_client(operation, None)
 }
@@ -29,8 +32,63 @@ pub(crate) fn execute_for_client(
     operation: WorkspaceOperation,
     client: Option<&crate::server::EventSink>,
 ) -> anyhow::Result<WorkspaceResult> {
+    if client.is_some()
+        && matches!(
+            &operation,
+            WorkspaceOperation::Commit {
+                expected_revision: None,
+                ..
+            } | WorkspaceOperation::ReviewCommit {
+                expected_revision: None,
+                ..
+            } | WorkspaceOperation::Push {
+                expected_revision: None,
+                ..
+            } | WorkspaceOperation::ReviewPush {
+                expected_revision: None,
+                ..
+            }
+        )
+    {
+        bail!("Inspect the Git target before committing or pushing");
+    }
     Ok(match operation {
         WorkspaceOperation::AwaitMutation { .. } => bail!("mutation receipts require a daemon"),
+        WorkspaceOperation::EnsureProject { .. } => bail!("project registration requires a daemon"),
+        WorkspaceOperation::ReadEditorDraft { .. } | WorkspaceOperation::PutEditorDraft { .. } => {
+            bail!("editor drafts require a daemon")
+        }
+        WorkspaceOperation::HostContext => host::context(),
+        WorkspaceOperation::OpenPreview { url } => client
+            .context("A connected daemon is required")?
+            .open_preview(&url)?,
+        WorkspaceOperation::ClosePreview { preview_id } => {
+            client
+                .context("A connected daemon is required")?
+                .close_preview(preview_id)?;
+            WorkspaceResult::Ack
+        }
+        WorkspaceOperation::VerifyLocalHost { challenge } => host::verify(challenge)?,
+        WorkspaceOperation::BrowseDirectoryPage {
+            path,
+            query,
+            hidden,
+            directories_only,
+            cursor,
+            limit,
+        } => host::browse(path, query, hidden, directories_only, cursor, limit)?,
+        WorkspaceOperation::ResolveResource {
+            root,
+            base,
+            path,
+            image,
+        } => host::resolve(&root, base.as_deref(), &path, image)?,
+        WorkspaceOperation::SaveAs {
+            root,
+            relative_path,
+            content,
+            expected_version,
+        } => host::save_as(&root, &relative_path, &content, expected_version.as_deref())?,
         WorkspaceOperation::ListTree {
             root,
             expanded_paths,
@@ -66,7 +124,7 @@ pub(crate) fn execute_for_client(
             relative_path,
         } => {
             let path = resolve_workspace_path(&root, &relative_path)?;
-            let target = fs::canonicalize(&path)?;
+            let target = host::checked_path(&root, &path)?;
             let content = read_editor_text(&target)?;
             let version = file_version(&target, &content);
             if let Some(client) = client {
@@ -84,6 +142,7 @@ pub(crate) fn execute_for_client(
             expected_version,
         } => {
             let path = resolve_workspace_path(&root, &relative_path)?;
+            host::checked_path(&root, &path)?;
             let legacy = expected_version.is_none();
             let expected = expected_version
                 .or_else(|| client?.observed_file_version(&path))
@@ -190,16 +249,13 @@ pub(crate) fn execute_for_client(
             include_unstaged,
             push,
             expected_revision,
-        } => {
-            crate::git_commit::commit_and_push(
-                &repo_sync::root(&cwd)?,
-                &message,
-                include_unstaged.then_some(cwd.as_path()),
-                push,
-                expected_revision.as_deref(),
-            )?;
-            WorkspaceResult::Ack
-        }
+        } => crate::git_commit::commit_and_push(
+            &repo_sync::root(&cwd)?,
+            &message,
+            include_unstaged.then_some(cwd.as_path()),
+            push,
+            expected_revision.as_deref(),
+        )?,
         WorkspaceOperation::Push {
             cwd,
             expected_revision,
@@ -220,23 +276,45 @@ pub(crate) fn execute_for_client(
             set_review_file_staged(&root, &relative_path, staged)?;
             WorkspaceResult::Ack
         }
-        WorkspaceOperation::DiscardReviewFile {
+        WorkspaceOperation::PrepareDiscard {
             cwd,
             repository,
             relative_path,
             scope,
         } => {
             let root = review_repository(&cwd, &repository)?;
-            discard_review_file(&root, &relative_path, scope)?;
+            let checkout = Checkout::open(&root)?;
+            let (revision, paths) = discard_plan(&checkout, relative_path.as_deref(), scope)?;
+            WorkspaceResult::DiscardPlan {
+                revision,
+                paths: paths.into_iter().map(|(name, _)| name).collect(),
+            }
+        }
+        WorkspaceOperation::DiscardReviewFile {
+            cwd,
+            repository,
+            relative_path,
+            scope,
+            expected_revision,
+        } => {
+            let root = review_repository(&cwd, &repository)?;
+            discard_checked(
+                &root,
+                Some(&relative_path),
+                scope,
+                expected_revision,
+                client.is_some(),
+            )?;
             WorkspaceResult::Ack
         }
         WorkspaceOperation::DiscardRepositoryChanges {
             cwd,
             repository,
             scope,
+            expected_revision,
         } => {
             let root = review_repository(&cwd, &repository)?;
-            discard_repository_changes(&root, scope)?;
+            discard_checked(&root, None, scope, expected_revision, client.is_some())?;
             WorkspaceResult::Ack
         }
         WorkspaceOperation::ReviewCommit {
@@ -253,8 +331,7 @@ pub(crate) fn execute_for_client(
                 None,
                 push,
                 expected_revision.as_deref(),
-            )?;
-            WorkspaceResult::Ack
+            )?
         }
         WorkspaceOperation::ReviewPush {
             cwd,
@@ -327,6 +404,7 @@ fn inspect_repositories(cwd: &Path) -> WorkspaceResult {
 }
 
 fn resolve_workspace_path(root: &Path, relative: &Path) -> anyhow::Result<PathBuf> {
+    ensure!(root.is_absolute(), "Workspace root must be absolute");
     if relative.as_os_str().is_empty()
         || relative.is_absolute()
         || relative
@@ -593,28 +671,199 @@ fn entry_matches_regular_or_symlink(entry: &[u8], expected_path: &[u8]) -> bool 
     path == expected_path && (meta.starts_with(b"100") || meta.starts_with(b"120"))
 }
 
-fn discard_review_file(root: &Path, relative: &Path, scope: DiscardScope) -> anyhow::Result<()> {
-    let invalid = "expected a single file in the selected repository";
-    let (name, file) = validate_review_file_path(root, relative)?;
+fn file_fingerprint(path: &Path, deadline: Instant) -> anyhow::Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_symlink() => {
+            hash.update(b"link");
+            hash.update(fs::read_link(path)?.as_os_str().as_encoded_bytes());
+        }
+        Ok(meta) if meta.is_file() => {
+            hash.update(b"file");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                hash.update(meta.mode().to_be_bytes());
+            }
+            let mut file = fs::File::open(path)?;
+            let mut chunk = [0; 65536];
+            loop {
+                ensure!(
+                    Instant::now() < deadline,
+                    "Timed out verifying changed files"
+                );
+                let n = file.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&chunk[..n]);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => hash.update(b"deleted"),
+        _ => bail!("Cannot safely verify this file"),
+    }
+    Ok(hash.finalize().into())
+}
+
+type DiscardTargets = Vec<(String, [u8; 32])>;
+
+fn discard_plan(
+    checkout: &Checkout<'_>,
+    relative: Option<&Path>,
+    scope: DiscardScope,
+) -> anyhow::Result<(String, DiscardTargets)> {
+    change_plan(checkout, relative, scope, None)
+}
+
+// The same host-side proof binds both discard and automatic staging to
+// exact paths and bytes, including untracked files and deleted entries.
+pub(crate) fn staging_plan(
+    checkout: &Checkout<'_>,
+    pathspec: &str,
+) -> anyhow::Result<(String, Vec<u8>)> {
+    let (revision, targets) = change_plan(checkout, None, DiscardScope::Unstaged, Some(pathspec))?;
+    let mut paths = Vec::new();
+    for (name, _) in targets {
+        paths.extend_from_slice(b":(literal)");
+        paths.extend_from_slice(name.as_bytes());
+        paths.push(0);
+    }
+    Ok((revision, paths))
+}
+
+fn change_plan(
+    checkout: &Checkout<'_>,
+    relative: Option<&Path>,
+    scope: DiscardScope,
+    staging_scope: Option<&str>,
+) -> anyhow::Result<(String, DiscardTargets)> {
+    let mut command = checkout.command();
+    if staging_scope.is_none() {
+        command.arg("--literal-pathspecs");
+    }
+    command.args([
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--branch",
+        "--no-renames",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+        "--",
+    ]);
+    if let Some(pathspec) = staging_scope {
+        command.args([pathspec, crate::fs_ext::exclude_write_temps()]);
+    }
+    if let Some(relative) = relative {
+        validate_review_file_path(checkout.root, relative)?;
+        command.arg(relative);
+    }
+    let (status, output) = crate::repo_status::output(&mut command, checkout.deadline)?;
+    ensure!(status.success(), "Failed to inspect Git changes");
+    let mut hash = Sha256::new();
+    hash.update(checkout.root.as_os_str().as_encoded_bytes());
+    hash.update([0, scope as u8, relative.is_some() as u8]);
+    if let Some(pathspec) = staging_scope {
+        hash.update(pathspec.as_bytes());
+        hash.update([0]);
+    }
+    hash.update(&output);
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    for line in output.split(|b| *b == 0).filter(|l| !l.is_empty()) {
+        let path = match line.first() {
+            Some(b'#') => continue,
+            Some(b'?') => &line[2..],
+            Some(b'1') => {
+                if scope == DiscardScope::Unstaged && line.get(3) == Some(&b'.') {
+                    continue;
+                }
+                line.splitn(9, |b| *b == b' ')
+                    .nth(8)
+                    .context("Invalid Git status")?
+            }
+            _ => bail!("Resolve conflicting changes before continuing"),
+        };
+        let name = std::str::from_utf8(path)?;
+        // An untracked nested repository is a directory marker, never a deletion target.
+        if !seen.insert(name)
+            || name.ends_with('/')
+            || name
+                .rsplit('/')
+                .next()
+                .is_some_and(crate::fs_ext::is_write_temp)
+        {
+            continue;
+        }
+        let (_, file) = validate_review_file_path(checkout.root, Path::new(name))?;
+        let fingerprint = file_fingerprint(&file, checkout.deadline)?;
+        hash.update(fingerprint);
+        paths.push((name.to_owned(), fingerprint));
+    }
+    if let Some(selected) = relative {
+        ensure!(
+            paths.len() == 1 && Path::new(&paths[0].0) == selected,
+            "Selected file changed. Refresh the review."
+        );
+    }
+    Ok((format!("{:x}", hash.finalize()), paths))
+}
+
+fn discard_checked(
+    root: &Path,
+    relative: Option<&Path>,
+    scope: DiscardScope,
+    expected: Option<String>,
+    from_client: bool,
+) -> anyhow::Result<()> {
     let checkout = Checkout::open(root)?;
     let _write = checkout.begin_write()?;
+    let (revision, targets) = discard_plan(&checkout, relative, scope)?;
+    ensure!(
+        (!from_client && expected.is_none()) || expected.as_ref() == Some(&revision),
+        "Changes or branch changed after confirmation. Refresh and confirm again."
+    );
+    // Never reset or clean an entire tree: even a file created after the
+    // revision check must not become a target of this operation.
+    for (name, fingerprint) in targets {
+        discard_review_file(&checkout, Path::new(&name), scope, fingerprint)?;
+    }
+    Ok(())
+}
 
-    let has_head = checkout
+fn discard_review_file(
+    checkout: &Checkout<'_>,
+    relative: &Path,
+    scope: DiscardScope,
+    fingerprint: [u8; 32],
+) -> anyhow::Result<()> {
+    let invalid = "expected a single file in the selected repository";
+    let (name, file) = validate_review_file_path(checkout.root, relative)?;
+    let has_head = match checkout
         .run(&["rev-parse", "--verify", "--quiet", "HEAD"])?
         .status
-        .success();
+        .code()
+    {
+        Some(0) => true,
+        Some(1) => false,
+        _ => bail!("Could not inspect Git HEAD"),
+    };
     let in_head = if has_head {
         let tree = checkout.run(&["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", name])?;
-        if tree.status.success() {
-            let entries: Vec<_> = tree
-                .stdout
-                .split(|&byte| byte == 0)
-                .filter(|entry| !entry.is_empty())
-                .collect();
-            entries.len() == 1 && entry_matches_regular_or_symlink(entries[0], name.as_bytes())
-        } else {
-            false
-        }
+        ensure!(tree.status.success(), "Could not inspect committed files");
+        let entries: Vec<_> = tree
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        ensure!(
+            entries.is_empty()
+                || (entries.len() == 1
+                    && entry_matches_regular_or_symlink(entries[0], name.as_bytes())),
+            invalid
+        );
+        !entries.is_empty()
     } else {
         false
     };
@@ -627,16 +876,23 @@ fn discard_review_file(root: &Path, relative: &Path, scope: DiscardScope) -> any
         "--",
         name,
     ])?;
-    let in_index = stage_list.status.success() && {
+    ensure!(
+        stage_list.status.success(),
+        "Could not inspect the Git index"
+    );
+    let in_index = {
         let entries: Vec<_> = stage_list
             .stdout
             .split(|&byte| byte == 0)
             .filter(|entry| !entry.is_empty())
             .collect();
-        !entries.is_empty()
-            && entries
+        ensure!(
+            entries
                 .iter()
-                .all(|entry| entry_matches_regular_or_symlink(entry, name.as_bytes()))
+                .all(|entry| entry_matches_regular_or_symlink(entry, name.as_bytes())),
+            invalid
+        );
+        !entries.is_empty()
     };
 
     let others = checkout.run(&[
@@ -648,13 +904,21 @@ fn discard_review_file(root: &Path, relative: &Path, scope: DiscardScope) -> any
         "--",
         name,
     ])?;
-    let is_untracked =
-        others.status.success() && others.stdout.strip_suffix(&[0]) == Some(name.as_bytes());
+    ensure!(others.status.success(), "Could not inspect untracked files");
+    let is_untracked = others.stdout.strip_suffix(&[0]) == Some(name.as_bytes());
 
     // Refuse ignored or unrelated files.
     ensure!(in_head || in_index || is_untracked, invalid);
 
+    ensure!(
+        file_fingerprint(&file, checkout.deadline)? == fingerprint,
+        "File changed while discarding"
+    );
     let remove_working_file = || -> anyhow::Result<()> {
+        ensure!(
+            file_fingerprint(&file, checkout.deadline)? == fingerprint,
+            "File changed while discarding"
+        );
         match file.symlink_metadata() {
             Ok(metadata) => {
                 ensure!(metadata.is_file() || metadata.is_symlink(), invalid);
@@ -715,93 +979,6 @@ fn discard_review_file(root: &Path, relative: &Path, scope: DiscardScope) -> any
             } else {
                 bail!(invalid);
             }
-        }
-    }
-    Ok(())
-}
-
-fn discard_repository_changes(root: &Path, scope: DiscardScope) -> anyhow::Result<()> {
-    let checkout = Checkout::open(root)?;
-    let _write = checkout.begin_write()?;
-    let has_head = checkout
-        .run(&["rev-parse", "--verify", "--quiet", "HEAD"])?
-        .status
-        .success();
-
-    match scope {
-        DiscardScope::All => {
-            if has_head {
-                let reset = checkout.run(&[
-                    "-c",
-                    "submodule.recurse=false",
-                    "reset",
-                    "--hard",
-                    "--no-recurse-submodules",
-                    "--quiet",
-                    "HEAD",
-                ])?;
-                ensure!(
-                    reset.status.success(),
-                    "could not discard repository changes"
-                );
-            } else {
-                let rm = checkout.run(&[
-                    "rm",
-                    "--cached",
-                    "-rf",
-                    "--quiet",
-                    "--ignore-unmatch",
-                    "--",
-                    ".",
-                ])?;
-                ensure!(rm.status.success(), "could not discard repository changes");
-            }
-            let clean = checkout.run(&[
-                "clean",
-                "-fd",
-                "--quiet",
-                "--",
-                ".",
-                crate::fs_ext::exclude_write_temps(),
-            ])?;
-            ensure!(
-                clean.status.success(),
-                "could not discard repository changes"
-            );
-        }
-        DiscardScope::Unstaged => {
-            let cached = checkout.run(&["ls-files", "--cached", "-z"])?;
-            ensure!(
-                cached.status.success(),
-                "could not discard repository changes"
-            );
-            if !cached.stdout.is_empty() {
-                let restored = checkout.run(&[
-                    "-c",
-                    "submodule.recurse=false",
-                    "checkout",
-                    "--no-recurse-submodules",
-                    "--force",
-                    "--",
-                    ".",
-                ])?;
-                ensure!(
-                    restored.status.success(),
-                    "could not discard repository changes"
-                );
-            }
-            let clean = checkout.run(&[
-                "clean",
-                "-fd",
-                "--quiet",
-                "--",
-                ".",
-                crate::fs_ext::exclude_write_temps(),
-            ])?;
-            ensure!(
-                clean.status.success(),
-                "could not discard repository changes"
-            );
         }
     }
     Ok(())
@@ -1146,6 +1323,98 @@ mod tests {
     }
 
     #[test]
+    fn discard_confirmation_is_bound_to_the_contents_and_exact_list() {
+        let root = repository();
+        let file = root.join("src/lib.rs");
+        fs::write(&file, "first").unwrap();
+        let prepare = || {
+            let checkout = Checkout::open(&root).unwrap();
+            discard_plan(&checkout, None, DiscardScope::All).unwrap().0
+        };
+        let apply =
+            |revision| discard_checked(&root, None, DiscardScope::All, Some(revision), true);
+        let plan = prepare();
+        fs::write(&file, "other").unwrap();
+        assert!(apply(plan).is_err());
+        let plan = prepare();
+        fs::write(root.join("new file.txt"), "new").unwrap();
+        assert!(apply(plan).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "other");
+        assert_eq!(
+            fs::read_to_string(root.join("new file.txt")).unwrap(),
+            "new"
+        );
+        apply(prepare()).unwrap();
+        assert!(!root.join("new file.txt").exists());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "fn baseline() {}\n");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn host_pages_and_resources_are_scoped_to_the_requested_directory() {
+        let root = std::env::temp_dir().join(format!("launcher-browser-{}", Uuid::new_v4()));
+        let dir = root.join("project");
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["a", "b", "c", ".hidden"] {
+            fs::write(dir.join(name), "file").unwrap();
+        }
+        let page = |cursor, hidden| {
+            host::browse(Some(dir.clone()), String::new(), hidden, false, cursor, 2)
+        };
+        let WorkspaceResult::DirectoryPage {
+            entries,
+            next_cursor,
+            ..
+        } = page(None, false).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "a");
+        let WorkspaceResult::DirectoryPage {
+            entries,
+            next_cursor,
+            ..
+        } = page(next_cursor, false).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(entries[0].name, "c");
+        assert!(next_cursor.is_none());
+        let WorkspaceResult::DirectoryPage { next_cursor, .. } = page(None, false).unwrap() else {
+            panic!()
+        };
+        assert!(page(next_cursor, true).is_err());
+        fs::write(root.join("outside"), "secret").unwrap();
+        assert!(host::resolve(&dir, None, Path::new("../outside"), false).is_err());
+        assert!(host::resolve(&dir, None, Path::new("a"), true).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("outside"), dir.join("alias")).unwrap();
+            assert!(host::resolve(&dir, None, Path::new("alias"), false).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn host_save_as_requires_the_confirmed_version_before_replacement() {
+        let (dir, _) = editor_fixture();
+        let save = |text, version| host::save_as(&dir, Path::new("new"), text, version);
+        assert!(matches!(
+            save("first", None).unwrap(),
+            WorkspaceResult::TextFileWritten { .. }
+        ));
+        let WorkspaceResult::FileExists { version } = save("second", None).unwrap() else {
+            panic!()
+        };
+        assert_eq!(fs::read_to_string(dir.join("new")).unwrap(), "first");
+        fs::write(dir.join("new"), "external").unwrap();
+        assert!(save("second", Some(&version)).is_err());
+        assert_eq!(fs::read_to_string(dir.join("new")).unwrap(), "external");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn commit_then_failed_push_reports_that_only_push_should_be_retried() {
         let root = repository();
         git_ok(&root, &["config", "user.name", "Launcher Tests"]);
@@ -1158,8 +1427,13 @@ mod tests {
             include_unstaged: true,
             push: true,
         })
-        .unwrap_err();
-        assert_eq!(error.to_string(), "commit succeeded but push failed");
+        .unwrap();
+        assert!(matches!(
+            error,
+            WorkspaceResult::CommitPushFailed {
+                target_changed: false
+            }
+        ));
         git_ok(&root, &["rev-parse", "--verify", "HEAD^"]);
         git_ok(&root, &["diff", "--quiet", "HEAD"]);
         fs::remove_dir_all(root).unwrap();
@@ -1279,6 +1553,11 @@ mod tests {
         );
 
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn editors_cannot_resolve_a_relative_workspace_against_daemon_cwd() {
+        assert!(resolve_workspace_path(Path::new("project"), Path::new("src/main.rs")).is_err());
     }
 
     fn editor_fixture() -> (PathBuf, String) {
@@ -1889,40 +2168,57 @@ mod tests {
         fs::write(root.join("src/lib.rs"), "staged\nunstaged\n").unwrap();
 
         execute(WorkspaceOperation::DiscardReviewFile {
+            expected_revision: None,
             cwd: root.clone(),
             repository: root.clone(),
             relative_path: "src/lib.rs".into(),
             scope: DiscardScope::Unstaged,
         })
         .unwrap();
-        assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(), "staged\n");
+        assert_eq!(
+            fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            "staged\n"
+        );
 
         execute(WorkspaceOperation::DiscardReviewFile {
+            expected_revision: None,
             cwd: root.clone(),
             repository: root.clone(),
             relative_path: "src/lib.rs".into(),
             scope: DiscardScope::All,
         })
         .unwrap();
-        assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(), original);
-        assert!(collect(&root, ReviewDiffSource::Uncommitted).numstat.is_empty());
+        assert_eq!(
+            fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            original
+        );
+        assert!(
+            collect(&root, ReviewDiffSource::Uncommitted)
+                .numstat
+                .is_empty()
+        );
 
         // Deleted tracked file (with missing parent dir) is restored.
         fs::remove_dir_all(root.join("src")).unwrap();
         execute(WorkspaceOperation::DiscardReviewFile {
+            expected_revision: None,
             cwd: root.clone(),
             repository: root.clone(),
             relative_path: "src/lib.rs".into(),
             scope: DiscardScope::All,
         })
         .unwrap();
-        assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(), original);
+        assert_eq!(
+            fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            original
+        );
 
         // Untracked and newly-staged files are removed from index and disk.
         fs::write(root.join("untracked.txt"), "temp\n").unwrap();
         fs::write(root.join("new-staged.txt"), "added\n").unwrap();
         git_ok(&root, &["add", "new-staged.txt"]);
         execute(WorkspaceOperation::DiscardReviewFile {
+            expected_revision: None,
             cwd: root.clone(),
             repository: root.clone(),
             relative_path: "untracked.txt".into(),
@@ -1931,6 +2227,7 @@ mod tests {
         .unwrap();
         assert!(!root.join("untracked.txt").exists());
         execute(WorkspaceOperation::DiscardReviewFile {
+            expected_revision: None,
             cwd: root.clone(),
             repository: root.clone(),
             relative_path: "new-staged.txt".into(),
@@ -1938,11 +2235,16 @@ mod tests {
         })
         .unwrap();
         assert!(!root.join("new-staged.txt").exists());
-        assert!(collect(&root, ReviewDiffSource::Uncommitted).numstat.is_empty());
+        assert!(
+            collect(&root, ReviewDiffSource::Uncommitted)
+                .numstat
+                .is_empty()
+        );
 
         // Ignored files cannot be deleted via discard.
         assert!(
             execute(WorkspaceOperation::DiscardReviewFile {
+                expected_revision: None,
                 cwd: root.clone(),
                 repository: root.clone(),
                 relative_path: "ignored.log".into(),
@@ -1986,12 +2288,16 @@ mod tests {
 
         // Unstaged discard keeps staged changes, removes stray untracked, preserves child & ignored.
         execute(WorkspaceOperation::DiscardRepositoryChanges {
+            expected_revision: None,
             cwd: root.clone(),
             repository: root.clone(),
             scope: DiscardScope::Unstaged,
         })
         .unwrap();
-        assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(), "staged\n");
+        assert_eq!(
+            fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            "staged\n"
+        );
         assert!(!root.join("stray.txt").exists());
         assert_eq!(
             fs::read_to_string(child.join("child.txt")).unwrap(),
@@ -2005,14 +2311,22 @@ mod tests {
         // Full discard reverts staged + unstaged + untracked while keeping child & ignored.
         fs::write(root.join("another.txt"), "remove too\n").unwrap();
         execute(WorkspaceOperation::DiscardRepositoryChanges {
+            expected_revision: None,
             cwd: root.clone(),
             repository: root.clone(),
             scope: DiscardScope::All,
         })
         .unwrap();
-        assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(), original);
+        assert_eq!(
+            fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            original
+        );
         assert!(!root.join("another.txt").exists());
-        assert!(collect(&root, ReviewDiffSource::Uncommitted).numstat.is_empty());
+        assert!(
+            collect(&root, ReviewDiffSource::Uncommitted)
+                .numstat
+                .is_empty()
+        );
         assert_eq!(
             fs::read_to_string(child.join("child.txt")).unwrap(),
             "keep child\n"
@@ -2034,6 +2348,7 @@ mod tests {
         fs::write(root.join("untracked.txt"), "untracked\n").unwrap();
 
         execute(WorkspaceOperation::DiscardRepositoryChanges {
+            expected_revision: None,
             cwd: root.clone(),
             repository: root.clone(),
             scope: DiscardScope::Unstaged,
@@ -2043,13 +2358,18 @@ mod tests {
         assert!(!root.join("untracked.txt").exists());
 
         execute(WorkspaceOperation::DiscardRepositoryChanges {
+            expected_revision: None,
             cwd: root.clone(),
             repository: root.clone(),
             scope: DiscardScope::All,
         })
         .unwrap();
         assert!(!root.join("staged.txt").exists());
-        assert!(collect(&root, ReviewDiffSource::Uncommitted).numstat.is_empty());
+        assert!(
+            collect(&root, ReviewDiffSource::Uncommitted)
+                .numstat
+                .is_empty()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

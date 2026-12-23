@@ -1,3 +1,4 @@
+import type { LauncherClient } from './client'
 import type { AgentSession, MessageAttachment, TurnContext } from './generated'
 
 export function turnContext(session: AgentSession, displayContent: string, attachments: MessageAttachment[]): TurnContext {
@@ -55,4 +56,22 @@ export class SessionUpdates {
   async ready(id: string): Promise<void> {
     while (this.pending.has(id)) await this.pending.get(id)
   }
+}
+
+
+/** Projection writes can lose their reply after the driver has already
+ * changed its access mode. Re-attach using the live generation's options. */
+export async function readLiveOptions(client: LauncherClient, sessionId: string, runtimeId: string) {
+  if (!client.daemonInfo?.capabilities.includes('daemonRuntime')) return undefined
+  const reply = await client.request({ type: 'readRuntimeOptions' }, sessionId, runtimeId)
+  if (reply.type !== 'runtimeOptions') throw new Error('Missing runtime options')
+  const { mode, model, serviceTier, reasoningEffort, contextWindow } = reply.options
+  if (mode !== 'ask' && mode !== 'auto' && mode !== 'autoAcceptEdits' && mode !== 'fullAccess') {
+    throw new Error('Unknown runtime access mode')
+  }
+  const fields: Partial<AgentSession> = reply.restartRequired ? {} : {
+    runtime_mode: mode, model, service_tier: serviceTier,
+    reasoning_effort: reasoningEffort, context_window: contextWindow,
+  }
+  return { fields, revision: reply.revision, restartRequired: reply.restartRequired }
 }

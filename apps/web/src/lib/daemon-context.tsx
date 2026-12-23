@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query'
-import { LauncherClient, LauncherConnectionError } from '@launcher/client'
+import { LauncherClient, LauncherConnectionError, providerSettingsChanged, type DaemonSettings } from '@launcher/client'
 import {
   createContext,
   useCallback,
@@ -74,7 +74,6 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
   const autoReconnectAttemptsRef = useRef(0)
   const autoReconnectTimerRef = useRef<number | null>(null)
   const retryableRef = useRef(false)
-  const syncedLocaleRef = useRef<string | null>(null)
 
   const clearAutoReconnect = useCallback(() => {
     if (autoReconnectTimerRef.current !== null) {
@@ -163,7 +162,6 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
         } else if (webLogin === 'password') {
           clearRememberedLogin()
         }
-        syncedLocaleRef.current = null
         setHasConnectedOnce(true)
         setConnectionCount((count) => count + 1)
         setPhase('connected')
@@ -233,7 +231,6 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
       }
       autoReconnectAttemptsRef.current = 0
       retryableRef.current = false
-      syncedLocaleRef.current = null
       setHasConnectedOnce(true)
       setConnectionCount((count) => count + 1)
       setPhase('connected')
@@ -259,25 +256,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
     }
   }, [clearAutoReconnect, config, hasConnectedOnce, queryClient])
 
-  useEffect(() => {
-    if (!client || phase !== 'connected') return
-    if (syncedLocaleRef.current === locale) return
-    syncedLocaleRef.current = locale
-    void client
-      .request({ type: 'setLocale', language: locale })
-      .then(() => {
-        if (!config) return
-        void queryClient.invalidateQueries({
-          queryKey: ['daemon', config.address, 'providers'],
-        })
-        void queryClient.invalidateQueries({
-          queryKey: ['daemon', config.address, 'composer-sources'],
-        })
-      })
-      .catch(() => {
-        // Older daemons may not implement setLocale.
-      })
-  }, [client, config, locale, phase, queryClient])
+
 
   useEffect(() => {
     if (!client || phase !== 'connected') return
@@ -301,17 +280,13 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
     })
     const unsubscribeSettings = client.subscribeSettingsChanges(() => {
       if (!config) return
-      void queryClient.invalidateQueries({
-        queryKey: ['daemon', config.address, 'settings'],
-      })
-      void queryClient.invalidateQueries({
-        queryKey: ['daemon', config.address, 'providers'],
-      })
-      void queryClient.invalidateQueries({
-        queryKey: ['daemon', config.address, 'quota-history'],
-      })
-      void queryClient.invalidateQueries({
-        queryKey: ['daemon', config.address, 'plan-usage'],
+      const key = ['daemon', config.address, 'settings']
+      const before = queryClient.getQueryData<DaemonSettings>(key)
+      void queryClient.invalidateQueries({ queryKey: key }).then(() => {
+        if (!providerSettingsChanged(before, queryClient.getQueryData<DaemonSettings>(key))) return
+        for (const name of ['providers', 'quota-history', 'plan-usage']) {
+          void queryClient.invalidateQueries({ queryKey: ['daemon', config.address, name] })
+        }
       })
     })
     const unsubscribeProviderConfig = client.subscribeProviderConfigChanges((provider) => {

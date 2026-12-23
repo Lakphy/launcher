@@ -49,6 +49,16 @@ const TOOLBAR_HEIGHT: f32 = 42.0;
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
      AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15";
 
+/// Never hand the desktop webview a URL that names the connected host.
+pub(crate) struct HostNavigation(pub String);
+
+impl gpui::EventEmitter<HostNavigation> for BrowserView {}
+
+fn is_host_navigation(target: &str) -> bool {
+    url::Url::parse(target)
+        .is_ok_and(|url| url.scheme() == "file" || crate::md::host::is_host_preview(&url))
+}
+
 /// What the address input resolves to when the user submits it.
 #[derive(Debug, PartialEq, Eq)]
 enum AddressTarget {
@@ -83,6 +93,12 @@ fn resolve_address(raw: &str) -> Option<AddressTarget> {
         return Some(AddressTarget::Search(trimmed.to_owned()));
     }
 
+    // Let the URL parser recognize IPv6 and shortened loopback spellings
+    // before interpreting a colon as a host / port separator.
+    let local_url = format!("http://{trimmed}");
+    if is_host_navigation(&local_url) {
+        return Some(AddressTarget::Url(local_url));
+    }
     let authority = trimmed.split(['/', '?', '#']).next().unwrap_or(trimmed);
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
@@ -264,10 +280,9 @@ mod host {
             // floating right-panel card so pages never poke past the card edge.
             wk.setWantsLayer(true);
             if let Some(layer) = wk.layer() {
-                let inner_radius = crate::ui::tokens::radius::concentric(
-                    crate::ui::tokens::radius::LG,
-                    1.0,
-                ) as f64;
+                let inner_radius =
+                    crate::ui::tokens::radius::concentric(crate::ui::tokens::radius::LG, 1.0)
+                        as f64;
                 // `objc2-quartz-core`'s typed `setCornerRadius` is gated on
                 // `objc2-core-foundation`; send the selector directly with
                 // 64-bit `CGFloat` (`f64`).
@@ -1004,14 +1019,23 @@ mod host {
         let cursor = Rc::new(Cell::new(CursorStyle::Arrow));
         let mut token = 0i64;
 
+        let open_url = Rc::new(open_url);
         let started = NavigationStartingEventHandler::create(Box::new({
             let page_load = page_load.clone();
+            let open_url = open_url.clone();
             move |_, args| {
                 let mut uri = PWSTR::null();
-                let uri = match args {
+                let uri = match args.as_ref() {
                     Some(args) if unsafe { args.Uri(&mut uri) }.is_ok() => take_pwstr(uri),
                     _ => String::new(),
                 };
+                if super::is_host_navigation(&uri) {
+                    if let Some(args) = args {
+                        unsafe { args.SetCancel(true) }?;
+                    }
+                    open_url(uri);
+                    return Ok(());
+                }
                 page_load(PageLoad::Started, uri);
                 Ok(())
             }
@@ -1532,6 +1556,7 @@ impl BrowserView {
             })
         };
 
+        let on_host_navigation = deferred.clone();
         let built = wry::WebViewBuilder::new()
             .with_bounds(wry::Rect {
                 position: LogicalPosition::new(0.0, 0.0).into(),
@@ -1542,7 +1567,17 @@ impl BrowserView {
             .with_accept_first_mouse(true)
             .with_devtools(true)
             .with_user_agent(USER_AGENT)
-            .with_navigation_handler(|_| true)
+            .with_navigation_handler(move |url| {
+                if !is_host_navigation(&url) {
+                    return true;
+                }
+                on_host_navigation.update(move |this, cx| {
+                    if this.host_generation == generation {
+                        cx.emit(HostNavigation(url));
+                    }
+                });
+                false
+            })
             .with_on_page_load_handler(move |event, url| {
                 let event = match event {
                     wry::PageLoadEvent::Started => PageLoad::Started,
@@ -1848,6 +1883,10 @@ impl BrowserView {
             AddressTarget::Url(url) => url,
             AddressTarget::Search(query) => search_url(&query),
         };
+        if is_host_navigation(&url) {
+            cx.emit(HostNavigation(url));
+            return;
+        }
         self.host_error = None;
         self.ensure_webview(window, cx);
         self.load_url_in_host(url, true, true, true, cx);
@@ -1867,6 +1906,10 @@ impl BrowserView {
         notify: bool,
         cx: &mut Context<Self>,
     ) {
+        if is_host_navigation(&url) {
+            cx.emit(HostNavigation(url));
+            return;
+        }
         let Some(host) = &self.host else {
             #[cfg(target_os = "windows")]
             if self.host_creating {
@@ -2231,7 +2274,11 @@ impl BrowserView {
 
     fn open_external(&self, cx: &mut Context<Self>) {
         if let Some(url) = &self.current_url {
-            cx.open_url(url);
+            if is_host_navigation(url) {
+                cx.emit(HostNavigation(url.clone()));
+            } else if crate::md::host::external(url) {
+                cx.open_url(url);
+            }
         }
     }
 
@@ -2894,6 +2941,27 @@ mod tests {
             Some(AddressTarget::Search("readme".into()))
         );
         assert_eq!(resolve_address("   "), None);
+    }
+
+    #[test]
+    fn host_urls_are_intercepted_before_navigation() {
+        for input in [
+            "localhost:1234",
+            "[::1]:3000",
+            "dev.localhost:9000/app",
+            "127.1:3010/x",
+            "http://0.0.0.0:8000",
+            "file:///workspace/example.rs",
+        ] {
+            let Some(AddressTarget::Url(url)) = resolve_address(input) else {
+                panic!("Unexpected search for {input}");
+            };
+            assert!(is_host_navigation(&url), "{input}");
+        }
+        assert!(!is_host_navigation("https://localhost.example.com/a"));
+        assert!(!is_host_navigation(
+            "https://example.com/?url=localhost:1234"
+        ));
     }
 
     #[test]

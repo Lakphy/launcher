@@ -30,12 +30,11 @@ struct PreferenceWriter {
 struct Preferences {
     settings: Option<(PathBuf, AppSettings)>,
     state: (PathBuf, AppState),
-    catalog_loaded: bool,
     writes: Arc<PreferenceWriter>,
 }
 
 impl Preferences {
-    fn write(mut self) -> io::Result<()> {
+    fn write(self) -> io::Result<()> {
         let _writer = self.writes.writer.lock();
         let current = || !self.writes.closing.load(Ordering::Acquire);
         if !current() {
@@ -50,11 +49,10 @@ impl Preferences {
         if !current() {
             return settings;
         }
-        preserve_selection(&mut self.state, self.catalog_loaded);
         settings.and(write_json_if_current(&self.state.0, &self.state.1, current))
     }
 
-    fn finish(mut self) -> impl Future<Output = io::Result<()>> {
+    fn finish(self) -> impl Future<Output = io::Result<()>> {
         // Don't serialize two sync_all calls inside GPUI's quit budget. Publish
         // complete restart candidates before waiting for a prior writer or
         // remote ACK. Dropping the quit future only stops waiting for them.
@@ -66,20 +64,8 @@ impl Preferences {
                 "not overwriting unreadable desktop settings",
             )),
         });
-        let window = quit_worker(move || {
-            preserve_selection(&mut self.state, self.catalog_loaded);
-            finish_file(&self.state.0, &self.state.1, &self.writes)
-        });
+        let window = quit_worker(move || finish_file(&self.state.0, &self.state.1, &self.writes));
         async move { settings.await.and(window.await) }
-    }
-}
-
-// Offline placeholders cannot tell which sessions were deleted or read.
-fn preserve_selection((path, state): &mut (PathBuf, AppState), catalog_loaded: bool) {
-    if !catalog_loaded && let Some(old) = read_app_state_file(path) {
-        state.selected_project = old.selected_project;
-        state.selected_session = old.selected_session;
-        state.unread_sessions = old.unread_sessions;
     }
 }
 
@@ -91,11 +77,9 @@ fn finish_file(path: &Path, value: &impl Serialize, writes: &PreferenceWriter) -
 }
 
 struct Patch {
-    projects: Vec<Project>,
     sessions: Vec<AgentSession>,
     generations: HashMap<Uuid, u64>,
-    // Nonempty only when a final local queue recovery file depends on
-    // proof that these particular messages survived the daemon's merge.
+    // Queued messages which must be observed in the final daemon response.
     confirm_queue: HashSet<(Uuid, Uuid)>,
 }
 
@@ -110,15 +94,13 @@ impl Patch {
             }
         }
         Self {
-            projects: state.projects.clone(),
             sessions,
             generations,
             confirm_queue: HashSet::new(),
         }
     }
 
-    fn send(self, daemon: &DaemonSupervisor) -> io::Result<HashMap<Uuid, u64>> {
-        let client = daemon.client();
+    fn send(self, client: &crate::DaemonClient) -> io::Result<HashMap<Uuid, u64>> {
         let mut unconfirmed = self.confirm_queue;
         let compact = unconfirmed.is_empty()
             && client
@@ -131,7 +113,7 @@ impl Patch {
                 Uuid::nil(),
                 Uuid::nil(),
                 Command::SaveTaskState {
-                    projects: self.projects,
+                    projects: Vec::new(),
                     // v9 merges individual sessions. Removal is a separate operation.
                     live_session_ids: Vec::new(),
                     sessions: self.sessions,
@@ -169,6 +151,7 @@ impl Patch {
 }
 
 struct Batch {
+    client: crate::DaemonClient,
     preferences: Option<Preferences>,
     patch: Option<Patch>,
     removals: Vec<Uuid>,
@@ -192,11 +175,13 @@ impl Batch {
             receipt.preferences_failed = true;
             receipt.error = Some(error);
         }
+        if !self.client.same_connection(&daemon.client()) {
+            receipt.patch_failed = self.patch.is_some();
+            receipt.error = Some(io::Error::other("Host connection changed during task save"));
+            return receipt;
+        }
         for id in self.removals {
-            match daemon
-                .client()
-                .request(id, Uuid::nil(), Command::RemoveSession)
-            {
+            match self.client.request(id, Uuid::nil(), Command::RemoveSession) {
                 Ok(ResponsePayload::Ack) => receipt.removed.push(id),
                 result => {
                     receipt.error = Some(result.err().map(to_io_error).unwrap_or_else(|| {
@@ -207,7 +192,7 @@ impl Batch {
             }
         }
         if let Some(patch) = self.patch {
-            match patch.send(daemon) {
+            match patch.send(&self.client) {
                 Ok(versions) => receipt.generations = versions,
                 Err(error) => {
                     receipt.patch_failed = true;
@@ -344,14 +329,18 @@ impl StateStore {
     fn capture_batch(&self, state: &PersistedState, preferences: bool, tasks: bool) -> Batch {
         let loaded = self.task_state_loaded.load(Ordering::Acquire);
         Batch {
+            client: self.daemon.client(),
             preferences: preferences.then(|| Preferences {
                 settings: (!self.settings_read_failed.load(Ordering::Acquire))
                     .then(|| (self.app_settings_path.clone(), state.app_settings())),
                 state: (self.app_state_path.clone(), state.app_state()),
-                catalog_loaded: loaded,
                 writes: self.saves.preference_writes.clone(),
             }),
-            patch: (tasks && loaded).then(|| Patch::capture(state)),
+            // Projects use their own operations. Empty session saves would
+            // wake the host after its final drain for a device-only change.
+            patch: (tasks && loaded && !state.dirty_sessions.versions.is_empty())
+                .then(|| Patch::capture(state))
+                .filter(|patch| !patch.sessions.is_empty()),
             removals: if loaded {
                 self.saves.removals.iter().copied().collect()
             } else {
@@ -371,11 +360,18 @@ impl StateStore {
             return Ok(());
         }
         let batch = self.capture_batch(state, queue.preferences, queue.tasks);
-        let has_patch = batch.patch.is_some();
+        let captured_tasks = self.task_state_loaded.load(Ordering::Acquire);
+        if batch.patch.is_none() && batch.removals.is_empty() && batch.preferences.is_none() {
+            if captured_tasks {
+                self.saves.tasks = false;
+            }
+            self.saves.retry_at = None;
+            return Ok(());
+        }
         self.saves.in_flight = Some(self.saves.submit(batch)?);
         self.saves.retry_at = None;
         self.saves.preferences = false;
-        if has_patch {
+        if captured_tasks {
             self.saves.tasks = false;
         }
         Ok(())
@@ -442,37 +438,13 @@ impl StateStore {
                 .is_none_or(|ack| *ack < started)
     }
 
-    /// For edits that have no acknowledged daemon representation at all
-    /// (e.g. a steer still waiting for its provider). Never replay these.
-    pub fn save_inputs_on_quit<T: Serialize + Send + 'static>(
-        &self,
-        inputs: T,
-    ) -> impl Future<Output = io::Result<()>> + use<T> {
-        let path = self.local_recovery_path();
-        quit_worker(move || {
-            if let Some(path) = path {
-                write_quit_recovery(&path, &inputs)?;
-                launcher_diagnostics::Event::new("input.recovery_saved").emit();
-            }
-            Ok(())
-        })
-    }
-
-    fn local_recovery_path(&self) -> Option<PathBuf> {
-        (!self.daemon.is_remote()).then(|| {
-            self.path
-                .with_file_name("input-recovery")
-                .join(format!("{}.json", Uuid::new_v4()))
-        })
-    }
-
     /// The same writer runs the final snapshot behind any older request. The
     /// quit hook has a short deadline and never waits synchronously for RPC.
     pub fn flush_on_quit(
         &self,
         state: &PersistedState,
     ) -> impl Future<Output = io::Result<()>> + use<> {
-        let saved = self.finish_saves(state, self.local_recovery_path());
+        let saved = self.finish_saves(state);
         smol::future::race(saved, async {
             // Leave room inside GPUI's 200ms shutdown timeout.
             smol::Timer::after(Duration::from_millis(150)).await;
@@ -483,45 +455,22 @@ impl StateStore {
         })
     }
 
-    fn finish_saves(
-        &self,
-        state: &PersistedState,
-        recovery: Option<PathBuf>,
-    ) -> impl Future<Output = io::Result<()>> + use<> {
+    fn finish_saves(&self, state: &PersistedState) -> impl Future<Output = io::Result<()>> + use<> {
         let mut batch = self.capture_batch(state, true, true);
         let preferences = batch
             .preferences
             .take()
             .expect("requested final preferences")
             .finish();
-        // Enqueue consumes the composer's draft immediately. If an earlier
-        // task RPC stalls, this last batch may never reach the daemon. Keep
-        // only the outstanding queue entries, never the entire transcript.
-        let backup = recovery.and_then(|path| {
-            let queued = state
-                .sessions
-                .iter()
-                .filter(|session| {
-                    state.dirty_sessions.versions.contains_key(&session.id)
-                        && !session.queued_messages.is_empty()
-                })
-                .map(|s| (s.id, s.queued_messages.clone()))
-                .collect::<BTreeMap<_, _>>();
-            if queued.is_empty() {
-                return None;
+        // A compact acknowledgement cannot prove individual queued messages
+        // survived a merge. Require their IDs in the final host receipt.
+        if let Some(patch) = &mut batch.patch {
+            for session in &patch.sessions {
+                patch
+                    .confirm_queue
+                    .extend(session.queued_messages.iter().map(|m| (session.id, m.id)));
             }
-            if let Some(patch) = &mut batch.patch {
-                for (&id, messages) in &queued {
-                    patch
-                        .confirm_queue
-                        .extend(messages.iter().map(|m| (id, m.id)));
-                }
-            }
-            Some(quit_worker(move || {
-                write_quit_recovery(&path, &queued)?;
-                Ok(path)
-            }))
-        });
+        }
         let submitted = self.saves.submit(batch);
         // Follow late acknowledgements even after the UI has stopped waiting.
         let (tx, done) = smol::channel::bounded(1);
@@ -533,20 +482,6 @@ impl StateStore {
                     .map_err(|_| io::Error::other("desktop task writer stopped")),
                 Err(error) => Err(error),
             };
-            if let Some(backup) = backup {
-                let saved = receipt
-                    .as_ref()
-                    .is_ok_and(|r| !r.patch_failed && !r.generations.is_empty());
-                match backup.await {
-                    Ok(path) if saved => {
-                        if let Err(error) = smol::unblock(move || fs::remove_file(path)).await {
-                            launcher_diagnostics::failed("input.recovery_cleanup_failed", &error);
-                        }
-                    }
-                    Ok(_) => launcher_diagnostics::Event::new("input.recovery_saved").emit(),
-                    Err(error) => launcher_diagnostics::failed("input.recovery_failed", &error),
-                }
-            }
             let _ = tx.try_send(receipt.and_then(|r| r.error.map_or(Ok(()), Err)));
         })
         .detach();

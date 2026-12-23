@@ -1,3 +1,4 @@
+import { startsWithTaggedPath } from '@launcher/client';
 import type { FileEntry, MessageAttachment, ProviderKind, SlashCommand } from '@launcher/client';
 import {
   composerAutocompleteRows,
@@ -119,8 +120,9 @@ export function composerProviderPrompt(
   commands: SlashCommand[],
   attachments: MessageAttachment[] = [],
 ): string | undefined {
+  if (startsWithTaggedPath(prompt, attachments)) return undefined;
   const expanded = expandedComposerSubmission(provider, prompt.trim(), commands);
   if (expanded === null) return undefined;
-  return [expanded, attachments.map((attachment) => `@${attachment.mention}`).join(' ')]
+  return [expanded, attachments.filter((attachment) => !attachment.tag).map((attachment) => `@${attachment.mention}`).join(' ')]
     .filter(Boolean).join(' ');
 }

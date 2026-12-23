@@ -1,4 +1,5 @@
 import { ServiceController, serviceEndpoint } from "./service";
+import { revokeComputerAccess } from "./computer-use";
 import {
   MAX_WIRE_MESSAGE_BYTES,
   PROTOCOL_VERSION,
@@ -21,9 +22,12 @@ const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const MAX_CHUNK_BYTES = 128 * 1024;
 // Coalesce back-to-back selections without retaining a maintenance blocker.
 const TRANSFER_IDLE_MS = 150;
+// Matches the worker's per-handle inactivity timeout in attachments/transfers.rs.
+const TRANSFER_INACTIVE_MS = 300_000;
 const MAX_TRANSFER_REQUESTS = 64;
 // Keep aligned with WorkspaceOperation::is_mutation in launcher-protocol.
 const TRACKED_WRITES = new Set([
+  "ensureProject", "saveAs", "putEditorDraft", "discardReviewFile", "discardRepositoryChanges",
   "checkoutBranch", "writeTextFile", "commit", "push", "setReviewFileStaged",
   "reviewCommit", "reviewPush", "fetch", "pull", "createWorktree",
 ]);
@@ -146,12 +150,14 @@ interface PendingRequest {
 interface TransferRequest extends PendingRequest {
   requestId: string;
   wire: string;
+  transferId?: string;
 }
 
 interface TransferLane {
   client: LauncherClient;
   queue: TransferRequest[];
   chars: number;
+  expires: Map<string, number>;
   idle?: ReturnType<typeof setTimeout>;
 }
 
@@ -245,7 +251,7 @@ export class LauncherClient {
       address: this.address, token: () => this.token, socket: this.socketFactory, uuid: this.randomUUID,
       expected: options.instanceId, onPin: options.onInstanceId,
       idle: () => !this.activeTurns.size,
-      settled: () => !this.pending.size && !this.transfers?.queue.length &&
+      settled: () => !this.pending.size && !this.transfers?.queue.length && !this.transfers?.expires.size &&
         !this.awaitingSnapshot.size && this.state !== "connecting",
       pause: () => this.disconnect(),
       legacy: () => this.info && ({instanceId: null, runningVersion: this.info.releaseVersion,
@@ -274,6 +280,8 @@ export class LauncherClient {
   get lastDisconnectReason(): string | null {
     return this.disconnectReason;
   }
+
+  get generation(): number { return this.connectionGeneration; }
 
   /** The daemon epoch observed during the latest handshake, or null before connecting. */
   get serverEpoch(): string | null {
@@ -390,6 +398,7 @@ export class LauncherClient {
           supportsResync: true,
           supportsChunks: true,
           supportsProviderReceipts: true,
+          supportsDaemonRuntime: true,
           expectedInstanceId: this.service.expectedInstanceId,
           transferOnly: this.transferTarget ? true : undefined,
         };
@@ -568,7 +577,10 @@ export class LauncherClient {
     try {
       const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs ?? defaultRequestTimeoutMs(command);
       const wire = JSON.stringify(message);
-      if (this.useTransfer(command)) return this.queueTransfer(requestId, wire, timeoutMs);
+      if (this.useTransfer(command)) {
+        const id = command.type === "transfer" && "id" in command.operation ? command.operation.id : undefined;
+        return this.queueTransfer(requestId, wire, timeoutMs, id);
+      }
       if (command.type === "workspace" && command.operation.type === "writeTextFile" &&
           command.operation.expected_version != null && !this.info?.capabilities.includes("versionedFiles")) {
         throw new LauncherRpcError("This daemon cannot verify the file version. Your edits were not saved.");
@@ -627,7 +639,7 @@ export class LauncherClient {
   }
 
   private useTransfer(command: Command): boolean {
-    return !this.transferTarget && (command.type === "storeBlob" || command.type === "importAttachment" ||
+    return !this.transferTarget && (command.type === "transfer" || command.type === "storeBlob" || command.type === "importAttachment" ||
       command.type === "readBlob" || command.type === "readAttachment") &&
       this.info?.capabilities.includes("dedicatedTransfers") === true;
   }
@@ -636,7 +648,7 @@ export class LauncherClient {
    * Only an authenticated hello matching the primary worker may receive data.
    * A fresh child reuses the regular handshake and chunk parser but has no
    * subscriptions, replay state, management queries or reconnect loop. */
-  private queueTransfer(requestId: string, wire: string, timeoutMs: number): Promise<ResponsePayload> {
+  private queueTransfer(requestId: string, wire: string, timeoutMs: number, transferId?: string): Promise<ResponsePayload> {
     const info = this.info;
     if (!info?.epoch || info.instanceId !== this.service.expectedInstanceId ||
         (info.installationKind === "managed" && !info.instanceId))
@@ -657,12 +669,16 @@ export class LauncherClient {
       });
       client.transferTarget = { instanceId: info.instanceId, epoch: info.epoch };
       client.report = this.report;
-      this.transfers = { client, queue: [], chars: 0 };
+      client.subscribeConnectionState(state => {
+        if (state === "disconnected" && this.transfers?.client === client && !this.transfers.queue.length)
+          this.closeTransfers();
+      });
+      this.transfers = { client, queue: [], chars: 0, expires: new Map() };
     }
     const lane = this.transfers;
     clearTimeout(lane.idle);
     return new Promise((resolve, reject) => {
-      const job: TransferRequest = { requestId, wire, resolve, reject };
+      const job: TransferRequest = { requestId, wire, transferId, resolve, reject };
       job.timeout = setTimeout(() => {
         if (this.transfers !== lane) return;
         const index = lane.queue.indexOf(job);
@@ -690,9 +706,21 @@ export class LauncherClient {
             lane.client.requireSocket(), job.requestId, job.wire,
           );
           if (this.transfers !== lane) return;
+          // The file picker may take seconds to supply the next chunk. Even
+          // with no outstanding RPC, the handle belongs to this exact socket.
+          if (payload.type === "transfer") {
+            const result = payload.result;
+            if (result.type === "ready") lane.expires.set(result.id, this.now() + TRANSFER_INACTIVE_MS);
+            else if (job.transferId) {
+              if (result.type === "progress" || result.type === "chunk")
+                lane.expires.set(job.transferId, this.now() + TRANSFER_INACTIVE_MS);
+              else lane.expires.delete(job.transferId);
+            }
+          }
           job.resolve(payload);
         } catch (error) {
           if (!(error instanceof LauncherRpcError)) throw error;
+          if (job.transferId) lane.expires.delete(job.transferId);
           job.reject(error);
         }
         if (this.transfers !== lane) return;
@@ -701,9 +729,15 @@ export class LauncherClient {
         lane.chars -= job.wire.length;
       }
       if (this.transfers === lane) {
+        const now = this.now();
+        let idleMs = TRANSFER_IDLE_MS;
+        for (const [id, until] of lane.expires) {
+          if (until <= now) lane.expires.delete(id);
+          else idleMs = Math.max(idleMs, until - now);
+        }
         lane.idle = setTimeout(() => {
           if (this.transfers === lane && !lane.queue.length) this.closeTransfers();
-        }, TRANSFER_IDLE_MS);
+        }, idleMs);
       }
     } catch (error) {
       if (this.transfers === lane) this.closeTransfers(asError(error));
@@ -990,10 +1024,17 @@ export class LauncherClient {
         this.epoch = message.epoch;
       }
       const key = subscriptionKey(message.sessionId, message.runtimeId);
+      if (message.sequence === 0 && message.event.kind === "computerUseUpdated" &&
+          message.sessionId === NIL_UUID && message.runtimeId === NIL_UUID &&
+          (message.event.payload as { accessRevoked?: unknown } | null)?.accessRevoked === true) {
+        revokeComputerAccess(this);
+        return;
+      }
       // Terminal streams are opt-in and resume via attachTerminal. Their
       // envelope sequence is not a chat cursor (even on older daemons).
       // Never retain unattended PTY data or hydrate a terminal as a task.
-      if (message.event.kind.startsWith("terminal")) {
+      if (message.event.kind.startsWith("terminal") ||
+          (message.event.kind === "computerUseUpdated" && message.sequence === 0)) {
         const listeners = this.subscriptions.get(key);
         if (listeners) for (const listener of listeners.keys()) listener(message);
         return;

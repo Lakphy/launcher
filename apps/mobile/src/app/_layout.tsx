@@ -140,6 +140,7 @@ function AppNavigator() {
           name="daemons"
           options={{ headerLargeTitle: true, title: "Daemons" }}
         />
+        <Stack.Screen name="provider-settings" options={{ title: "Provider settings" }} />
         <Stack.Screen
           name="new-task"
           options={{ ...drawerHeader, title: "New Task" }}

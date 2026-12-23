@@ -392,16 +392,36 @@ pub fn run_with_daemon_token(token: Option<String>) {
                     TerminalTogglePaneZoom,
                     Some("TerminalPage"),
                 ),
-                KeyBinding::new("secondary-alt-left", TerminalFocusPaneLeft, Some("TerminalPage")),
+                KeyBinding::new(
+                    "secondary-alt-left",
+                    TerminalFocusPaneLeft,
+                    Some("TerminalPage"),
+                ),
                 KeyBinding::new(
                     "secondary-alt-right",
                     TerminalFocusPaneRight,
                     Some("TerminalPage"),
                 ),
-                KeyBinding::new("secondary-alt-up", TerminalFocusPaneUp, Some("TerminalPage")),
-                KeyBinding::new("secondary-alt-down", TerminalFocusPaneDown, Some("TerminalPage")),
-                KeyBinding::new("secondary-alt-[", TerminalFocusPrevPane, Some("TerminalPage")),
-                KeyBinding::new("secondary-alt-]", TerminalFocusNextPane, Some("TerminalPage")),
+                KeyBinding::new(
+                    "secondary-alt-up",
+                    TerminalFocusPaneUp,
+                    Some("TerminalPage"),
+                ),
+                KeyBinding::new(
+                    "secondary-alt-down",
+                    TerminalFocusPaneDown,
+                    Some("TerminalPage"),
+                ),
+                KeyBinding::new(
+                    "secondary-alt-[",
+                    TerminalFocusPrevPane,
+                    Some("TerminalPage"),
+                ),
+                KeyBinding::new(
+                    "secondary-alt-]",
+                    TerminalFocusNextPane,
+                    Some("TerminalPage"),
+                ),
                 KeyBinding::new(
                     "secondary-ctrl-left",
                     TerminalResizePaneLeft,
@@ -412,13 +432,21 @@ pub fn run_with_daemon_token(token: Option<String>) {
                     TerminalResizePaneRight,
                     Some("TerminalPage"),
                 ),
-                KeyBinding::new("secondary-ctrl-up", TerminalResizePaneUp, Some("TerminalPage")),
+                KeyBinding::new(
+                    "secondary-ctrl-up",
+                    TerminalResizePaneUp,
+                    Some("TerminalPage"),
+                ),
                 KeyBinding::new(
                     "secondary-ctrl-down",
                     TerminalResizePaneDown,
                     Some("TerminalPage"),
                 ),
-                KeyBinding::new("secondary-ctrl-=", TerminalEqualizeSplits, Some("TerminalPage")),
+                KeyBinding::new(
+                    "secondary-ctrl-=",
+                    TerminalEqualizeSplits,
+                    Some("TerminalPage"),
+                ),
                 KeyBinding::new("secondary-shift-[", TerminalPrevTab, Some("TerminalPage")),
                 KeyBinding::new("secondary-shift-]", TerminalNextTab, Some("TerminalPage")),
                 KeyBinding::new("secondary-1", TerminalSelectTab1, Some("TerminalPage")),
@@ -431,8 +459,6 @@ pub fn run_with_daemon_token(token: Option<String>) {
                 KeyBinding::new("secondary-8", TerminalSelectTab8, Some("TerminalPage")),
                 KeyBinding::new("secondary-9", TerminalSelectTab9, Some("TerminalPage")),
             ]);
-
-            cx.on_action(|_: &Quit, cx| cx.quit());
 
             // Unlike AppKit, Linux has no Dock activation path that can
             // restore a hidden last window. Follow Zed's GPUI precedent and
@@ -487,6 +513,20 @@ pub fn run_with_daemon_token(token: Option<String>) {
                     move |window, cx| {
                         crate::platform::configure_main_window_close_behavior(window, cx);
                         let launcher = Launcher::new(window, cx, daemon);
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let view = launcher.downgrade();
+                            window.on_window_should_close(cx, move |window, cx| {
+                                view.update(cx, |launcher, cx| {
+                                    if launcher.can_close_immediately() {
+                                        return true;
+                                    }
+                                    launcher.request_quit(window, cx);
+                                    false
+                                })
+                                .unwrap_or(true)
+                            });
+                        }
                         let composer_focus = launcher.read(cx).composer_focus(cx);
                         window.focus(&composer_focus, cx);
                         launcher
@@ -497,6 +537,14 @@ pub fn run_with_daemon_token(token: Option<String>) {
                 })
                 .expect("failed to open Launcher window");
 
+            cx.on_action(move |_: &Quit, cx| {
+                if window
+                    .update(cx, |launcher, window, cx| launcher.request_quit(window, cx))
+                    .is_err()
+                {
+                    cx.quit();
+                }
+            });
             cx.on_system_notification_response({
                 let window = window;
                 move |response, cx| {

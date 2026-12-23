@@ -144,8 +144,8 @@ fn has_push_target(snapshot: &CommitSnapshot, review: bool) -> bool {
     snapshot.push_destination.is_some() || (!review && snapshot.revision.is_none())
 }
 
-// The daemon's revision covers HEAD, index and push destination. Working
-// tree edits and legacy daemons also need a fresh check before writing.
+// Recheck the displayed totals after generation. The daemon verifies the
+// confirmed index, publication target and scoped working files under its write lock.
 fn confirmation_error(
     original: &CommitSnapshot,
     current: &CommitSnapshot,
@@ -256,6 +256,7 @@ fn commit_pending_status_label(pending: CommitPending) -> String {
 }
 
 pub(super) struct CommitDialogState {
+    workspace_client: WorkspaceClient,
     id: Uuid,
     /// Background validation may finish after the user dismisses the dialog.
     lifetime: Arc<()>,
@@ -435,7 +436,9 @@ impl Launcher {
             message.read(cx).focus()
         };
         let id = Uuid::new_v4();
+        let workspace_client = WorkspaceClient::supervised(&self.daemon);
         self.commit_dialog = Some(CommitDialogState {
+            workspace_client: workspace_client.clone(),
             id,
             lifetime: Arc::new(()),
             target: target.clone(),
@@ -461,7 +464,6 @@ impl Launcher {
         });
         cx.notify();
 
-        let workspace_client = WorkspaceClient::supervised(&self.daemon);
         cx.spawn(async move |launcher, cx| {
             let result = cx
                 .background_executor()
@@ -536,6 +538,28 @@ impl Launcher {
         let Some(dialog) = self.commit_dialog.as_ref() else {
             return;
         };
+        let source = dialog.workspace_client.connection();
+        if source.is_disconnected()
+            || !source.same_connection(&self.daemon.client())
+            || self.selected_workspace_path() != Some(dialog.target.workspace.as_path())
+        {
+            self.show_warning_toast(tr!("commit.target_changed"));
+            return;
+        }
+        if dialog.snapshot.revision.is_none()
+            || (action != CommitAction::Push
+                && dialog.include_unstaged
+                && !source
+                    .daemon_info()
+                    .capabilities
+                    .iter()
+                    .any(|c| c == "guardedCommit"))
+        {
+            self.show_warning_toast(
+                "Update the daemon to verify the commit before writing.".to_owned(),
+            );
+            return;
+        }
         if self.repository_busy(dialog.target.root()) {
             return;
         }
@@ -623,7 +647,11 @@ impl Launcher {
         window_handle: gpui::AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
-        let workspace_client = WorkspaceClient::supervised(&self.daemon);
+        let Some(dialog) = self.commit_dialog.as_ref().filter(|d| d.id == id) else {
+            self.commit_operation = None;
+            return;
+        };
+        let workspace_client = dialog.workspace_client.clone();
         cx.spawn(async move |launcher, cx| {
             let operation = target.generate(include_unstaged, invocation);
             let result = cx
@@ -710,7 +738,17 @@ impl Launcher {
         };
         let confirmed = dialog.snapshot.clone();
         let lifetime = Arc::downgrade(&dialog.lifetime);
-        let workspace_client = WorkspaceClient::supervised(&self.daemon);
+        let workspace_client = dialog.workspace_client.clone();
+        if workspace_client.connection().is_disconnected()
+            || !workspace_client
+                .connection()
+                .same_connection(&self.daemon.client())
+            || self.selected_workspace_path() != Some(target.workspace.as_path())
+        {
+            self.commit_operation = None;
+            self.show_warning_toast(tr!("commit.target_changed"));
+            return;
+        }
         cx.spawn(async move |launcher, cx| {
             let checkout = target.clone();
             let result = cx
@@ -741,6 +779,15 @@ impl Launcher {
                     );
                     let result = match workspace_client.request(operation) {
                         Ok(WorkspaceResult::Ack) => Ok(()),
+                        Ok(WorkspaceResult::CommitPushFailed { target_changed }) => {
+                            let reason = if target_changed {
+                                "commit succeeded but push failed: Git target changed since inspection"
+                            } else {
+                                "commit succeeded but push failed"
+                            };
+                            return Some(Err(commit_failure(CommitAction::CommitAndPush, reason,
+                                &confirmed, checkout.read_snapshot(&workspace_client).ok())));
+                        }
                         Ok(_) => Err(anyhow::anyhow!(
                             "the daemon returned an invalid Git response"
                         )),

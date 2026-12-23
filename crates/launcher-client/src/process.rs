@@ -3,7 +3,7 @@ use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
@@ -21,6 +21,11 @@ use launcher_protocol::{
     APP_EXECUTABLE_ENV, Command, DAEMON_TOKEN_ENV, DaemonReady, DaemonSettings, PROTOCOL_VERSION,
     ResponsePayload,
 };
+pub(crate) fn computer_use_host_key() -> Uuid {
+    static KEY: std::sync::OnceLock<Uuid> = std::sync::OnceLock::new();
+    *KEY.get_or_init(Uuid::new_v4)
+}
+
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 // Allow 300ms for socket shutdown before SIGTERM, 100ms for the listener
 // poll, 250ms for pending saves and 250ms for PTYs, with 100ms to spare.
@@ -143,6 +148,7 @@ pub struct DaemonProcess {
     // and credentials only while we still supervise this exact process.
     address: std::net::SocketAddr,
     token: String,
+    control: Option<Uuid>,
 }
 
 impl DaemonProcess {
@@ -190,7 +196,14 @@ impl DaemonProcess {
         for origin in &settings.allowed_origins {
             command.arg("--allow-origin").arg(origin);
         }
+        let host_key = launcher_protocol::computer_use::HOST_KEY_ENV;
+        command.env_remove(host_key);
+        if cfg!(debug_assertions) {
+            command.env(host_key, computer_use_host_key().to_string());
+        }
+        let control = Uuid::new_v4();
         let mut child = command
+            .env(launcher_protocol::DESKTOP_CONTROL_ENV, control.to_string())
             .env(DAEMON_TOKEN_ENV, &token)
             .env(APP_EXECUTABLE_ENV, app_executable)
             .stdin(Stdio::null())
@@ -267,6 +280,7 @@ impl DaemonProcess {
             child,
             address: client_address,
             token,
+            control: Some(control),
         })
     }
 
@@ -294,7 +308,19 @@ impl DaemonProcess {
         } else {
             SOCKET_SHUTDOWN_GRACE
         });
-        self.client.shutdown();
+        if let Some(key) = self.control {
+            if !self.client.is_disconnected() {
+                let _ = control_child(
+                    self.address,
+                    key,
+                    "shutdown",
+                    &[],
+                    Duration::from_millis(220),
+                );
+            }
+        } else {
+            self.client.shutdown();
+        }
         let deadline = start + SHUTDOWN_TIMEOUT;
         while Instant::now() < deadline {
             match self.child.try_wait() {
@@ -326,6 +352,95 @@ impl Drop for DaemonProcess {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+// Uses a fresh, bounded connection rather than an RPC on the subscriber:
+// the dispatcher counts all queued and executing business RPCs as work.
+fn control_child(
+    address: std::net::SocketAddr,
+    key: Uuid,
+    action: &str,
+    confirmed: &[String],
+    timeout: Duration,
+) -> anyhow::Result<Vec<String>> {
+    let url = url::Url::parse(&format!("ws://{address}/v1"))?;
+    let mut socket = crate::client::connect_socket(url, Instant::now() + timeout, true, 64 * 1024)?;
+    let mut request = serde_json::json!({ "maintenance": action, "token": key });
+    if !confirmed.is_empty() {
+        request["confirmed"] = serde_json::json!(confirmed);
+    }
+    socket.send(tungstenite::Message::text(request.to_string()))?;
+    let frame = socket.read()?;
+    let _ = socket.close(None);
+    Ok(serde_json::from_str(frame.to_text()?)?)
+}
+
+// Caller holds the supervisor restart lock, never the target lock across I/O.
+fn child_maintenance(inner: &SupervisorInner, action: &str) -> anyhow::Result<Vec<String>> {
+    control_supervised_child(inner, action, &[])
+}
+
+fn control_supervised_child(
+    inner: &SupervisorInner,
+    action: &str,
+    confirmed: &[String],
+) -> anyhow::Result<Vec<String>> {
+    let (address, key, supports_confirmation) = match &*inner.target.lock() {
+        DaemonTarget::Local(process) => (
+            process.address,
+            process.control.context("child control unavailable")?,
+            process
+                .client
+                .daemon_info()
+                .capabilities
+                .iter()
+                .any(|c| c == "desktopDrain"),
+        ),
+        _ => bail!("no desktop-managed daemon"),
+    };
+    anyhow::ensure!(
+        confirmed.is_empty() || supports_confirmation,
+        "child cannot confirm shutdown"
+    );
+    let result = control_child(address, key, action, confirmed, Duration::from_secs(3));
+    if result.is_err() && action == "drain" {
+        // A lost reply must not leave an otherwise healthy daemon paused.
+        if control_child(address, key, "resume", &[], Duration::from_secs(1)).is_err()
+            && supports_confirmation
+        {
+            inner.exit_state.store(RESUME, Ordering::Release);
+        }
+    }
+    result
+}
+
+const RUNNING: u8 = 0;
+const DRAINED: u8 = 1;
+const RESUME: u8 = 2;
+
+/// A short reservation between a successful drain and application exit.
+/// Dropping the reservation (cancelled prompt, failed install or lost UI
+/// callback) asks the supervisor thread to reopen admission on this child.
+#[must_use]
+pub struct ChildDrain(Option<Arc<AtomicU8>>);
+
+impl ChildDrain {
+    pub fn commit(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for ChildDrain {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.take() {
+            state.store(RESUME, Ordering::Release);
+        }
+    }
+}
+
+pub enum ChildShutdown {
+    Blocked(Vec<String>),
+    Ready(ChildDrain),
 }
 
 fn desktop_client_address(address: &str) -> anyhow::Result<std::net::SocketAddr> {
@@ -362,7 +477,7 @@ impl ExecutableStamp {
 }
 
 enum SettingsUpdate {
-    Save,
+    Save(DaemonClient),
     // Ordered behind prior saves, including a request already on the wire.
     Flush(smol::channel::Sender<()>),
 }
@@ -372,6 +487,7 @@ struct SupervisorInner {
     target: Mutex<DaemonTarget>,
     exposure: Mutex<Option<DaemonExposureSettings>>,
     restart: Mutex<()>,
+    exit_state: Arc<AtomicU8>,
     settings: Mutex<DaemonSettings>,
     persisted_settings: Mutex<Option<DaemonSettings>>,
     settings_updates: Sender<SettingsUpdate>,
@@ -500,14 +616,13 @@ impl DaemonSupervisor {
         settings: DaemonSettings,
     ) -> anyhow::Result<Self> {
         let (settings_updates, settings_update_rx) = unbounded();
-        // Only a managed child needs the initial migration write. Remote
-        // settings (including the offline placeholder) start out unedited.
-        let persisted = executable.is_none().then(|| settings.clone());
+        let persisted = Some(settings.clone());
         let inner = Arc::new(SupervisorInner {
             executable,
             target: Mutex::new(target),
             exposure: Mutex::new(exposure),
             restart: Mutex::new(()),
+            exit_state: Arc::new(AtomicU8::new(RUNNING)),
             settings: Mutex::new(settings),
             persisted_settings: Mutex::new(persisted),
             settings_updates,
@@ -545,6 +660,50 @@ impl DaemonSupervisor {
             let _ = updates.send(client);
         }
         receiver
+    }
+
+    /// Background callers only. A loopback URL (or a matching filename)
+    /// cannot distinguish a tunnel or an isolated filesystem namespace.
+    pub fn can_reference_device_paths(&self) -> bool {
+        use crate::{WorkspaceClient, WorkspaceOperation, WorkspaceResult};
+        use std::io::Write as _;
+        let client = self.client();
+        if client.is_disconnected() {
+            return false;
+        }
+        if !self.is_remote() {
+            return true;
+        }
+        if !client
+            .daemon_info()
+            .capabilities
+            .iter()
+            .any(|c| c == "hostWorkspace")
+        {
+            return false;
+        }
+        let challenge = Uuid::new_v4();
+        let proof = Uuid::new_v4();
+        let path = std::env::temp_dir().join(format!(".launcher-host-{challenge}"));
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let Ok(mut file) = options.open(&path) else {
+            return false;
+        };
+        let written = file.write_all(proof.to_string().as_bytes()).is_ok();
+        drop(file);
+        let verified = written
+            && matches!(
+                WorkspaceClient::new(client.clone()).request(WorkspaceOperation::VerifyLocalHost { challenge }),
+                Ok(WorkspaceResult::LocalHostProof { proof: answer }) if proof == answer
+            );
+        let _ = std::fs::remove_file(path);
+        verified && client.same_connection(&self.client()) && !client.is_disconnected()
     }
 
     pub fn is_remote(&self) -> bool {
@@ -632,6 +791,31 @@ impl DaemonSupervisor {
         self.inner.settings.lock().clone()
     }
 
+    /// Read host-wide counts, including background tasks and terminals that
+    /// have never been attached to this desktop. Background callers only.
+    pub fn child_blockers(&self) -> anyhow::Result<Vec<String>> {
+        let _restart = self.inner.restart.lock();
+        child_maintenance(&self.inner, "inspect")
+    }
+
+    /// Fence new jobs and connections while the desktop hands off an update
+    /// or quits. Only pass counts explicitly confirmed in a quit prompt.
+    /// Must be called in the background, never from the UI thread.
+    pub fn drain_child(&self, confirmed: &[String]) -> anyhow::Result<ChildShutdown> {
+        let _restart = self.inner.restart.lock();
+        let state = &self.inner.exit_state;
+        anyhow::ensure!(
+            state.load(Ordering::Acquire) == RUNNING,
+            "child maintenance in progress"
+        );
+        let blockers = control_supervised_child(&self.inner, "drain", confirmed)?;
+        if !blockers.is_empty() {
+            return Ok(ChildShutdown::Blocked(blockers));
+        }
+        state.store(DRAINED, Ordering::Release);
+        Ok(ChildShutdown::Ready(ChildDrain(Some(state.clone()))))
+    }
+
     /// Restart only the desktop-managed daemon with a new listener policy.
     /// The caller should run this off the UI thread.
     pub fn reconfigure(&self, exposure: DaemonExposureSettings) -> anyhow::Result<()> {
@@ -643,12 +827,19 @@ impl DaemonSupervisor {
             .context("the connected daemon is managed outside Launcher Desktop")?
             .clone();
         let _restart = self.inner.restart.lock();
+        anyhow::ensure!(
+            self.inner.exit_state.load(Ordering::Acquire) == RUNNING,
+            "child maintenance in progress"
+        );
         let previous = self
             .inner
             .exposure
             .lock()
             .clone()
             .context("managed daemon launch settings are unavailable")?;
+        anyhow::ensure!(!self.has_pending_settings(), "pending settings writes");
+        let blockers = child_maintenance(&self.inner, "drain")?;
+        anyhow::ensure!(blockers.is_empty(), "daemon busy ({})", blockers.join(", "));
         match replace_local_daemon(&self.inner, &executable, &exposure) {
             Ok(()) => {
                 *self.inner.exposure.lock() = Some(exposure);
@@ -672,9 +863,17 @@ impl DaemonSupervisor {
 
     /// Queue a daemon settings update without blocking the desktop UI thread.
     pub fn update_settings(&self, settings: DaemonSettings) -> anyhow::Result<()> {
-        if self.is_remote() && self.client().is_disconnected() {
-            bail!("external daemon is offline");
-        }
+        let target = self.inner.target.lock();
+        let client = target.client();
+        anyhow::ensure!(!client.is_disconnected(), "The daemon is offline");
+        anyhow::ensure!(
+            client
+                .daemon_info()
+                .capabilities
+                .iter()
+                .any(|c| c == "conditionalSettings"),
+            "Update the daemon before editing settings"
+        );
         let mut desired = self.inner.settings.lock();
         // An earlier toggle may still be in flight, even if this new value
         // happens to match the last acknowledged document.
@@ -685,7 +884,7 @@ impl DaemonSupervisor {
         *desired = settings;
         self.inner
             .settings_updates
-            .send(SettingsUpdate::Save)
+            .send(SettingsUpdate::Save(client))
             .map_err(|_| anyhow::anyhow!("launcher-daemon settings writer is closed"))
     }
 
@@ -861,9 +1060,9 @@ fn monitor_external(weak: std::sync::Weak<SupervisorInner>) {
                 {
                     let mut desired = inner.settings.lock();
                     let mut persisted = inner.persisted_settings.lock();
-                    if persisted.as_ref() == Some(&*desired) {
-                        *desired = settings.clone();
-                    }
+                    // A pending edit belongs to the old connection. It must
+                    // never be rebased onto an unseen document on reconnect.
+                    *desired = settings.clone();
                     *persisted = Some(settings);
                 }
                 *target = DaemonTarget::Remote {
@@ -930,6 +1129,16 @@ fn monitor_daemon(
             DaemonTarget::Restarting(_) => (true, None),
             DaemonTarget::Remote { .. } => continue,
         };
+        match inner.exit_state.load(Ordering::Acquire) {
+            DRAINED => continue,
+            RESUME => {
+                if !process_exited && child_maintenance(&inner, "resume").is_err() {
+                    continue;
+                }
+                inner.exit_state.store(RUNNING, Ordering::Release);
+            }
+            _ => {}
+        }
         let Some(executable) = inner.executable.as_ref() else {
             return;
         };
@@ -1001,6 +1210,13 @@ fn monitor_daemon(
         let Some(exposure) = inner.exposure.lock().clone() else {
             return;
         };
+        if !process_exited
+            && executable_changed
+            && !child_maintenance(&inner, "drain").is_ok_and(|counts| counts.is_empty())
+        {
+            // Defer hot replacement while a detached turn or PTY still runs.
+            continue;
+        }
         match replace_local_daemon(&inner, executable, &exposure) {
             Ok(()) => {
                 let mut event = Event::new("daemon.restarted");
@@ -1065,8 +1281,17 @@ fn replace_local_daemon(
 }
 
 fn queue_settings_refresh(inner: &SupervisorInner) {
-    *inner.persisted_settings.lock() = None;
-    let _ = inner.settings_updates.send(SettingsUpdate::Save);
+    // Never write a cached desktop snapshot into a freshly restarted daemon.
+    let client = inner.target.lock().client();
+    if let Ok(settings) = read_settings(&client) {
+        let target = inner.target.lock();
+        if target.client().same_connection(&client) {
+            let mut desired = inner.settings.lock();
+            let mut persisted = inner.persisted_settings.lock();
+            *desired = settings.clone();
+            *persisted = Some(settings);
+        }
+    }
 }
 
 fn read_settings(client: &DaemonClient) -> anyhow::Result<DaemonSettings> {
@@ -1081,59 +1306,94 @@ fn persist_settings(
     updates: Receiver<SettingsUpdate>,
 ) {
     while let Ok(update) = updates.recv() {
-        if let SettingsUpdate::Flush(reply) = update {
-            let _ = reply.try_send(());
+        let client = match update {
+            SettingsUpdate::Flush(reply) => {
+                let _ = reply.try_send(());
+                continue;
+            }
+            SettingsUpdate::Save(client) => client,
+        };
+        let Some(inner) = weak_inner.upgrade() else {
+            return;
+        };
+        if !inner.running.load(Ordering::Acquire) {
+            return;
+        }
+        let (settings, baseline) = {
+            let target = inner.target.lock();
+            if !target.client().same_connection(&client) {
+                let _ = inner.command_errors.0.try_send((
+                    Uuid::nil(),
+                    "Host connection changed. Reload settings.".into(),
+                ));
+                continue;
+            }
+            let desired = inner.settings.lock();
+            let mut saved = inner.persisted_settings.lock();
+            if saved.as_ref() == Some(&*desired) {
+                continue;
+            }
+            // Taking the baseline keeps a revert pending until the earlier
+            // request is acknowledged. This writer processes edits in order.
+            let Some(base) = saved.take() else {
+                let _ = inner
+                    .command_errors
+                    .0
+                    .try_send((Uuid::nil(), "Refresh host settings before editing".into()));
+                continue;
+            };
+            (desired.clone(), base)
+        };
+        let result = client.request(
+            Uuid::nil(),
+            Uuid::nil(),
+            Command::PatchSettings {
+                base: baseline.clone(),
+                settings: settings.clone(),
+            },
+        );
+        let target = inner.target.lock();
+        if !target.client().same_connection(&client) {
+            let _ = inner.command_errors.0.try_send((
+                Uuid::nil(),
+                "Host connection changed. Check settings before retrying.".into(),
+            ));
             continue;
         }
-        loop {
-            let Some(inner) = weak_inner.upgrade() else {
-                return;
-            };
-            if !inner.running.load(Ordering::Acquire) {
-                return;
+        match result {
+            Ok(ResponsePayload::Settings { .. }) => {
+                // A queued edit was made against the UI's document, which
+                // may not yet show concurrent changes returned in the reply.
+                *inner.persisted_settings.lock() = Some(settings);
             }
-            let (client, settings) = {
-                let target = inner.target.lock();
-                let desired = inner.settings.lock();
-                let mut saved = inner.persisted_settings.lock();
-                if saved.as_ref() == Some(&*desired) {
-                    break;
-                }
-                // A revert to the last saved value is still pending while
-                // this request can change that value, even if its ACK is lost.
-                *saved = None;
-                (target.client(), desired.clone())
-            };
-            let result = client.request(
-                Uuid::nil(),
-                Uuid::nil(),
-                Command::UpdateSettings {
-                    settings: settings.clone(),
-                },
-            );
-            match result {
-                Ok(ResponsePayload::Ack) => {
-                    let target = inner.target.lock();
-                    if target.client().same_connection(&client) {
-                        *inner.persisted_settings.lock() = Some(settings);
-                    } else {
-                        continue;
-                    }
-                    break;
-                }
-                Ok(_) => Event::new("settings.invalid_response").error(),
-                // The RPC layer already logged the failure with its request ID.
-                Err(_) => {}
+            result => {
+                let message = result
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "Invalid daemon settings response".into());
+                let _ = inner.command_errors.0.try_send((Uuid::nil(), message));
+                *inner.settings.lock() = baseline.clone();
+                *inner.persisted_settings.lock() = Some(baseline);
             }
-            drop(inner);
-            std::thread::sleep(REBUILD_POLL_INTERVAL);
         }
+        drop(target);
+        client.refresh_observed_settings();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_child_exit_requests_resume_but_a_committed_quit_stays_drained() {
+        let state = Arc::new(AtomicU8::new(DRAINED));
+        drop(ChildDrain(Some(state.clone())));
+        assert_eq!(state.load(Ordering::Acquire), RESUME);
+        state.store(DRAINED, Ordering::Release);
+        ChildDrain(Some(state.clone())).commit();
+        assert_eq!(state.load(Ordering::Acquire), DRAINED);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1170,6 +1430,7 @@ mod tests {
             client,
             child,
             address,
+            control: None,
             token: "test".into(),
         };
         assert!(!process.client.is_disconnected());
@@ -1232,6 +1493,7 @@ mod tests {
             child,
             client,
             address,
+            control: None,
             token: "test".into(),
         };
         let supervisor = DaemonSupervisor::from_target(
@@ -1350,7 +1612,7 @@ mod tests {
         let mut ws = tungstenite::accept(tcp).unwrap();
         let _hello = ws.read().unwrap();
         ws.send(Message::text(
-            json!({"type":"hello","protocolVersion":9,"daemonVersion":"test"}).to_string(),
+            json!({"type":"hello","protocolVersion":9,"daemonVersion":"test","capabilities":["conditionalSettings"]}).to_string(),
         ))
         .unwrap();
         let read = |ws: &mut tungstenite::WebSocket<std::net::TcpStream>| -> Value {
@@ -1381,7 +1643,10 @@ mod tests {
         assert_eq!(first["command"]["settings"], json!(edited));
         daemon.update_settings(baseline.clone()).unwrap();
         assert!(daemon.has_pending_settings());
-        ws.send(reply(&first, json!({"type":"ack"}))).unwrap();
+        assert_eq!(first["command"]["type"], "patchSettings");
+        assert_eq!(first["command"]["base"], json!(baseline));
+        ws.send(reply(&first, json!({"type":"settings","settings":edited})))
+            .unwrap();
         let last = read(&mut ws);
         assert_eq!(last["command"]["settings"], json!(baseline));
 
@@ -1394,7 +1659,9 @@ mod tests {
         );
         assert!(daemon.has_pending_settings());
         let done = daemon.flush_settings_on_quit();
-        ws.send(reply(&last, json!({"type":"ack"}))).unwrap();
+        assert_eq!(last["command"]["base"], json!(edited));
+        ws.send(reply(&last, json!({"type":"settings","settings":baseline})))
+            .unwrap();
         smol::block_on(done).unwrap();
         assert!(!daemon.has_pending_settings());
         assert_eq!(daemon.settings(), baseline);
@@ -1407,10 +1674,15 @@ mod tests {
         daemon.update_settings(baseline.clone()).unwrap();
         let done = daemon.flush_settings_on_quit();
         drop(daemon);
-        ws.send(reply(&first, json!({"type":"ack"}))).unwrap();
+        assert_eq!(first["command"]["type"], "patchSettings");
+        assert_eq!(first["command"]["base"], json!(baseline));
+        ws.send(reply(&first, json!({"type":"settings","settings":edited})))
+            .unwrap();
         let last = read(&mut ws);
         assert_eq!(last["command"]["settings"], json!(baseline));
-        ws.send(reply(&last, json!({"type":"ack"}))).unwrap();
+        assert_eq!(last["command"]["base"], json!(edited));
+        ws.send(reply(&last, json!({"type":"settings","settings":baseline})))
+            .unwrap();
         smol::block_on(done).unwrap();
     }
 

@@ -49,6 +49,10 @@ pub mod workspace;
 
 mod protocol;
 
+/// Passed only to a supervised child. This is distinct from the public daemon
+/// token, the browser password and development Computer Use credentials.
+pub const DESKTOP_CONTROL_ENV: &str = "LAUNCHER_DESKTOP_CONTROL";
+
 pub use driver_wire::{decode_enum, encode_enum, event_from_wire, event_to_wire};
 pub use protocol::{
     APP_EXECUTABLE_ENV, ClientMessage, Command, DAEMON_ADDRESS_ENV, DAEMON_TOKEN_ENV,

@@ -1,0 +1,53 @@
+diff --git a/android/src/main/java/expo/modules/filesystem/FilePickerContract.kt b/android/src/main/java/expo/modules/filesystem/FilePickerContract.kt
+--- a/android/src/main/java/expo/modules/filesystem/FilePickerContract.kt
++++ b/android/src/main/java/expo/modules/filesystem/FilePickerContract.kt
+@@ -47,3 +47,6 @@
+       val uri = intent.data?.also {
+-        contentResolver.takePersistableUriPermission(it, takeFlags)
++        // Launcher accesses directories only for the current transfer.
++        if (input.pickerType == PickerType.FILE) {
++          contentResolver.takePersistableUriPermission(it, takeFlags)
++        }
+       }
+@@ -60,3 +63,6 @@
+       intent.clipData!!.getItemAt(i).uri?.let {
+-        contentResolver.takePersistableUriPermission(it, takeFlags)
++        // Launcher accesses directories only for the current transfer.
++        if (input.pickerType == PickerType.FILE) {
++          contentResolver.takePersistableUriPermission(it, takeFlags)
++        }
+         pickedPaths.add(
+diff --git a/android/src/main/java/expo/modules/filesystem/FileSystemModule.kt b/android/src/main/java/expo/modules/filesystem/FileSystemModule.kt
+--- a/android/src/main/java/expo/modules/filesystem/FileSystemModule.kt
++++ b/android/src/main/java/expo/modules/filesystem/FileSystemModule.kt
+@@ -279,2 +279,5 @@
+         file.asString()
++      }
++      Property("launcherDisplayName") { file ->
++        file.file.fileName
+       }
+@@ -437,2 +440,5 @@
+         directory.asString()
++      }
++      Property("launcherDisplayName") { directory ->
++        directory.file.fileName
+       }
+diff --git a/ios/FileSystemModule.swift b/ios/FileSystemModule.swift
+--- a/ios/FileSystemModule.swift
++++ b/ios/FileSystemModule.swift
+@@ -455,2 +455,7 @@
+         return file.url.absoluteString
++      }
++      Property("launcherIsSymbolicLink") { file in
++        try file.withCorrectTypeAndScopedAccess(permission: .read) {
++          try file.url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true
++        }
+       }
+@@ -556,2 +561,7 @@
+         return directory.url.absoluteString
++      }
++      Property("launcherIsSymbolicLink") { directory in
++        try directory.withCorrectTypeAndScopedAccess(permission: .read) {
++          try directory.url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true
++        }
+       }

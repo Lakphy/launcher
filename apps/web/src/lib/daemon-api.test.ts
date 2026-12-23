@@ -17,7 +17,6 @@ import {
   browseDaemonDirectory,
   collectWorkspaceDiff,
   commitWorkspace,
-  createProject,
   createResumedSession,
   createSession,
   daemonKeys,
@@ -241,7 +240,7 @@ describe('daemon Git operations', () => {
 
   test('never retries a failed review write against the workspace or accepts a non-ack', async () => {
     const { client, operations } = workspaceDaemon((op) => {
-      if (op.type === 'reviewCommit') throw new Error('commit succeeded but push failed')
+      if (op.type === 'reviewCommit') return { type: 'commitPushFailed', target_changed: false }
       return { type: 'branches', snapshot: null }
     })
     await expect(commitWorkspace(client, cwd, 'review', false, true, repository))
@@ -370,6 +369,7 @@ describe('writeWorkspaceTextFile', () => {
   test('writes the edited contents through the daemon workspace API', async () => {
     let command: unknown
     const client = {
+      connected: true, generation: 1, daemonInfo: { capabilities: ['versionedFiles'] },
       request: async (next: unknown) => {
         command = next
         return { type: 'workspace', result: { type: 'textFileWritten', version: 'saved' } }
@@ -392,78 +392,70 @@ describe('writeWorkspaceTextFile', () => {
   })
 })
 
-describe('createProject', () => {
-  test('normalizes a remote absolute path without collapsing the root', () => {
-    expect(createProject('/').path).toBe('/')
-    expect(createProject('/srv/launcher/').path).toBe('/srv/launcher')
-    expect(createProject('/srv/launcher/').name).toBe('launcher')
-  })
-
-  test('rejects paths that depend on the browser process cwd', () => {
-    expect(() => createProject('relative/project')).toThrow('absolute path')
-  })
-})
-
 describe('persistProject', () => {
-  test('adds a daemon-host project without creating a session', async () => {
-    const existing = project('existing', 'existing', '/srv/existing')
-    const candidate = project('new', 'launcher', '/srv/launcher')
+  test('accepts only the id assigned by the daemon and refreshes the catalog', async () => {
+    const existing = project('server', 'launcher', '/srv/launcher')
     const commands: unknown[] = []
     const client = {
-      request: async (command: unknown) => {
+      connected: true, generation: 1,
+      daemonInfo: { capabilities: ['hostWorkspace'] },
+      request: async (command: { type: string }) => {
         commands.push(command)
-        if ((command as { type: string }).type === 'loadTaskState') {
-          return {
-            type: 'taskState',
-            projects: [existing],
-            sessions: [{ id: 'session' }],
-            defaultCwd: '/srv',
-            projectlessRoot: '/srv/.launcher/projects',
-          }
+        if (command.type === 'workspace') {
+          return { type: 'workspace', result: { type: 'project', project: existing } }
         }
-        return { type: 'taskStateSaved', sessions: [] }
+        return { type: 'taskState', projects: [existing], sessions: [], defaultCwd: '/srv' }
       },
     } as unknown as LauncherClient
-
-    const result = await persistProject(client, candidate)
-
-    expect(result.project).toEqual(candidate)
-    expect(result.taskState.projects).toEqual([existing, candidate])
+    const result = await persistProject(client, project('duplicate', 'alias', '/srv/alias'))
+    expect(result.project).toEqual(existing)
+    expect(result.taskState.projects).toEqual([existing])
     expect(commands).toEqual([
+      { type: 'workspace', operation: { type: 'ensureProject', path: '/srv/alias' } },
       { type: 'loadTaskState' },
-      {
-        type: 'saveTaskState',
-        projects: [existing, candidate],
-        liveSessionIds: ['session'],
-        sessions: [],
-      },
     ])
   })
+  test('passes UNC and Unix names verbatim, even with trailing whitespace', async () => {
+    for (const path of ['\\\\server\\share\\sub folder\\', '/srv/folder /', '/srv/ends in space ']) {
+      const existing = project('server', 'host name', path)
+      const client = {
+        connected: true, generation: 1, daemonInfo: { capabilities: ['hostWorkspace'] },
+        request: async (command: { type: string; operation?: { path: string } }) => {
+          if (command.type === 'workspace') {
+            expect(command.operation?.path).toBe(path)
+            return { type: 'workspace', result: { type: 'project', project: existing } }
+          }
+          return { type: 'taskState', projects: [existing], sessions: [] }
+        },
+      } as unknown as LauncherClient
+      expect((await persistProject(client, { path })).project).toEqual(existing)
+    }
+  })
 
-  test('reuses a project already persisted for the same daemon path', async () => {
-    const existing = project('existing', 'launcher', '/srv/launcher')
-    const commands: unknown[] = []
+  test('rejects a catalog if the daemon changed before its reply', async () => {
+    const existing = project('server', 'launcher', '/srv/project')
     const client = {
-      request: async (command: unknown) => {
-        commands.push(command)
-        return {
-          type: 'taskState',
-          projects: [existing],
-          sessions: [],
-          defaultCwd: '/srv',
-          projectlessRoot: '/srv/.launcher/projects',
-        }
+      connected: true, generation: 1, daemonInfo: { capabilities: ['hostWorkspace'] },
+      request: async (command: { type: string }) => {
+        if (command.type === 'workspace') return { type: 'workspace', result: { type: 'project', project: existing } }
+        client.generation++
+        return { type: 'taskState', projects: [existing], sessions: [] }
       },
-    } as unknown as LauncherClient
+    }
+    await expect(persistProject(client as unknown as LauncherClient, existing)).rejects.toThrow('connection changed')
+  })
 
-    const result = await persistProject(client, project('duplicate', 'launcher', '/srv/launcher'))
-
-    expect(result.project).toEqual(existing)
-    expect(commands).toEqual([{ type: 'loadTaskState' }])
+  test('old hosts cannot silently reintroduce snapshot writes', async () => {
+    await expect(persistProject({} as LauncherClient, { path: '/project' })).rejects.toThrow('Update the daemon')
   })
 })
 
 describe('persistSession', () => {
+  test('does not report a removed task as saved', async () => {
+    const client = { request: async () => ({ type: 'taskStateSaved', sessions: [] }) } as unknown as LauncherClient
+    await expect(persistSession(client, createSession('project', 'codex', false))).rejects.toThrow('no longer exists')
+  })
+
   test('saves one session without reloading or replacing the catalog', async () => {
     const saved = createSession('project', 'codex', false)
     const commands: unknown[] = []

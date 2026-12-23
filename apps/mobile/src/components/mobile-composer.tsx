@@ -1,3 +1,5 @@
+import { ComputerUseControls } from './computer-use-controls';
+import { isMcpApprovalUrl } from '@launcher/client';
 import type {
   AgentSession,
   MessageAttachment,
@@ -5,9 +7,7 @@ import type {
   PendingUserInput,
   UserInputAnswer,
 } from '@launcher/client';
-import * as DocumentPicker from 'expo-document-picker';
 import * as Haptics from 'expo-haptics';
-import * as ImagePicker from 'expo-image-picker';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   ActivityIndicator,
@@ -22,13 +22,12 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppSymbol } from './app-symbol';
-import { AttachmentTile } from './attachment-tile';
+import { usePathComposer } from '@/hooks/use-path-composer';
 import { ComposerAccessMenu } from './composer-access-menu';
 import { ComposerContextPicker } from './composer-context-picker';
 import { useComposerLocalCommands } from './composer-command-sheets';
 import {
   ComposerAddMenu,
-  type ComposerAttachmentSource,
 } from './composer-add-menu';
 import { ComposerTextInput } from './composer-text-input';
 import type { ComposerTextInputProps } from './composer-text-input.types';
@@ -39,11 +38,6 @@ import { useProviderModels, useTaskState } from '@/hooks/use-daemon-data';
 import { useComposerPicker } from '@/hooks/use-composer-picker';
 import { useSyncedComposerDraft } from '@/hooks/use-synced-composer-draft';
 import { useTheme } from '@/hooks/use-theme';
-import {
-  importLocalAttachment,
-  localFileName,
-  type LocalAttachmentFile,
-} from '@/lib/attachments';
 import { useDaemon } from '@/lib/daemon-context';
 import { requestPanelKey, sessionBusy, sessionCwd } from '@/lib/mobile-runtime';
 import { composerProviderPrompt } from '@/lib/composer-completion';
@@ -191,7 +185,6 @@ export function MobileComposer({
   const runtime = useRuntime();
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<MessageAttachment[]>([]);
-  const [importingAttachments, setImportingAttachments] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [traitsSheetOpen, setTraitsSheetOpen] = useState(false);
@@ -236,12 +229,19 @@ export function MobileComposer({
     },
     flushOnUnmount: true,
   });
-  const contextPicker = useComposerPicker({
-    text: draft,
-    onChangeText: (value) => {
+  const paths = usePathComposer({
+    text: draft, attachments, target: session.id,
+    workspace: project ? sessionCwd(session, project) : null,
+    onEdit: (next) => {
       draftSync.markEdited();
-      setDraft(value);
+      setDraft(next.text);
+      setAttachments(next.attachments);
     },
+    onError: setLocalError,
+  });
+  const contextPicker = useComposerPicker({
+    text: paths.view.text,
+    onChangeText: paths.onChangeText,
     provider: session.provider,
     root: project ? sessionCwd(session, project) : null,
     reported: session.available_commands,
@@ -261,93 +261,6 @@ export function MobileComposer({
       setDraft('');
     },
   });
-  const activeSessionId = useRef(session.id);
-  activeSessionId.current = session.id;
-  const mounted = useRef(true);
-  useEffect(() => () => {
-    mounted.current = false;
-  }, []);
-
-  const attachmentImportTail = useRef<Promise<void>>(Promise.resolve());
-  const pendingAttachmentImports = useRef(0);
-
-  async function addLocalFiles(files: LocalAttachmentFile[]) {
-    if (!files.length) return;
-    const targetSessionId = session.id;
-    pendingAttachmentImports.current += 1;
-    setImportingAttachments(true);
-    setLocalError(null);
-    const operation = attachmentImportTail.current.catch(() => {}).then(async () => {
-      const client = daemon.client;
-      if (!client || daemon.phase !== 'connected') {
-        throw new Error('launcher-daemon is disconnected');
-      }
-      for (const file of files) {
-        const imported = await importLocalAttachment(client, file);
-        if (mounted.current && activeSessionId.current === targetSessionId) {
-          draftSync.markEdited();
-          setAttachments((current) => [...current, imported]);
-        }
-      }
-    });
-    attachmentImportTail.current = operation;
-    try {
-      await operation;
-      await Haptics.selectionAsync();
-    } finally {
-      pendingAttachmentImports.current -= 1;
-      if (mounted.current && pendingAttachmentImports.current === 0) {
-        setImportingAttachments(false);
-      }
-    }
-  }
-
-  async function chooseAttachment(source: ComposerAttachmentSource) {
-    try {
-      if (source === 'files') {
-        const result = await DocumentPicker.getDocumentAsync({
-          copyToCacheDirectory: true,
-          multiple: true,
-          type: '*/*',
-        });
-        if (!result.canceled) {
-          await addLocalFiles(result.assets.map((asset) => ({
-            uri: asset.uri,
-            name: asset.name,
-            mimeType: asset.mimeType,
-            size: asset.size,
-            base64: asset.base64,
-          })));
-        }
-        return;
-      }
-
-      if (source === 'camera') {
-        const permission = await ImagePicker.requestCameraPermissionsAsync();
-        if (!permission.granted) {
-          throw new Error('Camera access is required to take a photo');
-        }
-        const result = await ImagePicker.launchCameraAsync({
-          mediaTypes: ['images'],
-          quality: 1,
-        });
-        if (!result.canceled) await addLocalFiles(imagePickerFiles(result.assets, 'Photo'));
-        return;
-      }
-
-      const result = await ImagePicker.launchImageLibraryAsync({
-        allowsMultipleSelection: true,
-        mediaTypes: ['images'],
-        quality: 1,
-        selectionLimit: 0,
-      });
-      if (!result.canceled) await addLocalFiles(imagePickerFiles(result.assets, 'Photo'));
-    } catch (cause) {
-      setLocalError(cause instanceof Error ? cause.message : String(cause));
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-    }
-  }
-
   const requestSignature = permission?.requestId ?? userInput?.requestId;
   const lastRequest = useRef<string | undefined>(undefined);
   useEffect(() => {
@@ -358,18 +271,18 @@ export function MobileComposer({
   }, [requestSignature]);
 
   async function submit() {
-    const prompt = draft.trim();
-    const submittedAttachments = attachments;
+    const prompt = paths.doc.attachments.length ? paths.doc.text : draft.trim();
+    const submittedAttachments = paths.doc.attachments;
     if (
       (!prompt && submittedAttachments.length === 0)
       || submitting
-      || pendingAttachmentImports.current > 0
+      || paths.pending
     ) return;
     setSubmitting(true);
     setLocalError(null);
     try {
-      const commands = prompt.startsWith('/') ? await contextPicker.getCommands() : [];
-      if (await localCommands.execute(prompt, commands)) return;
+      const commands = paths.view.text.trimStart().startsWith('/') ? await contextPicker.getCommands() : [];
+      if (!paths.doc.attachments.length && await localCommands.execute(prompt, commands)) return;
       const providerPrompt = composerProviderPrompt(session.provider, prompt, commands, submittedAttachments);
       onSubmitted?.();
       if (canSteer) await runtime.steerPrompt(session, prompt, submittedAttachments, providerPrompt);
@@ -389,7 +302,7 @@ export function MobileComposer({
   async function stop() {
     setLocalError(null);
     try {
-      await runtime.cancel(session.id);
+      await runtime.cancel(session.id, session.turns.at(-1)?.id ?? null);
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
     } catch (cause) {
       setLocalError(cause instanceof Error ? cause.message : String(cause));
@@ -417,12 +330,13 @@ export function MobileComposer({
 
   return (
     <View style={[styles.shell, { paddingBottom: Math.max(insets.bottom, 10) }]}>
+      {__DEV__ && <ComputerUseControls key={session.id} provider={session.provider} session={session} />}
       {permission && !userInput && (
         <PermissionPanel
           key={requestPanelKey(session.id, permission.requestId)}
           permission={permission}
           codex={session.provider === 'codex'}
-          onRespond={(optionId) => runtime.respond(session.id, permission.requestId, optionId)}
+          onRespond={(optionId) => runtime.respond(session.id, permission.requestId, optionId, permission)}
         />
       )}
       {userInput && (
@@ -430,7 +344,7 @@ export function MobileComposer({
           key={requestPanelKey(session.id, userInput.requestId)}
           input={userInput}
           canCancel={session.provider === 'codex'}
-          onSubmit={(answers) => runtime.respondUserInput(session.id, userInput.requestId, answers)}
+          onSubmit={(answers) => runtime.respondUserInput(session.id, userInput.requestId, answers, userInput)}
         />
       )}
       {session.provider_cursor && session.provider_instance_id && modelProbe.data?.instance_id &&
@@ -493,40 +407,14 @@ export function MobileComposer({
       ))}
 
       <ComposerCard
-        {...contextPicker.inputProps}
+        {...paths.input(contextPicker.inputProps)}
         accessibilityLabel="Message agent"
-        beforeInput={attachments.length || importingAttachments ? (
-          <ScrollView
-            horizontal
-            keyboardShouldPersistTaps="handled"
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.attachmentStrip}>
-            {attachments.map((attachment, index) => (
-              <AttachmentTile
-                attachment={attachment}
-                compact
-                key={`${attachment.blob_reference ?? attachment.path}:${index}`}
-                onRemove={() => {
-                  draftSync.markEdited();
-                  setAttachments((current) => current.filter((_, item) => item !== index));
-                }}
-                removeDisabled={submitting}
-              />
-            ))}
-            {importingAttachments && (
-              <View style={[styles.attachmentLoading, { backgroundColor: theme.inset, borderColor: theme.border }]}>
-                <ActivityIndicator color={theme.textSecondary} size="small" />
-                <Text style={[styles.attachmentName, { color: theme.textSecondary }]}>Attaching…</Text>
-              </View>
-            )}
-          </ScrollView>
-        ) : undefined}
         editable={!disconnected && !submitting}
         left={(
           <>
             <ComposerAddMenu
-              disabled={disconnected || submitting || importingAttachments}
-              onChoose={(source) => void chooseAttachment(source)}
+              disabled={disconnected || submitting}
+              onChoose={paths.choose}
               onChooseContext={contextPicker.open}
             />
             <ComposerAccessMenu
@@ -568,7 +456,7 @@ export function MobileComposer({
               disabled={
                 (!draft.trim() && attachments.length === 0)
                 || submitting
-                || importingAttachments
+                || paths.pending
                 || disconnected
               }
               label={canSteer ? 'Send to working agent' : busy ? 'Queue message' : 'Send message'}
@@ -578,17 +466,6 @@ export function MobileComposer({
             />
           </>
         )}
-        value={draft}
-        onPasteError={(message) => {
-          setLocalError(message);
-          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-        }}
-        onPasteFiles={(files) => {
-          void addLocalFiles(files).catch(async (cause) => {
-            setLocalError(cause instanceof Error ? cause.message : String(cause));
-            await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-          });
-        }}
       />
 
       {activeModel && (
@@ -605,26 +482,10 @@ export function MobileComposer({
         />
       )}
       {localCommands.sheets}
+      {paths.picker}
       <ComposerContextPicker {...contextPicker.picker} />
     </View>
   );
-}
-
-function imagePickerFiles(
-  assets: ImagePicker.ImagePickerAsset[],
-  fallbackPrefix: string,
-): LocalAttachmentFile[] {
-  const timestamp = Date.now();
-  return assets.map((asset, index) => ({
-    uri: asset.uri,
-    name: asset.fileName ?? localFileName(
-      asset.uri,
-      `${fallbackPrefix}-${timestamp}${assets.length > 1 ? `-${index + 1}` : ''}.jpg`,
-    ),
-    mimeType: asset.mimeType,
-    size: asset.fileSize,
-    base64: asset.base64,
-  }));
 }
 
 function PermissionPanel({
@@ -639,7 +500,7 @@ function PermissionPanel({
   const theme = useTheme();
   const [responding, setResponding] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const url = codex && permission.detail.startsWith('https://') &&
+  const url = codex && isMcpApprovalUrl(permission.detail) &&
     permission.options.some((option) => option.id === 'confirmMcpUrl') ? permission.detail : null;
   return (
     <RequestPanel borderColor={theme.warning}>
@@ -671,7 +532,7 @@ function PermissionPanel({
       ) : null}
       {error && <Text style={[styles.panelError, { color: theme.danger }]}>{error}</Text>}
       <View style={styles.optionActions}>
-        {permission.options.map((option) => (
+        {permission.options.filter((option) => option.id !== 'confirmMcpUrl' || url).map((option) => (
           <Pressable
             accessibilityRole="button"
             disabled={Boolean(responding)}

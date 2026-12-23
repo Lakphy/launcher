@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import { QueryClient } from '@tanstack/react-query'
-import { LauncherRpcError, type Command, type ComposerDrafts, type LauncherClient } from '@launcher/client'
+import { pendingPath, LauncherRpcError, type Command, type ComposerDrafts, type LauncherClient } from '@launcher/client'
 import {
   composerDraftFor,
   ComposerDraftWriter,
@@ -35,6 +35,35 @@ const target = { type: 'session', sessionId: 'task' } as const
 const empty = { text: '', attachments: [] }
 
 describe('composer drafts', () => {
+  test('deleting an in-flight upload prevents late completion from changing the current draft', () => {
+    const selected = { text: '🙂abc', attachments: [] }
+    const local = { 'session:task': selected }
+    const pending = mergeDeferredDraft(local, {}, target, { text: '', attachments: [pendingPath('pending')] },
+      { type: 'insertPaths', start: 2, end: 3 })
+    expect(pending.text).toBe('🙂\uFFFCbc')
+    const resolved = mergeDeferredDraft({ 'session:task': pending }, {}, target,
+      draft('/host/文 件'), { type: 'resolvePath', id: 'pending' })
+    expect(resolved.text).toBe('🙂/host/文 件bc')
+    expect(resolved.attachments[0]?.tag?.start).toBe(2)
+    expect(mergeDeferredDraft(local, {}, target, draft('/host/文 件'),
+      { type: 'resolvePath', id: 'pending' })).toEqual(selected)
+  })
+
+  test('a saved text projection does not consume an ongoing transfer and old placeholders are not restored', async () => {
+    const pending = { text: '\uFFFC🙂', attachments: [pendingPath('in-progress')] }
+    const saved = { text: '🙂', attachments: [] }
+    expect(composerDraftFor({ sessions: { task: pending } }, target)).toEqual(saved)
+    const writer = new ComposerDraftWriter(target)
+    const { client, commands } = peer(['ack', 'ack'])
+    expect(await writer.save(client, pending)).toBe('saved')
+    const next = mergeDeferredDraft({ 'session:task': pending }, {}, target, draft('/host/ok'),
+      { type: 'resolvePath', id: 'in-progress' })
+    expect(next.text).toBe('/host/ok🙂')
+    await writer.save(client, next)
+    expect(commands[0]).toMatchObject({ changes: [{ change: { draft: saved } }] })
+    expect(commands[1]).toMatchObject({ changes: [{ expected: saved, change: { draft: next } }] })
+  })
+
   test('takes its baseline from the edit, never a refresh during debounce', async () => {
     const observed = { sessions: { task: draft('original') } }
     const writer = new ComposerDraftWriter(target, observed)

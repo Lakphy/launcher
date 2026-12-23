@@ -99,6 +99,13 @@ impl ComputerUsePreviewMonitor {
                             let Ok(metadata) = entry.metadata() else {
                                 continue;
                             };
+                            // The helper writes ordinary JSON files. Never follow
+                            // a planted symlink or allocate an unbounded frame.
+                            if !metadata.is_file()
+                                || metadata.len() > crate::protocol::MAX_WIRE_MESSAGE_BYTES as u64
+                            {
+                                continue;
+                            }
                             let Ok(modified) = metadata.modified() else {
                                 continue;
                             };

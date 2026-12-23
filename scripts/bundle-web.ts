@@ -18,7 +18,8 @@ const inputs = [
   "apps/mobile/package.json", "packages/*/package.json", "assets/icons/**/*.svg", "resources/app-icon.png",
   "locales/*.yml", "bun.lock", "bunfig.toml", "package.json", ...Object.values(patchedDependencies), "scripts/bundle-web.ts",
 ];
-const hash = createHash("sha256");
+const development = process.argv[3] === "debug";
+const hash = createHash("sha256").update(development ? "debug" : "release");
 for (const pattern of inputs) {
   const files = [...new Bun.Glob(pattern).scanSync({ cwd: root, onlyFiles: true })].sort();
   for (const file of files) hash.update(file).update("\0").update(await readFile(join(root, file)));
@@ -39,7 +40,8 @@ if (!await copyCachedWebBundle(built, destination)) {
   const staging = await mkdtemp(join(cache, "building-"));
   try {
     await $`${bun} install --frozen-lockfile --filter @launcher/web`.cwd(root);
-    await $`${bun} --filter @launcher/web build:bundled --outDir ${staging} --logLevel warn`.cwd(root);
+    await $`${bun} --filter @launcher/web build:bundled --outDir ${staging} --logLevel warn`.cwd(root)
+      .env({ ...process.env, VITE_LAUNCHER_DEV: development ? "1" : "0" });
     // Reject the stock WTerm fallback before it can enter the bundle cache.
     const engines = [...new Bun.Glob("assets/ghostty-vt*.wasm").scanSync({ cwd: staging })];
     const expected = await readFile(join(root, "apps/web/src/lib/ghostty-vt.wasm"));

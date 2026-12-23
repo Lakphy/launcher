@@ -25,7 +25,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function fixture(options: { attached?: boolean; receipts?: boolean; applied?: Promise<ResponsePayload>; failSave?: boolean } = {}) {
+function fixture(options: { attached?: boolean; receipts?: boolean; managed?: boolean; applied?: Promise<ResponsePayload>; failSave?: boolean } = {}) {
   let nextId = 0;
   const clock = {
     nowSeconds: () => 100,
@@ -63,7 +63,7 @@ function fixture(options: { attached?: boolean; receipts?: boolean; applied?: Pr
   let recover: Parameters<LauncherClient['subscribe']>[3];
   const client = {
     connected: true,
-    daemonInfo: { capabilities: options.receipts ? ['providerReceipts'] : [] },
+    daemonInfo: { capabilities: options.managed ? ['daemonRuntime', 'providerReceipts'] : options.receipts ? ['providerReceipts'] : [] },
     request: async (command: Command): Promise<ResponsePayload> => {
       commands.push(command);
       switch (command.type) {
@@ -71,6 +71,10 @@ function fixture(options: { attached?: boolean; receipts?: boolean; applied?: Pr
           return { type: 'session', session: await hydration.promise };
         case 'attachSession':
           return { type: 'sessionRuntime', runtimeId: options.attached === false ? null : 'runtime', supportsSteer: true };
+        case 'readRuntimeOptions':
+          return { type: 'runtimeOptions', revision: 7, restartRequired: false, options: {
+            mode: 'ask', model: 'actual', serviceTier: null, reasoningEffort: null, contextWindow: null,
+          } };
         case 'getSettings':
           return { type: 'settings', settings: {
             provider_binary_overrides: {}, disabled_providers: [],
@@ -305,6 +309,23 @@ describe('mobile runtime history', () => {
     f.emit('steerReceipt', payload);
     expect(f.current().queued_messages).toEqual([submission]);
     expect(f.commands.filter((c) => c.type === 'saveTaskState')).toHaveLength(0);
+  });
+
+  test('the daemon owns live options, cancellation targets and draining after a late steer', async () => {
+    const f = fixture({ managed: true });
+    f.queryClient.setQueryData(f.key, f.history);
+    await f.runtime.attachSession(f.history);
+    expect(f.current()).toMatchObject({ runtime_mode: 'ask', model: 'actual' });
+    const turnId = f.history.turns.at(-1)!.id;
+    await f.runtime.cancel(f.history.id, 'previous-turn');
+    expect(f.commands.some(c => c.type === 'cancelTurn')).toBe(false);
+    await f.runtime.cancel(f.history.id);
+    expect(f.commands.at(-1)).toEqual({ type: 'cancelTurn', turnId });
+    f.emit('turnFinished', { success: true });
+    f.emit('steerReceipt', { turnId, submission: { id: 'later', content: 'pending', created_at: 100 }, outcome: 'queued' });
+    await Bun.sleep(1);
+    expect(f.commands.filter(cmd => cmd.type === 'prompt' || cmd.type === 'saveTaskState')).toEqual([]);
+    expect(f.current().queued_messages?.[0]?.id).toBe('later');
   });
 
   test('a steer queued just after completion drains once with its original id', async () => {

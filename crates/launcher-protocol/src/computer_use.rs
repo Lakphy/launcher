@@ -75,6 +75,17 @@ fn plural(count: usize, noun: &str) -> String {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerPermissions {
+    /// Filled by the daemon after the host helper replies. Older helpers
+    /// only report screen recording and accessibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host_os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub helper_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub can_manage: Option<bool>,
     pub screen_recording: bool,
     pub accessibility: bool,
 }
@@ -143,3 +154,6 @@ mod tests {
         assert_eq!(resolve_enabled(true), is_available());
     }
 }
+
+/// Passed only to the supervised daemon and removed before spawning tools.
+pub const HOST_KEY_ENV: &str = "LAUNCHER_COMPUTER_USE_HOST_KEY";

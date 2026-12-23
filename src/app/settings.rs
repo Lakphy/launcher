@@ -82,8 +82,12 @@ impl Launcher {
                 theme.text_tertiary,
             ))
         } else {
-            icon("icons/rotate-cw.svg", tokens::size::ICON_XS, theme.text_tertiary)
-                .into_any_element()
+            icon(
+                "icons/rotate-cw.svg",
+                tokens::size::ICON_XS,
+                theme.text_tertiary,
+            )
+            .into_any_element()
         };
         let providers_header = div()
             .mt(px(14.0))
@@ -600,31 +604,27 @@ impl Launcher {
         let token_copied = self.control_was_copied(copy_token_feedback_id);
         let click_token = token.clone();
         let token_revealed = self.daemon_token_revealed;
-        let reveal_token_button = outlined_icon_button(
-            "reveal-daemon-token",
-            ButtonSize::Md,
-            false,
-            &theme,
-        )
-        .text_color(theme.text_secondary)
-        .child(icon(
-            if token_revealed {
-                "icons/eye-off.svg"
-            } else {
-                "icons/eye.svg"
-            },
-            tokens::size::ICON_SM,
-            theme.text_tertiary,
-        ))
-        .tooltip(Tooltip::text(if token_revealed {
-            tr!("daemon.hide_token")
-        } else {
-            tr!("daemon.reveal_token")
-        }))
-        .on_activation(cx, |this, _, cx| {
-            this.daemon_token_revealed = !this.daemon_token_revealed;
-            cx.notify();
-        });
+        let reveal_token_button =
+            outlined_icon_button("reveal-daemon-token", ButtonSize::Md, false, &theme)
+                .text_color(theme.text_secondary)
+                .child(icon(
+                    if token_revealed {
+                        "icons/eye-off.svg"
+                    } else {
+                        "icons/eye.svg"
+                    },
+                    tokens::size::ICON_SM,
+                    theme.text_tertiary,
+                ))
+                .tooltip(Tooltip::text(if token_revealed {
+                    tr!("daemon.hide_token")
+                } else {
+                    tr!("daemon.reveal_token")
+                }))
+                .on_activation(cx, |this, _, cx| {
+                    this.daemon_token_revealed = !this.daemon_token_revealed;
+                    cx.notify();
+                });
         let copy_token_button = button(
             "copy-daemon-token",
             ButtonVariant::Secondary,
@@ -663,7 +663,7 @@ impl Launcher {
                 this.regenerate_daemon_token(cx);
             })
         })
-            .child(tr!("daemon.regenerate_token"));
+        .child(tr!("daemon.regenerate_token"));
 
         div()
             .mt(px(15.0))
@@ -1233,6 +1233,10 @@ impl Launcher {
             return;
         }
 
+        if self.has_unsynced_work() || !self.promptless_runtime_starts.is_empty() {
+            self.show_warning_toast(tr!("daemon.service_busy"));
+            return;
+        }
         self.daemon_reconfigure_pending = true;
         let daemon = self.daemon.clone();
         let restart = cx.background_executor().spawn(async move {
@@ -1673,7 +1677,20 @@ impl Launcher {
         let enabled = self.state.computer_use_enabled;
         let permissions = self.computer_permissions.clone();
         let pending = self.computer_permission_request_pending;
-        let helper_name = crate::computer_use::helper_display_name();
+        let available = !self.computer_peer.is_disconnected()
+            && self
+                .computer_peer
+                .daemon_info()
+                .capabilities
+                .iter()
+                .any(|cap| cap == "computerUseDev");
+        let authorized = available && self.computer_peer.computer_authorized();
+        let can_manage = authorized && permissions.can_manage == Some(true);
+        let host_os = permissions.host_os.as_deref().filter(|_| authorized);
+        let helper_name = permissions
+            .helper_name
+            .as_deref()
+            .unwrap_or("Launcher Computer Use");
         let mut allowed_apps = div().flex().flex_col().gap(px(1.0));
         if self.state.computer_use_allowed_apps.is_empty() {
             allowed_apps = allowed_apps.child(
@@ -1687,7 +1704,6 @@ impl Launcher {
             for (index, grant) in self.state.computer_use_allowed_apps.iter().enumerate() {
                 let key = grant.key();
                 let is_last = index + 1 == self.state.computer_use_allowed_apps.len();
-                let app_icon = self.computer_use_app_icon(&grant.bundle_id, cx);
                 allowed_apps = allowed_apps.child(
                     div()
                         .py(px(9.0))
@@ -1697,16 +1713,6 @@ impl Launcher {
                         .when(!is_last, |element| {
                             element.border_b_1().border_color(theme.border)
                         })
-                        .child(
-                            div()
-                                .w(px(32.0))
-                                .h(px(32.0))
-                                .flex_none()
-                                .rounded(tokens::radius::sm())
-                                .when_some(app_icon, |element, app_icon| {
-                                    element.child(img(app_icon).size_full().rounded(tokens::radius::sm()))
-                                }),
-                        )
                         .child(
                             div()
                                 .flex_1()
@@ -1732,7 +1738,7 @@ impl Launcher {
                                 SharedString::from(format!("revoke-computer-app-{key}")),
                                 ButtonVariant::Destructive,
                                 ButtonSize::Md,
-                                false,
+                                !can_manage,
                                 &theme,
                             )
                             .child(tr!("common.revoke"))
@@ -1778,19 +1784,76 @@ impl Launcher {
                                     .text_size(tokens::font::subhead())
                                     .line_height(sp(18.0))
                                     .text_color(theme.text_secondary)
-                                    .child(tr!("computer_use.availability")),
+                                    .child(if !available {
+                                        tr!("computer_use.unavailable_host")
+                                    } else if !authorized {
+                                        tr!("computer_use.invitation")
+                                    } else {
+                                        tr!("computer_use.availability")
+                                    }),
                             ),
                     )
                     .child(toggle_switch(
                         "computer-use-enabled",
                         enabled,
-                        false,
+                        !can_manage,
                         theme,
                         cx,
                         move |this, _, cx| this.set_computer_use_enabled(!enabled, cx),
                     )),
             )
-            .when(cfg!(target_os = "macos"), |element| {
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when(enabled && can_manage, |element| {
+                        element.child(
+                            button(
+                                "invite-computer-use",
+                                ButtonVariant::Secondary,
+                                ButtonSize::Md,
+                                false,
+                                &theme,
+                            )
+                            .child(tr!("computer_use.invite"))
+                            .on_activation(cx, |this, _, cx| {
+                                this.computer_control(
+                                    launcher_client::Command::InviteComputerUse,
+                                    cx,
+                                )
+                            }),
+                        )
+                    })
+                    .when(available && !authorized, |element| {
+                        element.child(
+                            button(
+                                "join-computer-use",
+                                ButtonVariant::Secondary,
+                                ButtonSize::Md,
+                                false,
+                                &theme,
+                            )
+                            .child(tr!("computer_use.paste_invite"))
+                            .on_activation(cx, |this, _, cx| {
+                                let Some(credential) = cx
+                                    .read_from_clipboard()
+                                    .and_then(|item| item.text())
+                                    .and_then(|text| Uuid::parse_str(text.trim()).ok())
+                                else {
+                                    this.show_warning_toast(tr!("computer_use.invitation"));
+                                    cx.notify();
+                                    return;
+                                };
+                                this.computer_control(
+                                    launcher_client::Command::AuthorizeComputerUse { credential },
+                                    cx,
+                                );
+                            }),
+                        )
+                    }),
+            )
+            .when(host_os == Some("macos"), |element| {
                 element.child(
                     div()
                         .px(px(20.0))
@@ -1820,6 +1883,7 @@ impl Launcher {
                             tr!("computer_use.screen_recording"),
                             tr!("computer_use.screen_recording_description"),
                             permissions.screen_recording,
+                            can_manage,
                             "screen-recording-settings",
                             theme,
                             cx,
@@ -1828,6 +1892,7 @@ impl Launcher {
                             tr!("computer_use.accessibility"),
                             tr!("computer_use.accessibility_description"),
                             permissions.accessibility,
+                            can_manage,
                             "accessibility-settings",
                             theme,
                             cx,
@@ -1859,7 +1924,7 @@ impl Launcher {
                         ),
                 )
             })
-            .when(!cfg!(target_os = "macos"), |element| {
+            .when(matches!(host_os, Some("windows" | "linux")), |element| {
                 element.child(
                     div()
                         .px(px(20.0))
@@ -1881,7 +1946,7 @@ impl Launcher {
                                 .text_size(tokens::font::subhead())
                                 .line_height(sp(18.0))
                                 .text_color(theme.text_secondary)
-                                .child(if cfg!(target_os = "windows") {
+                                .child(if host_os == Some("windows") {
                                     tr!("computer_use.windows_access_description")
                                 } else {
                                     tr!("computer_use.linux_access_description")
@@ -1917,17 +1982,77 @@ impl Launcher {
     }
 
     fn set_computer_use_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.state.computer_use_enabled = enabled;
-        self.save_with_daemon_settings();
-        if enabled {
-            self.request_computer_permissions(true, cx);
-        }
-        cx.notify();
+        self.computer_control(launcher_client::Command::SetComputerUse { enabled }, cx);
+    }
+
+    fn computer_control(&mut self, command: launcher_client::Command, cx: &mut Context<Self>) {
+        use launcher_client::{Command, ResponsePayload};
+        let client = self.daemon.client();
+        let origin = client.clone();
+        let requested = command.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match command {
+                        Command::AuthorizeComputerUse { credential } => {
+                            client.authorize_computer(credential)?;
+                            Ok(ResponsePayload::Ack)
+                        }
+                        other => client.request(Uuid::nil(), Uuid::nil(), other),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, move |this, cx| {
+                if !origin.same_connection(&this.daemon.client()) {
+                    return;
+                }
+                match result {
+                    Ok(ResponsePayload::ComputerUseInvite { credential }) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(credential.to_string()));
+                        this.show_success_toast(tr!("common.copied"));
+                    }
+                    Ok(ResponsePayload::Ack) => match requested {
+                        Command::SetComputerUse { enabled } => {
+                            this.state.computer_use_enabled = enabled;
+                            if enabled
+                                && this.computer_permissions.host_os.as_deref() == Some("macos")
+                            {
+                                this.request_computer_permissions(true, cx);
+                            }
+                        }
+                        Command::RevokeComputerApp { bundle_id } => {
+                            this.state
+                                .computer_use_allowed_apps
+                                .retain(|grant| grant.bundle_id != bundle_id);
+                        }
+                        Command::AuthorizeComputerUse { .. } => {
+                            this.request_computer_permissions(false, cx);
+                            this.show_success_toast(tr!("computer_use.authorized"));
+                            for (session_id, runtime) in &this.runtimes {
+                                let _ = origin.notify(
+                                    *session_id,
+                                    runtime.runtime_id,
+                                    Command::WatchComputerUse { watching: true },
+                                );
+                            }
+                        }
+                        _ => {}
+                    },
+                    Err(error) => this.show_warning_toast(error.to_string()),
+                    _ => this.show_warning_toast(tr!("computer_use.permission_check_failed")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn request_computer_permissions(&mut self, prompt: bool, cx: &mut Context<Self>) {
-        if !cfg!(target_os = "macos")
-            || !crate::computer_use::is_available()
+        let daemon = self.computer_peer.clone();
+        if !daemon.computer_authorized()
+            || !daemon.same_connection(&self.daemon.client())
+            || (prompt && self.computer_permissions.can_manage != Some(true))
             || self.computer_permission_request_pending
         {
             return;
@@ -1935,8 +2060,7 @@ impl Launcher {
         self.computer_permission_request_pending = true;
         let tx = self.computer_permission_tx.clone();
         let event_wake = self.event_wake_tx.clone();
-        let daemon = self.daemon.client();
-        std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("launcher-computer-permission-request".into())
             .spawn(move || {
                 let result = match daemon.request(
@@ -1950,58 +2074,25 @@ impl Launcher {
                     Ok(_) => Err("the daemon returned an invalid permission response".into()),
                     Err(error) => Err(error.to_string()),
                 };
-                if tx.send(result).is_ok() {
+                if tx.send((daemon, result)).is_ok() {
                     signal_event_pump(&event_wake);
                 }
             })
-            .ok();
+            .is_err()
+        {
+            self.computer_permission_request_pending = false;
+            self.show_warning_toast(tr!("computer_use.permission_check_failed"));
+        }
         cx.notify();
     }
 
     fn revoke_computer_app(&mut self, key: &str, cx: &mut Context<Self>) {
-        self.state
-            .computer_use_allowed_apps
-            .retain(|grant| grant.key() != key);
-        self.save_with_daemon_settings();
-        cx.notify();
-    }
-
-    fn computer_use_app_icon(
-        &self,
-        bundle_id: &str,
-        cx: &mut Context<Self>,
-    ) -> Option<std::sync::Arc<gpui::Image>> {
-        if let Some(icon) = self.computer_use_app_icons.borrow().get(bundle_id) {
-            return icon.clone();
-        }
-
-        let bundle_id = bundle_id.to_owned();
-        if self
-            .computer_use_app_icon_loads
-            .borrow_mut()
-            .insert(bundle_id.clone())
-        {
-            cx.spawn(async move |this, cx| {
-                let load_bundle_id = bundle_id.clone();
-                let icon =
-                    cx.background_executor()
-                        .spawn(async move {
-                            crate::platform::load_app_icon_for_bundle_id(&load_bundle_id)
-                        })
-                        .await;
-                let _ = this.update(cx, |this, cx| {
-                    this.computer_use_app_icon_loads
-                        .borrow_mut()
-                        .remove(&bundle_id);
-                    this.computer_use_app_icons
-                        .borrow_mut()
-                        .insert(bundle_id, icon);
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-        None
+        self.computer_control(
+            launcher_client::Command::RevokeComputerApp {
+                bundle_id: key.to_owned(),
+            },
+            cx,
+        );
     }
 
     fn set_theme_preference(
@@ -2031,18 +2122,6 @@ impl Launcher {
 
         self.state.language = language;
         crate::i18n::set_language(language);
-        let daemon = self.daemon.clone();
-        let locale_wire = language.locale().to_owned();
-        std::thread::spawn(move || {
-            let _ = daemon.client().notify(
-                Uuid::nil(),
-                Uuid::nil(),
-                launcher_client::Command::SetLocale {
-                    language: locale_wire,
-                },
-            );
-        });
-
         self.composer.update(cx, |input, cx| {
             input.set_placeholder(tr!("input.do_anything"), cx)
         });
@@ -2139,6 +2218,7 @@ fn permission_status_row(
     name: String,
     description: String,
     granted: bool,
+    can_manage: bool,
     id: &'static str,
     theme: Theme,
     cx: &mut Context<Launcher>,
@@ -2155,14 +2235,24 @@ fn permission_status_row(
             .text_size(tokens::font::subhead())
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.success)
-            .child(icon("icons/check.svg", tokens::size::ICON_SM, theme.success))
+            .child(icon(
+                "icons/check.svg",
+                tokens::size::ICON_SM,
+                theme.success,
+            ))
             .child(tr!("computer_use.access_granted"))
     } else {
-        button(id, ButtonVariant::Secondary, ButtonSize::Md, false, &theme)
-            .child(tr!("computer_use.grant_access"))
-            .on_activation(cx, move |this, _, cx| {
-                this.request_computer_permissions(true, cx);
-            })
+        button(
+            id,
+            ButtonVariant::Secondary,
+            ButtonSize::Md,
+            !can_manage,
+            &theme,
+        )
+        .child(tr!("computer_use.grant_access"))
+        .on_activation(cx, move |this, _, cx| {
+            this.request_computer_permissions(true, cx);
+        })
     };
 
     div()

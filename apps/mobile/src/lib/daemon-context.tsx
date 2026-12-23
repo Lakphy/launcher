@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { LauncherClient, loopbackHost, type WebSocketLike } from "@launcher/client";
+import { LauncherClient, loopbackHost, providerSettingsChanged, type DaemonSettings, type WebSocketLike } from "@launcher/client";
 import * as Crypto from "expo-crypto";
 import {
   createContext,
@@ -119,6 +119,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
   const bootstrapped = useRef(false);
   const unsubscribeLink = useRef<(() => void) | null>(null);
   const unsubscribeTaskState = useRef<(() => void) | null>(null);
+  const unsubscribeProviderConfig = useRef<(() => void) | null>(null);
   const unsubscribeSettings = useRef<(() => void) | null>(null);
   const unsubscribeQuota = useRef<(() => void) | null>(null);
 
@@ -138,6 +139,8 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
     unsubscribeLink.current = null;
     unsubscribeTaskState.current?.();
     unsubscribeTaskState.current = null;
+    unsubscribeProviderConfig.current?.();
+    unsubscribeProviderConfig.current = null;
     unsubscribeSettings.current?.();
     unsubscribeSettings.current = null;
     unsubscribeQuota.current?.();
@@ -282,12 +285,20 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
           queryKey: daemonKeys.taskState(profile.id),
         });
       });
+      const refreshProviders = (provider?: string) => {
+        if (generation.current !== attempt) return;
+        for (const key of ["provider", "plan-usage", "composer-commands", "quota-history"]) {
+          void queryClient.invalidateQueries({
+            queryKey: ["daemon", profile.id, key, ...(provider ? [provider] : [])],
+          });
+        }
+      };
+      unsubscribeProviderConfig.current = next.subscribeProviderConfigChanges(refreshProviders);
       unsubscribeSettings.current = next.subscribeSettingsChanges(() => {
-        void queryClient.invalidateQueries({
-          queryKey: daemonKeys.settings(profile.id),
-        });
-        void queryClient.invalidateQueries({
-          queryKey: daemonKeys.quotaHistoryRoot(profile.id),
+        const key = daemonKeys.settings(profile.id);
+        const before = queryClient.getQueryData<DaemonSettings>(key);
+        void queryClient.invalidateQueries({ queryKey: key }).then(() => {
+          if (providerSettingsChanged(before, queryClient.getQueryData<DaemonSettings>(key))) refreshProviders();
         });
       });
       unsubscribeQuota.current = next.subscribeQuotaUpdates((provider) => {

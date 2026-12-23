@@ -1,4 +1,3 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { RuntimeMode } from '@launcher/client';
 import {
   readComposerPreferences,
@@ -16,54 +15,28 @@ export interface NewTaskExtras {
 
 const EXTRAS_KEY = 'launcher.mobile.new-task.v1';
 const DEFAULT_EXTRAS: NewTaskExtras = {
-  runtimeMode: 'fullAccess',
+  runtimeMode: 'ask',
   isolated: false,
   projectId: null,
 };
 
 const memory = new Map<string, string>();
-let hydrated: Promise<void> | null = null;
-let hydratedDone = false;
-
-const PERSISTED_KEYS = [
-  'launcher.composer-preferences.v1',
-  'launcher.provider-probes.v1',
-  EXTRAS_KEY,
-];
-
+// Host-sourced model lists, access mode and project selections are session
+// state. In particular, never replay an old full-access choice after restart.
 const memoryStorage: Pick<Storage, 'getItem' | 'setItem'> = {
   getItem: (key) => memory.get(key) ?? null,
-  setItem: (key, value) => {
-    memory.set(key, value);
-    void AsyncStorage.setItem(key, value).catch(() => {});
-  },
+  setItem: (key, value) => { memory.set(key, value); },
 };
 
-/** The shared preference/cache modules want a synchronous Storage; hydrate
- * the known keys once per app run and write through to AsyncStorage. */
 export function hydratePersistentStorage(): Promise<void> {
-  hydrated ??= (async () => {
-    const entries = await AsyncStorage.multiGet(PERSISTED_KEYS);
-    for (const [key, value] of entries) {
-      if (value != null) memory.set(key, value);
-    }
-    hydratedDone = true;
-  })();
-  return hydrated;
+  return Promise.resolve();
 }
 
-/** Synchronous view for render-time reads (react-query initialData); null
- * until hydration completes, which the daemon bootstrap kicks off. */
-export function persistentStorageSync(): Pick<Storage, 'getItem' | 'setItem'> | null {
-  if (!hydratedDone) {
-    void hydratePersistentStorage();
-    return null;
-  }
+export function persistentStorageSync(): Pick<Storage, 'getItem' | 'setItem'> {
   return memoryStorage;
 }
 
 async function storage(): Promise<Pick<Storage, 'getItem' | 'setItem'>> {
-  await hydratePersistentStorage();
   return memoryStorage;
 }
 

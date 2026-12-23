@@ -83,6 +83,13 @@ export default function DaemonsScreen() {
               }}
               onSelect={(profile) => void select(profile)}
             />
+            {daemon.client && daemon.phase === 'connected' && (
+              <Pressable accessibilityRole="button" onPress={() => router.push('/provider-settings')}
+                style={{ padding: 14, marginTop: 16, borderRadius: 14, backgroundColor: theme.surfaceMuted }}>
+                <Text style={{ fontSize: 16, fontWeight: '600', color: theme.text }}>Provider settings</Text>
+                <Text style={{ marginTop: 4, color: theme.textSecondary }}>Executables, skills and MCP on {daemon.activeProfile?.name}</Text>
+              </Pressable>
+            )}
             {daemon.client ? <ServicePanel service={daemon.client.service} /> : null}
             <View style={styles.footer}>
               <AppSymbol

@@ -38,6 +38,10 @@ pub enum UpdaterEvent {
     StatusChanged(UpdateStatus),
     UpToDate,
     Failed(String),
+    /// Sparkle has an install reply that can immediately terminate the app.
+    /// Only the main thread keeps the reply block.
+    #[cfg(target_os = "macos")]
+    ReadyToInstall(uuid::Uuid),
     /// The Linux handoff helper has validated its inputs and is waiting for
     /// the desktop process to finish its normal asynchronous quit handlers.
     #[cfg(target_os = "linux")]
@@ -61,6 +65,8 @@ mod macos {
     use super::{UpdateStatus, UpdaterEvent};
 
     const USER_UPDATE_CHOICE_INSTALL: isize = 1;
+    const USER_UPDATE_CHOICE_DISMISS: isize = 2;
+    const USER_UPDATE_STAGE_INSTALLING: isize = 2;
     const UPDATE_CHECK_USER_INITIATED: isize = 0;
     const UPDATE_CHECK_IN_BACKGROUND: isize = 1;
     const MANUAL_CHECK_MAX_RETRIES: u16 = 200;
@@ -81,6 +87,49 @@ mod macos {
         reply: RcBlock<dyn Fn(isize)>,
     }
 
+    #[derive(Clone, Default)]
+    struct InstallGate(Rc<RefCell<Option<(uuid::Uuid, RcBlock<dyn Fn(isize)>)>>>);
+
+    impl InstallGate {
+        // Both the standard Sparkle window and the sidebar can trigger an
+        // immediate relaunch. Defer only that choice, never the download.
+        fn guard(
+            &self,
+            reply: &DynBlock<dyn Fn(isize)>,
+            events: smol::channel::Sender<UpdaterEvent>,
+        ) -> RcBlock<dyn Fn(isize)> {
+            let pending = self.clone();
+            let reply = reply.copy();
+            RcBlock::new(move |choice: isize| {
+                if choice != USER_UPDATE_CHOICE_INSTALL {
+                    reply.call((choice,));
+                    return;
+                }
+                let id = uuid::Uuid::new_v4();
+                let old = pending.0.replace(Some((id, reply.clone())));
+                if let Some((_, previous)) = old {
+                    previous.call((USER_UPDATE_CHOICE_DISMISS,));
+                }
+                if events.try_send(UpdaterEvent::ReadyToInstall(id)).is_err() {
+                    pending.resolve(id, false);
+                }
+            })
+        }
+
+        fn resolve(&self, id: uuid::Uuid, install: bool) -> bool {
+            let Some((_, reply)) = self.0.borrow_mut().take_if(|(current, _)| *current == id)
+            else {
+                return false;
+            };
+            reply.call((if install {
+                USER_UPDATE_CHOICE_INSTALL
+            } else {
+                USER_UPDATE_CHOICE_DISMISS
+            },));
+            true
+        }
+    }
+
     struct UserDriverIvars {
         /// Explicit checks and the one-time automatic-check permission prompt
         /// use Sparkle's own windows. Scheduled checks stay inside Launcher.
@@ -90,6 +139,7 @@ mod macos {
         manual_check_requested: Rc<Cell<bool>>,
         manual_check_retry_count: Cell<u16>,
         pending_update: RefCell<Option<PendingUpdate>>,
+        install_gate: InstallGate,
         status: Rc<Cell<UpdateStatus>>,
         events: smol::channel::Sender<UpdaterEvent>,
     }
@@ -135,6 +185,13 @@ mod macos {
                 state: &AnyObject,
                 reply: &DynBlock<dyn Fn(isize)>,
             ) {
+                // Sparkle may resume an installation staged on a previous
+                // launch without calling showReadyToInstallAndRelaunch.
+                let stage: isize = unsafe { msg_send![state, stage] };
+                let guarded = (stage == USER_UPDATE_STAGE_INSTALLING).then(|| {
+                    self.ivars().install_gate.guard(reply, self.ivars().events.clone())
+                });
+                let reply = guarded.as_deref().unwrap_or(reply);
                 if self.ivars().manual_check_requested.replace(false) {
                     self.begin_standard_presentation(UPDATE_CHECK_IN_BACKGROUND);
                     self.show_update_found_with_standard_driver(appcast_item, state, reply);
@@ -216,6 +273,7 @@ mod macos {
                 error: &AnyObject,
                 acknowledgement: &DynBlock<dyn Fn()>,
             ) {
+                self.clear_update();
                 if self.ivars().manual_check_requested.replace(false) {
                     self.begin_standard_presentation(UPDATE_CHECK_IN_BACKGROUND);
                 }
@@ -230,7 +288,6 @@ mod macos {
                     return;
                 }
 
-                self.clear_update();
                 self.send(UpdaterEvent::Failed(error_description(error)));
                 acknowledgement.call(());
             }
@@ -298,17 +355,18 @@ mod macos {
 
             #[unsafe(method(showReadyToInstallAndRelaunch:))]
             fn show_ready_to_install(&self, reply: &DynBlock<dyn Fn(isize)>) {
+                let guarded = self.ivars().install_gate.guard(reply, self.ivars().events.clone());
                 if self.uses_standard_presentation() {
                     let _: () = unsafe {
                         msg_send![
                             &*self.ivars().standard_driver,
-                            showReadyToInstallAndRelaunch: reply
+                            showReadyToInstallAndRelaunch: &*guarded
                         ]
                     };
                     return;
                 }
                 self.set_status(UpdateStatus::Updating);
-                reply.call((USER_UPDATE_CHOICE_INSTALL,));
+                guarded.call((USER_UPDATE_CHOICE_INSTALL,));
             }
 
             #[unsafe(method(showInstallingUpdateWithApplicationTerminated:retryTerminatingApplication:))]
@@ -436,6 +494,7 @@ mod macos {
                 manual_check_requested: Rc::new(Cell::new(false)),
                 manual_check_retry_count: Cell::new(0),
                 pending_update: RefCell::new(None),
+                install_gate: InstallGate::default(),
                 status,
                 events,
             });
@@ -555,6 +614,7 @@ mod macos {
         }
 
         fn clear_update(&self) {
+            self.ivars().install_gate.0.take();
             self.ivars().pending_update.borrow_mut().take();
             self.set_status(UpdateStatus::Idle);
         }
@@ -717,6 +777,28 @@ mod macos {
             }
         }
 
+        pub fn finish_install(&self, id: uuid::Uuid, install: bool) -> bool {
+            let Some(driver) = &self.user_driver else {
+                return false;
+            };
+            if !driver
+                .ivars()
+                .install_gate
+                .0
+                .borrow()
+                .as_ref()
+                .is_some_and(|(current, _)| *current == id)
+            {
+                return false;
+            }
+            driver.set_status(if install {
+                UpdateStatus::Updating
+            } else {
+                UpdateStatus::Idle
+            });
+            driver.ivars().install_gate.resolve(id, install)
+        }
+
         pub fn status(&self) -> UpdateStatus {
             self.status.get()
         }
@@ -782,6 +864,41 @@ mod macos {
     mod tests {
         use super::*;
         use objc2::ClassType;
+
+        #[test]
+        fn sparkle_only_installs_after_the_matching_final_check() {
+            let gate = InstallGate::default();
+            let (events, ready) = smol::channel::unbounded();
+            let answers = Rc::new(RefCell::new(Vec::new()));
+            let record = answers.clone();
+            let reply = RcBlock::new(move |choice: isize| record.borrow_mut().push(choice));
+            gate.guard(&reply, events.clone())
+                .call((USER_UPDATE_CHOICE_DISMISS,));
+            assert!(ready.is_empty());
+            let guarded = gate.guard(&reply, events.clone());
+            guarded.call((USER_UPDATE_CHOICE_INSTALL,));
+            let UpdaterEvent::ReadyToInstall(first) = ready.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(answers.borrow().as_slice(), &[USER_UPDATE_CHOICE_DISMISS]);
+            assert!(gate.resolve(first, false));
+            gate.guard(&reply, events)
+                .call((USER_UPDATE_CHOICE_INSTALL,));
+            let UpdaterEvent::ReadyToInstall(next) = ready.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(!gate.resolve(first, true));
+            assert!(gate.resolve(next, true));
+            assert!(!gate.resolve(next, true));
+            assert_eq!(
+                answers.borrow().as_slice(),
+                &[
+                    USER_UPDATE_CHOICE_DISMISS,
+                    USER_UPDATE_CHOICE_DISMISS,
+                    USER_UPDATE_CHOICE_INSTALL
+                ]
+            );
+        }
 
         #[test]
         fn routing_user_driver_satisfies_sparkle_protocols() {
@@ -1189,12 +1306,30 @@ mod windows {
                 use std::os::windows::process::CommandExt as _;
                 command.creation_flags(CREATE_NO_WINDOW);
             }
-            match command.spawn() {
-                Ok(_) => {
-                    self.set_status(UpdateStatus::Updating);
-                    true
-                }
+            let events = self.events.clone();
+            let status = self.status.clone();
+            self.set_status(UpdateStatus::Updating);
+            // The installer normally terminates this process. If it exits
+            // first (for example, cancelled elevation), release the daemon.
+            match std::thread::Builder::new()
+                .name("launcher-updater-installer".into())
+                .spawn(move || {
+                    let result = command.status();
+                    *status
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = UpdateStatus::Idle;
+                    let event = match result {
+                        Ok(exit) if exit.success() => {
+                            UpdaterEvent::StatusChanged(UpdateStatus::Idle)
+                        }
+                        Ok(exit) => UpdaterEvent::Failed(format!("Installer exited: {exit}")),
+                        Err(error) => UpdaterEvent::Failed(error.to_string()),
+                    };
+                    let _ = events.try_send(event);
+                }) {
+                Ok(_) => true,
                 Err(error) => {
+                    self.set_status(UpdateStatus::Idle);
                     let _ = self
                         .events
                         .try_send(UpdaterEvent::Failed(format!("{installer:?}: {error}")));

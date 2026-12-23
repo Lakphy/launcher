@@ -38,6 +38,7 @@ impl Launcher {
     /// Synchronize native Ghostty visibility for every active surface (either
     /// all unzoomed split panes on the Terminal page, or the foreground right
     /// panel terminal on the chat route).
+    #[cfg(launcher_ghostty)]
     pub(super) fn sync_terminal_visibility(
         &mut self,
         window: &mut Window,

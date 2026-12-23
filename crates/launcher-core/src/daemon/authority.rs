@@ -15,6 +15,8 @@ const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(300);
 
 struct Seed {
     cwd: PathBuf,
+    workspace_identity: Option<runtime_start::WorkspaceIdentity>,
+    computer_use: bool,
     session: AgentSession,
     queue_changed: crossbeam_channel::Sender<()>,
     completed_turn: Option<Uuid>,
@@ -82,6 +84,7 @@ impl Seed {
 type Challenges = HashMap<(bool, String), SequencedEvent>;
 
 pub(super) struct Authority {
+    settings: Arc<DaemonSettingsStore>,
     pub sessions: Mutex<HashMap<Uuid, (Uuid, DriverHandle)>>,
     pub task_store: StateStore,
     pub task_state: Mutex<PersistedState>,
@@ -170,6 +173,7 @@ impl Authority {
         store: StateStore,
         mut state: PersistedState,
         removed: HashSet<Uuid>,
+        settings: Arc<DaemonSettingsStore>,
     ) -> anyhow::Result<Self> {
         // A provider may have acted before a process died. Settle the display
         // without dispatching anything, and keep the operation for review.
@@ -204,6 +208,7 @@ impl Authority {
             }
         }
         Ok(Self {
+            settings,
             task_store: store,
             task_state: Mutex::new(state),
             removed_session_ids: Mutex::new(removed),
@@ -264,9 +269,27 @@ impl Authority {
                 .collect::<Vec<_>>();
             return run(request);
         }
-        let gate = (!request.session_id.is_nil()).then(|| self.gate(request.session_id));
+        let target = match &request.command {
+            Command::Workspace {
+                operation: WorkspaceOperation::CreateWorktree { session_id, .. },
+            } => *session_id,
+            _ => request.session_id,
+        };
+        let gate = (!target.is_nil()).then(|| self.gate(target));
         let _write = gate.as_ref().map(|g| g.write());
         run(request)
+    }
+
+    pub(super) fn set_unread(&self, id: Uuid, turn: Option<Uuid>, sink: &EventSink) {
+        match self.settings.set_unread_turn(id, turn) {
+            Ok(true) => sink.workspace_flags_changed(),
+            Ok(false) => {}
+            Err(error) => {
+                // A secondary indicator cannot roll back a committed turn or
+                // cause a successfully dispatched prompt to be replayed.
+                launcher_diagnostics::failure("settings.unread_write_failed", &error.to_string());
+            }
+        }
     }
 
     pub fn blockers(&self) -> Vec<(&'static str, usize)> {
@@ -319,6 +342,8 @@ impl Authority {
             id,
             Seed {
                 cwd: options.cwd.clone(),
+                workspace_identity: None,
+                computer_use: options.computer_use_enabled,
                 session,
                 queue_changed,
                 completed_turn: None,
@@ -337,6 +362,106 @@ impl Authority {
         wake
     }
 
+    pub(super) fn set_workspace(
+        &self,
+        id: Uuid,
+        project_id: Uuid,
+        workspace: crate::model::SessionWorkspace,
+        identity: runtime_start::WorkspaceIdentity,
+    ) {
+        if let Some(seed) = self.seeds.lock().get_mut(&id) {
+            seed.session.project_id = project_id;
+            seed.session.workspace = workspace;
+            seed.workspace_identity = Some(identity);
+        }
+    }
+
+    pub(super) fn validate_workspace(&self, id: Uuid) -> anyhow::Result<()> {
+        // The caller holds only this session's gate during the metadata read.
+        let Some((cwd, expected)) = self
+            .seeds
+            .lock()
+            .get(&id)
+            .and_then(|seed| Some((seed.cwd.clone(), seed.workspace_identity?)))
+        else {
+            return Ok(()); // Legacy starts have no registered workspace.
+        };
+        anyhow::ensure!(
+            runtime_start::WorkspaceIdentity::read(&cwd)? == expected,
+            "the task workspace was replaced; restart the runtime"
+        );
+        Ok(())
+    }
+
+    pub(super) fn check_attachment(
+        &self,
+        id: Uuid,
+        project: Uuid,
+        provider: ProviderKind,
+        options: &DriverStartOptions,
+    ) -> anyhow::Result<()> {
+        self.validate_workspace(id)?;
+        let seeds = self.seeds.lock();
+        let seed = seeds.get(&id).context("runtime changed")?;
+        anyhow::ensure!(
+            seed.session.provider == provider
+                && seed.cwd == options.cwd
+                && seed.computer_use == options.computer_use_enabled
+                && seed.session.agent_preset == options.agent_preset
+                && (seed.session.project_id.is_nil() || seed.session.project_id == project),
+            "the running task has a different target"
+        );
+        Ok(())
+    }
+
+    pub(super) fn check_restart(&self, id: Uuid, legacy: bool) -> anyhow::Result<()> {
+        // A simultaneous first start may be registered before its first prompt.
+        // An old client cannot supply the expected generation to replace it.
+        let pending = self.seeds.lock().get(&id).is_some_and(|seed| {
+            (legacy && !seed.session.project_id.is_nil())
+                || seed.submitted.is_some()
+                || !seed.pending_steers.is_empty()
+                || !seed.legacy_steers.is_empty()
+        });
+        let waiting = self.challenges.lock().contains_key(&id);
+        let cancelling = self.cancelling.lock().contains(&id);
+        let background = self
+            .background
+            .lock()
+            .get(&id)
+            .is_some_and(|s| !s.live.is_empty());
+        let busy = self.task_state.lock().sessions.iter().any(|s| {
+            s.id == id
+                && (s.status.is_busy()
+                    || s.active_turn_id().is_some()
+                    || !s.queued_messages.is_empty())
+        });
+        anyhow::ensure!(
+            !(pending || waiting || cancelling || background || busy),
+            "the session has active or pending work; attach instead of restarting"
+        );
+        Ok(())
+    }
+
+    pub(super) fn runtime_options(&self, id: Uuid, rid: Uuid) -> anyhow::Result<ResponsePayload> {
+        self.driver(id, rid)
+            .context("the session runtime is no longer active")?;
+        let seeds = self.seeds.lock();
+        let seed = seeds.get(&id).context("missing start options")?;
+        let live = &seed.session;
+        Ok(ResponsePayload::RuntimeOptions {
+            options: launcher_protocol::WireSessionOptions {
+                mode: encode_enum(live.runtime_mode)?,
+                model: live.model.clone(),
+                reasoning_effort: live.reasoning_effort.clone(),
+                service_tier: live.service_tier.clone(),
+                context_window: live.context_window.clone(),
+            },
+            revision: seed.revision,
+            restart_required: seed.options_stale,
+        })
+    }
+
     pub fn wake_queue(&self, id: Uuid, turn_id: Uuid) {
         if let Some(seed) = self.seeds.lock().get(&id)
             && seed.completed_turn == Some(turn_id)
@@ -345,6 +470,70 @@ impl Authority {
             // saves only need one wakeup, never retain a second prompt copy.
             let _ = seed.queue_changed.try_send(());
         }
+    }
+
+    pub(super) fn computer_runtime(&self, id: Uuid) -> bool {
+        self.seeds.lock().get(&id).is_some_and(|s| s.computer_use)
+    }
+
+    pub(super) fn managed_runtime(&self, id: Uuid) -> bool {
+        self.seeds
+            .lock()
+            .get(&id)
+            .is_some_and(|s| !s.session.project_id.is_nil())
+    }
+
+    // Called with the target gate held. Retiring the provider is deliberate:
+    // merely cancelling the current helper would allow it to be relaunched.
+    pub(super) fn stop_computer(
+        &self,
+        id: Uuid,
+        rid: Uuid,
+        turn: Option<Uuid>,
+        sink: &EventSink,
+    ) -> anyhow::Result<()> {
+        let driver = self.driver(id, rid).context("runtime changed")?;
+        anyhow::ensure!(self.computer_runtime(id), "Computer Use is not active");
+        if let Some(turn) = turn {
+            let state = self.task_state.lock();
+            anyhow::ensure!(
+                state
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == id)
+                    .and_then(AgentSession::active_turn_id)
+                    == Some(turn),
+                "the requested turn has ended"
+            );
+        }
+        driver.cancel();
+        driver.cancel_computer_use();
+        self.retire_runtime(id, rid);
+        let result = self.interrupt_active(id);
+        sink.computer_exited(id, rid, turn.is_some());
+        result
+    }
+
+    pub(super) fn revoke_computer(&self, sink: &EventSink) -> anyhow::Result<()> {
+        sink.revoke_computer();
+        let targets: Vec<_> = self
+            .seeds
+            .lock()
+            .iter()
+            .filter_map(|(id, seed)| seed.computer_use.then_some(*id))
+            .collect();
+        let mut result = Ok(());
+        for id in targets {
+            let gate = self.gate(id);
+            let _guard = gate.write();
+            let runtime = self.sessions.lock().get(&id).map(|(rid, _)| *rid);
+            if let Some(rid) = runtime
+                && let Err(error) = self.stop_computer(id, rid, None, sink)
+            {
+                result = Err(error);
+            }
+        }
+        result
     }
 
     pub fn forget(&self, id: Uuid) {
@@ -436,6 +625,10 @@ impl Authority {
             return Ok(result);
         }
         let mut state = self.task_state.lock();
+        anyhow::ensure!(
+            state.projects.iter().any(|p| p.id == session.project_id),
+            "Register the project on this daemon first."
+        );
         // A legacy queue repair is itself a committed revision.
         let mut current = state.sessions.iter_mut().find(|s| s.id == id);
         if let Some(session) = current.as_deref_mut() {
@@ -456,6 +649,18 @@ impl Authority {
             .reconcile_incoming_queue(&mut session, current.as_deref())?
         {
             bail!("a queued message was removed or duplicated; hydrate session before retry")
+        }
+        // A revision authorizes a transcript edit, not moving a task.
+        if let Some(stored) = current.as_deref() {
+            anyhow::ensure!(
+                stored.project_id == session.project_id && stored.workspace == session.workspace,
+                "Task workspace changed. Reload this task."
+            );
+        } else {
+            anyhow::ensure!(
+                session.workspace.is_local(),
+                "Start a worktree task on the daemon first."
+            );
         }
         let mut queue_edited = !session.queued_messages.is_empty();
         if let Some(current) = current {
@@ -561,16 +766,25 @@ impl Authority {
             Command::RespondUserInput { request_id, .. } => Some((true, request_id.clone())),
             _ => None,
         };
-        if let Some(challenge) = &challenge
-            && !self
-                .challenges
-                .lock()
+        if let Some(key) = &challenge {
+            let challenges = self.challenges.lock();
+            let pending = challenges
                 .get(&id)
-                .is_some_and(|set| set.contains_key(challenge))
-        {
-            bail!("the provider challenge is no longer pending")
+                .and_then(|set| set.get(key))
+                .filter(|event| event.runtime_id == rid)
+                .context("the provider challenge is no longer pending")?;
+            if let Command::Respond { option_id, .. } = &command {
+                anyhow::ensure!(
+                    pending.event.payload["options"]
+                        .as_array()
+                        .is_some_and(|options| options
+                            .iter()
+                            .any(|option| option["id"] == option_id.as_str())),
+                    "the answer is not an offered permission option"
+                );
+            }
         }
-        let cancelling = matches!(command, Command::Cancel);
+        let cancelling = matches!(command, Command::Cancel | Command::CancelTurn { .. });
         if challenge.is_some() || cancelling {
             op.turn_id = self
                 .task_state
@@ -580,10 +794,31 @@ impl Authority {
                 .find(|s| s.id == id)
                 .and_then(AgentSession::active_turn_id);
         }
+        if let Command::CancelTurn { turn_id } = &command {
+            anyhow::ensure!(op.turn_id == Some(*turn_id), "the requested turn has ended");
+        }
+        if matches!(command, Command::Cancel) {
+            anyhow::ensure!(
+                !self.managed_runtime(id) && !self.computer_runtime(id),
+                "stop requires the observed turn identity"
+            );
+        }
+        if cancelling && self.cancelling.lock().contains(&id) {
+            return Ok(ResponsePayload::Ack);
+        }
+        let stop_computer = cancelling && self.computer_runtime(id);
         self.task_store.begin_external(&op)?;
         let operation = command.operation_name();
         let result = (|| -> anyhow::Result<_> {
-            let response = handle_driver_command(&driver, command)?;
+            let response = if stop_computer {
+                // Preview subscriptions are independent of execution. Even
+                // before the first screenshot, Stop retires the privileged
+                // provider and all its helpers under the same session gate.
+                self.stop_computer(id, rid, op.turn_id, sink)?;
+                ResponsePayload::Ack
+            } else {
+                handle_driver_command(&driver, command)?
+            };
             if challenge.is_some() || cancelling {
                 let mut event =
                     launcher_diagnostics::Event::scoped("provider.control_dispatched", id, rid);
@@ -592,14 +827,20 @@ impl Authority {
                 event.operation = Some(operation);
                 event.emit();
             }
-            if cancelling && op.turn_id.is_some() {
+            if cancelling && !stop_computer && op.turn_id.is_some() {
                 self.cancelling.lock().insert(id);
+                driver.cancel_computer_use();
             }
             if let Some(challenge) = challenge {
-                self.resolve_challenge(id, sink, challenge.1)?;
+                self.resolve_challenge(id, sink, challenge.1, Some(challenge.0))?;
             }
             Ok(response)
         })();
+        if stop_computer && result.is_ok() {
+            // Retirement committed the interruption synchronously. There is
+            // no remaining worker to finish a dispatched control later.
+            op.turn_id = None;
+        }
         self.task_store.finish_external(&op, result.as_ref().ok())?;
         result
     }
@@ -612,15 +853,26 @@ impl Authority {
         id: Uuid,
         sink: &EventSink,
         request_id: String,
+        input: Option<bool>,
     ) -> anyhow::Result<()> {
         let pending = self.pending_challenges(id);
-        let Some(removed) = pending
-            .iter()
-            .find(|e| e.event.payload["requestId"] == request_id)
-        else {
+        let Some(removed) = pending.iter().find(|e| {
+            e.event.payload["requestId"] == request_id
+                && input.is_none_or(|input| input == (e.event.kind == "userInputRequested"))
+        }) else {
             return Ok(());
         };
+        // RequestResolved predates separate permission and user-input ids. A
+        // reply to one must not withdraw the other when the ids coincide.
+        let sibling = pending.iter().find(|e| {
+            input.is_some()
+                && e.event.payload["requestId"] == request_id
+                && e.event.kind != removed.event.kind
+        });
         let mut changes = vec![DriverEvent::RequestResolved { request_id }];
+        if let Some(sibling) = sibling {
+            changes.push(event_from_wire(sibling.event.clone())?);
+        }
         if let Some(next) = pending
             .iter()
             .rev()
@@ -747,10 +999,30 @@ impl Authority {
             seed.revision = seed.revision.saturating_add(1);
             let current = &mut seed.session;
             current.runtime_mode = mode;
-            current.model = options.model;
-            current.reasoning_effort = options.reasoning_effort;
-            current.service_tier = options.service_tier;
-            current.context_window = options.context_window;
+            current.model.clone_from(&options.model);
+            current
+                .reasoning_effort
+                .clone_from(&options.reasoning_effort);
+            current.service_tier.clone_from(&options.service_tier);
+            current.context_window.clone_from(&options.context_window);
+        }
+        let revision = seed.revision;
+        drop(seeds);
+        if applied && changed.iter().any(|(_, changed)| *changed) {
+            // Keep the live value queryable even when the durable update
+            // fails. A lost client reply must not roll the provider back.
+            let mut state = self.task_state.lock();
+            if let Some(session) = state.sessions.iter().find(|s| s.id == id) {
+                let mut updated = session.clone();
+                updated.runtime_mode = mode;
+                updated.model = options.model;
+                updated.reasoning_effort = options.reasoning_effort;
+                updated.service_tier = options.service_tier;
+                updated.context_window = options.context_window;
+                let projects = state.projects.clone();
+                self.task_store
+                    .update_sessions(&mut state, projects, vec![updated], None)?;
+            }
         }
         let fields = changed
             .into_iter()
@@ -770,7 +1042,7 @@ impl Authority {
             .collect();
         Ok(ResponsePayload::OptionsApplied {
             applied,
-            revision: seed.revision,
+            revision,
             fields,
         })
     }
@@ -786,6 +1058,7 @@ impl Authority {
         let driver = self
             .driver(id, rid)
             .context("the session runtime is no longer active")?;
+        self.validate_workspace(id)?;
         if let Some(seed) = self.seeds.lock().get_mut(&id) {
             anyhow::ensure!(
                 !seed.options_stale,
@@ -825,6 +1098,7 @@ impl Authority {
         let driver = self
             .driver(id, rid)
             .context("the session runtime is no longer active")?;
+        self.validate_workspace(id)?;
         let turn_id = turn_id.context("steer requires an active turn")?;
         anyhow::ensure!(
             prompt == submission.content && !prompt.trim().is_empty(),
@@ -869,6 +1143,17 @@ impl Authority {
         if context.is_some() {
             seed.validate_context(context.as_deref())?;
         }
+        if submission.attachments.iter().any(|a| a.tag.is_some()) {
+            drop(seeds);
+            crate::attachments::validate_tagged_prompt(
+                self.task_store.path(),
+                submission.display_content.as_deref().unwrap_or(&prompt),
+                &prompt,
+                &submission.attachments,
+            )?;
+            seeds = self.seeds.lock();
+        }
+        let seed = seeds.get_mut(&id).context("runtime has no start options")?;
         let mut receipt = SteerReceipt {
             turn_id,
             submission,
@@ -1043,6 +1328,15 @@ impl Authority {
                 return Ok(result);
             }
         }
+        if let Some(context) = context {
+            crate::attachments::validate_tagged_prompt(
+                self.task_store.path(),
+                context.display_content.as_deref().unwrap_or(prompt),
+                prompt,
+                &context.attachments,
+            )?;
+        }
+        self.validate_workspace(id)?;
         self.commit_batch(
             id,
             sink,
@@ -1133,6 +1427,24 @@ impl Authority {
             .iter()
             .any(|event| matches!(event, DriverEvent::ProcessExited));
         let cancelled = terminal && self.cancelling.lock().contains(&id);
+        // Record the outcome observed by this daemon, including the case
+        // where a provider reports success after acknowledging cancellation.
+        let blocked = terminal
+            && (self.challenges.lock().contains_key(&id)
+                || events.iter().any(|e| {
+                    matches!(
+                        e,
+                        DriverEvent::Permission { .. } | DriverEvent::UserInputRequested { .. }
+                    )
+                }));
+        if cancelled {
+            for event in &mut wire {
+                if event.kind == "turnFinished" {
+                    event.payload["success"] = Value::Bool(false);
+                    event.payload["interrupted"] = Value::Bool(true);
+                }
+            }
+        }
         let mut completed_turn = None;
         let mut batch_turn = None;
         #[derive(Serialize)]
@@ -1178,6 +1490,7 @@ impl Authority {
                 }
                 for event in events {
                     if !cancelled
+                        && !blocked
                         && matches!(event, DriverEvent::TurnFinished { success: true, .. })
                     {
                         completed_turn = session.active_turn_id();
@@ -1230,15 +1543,20 @@ impl Authority {
                     return self.publish(id, sink, cursor, events, wire, None);
                 }
                 let mut session = seed.session.clone();
-                session.project_id =
-                    if let Some(project) = projects.iter().find(|p| p.path == seed.cwd) {
-                        project.id
-                    } else {
-                        let project = Project::from_path(seed.cwd.clone());
-                        let key = project.id;
-                        projects.push(project);
-                        key
-                    };
+                session.project_id = if !session.project_id.is_nil() {
+                    anyhow::ensure!(
+                        projects.iter().any(|p| p.id == session.project_id),
+                        "project no longer available"
+                    );
+                    session.project_id
+                } else if let Some(project) = projects.iter().find(|p| p.path == seed.cwd) {
+                    project.id
+                } else {
+                    let project = Project::from_path(seed.cwd.clone());
+                    let key = project.id;
+                    projects.push(project);
+                    key
+                };
                 drop(seeds);
                 apply(&mut session)?;
                 self.task_store.update_with_change(
@@ -1344,6 +1662,9 @@ impl Authority {
         for frame in wire {
             sink.send(frame)?;
         }
+        if let Some(turn) = completed_turn {
+            self.set_unread(id, Some(turn), sink);
+        }
         Ok(())
     }
 
@@ -1404,10 +1725,13 @@ impl Authority {
         sink: &EventSink,
         provider_checked: bool,
     ) -> anyhow::Result<bool> {
-        // An online v9 client drains its own queue. After it disconnects,
-        // process pending provider frames before taking over the next prompt.
+        // Always process the provider backlog before dispatch. Only a legacy
+        // submitter can own the queue while its socket remains connected.
+        if self.cancelling.lock().contains(&id) || self.challenges.lock().contains_key(&id) {
+            return Ok(false);
+        }
         let ready = provider_checked && sink.can_resume_queue();
-        let (message_id, content) = {
+        let (message, cwd) = {
             let state = self.task_state.lock();
             let Some(session) = state.sessions.iter().find(|s| s.id == id) else {
                 return Ok(false);
@@ -1417,7 +1741,8 @@ impl Authority {
             else {
                 return Ok(false);
             };
-            if last.status != crate::model::TurnStatus::Completed
+            if session.status != SessionStatus::Idle
+                || last.status != crate::model::TurnStatus::Completed
                 || self
                     .seeds
                     .lock()
@@ -1439,6 +1764,10 @@ impl Authority {
             anyhow::ensure!(
                 !seed.options_stale
                     && live.provider == session.provider
+                    && (live.project_id.is_nil()
+                        || (live.project_id == session.project_id
+                            && live.workspace == session.workspace
+                            && live.agent_preset == session.agent_preset))
                     && live.runtime_mode == session.runtime_mode
                     && (session.model.is_none() || live.model == session.model)
                     && (session.reasoning_effort.is_none()
@@ -1449,15 +1778,38 @@ impl Authority {
                         || live.context_window == session.context_window),
                 "queued task requires updated provider settings"
             );
-            (message.id, message.content.clone())
+            let target = session.workspace.path().or_else(|| {
+                state
+                    .projects
+                    .iter()
+                    .find(|p| p.id == session.project_id)
+                    .map(|p| p.path.as_path())
+            });
+            anyhow::ensure!(
+                target == Some(seed.cwd.as_path()),
+                "queued task workspace changed"
+            );
+            (message.clone(), seed.cwd.clone())
         };
+        // No filesystem calls under the shared task-state lock.
+        anyhow::ensure!(cwd.is_dir(), "queued task workspace is unavailable");
+        crate::attachments::validate_tagged_prompt(
+            self.task_store.path(),
+            message
+                .display_content
+                .as_deref()
+                .unwrap_or(&message.content),
+            &message.content,
+            &message.attachments,
+        )?;
+        let message_id = message.id;
         self.submit(
             id,
             rid,
             message_id,
             &Command::Prompt {
                 context: None,
-                prompt: content,
+                prompt: message.content,
                 turn_id: Some(Uuid::new_v4()),
                 message_id: Some(message_id),
             },
@@ -1517,6 +1869,8 @@ impl Authority {
         let mut waiting_for_owner = false;
         let mut before_wake = None;
         let maintenance = crossbeam_channel::tick(MAINTENANCE_INTERVAL);
+        let mut polling = false;
+        let mut refresh = crossbeam_channel::never::<Instant>();
         loop {
             // Check on every iteration. A busy stream of background frames
             // may never time out, and an exit may be queued behind them.
@@ -1541,6 +1895,14 @@ impl Authority {
                     recv(queue_changed) -> wake => {
                         if wake.is_err() { return; }
                         before_wake = Some(receiver.len());
+                        continue;
+                    }
+                    recv(refresh) -> _ => {
+                        let Some(tasks) = weak.upgrade() else { return };
+                        let gate = tasks.gate(id);
+                        let _guard = gate.read();
+                        let Some(driver) = tasks.driver(id, rid) else { return };
+                        driver.refresh_background_work();
                         continue;
                     }
                     recv(maintenance) -> _ => {
@@ -1623,7 +1985,29 @@ impl Authority {
                 submission = seed.submitted;
             }
             let mut children = Vec::new();
+            let computer_use = tasks.computer_runtime(id);
             for event in &mut batch {
+                // Some providers attach the same capture to the JS result.
+                // Keep these bytes out of the transcript and replay journal.
+                if computer_use && let DriverEvent::RichActivity(item) = event {
+                    item.image_urls.clear();
+                    if item
+                        .output
+                        .as_deref()
+                        .is_some_and(|text| text.contains("data:image/"))
+                    {
+                        item.output = None;
+                    }
+                }
+                if computer_use
+                    && matches!(
+                        event,
+                        DriverEvent::TurnFinished { .. } | DriverEvent::ProcessExited
+                    )
+                    && let Some(driver) = tasks.driver(id, rid)
+                {
+                    driver.cancel_computer_use();
+                }
                 let cancelled = matches!(
                     event,
                     DriverEvent::TurnFinished { .. } | DriverEvent::ProcessExited
@@ -1662,6 +2046,38 @@ impl Authority {
                         tasks.background.lock().remove(&id);
                     }
                     _ => {}
+                }
+            }
+            if provider == ProviderKind::Codex {
+                // Poll only while process snapshots can change. One timer
+                // per active runtime, regardless of the number of clients.
+                if batch
+                    .iter()
+                    .any(|e| matches!(e, DriverEvent::BackgroundWork(_)))
+                {
+                    let live = tasks.background.lock().get(&id).is_some_and(|state| {
+                        state
+                            .live
+                            .iter()
+                            .any(|key| key.kind != crate::model::BackgroundWorkKind::Subagent)
+                    });
+                    if polling != live {
+                        polling = live;
+                        refresh = if live {
+                            crossbeam_channel::tick(Duration::from_secs(5))
+                        } else {
+                            crossbeam_channel::never()
+                        };
+                    }
+                }
+                if batch.iter().any(|e| {
+                    matches!(
+                        e,
+                        DriverEvent::Connected { .. } | DriverEvent::TurnFinished { .. }
+                    )
+                }) && let Some(driver) = tasks.driver(id, rid)
+                {
+                    driver.refresh_background_work();
                 }
             }
             let mut durable = Vec::new();
@@ -1711,7 +2127,7 @@ impl Authority {
                                 durable.clear();
                             }
                             stage = "resolve_challenge";
-                            tasks.resolve_challenge(id, &sink, request_id.clone())?;
+                            tasks.resolve_challenge(id, &sink, request_id.clone(), None)?;
                         } else {
                             if let DriverEvent::RichActivity(item) = &mut event
                                 && let Some(output) = ToolOutput::project(item)
@@ -1951,6 +2367,137 @@ mod tests {
     }
 
     #[test]
+    fn retired_runtime_ids_survive_restart_without_blocking_maintenance() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("launcher-generation-{}", Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let open = || {
+            LauncherBackend::new(
+                DaemonSettingsStore::open(root.join("settings.json"))?,
+                StateStore::daemon(root.join("app.db")),
+            )
+        };
+        let id = Uuid::new_v4();
+        let rid = Uuid::new_v4();
+        let first = open()?;
+        first.tasks.task_store.reserve_runtime(id, rid)?;
+        drop(first);
+        let next = open()?;
+        assert!(next.tasks.task_store.reserve_runtime(id, rid).is_err());
+        next.tasks.task_store.reserve_runtime(id, Uuid::new_v4())?;
+        assert_eq!(next.tasks.task_store.operation_blockers()?, (0, 0));
+        drop(next);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn managed_stops_target_one_turn_and_retire_computer_without_a_preview() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("launcher-cua-stop-{}", Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let backend = LauncherBackend::new(
+            DaemonSettingsStore::open(root.join("settings.json"))?,
+            StateStore::daemon(root.join("app.db")),
+        )?;
+        let tasks = &backend.tasks;
+        let provider = Arc::new(Provider::default());
+        let rid = Uuid::new_v4();
+        let project = Project::from_path(root.clone());
+        let mut session = AgentSession::new(project.id, ProviderKind::Codex);
+        let id = session.id;
+        session.begin_turn("task");
+        let turn_id = session.active_turn_id().unwrap();
+        session.status = SessionStatus::Working;
+        let mut options = DriverStartOptions {
+            binary: PathBuf::new(),
+            cwd: root.clone(),
+            mode: Default::default(),
+            model: None,
+            reasoning_effort: None,
+            service_tier: None,
+            context_window: None,
+            agent_preset: None,
+            computer_use_enabled: true,
+            provider_cursor: None,
+        };
+        let _wake = tasks.seed(id, ProviderKind::Codex, &options);
+        tasks.set_workspace(
+            id,
+            project.id,
+            session.workspace.clone(),
+            runtime_start::WorkspaceIdentity::read(&root)?,
+        );
+        tasks.check_attachment(id, project.id, ProviderKind::Codex, &options)?;
+        options.computer_use_enabled = false;
+        assert!(
+            tasks
+                .check_attachment(id, project.id, ProviderKind::Codex, &options)
+                .is_err()
+        );
+        tasks.task_store.update_sessions(
+            &mut tasks.task_state.lock(),
+            vec![project],
+            vec![session],
+            None,
+        )?;
+        tasks
+            .sessions
+            .lock()
+            .insert(id, (rid, DriverHandle::from_control(provider.clone())));
+        let sink = crate::server::fixture_sink(id, rid);
+        assert!(tasks.check_restart(id, false).is_err());
+        assert!(
+            tasks
+                .control(id, rid, Uuid::new_v4(), Command::Cancel, &sink)
+                .is_err()
+        );
+        assert!(
+            tasks
+                .control(
+                    id,
+                    rid,
+                    Uuid::new_v4(),
+                    Command::CancelTurn {
+                        turn_id: Uuid::new_v4(),
+                    },
+                    &sink
+                )
+                .is_err()
+        );
+        for command in [Command::Fork { turns_to_remove: 1 }, Command::CloseSession] {
+            let request = Request {
+                request_id: Uuid::new_v4(),
+                session_id: id,
+                runtime_id: rid,
+                command,
+            };
+            assert!(
+                backend
+                    .execute_request(request, crate::server::fixture_sink(id, rid))
+                    .is_err()
+            );
+        }
+        assert_eq!(provider.cancellations.load(Ordering::SeqCst), 0);
+        tasks.control(
+            id,
+            rid,
+            Uuid::new_v4(),
+            Command::CancelTurn { turn_id },
+            &sink,
+        )?;
+        assert_eq!(provider.cancellations.load(Ordering::SeqCst), 1);
+        assert!(tasks.driver(id, rid).is_none());
+        assert!(
+            tasks.task_state.lock().sessions[0]
+                .active_turn_id()
+                .is_none()
+        );
+        assert!(tasks.task_store.recover_operations()?.is_empty());
+        drop(backend);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn challenge_and_cancellation_are_idempotent_and_lost_runtime_requires_review()
     -> anyhow::Result<()> {
         let root = std::env::temp_dir().join(format!("launcher-approval-{}", Uuid::new_v4()));
@@ -1984,7 +2531,10 @@ mod tests {
                 runtime_id: rid,
                 epoch: Uuid::new_v4(),
                 sequence: 3,
-                event: WireDriverEvent::new("permission", json!({"requestId":"p"})),
+                event: WireDriverEvent::new(
+                    "permission",
+                    json!({"requestId":"p","options":[{"id":"once"}]}),
+                ),
             },
         );
         assert_eq!(tasks.pending_challenges(id)[0].sequence, 3);

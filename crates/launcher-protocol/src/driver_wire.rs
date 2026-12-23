@@ -23,6 +23,7 @@ pub fn encode_enum<T: Serialize>(value: T) -> anyhow::Result<String> {
 pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
     let (kind, payload) = match event {
         DriverEvent::RuntimeEventCursorAdvanced(_)
+        | DriverEvent::TurnInterrupted
         | DriverEvent::RestoreSubagents(_)
         | DriverEvent::ProviderInstanceBound(_) => {
             bail!("client-only runtime events cannot be sent by the daemon")
@@ -239,6 +240,7 @@ pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
         }
         "planUsageUpdated" => DriverEvent::PlanUsageUpdated(serde_json::from_value(payload)?),
         "goalUpdated" => DriverEvent::GoalUpdated(serde_json::from_value(payload)?),
+        "turnFinished" if payload["interrupted"] == true => DriverEvent::TurnInterrupted,
         "turnFinished" => {
             let finished: TurnFinishedWire = serde_json::from_value(payload)?;
             DriverEvent::TurnFinished {

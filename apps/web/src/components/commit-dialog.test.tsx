@@ -30,7 +30,7 @@ vi.mock('./primitives/checkbox', () => ({
 }))
 vi.mock('@ui-sdk/react/toast', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 
-const client = vi.hoisted(() => ({ request: vi.fn(), phase: 'connected', connectionCount: 1 }))
+const client = vi.hoisted(() => ({ request: vi.fn(), phase: 'connected', connectionCount: 1, daemonInfo: { capabilities: ['guardedCommit'] } }))
 vi.mock('@/lib/daemon-context', () => ({
   useDaemon: () => ({ client, phase: client.phase, connectionCount: client.connectionCount, config: { address: 'host' } }),
 }))
@@ -222,7 +222,7 @@ test('a daemon revision conflict blocks retry on a newly staged index', async ()
   expect(client.request.mock.calls[2]![0].operation.expected_revision).toBe('first')
 })
 
-test('an older daemon gets a second preview after generation before a staged-only write', async () => {
+test('an older daemon without revisions cannot start a write or generator', async () => {
   const legacy = { ...staged, revision: undefined }
   client.request
     .mockResolvedValueOnce(inspected(legacy))
@@ -234,7 +234,7 @@ test('an older daemon gets a second preview after generation before a staged-onl
   expect(host.querySelector('[role="alert"]')?.textContent).toContain('Reopen')
   expect(button('Commit')?.disabled).toBe(true)
   expect(client.request.mock.calls.map(([request]) => request.operation.type)).toEqual([
-    'inspectCommit', 'generateCommitMessage', 'inspectCommit',
+    'inspectCommit',
   ])
 })
 

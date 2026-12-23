@@ -1,3 +1,4 @@
+import { withoutPendingPaths, type PathDocument } from './path-tags'
 import { LauncherRpcError, type LauncherClient } from './client'
 import type { ComposerDraft, ComposerDrafts, ComposerDraftTarget } from './generated'
 
@@ -28,7 +29,7 @@ export class ComposerDraftWriter {
   }
 
   async save(client: LauncherClient, input: ComposerDraft | null) {
-    const next = normalizeDraft(input)
+    const next = withoutPendingPaths(normalizeDraft(input))
     if (!this.uncertain && draftsEqual(this.baseline, next)) {
       this.failed = false
       return 'unchanged'
@@ -95,7 +96,7 @@ export class ComposerDraftWriter {
   }
 }
 
-function normalizeDraft(draft?: ComposerDraft | null): ComposerDraft {
+function normalizeDraft(draft?: ComposerDraft | null): PathDocument {
   return {
     text: draft?.text ?? '',
     attachments: draft?.attachments ?? [],

@@ -1,6 +1,6 @@
 //! Standalone Terminal page reachable from the home left sidebar.
 //!
-//! Hosts one or more daemon-backed Ghostty (or local fallback) terminal tabs,
+//! Hosts one or more daemon-backed terminal tabs,
 //! with a scrollable tab strip in the top titlebar supporting drag-to-reorder,
 //! colored collapsible tab groups, inline group renaming, middle-click close,
 //! split panes (`Cmd+D` / `Cmd+Shift+D`, spatial navigation, zoom, drag resize),
@@ -11,7 +11,6 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use gpui::{ClickEvent, KeyBinding, actions, hsla};
-#[cfg(launcher_ghostty)]
 use launcher_client::{Command, ResponsePayload, TerminalInfo};
 
 use super::*;
@@ -233,14 +232,16 @@ impl SplitNode {
                             removed,
                             next_focus,
                         },
-                        RemovePaneResult::NotFound(first) => RemovePaneResult::NotFound(Self::Split {
-                            id,
-                            axis,
-                            ratio,
-                            bounds,
-                            first: Box::new(first),
-                            second,
-                        }),
+                        RemovePaneResult::NotFound(first) => {
+                            RemovePaneResult::NotFound(Self::Split {
+                                id,
+                                axis,
+                                ratio,
+                                bounds,
+                                first: Box::new(first),
+                                second,
+                            })
+                        }
                     }
                 } else if second.contains_pane(target_id) {
                     match second.remove_pane(target_id) {
@@ -458,7 +459,9 @@ fn navigate_rects(
         let score_b = perp_dist;
         let better = match best {
             None => true,
-            Some((_, ba, bb)) => score_a < ba - eps || ((score_a - ba).abs() <= eps && score_b < bb),
+            Some((_, ba, bb)) => {
+                score_a < ba - eps || ((score_a - ba).abs() <= eps && score_b < bb)
+            }
         };
         if better {
             best = Some((id, score_a, score_b));
@@ -564,6 +567,7 @@ impl TerminalPageTab {
         self.root.pane_count()
     }
 
+    #[cfg(launcher_ghostty)]
     pub(super) fn visible_pane_ids(&self, out: &mut HashSet<Uuid>) {
         if let Some(zoomed) = self.zoomed_pane
             && self.root.contains_pane(zoomed)
@@ -666,7 +670,13 @@ impl Render for DraggedGroupPreview {
             .flex()
             .items_center()
             .gap(px(5.0))
-            .child(div().size(px(7.0)).flex_none().rounded_full().bg(self.color))
+            .child(
+                div()
+                    .size(px(7.0))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(self.color),
+            )
             .child(
                 div()
                     .min_w_0()
@@ -696,7 +706,6 @@ pub(super) struct TerminalPageState {
     pub(super) pending_focus: Option<Uuid>,
     pub(super) renaming_group: Option<Uuid>,
     pub(super) group_rename_input: Entity<TextInput>,
-    #[cfg(launcher_ghostty)]
     pub(super) directory_terminals: QueryCache<PathBuf, Result<Vec<TerminalInfo>, String>>,
 }
 
@@ -712,7 +721,6 @@ impl TerminalPageState {
             pending_focus: None,
             renaming_group: None,
             group_rename_input,
-            #[cfg(launcher_ghostty)]
             directory_terminals: QueryCache::new(4),
         }
     }
@@ -747,7 +755,6 @@ impl TerminalPageState {
             .find_map(|tab| tab.root.pane(id).map(|pane| &pane.view))
     }
 
-    #[cfg(launcher_ghostty)]
     pub(super) fn locate_daemon_terminal(
         &self,
         daemon_id: Uuid,
@@ -786,11 +793,8 @@ impl TerminalPageState {
     }
 
     fn prune_empty_groups(&mut self) {
-        self.groups.retain(|group| {
-            self.tabs
-                .iter()
-                .any(|tab| tab.group_id == Some(group.id))
-        });
+        self.groups
+            .retain(|group| self.tabs.iter().any(|tab| tab.group_id == Some(group.id)));
         if let Some(renaming) = self.renaming_group
             && self.group(renaming).is_none()
         {
@@ -811,7 +815,9 @@ fn group_span_in_slice<T>(
     group_of: impl Fn(&T) -> Option<Uuid>,
     group_id: Uuid,
 ) -> Option<Range<usize>> {
-    let start = items.iter().position(|item| group_of(item) == Some(group_id))?;
+    let start = items
+        .iter()
+        .position(|item| group_of(item) == Some(group_id))?;
     let end = items
         .iter()
         .rposition(|item| group_of(item) == Some(group_id))?
@@ -1055,7 +1061,6 @@ impl Launcher {
             .or_else(|| self.terminal_page.view_by_id(id))
     }
 
-    #[cfg(launcher_ghostty)]
     pub(super) fn has_open_daemon_terminal(&self, daemon_id: Uuid, cx: &App) -> bool {
         self.right_panel_terminals
             .values()
@@ -1073,19 +1078,9 @@ impl Launcher {
     }
 
     fn terminal_page_default_cwd(&self) -> PathBuf {
-        if !self.daemon.is_remote() {
-            if let Some(home) = &self.home_directory {
-                return home.clone();
-            }
-            if let Some(workspace) = self.selected_workspace_path() {
-                return workspace.to_path_buf();
-            }
-            if let Ok(current) = std::env::current_dir() {
-                return current;
-            }
-            return PathBuf::from("/");
+        if let Some(home) = &self.home_directory {
+            return home.clone();
         }
-
         if let Some(workspace) = self.selected_workspace_path() {
             return workspace.to_path_buf();
         }
@@ -1117,7 +1112,6 @@ impl Launcher {
         }
     }
 
-    #[cfg(launcher_ghostty)]
     pub(super) fn build_daemon_terminal(
         &mut self,
         cwd: PathBuf,
@@ -1137,36 +1131,37 @@ impl Launcher {
                 cx,
             )
         });
-        // Ghostty notifies on metadata/status changes, never on PTY output.
+        // Ghostty notifies only on metadata changes. The GPUI renderer sends
+        // a separate metadata event so grid updates stay in its own view.
+        #[cfg(launcher_ghostty)]
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&view, |this, view, event: &TerminalViewEvent, cx| {
+            #[cfg(not(launcher_ghostty))]
+            if matches!(event, TerminalViewEvent::Metadata) {
+                cx.notify();
+            }
+            if let TerminalViewEvent::OpenLink(target) = event {
+                let base = view.read(cx).working_directory().to_owned();
+                if !this.open_transcript_link_from(target, Some(base), cx) {
+                    cx.open_url(target);
+                }
+            }
+        })
+        .detach();
         view
     }
 
     fn build_terminal_pane(
         &mut self,
         cwd: PathBuf,
-        #[cfg(launcher_ghostty)] existing: Option<(Uuid, Uuid)>,
+        existing: Option<(Uuid, Uuid)>,
         cx: &mut Context<Self>,
     ) -> Option<TerminalPane> {
-        #[cfg(not(launcher_ghostty))]
-        if self.daemon.is_remote() {
-            self.show_toast(tr!("right_panel.terminal_unavailable"));
-            return None;
-        }
-
-        #[cfg(launcher_ghostty)]
         let (id, existing_runtime) = match existing {
             Some((terminal_id, runtime_id)) => (terminal_id, Some(runtime_id)),
             None => (Uuid::new_v4(), None),
         };
-        #[cfg(not(launcher_ghostty))]
-        let id = Uuid::new_v4();
-
-        #[cfg(launcher_ghostty)]
         let view = self.build_daemon_terminal(cwd.clone(), id, existing_runtime, None, cx);
-        #[cfg(not(launcher_ghostty))]
-        let view = cx.new(|cx| TerminalView::new(cwd.clone(), cx));
-
         cx.subscribe(
             &view,
             move |this: &mut Self, _, event: &TerminalViewEvent, cx| {
@@ -1196,9 +1191,9 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.terminal_page.directory_terminals.invalidate(&pane.cwd);
         #[cfg(launcher_ghostty)]
         {
-            self.terminal_page.directory_terminals.invalidate(&pane.cwd);
             if self.visible_terminals.remove(&pane.id) {
                 pane.view
                     .update(cx, |view, cx| view.set_visible(false, window, cx));
@@ -1220,12 +1215,7 @@ impl Launcher {
         insert_at: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(launcher_ghostty)]
         let Some(pane) = self.build_terminal_pane(cwd, None, cx) else {
-            return;
-        };
-        #[cfg(not(launcher_ghostty))]
-        let Some(pane) = self.build_terminal_pane(cwd, cx) else {
             return;
         };
         let pane_id = pane.id;
@@ -1235,7 +1225,11 @@ impl Launcher {
                 group.collapsed = false;
             }
             insert_at
-                .or_else(|| self.terminal_page.group_range(group_id).map(|span| span.end))
+                .or_else(|| {
+                    self.terminal_page
+                        .group_range(group_id)
+                        .map(|span| span.end)
+                })
                 .unwrap_or(self.terminal_page.tabs.len())
                 .min(self.terminal_page.tabs.len())
         } else {
@@ -1253,7 +1247,6 @@ impl Launcher {
         cx.notify();
     }
 
-    #[cfg(launcher_ghostty)]
     fn attach_terminal_page_session(&mut self, info: &TerminalInfo, cx: &mut Context<Self>) {
         if let Some((index, pane_id)) = self
             .terminal_page
@@ -1294,7 +1287,6 @@ impl Launcher {
         cx.notify();
     }
 
-    #[cfg(launcher_ghostty)]
     fn refresh_terminal_page_directory(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
         if self.terminal_page.directory_terminals.is_loading(&cwd) {
             return;
@@ -1325,7 +1317,11 @@ impl Launcher {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if this.terminal_page.directory_terminals.fulfill(token, result) {
+                if this
+                    .terminal_page
+                    .directory_terminals
+                    .fulfill(token, result)
+                {
                     cx.notify();
                 }
             });
@@ -1525,12 +1521,7 @@ impl Launcher {
             return;
         };
 
-        #[cfg(launcher_ghostty)]
         let Some(new_pane) = self.build_terminal_pane(cwd, None, cx) else {
-            return;
-        };
-        #[cfg(not(launcher_ghostty))]
-        let Some(new_pane) = self.build_terminal_pane(cwd, cx) else {
             return;
         };
         let new_pane_id = new_pane.id;
@@ -1622,7 +1613,10 @@ impl Launcher {
         if tab.zoomed_pane.is_some() {
             return;
         }
-        if tab.root.resize_enclosing_split(tab.active_pane, axis, delta) {
+        if tab
+            .root
+            .resize_enclosing_split(tab.active_pane, axis, delta)
+        {
             cx.notify();
         }
     }
@@ -1658,12 +1652,7 @@ impl Launcher {
         }
     }
 
-    fn create_group_for_tab(
-        &mut self,
-        tab_id: Uuid,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn create_group_for_tab(&mut self, tab_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let active_id = self.terminal_page.active_tab_id();
         let _ = detach_item_from_group(
             &mut self.terminal_page.tabs,
@@ -1689,11 +1678,7 @@ impl Launcher {
         self.begin_terminal_group_rename(group_id, window, cx);
     }
 
-    fn create_new_terminal_group_with_tab(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn create_new_terminal_group_with_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self.terminal_page_new_tab_cwd();
         let group = self.allocate_terminal_group();
         let group_id = group.id;
@@ -1930,10 +1915,12 @@ impl Launcher {
             return;
         };
         self.terminal_page.renaming_group = Some(group_id);
-        self.terminal_page.group_rename_input.update(cx, |input, cx| {
-            input.set_content(name, cx);
-            input.select_all_text(cx);
-        });
+        self.terminal_page
+            .group_rename_input
+            .update(cx, |input, cx| {
+                input.set_content(name, cx);
+                input.select_all_text(cx);
+            });
         let focus = self.terminal_page.group_rename_input.read(cx).focus();
         window.on_next_frame(move |window, cx| window.focus(&focus, cx));
         cx.notify();
@@ -2250,8 +2237,7 @@ impl Launcher {
         if self.active_page != Some(AppPage::Terminal) {
             return;
         }
-        if let Some(index) =
-            resolve_tab_select_index(one_based_slot, self.terminal_page.tabs.len())
+        if let Some(index) = resolve_tab_select_index(one_based_slot, self.terminal_page.tabs.len())
         {
             self.select_terminal_page_tab(index, window, cx);
         }
@@ -2323,9 +2309,7 @@ impl Launcher {
             .active_tab_ref()
             .map(|tab| tab.active_pane_ref().cwd.clone());
         let has_active_tab = self.terminal_page.active_tab_ref().is_some();
-        let home_dir = (!self.daemon.is_remote())
-            .then(|| self.home_directory.clone())
-            .flatten();
+        let home_dir = self.home_directory.clone();
         let projects = self
             .state
             .projects
@@ -2468,9 +2452,11 @@ impl Launcher {
             return div()
                 .id(("terminal-group-rename", group_id.as_u128() as u64))
                 .key_context(GROUP_RENAME_PARENT_CONTEXT)
-                .on_action(cx.listener(|this, _: &CancelTerminalGroupRename, window, cx| {
-                    this.cancel_terminal_group_rename(window, cx);
-                }))
+                .on_action(
+                    cx.listener(|this, _: &CancelTerminalGroupRename, window, cx| {
+                        this.cancel_terminal_group_rename(window, cx);
+                    }),
+                )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                     if this.terminal_page.renaming_group == Some(group_id) {
@@ -2556,12 +2542,16 @@ impl Launcher {
                     style.border_r_2().border_color(accent)
                 }
             })
-            .on_drop(cx.listener(move |this, dragged: &DraggedTerminalTab, _, cx| {
-                this.assign_tab_to_group(dragged.tab_id, group_id, cx);
-            }))
-            .on_drop(cx.listener(move |this, dragged: &DraggedTerminalGroup, _, cx| {
-                this.drop_group_onto_group(dragged.group_id, group_id, cx);
-            }))
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedTerminalTab, _, cx| {
+                    this.assign_tab_to_group(dragged.tab_id, group_id, cx);
+                }),
+            )
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedTerminalGroup, _, cx| {
+                    this.drop_group_onto_group(dragged.group_id, group_id, cx);
+                }),
+            )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 if event.click_count() == 2 {
@@ -2771,13 +2761,10 @@ impl Launcher {
             let is_zoomed = tab.zoomed_pane.is_some();
             let group_color = group.map(|group| group.color.hsla(theme.is_dark));
             let view = active_pane.view.read(cx);
-            let label = SharedString::from(
-                view.custom_title()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        fallback_tab_label(&tab_cwd, self.home_directory.as_deref())
-                    }),
-            );
+            let label =
+                SharedString::from(view.custom_title().map(str::to_owned).unwrap_or_else(|| {
+                    fallback_tab_label(&tab_cwd, self.home_directory.as_deref())
+                }));
             let path_display =
                 super::settings::abbreviate_home_path(&tab_cwd, self.home_directory.as_deref());
             let tooltip_text = if view.custom_title().is_some() {
@@ -2864,12 +2851,16 @@ impl Launcher {
                         style.border_r_2().border_color(accent)
                     }
                 })
-                .on_drop(cx.listener(move |this, dragged: &DraggedTerminalTab, _, cx| {
-                    this.drop_tab_onto_tab(dragged.tab_id, tab_id, cx);
-                }))
-                .on_drop(cx.listener(move |this, dragged: &DraggedTerminalGroup, _, cx| {
-                    this.drop_group_onto_tab(dragged.group_id, tab_id, cx);
-                }))
+                .on_drop(
+                    cx.listener(move |this, dragged: &DraggedTerminalTab, _, cx| {
+                        this.drop_tab_onto_tab(dragged.tab_id, tab_id, cx);
+                    }),
+                )
+                .on_drop(
+                    cx.listener(move |this, dragged: &DraggedTerminalGroup, _, cx| {
+                        this.drop_group_onto_tab(dragged.group_id, tab_id, cx);
+                    }),
+                )
                 .when(active, |element| {
                     element.bg(theme.surface).border_color(theme.border)
                 })
@@ -3168,9 +3159,7 @@ impl Launcher {
                 .border_l_2()
                 .border_color(gpui::transparent_black())
                 .drag_over::<DraggedTerminalTab>(move |style, _, _, _| style.border_color(accent))
-                .drag_over::<DraggedTerminalGroup>(move |style, _, _, _| {
-                    style.border_color(accent)
-                })
+                .drag_over::<DraggedTerminalGroup>(move |style, _, _, _| style.border_color(accent))
                 .on_drop(cx.listener(|this, dragged: &DraggedTerminalTab, _, cx| {
                     this.drop_tab_to_end(dragged.tab_id, cx);
                 }))
@@ -3416,7 +3405,6 @@ impl Launcher {
         }
     }
 
-    #[cfg(launcher_ghostty)]
     pub(super) fn render_daemon_terminals(
         &self,
         cwd: PathBuf,
@@ -3555,7 +3543,11 @@ impl Launcher {
                 .mt(px(4.0))
                 .track_focus(&self.transcript_control_focus("terminal-page-empty-new", cx))
                 .tab_stop(true)
-                .child(icon("icons/plus.svg", tokens::size::ICON_SM, theme.on_inverse))
+                .child(icon(
+                    "icons/plus.svg",
+                    tokens::size::ICON_SM,
+                    theme.on_inverse,
+                ))
                 .child(format!(
                     "{} ({})",
                     tr!("terminal.new_tab"),
@@ -3568,7 +3560,6 @@ impl Launcher {
                 }),
             );
 
-        #[cfg(launcher_ghostty)]
         let content = content.child(self.render_daemon_terminals(
             self.terminal_page_default_cwd(),
             false,
@@ -3741,14 +3732,7 @@ mod tests {
             stub(d, None),
         ];
 
-        reorder_item_to_target(
-            &mut tabs,
-            |t| t.id,
-            |t| t.group,
-            |t, g| t.group = g,
-            d,
-            b,
-        );
+        reorder_item_to_target(&mut tabs, |t| t.id, |t| t.group, |t, g| t.group = g, d, b);
         assert_eq!(
             tabs,
             vec![
@@ -3759,14 +3743,7 @@ mod tests {
             ]
         );
 
-        reorder_item_to_target(
-            &mut tabs,
-            |t| t.id,
-            |t| t.group,
-            |t, g| t.group = g,
-            d,
-            a,
-        );
+        reorder_item_to_target(&mut tabs, |t| t.id, |t| t.group, |t, g| t.group = g, d, a);
         assert_eq!(
             tabs,
             vec![
@@ -3777,14 +3754,7 @@ mod tests {
             ]
         );
 
-        reorder_item_to_target(
-            &mut tabs,
-            |t| t.id,
-            |t| t.group,
-            |t, g| t.group = g,
-            b,
-            c,
-        );
+        reorder_item_to_target(&mut tabs, |t| t.id, |t| t.group, |t, g| t.group = g, b, c);
         assert_eq!(
             tabs,
             vec![

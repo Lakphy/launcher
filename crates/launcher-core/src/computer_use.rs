@@ -236,6 +236,27 @@ pub fn helper_display_name() -> String {
         .unwrap_or_else(|| "Launcher Computer Use".into())
 }
 
+/// A capability probe must not install a helper or trigger OS dialogs.
+pub fn host_available() -> bool {
+    if !is_available() || js_repl_server_path().is_err() || skill_root_path().is_err() {
+        return false;
+    }
+    if cfg!(target_os = "linux")
+        && !["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+    {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        return helper_app_path().is_ok_and(|app| {
+            app.file_stem()
+                .is_some_and(|name| app.join("Contents/MacOS").join(name).is_file())
+        });
+    }
+    mcp_server_command().is_ok()
+}
+
 pub fn mcp_server_command() -> anyhow::Result<PathBuf> {
     if !cfg!(target_os = "macos") {
         return packaged_file(

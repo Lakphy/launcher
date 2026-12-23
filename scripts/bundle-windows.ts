@@ -135,7 +135,7 @@ try {
   // itself, so the layout is what makes an extracted zip runnable in place.
   const packageDirectory = join(staging, packageDirectoryName);
   await mkdir(packageDirectory, { recursive: true });
-  await $`bun scripts/bundle-web.ts ${join(packageDirectory, "resources/web-ui")}`;
+  await $`bun scripts/bundle-web.ts ${join(packageDirectory, "resources/web-ui")} release`;
   await bundleComputerUse(
     packageDirectory,
     join(packageDirectory, "resources"),

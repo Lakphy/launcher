@@ -27,6 +27,7 @@ import {
   type ReactNode,
   type PointerEvent as ReactPointerEvent,
 } from 'react'
+import { fileOffset, type FileLocation } from '@launcher/client'
 import { useI18n } from '../lib/i18n'
 import { compactReviewPatch, createReviewDiffLoader } from '../lib/review-diff'
 import { colors, fonts } from '@/styles/tokens.stylex'
@@ -145,12 +146,14 @@ const createEditor: EditorFactory<undefined, undefined> = (type, options, key) =
 
 export function CodeFileSurface({
   path,
+  location,
   contents,
   cacheKey,
   onChange,
   onFocus,
 }: {
   path: string
+  location?: FileLocation
   contents: string
   cacheKey?: string
   onChange: (contents: string) => void
@@ -167,6 +170,13 @@ export function CodeFileSurface({
     cacheKey: cacheKey ?? `editor:${path}:${fastHash(contents)}`,
   }))
   const [renderReady, setRenderReady] = useState(false)
+  const currentText = useRef(contents)
+  currentText.current = contents
+  useEffect(() => {
+    if (!renderReady || !location) return
+    const character = fileOffset(currentText.current, location) - fileOffset(currentText.current, { ...location, column: 1 })
+    editorRef.current?.focus({ lineNumber: location.line, character })
+  }, [renderReady, location, file])
   const options = {
     ...sharedOptions,
     disableFileHeader: true,

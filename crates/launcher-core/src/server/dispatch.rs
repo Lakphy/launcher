@@ -98,6 +98,26 @@ impl RequestDispatcher {
         });
     }
 
+    // Reuse the listener's clock and an idle worker. A sweep is counted
+    // during maintenance, and cannot keep an idle daemon or worker alive.
+    pub(super) fn schedule_asset_sweep(&self) -> bool {
+        if !self.started.is_completed() {
+            return false;
+        }
+        let admission = self.admission.lock();
+        if admission.closed {
+            return false;
+        }
+        let mut state = self.background.queue.state.lock();
+        if !state.sweeping {
+            state.sweeping = true;
+            state.sweep = Some(Arc::downgrade(&self.backend));
+            state.jobs += 1;
+            self.background.queue.wake.notify_one();
+        }
+        true
+    }
+
     pub(super) fn subscribe(
         &self,
         cursors: &[super::ReplayCursor],
@@ -126,6 +146,17 @@ impl RequestDispatcher {
     // The same guard covers subscription, enqueue, and the final idle check.
     // Workers keep their byte/count reservation through the completed reply.
     pub(super) fn maintenance(&self, action: &str) -> anyhow::Result<Vec<String>> {
+        self.maintenance_with_confirmation(action, &[])
+    }
+
+    /// Only a desktop supervising this child may confirm a destructive quit.
+    /// A confirmation cannot admit a different set of blockers observed after
+    /// the prompt opened. Compare and close admission under the same lock.
+    pub(super) fn maintenance_with_confirmation(
+        &self,
+        action: &str,
+        confirmed: &[String],
+    ) -> anyhow::Result<Vec<String>> {
         let mut admission = self.admission.lock();
         if action == "resume" {
             admission.closed = false;
@@ -171,8 +202,9 @@ impl RequestDispatcher {
                 }
             }
         }
-        if result.is_empty() && action == "drain" {
+        if action == "drain" && (result.is_empty() || result == confirmed) {
             admission.closed = true;
+            result.clear();
         }
         Ok(result)
     }
@@ -205,7 +237,9 @@ impl RequestDispatcher {
             | Command::ApplyComposerDraftChanges { .. }
             | Command::CompareComposerDraftChanges { .. } => (&self.drafts, true),
             Command::RemoveSession => (&self.runtime, true),
-            Command::UpdateSettings { .. } => (&self.background, true),
+            Command::UpdateSettings { .. } | Command::PatchSettings { .. } => {
+                (&self.background, true)
+            }
             _ if serial.is_some() => (&self.runtime, false),
             // A stuck installer can occupy every background worker.
             Command::CancelProviderUpdate { .. }
@@ -400,6 +434,8 @@ struct Queue {
 
 #[derive(Default)]
 struct State {
+    sweep: Option<std::sync::Weak<dyn Backend>>,
+    sweeping: bool,
     ready: VecDeque<Box<Job>>,
     // A duplicate still pays its entire admission charge, but waits here
     // without borrowing a worker or retaining another backend.
@@ -440,6 +476,8 @@ impl Pool {
         let control = matches!(
             job.request.command,
             Command::Cancel
+                | Command::CancelTurn { .. }
+                | Command::StopComputerUse { .. }
                 | Command::CancelComputerUse
                 | Command::CloseSession
                 | Command::CloseTerminal
@@ -538,6 +576,18 @@ impl Queue {
                     }
                     if state.stopping {
                         return;
+                    }
+                    if let Some(backend) = state.sweep.take() {
+                        drop(state);
+                        if let Some(backend) = backend.upgrade() {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                backend.sweep_assets()
+                            }));
+                        }
+                        state = self.state.lock();
+                        state.sweeping = false;
+                        state.jobs -= 1;
+                        continue;
                     }
                     self.wake.wait(&mut state);
                 }

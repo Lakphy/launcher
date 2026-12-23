@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex'
+import { unreadSessions } from '@launcher/client'
 import type { AgentSession, DaemonSettings, Project, ProviderKind } from '@launcher/client'
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Virtuoso } from 'react-virtuoso'
@@ -486,6 +487,7 @@ export function Sidebar({
   onBackFromSettings,
   onRefreshProviders,
 }: SidebarProps) {
+  const unread = useMemo(() => unreadSessions(settings), [settings])
   const { t } = useI18n()
   const { sidebarGrouping, sidebarOrdering, setSidebarGrouping, setSidebarOrdering } =
     useAppearance()
@@ -618,7 +620,7 @@ export function Sidebar({
 
   function startRename(session: AgentSession) {
     setRenamingId(session.id)
-    setRenameDraft(displayTitle(session))
+    setRenameDraft(displayTitle(session, t('session.new_task')))
   }
 
   function commitRename(sessionId: string) {
@@ -1044,8 +1046,9 @@ export function Sidebar({
                                   isSelected && styles.sessionTitleSelected,
                                 )}
                               >
-                                {displayTitle(session)}
+                                {displayTitle(session, t('session.new_task'))}
                               </span>
+                              {unread.has(session.id) && <span style={{ fontWeight: 600, fontSize: 11 }}>{t('session.unread')}</span>}
                               <SessionStatusIcon status={session.status} />
                             </div>
                             <div {...stylex.props(styles.sessionBottom)}>

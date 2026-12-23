@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { LauncherClient } from '@launcher/client';
 
-import { browseDaemonDirectory, createProject, daemonKeys, discoverComposerCommands, listComposerFiles, persistProject, providerSessionKey } from './daemon-api';
+import { browseDaemonDirectory, daemonKeys, discoverComposerCommands, listComposerFiles, persistProject, providerSessionKey } from './daemon-api';
 
 describe('mobile daemon API', () => {
   test('requests composer catalogs from the selected daemon workspace and provider override', async () => {
@@ -71,42 +71,41 @@ describe('mobile daemon API', () => {
     });
   });
 
-  test('normalizes absolute Unix and Windows project paths', () => {
-    expect(createProject('/srv/launcher/', 'one', 10)).toEqual({
-      id: 'one',
-      name: 'launcher',
-      path: '/srv/launcher',
-      created_at: 10,
-    });
-    expect(createProject('C:\\dev\\launcher\\', 'two', 10).name).toBe('launcher');
-    expect(() => createProject('dev/launcher', 'three')).toThrow('absolute path');
+  test('refuses to open a project removed between registration and refresh', async () => {
+    const client = {
+      connected: true, generation: 1, daemonInfo: { capabilities: ['hostWorkspace'] },
+      request: async (command: { type: string }) => command.type === 'workspace'
+        ? { type: 'workspace', result: { type: 'project', project: { id: 'removed' } } }
+        : { type: 'taskState', projects: [], sessions: [] },
+    } as unknown as LauncherClient;
+    await expect(persistProject(client, { path: '/srv/launcher' })).rejects.toThrow('Project changed');
   });
 
   test('persists a project without replacing sessions', async () => {
     const commands: unknown[] = [];
     const client = {
+      connected: true, generation: 1,
+      daemonInfo: { capabilities: ['hostWorkspace'] },
       request: async (command: any) => {
         commands.push(command);
         if (command.type === 'loadTaskState') {
           return {
             type: 'taskState',
             revision: 2,
-            projects: [],
+            projects: [project],
             sessions: [{ id: 'live' }],
           };
         }
-        return { type: 'taskStateSaved', revision: 3, sessions: [] };
+        return { type: 'workspace', result: { type: 'project', project } };
       },
     } as unknown as LauncherClient;
-    const project = createProject('/srv/launcher', 'project', 10);
+    const project = { id: 'project', path: '/srv/launcher', name: 'launcher', created_at: 10 };
 
     const saved = await persistProject(client, project);
     expect(saved.project).toEqual(project);
-    expect(commands[1]).toEqual({
-      type: 'saveTaskState',
-      projects: [project],
-      liveSessionIds: ['live'],
-      sessions: [],
+    expect(commands[0]).toEqual({
+      type: 'workspace',
+      operation: { type: 'ensureProject', path: project.path },
     });
   });
 });

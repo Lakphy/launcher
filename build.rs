@@ -50,7 +50,7 @@ fn build_ghostty() {
         println!("cargo:rustc-cfg=launcher_ghostty");
     } else if status.code() == Some(77) && !release && mode == "auto" {
         println!(
-            "cargo:warning=Ghostty download unavailable. Using the local Alacritty terminal. Set LAUNCHER_GHOSTTY=required to retry."
+            "cargo:warning=Ghostty download unavailable. Using the daemon-backed Alacritty terminal. Set LAUNCHER_GHOSTTY=required to retry."
         );
     } else {
         panic!("building the macOS Ghostty terminal failed ({status})");

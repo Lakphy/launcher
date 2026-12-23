@@ -1,8 +1,7 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import type { Project, WorkingTreeEntry } from '@launcher/client';
-import * as Crypto from 'expo-crypto';
+import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
+import { browseHostDirectory, hostFileOwner, type Project, type WorkingTreeEntry } from '@launcher/client';
 import * as Haptics from 'expo-haptics';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -21,8 +20,6 @@ import { AppSymbol } from './app-symbol';
 import { Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import {
-  browseDaemonDirectory,
-  createProject,
   createProjectlessWorkspace,
   daemonKeys,
   persistProject,
@@ -30,69 +27,99 @@ import {
 } from '@/lib/daemon-api';
 import { useDaemon } from '@/lib/daemon-context';
 
-export function RemoteProjectPicker({
-  visible,
-  onDismiss,
-  onSelect,
-}: {
-  visible: boolean;
-  onDismiss: () => void;
-  onSelect: (project: Project) => void;
-}) {
+type PickerProps = { visible: boolean; onDismiss: () => void; workspacePath?: string | null };
+type ProjectProps = PickerProps & { onSelect: (project: Project) => void };
+type PathProps = PickerProps & {
+  mode: 'attachment' | 'file' | 'directory';
+  onSelect: (path: string) => void;
+};
+
+export function RemoteProjectPicker(props: ProjectProps) {
+  return props.visible ? <HostPicker {...props} mode="project" /> : null;
+}
+
+export function RemotePathPicker(props: PathProps) {
+  return props.visible ? <HostPicker {...props} /> : null;
+}
+
+function HostPicker(props: PathProps | (ProjectProps & { mode: 'project' })) {
+  const { visible, onDismiss, mode, workspacePath } = props;
   const theme = useTheme();
   const daemon = useDaemon();
   const queryClient = useQueryClient();
   const profileId = daemon.activeProfile?.id ?? 'disconnected';
-  const [path, setPath] = useState<string | null>(null);
-  const [pathDraft, setPathDraft] = useState('');
+  const [path, setPath] = useState<string | null>(workspacePath ?? null);
+  const [pathDraft, setPathDraft] = useState(workspacePath ?? '');
+  const [filter, setFilter] = useState('');
+  const [hidden, setHidden] = useState(false);
   const [submitting, setSubmitting] = useState<'folder' | 'empty' | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const directory = useQuery({
-    queryKey: daemonKeys.directory(profileId, path),
-    queryFn: () => {
-      if (!daemon.client) throw new Error('launcher-daemon is disconnected');
-      return browseDaemonDirectory(daemon.client, path);
-    },
-    enabled: visible && daemon.phase === 'connected' && Boolean(daemon.client),
-    staleTime: 10_000,
+  const connected = daemon.phase === 'connected' && Boolean(daemon.client);
+  const generation = daemon.client?.generation;
+  const owner = hostFileOwner(daemon.client);
+  const active = useRef(0);
+  useEffect(() => () => { active.current++; }, [profileId, generation, daemon.client, workspacePath]);
+  const directory = useInfiniteQuery({
+    queryKey: [...daemonKeys.directory(profileId, path), owner, generation, mode, filter, hidden],
+    initialPageParam: null as string | null,
+    queryFn: ({ pageParam }) => browseHostDirectory(daemon.client!, path, filter, hidden,
+      mode === 'project' || mode === 'directory', pageParam),
+    getNextPageParam: (page) => page.next_cursor,
+    enabled: connected,
+    retry: false,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
   });
-  const folders = useMemo(
-    () => (directory.data?.entries ?? []).filter((entry) => entry.isDir),
-    [directory.data?.entries],
-  );
+  const current = connected && !directory.isError ? directory.data?.pages[0] : undefined;
+  const entries = useMemo(() => directory.data?.pages.flatMap((page) => page.entries) ?? [],
+    [directory.data]);
 
   useEffect(() => {
-    setPath(null);
-    setPathDraft('');
+    setPath(workspacePath ?? null);
+    setPathDraft(workspacePath ?? '');
     setError(null);
-  }, [profileId]);
+    setFilter('');
+  }, [profileId, owner, workspacePath, mode]);
 
   useEffect(() => {
-    if (directory.data?.path) setPathDraft(directory.data.path);
-  }, [directory.data?.path]);
+    if (current?.path) setPathDraft((typed) => typed === (path ?? "") ? current.path : typed);
+  }, [current?.path, path]);
 
   function visit(next: string | null) {
     if (submitting) return;
     setError(null);
+    setFilter('');
+    setPathDraft(next ?? '');
+    if (path === next && !filter) void directory.refetch();
     setPath(next);
   }
 
-  async function saveProject(project: Project) {
+  function choosePath(target: string) {
+    if (props.mode === 'project' || !current || current.path !== pathDraft || !connected
+        || generation !== daemon.client?.generation || owner !== hostFileOwner(daemon.client)) return;
+    props.onSelect(target);
+    onDismiss();
+  }
+
+  async function saveProject(path: string) {
     if (!daemon.client) throw new Error('launcher-daemon is disconnected');
-    const saved = await persistProject(daemon.client, project);
+    const request = active.current;
+    const saved = await persistProject(daemon.client, { path });
+    if (request !== active.current || props.mode !== 'project' || generation !== daemon.client.generation) return;
     queryClient.setQueryData<TaskState>(daemonKeys.taskState(profileId), saved.taskState);
-    onSelect(saved.project);
+    props.onSelect(saved.project);
     onDismiss();
     await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
   }
 
   async function addFolder() {
-    const target = directory.data?.path;
-    if (!target || submitting) return;
+    const target = current?.path;
+    if (!target || submitting || !connected || generation !== daemon.client?.generation) return;
+    if (mode !== 'project') return choosePath(target);
     setSubmitting('folder');
     setError(null);
     try {
-      await saveProject(createProject(target, Crypto.randomUUID()));
+      await saveProject(target);
     } catch (cause) {
       setError(errorMessage(cause));
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
@@ -102,12 +129,14 @@ export function RemoteProjectPicker({
   }
 
   async function addEmptyWorkspace() {
-    if (!daemon.client || submitting) return;
+    if (!daemon.client || !connected || submitting) return;
+    const request = active.current;
     setSubmitting('empty');
     setError(null);
     try {
       const cwd = await createProjectlessWorkspace(daemon.client);
-      await saveProject({ ...createProject(cwd, Crypto.randomUUID()), name: 'No project' });
+      if (request !== active.current || generation !== daemon.client.generation) return;
+      await saveProject(cwd);
     } catch (cause) {
       setError(errorMessage(cause));
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
@@ -119,7 +148,7 @@ export function RemoteProjectPicker({
   return (
     <Modal
       animationType="slide"
-      onRequestClose={onDismiss}
+      onRequestClose={() => { if (!submitting) onDismiss(); }}
       presentationStyle="pageSheet"
       visible={visible}>
       <KeyboardAvoidingView
@@ -135,17 +164,17 @@ export function RemoteProjectPicker({
               style={({ pressed }) => [styles.headerButton, { opacity: pressed ? 0.5 : 1 }]}>
               <Text style={[styles.headerButtonText, { color: theme.accent }]}>Cancel</Text>
             </Pressable>
-            <Text style={[styles.title, { color: theme.text }]}>Choose Project</Text>
+            <Text style={[styles.title, { color: theme.text }]}>{mode === 'project' ? 'Choose Project' : 'Choose on host'}</Text>
             <Pressable
-              accessibilityLabel="Add current folder"
+              accessibilityLabel="Select current folder"
               accessibilityRole="button"
-              disabled={!directory.data?.path || Boolean(submitting)}
+              disabled={mode === 'file' || !current?.path || current.path !== pathDraft || Boolean(submitting)}
               hitSlop={8}
               onPress={() => void addFolder()}
               style={({ pressed }) => [styles.headerButton, styles.headerButtonTrailing, { opacity: pressed ? 0.5 : 1 }]}>
               {submitting === 'folder'
                 ? <ActivityIndicator color={theme.accent} size="small" />
-                : <Text style={[styles.headerButtonText, { color: directory.data?.path ? theme.accent : theme.textTertiary }]}>Add</Text>}
+                : <Text style={[styles.headerButtonText, { color: current?.path && mode !== 'file' ? theme.accent : theme.textTertiary }]}>{mode === 'project' ? 'Add' : mode === 'file' ? '' : 'Select'}</Text>}
             </Pressable>
           </View>
 
@@ -161,7 +190,7 @@ export function RemoteProjectPicker({
                 autoCapitalize="none"
                 autoCorrect={false}
                 onChangeText={setPathDraft}
-                onSubmitEditing={() => visit(pathDraft.trim() || null)}
+                onSubmitEditing={() => visit(pathDraft.trim() ? pathDraft : null)}
                 placeholder="Path on daemon host"
                 placeholderTextColor={theme.textTertiary}
                 returnKeyType="go"
@@ -175,7 +204,7 @@ export function RemoteProjectPicker({
                 accessibilityRole="button"
                 disabled={!pathDraft.trim() || Boolean(submitting)}
                 hitSlop={8}
-                onPress={() => visit(pathDraft.trim() || null)}
+                onPress={() => visit(pathDraft.trim() ? pathDraft : null)}
                 style={({ pressed }) => [styles.goButton, { opacity: pressed ? 0.45 : 1 }]}>
                 <AppSymbol
                   name={{ ios: 'arrow.right.circle.fill', android: 'arrow_circle_right', web: 'arrow_circle_right' }}
@@ -184,49 +213,77 @@ export function RemoteProjectPicker({
                 />
               </Pressable>
             </View>
+            <View style={[styles.pathField, { backgroundColor: theme.surface }]}>
+              <TextInput
+                accessibilityLabel="Filter host entries"
+                placeholder="Filter this folder"
+                placeholderTextColor={theme.textTertiary}
+                value={filter}
+                onChangeText={setFilter}
+                autoCorrect={false}
+                autoCapitalize="none"
+                style={[styles.pathInput, { color: theme.text }]}
+              />
+              <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: hidden }}
+                onPress={() => setHidden(!hidden)} hitSlop={6}>
+                <Text style={{ color: theme.accent }}>{hidden ? '✓ Hidden' : 'Show hidden'}</Text>
+              </Pressable>
+            </View>
             <View style={styles.locations}>
               <LocationButton
                 label="Home"
-                onPress={() => visit(directory.data?.home ?? null)}
+                onPress={() => visit(current?.home ?? null)}
               />
               <LocationButton
-                disabled={!directory.data?.parent}
+                disabled={!current?.parent}
                 icon={{ ios: 'arrow.up', android: 'arrow_upward', web: 'arrow_upward' }}
                 label="Parent"
-                onPress={() => visit(directory.data?.parent ?? null)}
+                onPress={() => visit(current?.parent ?? null)}
               />
               <LocationButton
-                disabled={!directory.data?.filesystem_root}
+                disabled={!current?.filesystem_root}
                 icon={{ ios: 'internaldrive', android: 'hard_drive', web: 'hard_drive' }}
                 label="File system"
-                onPress={() => visit(directory.data?.filesystem_root ?? null)}
+                onPress={() => visit(current?.filesystem_root ?? null)}
               />
             </View>
           </View>
 
-          {error || directory.error ? (
+          {!connected || error || directory.error ? (
             <View accessibilityLiveRegion="polite" style={[styles.error, { backgroundColor: theme.accentSoft }]}>
               <Text style={[styles.errorText, { color: theme.danger }]}>
-                {error ?? errorMessage(directory.error)}
+                {!connected ? 'Disconnected' : error ?? errorMessage(directory.error)}
               </Text>
+              {connected && directory.error ? (
+                <Pressable accessibilityRole="button" onPress={() => void directory.refetch()}>
+                  <Text style={{ color: theme.accent }}>Refresh</Text>
+                </Pressable>
+              ) : null}
             </View>
           ) : null}
 
           <FlatList
-            data={folders}
+            key={JSON.stringify([profileId, generation, path, filter, hidden])}
+            data={current ? entries : []}
+            onEndReached={() => {
+              if (connected && directory.hasNextPage && !directory.isFetching && !directory.isError)
+                void directory.fetchNextPage();
+            }}
+            ListFooterComponent={directory.isFetchingNextPage ? <ActivityIndicator /> : undefined}
             keyExtractor={(item) => item.absolutePath}
-            contentContainerStyle={folders.length ? styles.list : styles.emptyList}
+            contentContainerStyle={entries.length ? styles.list : styles.emptyList}
             keyboardDismissMode="interactive"
             keyboardShouldPersistTaps="handled"
             ListEmptyComponent={(
               <DirectoryEmpty loading={directory.isPending || directory.isFetching} />
             )}
-            renderItem={({ item }) => <FolderRow entry={item} onOpen={() => visit(item.absolutePath)} />}
+            renderItem={({ item }) => <FolderRow entry={item} onOpen={() =>
+              item.isDir ? visit(item.absolutePath) : choosePath(item.absolutePath)} />}
             showsVerticalScrollIndicator={false}
           />
 
           <View style={[styles.footer, { borderTopColor: theme.separator }]}>
-            <Pressable
+            {mode === 'project' && <Pressable
               accessibilityHint="Creates a private workspace on the daemon host"
               accessibilityRole="button"
               disabled={Boolean(submitting)}
@@ -234,9 +291,9 @@ export function RemoteProjectPicker({
               style={({ pressed }) => [styles.emptyWorkspaceButton, { opacity: pressed ? 0.5 : 1 }]}>
               {submitting === 'empty' && <ActivityIndicator color={theme.textSecondary} size="small" />}
               <Text style={[styles.emptyWorkspaceText, { color: theme.textSecondary }]}>New empty workspace</Text>
-            </Pressable>
+            </Pressable>}
             <Text numberOfLines={1} style={[styles.footerPath, { color: theme.textTertiary }]}>
-              {directory.data?.path ?? 'Loading folder…'}
+              {current?.path ?? 'Loading folder…'}
             </Text>
           </View>
         </SafeAreaView>
@@ -276,7 +333,7 @@ function FolderRow({ entry, onOpen }: { entry: WorkingTreeEntry; onOpen: () => v
   const theme = useTheme();
   return (
     <Pressable
-      accessibilityHint="Opens this folder"
+      accessibilityHint={entry.isDir ? 'Opens this folder' : 'Selects this file'}
       accessibilityRole="button"
       onPress={onOpen}
       style={({ pressed }) => [
@@ -285,7 +342,7 @@ function FolderRow({ entry, onOpen }: { entry: WorkingTreeEntry; onOpen: () => v
       ]}>
       <View style={[styles.folderIcon, { backgroundColor: theme.surfaceMuted }]}>
         <AppSymbol
-          name={{ ios: 'folder.fill', android: 'folder', web: 'folder' }}
+          name={entry.isDir ? { ios: 'folder.fill', android: 'folder', web: 'folder' } : { ios: 'doc', android: 'draft', web: 'draft' }}
           size={18}
           tintColor={theme.textSecondary}
         />
@@ -314,7 +371,7 @@ function DirectoryEmpty({ loading }: { loading: boolean }) {
         </View>
       )}
       <Text style={[styles.emptyTitle, { color: theme.textSecondary }]}>
-        {loading ? 'Loading folder…' : 'No folders here'}
+        {loading ? 'Loading folder…' : 'No matching items'}
       </Text>
     </View>
   );

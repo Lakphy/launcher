@@ -1,5 +1,8 @@
 //! Daemon-owned materialization of client-uploaded attachments.
 
+mod transfers;
+pub(crate) use transfers::TransferSession;
+
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -13,6 +16,60 @@ pub use launcher_protocol::attachments::{
     ATTACHMENT_SCHEME, AttachmentUpload, AttachmentUploadEntry, MAX_ATTACHMENT_BYTES,
     MAX_ATTACHMENT_FILES, StoredAttachment,
 };
+
+/// The lease is held through publication and released by the OS on crash.
+/// Its file lives outside the payload so no user file name is reserved.
+struct Staging {
+    path: PathBuf,
+    lease: Option<fs::File>,
+}
+
+impl Staging {
+    fn new(root: &Path, id: Uuid) -> io::Result<Self> {
+        fs::create_dir_all(root)?;
+        let path = root.join(format!(".{id}.tmp"));
+        fs::create_dir(&path)?;
+        let mut staging = Self { path, lease: None };
+        let lease = fs::File::create_new(staging.path.join(".lease"))?;
+        lease.try_lock().map_err(io::Error::other)?;
+        staging.lease = Some(lease);
+        fs::create_dir(staging.payload())?;
+        Ok(staging)
+    }
+
+    fn payload(&self) -> PathBuf {
+        self.path.join("payload")
+    }
+
+    fn reclaim(path: &Path) -> io::Result<()> {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join(".lease"))
+        {
+            Ok(lease) => {
+                if lease.try_lock().is_err() {
+                    return Ok(());
+                }
+                drop(lease);
+            }
+            // Pre-lease transfers and a crash before the first file was created.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Ok(()),
+        }
+        match fs::remove_dir_all(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        drop(self.lease.take());
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 pub struct AttachmentStore {
     root: PathBuf,
@@ -88,25 +145,10 @@ impl AttachmentStore {
         let name = safe_name(name)?;
         let id = Uuid::new_v4();
         let reference = format!("{ATTACHMENT_SCHEME}{id}");
-        let staging = self.root.join(format!(".{id}.tmp"));
+        let staging = Staging::new(&self.root, id)?;
         let destination = self.root.join(id.to_string());
-        fs::create_dir_all(&staging)?;
-        let target = staging.join(&name);
-        let materialized = populate(&target);
-        let is_dir = match materialized {
-            Ok(is_dir) => is_dir,
-            Err(error) => {
-                let _ = fs::remove_dir_all(&staging);
-                return Err(error);
-            }
-        };
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if let Err(error) = fs::rename(&staging, &destination) {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(error);
-        }
+        let is_dir = populate(&staging.payload().join(&name))?;
+        fs::rename(staging.payload(), &destination)?;
         Ok(StoredAttachment {
             reference,
             path: destination.join(&name),
@@ -121,25 +163,47 @@ impl AttachmentStore {
         Some(self.root.join(id.to_string()))
     }
 
-    pub fn read_file(&self, reference: &str, path: &Path) -> io::Result<Vec<u8>> {
+    fn checked_path(&self, reference: &str, path: &Path) -> io::Result<PathBuf> {
         let root = self.path_for(reference).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "invalid attachment reference")
         })?;
-        let relative = path.strip_prefix(&root).map_err(|_| {
+        let mismatch = || {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "attachment path does not belong to its reference",
             )
-        })?;
+        };
+        let relative = path.strip_prefix(&root).map_err(|_| mismatch())?;
         safe_relative_path(relative)?;
-        fs::read(path)
+        let canonical = fs::canonicalize(path)?;
+        if !fs::symlink_metadata(&root)?.is_dir()
+            || !canonical.starts_with(fs::canonicalize(&root)?)
+        {
+            return Err(mismatch());
+        }
+        Ok(canonical)
+    }
+
+    pub fn read_file(&self, reference: &str, path: &Path) -> io::Result<Vec<u8>> {
+        use std::io::Read;
+        let path = self.checked_path(reference, path)?;
+        let meta = fs::metadata(&path)?;
+        if !meta.is_file() || meta.len() > MAX_ATTACHMENT_BYTES as u64 {
+            return Err(io::Error::other("invalid attachment file or size"));
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(MAX_ATTACHMENT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        ensure_size(bytes.len())?;
+        Ok(bytes)
     }
 
     /// Removes daemon-owned attachment trees that are no longer referenced by
     /// persisted messages or composer drafts. In-progress staging directories
     /// are deliberately ignored so an upload cannot race a cleanup pass.
     pub fn retain(&self, live: &HashSet<String>) -> io::Result<u64> {
-        self.retain_with_cutoff(live, None)
+        self.retain_with_cutoff(|reference| live.contains(reference), None)
     }
 
     /// Reclaims only attachment trees old enough that no upload-to-draft or
@@ -149,12 +213,12 @@ impl AttachmentStore {
         live: &HashSet<String>,
         cutoff: SystemTime,
     ) -> io::Result<u64> {
-        self.retain_with_cutoff(live, Some(cutoff))
+        self.retain_with_cutoff(|reference| live.contains(reference), Some(cutoff))
     }
 
-    fn retain_with_cutoff(
+    pub(crate) fn retain_with_cutoff(
         &self,
-        live: &HashSet<String>,
+        mut keep: impl FnMut(&str) -> bool,
         cutoff: Option<SystemTime>,
     ) -> io::Result<u64> {
         let Ok(entries) = fs::read_dir(&self.root) else {
@@ -165,10 +229,28 @@ impl AttachmentStore {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
             let Ok(id) = Uuid::parse_str(&name) else {
+                if let Some(cutoff) = cutoff
+                    && let Some(raw) = name
+                        .strip_prefix('.')
+                        .and_then(|rest| rest.strip_suffix(".tmp"))
+                    && Uuid::parse_str(raw).is_ok_and(|id| id.to_string() == raw)
+                    && entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|m| m < cutoff)
+                {
+                    Staging::reclaim(&entry.path())?;
+                }
                 continue;
             };
-            if live.contains(&format!("{ATTACHMENT_SCHEME}{id}")) {
+            if id.to_string() != name {
+                continue;
+            }
+            if keep(&format!("{ATTACHMENT_SCHEME}{id}")) {
                 continue;
             }
             if cutoff.is_some_and(|cutoff| {
@@ -217,6 +299,11 @@ fn copy_source(source: &Path, target: &Path) -> io::Result<bool> {
         ));
     }
 
+    if fs::canonicalize(target.parent().expect("staging parent"))?.starts_with(source) {
+        return Err(io::Error::other(
+            "the selected folder contains the attachment store",
+        ));
+    }
     fs::create_dir_all(target)?;
     let mut pending = vec![(source.to_owned(), target.to_owned())];
     let mut file_count = 0usize;
@@ -400,6 +487,28 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_read_must_stay_below_its_original_directory() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("launcher-links-{}", Uuid::new_v4()));
+        let store = AttachmentStore::new(root.join("attachments"));
+        let item = store.import(
+            "file",
+            AttachmentUpload::File {
+                data_base64: "AQ==".into(),
+            },
+        )?;
+        let outside = root.join("outside");
+        fs::write(&outside, b"original")?;
+        fs::remove_file(&item.path)?;
+        symlink(&outside, &item.path)?;
+        assert!(store.read_file(&item.reference, &item.path).is_err());
+        store.retain(&HashSet::new())?;
+        assert_eq!(fs::read(outside)?, b"original");
+        fs::remove_dir_all(root)
+    }
+
     #[test]
     fn retain_removes_only_unreferenced_materializations() {
         let root = std::env::temp_dir().join(format!("launcher-attachments-{}", Uuid::new_v4()));
@@ -455,4 +564,90 @@ mod tests {
 
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+/// Tagged messages already contain the provider-visible paths. Validate the
+/// presentation without expanding a second time or reinterpreting ordinary text.
+pub(crate) fn validate_tagged_prompt(
+    state_path: &Path,
+    display: &str,
+    prompt: &str,
+    attachments: &[crate::model::MessageAttachment],
+) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use launcher_protocol::attachments::PathSource;
+    let mut names = HashSet::new();
+    let mut offset = 0usize;
+    let mut body = display;
+    let mut transmitted = prompt;
+    for item in attachments {
+        let Some(tag) = &item.tag else { continue }; // historical attachment
+        ensure!(
+            tag.source != PathSource::Pending,
+            "attachment upload has not finished"
+        );
+        let path = item.path.to_str().context("invalid host path")?;
+        ensure!(
+            item.path.is_absolute()
+                && !tag.id.is_empty()
+                && names.insert(&tag.id)
+                && offset <= tag.start
+                && tag.start.checked_add(path.encode_utf16().count()) == Some(tag.end),
+            "invalid attachment span"
+        );
+        while offset < tag.start {
+            let ch = body
+                .chars()
+                .next()
+                .context("attachment span exceeds message")?;
+            offset += ch.len_utf16();
+            body = &body[ch.len_utf8()..];
+        }
+        ensure!(offset == tag.start, "attachment splits a Unicode character");
+        body = body
+            .strip_prefix(path)
+            .context("attachment text has changed")?;
+        offset = tag.end;
+        transmitted = transmitted
+            .split_once(path)
+            .context("missing attachment in prompt")?
+            .1;
+        if tag.source == PathSource::Managed {
+            let reference = item
+                .blob_reference
+                .as_deref()
+                .context("missing managed reference")?;
+            if crate::blob_store::is_blob_reference(reference) {
+                let store = crate::blob_store::BlobStore::new(state_path.with_file_name("blobs"));
+                ensure!(
+                    store.path_for(reference).as_ref() == Some(&item.path),
+                    "blob reference mismatch"
+                );
+            } else {
+                let store = AttachmentStore::new(state_path.with_file_name("attachments"));
+                store.checked_path(reference, &item.path)?;
+            }
+        } else {
+            ensure!(
+                item.blob_reference.is_none(),
+                "unexpected reference for original file"
+            );
+            let target = fs::canonicalize(&item.path)
+                .with_context(|| format!("path unavailable: {path}"))?;
+            for root in ["attachments", "blobs"] {
+                ensure!(
+                    !fs::canonicalize(state_path.with_file_name(root))
+                        .is_ok_and(|managed| target.starts_with(managed)),
+                    "missing managed reference"
+                );
+            }
+        }
+        if item.is_dir {
+            fs::read_dir(&item.path).with_context(|| format!("folder unavailable: {path}"))?;
+        } else {
+            ensure!(item.path.is_file(), "file unavailable: {path}");
+            fs::File::open(&item.path).with_context(|| format!("file unavailable: {path}"))?;
+        }
+    }
+    Ok(())
 }

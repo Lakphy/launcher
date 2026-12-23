@@ -363,7 +363,7 @@ pub(super) fn element(
             }) {
                 if let Some(handler) = &handler {
                     handler(url, window, cx);
-                } else {
+                } else if crate::md::host::external(url) {
                     cx.open_url(url);
                 }
             }
@@ -382,7 +382,7 @@ pub(super) fn element(
                     let url = &links[current].1;
                     if let Some(handler) = &handler {
                         handler(url, window, cx);
-                    } else {
+                    } else if crate::md::host::external(url) {
                         cx.open_url(url);
                     }
                 }
@@ -673,10 +673,8 @@ impl Element for MathText {
                 let rect = Bounds::new(bounds.origin + local_pill.origin, local_pill.size);
                 if rect.intersects(&clip) {
                     // Subtle keycap bottom edge for tactile GitHub `<kbd>` look.
-                    let shadow = Bounds::new(
-                        point(rect.origin.x, rect.origin.y + px(1.0)),
-                        rect.size,
-                    );
+                    let shadow =
+                        Bounds::new(point(rect.origin.x, rect.origin.y + px(1.0)), rect.size);
                     window.paint_quad(quad(
                         shadow,
                         px(KBD_WASH_RADIUS),
@@ -1085,8 +1083,18 @@ fn segments(
                         (inline_kbd_font_size(font_size), ml, mr, 0.0)
                     }
                     InlineDecor::Mark => (font_size, 0.5, 0.5, 0.0),
-                    InlineDecor::Sup => (inline_script_font_size(font_size), 0.0, 0.0, -font_size * 0.28),
-                    InlineDecor::Sub => (inline_script_font_size(font_size), 0.0, 0.0, font_size * 0.16),
+                    InlineDecor::Sup => (
+                        inline_script_font_size(font_size),
+                        0.0,
+                        0.0,
+                        -font_size * 0.28,
+                    ),
+                    InlineDecor::Sub => (
+                        inline_script_font_size(font_size),
+                        0.0,
+                        0.0,
+                        font_size * 0.16,
+                    ),
                     InlineDecor::None => (font_size, 0.0, 0.0, 0.0),
                 };
                 push_text_segments(
@@ -1156,21 +1164,20 @@ fn push_text_segments(
                 None,
             );
             let breaks = compute_breaks(text, &line);
-            let (ascent, descent) = if decor.is_inline_box()
-                || matches!(decor, InlineDecor::Sup | InlineDecor::Sub)
-            {
-                // Anchor inline boxes and super/subscripts to the prose line
-                // baseline so lines containing them never wobble vertically.
-                (line_height * 0.8, line_height * 0.2)
-            } else {
-                let leading = (line_height - f32::from(line.ascent + line.descent)) / 2.0;
-                (
-                    f32::from(line.ascent) + leading,
-                    f32::from(line.descent) + leading,
-                )
-            };
-            let glue_next = !decor.has_pill()
-                && text.chars().next_back().is_some_and(is_opening_glue);
+            let (ascent, descent) =
+                if decor.is_inline_box() || matches!(decor, InlineDecor::Sup | InlineDecor::Sub) {
+                    // Anchor inline boxes and super/subscripts to the prose line
+                    // baseline so lines containing them never wobble vertically.
+                    (line_height * 0.8, line_height * 0.2)
+                } else {
+                    let leading = (line_height - f32::from(line.ascent + line.descent)) / 2.0;
+                    (
+                        f32::from(line.ascent) + leading,
+                        f32::from(line.descent) + leading,
+                    )
+                };
+            let glue_next =
+                !decor.has_pill() && text.chars().next_back().is_some_and(is_opening_glue);
             let glue_prev = !decor.has_pill() && text.chars().next().is_some_and(is_closing_glue);
             let glyph_width = f32::from(line.width());
             let width = pad_x + glyph_width + pad_x;
@@ -1475,12 +1482,14 @@ fn arrange(segments: &[Segment], width: f32, line_height: f32, align: TextAlign)
                 } else {
                     0.0
                 };
-                let tail_atom_width = tail_left_extra + (total_text_width - last_bp_x) + tail_right_extra;
-                let reserve_glue = if following_glue > 0.0 && tail_atom_width + following_glue <= width {
-                    following_glue
-                } else {
-                    0.0
-                };
+                let tail_atom_width =
+                    tail_left_extra + (total_text_width - last_bp_x) + tail_right_extra;
+                let reserve_glue =
+                    if following_glue > 0.0 && tail_atom_width + following_glue <= width {
+                        following_glue
+                    } else {
+                        0.0
+                    };
 
                 // Fast path: whole segment (+ glued follower) fits on current row.
                 let full_left_margin = if has_pill { seg.pill_margin_left } else { 0.0 };
@@ -1488,7 +1497,8 @@ fn arrange(segments: &[Segment], width: f32, line_height: f32, align: TextAlign)
                 let full_right_pad = pad_x;
                 let full_right_margin = if has_pill { seg.pill_margin_right } else { 0.0 };
                 let full_offset_x = full_left_margin + full_left_pad;
-                let full_width = full_offset_x + total_text_width + full_right_pad + full_right_margin;
+                let full_width =
+                    full_offset_x + total_text_width + full_right_pad + full_right_margin;
 
                 if !width.is_finite() || x + full_width + reserve_glue <= width {
                     ascent = ascent.max(seg.ascent);
@@ -1533,7 +1543,8 @@ fn arrange(segments: &[Segment], width: f32, line_height: f32, align: TextAlign)
                     let left_pad = pad_x;
                     let text_offset_x = left_margin + left_pad;
                     let rem_text_w = total_text_width - cur_x;
-                    let rem_full_w = text_offset_x + rem_text_w + full_right_pad + full_right_margin;
+                    let rem_full_w =
+                        text_offset_x + rem_text_w + full_right_pad + full_right_margin;
 
                     if sim_x + rem_full_w + reserve_glue <= width {
                         pieces_buf.push(PlannedPiece {

@@ -1,4 +1,6 @@
+mod computer_access;
 mod dispatch;
+mod preview;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -57,7 +59,8 @@ const MAX_CACHED_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const NATIVE_CLIENT_HEADER: &str = "x-launcher-client";
 const NATIVE_CLIENT_HEADER_VALUE: &str = "native";
 
-#[derive(Clone, Debug, Default)]
+// No Debug implementation. The supervisor key is never logged.
+#[derive(Clone, Default)]
 pub struct ServerOptions {
     /// Only the running executable knows its release and installation mode.
     pub identity: Option<launcher_protocol::DaemonIdentity>,
@@ -66,10 +69,11 @@ pub struct ServerOptions {
     /// An empty set therefore still permits native clients only.
     pub allowed_origins: HashSet<String>,
     pub web_ui: Option<Arc<crate::WebUi>>,
-    /// Only a daemon owned by the desktop process should accept the global
-    /// shutdown control message. Service-managed daemons keep running when an
-    /// authenticated client disconnects.
+    /// Legacy in-process test backends only. Deployed daemons always reject
+    /// Shutdown sent over an ordinary authenticated business connection.
     pub allow_shutdown: bool,
+    /// Private credential supplied by the process supervising this exact child.
+    pub desktop_control: Option<Uuid>,
     /// Enable the daemon's periodic background quota collector. Real daemon
     /// processes turn this on; unit tests leave it off so they never probe
     /// real provider accounts or keychains.
@@ -111,6 +115,10 @@ pub trait Backend: Send + Sync + 'static {
 
     /// The built-in backend switches the replay journal under its session
     /// gate. Other backends may emit immediately from handle(Start).
+    fn computer_host(&self) -> Option<Uuid> {
+        None
+    }
+
     fn manages_runtime_start(&self) -> bool {
         false
     }
@@ -124,6 +132,8 @@ pub trait Backend: Send + Sync + 'static {
         _enable_quota_scheduler: bool,
     ) {
     }
+
+    fn sweep_assets(&self) {}
 
     /// Called with request admission closed. Only return categories and counts.
     fn maintenance_blockers(&self) -> Vec<(&'static str, usize)> {
@@ -148,9 +158,11 @@ pub struct EventSink {
 /// subscriber or its observation window alive.
 #[derive(Default)]
 struct QueueObservations {
+    transfers: Arc<crate::attachments::TransferSession>,
     sessions: HashMap<Uuid, ObservedQueue>,
     ids: usize,
     files: HashMap<std::path::PathBuf, String>,
+    settings: Option<launcher_protocol::DaemonSettings>,
 }
 
 type ObservedQueue = (Vec<Uuid>, Option<crate::daemon::QueueVersion>);
@@ -204,6 +216,14 @@ pub(crate) fn fixture_sink(session: Uuid, runtime: Uuid) -> EventSink {
 }
 
 impl EventSink {
+    pub(crate) fn transfers(&self) -> anyhow::Result<Arc<crate::attachments::TransferSession>> {
+        let window = self
+            .observed
+            .upgrade()
+            .context("transfer connection closed")?;
+        Ok(window.lock().transfers.clone())
+    }
+
     pub(crate) fn begin_runtime(&self) -> RuntimeStart {
         self.hub
             .begin_runtime(self.session_id, self.runtime_id, self.subscriber_id);
@@ -225,6 +245,21 @@ impl EventSink {
                     .expect("provider update progress")
                     .into(),
             );
+        }
+    }
+
+    pub(crate) fn workspace_flags_changed(&self) {
+        // A provider completion has no originating reader to exclude.
+        self.hub.settings_changed(None);
+    }
+
+    pub(crate) fn observed_settings(&self) -> Option<launcher_protocol::DaemonSettings> {
+        self.observed.upgrade()?.lock().settings.clone()
+    }
+
+    pub(crate) fn remember_settings(&self, snapshot: &launcher_protocol::DaemonSettings) {
+        if let Some(window) = self.observed.upgrade() {
+            window.lock().settings = Some(snapshot.clone());
         }
     }
 
@@ -272,9 +307,19 @@ impl EventSink {
         {
             let mut state = self.hub.state.lock();
             if state.active_runtimes.get(&self.session_id) == Some(&self.runtime_id) {
-                state
-                    .prompt_owners
-                    .insert(self.session_id, (self.runtime_id, owner));
+                // Only legacy submitters own an automatic queue consumer.
+                // A modern prompt also releases any previous legacy owner.
+                if state
+                    .subscribers
+                    .get(&owner)
+                    .is_some_and(|peer| !peer.daemon_runtime)
+                {
+                    state
+                        .prompt_owners
+                        .insert(self.session_id, (self.runtime_id, owner));
+                } else {
+                    state.prompt_owners.remove(&self.session_id);
+                }
             }
         }
     }
@@ -407,6 +452,10 @@ struct Outbox {
     resumable: bool,
     chunks: bool,
     provider_receipts: bool,
+    daemon_runtime: bool,
+    computer_host: bool,
+    computer_access: bool,
+    computer_previews: HashSet<(Uuid, Uuid)>,
     messages: smol::channel::Sender<QueuedFrame>,
     bytes: Arc<AtomicUsize>,
     terminal_bytes: Arc<AtomicUsize>,
@@ -440,6 +489,10 @@ impl Outbox {
                 resumable: false,
                 chunks: false,
                 provider_receipts: false,
+                daemon_runtime: false,
+                computer_host: false,
+                computer_access: false,
+                computer_previews: HashSet::new(),
                 messages,
                 bytes: Arc::default(),
                 terminal_bytes: Arc::default(),
@@ -649,11 +702,15 @@ impl Drop for Subscription<'_> {
         if let Some(outgoing) = self.hub.state.lock().subscribers.remove(&self.id) {
             outgoing.messages.close();
         }
+        if let Some(previews) = &self.hub.previews {
+            previews.disconnect(self.id);
+        }
     }
 }
 
 #[derive(Default)]
 struct HubState {
+    computer_invite: Option<(Uuid, std::time::Instant)>,
     next_subscriber_id: u64,
     task_state_revision: u64,
     settings_revision: u64,
@@ -732,6 +789,8 @@ impl From<&AgentSession> for SessionCatalogEntry {
 }
 
 struct Hub {
+    previews: Option<preview::Service>,
+    computer_host: Option<Uuid>,
     epoch: Uuid,
     shutdown: Arc<AtomicBool>,
     discovery_generation: AtomicUsize,
@@ -742,6 +801,8 @@ impl Default for Hub {
     fn default() -> Self {
         Self {
             epoch: Uuid::new_v4(),
+            previews: None,
+            computer_host: None,
             shutdown: Arc::default(),
             discovery_generation: AtomicUsize::default(),
             state: Mutex::new(HubState::default()),
@@ -765,6 +826,9 @@ impl Hub {
         let mut state = self.state.lock();
         let previous = state.active_runtimes.insert(session_id, runtime_id);
         state.prompt_owners.remove(&session_id);
+        for peer in state.subscribers.values_mut() {
+            peer.computer_previews.retain(|(id, _)| *id != session_id);
+        }
         // Once the generation changes, the old driver's eventual exit is
         // filtered out. Retire its attachment on other clients now so their
         // next prompt cannot go to a dead runtime. Terminals have no driver.
@@ -803,6 +867,9 @@ impl Hub {
         }
         let previous = state.active_runtimes.remove(&session_id);
         state.prompt_owners.remove(&session_id);
+        for peer in state.subscribers.values_mut() {
+            peer.computer_previews.retain(|(id, _)| *id != session_id);
+        }
         state
             .next_sequences
             .retain(|(candidate, _), _| *candidate != session_id);
@@ -820,6 +887,10 @@ impl Hub {
         let mut state = self.state.lock();
         if state.active_runtimes.get(&session_id) != Some(&runtime_id) {
             return Ok(());
+        }
+        if event.kind == "computerUseUpdated" {
+            drop(state);
+            return self.publish_computer_preview(session_id, runtime_id, event);
         }
         let key = (session_id, runtime_id);
         let sequence = state.next_sequences.entry(key).or_default();
@@ -987,13 +1058,13 @@ impl Hub {
         Self::broadcast_task_state_changed(&mut state, source_subscriber_id, ids);
     }
 
-    fn settings_changed(&self, source_subscriber_id: u64) {
+    fn settings_changed(&self, source_subscriber_id: Option<u64>) {
         let mut state = self.state.lock();
         state.settings_revision = state.settings_revision.saturating_add(1);
         let message = ServerMessage::SettingsChanged {
             revision: state.settings_revision,
         };
-        Self::broadcast(&mut state, message, Some(source_subscriber_id));
+        Self::broadcast(&mut state, message, source_subscriber_id);
     }
 
     fn provider_config_changed(&self, source_subscriber_id: u64, provider: ProviderKind) {
@@ -1138,6 +1209,11 @@ pub fn serve(
     let listener =
         smol::Async::new(listener).context("could not configure launcher-daemon listener")?;
     let hub = Arc::new(Hub {
+        previews: preview::Service::configured(
+            listener.get_ref().local_addr()?.port(),
+            shutdown.clone(),
+        )?,
+        computer_host: backend.computer_host().filter(|_| cfg!(debug_assertions)),
         shutdown: shutdown.clone(),
         ..Hub::default()
     });
@@ -1152,7 +1228,13 @@ pub fn serve(
     launcher_diagnostics::Event::new("daemon.serving").emit();
     let options = Arc::new(options);
     let mut active_connections = ActiveConnections::default();
+    let mut last_sweep = None::<std::time::Instant>;
     while !shutdown.load(Ordering::Acquire) {
+        if last_sweep.is_none_or(|prior| prior.elapsed() >= Duration::from_secs(30 * 60))
+            && dispatcher.schedule_asset_sweep()
+        {
+            last_sweep = Some(std::time::Instant::now());
+        }
         match listener.get_ref().accept() {
             Ok((stream, _)) => {
                 let Some(tcp) = active_connections.register(&stream)? else {
@@ -1242,8 +1324,9 @@ fn handle_connection(
         .context("WebSocket handshake failed")?;
         (socket, None)
     };
-    // Only the private loopback worker accepts a maintenance frame. The
-    // manager replaces credentials only for public business Hello frames.
+    // Credential checks precede dispatch. A manager controls only its
+    // private worker, a desktop only its own child. The public business
+    // token of an exposed child never grants supervision rights.
     let mut gateway_ticket = None;
     let hello = loop {
         match socket.read()? {
@@ -1267,22 +1350,40 @@ fn handle_connection(
                     struct Control {
                         maintenance: String,
                         token: String,
+                        #[serde(default)]
+                        confirmed: Vec<String>,
                     }
                     let Ok(control) = serde_json::from_str::<Control>(&text) else {
                         return Err(error.into());
                     };
-                    if !options.identity.as_ref().is_some_and(|id| {
+                    let managed = options.identity.as_ref().is_some_and(|id| {
                         id.installation_kind == launcher_protocol::InstallationKind::Managed
-                    }) || web_login.is_some()
-                        || !token_matches(expected_token, &control.token)
+                    });
+                    let owner = !managed
+                        && options
+                            .desktop_control
+                            .is_some_and(|key| token_matches(&key.to_string(), &control.token));
+                    if web_login.is_some()
+                        || (!control.confirmed.is_empty()
+                            && (!owner || control.maintenance != "drain"))
+                        || !(owner || (managed && token_matches(expected_token, &control.token)))
                     {
                         bail!("maintenance rejected");
                     }
-                    let blockers = if control.maintenance == "activate" {
-                        dispatcher.activate(shutdown.clone(), options.enable_background_quota);
-                        Vec::new()
-                    } else {
-                        dispatcher.maintenance(&control.maintenance)?
+                    let blockers = match control.maintenance.as_str() {
+                        "activate" if managed => {
+                            dispatcher.activate(shutdown.clone(), options.enable_background_quota);
+                            Vec::new()
+                        }
+                        "shutdown" if owner => {
+                            socket.send(Message::text("[]"))?;
+                            shutdown.store(true, Ordering::Release);
+                            return Ok(());
+                        }
+                        "drain" if owner => {
+                            dispatcher.maintenance_with_confirmation("drain", &control.confirmed)?
+                        }
+                        action => dispatcher.maintenance(action)?,
                     };
                     socket.send(Message::text(serde_json::to_string(&blockers)?))?;
                     let _ = socket.close(None);
@@ -1305,6 +1406,7 @@ fn handle_connection(
         supports_resync,
         supports_chunks,
         supports_provider_receipts,
+        supports_daemon_runtime,
         transfer_only,
         ..
     } = hello
@@ -1392,23 +1494,42 @@ fn handle_connection(
             build_id: identity.and_then(|info| info.build_id.clone()),
             epoch: Some(hub.epoch),
             installation_kind: identity.map(|info| info.installation_kind),
-            capabilities: Some(vec![
-                "daemonInfo".into(),
-                "providerReceipts".into(),
-                "compactTaskAck".into(),
-                "conditionalDrafts".into(),
-                "workspaceReceipts".into(),
-                "versionedFiles".into(),
-                "pagedResume".into(),
-                "sessionHeads".into(),
-                "subagentHistory".into(),
-                "resyncRequired".into(),
-                "responseChunks".into(),
-                "operationReview".into(),
-                "dedicatedTransfers".into(),
-                #[cfg(unix)]
-                "terminalV2".into(),
-            ]),
+            capabilities: Some({
+                let mut capabilities = vec![
+                    "daemonInfo".into(),
+                    "providerReceipts".into(),
+                    "daemonRuntime".into(),
+                    "compactTaskAck".into(),
+                    "conditionalDrafts".into(),
+                    "workspaceReceipts".into(),
+                    "hostWorkspace".into(),
+                    "conditionalSettings".into(),
+                    "guardedDiscard".into(),
+                    "guardedCommit".into(),
+                    "versionedFiles".into(),
+                    "editorDrafts".into(),
+                    "pagedResume".into(),
+                    "sessionHeads".into(),
+                    "subagentHistory".into(),
+                    "resyncRequired".into(),
+                    "responseChunks".into(),
+                    "operationReview".into(),
+                    "dedicatedTransfers".into(),
+                    "pathTransfers".into(),
+                    #[cfg(unix)]
+                    "terminalV2".into(),
+                ];
+                if hub.previews.is_some() {
+                    capabilities.push("servicePreview".into());
+                }
+                if hub.computer_host.is_some() {
+                    capabilities.push("computerUseDev".into());
+                }
+                if options.desktop_control.is_some() {
+                    capabilities.push("desktopDrain".into());
+                }
+                capabilities
+            }),
             remembered_session: remembered_session.or(gateway_ticket),
         },
     )?;
@@ -1449,6 +1570,7 @@ fn handle_connection(
     outgoing.resumable = supports_resync == Some(true);
     outgoing.chunks = supports_chunks == Some(true);
     outgoing.provider_receipts = supports_provider_receipts == Some(true);
+    outgoing.daemon_runtime = supports_daemon_runtime == Some(true);
     let mut connection = Connection::new(socket, tcp, outgoing_rx)?;
     if instance_id.is_some() {
         connection = connection.with_heartbeat(Duration::from_secs(30));
@@ -1519,7 +1641,10 @@ fn handle_connection(
                     }
                 }
                 Ok(ClientMessage::Shutdown) => {
-                    if options.allow_shutdown && web_login.is_none() {
+                    if options.allow_shutdown
+                        && options.desktop_control.is_none()
+                        && web_login.is_none()
+                    {
                         shutdown.store(true, Ordering::Release);
                         connection
                             .send_text(serde_json::to_string(&ServerMessage::ShuttingDown)?)?;
@@ -1617,6 +1742,7 @@ fn transfer_command(command: &Command) -> bool {
     matches!(
         command,
         Command::StoreBlob { .. }
+            | Command::Transfer { .. }
             | Command::ImportAttachment { .. }
             | Command::ReadBlob { .. }
             | Command::ReadAttachment { .. }
@@ -1640,6 +1766,8 @@ fn command_targets_runtime(command: &Command) -> bool {
         command,
         Command::AttachSession
             | Command::Start { .. }
+            | Command::StartTask { .. }
+            | Command::ReadRuntimeOptions
             | Command::CommitSession { .. }
             | Command::ResolveOperation { .. }
             | Command::Prompt { .. }
@@ -1647,7 +1775,10 @@ fn command_targets_runtime(command: &Command) -> bool {
             | Command::Goal { .. }
             | Command::RenameSession { .. }
             | Command::Cancel
+            | Command::CancelTurn { .. }
             | Command::CancelComputerUse
+            | Command::WatchComputerUse { .. }
+            | Command::StopComputerUse { .. }
             | Command::RefreshBackgroundWork
             | Command::StopBackgroundWork { .. }
             | Command::Respond { .. }
@@ -1704,6 +1835,7 @@ fn durable_operation(command: &Command) -> bool {
             | Command::ResolveOperation { .. }
             | Command::Prompt { .. }
             | Command::Cancel
+            | Command::CancelTurn { .. }
             | Command::Respond { .. }
             | Command::RespondUserInput { .. }
             | Command::Fork { .. }
@@ -1724,14 +1856,32 @@ fn process_request(
     let notification = request_id.is_nil();
     let session_id = request.session_id;
     let runtime_id = request.runtime_id;
-    let cacheable = !crate::daemon::discovery::is_discovery(&request.command)
+    let cacheable = !matches!(request.command, Command::Transfer { .. })
+        && !crate::daemon::discovery::is_discovery(&request.command)
         && !durable_operation(&request.command)
         && !terminal_command(&request.command)
         && !matches!(
             request.command,
-            Command::AttachSession | Command::SessionHead | Command::ReviewOperations
+            Command::AuthorizeComputerUse { .. }
+                | Command::SetComputerUse { .. }
+                | Command::RevokeComputerApp { .. }
+                | Command::InviteComputerUse
+                | Command::WatchComputerUse { .. }
+                | Command::StopComputerUse { .. }
+                | Command::CancelComputerUse
+        )
+        && !matches!(
+            request.command,
+            Command::AttachSession
+                | Command::StartTask { .. }
+                | Command::ReadRuntimeOptions
+                | Command::SessionHead
+                | Command::ReviewOperations
         );
-    let publishes_session = matches!(request.command, Command::CommitSession { .. });
+    let publishes_session = matches!(
+        request.command,
+        Command::CommitSession { .. } | Command::Prompt { .. } | Command::ApplyOptions { .. }
+    );
     let task_catalog_action = task_catalog_action(&request.command);
     // The hub owns the generation across idle mailbox retirement. Close only
     // the addressed generation unless the operation invalidates the session.
@@ -1740,7 +1890,13 @@ fn process_request(
         Command::RemoveSession => Some(None),
         _ => None,
     };
-    let updates_settings = matches!(&request.command, Command::UpdateSettings { .. });
+    let updates_settings = matches!(
+        &request.command,
+        Command::SetComputerUse { .. }
+            | Command::RevokeComputerApp { .. }
+            | Command::UpdateSettings { .. }
+            | Command::PatchSettings { .. }
+    );
     let provider_config_mutation = match &request.command {
         Command::UpsertProviderSkill { provider, .. }
         | Command::DeleteProviderSkill { provider, .. }
@@ -1758,7 +1914,10 @@ fn process_request(
             | Command::CompareComposerDraftChanges { .. }
             | Command::RemoveSession
     );
-    let starts_runtime = matches!(&request.command, Command::Start { .. });
+    let starts_runtime = matches!(
+        &request.command,
+        Command::Start { .. } | Command::StartTask { .. }
+    );
     let diagnostic = outgoing.request_diagnostic(&request);
     let (mut outcome, executed) = if !notification
         && cacheable
@@ -1918,7 +2077,7 @@ fn process_request(
             );
         }
         if updates_settings && matches!(&outcome, ResponseOutcome::Ok { .. }) {
-            hub.settings_changed(source_subscriber_id);
+            hub.settings_changed(Some(source_subscriber_id));
         }
         if let Some(provider) = provider_config_mutation
             && matches!(&outcome, ResponseOutcome::Ok { .. })
@@ -2029,9 +2188,11 @@ fn task_catalog_action(command: &Command) -> TaskCatalogAction {
             projects: projects.clone(),
             compact_ack: *compact_ack == Some(true),
         },
-        Command::RemoveSession | Command::ForkSessionFromResponse { .. } => {
-            TaskCatalogAction::Changed
+        Command::Workspace {
+            operation: crate::WorkspaceOperation::EnsureProject { .. },
         }
+        | Command::RemoveSession
+        | Command::ForkSessionFromResponse { .. } => TaskCatalogAction::Changed,
         _ => TaskCatalogAction::None,
     }
 }
@@ -2243,6 +2404,7 @@ mod tests {
                     sessions: self.sessions.lock().clone(),
                     default_cwd: PathBuf::from("/tmp"),
                     projectless_root: Some(PathBuf::from("/tmp/.launcher/projects")),
+                    home_directory: None,
                 }),
                 _ => Ok(ResponsePayload::Ack),
             }
@@ -2345,6 +2507,7 @@ mod tests {
                     expected_instance_id: None,
                     supports_chunks: None,
                     supports_provider_receipts: None,
+                    supports_daemon_runtime: None,
                     transfer_only: None,
                 },
             )
@@ -2419,7 +2582,7 @@ mod tests {
         let (observer_tx, observer_rx) = test_outbox();
         hub.subscribe(&[], observer_tx);
 
-        hub.settings_changed(source_id);
+        hub.settings_changed(Some(source_id));
         assert!(source_rx.try_recv().is_err());
         assert!(matches!(
             observer_rx.recv_timeout(Duration::from_secs(1)),
@@ -2691,7 +2854,10 @@ mod tests {
             if !enabled {
                 settings.disabled_providers.push(provider);
             }
-            request(Command::UpdateSettings { settings });
+            let ResponsePayload::Settings { settings: base } = request(Command::GetSettings) else {
+                panic!()
+            };
+            request(Command::PatchSettings { base, settings });
         };
         let samples = || match request(Command::LoadQuotaHistory { provider }) {
             ResponsePayload::QuotaHistory { samples, .. } => samples,
@@ -2759,6 +2925,7 @@ mod tests {
 
         let stale_client = DaemonClient::connect(&address.to_string(), "secret".into()).unwrap();
         let remover = DaemonClient::connect(&address.to_string(), "secret".into()).unwrap();
+        std::fs::create_dir_all(root.join("repo")).unwrap();
         let project = Project::from_path(root.join("repo"));
         let mut session = AgentSession::new(project.id, ProviderKind::Codex);
         session.begin_turn("persist me");
@@ -2888,6 +3055,7 @@ mod tests {
                 expected_instance_id: None,
                 supports_chunks: None,
                 supports_provider_receipts: None,
+                supports_daemon_runtime: None,
                 transfer_only: None,
             },
         )
@@ -3091,10 +3259,16 @@ mod tests {
             [
                 "daemonInfo",
                 "providerReceipts",
+                "daemonRuntime",
                 "compactTaskAck",
                 "conditionalDrafts",
                 "workspaceReceipts",
+                "hostWorkspace",
+                "conditionalSettings",
+                "guardedDiscard",
+                "guardedCommit",
                 "versionedFiles",
+                "editorDrafts",
                 "pagedResume",
                 "sessionHeads",
                 "subagentHistory",
@@ -3102,6 +3276,7 @@ mod tests {
                 "responseChunks",
                 "operationReview",
                 "dedicatedTransfers",
+                "pathTransfers",
                 #[cfg(unix)]
                 "terminalV2",
             ]
@@ -4243,12 +4418,15 @@ mod tests {
         let binary = root.join("codex");
         std::fs::write(&binary, include_str!("driver/fixtures/codex_fork.sh")).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let settings = DaemonSettingsStore::open(root.join("settings.json")).unwrap();
+        let mut config = settings.get();
+        config.provider_binary_overrides.insert(
+            launcher_protocol::model::ProviderKind::Codex,
+            binary.to_string_lossy().into_owned(),
+        );
+        settings.replace(config).unwrap();
         let backend = Arc::new(
-            LauncherBackend::new(
-                DaemonSettingsStore::open(root.join("settings.json")).unwrap(),
-                StateStore::daemon(root.join("app.db")),
-            )
-            .unwrap(),
+            LauncherBackend::new(settings, StateStore::daemon(root.join("app.db"))).unwrap(),
         );
         let hub = Arc::new(Hub::default());
         let (tx, rx) = test_outbox();
@@ -4612,6 +4790,7 @@ mod tests {
                 sessions: Vec::new(),
                 default_cwd: PathBuf::new(),
                 projectless_root: None,
+                home_directory: None,
             },
             ResponsePayload::Session { session: None },
         ] {
@@ -4702,6 +4881,24 @@ mod tests {
         let dispatcher = RequestDispatcher::new(backend, Arc::new(Hub::default())).unwrap();
         drop(dispatcher);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn online_daemon_runtime_clears_legacy_owner_without_waiting_for_socket_close() {
+        let hub = Arc::new(Hub::default());
+        let (legacy, _old_rx) = test_outbox();
+        let (mut modern, _new_rx) = test_outbox();
+        modern.daemon_runtime = true;
+        let (old, _) = hub.subscribe(&[], legacy);
+        let (new, _) = hub.subscribe(&[], modern);
+        let mut sink = hub.event_sink(Uuid::new_v4(), Uuid::new_v4());
+        sink.is_prompt_request = true;
+        sink.begin_runtime().commit();
+        for (peer, ready) in [(old, false), (new, true), (old, false)] {
+            sink.subscriber_id = Some(peer);
+            sink.claim_prompt_owner();
+            assert_eq!(sink.can_resume_queue(), ready);
+        }
     }
 
     #[test]
@@ -4957,6 +5154,118 @@ mod tests {
             self.handled.send((request.session_id, command)).unwrap();
             Ok(ResponsePayload::Ack)
         }
+    }
+
+    #[test]
+    fn desktop_maintenance_requires_child_control_and_counts_unseen_work() -> anyhow::Result<()> {
+        struct Busy;
+        impl Backend for Busy {
+            fn handle(&self, _: Request, _: EventSink) -> anyhow::Result<ResponsePayload> {
+                Ok(ResponsePayload::Ack)
+            }
+            fn maintenance_blockers(&self) -> Vec<(&'static str, usize)> {
+                vec![
+                    ("activeTerminals", 2),
+                    ("activeTurns", 1),
+                    ("pendingWrites", 1),
+                ]
+            }
+        }
+        let owner = Uuid::new_v4();
+        let public = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let hub = Arc::new(Hub::default());
+        let dispatcher = Arc::new(RequestDispatcher::new(Arc::new(Busy), hub.clone())?);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let open = || -> anyhow::Result<_> {
+            let listener = listener.try_clone()?;
+            let dispatcher = dispatcher.clone();
+            let hub = hub.clone();
+            let stopped = stopped.clone();
+            let server = std::thread::spawn(move || {
+                let (tcp, _) = listener.accept()?;
+                handle_connection(
+                    (tcp.try_clone()?, Arc::new(tcp)),
+                    &public.to_string(),
+                    dispatcher,
+                    hub,
+                    stopped,
+                    &ServerOptions {
+                        desktop_control: Some(owner),
+                        ..Default::default()
+                    },
+                    &mut Diagnostic::new("connection.failed"),
+                )
+            });
+            let tcp = TcpStream::connect(address)?;
+            tcp.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let (socket, _) = tungstenite::client(format!("ws://{address}/v1"), tcp)?;
+            Ok((socket, server))
+        };
+        let (mut socket, server) = open()?;
+        write_json(
+            &mut socket,
+            &json!({ "maintenance": "shutdown", "token": public }),
+        )?;
+        assert!(server.join().unwrap().is_err());
+        assert!(!stopped.load(Ordering::Acquire));
+        let (mut socket, server) = open()?;
+        write_json(
+            &mut socket,
+            &json!({
+                "type":"hello", "token": public, "clientId":Uuid::new_v4(), "protocolVersion": PROTOCOL_VERSION
+            }),
+        )?;
+        assert!(matches!(
+            serde_json::from_str::<ServerMessage>(socket.read()?.to_text()?)?,
+            ServerMessage::Hello { .. }
+        ));
+        write_json(&mut socket, &ClientMessage::Shutdown)?;
+        assert!(matches!(
+            serde_json::from_str::<ServerMessage>(socket.read()?.to_text()?)?,
+            ServerMessage::Rejected { .. }
+        ));
+        drop(socket);
+        let _ = server.join().unwrap();
+        assert!(!stopped.load(Ordering::Acquire));
+        let blockers = ["activeTerminals:2", "activeTurns:1", "pendingWrites:1"];
+        for (action, confirmed) in [
+            ("inspect", &[][..]),
+            ("drain", &[][..]),
+            ("drain", &blockers[1..]),
+            ("drain", &blockers[..]),
+            ("resume", &[][..]),
+            ("shutdown", &[][..]),
+        ] {
+            let (mut socket, server) = open()?;
+            write_json(
+                &mut socket,
+                &json!({ "maintenance": action, "token": owner, "confirmed": confirmed }),
+            )?;
+            let response: Vec<String> = serde_json::from_str(socket.read()?.to_text()?)?;
+            server.join().unwrap()?;
+            if action == "shutdown" {
+                assert!(response.is_empty() && stopped.load(Ordering::Acquire));
+            } else if action == "drain" && confirmed == blockers {
+                assert!(response.is_empty());
+                assert!(
+                    dispatcher.transfer().is_err(),
+                    "a new transfer raced shutdown"
+                );
+            } else if action == "resume" {
+                assert!(response.is_empty());
+                assert!(dispatcher.transfer().is_ok());
+            } else {
+                assert_eq!(response, blockers);
+                assert!(
+                    dispatcher.transfer().is_ok(),
+                    "a changed blocker must leave the service open"
+                );
+                assert!(!stopped.load(Ordering::Acquire));
+            }
+        }
+        Ok(())
     }
 
     #[test]

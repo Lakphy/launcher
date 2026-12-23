@@ -451,6 +451,22 @@ impl Launcher {
         }
     }
 
+    fn show_provider_location(&mut self, path: &Path, directory: bool, cx: &mut Context<Self>) {
+        let folder = if directory {
+            Some(path.to_owned())
+        } else {
+            let raw = path.to_string_lossy();
+            let windows = raw.starts_with("\\\\") || raw.as_bytes().get(1) == Some(&b':');
+            raw.rfind(|c| c == '/' || (windows && c == '\\'))
+                .map(|i| PathBuf::from(&raw[..=i]))
+        };
+        self.pick_host_path(HostPickerMode::File, folder, cx, |_, path, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                path.to_string_lossy().into_owned(),
+            ));
+        });
+    }
+
     pub(super) fn active_provider_project_root(&self) -> Option<PathBuf> {
         self.selected_workspace_path()
             .map(std::path::Path::to_path_buf)
@@ -526,6 +542,7 @@ impl Launcher {
         self.provider_page.inspection_errors.remove(&provider);
 
         let daemon = self.daemon.client();
+        let origin = daemon.clone();
         let started = Instant::now();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -565,6 +582,13 @@ impl Launcher {
                     return;
                 }
                 this.provider_page.inspection_pending.remove(&provider);
+                if origin.is_disconnected()
+                    || !origin.same_connection(&this.daemon.client())
+                    || this.current_inspection_context(provider) != context_key
+                {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(snapshot) => {
                         this.provider_page.inspection_errors.remove(&provider);
@@ -1403,7 +1427,7 @@ impl Launcher {
             let copied = self.control_was_copied(&copy_id);
             let copy_value = full_path.clone();
             let copy_id_click = copy_id.clone();
-            let local_reveal = (!self.daemon.is_remote()).then(|| PathBuf::from(&full_path));
+            let host_executable = PathBuf::from(&full_path);
 
             install_card = install_card.child(
                 div()
@@ -1457,7 +1481,8 @@ impl Launcher {
                             this.show_control_copied(&copy_id_click, cx);
                         }),
                     )
-                    .when_some(local_reveal, |row, reveal_path| {
+                    .map(|row| {
+                        let reveal_path = host_executable;
                         row.child(
                             outlined_icon_button(
                                 SharedString::from(format!("reveal-bin-{}", provider.id())),
@@ -1471,8 +1496,8 @@ impl Launcher {
                                 tokens::size::ICON_XS,
                                 theme.text_secondary,
                             ))
-                            .on_activation(cx, move |_, _, cx| {
-                                crate::platform::reveal_in_file_manager(&reveal_path, cx);
+                            .on_activation(cx, move |this, _, cx| {
+                                this.show_provider_location(&reveal_path, false, cx);
                             }),
                         )
                     }),
@@ -1539,6 +1564,33 @@ impl Launcher {
                             self.provider_path_input.clone(),
                         )
                         .flex_1(),
+                    )
+                    .child(
+                        outlined_icon_button("provider-path-browse", ButtonSize::Sm, false, theme)
+                            .tooltip(Tooltip::text(tr!("file_picker.show_files")))
+                            .child(icon(
+                                "icons/folder-open.svg",
+                                tokens::size::ICON_XS,
+                                theme.text_secondary,
+                            ))
+                            .on_activation(cx, move |this, _, cx| {
+                                this.pick_host_path(
+                                    HostPickerMode::File,
+                                    None,
+                                    cx,
+                                    move |this, path, cx| {
+                                        if this.active_page == Some(AppPage::Provider(provider)) {
+                                            this.provider_path_input.update(cx, |field, cx| {
+                                                field.set_content(
+                                                    path.to_string_lossy().into_owned(),
+                                                    cx,
+                                                )
+                                            });
+                                            cx.notify();
+                                        }
+                                    },
+                                );
+                            }),
                     )
                     .child(apply_path_btn)
                     .when(override_value.is_some(), |row| row.child(reset_path_btn)),
@@ -1626,8 +1678,7 @@ impl Launcher {
             .child(cap_pills);
 
         if let Some(config_dir) = config_dir {
-            let expanded = expand_tilde_path(&config_dir, self.home_directory.as_deref());
-            let reveal_target = (!self.daemon.is_remote()).then_some(expanded);
+            let reveal_target = PathBuf::from(&config_dir);
             let copy_val = config_dir.clone();
             let copy_key = format!("provider-cfg-dir-{}", provider.id());
             let copied = self.control_was_copied(&copy_key);
@@ -1684,7 +1735,8 @@ impl Launcher {
                             this.show_control_copied(&copy_key, cx);
                         }),
                     )
-                    .when_some(reveal_target, |row, path| {
+                    .map(|row| {
+                        let path = reveal_target;
                         row.child(
                             outlined_icon_button(
                                 SharedString::from(format!("reveal-cfg-{}", provider.id())),
@@ -1698,8 +1750,8 @@ impl Launcher {
                                 tokens::size::ICON_XS,
                                 theme.text_secondary,
                             ))
-                            .on_activation(cx, move |_, _, cx| {
-                                crate::platform::reveal_in_file_manager(&path, cx);
+                            .on_activation(cx, move |this, _, cx| {
+                                this.show_provider_location(&path, true, cx);
                             }),
                         )
                     }),
@@ -3236,10 +3288,7 @@ impl Launcher {
         let copy_text = skill.slash_invocation.clone();
         let copy_key = format!("skill-copy-{}-{}-{}", provider.id(), idx, skill.name);
         let copied = self.control_was_copied(&copy_key);
-        let reveal_path = (!self.daemon.is_remote())
-            .then(|| skill.path.as_deref())
-            .flatten()
-            .map(|p| expand_tilde_path(p, self.home_directory.as_deref()));
+        let reveal_path = skill.path.as_deref().map(PathBuf::from);
         let editable_path = skill.editable.then(|| skill.path.clone()).flatten();
         let delete_busy = editable_path.as_ref().is_some_and(|path| {
             self.provider_page.pending_deletes.contains(
@@ -3402,8 +3451,8 @@ impl Launcher {
                                 tokens::size::ICON_XS,
                                 theme.text_secondary,
                             ))
-                            .on_activation(cx, move |_, _, cx| {
-                                crate::platform::reveal_in_file_manager(&path, cx);
+                            .on_activation(cx, move |this, _, cx| {
+                                this.show_provider_location(&path, false, cx);
                             }),
                         )
                     })
@@ -4058,8 +4107,7 @@ impl Launcher {
         let mut rows = div().mt(px(8.0)).flex().flex_col();
         let total = dirs.len();
         for (idx, dir) in dirs.iter().enumerate() {
-            let reveal_path = (!self.daemon.is_remote() && dir.exists)
-                .then(|| expand_tilde_path(&dir.path, self.home_directory.as_deref()));
+            let reveal_path = dir.exists.then(|| PathBuf::from(&dir.path));
             let copy_val = dir.path.clone();
             let copy_key = format!("{id_prefix}-{idx}-{}", dir.path);
             let copied = self.control_was_copied(&copy_key);
@@ -4128,8 +4176,8 @@ impl Launcher {
                                 tokens::size::ICON_XS,
                                 theme.text_secondary,
                             ))
-                            .on_activation(cx, move |_, _, cx| {
-                                crate::platform::reveal_in_file_manager(&path, cx);
+                            .on_activation(cx, move |this, _, cx| {
+                                this.show_provider_location(&path, true, cx);
                             }),
                         )
                     }),
@@ -4392,20 +4440,6 @@ fn skill_source_label(source: &str) -> String {
         "cli" => tr!("provider_page.source_cli"),
         other => other.to_owned(),
     }
-}
-
-fn expand_tilde_path(raw: &str, home: Option<&Path>) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = home
-    {
-        return home.join(rest);
-    }
-    if raw == "~"
-        && let Some(home) = home
-    {
-        return home.to_path_buf();
-    }
-    PathBuf::from(raw)
 }
 
 #[cfg(test)]

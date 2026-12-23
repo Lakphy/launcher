@@ -1,6 +1,5 @@
 use super::right_panel::{DiffRowStyle, render_diff_code_row};
 use super::*;
-use base64::Engine as _;
 use gpui::{List, ScrollDelta};
 
 mod row;
@@ -1187,7 +1186,7 @@ impl Launcher {
             .with_link_handler(self.markdown_link_handler.clone())
             .with_streaming_animation(animate_streaming);
         if let Some(workspace) = self.selected_workspace_path() {
-            ctx = ctx.with_base_dir(workspace.to_path_buf());
+            ctx = ctx.with_image_scope(self.host_images.scope(workspace, None));
         }
         ctx
     }
@@ -2106,6 +2105,8 @@ impl Launcher {
                     detail_card = detail_card.child(render_activity_image(
                         image_url,
                         image,
+                        self.selected_workspace_path()
+                            .map(|root| self.host_images.scope(root, None)),
                         id,
                         image_index,
                         theme,
@@ -2475,6 +2476,7 @@ fn activity_scroll_guard(viewport: ActivityScrollViewport, live: bool) -> impl I
 fn render_activity_image(
     image_url: &str,
     image: Option<Arc<gpui::Image>>,
+    scope: Option<md::host_image::ImageScope>,
     activity_id: Uuid,
     image_index: usize,
     theme: &Theme,
@@ -2512,28 +2514,14 @@ fn render_activity_image(
             .into_any_element();
     };
 
-    match decode_activity_image(image_url) {
-        Some(image) => img(image),
-        None => img(image_url.to_owned()),
-    }
-    .id(id)
-    .w(px(ACTIVITY_IMAGE_WIDTH))
-    .max_w(gpui::relative(1.0))
-    .max_h(px(ACTIVITY_IMAGE_HEIGHT))
-    .mt(tokens::space::sm())
-    .rounded(tokens::radius::xs())
-    .object_fit(ObjectFit::Contain)
-    .into_any_element()
-}
-
-fn decode_activity_image(image_url: &str) -> Option<std::sync::Arc<gpui::Image>> {
-    let (header, encoded) = image_url.split_once(",")?;
-    let mime_type = header.strip_prefix("data:")?.split(';').next()?;
-    let format = gpui::ImageFormat::from_mime_type(mime_type)?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .ok()?;
-    (!bytes.is_empty()).then(|| std::sync::Arc::new(gpui::Image::from_bytes(format, bytes)))
+    md::render::build_img_element(image_url, id, scope.as_ref())
+        .w(px(ACTIVITY_IMAGE_WIDTH))
+        .max_w(gpui::relative(1.0))
+        .max_h(px(ACTIVITY_IMAGE_HEIGHT))
+        .mt(tokens::space::sm())
+        .rounded(tokens::radius::xs())
+        .object_fit(ObjectFit::Contain)
+        .into_any_element()
 }
 
 #[cfg(test)]

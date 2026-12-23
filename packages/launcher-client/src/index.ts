@@ -30,3 +30,14 @@ export * from "./quota";
 export * from "./usage";
 export * from "./service";
 export * from "./terminal";
+
+export * from "./host-files";
+
+export * from "./path-tags";
+export * from "./transfers";
+
+export * from "./computer-use";
+export * from "./host-preview";
+
+export * from "./editor-drafts";
+export * from "./unread";

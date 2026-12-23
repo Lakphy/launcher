@@ -53,7 +53,6 @@ export class ComposerDraftSaveTracker {
 export class ComposerDraftWriteQueue {
   private tail: Promise<void> = Promise.resolve();
   private writers = new Map<string, ComposerDraftWriter>();
-  private hiddenAttachments = new Map<string, ComposerDraftAttachment[]>();
   private queued = 0;
 
   constructor(private readonly newId: () => string = () => crypto.randomUUID()) {}
@@ -72,13 +71,6 @@ export class ComposerDraftWriteQueue {
     const writer = this.writers.get(key);
     if (this.busy || writer?.recovering || writer?.failed) return false;
     this.writers.set(key, new ComposerDraftWriter(target, drafts, this.newId));
-    // Mobile New Task can only edit and submit text. Keep attachments from
-    // the other clients under the original project even when clearing text.
-    if (target.type === 'newSession') {
-      const attachments = drafts.new_sessions?.[target.projectId]?.attachments;
-      if (attachments?.length) this.hiddenAttachments.set(key, attachments);
-      else this.hiddenAttachments.delete(key);
-    }
     return true;
   }
 
@@ -94,9 +86,7 @@ export class ComposerDraftWriteQueue {
     const writer = this.writers.get(key) ?? new ComposerDraftWriter(target, undefined, this.newId);
     this.writers.set(key, writer);
     return this.enqueue(async () => {
-      const attachments = this.hiddenAttachments.get(key);
-      const value = attachments ? { ...draft, attachments } : draft;
-      if (await writer.save(client, value) === 'conflict') onConflict();
+      if (await writer.save(client, draft) === 'conflict') onConflict();
     });
   }
 
@@ -132,6 +122,7 @@ export class NewTaskDrafts {
 }
 
 export interface NewTaskDraft {
+  attachments?: ComposerDraftAttachment[];
   text: string;
   projectId: string | null;
   lastHydratedTarget: string | null;

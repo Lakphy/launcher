@@ -558,7 +558,11 @@ fn replayed_control_never_clears_a_reused_request_identifier() -> anyhow::Result
         request_id: "a".into(),
         title: "Review".into(),
         detail: String::new(),
-        options: vec![],
+        options: vec![crate::model::PermissionOption {
+            id: "deny".into(),
+            label: "Deny".into(),
+            allow: false,
+        }],
     };
     let answer = || {
         r.backend.tasks.control(
@@ -622,6 +626,40 @@ fn offline_followup_uses_captured_transport_and_original_message_id() -> anyhow:
         *r.driver.prompts.lock(),
         ["expanded", "template in workspace A"]
     );
+    Ok(())
+}
+
+#[test]
+fn replaced_checkout_cannot_consume_a_queued_prompt_or_a_fresh_send() -> anyhow::Result<()> {
+    let r = Runtime::new(ProviderKind::Codex)?;
+    let tasks = &r.backend.tasks;
+    let cwd = r.root.join("checkout");
+    std::fs::create_dir(&cwd)?;
+    {
+        let mut seeds = tasks.seeds.lock();
+        let seed = seeds.get_mut(&r.id).unwrap();
+        seed.cwd = cwd.clone();
+        seed.workspace_identity = Some(runtime_start::WorkspaceIdentity::read(&cwd)?);
+    }
+    let turn = r.submit(RuntimeMode::FullAccess, None)?;
+    let q = QueuedMessage::new("queued");
+    r.steer(turn, &q)?;
+    r.emit(DriverEvent::SteerRejected {
+        message: q.content.clone(),
+        reason: "busy".into(),
+    })?;
+    r.emit(DriverEvent::TurnFinished {
+        success: true,
+        summary: None,
+    })?;
+    std::fs::write(cwd.join("edited"), "ok")?;
+    tasks.validate_workspace(r.id)?;
+    std::fs::rename(&cwd, r.root.join("previous"))?;
+    std::fs::create_dir(&cwd)?;
+    assert!(tasks.resume_queue(r.id, r.rid, &r.sink, true).is_err());
+    assert!(r.submit(RuntimeMode::FullAccess, None).is_err());
+    assert_eq!(r.driver.prompts.lock().len(), 1);
+    assert_eq!(r.session().queued_messages[0].id, q.id);
     Ok(())
 }
 
@@ -820,7 +858,11 @@ fn startup_request_can_be_restored_and_answered_before_first_prompt() -> anyhow:
         request_id: "init".into(),
         title: "Review".into(),
         detail: String::new(),
-        options: vec![],
+        options: vec![crate::model::PermissionOption {
+            id: "deny".into(),
+            label: "Deny".into(),
+            allow: false,
+        }],
     })?;
     assert_eq!(tasks.pending_challenges(r.id).len(), 1);
     tasks.control(
@@ -870,5 +912,198 @@ fn a_stale_observer_cannot_steer_after_a_permission_change() -> anyhow::Result<(
     assert!(r.session().pending_steers.is_none());
     attempt(RuntimeMode::Ask, Some(1))?;
     assert_eq!(*r.driver.steers.lock(), ["interject"]);
+    Ok(())
+}
+
+#[test]
+fn cancelled_parked_or_unanswered_turns_cannot_consume_the_queue() -> anyhow::Result<()> {
+    for scenario in ["cancel", "park", "permission", "failed", "moved"] {
+        let r = Runtime::new(ProviderKind::Codex)?;
+        let turn_id = r.submit(RuntimeMode::FullAccess, None)?;
+        let tasks = &r.backend.tasks;
+        let q = QueuedMessage::new("pending");
+        r.steer(turn_id, &q)?;
+        r.emit(DriverEvent::SteerRejected {
+            message: q.content.clone(),
+            reason: "busy".into(),
+        })?;
+        assert!(tasks.check_restart(r.id, false).is_err());
+        match scenario {
+            "cancel" => {
+                tasks.control(
+                    r.id,
+                    r.rid,
+                    Uuid::new_v4(),
+                    Command::CancelTurn { turn_id },
+                    &r.sink,
+                )?;
+            }
+            "permission" => {
+                r.emit(DriverEvent::Permission {
+                    request_id: "permission".into(),
+                    title: "Review".into(),
+                    detail: String::new(),
+                    options: vec![crate::model::PermissionOption {
+                        id: "only".into(),
+                        label: "Check".into(),
+                        allow: false,
+                    }],
+                })?;
+                assert!(
+                    tasks
+                        .control(
+                            r.id,
+                            r.rid,
+                            Uuid::new_v4(),
+                            Command::Respond {
+                                request_id: "permission".into(),
+                                option_id: "not-offered".into()
+                            },
+                            &r.sink
+                        )
+                        .is_err()
+                );
+                assert_eq!(tasks.pending_challenges(r.id).len(), 1);
+            }
+            "park" => r.emit(DriverEvent::TurnParked)?,
+            "moved" => tasks.task_state.lock().projects[0].path.push("moved"),
+            _ => {}
+        }
+        if scenario != "park" {
+            r.emit(DriverEvent::TurnFinished {
+                success: scenario != "failed",
+                summary: None,
+            })?;
+        }
+        let result = tasks.resume_queue(r.id, r.rid, &r.sink, true);
+        if scenario == "moved" {
+            assert!(result.is_err());
+        } else {
+            assert!(!result?);
+        }
+        if scenario == "cancel" {
+            assert_eq!(r.session().turns[0].status, TurnStatus::Interrupted);
+        }
+        assert_eq!(r.session().queued_messages[0].id, q.id);
+        assert_eq!(*r.driver.prompts.lock(), ["expanded"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn delayed_cancel_cannot_stop_the_next_turn_on_the_same_provider() -> anyhow::Result<()> {
+    let r = Runtime::new(ProviderKind::Codex)?;
+    let old = r.submit(RuntimeMode::FullAccess, None)?;
+    r.emit(DriverEvent::TurnFinished {
+        success: true,
+        summary: None,
+    })?;
+    let new = r.submit(RuntimeMode::FullAccess, None)?;
+    let tasks = &r.backend.tasks;
+    assert!(
+        tasks
+            .control(
+                r.id,
+                r.rid,
+                Uuid::new_v4(),
+                Command::CancelTurn { turn_id: old },
+                &r.sink
+            )
+            .is_err()
+    );
+    assert_eq!(r.session().active_turn_id(), Some(new));
+    assert!(!tasks.cancelling.lock().contains(&r.id));
+    Ok(())
+}
+
+#[test]
+fn inline_paths_reach_driver_exactly_once_and_missing_files_pause_submission() -> anyhow::Result<()>
+{
+    use launcher_protocol::attachments::{PathSource, PathTag};
+    let rt = Runtime::new(ProviderKind::Codex)?;
+    let path = rt.root.join("图 🙂.png");
+    let prefix = "对照🙂\n";
+    let text = format!("{prefix}{} 修改 @src/", path.display());
+    let start = prefix.encode_utf16().count();
+    let item = crate::model::MessageAttachment {
+        path: path.clone(),
+        name: "图 🙂.png".into(),
+        mention: path.display().to_string(),
+        is_image: true,
+        is_dir: false,
+        blob_reference: None,
+        tag: Some(PathTag {
+            id: "tag".into(),
+            start,
+            end: start + path.to_string_lossy().encode_utf16().count(),
+            source: PathSource::Original,
+        }),
+    };
+    let turn = Uuid::new_v4();
+    let request = Uuid::new_v4();
+    let command = Command::Prompt {
+        prompt: text.clone(),
+        turn_id: Some(turn),
+        message_id: Some(Uuid::new_v4()),
+        context: Some(Box::new(TurnContext {
+            expected: options(RuntimeMode::FullAccess),
+            revision: None,
+            display_content: Some(text.clone()),
+            attachments: vec![item.clone()],
+        })),
+    };
+    let submit = || {
+        rt.backend
+            .tasks
+            .submit(rt.id, rt.rid, request, &command, &rt.sink)
+    };
+    assert!(submit().is_err());
+    assert!(rt.driver.prompts.lock().is_empty());
+    std::fs::write(&path, [0, 255, 1])?;
+    submit()?;
+    let steer = QueuedMessage::with_presentation(text.clone(), Some(text.clone()), vec![item]);
+    rt.steer(turn, &steer)?;
+    assert_eq!(*rt.driver.steers.lock(), [text.clone()]);
+    std::fs::remove_file(path)?;
+    submit()?;
+    assert_eq!(*rt.driver.prompts.lock(), [text]);
+    Ok(())
+}
+
+#[test]
+fn an_unobserved_completion_survives_restart_and_old_read_receipts() -> anyhow::Result<()> {
+    let r = Runtime::new(ProviderKind::Codex)?;
+    let finish = |success| -> anyhow::Result<Uuid> {
+        let turn = r.submit(RuntimeMode::FullAccess, None)?;
+        r.emit(DriverEvent::TurnFinished {
+            success,
+            summary: None,
+        })?;
+        Ok(turn)
+    };
+    let first = finish(true)?;
+    let store = &r.backend.settings;
+    let base = store.get();
+    let id = r.id.to_string();
+    assert_eq!(base.extra["workspace_unread"], serde_json::json!([id]));
+    assert_eq!(base.extra["workspace_unread_turns"][&id], first.to_string());
+    let reopened = DaemonSettingsStore::open(r.root.join("settings.json"))?;
+    assert_eq!(reopened.get(), base);
+    drop(reopened);
+    let second = finish(true)?;
+    let mut ack = base.clone();
+    ack.extra
+        .insert("workspace_unread".into(), serde_json::json!([]));
+    let current = store.patch(&base, &ack)?;
+    assert_eq!(
+        current.extra["workspace_unread_turns"][&id],
+        second.to_string()
+    );
+    assert_eq!(current.extra["workspace_unread"], serde_json::json!([id]));
+    let read = store.patch(&current, &ack)?;
+    assert_eq!(read.extra["workspace_unread"], serde_json::json!([]));
+    assert!(read.extra["workspace_unread_turns"].get(&id).is_none());
+    finish(false)?;
+    assert_eq!(store.get(), read);
     Ok(())
 }

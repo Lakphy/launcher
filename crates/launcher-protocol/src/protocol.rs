@@ -113,6 +113,10 @@ pub enum ClientMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         supports_provider_receipts: Option<bool>,
+        /// This client only observes queued turns and background work.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        supports_daemon_runtime: Option<bool>,
         /// Negotiated attachment socket. It carries no subscription or replay.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -216,6 +220,16 @@ pub enum Command {
     Start {
         options: WireDriverStartOptions,
     },
+    /// The host resolves executable, workspace and resume cursor. A missing
+    /// expected generation means attach-or-start, never replace.
+    StartTask {
+        project_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_runtime_id: Option<Uuid>,
+        options: WireDriverStartOptions,
+    },
+    ReadRuntimeOptions,
     Prompt {
         prompt: String,
         /// The ids the submitting client already gave this turn and its user
@@ -247,7 +261,29 @@ pub enum Command {
         context: Option<Box<TurnContext>>,
     },
     Cancel,
+    /// Stop exactly the observed turn, even if its runtime has been reused.
+    CancelTurn {
+        turn_id: Uuid,
+    },
     CancelComputerUse,
+    /// Development-only access. Credentials are single-use invitations or
+    /// the host's private credential, never the ordinary daemon token.
+    AuthorizeComputerUse {
+        credential: Uuid,
+    },
+    SetComputerUse {
+        enabled: bool,
+    },
+    RevokeComputerApp {
+        bundle_id: String,
+    },
+    InviteComputerUse,
+    WatchComputerUse {
+        watching: bool,
+    },
+    StopComputerUse {
+        turn_id: Uuid,
+    },
     RefreshBackgroundWork,
     StopBackgroundWork {
         key: Value,
@@ -286,11 +322,16 @@ pub enum Command {
         turns_to_remove: usize,
     },
     GetSettings,
+    /// Compare only the edited fields with their observed values. Host
+    /// permissions and extension keys are never writable through this API.
+    PatchSettings {
+        base: DaemonSettings,
+        settings: DaemonSettings,
+    },
     UpdateSettings {
         settings: DaemonSettings,
     },
-    /// Synchronize the daemon's active locale for localized provider metadata
-    /// and diagnostic messages without restarting the daemon.
+    /// Legacy compatibility. Display locale is local to each client.
     SetLocale {
         language: String,
     },
@@ -497,6 +538,9 @@ pub enum Command {
         #[ts(type = "string")]
         bytes: Vec<u8>,
     },
+    Transfer {
+        operation: crate::attachments::TransferOperation,
+    },
     ImportAttachment {
         name: String,
         upload: AttachmentUpload,
@@ -597,9 +641,11 @@ impl Command {
                     )
             }
             Self::Start { .. }
+            | Self::StartTask { .. }
             | Self::Prompt { .. }
             | Self::Steer { .. }
             | Self::Cancel
+            | Self::CancelTurn { .. }
             | Self::CancelComputerUse
             | Self::StopBackgroundWork { .. }
             | Self::Respond { .. }
@@ -615,6 +661,7 @@ impl Command {
             | Self::SetProviderMcpEnabled { .. }
             | Self::UpdateProviderClient { .. }
             | Self::CancelProviderUpdate { .. }
+            | Self::PatchSettings { .. }
             | Self::UpdateSettings { .. }
             | Self::OpenTerminal { .. }
             | Self::CreateTerminal { .. }
@@ -642,6 +689,7 @@ impl Command {
     pub fn turn_id(&self) -> Option<Uuid> {
         match self {
             Self::Prompt { turn_id, .. } | Self::Steer { turn_id, .. } => *turn_id,
+            Self::CancelTurn { turn_id } | Self::StopComputerUse { turn_id } => Some(*turn_id),
             _ => None,
         }
     }
@@ -864,6 +912,11 @@ pub enum ResponsePayload {
     Started {
         supports_steer: bool,
     },
+    RuntimeOptions {
+        options: WireSessionOptions,
+        revision: u64,
+        restart_required: bool,
+    },
     OptionsApplied {
         applied: bool,
         /// Monotonic within this runtime, including changes back to an old value.
@@ -906,6 +959,9 @@ pub enum ResponsePayload {
     PlanUsage {
         usage: Option<PlanUsage>,
     },
+    ComputerUseInvite {
+        credential: Uuid,
+    },
     ComputerPermissions {
         permissions: ComputerPermissions,
     },
@@ -917,6 +973,9 @@ pub enum ResponsePayload {
         sessions: Vec<AgentSession>,
         default_cwd: PathBuf,
         projectless_root: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        home_directory: Option<PathBuf>,
     },
     TaskStateSaved {
         sessions: Vec<AgentSession>,
@@ -952,6 +1011,9 @@ pub enum ResponsePayload {
     BlobStored {
         reference: String,
         path: PathBuf,
+    },
+    Transfer {
+        result: crate::attachments::TransferResult,
     },
     AttachmentStored {
         attachment: StoredAttachment,
@@ -1105,6 +1167,7 @@ mod tests {
             expected_instance_id: None,
             supports_chunks: None,
             supports_provider_receipts: None,
+            supports_daemon_runtime: None,
             transfer_only: None,
             resume_from: vec![ReplayCursor {
                 session_id,
@@ -1143,6 +1206,7 @@ mod tests {
                 expected_instance_id: None,
                 supports_chunks: None,
                 supports_provider_receipts: None,
+                supports_daemon_runtime: None,
                 transfer_only: None,
                 ..
             }

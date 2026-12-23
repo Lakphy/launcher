@@ -1,3 +1,4 @@
+import { hasPendingPath, withoutPendingPaths } from '@launcher/client';
 import type {
   ComposerDraft,
   ComposerDraftAttachment,
@@ -75,7 +76,7 @@ export function useSyncedComposerDraft({
   if (!queueRef.current) queueRef.current = new ComposerDraftWriteQueue(Crypto.randomUUID);
   const queue = queueRef.current;
   useEffect(() => daemon.client?.service?.registerSaveGuard(
-    () => !tracker.dirty && !queue.busy && timer.current === null,
+    () => !tracker.dirty && !queue.busy && timer.current === null && !hasPendingPath(valueRef.current.attachments),
   ), [daemon.client, queue, tracker]);
 
   const targetKey = composerDraftTargetKey(daemon.activeProfile?.id ?? null, target);
@@ -138,6 +139,7 @@ export function useSyncedComposerDraft({
           cleanAtStart !== null
           && cleanAtStart === tracker.cleanRevision()
           && !submittingRef.current
+          && !hasPendingPath(valueRef.current.attachments)
           && (authoritative || !hasDraftContent(valueRef.current))
           && queue.hydrate(targetKey, activeTarget, drafts)
         ) {
@@ -259,10 +261,10 @@ function draftForTarget(
 }
 
 function normalizeDraft(draft: ComposerDraft | undefined): SynchronizedComposerDraft {
-  return {
+  return withoutPendingPaths({
     text: draft?.text ?? '',
     attachments: draft?.attachments ?? [],
-  };
+  });
 }
 
 function hasDraftContent(draft: SynchronizedComposerDraft): boolean {

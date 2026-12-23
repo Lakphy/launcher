@@ -48,7 +48,7 @@ import { activeNavigationTurn } from '@/lib/transcript-navigation'
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
 import { ImagePreview } from './image-preview'
 import { FileTypeIcon, LauncherIcon, type LauncherIconName } from './launcher-icon'
-import { MarkdownView, TranscriptLinkContext } from './markdown-view'
+import { MarkdownView, TranscriptLinkContext, WorkspaceImage } from './markdown-view'
 import {
   Button,
   ContextMenuSurface,
@@ -1593,7 +1593,7 @@ function ActivityImage({
   const needsDaemon =
     url.startsWith('launcher-blob:') || url.startsWith('blob://') || url.startsWith('attachment://')
   const [src, setSrc] = useState<string | null>(() =>
-    needsDaemon ? (getCachedImageUrl(`activity:${url}`) ?? null) : url,
+    needsDaemon ? (getCachedImageUrl(`activity:${url}`) ?? null) : null,
   )
 
   useEffect(() => {
@@ -1607,6 +1607,7 @@ function ActivityImage({
     }
   }, [needsDaemon, client, url, src])
 
+  if (!needsDaemon) return <WorkspaceImage src={url} alt={alt} preview={onPreview} />
   if (!src) return null
   return (
     <img

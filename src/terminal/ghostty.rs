@@ -6,7 +6,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -17,6 +17,7 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::NSView;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use super::connection::InputGate;
 use crate::ui::tokens::radius;
 
 type Handle = *mut c_void;
@@ -52,30 +53,6 @@ pub(super) enum GhosttyEvent {
     Focus(bool),
     Error(String),
     OpenUrl(String),
-}
-
-/// Even generations accept input. Pausing retires every outstanding byte,
-/// including callbacks that are still waiting on the GPUI event queue.
-#[derive(Default)]
-pub(super) struct InputGate(AtomicUsize);
-
-impl InputGate {
-    pub(super) fn generation(&self) -> Option<usize> {
-        let value = self.0.load(Ordering::Acquire);
-        (value & 1 == 0).then_some(value)
-    }
-
-    pub(super) fn pause(&self) {
-        self.0.fetch_or(1, Ordering::AcqRel);
-    }
-
-    pub(super) fn resume(&self) {
-        let _ = self
-            .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                (value & 1 != 0).then_some(value.wrapping_add(1))
-            });
-    }
 }
 
 struct Callbacks {

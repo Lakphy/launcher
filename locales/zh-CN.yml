@@ -3,6 +3,12 @@ _version: 1
 menu.about: 关于 %{app}
 menu.check_for_updates: 检查更新…
 menu.settings: 设置…
+quit.daemon_busy: 退出并停止内置 daemon 吗？
+quit.daemon_busy_detail: 退出将终止这台主机上的活动任务和终端，包括其他设备打开的终端。
+quit.daemon_unknown: 无法核对主机上的活动任务。
+quit.unsynced: 有更改尚未同步，仍要退出吗？
+quit.unsynced_detail: 重启后只能恢复 daemon 已收到的内容。
+quit.discard: 仍然退出
 menu.quit: 退出 %{app}
 menu.file: 文件
 menu.new_task: 新建任务
@@ -90,6 +96,7 @@ daemon.status_local: 仅本机
 daemon.status_exposed: 已暴露
 daemon.status_restarting: 正在重启
 daemon.connection_title: 监听访问
+daemon.connection_changed: 主机连接已更改，请重试。
 daemon.connection_description: 浏览器来源必须完全匹配。多个来源请用逗号分隔。
 daemon.web_enable: 开启 Web UI
 daemon.web_hide_password: 隐藏密码
@@ -216,13 +223,13 @@ common.reset: 重置
 common.revoke: 撤销授权
 common.retry: 重试
 common.creating: 正在创建…
-settings.local_by_default: 默认存储在本地
-settings.local_by_default_description: 项目、对话和设置均存储在这台电脑上
+settings.local_by_default: 守护进程存储
+settings.local_by_default_description: 项目、对话和智能体设置保存在所连接的守护进程主机上，显示偏好保存在当前设备上。
 settings.local_by_default_web_description: 项目、对话和附件保留在所连接的守护进程主机上。Launcher Web 的偏好设置保留在此浏览器中。
 settings.automatic_updates: 自动更新
 settings.automatic_updates_description: 在后台检查新版本，并在发现更新时提示安装
 providers.coding_agents: 编程智能体
-providers.description: Launcher 调用安装在这台电脑上的智能体命令行工具。请先安装相应工具或完成登录，然后刷新
+providers.description: Launcher 调用守护进程主机上的智能体命令行工具。请在主机上安装或登录，然后刷新。
 providers.web_description: Launcher 调用安装在守护进程主机上的智能体命令行工具。请先安装相应工具或完成登录，然后刷新
 providers.check_failed: "无法检查 %{command}：%{error}"
 providers.show_settings: 显示 %{provider} 设置
@@ -243,7 +250,18 @@ providers.binary_path_description: Launcher 用于启动 %{provider} 的可执�
 providers.checked_just_now: 刚刚检查过
 providers.checked_minutes_ago: "%{count} 分钟前检查过"
 providers.checked_hours_ago: "%{count} 小时前检查过"
+computer_use.invitation: 主机邀请码
+computer_use.invite: 复制一次性邀请码（5 分钟有效）
+computer_use.paste_invite: 使用剪贴板中的邀请码
+computer_use.authorize: 授权当前连接
+computer_use.authorized: 当前连接已获主机桌面操作权限。
+computer_use.start_for_task: 下次启动本任务时使用主机桌面
+computer_use.watch: 查看主机画面
+computer_use.close_preview: 关闭预览
+computer_use.stop_host: 停止主机操作
+computer_use.wait_preview: 正在等待主机画面…
 computer_use.allow_apps: 允许 Launcher 操作其他应用
+computer_use.unavailable_host: 此 daemon 暂不支持电脑操作。
 computer_use.availability: Codex、OpenCode、Grok 和 Pi 支持电脑操作功能
 computer_use.desktop_access: 桌面权限
 computer_use.windows_access_description: 在当前 Windows 桌面会话中操作应用。Windows 可能会限制访问以管理员身份运行的应用和安全桌面。
@@ -264,7 +282,10 @@ common.settings: 设置
 common.copy: 复制
 common.remove: 移除
 common.rename: 重命名
+session.unread: 未读
 session.new_task: 新任务
+session.switcher: 任务切换器
+session.resumed: 已恢复任务「%{title}」
 sidebar.today: 今天
 sidebar.search: 搜索
 sidebar.options: 侧边栏选项
@@ -298,6 +319,7 @@ sidebar.status_waiting: 正在等待
 sidebar.status_background: 等待后台任务
 sidebar.status_failed: 失败
 project.new_project: 新建项目…
+project.opened: 已打开项目「%{project}」
 project.no_project: 不使用项目
 project.no_project_name: 无项目
 project.none_found: 未找到项目
@@ -346,7 +368,7 @@ repositories.collapse: "收起"
 repositories.pin: "置顶此仓库"
 repositories.unpin: "取消置顶"
 onboarding.open_project_to_begin: 打开一个项目即可开始
-onboarding.description: Launcher 会在你选择的文件夹中运行编程智能体。代码、任务和历史记录都保留在这台电脑上
+onboarding.description: 在守护进程主机上选择文件夹，智能体将在其中运行。代码、任务和历史记录都保留在主机上。
 onboarding.web_description: 请选择守护进程主机上的路径，或在不使用项目的情况下开始。
 onboarding.open_project_folder: 打开项目文件夹…
 onboarding.what_should_we_build: 想构建什么？
@@ -360,6 +382,7 @@ common.copy_to_composer: 复制到输入框
 common.copy_code: 复制代码
 common.copy_expression: 复制表达式
 common.cancel: 取消
+common.confirm: 确认
 common.send: 发送
 session.fork_task: 从此处派生任务
 session.fork_task_title: 从此处派生任务
@@ -818,8 +841,6 @@ right_panel.tabs: 右侧面板标签页
 right_panel.add_tab: 添加面板标签页
 right_panel.hide: 隐藏右侧面板
 right_panel.close_tab: 关闭%{title}
-open_in.open: 用%{app}打开项目
-open_in.choose: 选择打开项目的应用…
 environment.title: 环境
 environment.session_info: 会话信息
 environment.changes: 更改
@@ -924,6 +945,29 @@ files.file_unavailable: 文件不可用
 files.loading_editor: 正在加载编辑器
 files.preparing_editor: 正在准备编辑器…
 files.preparing_syntax: 正在准备语法高亮。
+file_picker.hidden: "显示隐藏项"
+file_picker.path: "主机路径"
+file_picker.more: "加载更多"
+file_picker.show_files: "打开主机文件"
+file_picker.unsupported: "请更新 daemon 以浏览主机文件。"
+files.save_as: "另存为…"
+terminal.open_path: "打开路径或链接"
+files.link_unsupported: "无法在工作区中打开此链接。"
+files.show_on_host: "在主机文件夹中显示"
+files.preview_blocked: 请允许弹出窗口后打开预览。
+files.draft_available: "主机有未保存的草稿"
+files.draft_conflict: "草稿基于旧版文件"
+files.draft_restore: "恢复草稿"
+files.draft_discard: "丢弃草稿"
+files.draft_confirm_discard: "确定为所有设备丢弃此主机草稿吗？"
+files.draft_failed: "草稿同步失败。"
+files.draft_saved: "草稿已保存到主机"
+files.copy_path: "将副本保存到工作区内的另一路径"
+files.confirm_replace: "要替换主机上的 %{path} 吗？"
+files.replace: "替换"
+files.copy_saved: "副本已保存到主机，原文件未变。"
+files.download_host: "下载主机文件到此设备"
+files.unavailable_image: "此工作区无法显示该图片"
 file_picker.open_project: 打开项目
 file_picker.attach: 添加附件
 file_picker.daemon_folders: 守护进程文件夹
@@ -953,6 +997,7 @@ file_picker.none: 无
 file_picker.opening: 正在打开…
 file_picker.attaching: 正在添加…
 file_picker.open: 打开
+file_picker.go: 前往
 file_picker.folder: 文件夹
 file_picker.file: 文件
 file_picker.typed_file: "%{type} 文件"
@@ -1309,7 +1354,7 @@ provider_page.redetect: 重新检测
 provider_page.update_cli: 更新 CLI
 provider_page.version_label: 当前版本
 provider_page.resolved_path_label: 可执行文件路径
-provider_page.reveal_in_finder: 在访达中显示
+provider_page.reveal_in_finder: 在主机上定位
 provider_page.capabilities_title: 平台能力与环境
 provider_page.config_dir_label: 配置目录
 provider_page.cap_model_discovery: 动态模型发现
@@ -1433,3 +1478,6 @@ mode.adjusted: 代理已从「%{requested}」调整为「%{effective}」
 session.steer_unknown: 插话未确认，请核对代理记录后再决定是否重发。%{message}
 
 codex.skip_optional: "跳过此可选字段"
+composer.upload_device: 从此设备上传
+composer.cancel_upload: 取消上传
+composer.path_pending: 请等待上传完成，或移除未完成的标签后重新选择。

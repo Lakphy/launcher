@@ -2,26 +2,21 @@ import { describe, expect, test } from 'vitest'
 import { transcriptLinkRoute } from './transcript-links'
 
 describe('transcriptLinkRoute', () => {
-  const workspace = '/Users/egoist/dev/launcher'
-
-  test('opens absolute workspace files in the project editor', () => {
-    expect(transcriptLinkRoute(
-      '/Users/egoist/dev/launcher/src/app/right_panel.rs:1596:8',
-      workspace,
-    )).toEqual({ kind: 'projectFile', path: 'src/app/right_panel.rs' })
-    expect(transcriptLinkRoute(
-      'file:///Users/egoist/dev/launcher/My%20File.rs#L12C4',
-      workspace,
-    )).toEqual({ kind: 'projectFile', path: 'My File.rs' })
+  test('preserves host paths and one-based file positions', () => {
+    expect(transcriptLinkRoute('/work/src/app.rs:1596:8')).toEqual({
+      kind: 'file', path: '/work/src/app.rs', location: { line: 1596, column: 8 },
+    })
+    expect(transcriptLinkRoute('file:///Users/egoist/My%20File.rs#L12C4')).toEqual({
+      kind: 'file', path: '/Users/egoist/My File.rs', location: { line: 12, column: 4 },
+    })
+    expect(transcriptLinkRoute('../src/app.rs', 'docs')).toEqual({
+      kind: 'file', path: '../src/app.rs', base: 'docs',
+    })
   })
 
-  test('does not reinterpret another daemon path or an external URL', () => {
-    expect(transcriptLinkRoute(
-      '/Users/egoist/dev/launcher/../kero/src/app.rs:20',
-      workspace,
-    )).toEqual({ kind: 'remoteFile', path: '/Users/egoist/dev/kero/src/app.rs' })
-    expect(transcriptLinkRoute('https://example.com/file.rs:12', workspace))
-      .toEqual({ kind: 'external' })
-    expect(transcriptLinkRoute('src/app.rs', workspace)).toEqual({ kind: 'external' })
+  test('does not pass a file or unknown scheme to the browser', () => {
+    expect(transcriptLinkRoute('https://example.com/file.rs:12').kind).toBe('external')
+    expect(transcriptLinkRoute('src/app.rs').kind).toBe('file')
+    expect(transcriptLinkRoute('vscode://file/path').kind).toBe('blocked')
   })
 })

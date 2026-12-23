@@ -84,13 +84,7 @@ impl Launcher {
                 json!({"type":"cancelUpdate","operationId":self.service.update["operationId"],"requestId":Uuid::new_v4()})
             }
         };
-        let settled = !self.store.pending_remote_save(&self.state)
-            && self
-                .composer_draft_store
-                .saved_through(self.composer_draft_save_generation)
-            && !self.daemon.has_pending_settings()
-            && self.submission_preparations.is_empty()
-            && self.promptless_runtime_starts.is_empty();
+        let settled = !self.has_unsynced_work() && self.promptless_runtime_starts.is_empty();
         let idle = self
             .state
             .sessions

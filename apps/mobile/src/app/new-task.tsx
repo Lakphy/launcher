@@ -1,4 +1,6 @@
-import type { ProviderKind, RuntimeMode } from '@launcher/client';
+import { ComputerUseControls } from '@/components/computer-use-controls';
+import { usePathComposer } from '@/hooks/use-path-composer';
+import type { MessageAttachment, ProviderKind, RuntimeMode } from '@launcher/client';
 import {
   rememberedModelTraits,
   rememberComposerSession,
@@ -76,6 +78,7 @@ export default function NewTaskScreen() {
 }
 
 function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
+  const [computerDraft] = useState(() => 'draft:' + Crypto.randomUUID());
   const theme = useTheme();
   const insets = useSafeAreaInsets();
   const headerInset = useScreenHeaderInset();
@@ -93,7 +96,13 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
   const [worktree, setWorktree] = useState<WorktreeSelection | null>(null);
   const [restoredAddress, setRestoredAddress] = useState<string | null>(null);
   const [prompt, setPromptText] = useState(draft.text);
+  const [attachments, setAttachments] = useState<MessageAttachment[]>(draft.attachments ?? []);
+  function updateAttachments(items: MessageAttachment[]) {
+    draft.attachments = items;
+    setAttachments(items);
+  }
   function setPrompt(value: string) {
+    if (!value) updateAttachments([]);
     draft.text = value;
     setPromptText(value);
   }
@@ -246,16 +255,19 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
       : null,
     text: prompt,
     carryAcrossTargets: true,
-    onHydrate: (synchronized) => setPrompt(synchronized.text),
+    attachments,
+    onHydrate: (synchronized) => { setPrompt(synchronized.text); updateAttachments(synchronized.attachments); },
     onError: setError,
     submitting,
   });
+  const paths = usePathComposer({
+    text: prompt, attachments, workspace: selectedProject?.path, target: selectedProject?.id ?? 'new-task',
+    onEdit: (next) => { draftSync.markEdited(); setPrompt(next.text); updateAttachments(next.attachments); },
+    onError: setError,
+  });
   const contextPicker = useComposerPicker({
-    text: prompt,
-    onChangeText: (value) => {
-      draftSync.markEdited();
-      setPrompt(value);
-    },
+    text: paths.view.text,
+    onChangeText: paths.onChangeText,
     provider,
     root: selectedProject?.path ?? null,
     contextKey: selectedProject?.id ?? 'new-task',
@@ -298,13 +310,14 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
   }
 
   async function start() {
-    const value = prompt.trim();
+    if (paths.pending) return;
+    const value = paths.doc.attachments.length ? paths.doc.text : prompt.trim();
     if (!selectedProject || !provider || !value || !workspaceReady || submitting) return;
     setSubmitting(true);
     setError(null);
     try {
-      const commands = value.startsWith('/') ? await contextPicker.getCommands() : [];
-      if (await localCommands.execute(value, commands)) {
+      const commands = paths.view.text.trimStart().startsWith('/') ? await contextPicker.getCommands() : [];
+      if (!paths.doc.attachments.length && await localCommands.execute(value, commands)) {
         setSubmitting(false);
         return;
       }
@@ -314,6 +327,7 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
         isolated,
         value,
         {
+          computerDraft,
           model,
           reasoningEffort,
           serviceTier,
@@ -321,7 +335,8 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
           runtimeMode,
           baseBranch,
         },
-        composerProviderPrompt(provider, value, commands),
+        composerProviderPrompt(provider, value, commands, paths.doc.attachments),
+        paths.doc.attachments,
       );
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       const address = daemon.activeProfile?.address;
@@ -375,7 +390,7 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
       if (!selectedProject || !provider) throw new Error('Choose a project and model first');
       if (!workspaceReady) throw new Error('Wait for workspace detection or choose Work locally');
       const session = await runtime.createTask(selectedProject.id, provider, isolated, '', {
-        model, reasoningEffort, serviceTier, contextWindow, runtimeMode, baseBranch,
+        model, reasoningEffort, serviceTier, contextWindow, runtimeMode, baseBranch, computerDraft,
       });
       await runtime.sendGoalOperation(session, operation);
       router.push({ pathname: '/session/[id]', params: { id: session.id } });
@@ -392,7 +407,7 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
     ?? snapshot?.default_branch
     ?? snapshot?.current
     ?? 'Default branch';
-  const startDisabled = !selectedProject || !provider || !prompt.trim() || !workspaceReady || submitting;
+  const startDisabled = paths.pending || !selectedProject || !provider || !paths.doc.text.trim() || !workspaceReady || submitting;
 
   return (
     <KeyboardAvoidingView
@@ -460,8 +475,9 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
             <Text style={[styles.errorText, { color: theme.danger }]}>{error}</Text>
           </View>
         )}
+        {__DEV__ && provider && <ComputerUseControls key={selectedProject?.id} provider={provider} draft={computerDraft} />}
         <ComposerCard
-          {...contextPicker.inputProps}
+          {...paths.input(contextPicker.inputProps)}
           accessibilityLabel="Task prompt"
           autoFocus
           editable={!submitting}
@@ -469,6 +485,7 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
             <>
               <ComposerAddMenu
                 disabled={submitting || daemon.phase !== 'connected' || !selectedProject || !provider}
+                onChoose={paths.choose}
                 onChooseContext={contextPicker.open}
               />
               {provider && <ComposerAccessMenu
@@ -496,7 +513,6 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
               />
             </>
           )}
-          value={prompt}
         />
       </View>
 
@@ -595,6 +611,7 @@ function ProfileNewTask({ draft }: { draft: NewTaskDraft }) {
         onSelect={(project) => setProjectId(project.id)}
       />
       {localCommands.sheets}
+      {paths.picker}
       <ComposerContextPicker {...contextPicker.picker} />
     </KeyboardAvoidingView>
   );

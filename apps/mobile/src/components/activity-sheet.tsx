@@ -31,7 +31,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { Image, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Animated, {
   Easing,
   useAnimatedStyle,
@@ -40,6 +40,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { HostImage, HostLinkContext } from './host-link';
 import { ACTIVITY_ICONS } from './activity-icons';
 import { AppSymbol } from './app-symbol';
 import { DiffView } from './diff-view';
@@ -101,6 +102,8 @@ export function ActivitySheetHost({
   const reducedMotion = useReducedMotion();
   const sheet = useRef<BottomSheetMethods>(null);
   const [target, setTarget] = useState<(ActivityGroupTarget & { sessionId: string }) | null>(null);
+  const links = useContext(HostLinkContext);
+  const pendingLink = useRef<{ source: typeof links; args: Parameters<typeof links.open> } | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
   const open = useCallback<OpenActivityGroup>((next) => {
@@ -149,6 +152,9 @@ export function ActivitySheetHost({
         enablePanDownToClose
         snapPoints={SNAP_POINTS}
         onDismiss={() => {
+          const raw = pendingLink.current;
+          pendingLink.current = null;
+          if (raw?.source === links) links.open(...raw.args);
           setTarget(null);
           setSelectedId(null);
         }}>
@@ -184,7 +190,12 @@ export function ActivitySheetHost({
                         />
                         <Text style={[styles.backLabel, { color: NativeTint }]}>Back</Text>
                       </Pressable>
-                      <ActivityDetail sessionId={session.id} activity={selected} open={detailOpen} />
+                      <HostLinkContext.Provider value={{ ...links, open: (...args) => {
+                        pendingLink.current = { source: links, args };
+                        sheet.current?.dismiss();
+                      } }}>
+                        <ActivityDetail sessionId={session.id} activity={selected} open={detailOpen} />
+                      </HostLinkContext.Provider>
                     </>
                   ) : null}
                 </View>
@@ -349,11 +360,11 @@ function ActivityDetail({
             <FileChange change={change} key={change.path} />
           ))}
           {images.map((url, index) => (
-            <Image
+            <HostImage
               accessibilityIgnoresInvertColors
               key={index}
               resizeMode="contain"
-              source={{ uri: url }}
+              url={url}
               style={[styles.image, { backgroundColor: theme.inset }]}
             />
           ))}
@@ -512,6 +523,7 @@ function DetailSection({
 
 function FileChange({ change }: { change: ActivityFileChange }) {
   const theme = useTheme();
+  const links = useContext(HostLinkContext);
   const status = change.status ?? 'modified';
   const statusColor = status === 'added'
     ? theme.success
@@ -522,7 +534,8 @@ function FileChange({ change }: { change: ActivityFileChange }) {
   const diff = change.diff?.trim() ? change.diff : null;
   return (
     <View style={styles.fileChange}>
-      <View accessible accessibilityLabel={`${statusWord} ${change.path}`} style={styles.fileRow}>
+      <Pressable accessibilityRole="link" onPress={() => links.open({ path: change.path })}
+        accessibilityLabel={`${statusWord} ${change.path}`} style={styles.fileRow}>
         <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
         <Text ellipsizeMode="head" numberOfLines={1} style={[styles.filePath, { color: theme.text }]}>
           {change.path}
@@ -534,7 +547,7 @@ function FileChange({ change }: { change: ActivityFileChange }) {
             <Text style={{ color: theme.danger }}>−{change.deletions ?? 0}</Text>
           </Text>
         )}
-      </View>
+      </Pressable>
       {diff ? <DiffView diff={diff} /> : null}
     </View>
   );

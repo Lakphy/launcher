@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, SendError, Sender, unbounded};
-use launcher_protocol::computer_use::ComputerToolRequest;
 use launcher_protocol::model::{
     BackgroundWorkKey, DriverEvent, GoalOperation, ProviderResumeCursor, RuntimeMode,
     UserInputAnswer,
@@ -37,9 +36,10 @@ pub struct DriverHandle {
     inner: Arc<dyn DriverControl>,
 }
 
-/// The outer result of steer covers local enqueue only. Once queued, a lost
+/// The outer result of prompt and steer covers local enqueue only. Once queued, a lost
 /// reply cannot establish whether the daemon received the submission.
-pub type SteerReply = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
+pub type ControlReply = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
+pub type SteerReply = ControlReply;
 
 impl DriverHandle {
     pub fn from_control(control: Arc<dyn DriverControl>) -> Self {
@@ -55,8 +55,20 @@ impl DriverHandle {
         turn_id: Option<Uuid>,
         message_id: Option<Uuid>,
         context: launcher_protocol::TurnContext,
-    ) {
-        self.inner.prompt(prompt, turn_id, message_id, context);
+    ) -> anyhow::Result<ControlReply> {
+        self.inner.prompt(prompt, turn_id, message_id, context)
+    }
+
+    pub fn daemon_runtime(&self) -> bool {
+        self.inner.daemon_runtime()
+    }
+
+    pub fn stop_computer_use(&self, turn_id: Uuid) {
+        self.inner.stop_computer_use(turn_id);
+    }
+
+    pub fn cancel_turn(&self, turn_id: Uuid) {
+        self.inner.cancel_turn(turn_id);
     }
 
     pub fn authoritative_stream(&self) -> bool {
@@ -110,14 +122,6 @@ impl DriverHandle {
         self.inner.rename(title);
     }
 
-    pub fn run_computer_tool(&self, request: ComputerToolRequest) {
-        self.inner.run_computer_tool(request);
-    }
-
-    pub fn reject_computer_tool(&self, request: ComputerToolRequest, reason: String) {
-        self.inner.reject_computer_tool(request, reason);
-    }
-
     pub fn apply_options(&self, options: SessionOptions) -> bool {
         self.inner.apply_options(options)
     }
@@ -138,7 +142,16 @@ pub trait DriverControl: Send + Sync {
         turn_id: Option<Uuid>,
         message_id: Option<Uuid>,
         context: launcher_protocol::TurnContext,
-    );
+    ) -> anyhow::Result<ControlReply>;
+    fn daemon_runtime(&self) -> bool {
+        false
+    }
+    fn stop_computer_use(&self, turn_id: Uuid) {
+        self.cancel_turn(turn_id);
+    }
+    fn cancel_turn(&self, _turn_id: Uuid) {
+        self.cancel();
+    }
     fn authoritative_stream(&self) -> bool {
         false
     }
@@ -161,8 +174,6 @@ pub trait DriverControl: Send + Sync {
     fn respond_user_input(&self, _request_id: String, _answers: Vec<UserInputAnswer>) {}
     fn goal(&self, _operation: GoalOperation) {}
     fn rename(&self, _title: String) {}
-    fn run_computer_tool(&self, _request: ComputerToolRequest) {}
-    fn reject_computer_tool(&self, _request: ComputerToolRequest, _reason: String) {}
     fn apply_options(&self, _options: SessionOptions) -> bool {
         false
     }

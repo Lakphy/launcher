@@ -233,6 +233,7 @@ fn resume_with_400_historical_cursors() -> Result<()> {
             expected_instance_id: None,
             supports_chunks: None,
             supports_provider_receipts: None,
+            supports_daemon_runtime: None,
             transfer_only: None,
         };
         let bytes = serde_json::to_vec(&hello)?.len();

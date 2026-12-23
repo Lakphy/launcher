@@ -9,10 +9,51 @@ Use `jsRepl.write(value)` for output and `await jsRepl.emitImage(image)` for
 images. Tool schemas, capture, accessibility, input, and authorization come
 from Cua.
 The previous `sky` API and custom macOS action engine have been removed.
+The daemon reports the desktop OS, helper name and whether the connection
+can manage grants. An invited device can operate an authorized task without
+access to the host's system settings. Its local app inventory and OS are
+irrelevant to permission status.
+
 Computer Use is a development-only feature. Debug builds expose its settings
 page and honor the enable flag; release builds clamp that flag before any
 driver starts, and the REPL refuses to launch the helper, so no production
 build registers the `cua` bridge, attaches the skill, or reaches the SDK.
+
+## Authorizing a daemon connection
+
+Use a development client and a development daemon. The daemon advertises
+`computerUseDev` when it has a host credential, the packaged helper, the
+REPL and the skill. Linux also requires a display. The daemon checks the
+provider, the host setting and macOS permissions before starting a task.
+The desktop, the applications being controlled and their OS permissions
+all belong to the machine running the daemon.
+
+1. On the host desktop, enable Computer Use in Settings and grant the
+   requested system permissions. The desktop authenticates to its managed
+   child using a private, per-process UUID. For a standalone development
+   daemon, the operator can supply a private random UUID in
+   `LAUNCHER_COMPUTER_USE_HOST_KEY` and paste it on the trusted host desktop.
+   The daemon removes this variable before starting providers. Keep this
+   credential on the host.
+2. Copy an invitation in the host desktop's Computer Use settings and
+   give it only to the person who should control the host. Each invitation
+   expires in five minutes and works once. A new invitation invalidates
+   the previous unused one. Use a protected transport for remote connections.
+3. On a development Web or mobile client, open Computer Use in the composer,
+   authorize the connection and enable it for the next task start. A remote
+   desktop accepts invitations in Computer Use settings. Reconnecting
+   requires a fresh invitation.
+4. To watch from another device, authorize that connection separately and
+   open the live preview on the same task. Frames come from subsequent
+   captures. They have sequence zero and never enter the replay journal.
+   Closing the preview unsubscribes that device. Stop targets the active
+   turn and retires its provider. Disabling Computer Use or revoking an app
+   on the host stops active Computer Use runtimes and invalidates guest
+   authorizations.
+
+Development and production Web bundles have separate cache keys. Release
+clients omit these controls and release daemons refuse authorizations, even
+when a development client or a host key is present.
 
 ## Processes and lifetime
 

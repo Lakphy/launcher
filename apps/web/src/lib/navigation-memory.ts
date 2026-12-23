@@ -51,12 +51,12 @@ export function taskRemovalDestination(
   return project ? { kind: 'newTask', project } : { kind: 'none' }
 }
 
+const navigation = new Map<string, string>()
+
 export function browserNavigationStorage(): NavigationStorage | null {
-  if (typeof window === 'undefined') return null
-  try {
-    return window.localStorage
-  } catch {
-    return null
+  return typeof window === 'undefined' ? null : {
+    getItem: (key) => navigation.get(key) ?? null,
+    setItem: (key, value) => { navigation.set(key, value) },
   }
 }
 

@@ -85,6 +85,7 @@ async fn launch(
     root: &Path,
     release: &Path,
     instance: Uuid,
+    gateway_port: u16,
     quota: bool,
     stop: &mut watch::Receiver<Stop>,
 ) -> Result<(Child, Endpoint)> {
@@ -101,6 +102,7 @@ async fn launch(
         .arg(std::process::id().to_string())
         .env_remove(launcher_client::APP_EXECUTABLE_ENV)
         .env_remove(launcher_client::web_password::WEB_PASSWORD_ENV)
+        .env("LAUNCHER_MANAGER_BOUND_PORT", gateway_port.to_string())
         .env(DAEMON_TOKEN_ENV, &token)
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
@@ -189,6 +191,7 @@ pub async fn supervise(
     root: PathBuf,
     release: PathBuf,
     instance: Uuid,
+    gateway_port: u16,
     quota: bool,
     endpoint: watch::Sender<Option<Endpoint>>,
     mut stop: watch::Receiver<Stop>,
@@ -201,7 +204,7 @@ pub async fn supervise(
             break;
         }
         let launching = Instant::now();
-        match launch(&root, &release, instance, quota, &mut stop).await {
+        match launch(&root, &release, instance, gateway_port, quota, &mut stop).await {
             Ok((mut child, worker)) => {
                 let child_pid = child.id();
                 let mut event = Event::new("manager.worker_ready");

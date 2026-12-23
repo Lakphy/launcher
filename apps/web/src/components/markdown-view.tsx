@@ -1,3 +1,6 @@
+import { hostReadScope, isHostPreview, publicImageUrl, resolveHostFile } from '@launcher/client'
+import { useQuery } from '@tanstack/react-query'
+import { useDaemon } from '@/lib/daemon-context'
 import * as stylex from '@stylexjs/stylex'
 import {
   createContext,
@@ -22,6 +25,7 @@ import { IconButton } from './primitives'
 
 export const TranscriptLinkContext = createContext<{
   cwd: string | null
+  base?: string
   onOpenLink: (target: TranscriptLinkRoute) => void
   onPreviewImage?: (src: string, alt: string) => void
   searchQuery?: string
@@ -300,6 +304,39 @@ function enhanceChildren(
 
 const REMARK_PLUGINS = [remarkGfm]
 
+export function WorkspaceImage({ src, alt, preview, hostPath }: {
+  src: string
+  alt: string
+  hostPath?: boolean
+  preview?: (src: string, alt: string) => void
+}) {
+  const { cwd, base, onPreviewImage } = useContext(TranscriptLinkContext)
+  const { client, config, connectionCount, phase } = useDaemon()
+  const { t } = useI18n()
+  const direct = hostPath ? null : /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(src) ? src : publicImageUrl(src)
+  const target = hostPath ? { kind: 'file' as const, path: src } : direct ? null : transcriptLinkRoute(src, base)
+  const resource = useQuery({
+    queryKey: ['daemon', config?.address, 'host-image', connectionCount, ...hostReadScope(client), cwd, base, hostPath, direct ? null : src],
+    queryFn: async () => {
+      if (!client || !cwd || target?.kind !== 'file') throw new Error(t('files.unavailable_image'))
+      return (await resolveHostFile(client, cwd, target, true)).image_data_url
+    },
+    enabled: Boolean(client && cwd && phase === 'connected' && target?.kind === 'file'),
+    retry: false,
+    gcTime: 0,
+    staleTime: 60_000,
+  })
+  const image = direct ?? (phase === 'connected' ? resource.data : null)
+  if (!image) return <span role="status">{resource.isFetching ? t('files.loading') :
+    resource.error?.message ?? t('files.unavailable_image')}</span>
+  const open = preview ?? onPreviewImage
+  const element = <img src={image} alt={alt} loading="lazy"
+    style={hostPath ? { maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' } : undefined} />
+  return open ? <button type="button" onClick={() => open(image, alt)} {...stylex.props(styles.imgBtn)}>
+    {element}
+  </button> : element
+}
+
 export const MarkdownView = memo(function MarkdownView({
   content,
   streaming = false,
@@ -310,7 +347,7 @@ export const MarkdownView = memo(function MarkdownView({
   variant?: 'body' | 'user' | 'compact'
 }) {
   const { renderMath } = useAppearance()
-  const { cwd, onOpenLink, onPreviewImage, searchQuery } = useContext(TranscriptLinkContext)
+  const { base, onOpenLink, searchQuery } = useContext(TranscriptLinkContext)
 
   const displayContent = useMemo(
     () => (streaming ? mendStreamingMarkdown(content) : content),
@@ -351,8 +388,9 @@ export const MarkdownView = memo(function MarkdownView({
         if (!href || href === PENDING_LINK_URL) {
           return <span {...stylex.props(styles.pendingLink)}>{children}</span>
         }
-        const target = transcriptLinkRoute(href, cwd ?? undefined)
-        if (target.kind === 'external') {
+        const target = transcriptLinkRoute(href, base)
+        if (target.kind === 'blocked') return <span>{children}</span>
+        if (target.kind === 'external' && !isHostPreview(target.url)) {
           return (
             <a href={href} target="_blank" rel="noreferrer noopener">
               {children}
@@ -361,7 +399,7 @@ export const MarkdownView = memo(function MarkdownView({
         }
         return (
           <a
-            href={href}
+            href="#"
             onClick={(event) => {
               event.preventDefault()
               onOpenLink(target)
@@ -372,24 +410,16 @@ export const MarkdownView = memo(function MarkdownView({
         )
       },
       img: ({ src, alt }: { src?: string; alt?: string }) => {
-        if (!src) return null
-        return (
-          <button
-            type="button"
-            onClick={() => onPreviewImage?.(src, alt ?? '')}
-            {...stylex.props(styles.imgBtn)}
-          >
-            <img src={src} alt={alt ?? ''} loading="lazy" />
-          </button>
-        )
+        return src ? <WorkspaceImage src={src} alt={alt ?? ''} /> : null
       },
     }),
-    [cwd, onOpenLink, onPreviewImage, renderMath, searchQuery],
+    [base, onOpenLink, renderMath, searchQuery],
   )
 
   return (
     <div className="launcher-md" data-variant={variant}>
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}
+        urlTransform={(url) => url}>
         {displayContent}
       </ReactMarkdown>
     </div>

@@ -1,13 +1,14 @@
 import * as stylex from '@stylexjs/stylex'
-import type { TerminalStatus, TerminalTarget } from '@launcher/client'
+import { isHostPreview, parseHostLink, type HostLink, type TerminalStatus, type TerminalTarget } from '@launcher/client'
 import { toast } from '@ui-sdk/react/toast'
 import { GhosttyCore } from '@wterm/ghostty'
-import { useEffect, useEffectEvent, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import { useDaemon } from '@/lib/daemon-context'
 import { useI18n } from '@/lib/i18n'
 import wasmPath from '@/lib/ghostty-vt.wasm?url'
 import { WebTerminal } from '@/lib/web-terminal'
 import { colors, fonts } from '@/styles/tokens.stylex'
+import { useHostDialogs } from './host-dialogs'
 import { Button } from './primitives'
 
 const styles = stylex.create({
@@ -41,10 +42,12 @@ export function TerminalSurface({
   target,
   visible = true,
   onTitleChange,
+  onHostLink,
 }: {
   target: TerminalTarget
   visible?: boolean
   onTitleChange?: (title: string) => void
+  onHostLink?: (target: HostLink) => void
 }) {
   const { client } = useDaemon()
   const { t } = useI18n()
@@ -53,6 +56,10 @@ export function TerminalSurface({
   const [terminal, setTerminal] = useState<WebTerminal | null>(null)
   const session = terminal?.session
   const [status, setStatus] = useState<TerminalStatus>()
+  const generation = client?.generation
+  const owner = useMemo(() => ({ client, session, target, visible, generation }),
+    [client, generation, session, target, visible])
+  const { askPath, askConfirm, dialogs } = useHostDialogs(owner)
   const [error, setError] = useState<string>()
   const onTitle = useEffectEvent((title: string) => onTitleChange?.(title))
 
@@ -97,6 +104,15 @@ export function TerminalSurface({
     return () => window.cancelAnimationFrame(frame)
   }, [visible, status?.phase, status?.writable, terminal])
 
+  function openTerminalLink(raw: string) {
+    const link = parseHostLink(raw, target.cwd)
+    if (link.kind === 'external' && !isHostPreview(link.url)) {
+      window.open(link.url, '_blank', 'noopener,noreferrer')
+    } else if (link.kind === 'blocked' || !onHostLink) {
+      toast.error(t('files.link_unsupported'))
+    } else onHostLink(link)
+  }
+
   const message = error || status?.error || (
     status?.phase === 'ready'
       ? !status.writable ? t('web.terminal_read_only') : target.terminalId.slice(0, 8)
@@ -108,13 +124,21 @@ export function TerminalSurface({
 
   return (
     <div {...stylex.props(styles.root)}>
-      {status?.phase !== 'ready' || status.resumable ? (
+      {dialogs}
+      {status?.phase !== 'ready' || status.resumable || onHostLink ? (
         <div {...stylex.props(styles.bar)}>
           <span role="status" {...stylex.props(styles.label)}>{message}</span>
           {status?.phase === 'error' && status.resumable ? (
             <Button size="sm" onClick={() => session?.retry()}>{t('common.retry')}</Button>
           ) : null}
-          {status?.phase === 'ready' && (status.writable ? (
+          {onHostLink && terminal ? (
+            <Button size="sm" variant="ghost" onClick={async () => {
+              const selected = terminal.getSelectionText()?.trim()
+              const raw = selected || await askPath(t('terminal.open_path'))
+              if (raw && client?.connected && owner.generation === client.generation) openTerminalLink(raw)
+            }}>{t('terminal.open_path')}</Button>
+          ) : null}
+          {status?.phase === 'ready' && status.resumable && (status.writable ? (
             <>
               <label>
                 <input
@@ -123,8 +147,8 @@ export function TerminalSurface({
                   onChange={(event) => void session?.setKeepAlive(event.target.checked).catch(report)}
                 /> {t('web.terminal_keep_alive')}
               </label>
-              <Button size="sm" variant="ghost" onClick={() => {
-                if (window.confirm(t('web.terminal_terminate_confirm'))) {
+              <Button size="sm" variant="ghost" onClick={async () => {
+                if (await askConfirm(t('web.terminal_terminate_confirm')) && client?.connected && owner.generation === client.generation) {
                   void session?.terminate().catch(report)
                 }
               }}>{t('web.terminal_terminate')}</Button>
@@ -138,6 +162,14 @@ export function TerminalSurface({
       <div {...stylex.props(styles.display)}>
         <div
           ref={container}
+          onClickCapture={(event) => {
+            const anchor = event.target instanceof Element ? event.target.closest('a') : null
+            if (anchor) {
+              event.preventDefault()
+              event.stopPropagation()
+              openTerminalLink(anchor.getAttribute('href') ?? '')
+            }
+          }}
           className="launcher-terminal wterm"
           role="textbox"
           aria-label={t('right_panel.terminal')}

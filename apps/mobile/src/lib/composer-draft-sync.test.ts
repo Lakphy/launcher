@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { LauncherRpcError, type Command, type LauncherClient } from '@launcher/client';
+import { pendingPath, LauncherRpcError, type Command, type LauncherClient } from '@launcher/client';
 
 import {
   ComposerDraftSaveTracker,
@@ -107,6 +107,18 @@ describe('ComposerDraftWriteQueue', () => {
     return { client, commands, queue, save, warnings: () => warnings };
   }
 
+  test('an unfinished mobile upload neither replaces the draft baseline nor reaches storage', async () => {
+    const { commands, client, queue, save } = fixture('ack', 'ack');
+    const draft = { text: '\uFFFC中文', attachments: [pendingPath('placeholder')] };
+    await queue.save(client, 'key', target, draft, () => {});
+    await save('finished');
+    expect(commands[0]).toMatchObject({
+      changes: [{ change: { target, draft: { text: '中文', attachments: [] } } }],
+    });
+    expect(commands[1]).toMatchObject({ changes: [{ expected: { text: '中文', attachments: [] } }] });
+    expect(draft.attachments[0]?.tag?.source).toBe('pending');
+  });
+
   test('submitting before hydration or after rejection cannot delete another draft', async () => {
     const { commands, save } = fixture(new LauncherRpcError('refused'));
     await save(null);
@@ -130,14 +142,21 @@ describe('ComposerDraftWriteQueue', () => {
     expect(queue.busy).toBe(false);
   });
 
-  test('submitting a text-only new task retains unsent desktop attachments', async () => {
-    const { client, commands, queue } = fixture('ack');
+  test('New Task replaces hydrated desktop attachments and clears only the submitted value', async () => {
+    const { client, commands, queue } = fixture('ack', 'ack');
     const project = { type: 'newSession', projectId: 'one' } as const;
     const attachments = [{ path: 'doc', name: 'doc', mention: 'doc', is_dir: false, is_image: false }];
     queue.hydrate('project', project, { new_sessions: { one: { text: 'submit', attachments } } });
+    const selected = { ...attachments[0]!, path: '/new', name: 'new', mention: '/new',
+      tag: { id: 'id', start: 1, end: 5, source: 'original' as const } };
+    const draft = { text: ' /new', attachments: [selected] };
+    await queue.save(client, 'project', project, draft, () => {});
     await queue.save(client, 'project', project, null, () => {});
     expect(commands[0]).toMatchObject({
-      changes: [{ expected: { text: 'submit', attachments }, change: { draft: { text: '', attachments } } }],
+      changes: [{ expected: { text: 'submit', attachments }, change: { draft } }],
+    });
+    expect(commands[1]).toMatchObject({
+      changes: [{ expected: draft, change: { draft: null } }],
     });
   });
 

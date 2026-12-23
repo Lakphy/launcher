@@ -1,4 +1,6 @@
+import { ComputerUseControls } from './computer-use-controls'
 import * as stylex from '@stylexjs/stylex'
+import { acknowledgeRead, hasPendingPath, visibleUnread, withoutPendingPaths } from '@launcher/client'
 import type {
   AgentInvocation,
   AgentSession,
@@ -33,7 +35,6 @@ import {
 import { invalidateGitQueries, useUnsavedFiles } from '@/hooks/use-git-operation'
 import { useDocumentTitle } from '@/hooks/use-document-title'
 import {
-  createProject,
   createProjectlessWorkspace,
   createResumedSession,
   createSession,
@@ -85,6 +86,7 @@ import {
   rememberComposerSession,
   writeComposerPreferences,
 } from '@launcher/client/composer-preferences'
+import { isHostPreview, openHostPreview, resolveHostFile } from '@launcher/client'
 import type { TranscriptLinkRoute } from '@/lib/transcript-links'
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
 import { CommandPalette } from './command-palette'
@@ -376,6 +378,7 @@ export function LauncherApp() {
   useEffect(() => {
     const settled = () => {
       if (draftPersistTimers.current.size || draftWrites.current.size) return false
+      if (Object.values(latestDrafts.current).some((draft) => hasPendingPath(draft.attachments))) return false
       for (const writer of draftWriters.current.values()) {
         if (writer.failed) return false
       }
@@ -477,6 +480,29 @@ export function LauncherApp() {
   }, [activeProject, activeSession])
 
   const isChatRoute = router.route.kind === 'chat'
+  const readId = isChatRoute && !isBlankDraft && visibleUnread(settings, hydratedSessionQuery.data)
+    ? hydratedSessionQuery.data?.id : undefined
+  useEffect(() => {
+    if (!client || phase !== 'connected' || !config || !settings || !readId) return
+    let pending = false
+    const mark = () => {
+      if (pending || document.hidden || !document.hasFocus()) return
+      pending = true
+      const key = daemonKeys.settings(config.address)
+      void acknowledgeRead(client, settings, readId).then(saved => {
+        if (!saved) return
+        if (queryClient.getQueryData(key) === settings) queryClient.setQueryData(key, saved)
+        else void queryClient.invalidateQueries({ queryKey: key })
+      }).catch(() => {}).finally(() => { pending = false })
+    }
+    mark()
+    document.addEventListener('visibilitychange', mark)
+    window.addEventListener('focus', mark)
+    return () => {
+      document.removeEventListener('visibilitychange', mark)
+      window.removeEventListener('focus', mark)
+    }
+  }, [client, phase, config, settings, readId, queryClient])
   const projectless = activeProject && isProjectlessProject(activeProject, projectlessRoot)
   const git = useWorkspaceGitAccess(
     isChatRoute && activeCwd && !projectless ? activeCwd : undefined,
@@ -566,7 +592,7 @@ export function LauncherApp() {
   const pageTitle = isSettingsRoute
     ? (settingsPageTitle ?? t('settings.general'))
     : activeSession
-      ? displayTitle(activeSession)
+      ? displayTitle(activeSession, t('session.new_task'))
       : t('session.new_task')
   useDocumentTitle(pageTitle)
 
@@ -616,31 +642,32 @@ export function LauncherApp() {
     async (path: string, options: { projectless?: boolean } = {}) => {
       if (!client || !config) return
       try {
-        const candidate = createProject(path, options)
-        const { project, taskState } = await persistProject(client, candidate)
+        const { project, taskState } = await persistProject(client, { path })
         queryClient.setQueryData<TaskState>(daemonKeys.taskState(config.address), taskState)
         const fresh = buildFreshDraftSession(project.id)
         setDraftSession(fresh)
         router.navigate({ kind: 'chat', sessionId: fresh.id })
         if (!options.projectless) {
-          toast.success(`Opened ${project.name}`)
+          toast.success(t('project.opened', { project: project.name }))
         }
       } catch (cause) {
         toast.error(cause instanceof Error ? cause.message : String(cause))
       }
     },
-    [client, config, queryClient, buildFreshDraftSession, router],
+    [client, config, queryClient, buildFreshDraftSession, router, t],
   )
 
   const handleCreateProjectless = useCallback(async () => {
     if (!client) return
     try {
+      const origin = client.generation
       const cwd = await createProjectlessWorkspace(client)
+      if (!client.connected || client.generation !== origin) throw new Error(t('daemon.connection_changed'))
       await handleAddProjectPath(cwd, { projectless: true })
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : String(cause))
     }
-  }, [client, handleAddProjectPath])
+  }, [client, handleAddProjectPath, t])
 
   // A daemon connection has one subscription per terminal. Do not offer
   // another tab for a shell that is already attached in a different task.
@@ -699,15 +726,60 @@ export function LauncherApp() {
     [effectiveSessionId, reviewing, setRightPanelOpen, setRightPanelWidth],
   )
 
-  const handleOpenFile = useCallback(
-    (path: string) => {
+  const linkRequest = useRef(0)
+  useEffect(() => {
+    // A delayed link response belongs to the originating task and connection.
+    const requests = linkRequest
+    return () => { requests.current++ }
+  }, [client, effectiveSessionId, activeCwd, phase])
+
+  const handleOpenTranscriptLink = useCallback((target: TranscriptLinkRoute) => {
+    if (!client || !activeCwd || phase !== 'connected') return
+    const request = ++linkRequest.current
+    const generation = client.generation
+    const current = () => request === linkRequest.current && client.connected && client.generation === generation
+    const report = (error: unknown) => { if (current()) toast.error(error instanceof Error ? error.message : String(error)) }
+    if (target.kind === 'external' && isHostPreview(target.url)) {
+      const popup = window.open('about:blank', '_blank')
+      if (!popup) {
+        toast.error(t('files.preview_blocked'))
+        return
+      }
+      popup.opener = null
+      void openHostPreview(client, target.url).then((preview) => {
+        if (!current() || popup.closed) {
+          popup.close()
+          return preview.close()
+        }
+        popup.location.replace(preview.href)
+        const expires = Date.now() + preview.expiresIn * 1000
+        const timer = window.setInterval(() => {
+          if (popup.closed || Date.now() >= expires || generation !== client.generation) {
+            window.clearInterval(timer)
+            void preview.close().catch(report)
+          }
+        }, 1500)
+      }).catch((cause) => { popup.close(); report(cause) })
+      return
+    }
+    if (target.kind !== 'file') return
+    void resolveHostFile(client, activeCwd, target).then((file) => {
+      if (!current()) return
       openRightPanelTab({
         id: `files-${crypto.randomUUID()}`,
         kind: 'files',
-        selectedPath: path,
+        selectedPath: file.is_dir ? null : file.relative_path,
+        location: target.location,
+        directory: file.is_dir ? file.path : undefined,
       })
-    },
-    [openRightPanelTab],
+    }).catch(report)
+  }, [client, activeCwd, phase, openRightPanelTab, t])
+
+  const handleOpenFile = useCallback(
+    // Tool changes already contain a literal path. A file named a%20b#L1
+    // is distinct from an encoded Markdown URL with a line fragment.
+    (path: string) => handleOpenTranscriptLink({ kind: 'file', path }),
+    [handleOpenTranscriptLink],
   )
 
   const handleOpenDiff = useCallback(
@@ -740,15 +812,6 @@ export function LauncherApp() {
         id: 'subagent-history', kind: 'subagentHistory', sessionId: effectiveSessionId,
       })
     : undefined
-
-  const handleOpenTranscriptLink = useCallback(
-    (target: TranscriptLinkRoute) => {
-      if (target.kind === 'projectFile' || target.kind === 'remoteFile') {
-        handleOpenFile(target.path)
-      }
-    },
-    [handleOpenFile],
-  )
 
   const mruSessions = useMemo(
     () =>
@@ -838,7 +901,7 @@ export function LauncherApp() {
           const decision = pressEscapeStop(globalEscapeArmRef.current, activeSession.id, Date.now())
           if (decision.type === 'stop') {
             globalEscapeArmRef.current = null
-            void runtime.cancel(activeSession.id).catch(() => {})
+            void runtime.cancel(activeSession.id, activeSession.turns.at(-1)?.id ?? null).catch(() => {})
           } else {
             globalEscapeArmRef.current = decision.arm
           }
@@ -978,11 +1041,14 @@ export function LauncherApp() {
         draftPersistTimers.current.delete(key)
         void queueDraftWrite(draftWrites.current, key, async () => {
           if (latestDrafts.current[key] !== draft) return
-          const result = await writer.save(client, draft)
+          const persisted = withoutPendingPaths(draft)
+          const result = await writer.save(client, persisted)
           if (result === 'conflict') toast.error(t('errors.draft_conflict'))
           const cacheKey = daemonKeys.composerDrafts(config.address)
-          if (result === 'saved') await publishSavedDraft(queryClient, cacheKey, target, draft)
-          if (writer.recovering) return
+          if (result === 'saved') await publishSavedDraft(queryClient, cacheKey, target, persisted)
+          // A projected ACK represents saved text, not completion of the
+          // in-memory transfers. Their IDs must survive until resolution.
+          if (persisted !== draft || writer.recovering) return
           if (result === 'conflict' || result === 'recovered') {
             void queryClient.invalidateQueries({ queryKey: cacheKey, exact: true })
           }
@@ -1099,14 +1165,16 @@ export function LauncherApp() {
         handleSelectSession(existing.id)
         return
       }
+      const origin = client.generation
       const history = await loadProviderSessionHistory(client, summary)
-      const projectCandidate = createProject(summary.cwd)
-      const { project, taskState } = await persistProject(client, projectCandidate)
+      if (!client.connected || client.generation !== origin) throw new Error(t('daemon.connection_changed'))
+      const { project, taskState } = await persistProject(client, { path: summary.cwd })
       queryClient.setQueryData<TaskState>(daemonKeys.taskState(config.address), taskState)
       const resumed = createResumedSession(project.id, summary, history)
       const saved = await runtime.saveSession(resumed, project)
+      if (!client.connected || client.generation !== origin) throw new Error(t('daemon.connection_changed'))
       handleSelectSession(saved.id)
-      toast.success(`Resumed ${displayTitle(saved)}`)
+      toast.success(t('session.resumed', { title: displayTitle(saved, t('session.new_task')) }))
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : String(cause))
     }
@@ -1254,11 +1322,7 @@ export function LauncherApp() {
               </>
             ) : null}
             <span {...stylex.props(styles.titleText)}>
-              {isSettingsRoute && settingsPage
-                ? settingsPageTitle
-                : activeSession
-                  ? displayTitle(activeSession)
-                  : t('session.new_task')}
+              {pageTitle}
             </span>
           </div>
 
@@ -1303,7 +1367,7 @@ export function LauncherApp() {
                 page={settingsPage}
                 settings={settings}
                 projects={projects}
-                activeProjectRoot={activeProject?.path ?? null}
+                activeProjectRoot={activeCwd ?? null}
                 onSelectPage={(page) =>
                   router.navigate({ kind: 'settings', page, sessionId: effectiveSessionId })
                 }
@@ -1314,7 +1378,7 @@ export function LauncherApp() {
                   page={settingsPage}
                   settings={settings}
                   projects={projects}
-                  activeProjectRoot={activeProject?.path ?? null}
+                  activeProjectRoot={activeCwd ?? null}
                   onSelectPage={(page) =>
                     router.navigate({ kind: 'settings', page, sessionId: effectiveSessionId })
                   }
@@ -1389,6 +1453,9 @@ export function LauncherApp() {
                     />
                   )}
 
+                  {(import.meta.env.DEV || import.meta.env.VITE_LAUNCHER_DEV === '1') && activeSession && (
+                    <ComputerUseControls key={activeSession.id} session={activeSession} />
+                  )}
                   {activeSession && activeCwd ? (
                     <Composer
                       session={activeSession}
@@ -1435,7 +1502,7 @@ export function LauncherApp() {
                           queuedMessage,
                         )
                       }}
-                      onCancel={() => runtime.cancel(activeSession.id)}
+                      onCancel={() => runtime.cancel(activeSession.id, activeSession.turns.at(-1)?.id ?? null)}
                       onRemoveQueued={(msgId) =>
                         runtime.removeQueuedMessage(activeSession.id, msgId)
                       }
@@ -1469,10 +1536,10 @@ export function LauncherApp() {
                       onCreateProjectless={() => void handleCreateProjectless()}
                       onGoalOperation={(op) => runtime.sendGoalOperation(activeSession, op)}
                       onRespondPermission={(reqId, optId) =>
-                        runtime.respond(activeSession.id, reqId, optId)
+                        runtime.respond(activeSession.id, reqId, optId, runtime.permissions[activeSession.id])
                       }
                       onRespondUserInput={(reqId, answers) =>
-                        runtime.respondUserInput(activeSession.id, reqId, answers)
+                        runtime.respondUserInput(activeSession.id, reqId, answers, runtime.userInputs[activeSession.id])
                       }
                       onOpenResumePicker={() => {
                         setPaletteMode('resume')
@@ -1602,6 +1669,7 @@ export function LauncherApp() {
                 onPublish={(root, pushOnly) => {
                   if (visible && panelCwd === activeCwd) openCommit(root, pushOnly)
                 }}
+                onHostLink={visible ? handleOpenTranscriptLink : undefined}
                 tabs={panelState.tabs}
                 activeTabId={panelState.activeTabId}
                 backgroundWork={runtime.backgroundWork[sid] ?? []}

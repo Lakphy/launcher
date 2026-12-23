@@ -3,60 +3,6 @@ use crate::persistence::{ComposerDraft, ComposerDraftAttachment, ComposerDraftKe
 
 const COMPOSER_DRAFT_SAVE_DELAY: Duration = Duration::from_millis(250);
 
-impl From<&ComposerAttachment> for crate::persistence::ComposerDraftAttachment {
-    fn from(attachment: &ComposerAttachment) -> Self {
-        Self {
-            path: attachment.path.clone(),
-            mention: attachment.mention.clone(),
-            name: attachment.name.to_string(),
-            is_dir: attachment.is_dir,
-            is_image: attachment.is_image,
-            blob_reference: attachment.blob_reference.clone(),
-        }
-    }
-}
-
-impl From<crate::persistence::ComposerDraftAttachment> for ComposerAttachment {
-    fn from(attachment: crate::persistence::ComposerDraftAttachment) -> Self {
-        Self {
-            path: attachment.path,
-            client_preview_image: None,
-            mention: attachment.mention,
-            name: SharedString::from(attachment.name),
-            is_dir: attachment.is_dir,
-            is_image: attachment.is_image,
-            blob_reference: attachment.blob_reference,
-        }
-    }
-}
-
-impl From<ComposerAttachment> for MessageAttachment {
-    fn from(attachment: ComposerAttachment) -> Self {
-        Self {
-            path: attachment.path,
-            mention: attachment.mention,
-            name: attachment.name.to_string(),
-            is_dir: attachment.is_dir,
-            is_image: attachment.is_image,
-            blob_reference: attachment.blob_reference,
-        }
-    }
-}
-
-impl From<MessageAttachment> for ComposerAttachment {
-    fn from(attachment: MessageAttachment) -> Self {
-        Self {
-            path: attachment.path,
-            client_preview_image: None,
-            mention: attachment.mention,
-            name: SharedString::from(attachment.name),
-            is_dir: attachment.is_dir,
-            is_image: attachment.is_image,
-            blob_reference: attachment.blob_reference,
-        }
-    }
-}
-
 fn restore_paused_draft(
     drafts: &mut ComposerDrafts,
     session_id: Uuid,
@@ -84,14 +30,69 @@ fn restore_paused_draft(
             if !submitted.text.is_empty() && !later.text.is_empty() {
                 submitted.text.push_str("\n\n");
             }
+            let offset = submitted.text.encode_utf16().count();
             submitted.text.push_str(&later.text);
-            submitted.attachments.extend_from_slice(&later.attachments);
+            submitted
+                .attachments
+                .extend(later.attachments.iter().cloned().map(|mut item| {
+                    if let Some(tag) = &mut item.tag {
+                        tag.start += offset;
+                        tag.end += offset;
+                    }
+                    item
+                }));
         }
     }
     if pending != destination {
         drafts.remove(pending);
     }
     drafts.set(destination, submitted);
+}
+
+fn finish_draft_path(
+    draft: &mut ComposerDraft,
+    id: &str,
+    item: Option<ComposerDraftAttachment>,
+) -> bool {
+    let Some(index) = draft.attachments.iter().position(|a| {
+        a.tag.as_ref().is_some_and(|t| {
+            t.id == id && t.source == launcher_client::attachments::PathSource::Pending
+        })
+    }) else {
+        return false;
+    };
+    let start = draft.attachments[index].tag.as_ref().unwrap().start;
+    let mut offset = 0;
+    let Some((pos, _)) = draft.text.char_indices().find(|(_, c)| {
+        let matches = offset == start && *c == '\u{fffc}';
+        offset += c.len_utf16();
+        matches
+    }) else {
+        return false;
+    };
+    let replacement = item
+        .as_ref()
+        .and_then(|item| item.path.to_str())
+        .unwrap_or_default();
+    let length = replacement.encode_utf16().count();
+    draft
+        .text
+        .replace_range(pos..pos + '\u{fffc}'.len_utf8(), replacement);
+    for next in &mut draft.attachments[index + 1..] {
+        if let Some(tag) = &mut next.tag {
+            tag.start = tag.start.saturating_sub(1).saturating_add(length);
+            tag.end = tag.end.saturating_sub(1).saturating_add(length);
+        }
+    }
+    if let Some(mut item) = item {
+        let tag = item.tag.as_mut().expect("resolved path");
+        tag.start = start;
+        tag.end = start + length;
+        draft.attachments[index] = item;
+    } else {
+        draft.attachments.remove(index);
+    }
+    true
 }
 
 impl Launcher {
@@ -110,13 +111,91 @@ impl Launcher {
     }
 
     fn current_composer_draft(&self, cx: &App) -> crate::persistence::ComposerDraft {
-        crate::persistence::ComposerDraft {
-            text: self.composer.read(cx).content(cx).to_owned(),
-            attachments: self
-                .composer_attachments
-                .iter()
-                .map(crate::persistence::ComposerDraftAttachment::from)
-                .collect(),
+        self.composer.read(cx).path_draft(cx)
+    }
+
+    pub(super) fn cancel_removed_paths(&mut self, cx: &mut Context<Self>) {
+        if self.path_uploads.is_empty() {
+            return;
+        }
+        let current = self.current_composer_draft(cx);
+        let key = self.selected_composer_draft_key();
+        let mut removed = Vec::new();
+        self.path_uploads.retain(|id, cancelled| {
+            let present = |draft: &ComposerDraft| {
+                draft
+                    .attachments
+                    .iter()
+                    .any(|item| item.tag.as_ref().is_some_and(|tag| tag.id == *id))
+            };
+            let keep = present(&current)
+                || self
+                    .composer_drafts
+                    .sessions
+                    .iter()
+                    .any(|(k, d)| Some(ComposerDraftKey::Session(*k)) != key && present(d))
+                || self
+                    .composer_drafts
+                    .new_sessions
+                    .iter()
+                    .any(|(k, d)| Some(ComposerDraftKey::NewSession(*k)) != key && present(d));
+            if !keep {
+                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                removed.push(id.clone());
+            }
+            keep
+        });
+        if !removed.is_empty() {
+            self.composer
+                .update(cx, |input, cx| input.forget_cancelled_paths(&removed, cx));
+        }
+    }
+
+    /// A project switch may have moved a blank draft while the transfer
+    /// was running. Resolve the placeholder identity, never a stale offset.
+    pub(super) fn complete_path(
+        &mut self,
+        id: &str,
+        item: Option<ComposerDraftAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        let present = |draft: &ComposerDraft| {
+            draft.attachments.iter().any(|a| {
+                a.tag.as_ref().is_some_and(|t| {
+                    t.id == id && t.source == launcher_client::attachments::PathSource::Pending
+                })
+            })
+        };
+        if present(&self.current_composer_draft(cx)) {
+            self.composer.update(cx, |input, cx| match item {
+                Some(item) => input.resolve_path(id, item, cx),
+                None => input.remove_path(id, cx),
+            });
+            return;
+        }
+        let selected = self.selected_composer_draft_key();
+        let key = self
+            .composer_drafts
+            .sessions
+            .keys()
+            .copied()
+            .map(ComposerDraftKey::Session)
+            .chain(
+                self.composer_drafts
+                    .new_sessions
+                    .keys()
+                    .copied()
+                    .map(ComposerDraftKey::NewSession),
+            )
+            .find(|key| {
+                Some(*key) != selected && self.composer_drafts.get(*key).is_some_and(present)
+            });
+        if let Some(key) = key
+            && let Some(mut draft) = self.composer_drafts.get(key).cloned()
+            && finish_draft_path(&mut draft, id, item)
+        {
+            self.composer_drafts.set(key, draft);
+            self.schedule_composer_draft_save(cx);
         }
     }
 
@@ -197,13 +276,8 @@ impl Launcher {
             .and_then(|key| self.composer_drafts.get(key))
             .cloned()
             .unwrap_or_default();
-        self.composer_attachments = draft
-            .attachments
-            .into_iter()
-            .map(ComposerAttachment::from)
-            .collect();
         self.composer
-            .update(cx, |input, cx| input.set_content(draft.text, cx));
+            .update(cx, |input, cx| input.set_path_draft(draft, cx));
         cx.notify();
     }
 
@@ -231,8 +305,7 @@ impl Launcher {
             attachments: submission
                 .attachments
                 .into_iter()
-                .map(ComposerAttachment::from)
-                .map(|item| ComposerDraftAttachment::from(&item))
+                .map(ComposerDraftAttachment::from)
                 .collect(),
         };
         restore_paused_draft(
@@ -302,6 +375,7 @@ mod paused_draft_tests {
                 name: text.into(),
                 is_dir: false,
                 is_image: false,
+                tag: None,
                 blob_reference: Some(text.into()),
             }],
         }

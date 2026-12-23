@@ -1,7 +1,7 @@
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
 import { MenuView, type MenuAction } from '@expo/ui/community/menu';
-import { supportsSubagentHistory } from '@launcher/client';
+import { isHostPreview, openHostPreview, parseHostLink, resolveHostFile, supportsSubagentHistory } from '@launcher/client';
 import { assistantResponseFooters } from '@launcher/client/transcript-presentation';
 import {
   router,
@@ -13,12 +13,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
 
+import { HostLinkContext, type LinkInput } from './host-link';
+import type { FileTarget } from './host-text-editor';
 import { ActivitySheetHost } from '@/components/activity-sheet';
 import { ConnectionBanner } from '@/components/connection-banner';
 import { MobileComposer } from '@/components/mobile-composer';
@@ -50,7 +53,7 @@ import { SessionEmpty } from '@/components/transcript-rows';
 import { useProviderModels, useSession, useTaskState, useWorkspaceBranches } from '@/hooks/use-daemon-data';
 import { useTheme } from '@/hooks/use-theme';
 import { useDaemon } from '@/lib/daemon-context';
-import { gitWorkspacePath, sessionBusy } from '@/lib/mobile-runtime';
+import { gitWorkspacePath, sessionBusy, sessionCwd } from '@/lib/mobile-runtime';
 import { useRuntime } from '@/lib/runtime-context';
 import { displaySessionTitle } from '@/lib/session-presentation';
 import { taskSurfaceCommands } from '@/lib/task-surfaces';
@@ -109,6 +112,45 @@ export function SessionView({
   const modelIcon = session ? PROVIDER_MENU_ICONS[session.provider] : undefined;
   const [taskSurface, setTaskSurface] = useState<TaskSurface | null>(null);
   const [taskSurfaceOpen, setTaskSurfaceOpen] = useState(false);
+  const [initialFile, setInitialFile] = useState<FileTarget>();
+  const hostRoot = session && project ? sessionCwd(session, project) : undefined;
+  const linkGeneration = useRef(0);
+  useEffect(() => () => { linkGeneration.current++; }, [hostRoot, session?.id, daemon.client, daemon.phase]);
+  const links = useMemo(() => ({
+    root: hostRoot,
+    open: (raw: LinkInput, base?: string) => {
+      const target = typeof raw === 'string' ? parseHostLink(raw, base) : { kind: 'file' as const, path: raw.path, location: undefined };
+      const id = ++linkGeneration.current;
+      const client = daemon.client;
+      const generation = client?.generation;
+      const current = () => id === linkGeneration.current && generation === client?.generation;
+      const open = async () => {
+        if (target.kind === 'external' && !isHostPreview(target.url)) return Linking.openURL(target.url);
+        if (!client || !hostRoot || !client.connected) throw new Error('The task workspace is unavailable.');
+        if (target.kind === 'external') {
+          const preview = await openHostPreview(client, target.url);
+          if (!current()) return preview.close();
+          try {
+            await Linking.openURL(preview.href);
+          } catch (error) {
+            await preview.close().catch(() => {});
+            throw error;
+          }
+          return;
+        }
+        if (target.kind !== 'file') throw new Error('Unsupported link.');
+        const file = await resolveHostFile(client, hostRoot, target);
+        if (!current()) return;
+        setInitialFile(file.is_dir ? { path: file.relative_path, directory: file.path } :
+          { path: file.relative_path, location: target.location });
+        setTaskSurface('files');
+        setTaskSurfaceOpen(true);
+      };
+      void open().catch((error) => {
+        if (current()) Alert.alert('Cannot open link', error instanceof Error ? error.message : String(error));
+      });
+    },
+  }), [hostRoot, daemon.client, session?.id]);
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [underHeader, setUnderHeader] = useState(false);
@@ -136,8 +178,9 @@ export function SessionView({
     setUnderHeader(false);
     setTaskSurfaceOpen(false);
     setTaskSurface(null);
+    setInitialFile(undefined);
     setModelSheetOpen(false);
-  }, [session?.id]);
+  }, [session?.id, daemon.activeProfile?.id, daemon.activeProfile?.address]);
 
   // Route/header/composer get the first commit by themselves. Transcript row
   // construction includes pipeline building and Markdown expansion, so doing
@@ -188,6 +231,8 @@ export function SessionView({
   }, [daemon.phase, devPrompt, query.isPlaceholderData, session]);
 
   const openTaskSurface = useCallback((surface: TaskSurface) => {
+    linkGeneration.current++;
+    setInitialFile(undefined);
     setTaskSurface(surface);
     setTaskSurfaceOpen(true);
   }, []);
@@ -405,6 +450,7 @@ export function SessionView({
   }, [handleTaskMenuCommand, hasSession, modelIcon, modelLabel, openTaskDrawer, subtitle, surfaceCommands, taskMenuActions, title]);
 
   return (
+    <HostLinkContext.Provider value={links}>
     <KeyboardAvoidingView
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       style={[styles.screen, { backgroundColor: theme.background }]}>
@@ -451,7 +497,8 @@ export function SessionView({
 
       {session && (
         <TaskSurfaceSheet
-          key={`task-surface:${session.id}`}
+          key={JSON.stringify([daemon.activeProfile?.id, daemon.activeProfile?.address, session.id])}
+          initialFile={initialFile}
           onDismiss={() => {
             setTaskSurfaceOpen(false);
           }}
@@ -480,6 +527,7 @@ export function SessionView({
         />
       )}
     </KeyboardAvoidingView>
+    </HostLinkContext.Provider>
   );
 }
 

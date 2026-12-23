@@ -62,11 +62,12 @@ class FakeSocket implements WebSocketLike {
   }
 }
 
-function fixture(requestTimeoutMs?: number) {
+function fixture(requestTimeoutMs?: number, now?: () => number) {
   const sockets: FakeSocket[] = [];
   let nextId = 0;
   const client = new LauncherClient({
     requestTimeoutMs,
+    now,
     address: "127.0.0.1:4312",
     token: "secret",
     randomUUID: () => `00000000-0000-4000-8000-${String(++nextId).padStart(12, "0")}`,
@@ -277,6 +278,7 @@ describe("LauncherClient", () => {
       supportsResync: true,
       supportsChunks: true,
       supportsProviderReceipts: true,
+      supportsDaemonRuntime: true,
     });
     socket.receive({ type: "hello", protocolVersion: PROTOCOL_VERSION, daemonVersion: "test" });
     await connected;
@@ -1230,8 +1232,8 @@ describe("dedicated attachment transport", () => {
   const upload = { type: "storeBlob", mimeType: "image/png", bytes: "YQ==" } as const;
   const download = { type: "readBlob", reference: "blob" } as const;
 
-  async function setup() {
-    const { client, sockets } = fixture();
+  async function setup(now?: () => number) {
+    const { client, sockets } = fixture(undefined, now);
     const ready = client.connect();
     const primary = sockets[0]!;
     primary.open();
@@ -1393,6 +1395,101 @@ describe("dedicated attachment transport", () => {
     transfer.open();
     transfer.receive(hello);
     expect(transfer.sent).toHaveLength(0);
+  });
+
+  function replyTransfer(socket: FakeSocket, result: unknown) {
+    const { requestId } = JSON.parse(socket.sent.at(-1)!);
+    socket.receive({ type: "response", requestId, outcome: { status: "ok", payload: { type: "transfer", result } } });
+  }
+
+  test("an open handle blocks service updates between chunks until its transport closes", async () => {
+    const { client, sockets } = await setup();
+    const check = client.service.check();
+    const service = sockets.at(-1)!;
+    service.open();
+    service.receive({ type: "result", result: { instanceId: hello.instanceId, latestEligible: "next",
+      planId: "p", expectedBuildId: "build", targetDigest: "digest", canSchedule: true } });
+    await check;
+    const start = client.request({ type: "transfer", operation: { type: "beginDownload", path: "/file" } });
+    const transfer = sockets.at(-1)!;
+    await openTransfer(transfer);
+    replyTransfer(transfer, { type: "ready", id: "a", name: "file", entries: [] });
+    await start;
+    await client.service.apply("whenIdle");
+    expect(client.service.snapshot().error).toBe("clientBusy");
+    transfer.emitClose();
+    const apply = client.service.apply("whenIdle");
+    const fresh = sockets.at(-1)!;
+    expect(fresh).not.toBe(transfer);
+    fresh.open();
+    fresh.receive({ type: "result", result: { instanceId: hello.instanceId } });
+    await apply;
+    expect(client.service.snapshot().error).toBeUndefined();
+    client.disconnect();
+  });
+
+  test("unrelated attachment requests do not extend an abandoned handle", async () => {
+    let clock = 0;
+    const { client, sockets } = await setup(() => clock);
+    const start = client.request({ type: "transfer", operation: { type: "beginDownload", path: "/file" } });
+    const transfer = sockets[1]!;
+    await openTransfer(transfer);
+    replyTransfer(transfer, { type: "ready", id: "a", name: "file", entries: [] });
+    await start;
+    clock += 300_001;
+    const other = client.request(upload);
+    ack(transfer);
+    await other;
+    await new Promise(resolve => setTimeout(resolve, 225));
+    expect(transfer.readyState).toBe(3);
+    expect(client.connected).toBe(true);
+    client.disconnect();
+  });
+
+  test("keeps active file handles across pauses, then releases after cancel and finish", async () => {
+    const { client, sockets } = await setup();
+    const entries = [{ components: [], isDir: false, size: 1 }];
+    const first = client.request({ type: "transfer", operation: { type: "beginUpload", name: "slow", entries } });
+    const transfer = sockets[1]!;
+    await openTransfer(transfer);
+    replyTransfer(transfer, { type: "ready", id: "a", name: "slow", entries });
+    await first;
+    const second = client.request({ type: "transfer", operation: { type: "beginDownload", path: "/other" } });
+    replyTransfer(transfer, { type: "ready", id: "b", name: "other", entries });
+    await second;
+    const cancel = client.request({ type: "transfer", operation: { type: "cancel", id: "b" } });
+    replyTransfer(transfer, { type: "done" });
+    await cancel;
+    await new Promise(resolve => setTimeout(resolve, 225));
+    expect(transfer.readyState).toBe(1);
+    const chunk = client.request({ type: "transfer", operation: { type: "writeChunk", id: "a", offset: 0, data: "AA==" } });
+    replyTransfer(transfer, { type: "progress", offset: 1, total: 1 });
+    await chunk;
+    const finish = client.request({ type: "transfer", operation: { type: "finish", id: "a" } });
+    replyTransfer(transfer, { type: "resolved", path: "/slow", name: "slow", isDir: false, reference: "file" });
+    await finish;
+    await new Promise(resolve => setTimeout(resolve, 225));
+    expect(sockets).toHaveLength(2);
+    expect(transfer.readyState).toBe(3);
+    expect(client.connected).toBe(true);
+    client.disconnect();
+  });
+
+  test("a failed read gives up the handle without keeping its socket busy", async () => {
+    const { client, sockets } = await setup();
+    const start = client.request({ type: "transfer", operation: { type: "beginDownload", path: "/file" } });
+    const transfer = sockets[1]!;
+    await openTransfer(transfer);
+    replyTransfer(transfer, { type: "ready", id: "a", name: "file", entries: [] });
+    await start;
+    const read = client.request({ type: "transfer", operation: { type: "readChunk", id: "a", offset: 0 } });
+    const { requestId } = JSON.parse(transfer.sent.at(-1)!);
+    transfer.receive({ type: "response", requestId, outcome: { status: "error", error: { message: "expired" } } });
+    await expect(read).rejects.toThrow("expired");
+    await new Promise(resolve => setTimeout(resolve, 225));
+    expect(transfer.readyState).toBe(3);
+    expect(client.connected).toBe(true);
+    client.disconnect();
   });
 
   test("closes an idle transfer after a short burst while keeping the primary socket open", async () => {

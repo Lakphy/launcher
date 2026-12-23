@@ -24,7 +24,6 @@ import { Sheet, SheetRow } from './sheet';
 import { NativeTint, Radius } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import {
-  createProject,
   daemonKeys,
   listProviderSessions,
   loadProviderSessionHistory,
@@ -138,7 +137,7 @@ function ResumeSessionSheet({ provider, runtimeMode, onDismiss }: {
   const [resuming, setResuming] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const sessions = useQuery({
-    queryKey: daemonKeys.providerSessions(profileId, provider),
+    queryKey: [...daemonKeys.providerSessions(profileId, provider), daemon.client?.generation],
     queryFn: () => listProviderSessions(daemon.client!, provider),
     enabled: daemon.phase === 'connected' && Boolean(daemon.client),
     staleTime: 15_000,
@@ -149,23 +148,31 @@ function ResumeSessionSheet({ provider, runtimeMode, onDismiss }: {
   async function resume(summary: ProviderSessionSummary) {
     const client = daemon.client;
     if (!client || daemon.phase !== 'connected' || resuming) return;
+    const origin = client.generation;
+    const checkConnection = () => {
+      if (!client.connected || client.generation !== origin) throw new Error('Host connection changed');
+    };
     setResuming(providerSessionKey(summary.cursor));
     setError(null);
     try {
       const state = await loadTaskState(client);
+      checkConnection();
       let session = state.sessions.find((item) => item.provider_cursor
         && providerSessionKey(item.provider_cursor) === providerSessionKey(summary.cursor));
       if (!session) {
         const history = await loadProviderSessionHistory(client, summary);
-        let project = state.projects.find((item) => item.path === summary.cwd);
-        if (!project) project = (await persistProject(client, createProject(summary.cwd, Crypto.randomUUID()))).project;
+        checkConnection();
+        const { project } = await persistProject(client, { path: summary.cwd });
+        checkConnection();
         session = await persistSession(client, createResumedSession(
           project.id, summary, history, runtimeMode,
           { nowSeconds: () => Math.floor(Date.now() / 1_000), randomUUID: Crypto.randomUUID },
         ));
+        checkConnection();
         queryClient.setQueryData(daemonKeys.session(profileId, session.id), session);
       }
       await queryClient.invalidateQueries({ queryKey: daemonKeys.taskState(profileId) });
+      checkConnection();
       onDismiss();
       router.push({ pathname: '/session/[id]', params: { id: session.id } });
     } catch (cause) {

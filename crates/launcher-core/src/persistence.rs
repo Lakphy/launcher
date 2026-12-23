@@ -158,20 +158,60 @@ impl ComposerDraftStore {
             }
             Err(error) => return Err(error),
         };
-        serde_json::from_slice(&bytes).map_err(to_io_error)
+        let mut drafts: ComposerDrafts = serde_json::from_slice(&bytes).map_err(to_io_error)?;
+        // Older clients saved upload placeholders even after their transfer was lost.
+        drafts.strip_pending_paths();
+        Ok(drafts)
     }
 
     /// Write a complete snapshot atomically. Older background jobs become
     /// no-ops if a newer generation reached the store first.
-    pub fn save(&self, drafts: ComposerDrafts, generation: u64) -> io::Result<()> {
+    pub fn save(&self, mut drafts: ComposerDrafts, generation: u64) -> io::Result<()> {
+        drafts.strip_pending_paths();
         let mut writes = self.writes.lock();
         if generation < writes.generation {
             return Ok(());
+        }
+        // Legacy snapshots cannot prove they observed inline path metadata.
+        // An old client may simply omit the tag fields when reserializing.
+        let current = self.load()?;
+        let conflicts = |old: &HashMap<Uuid, ComposerDraft>,
+                         next: &HashMap<Uuid, ComposerDraft>| {
+            old.iter().any(|(id, draft)| {
+                draft.attachments.iter().any(|item| item.tag.is_some())
+                    && next.get(id) != Some(draft)
+            })
+        };
+        if conflicts(&current.sessions, &drafts.sessions)
+            || conflicts(&current.new_sessions, &drafts.new_sessions)
+        {
+            let mut recovery = drafts;
+            recovery
+                .sessions
+                .retain(|id, value| current.sessions.get(id) != Some(value));
+            recovery
+                .new_sessions
+                .retain(|id, value| current.new_sessions.get(id) != Some(value));
+            return self.reject_legacy(&recovery);
         }
         self.publish(&drafts)?;
         writes.generation = generation;
         writes.receipts.clear();
         Ok(())
+    }
+
+    fn reject_legacy<T>(&self, recovery: &ComposerDrafts) -> io::Result<T> {
+        if !recovery.sessions.is_empty() || !recovery.new_sessions.is_empty() {
+            let path = self
+                .path
+                .with_file_name(DRAFT_RECOVERY_DIR)
+                .join(format!("legacy-{}.json", Uuid::new_v4()));
+            let data = serde_json::to_vec_pretty(recovery).map_err(to_io_error)?;
+            crate::fs_ext::atomic_write_file(&path, &data, true)?;
+        }
+        Err(io::Error::other(
+            "This draft contains path tags. Update the client before editing it.",
+        ))
     }
 
     fn publish(&self, drafts: &ComposerDrafts) -> io::Result<()> {
@@ -182,10 +222,28 @@ impl ComposerDraftStore {
     /// Legacy writers still invalidate any outstanding correction receipts
     /// for the keys they touch, even if they wrote an identical value.
     pub fn apply_changes(&self, changes: Vec<ComposerDraftChange>) -> io::Result<()> {
-        self.update(changes.into_iter().map(|change| DraftEdit {
-            change,
-            condition: None,
-        }))?;
+        self.update(
+            changes.into_iter().map(|change| DraftEdit {
+                change,
+                condition: None,
+            }),
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// Removing a task explicitly also retires its own draft, even if tagged.
+    pub(crate) fn remove_session(&self, session_id: Uuid) -> io::Result<()> {
+        self.update(
+            std::iter::once(DraftEdit {
+                change: ComposerDraftChange {
+                    target: ComposerDraftTarget::Session { session_id },
+                    draft: None,
+                },
+                condition: None,
+            }),
+            false,
+        )?;
         Ok(())
     }
 
@@ -193,15 +251,19 @@ impl ComposerDraftStore {
         &self,
         changes: Vec<ConditionalDraftChange>,
     ) -> io::Result<Vec<ComposerDraftTarget>> {
-        self.update(changes.into_iter().map(|edit| DraftEdit {
-            change: edit.change,
-            condition: Some((edit.expected, edit.write_id)),
-        }))
+        self.update(
+            changes.into_iter().map(|edit| DraftEdit {
+                change: edit.change,
+                condition: Some((edit.expected, edit.write_id)),
+            }),
+            false,
+        )
     }
 
     fn update(
         &self,
         edits: impl ExactSizeIterator<Item = DraftEdit>,
+        legacy: bool,
     ) -> io::Result<Vec<ComposerDraftTarget>> {
         if edits.len() == 0 {
             return Ok(Vec::new());
@@ -211,10 +273,26 @@ impl ComposerDraftStore {
         let mut changed = false;
         let mut accepted = Vec::new();
         let mut conflicts = Vec::new();
-        for DraftEdit { change, condition } in edits {
+        let mut legacy_recovery = ComposerDrafts::default();
+        let mut protected = false;
+        for DraftEdit {
+            mut change,
+            condition,
+        } in edits
+        {
             let key = ComposerDraftKey::from(change.target);
+            if let Some(draft) = &mut change.draft {
+                draft.strip_pending_paths();
+            }
             let desired = change.draft.filter(|draft| !draft.is_empty());
             let current = drafts.get(key);
+            if legacy && current != desired.as_ref() {
+                protected |= current
+                    .is_some_and(|draft| draft.attachments.iter().any(|item| item.tag.is_some()));
+                if let Some(draft) = &desired {
+                    legacy_recovery.set(key, draft.clone());
+                }
+            }
             if let Some((expected, write_id)) = &condition
                 && current != desired.as_ref()
                 && writes.receipts.get(&key) != Some(write_id)
@@ -247,6 +325,9 @@ impl ComposerDraftStore {
                 .map(|(_, id)| id)
                 .filter(|id| edited || writes.receipts.get(&key) == Some(id));
             accepted.push((key, receipt));
+        }
+        if protected {
+            return self.reject_legacy(&legacy_recovery);
         }
         if changed {
             self.publish(&drafts)?;
@@ -734,15 +815,17 @@ fn externalize_blobs(
 /// Read from the database rather than from memory: a session that has not been
 /// hydrated has an empty transcript in memory, and treating that as "owns no
 /// images" would delete screenshots that are still in use.
+#[cfg(test)]
 fn live_blob_references(connection: &Connection) -> io::Result<HashSet<String>> {
-    live_references(connection, crate::blob_store::BLOB_SCHEME)
+    Ok(live_references(connection)?.0)
 }
 
+#[cfg(test)]
 fn live_attachment_references(connection: &Connection) -> io::Result<HashSet<String>> {
-    live_references(connection, crate::attachments::ATTACHMENT_SCHEME)
+    Ok(live_references(connection)?.1)
 }
 
-fn live_references(connection: &Connection, scheme: &str) -> io::Result<HashSet<String>> {
+fn live_references(connection: &Connection) -> io::Result<(HashSet<String>, HashSet<String>)> {
     let mut statement = connection
         .prepare(
             "SELECT data FROM session_details
@@ -751,18 +834,21 @@ fn live_references(connection: &Connection, scheme: &str) -> io::Result<HashSet<
              UNION ALL
              SELECT detail FROM session_conflicts WHERE detail IS NOT NULL
              UNION ALL
-             SELECT json_extract(m.value, '$.attachments')
+             SELECT coalesce(json_extract(m.value, '$.attachments'), '[]')
              FROM session_conflicts AS c, json_each(c.messages) AS m",
         )
         .map_err(to_io_error)?;
-    let mut references = HashSet::new();
+    let mut blobs = HashSet::new();
+    let mut attachments = HashSet::new();
     let rows = statement
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(to_io_error)?;
     for data in rows {
-        collect_references(&data.map_err(to_io_error)?, scheme, &mut references);
+        let data = data.map_err(to_io_error)?;
+        collect_blob_references(&data, &mut blobs);
+        collect_attachment_references(&data, &mut attachments);
     }
-    Ok(references)
+    Ok((blobs, attachments))
 }
 
 /// Scanning raw JSON keeps blob retention independent of how deeply a
@@ -1326,6 +1412,7 @@ impl StateStore {
             state.apply_app_state(app_state);
         }
 
+        let workspace_roots = crate::projectless::WorkspaceRoots::load();
         let mut projects = connection
             .prepare("SELECT id, name, path, created_at FROM projects ORDER BY position")
             .map_err(to_io_error)?;
@@ -1343,6 +1430,7 @@ impl StateStore {
             .map(|row| {
                 let (id, name, path, created_at) = row.map_err(to_io_error)?;
                 Ok(Project {
+                    projectless: Some(workspace_roots.contains(Path::new(&path))),
                     id: Uuid::parse_str(&id).map_err(to_io_error)?,
                     name,
                     path: PathBuf::from(path),
@@ -1803,6 +1891,10 @@ impl StateStore {
     /// a background executor; it opens its own connection rather than borrowing
     /// the store's.
     pub fn blob_sweep(&self) -> impl FnOnce() + Send + 'static {
+        self.asset_sweep_at(SystemTime::now())
+    }
+
+    fn asset_sweep_at(&self, now: SystemTime) -> impl FnOnce() + Send + 'static {
         let blobs = Arc::clone(&self.blobs);
         let path = self.path.clone();
         let attachments_root = path
@@ -1814,23 +1906,69 @@ impl StateStore {
             .unwrap_or_else(|| Path::new("."))
             .join(COMPOSER_DRAFTS_FILENAME);
         move || {
-            let cutoff = SystemTime::now()
+            let cutoff = now
                 .checked_sub(ASSET_SWEEP_GRACE_PERIOD)
                 .unwrap_or(SystemTime::UNIX_EPOCH);
             // A sweep must never recreate a missing database.
             let started = Instant::now();
             let sweep = || -> io::Result<()> {
+                if !attachments_root.try_exists()? && !path.with_file_name("blobs").try_exists()? {
+                    return Ok(());
+                }
                 let connection =
                     Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                         .map_err(to_io_error)?;
-                let mut live = live_blob_references(&connection)?;
-                let mut live_attachments = live_attachment_references(&connection)?;
+                // Creation time is not an ownership clock: a ten-month-old
+                // upload may have just moved from a draft to an outgoing task.
+                // Remember only missing IDs, never paths or user originals.
+                let ledger = path.with_file_name("orphaned-assets.json");
+                let prior: HashMap<String, SystemTime> = match fs::read(&ledger) {
+                    Ok(bytes) => serde_json::from_slice(&bytes).map_err(to_io_error)?,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => HashMap::new(),
+                    Err(e) => return Err(e),
+                };
+                let version = || {
+                    connection
+                        .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                        .ok()
+                };
+                let draft_stamp = || match fs::metadata(&drafts_path) {
+                    Ok(meta) => meta.modified().map(Some),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(e),
+                };
+                let revision = version();
+                let stamp = draft_stamp()?;
+                let (mut live, mut live_attachments) = live_references(&connection)?;
                 collect_draft_references(&drafts_path, &mut live, &mut live_attachments)?;
-                // The stores are independent. Still try both if the first fails.
-                let images = blobs.retain_unreferenced_older_than(&live, cutoff);
-                let attachments = crate::attachments::AttachmentStore::new(attachments_root)
-                    .retain_unreferenced_older_than(&live_attachments, cutoff);
-                images.and(attachments).map(|_| ())
+                live.extend(live_attachments);
+                let mut missing = HashMap::new();
+                let mut keep = |reference: &str| {
+                    if live.contains(reference) {
+                        return true;
+                    }
+                    let since = prior.get(reference).copied().unwrap_or(now);
+                    if since < cutoff
+                        && revision.is_some()
+                        && version() == revision
+                        && draft_stamp().is_ok_and(|current| current == stamp)
+                    {
+                        return false;
+                    }
+                    missing.insert(reference.to_owned(), since);
+                    true
+                };
+                blobs.retain_with_cutoff(&mut keep, Some(cutoff))?;
+                crate::attachments::AttachmentStore::new(attachments_root)
+                    .retain_with_cutoff(&mut keep, Some(cutoff))?;
+                if missing != prior {
+                    crate::fs_ext::atomic_write_file(
+                        &ledger,
+                        &serde_json::to_vec(&missing).map_err(to_io_error)?,
+                        true,
+                    )?;
+                }
+                Ok(())
             };
             if let Err(error) = sweep() {
                 storage_failure("storage.sweep_failed", None, started, &error);
@@ -2158,6 +2296,12 @@ fn message_fingerprint(message: &Message, position: usize) -> u64 {
         fold(fingerprint(&attachment.name));
         fold(u64::from(attachment.is_dir));
         fold(u64::from(attachment.is_image));
+        if let Some(tag) = &attachment.tag {
+            fold(fingerprint(&tag.id));
+            fold(tag.start as u64);
+            fold(tag.end as u64);
+            fold(tag.source as u64);
+        }
         if let Some(reference) = &attachment.blob_reference {
             fold(1);
             fold(fingerprint(reference));
@@ -2466,6 +2610,7 @@ mod tests {
                 name: "reference image.png".to_owned(),
                 is_dir: false,
                 is_image: true,
+                tag: None,
                 blob_reference: None,
             }],
         };
@@ -2657,6 +2802,116 @@ mod tests {
             vec![key.into()]
         );
         assert_eq!(store.load().unwrap().get(key), Some(&text_draft("other")));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn interrupted_uploads_do_not_block_recovered_drafts_or_shift_completed_paths() {
+        use launcher_protocol::attachments::{PathSource, PathTag};
+        let directory = temporary_directory();
+        let store = ComposerDraftStore::for_state_path(&directory.join("app.db"));
+        let key = ComposerDraftKey::Session(Uuid::new_v4());
+        let blank = ComposerDraftKey::NewSession(Uuid::new_v4());
+        let item = |id: &str, start, end, path: &str, source| ComposerDraftAttachment {
+            path: path.into(),
+            mention: path.into(),
+            name: path.into(),
+            is_dir: false,
+            is_image: false,
+            blob_reference: None,
+            tag: Some(PathTag {
+                id: id.into(),
+                start,
+                end,
+                source,
+            }),
+        };
+        let mut draft = text_draft("🙂\u{fffc} /doc\u{fffc}");
+        draft.attachments = vec![
+            item("bad", 0, 1, "", PathSource::Pending),
+            item("pending", 2, 3, "", PathSource::Pending),
+            item("sent", 4, 8, "/doc", PathSource::Original),
+        ];
+        let mut interrupted = text_draft("\u{fffc} \u{fffc}");
+        interrupted.attachments = vec![
+            item("a", 0, 1, "", PathSource::Pending),
+            item("b", 2, 3, "", PathSource::Pending),
+        ];
+        let mut saved = ComposerDrafts::default();
+        saved.set(key, draft.clone());
+        saved.set(blank, interrupted);
+        let mut clean = text_draft("🙂 /doc\u{fffc}");
+        clean
+            .attachments
+            .push(item("sent", 3, 7, "/doc", PathSource::Original));
+        let mut expected = ComposerDrafts::default();
+        expected.set(key, clean);
+        store.publish(&saved).unwrap(); // Old on-disk snapshot.
+        assert_eq!(store.load().unwrap(), expected);
+        store.save(saved, 1).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ComposerDrafts>(&fs::read(&store.path).unwrap()).unwrap(),
+            expected
+        );
+        draft.text.push('!');
+        let mut edit = conditional_draft(key, None, None);
+        edit.expected = expected.get(key).cloned().map(ExpectedDraft::Content);
+        edit.change.draft = Some(draft);
+        assert!(store.compare_changes(vec![edit]).unwrap().is_empty());
+        assert_eq!(
+            store.load().unwrap().get(key).unwrap().text,
+            "🙂 /doc\u{fffc}!"
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn legacy_snapshots_and_keyed_edits_cannot_strip_inline_tags_or_delete_a_newer_draft() {
+        use launcher_protocol::attachments::{PathSource, PathTag};
+        let directory = temporary_directory();
+        let store = ComposerDraftStore::for_state_path(&directory.join("app.db"));
+        let id = Uuid::new_v4();
+        let key = ComposerDraftKey::Session(id);
+        let mut tagged = text_draft(" /doc");
+        tagged.attachments.push(ComposerDraftAttachment {
+            path: "/doc".into(),
+            mention: "/doc".into(),
+            name: "doc".into(),
+            is_dir: false,
+            is_image: false,
+            blob_reference: None,
+            tag: Some(PathTag {
+                id: "one".into(),
+                start: 1,
+                end: 5,
+                source: PathSource::Original,
+            }),
+        });
+        let mut initial = ComposerDrafts::default();
+        initial.set(key, tagged.clone());
+        store.save(initial.clone(), 1).unwrap();
+        assert!(store.save(ComposerDrafts::default(), 100).is_err());
+        let mut stripped = tagged.clone();
+        stripped.attachments[0].tag = None;
+        assert!(
+            store
+                .apply_changes(vec![ComposerDraftChange {
+                    target: key.into(),
+                    draft: Some(stripped.clone()),
+                }])
+                .is_err()
+        );
+        assert_eq!(store.load().unwrap(), initial);
+        let recovered = fs::read_dir(directory.join(DRAFT_RECOVERY_DIR))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let recovery: ComposerDrafts =
+            serde_json::from_slice(&fs::read(recovered.path()).unwrap()).unwrap();
+        assert_eq!(recovery.get(key), Some(&stripped));
+        store.remove_session(id).unwrap();
+        assert!(store.load().unwrap().get(key).is_none());
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -2874,6 +3129,7 @@ mod tests {
             name: "reference.png".to_owned(),
             is_dir: false,
             is_image: true,
+            tag: None,
             blob_reference: Some("launcher-blob:abcdef.png".to_owned()),
         };
         state.sessions[0].begin_turn_with_presentation(
@@ -3073,6 +3329,7 @@ mod tests {
                     name: "image.png".to_owned(),
                     is_dir: false,
                     is_image: true,
+                    tag: None,
                     blob_reference: Some(reference),
                 }],
             },
@@ -3098,9 +3355,54 @@ mod tests {
         store.blob_sweep()();
         assert_eq!(fs::read(&path).unwrap(), payload);
         fs::remove_file(backup).unwrap();
-        store.blob_sweep()();
+        let removed = SystemTime::now();
+        store.asset_sweep_at(removed)();
+        assert!(path.exists(), "last owner was just released");
+        store.asset_sweep_at(removed + ASSET_SWEEP_GRACE_PERIOD + Duration::from_secs(1))();
         assert!(!path.exists());
         fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn managed_folder_reacquiring_a_draft_owner_resets_the_grace_period() {
+        let directory = temporary_directory();
+        let store = store_in(&directory);
+        store.load().unwrap();
+        let original = directory.join("source");
+        fs::create_dir_all(original.join("empty")).unwrap();
+        fs::write(original.join("file"), b"data").unwrap();
+        let item = crate::attachments::AttachmentStore::new(directory.join("attachments"))
+            .import_path(&original)
+            .unwrap();
+        let now = SystemTime::now();
+        store.asset_sweep_at(now)();
+        let drafts_store = ComposerDraftStore::for_state_path(&directory.join("app.db"));
+        let mut drafts = ComposerDrafts::default();
+        drafts.set(
+            ComposerDraftKey::NewSession(Uuid::new_v4()),
+            ComposerDraft {
+                text: item.path.display().to_string(),
+                attachments: vec![ComposerDraftAttachment {
+                    path: item.path.clone(),
+                    mention: item.path.display().to_string(),
+                    name: item.name,
+                    is_dir: true,
+                    is_image: false,
+                    tag: None,
+                    blob_reference: Some(item.reference),
+                }],
+            },
+        );
+        drafts_store.save(drafts, 1).unwrap();
+        store.asset_sweep_at(now + 2 * ASSET_SWEEP_GRACE_PERIOD)();
+        drafts_store.save(ComposerDrafts::default(), 2).unwrap();
+        store.asset_sweep_at(now + 3 * ASSET_SWEEP_GRACE_PERIOD)();
+        assert!(item.path.join("empty").is_dir());
+        store.asset_sweep_at(now + 5 * ASSET_SWEEP_GRACE_PERIOD)();
+        assert!(!item.path.exists());
+        assert_eq!(fs::read(original.join("file")).unwrap(), b"data");
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! text input and rendering. GPUI owns the toolbar, tab and focus lifecycle.
 mod connection;
 mod ghostty;
+mod status;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -17,16 +18,12 @@ use launcher_client::DaemonSupervisor;
 use uuid::Uuid;
 
 use crate::theme::Theme;
-use crate::ui::{
-    ActivationExt,
-    button::{ButtonSize, ButtonVariant, button},
-    icon, tokens,
-    tooltip::Tooltip,
-};
+use crate::ui::tokens;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TerminalViewEvent {
     Focused,
+    OpenLink(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -378,19 +375,7 @@ impl TerminalView {
                     }
                 }
             }
-            GhosttyEvent::OpenUrl(value) => {
-                if let Ok(url) = url::Url::parse(&value) {
-                    match url.scheme() {
-                        "http" | "https" | "mailto" => cx.open_url(url.as_str()),
-                        "file" if !self.daemon.is_remote() => {
-                            if let Ok(path) = url.to_file_path() {
-                                crate::platform::reveal_in_file_manager(&path, cx);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            GhosttyEvent::OpenUrl(value) => cx.emit(TerminalViewEvent::OpenLink(value)),
             GhosttyEvent::Error(error) => {
                 self.error = Some(error);
                 cx.notify();
@@ -422,282 +407,25 @@ impl Focusable for TerminalView {
     }
 }
 
-const TERMINAL_STATUS_BAR_HEIGHT: f32 = 26.0;
-
-fn status_icon_button(
-    id: &'static str,
-    icon_path: &'static str,
-    color: gpui::Hsla,
-    active: bool,
-    theme: &Theme,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .size(px(20.0))
-        .flex_none()
-        .rounded(tokens::radius::xs())
-        .border_1()
-        .border_color(if active {
-            theme.border
-        } else {
-            gpui::transparent_black()
-        })
-        .when(active, |el| el.bg(theme.overlay))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .focus_visible(|style| style.border_color(theme.accent))
-        .hover(|el| el.bg(theme.overlay))
-        .active(|el| el.bg(theme.overlay_strong))
-        .child(icon(icon_path, tokens::size::ICON_XS, color))
+impl TerminalView {
+    fn resume_input(&self) {
+        if let Some(host) = &self.host {
+            host.input_gate().resume();
+        }
+    }
+    fn clear_screen(&self, _: &mut Context<Self>) {
+        if let Some(host) = &self.host {
+            host.clear_screen();
+        }
+    }
 }
 
 impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current(cx);
-        let short_id = &self.terminal_id.simple().to_string()[..8];
-        let (status_color, label) = match self.status {
-            Status::Connecting => (theme.text_tertiary, tr!("terminal.starting")),
-            Status::Reconnecting => (theme.warning, tr!("right_panel.terminal_reconnecting")),
-            Status::Failed => (theme.danger, tr!("terminal.transport_failed")),
-            Status::Exited(None) => (theme.text_tertiary, tr!("terminal.process_exited")),
-            Status::Exited(Some(code)) => (
-                theme.text_tertiary,
-                format!("{} · {code}", tr!("terminal.process_exited")),
-            ),
-            Status::Connected {
-                writable: false, ..
-            } => (
-                theme.warning,
-                format!("{short_id} · {}", tr!("right_panel.terminal_read_only")),
-            ),
-            Status::Connected { .. } => (
-                theme.text_tertiary,
-                format!("{short_id} · {}", self.tab_label()),
-            ),
-        };
         let radius = tokens::radius::concentric(tokens::radius::LG, 1.0);
         let corners = self.corners;
-        let pane_focused = self.pane_focused_hint;
-        let mut status_bar = div()
-            .h(px(TERMINAL_STATUS_BAR_HEIGHT))
-            .flex_none()
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .when(corners.bottom_left, |el| el.rounded_bl(px(radius)))
-            .when(corners.bottom_right, |el| el.rounded_br(px(radius)))
-            .border_t_1()
-            .border_color(if pane_focused == Some(true) {
-                theme.accent
-            } else {
-                theme.border
-            })
-            .bg(theme.surface)
-            .when_some(pane_focused, |el, active| {
-                el.child(
-                    div()
-                        .size(px(6.0))
-                        .flex_none()
-                        .rounded_full()
-                        .bg(if active {
-                            theme.accent
-                        } else {
-                            theme.text_ghost
-                        }),
-                )
-            })
-            .child(icon(
-                "icons/terminal.svg",
-                tokens::size::ICON_XS,
-                if pane_focused == Some(true) {
-                    theme.text_secondary
-                } else {
-                    status_color
-                },
-            ))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_size(tokens::font::caption())
-                    .text_color(status_color)
-                    .child(label),
-            );
-        let writable = matches!(self.status, Status::Connected { writable: true, .. });
-        if writable && self.input_paused() {
-            status_bar = status_bar.child(
-                button(
-                    "terminal-resume-input",
-                    ButtonVariant::Ghost,
-                    ButtonSize::Sm,
-                    false,
-                    &theme,
-                )
-                .h(px(20.0))
-                .px(px(6.0))
-                .text_size(tokens::font::caption())
-                .track_focus(&self.clear_focus)
-                .tab_index(0)
-                .tab_stop(true)
-                .child(tr!("terminal.resume_input"))
-                .on_activation(cx, |this, window, cx| {
-                    if let Some(host) = &this.host {
-                        host.input_gate().resume();
-                    }
-                    this.error = None;
-                    window.focus(&this.focus, cx);
-                    cx.notify();
-                }),
-            );
-        } else if writable {
-            status_bar = status_bar.child(
-                status_icon_button(
-                    "terminal-clear",
-                    "icons/eraser.svg",
-                    theme.text_secondary,
-                    false,
-                    &theme,
-                )
-                .track_focus(&self.clear_focus)
-                .tab_index(0)
-                .tab_stop(true)
-                .tooltip(Tooltip::text(format!(
-                    "{} ({})",
-                    tr!("terminal.clear"),
-                    crate::platform::primary_shortcut("⌘K", "Ctrl+K")
-                )))
-                .on_activation(cx, |this, window, cx| {
-                    if let Some(host) = &this.host {
-                        host.clear_screen();
-                    }
-                    window.focus(&this.focus, cx);
-                }),
-            );
-        }
-        if matches!(self.status, Status::Exited(_) | Status::Failed) {
-            status_bar = status_bar.child(
-                status_icon_button(
-                    "terminal-restart",
-                    "icons/rotate-cw.svg",
-                    theme.text_secondary,
-                    false,
-                    &theme,
-                )
-                .track_focus(&self.restart_focus)
-                .tab_index(0)
-                .tab_stop(true)
-                .tooltip(Tooltip::text(tr!("terminal.restart")))
-                .on_activation(cx, |this, window, cx| {
-                    this.restart(window, cx);
-                }),
-            );
-        }
-        if let Status::Connected {
-            writable,
-            keep_alive,
-            managed: true,
-        } = self.status
-        {
-            if !writable {
-                status_bar = status_bar.child(
-                    button(
-                        "terminal-control",
-                        ButtonVariant::Ghost,
-                        ButtonSize::Sm,
-                        false,
-                        &theme,
-                    )
-                    .h(px(20.0))
-                    .px(px(6.0))
-                    .text_size(tokens::font::caption())
-                    .track_focus(&self.control_focus)
-                    .tab_stop(true)
-                    .tooltip(Tooltip::text(tr!("right_panel.terminal_take_control")))
-                    .child(icon(
-                        "icons/lock-open.svg",
-                        tokens::size::ICON_XS,
-                        theme.text_secondary,
-                    ))
-                    .child(tr!("right_panel.terminal_take_control"))
-                    .on_activation(cx, move |this, window, cx| {
-                        this.send(Action::TakeControl, cx);
-                        window.focus(&this.focus, cx);
-                    }),
-                );
-            } else {
-                let pin_tooltip = if keep_alive {
-                    format!(
-                        "{} — {}",
-                        tr!("right_panel.terminal_pinned"),
-                        tr!("right_panel.terminal_pinned_hint")
-                    )
-                } else {
-                    format!(
-                        "{} — {}",
-                        tr!("right_panel.terminal_pin"),
-                        tr!("right_panel.terminal_pin_hint")
-                    )
-                };
-                status_bar = status_bar
-                    .child(
-                        status_icon_button(
-                            "terminal-control",
-                            "icons/pin.svg",
-                            if keep_alive {
-                                theme.accent
-                            } else {
-                                theme.text_secondary
-                            },
-                            keep_alive,
-                            &theme,
-                        )
-                        .track_focus(&self.control_focus)
-                        .tab_index(0)
-                        .tab_stop(true)
-                        .tooltip(Tooltip::text(pin_tooltip))
-                        .on_activation(cx, move |this, window, cx| {
-                            this.send(Action::KeepAlive(!keep_alive), cx);
-                            window.focus(&this.focus, cx);
-                        }),
-                    )
-                    .child(
-                        status_icon_button(
-                            "terminal-end",
-                            "icons/power.svg",
-                            theme.danger,
-                            false,
-                            &theme,
-                        )
-                        .track_focus(&self.terminate_focus)
-                        .tab_index(0)
-                        .tab_stop(true)
-                        .tooltip(Tooltip::text(tr!("web.terminal_terminate")))
-                        .on_activation(cx, |_, window, cx| {
-                            let decision = window.prompt(
-                                gpui::PromptLevel::Warning,
-                                &tr!("web.terminal_terminate_confirm"),
-                                None,
-                                &[
-                                    gpui::PromptButton::cancel(tr!("common.cancel")),
-                                    gpui::PromptButton::new(tr!("web.terminal_terminate")),
-                                ],
-                                cx,
-                            );
-                            cx.spawn(async move |weak, cx| {
-                                if decision.await == Ok(1) {
-                                    let _ = weak
-                                        .update(cx, |this, cx| this.send(Action::Terminate, cx));
-                                }
-                            })
-                            .detach();
-                        }),
-                    );
-            }
-        }
+        let status_bar = self.render_status_bar(cx);
         let note = self
             .error
             .clone()

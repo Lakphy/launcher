@@ -341,10 +341,6 @@ fn visible_project_sessions(
     (visible, older_seen > revealed_older_sessions)
 }
 
-fn sidebar_project_is_projectless(project: &Project, projectless_root: Option<&Path>) -> bool {
-    projectless_root.is_some_and(|root| project.path.starts_with(root))
-}
-
 fn persisted_sidebar_branch_label(workspace: &SessionWorkspace) -> Option<&str> {
     match workspace {
         SessionWorkspace::Local => None,
@@ -487,7 +483,7 @@ impl Launcher {
                 .flex()
                 .items_center()
                 .justify_center()
-    .cursor_pointer()
+                .cursor_pointer()
                 .focus_visible(|style| style.border_color(theme.accent))
                 .when(menu_open, |element| element.bg(theme.overlay_strong))
                 .hover(|element| element.bg(theme.overlay))
@@ -562,7 +558,7 @@ impl Launcher {
             .flex()
             .items_center()
             .justify_center()
-.cursor_pointer()
+            .cursor_pointer()
             .focus_visible(|style| style.border_color(theme.accent))
             .hover(|element| element.bg(theme.overlay))
             .active(|element| element.bg(theme.overlay_strong))
@@ -650,11 +646,84 @@ impl Launcher {
         if self.updater_status != crate::updater::UpdateStatus::Available {
             return;
         }
+        self.prepare_desktop_update(None, cx);
+    }
+
+    pub(super) fn prepare_desktop_update(&mut self, install: Option<Uuid>, cx: &mut Context<Self>) {
+        if self.update_check_pending || self.quit_check_pending || self.child_drain.is_some() {
+            #[cfg(target_os = "macos")]
+            if let Some(id) = install
+                && let Some(updater) = cx
+                    .try_global::<crate::updater::UpdaterState>()
+                    .and_then(|state| state.0.as_ref())
+            {
+                updater.finish_install(id, false);
+            }
+            return;
+        }
+        self.capture_and_save_current_composer_draft(cx);
+        if self.daemon.is_remote() {
+            self.install_checked_update(install, Vec::new(), None, cx);
+            return;
+        }
+        self.update_check_pending = true;
+        let daemon = self.daemon.clone();
+        cx.spawn(async move |this, cx| {
+            let (blockers, reservation) = cx
+                .background_executor()
+                .spawn(async move {
+                    // Sparkle still needs to download. Reserve the child only
+                    // at its final install callback, including manual updates.
+                    if cfg!(target_os = "macos") && install.is_none() {
+                        return daemon.child_blockers().map(|blockers| (blockers, None));
+                    }
+                    daemon.drain_child(&[]).map(|result| match result {
+                        launcher_client::ChildShutdown::Blocked(blockers) => (blockers, None),
+                        launcher_client::ChildShutdown::Ready(guard) => (Vec::new(), Some(guard)),
+                    })
+                })
+                .await
+                .unwrap_or_else(|_| (vec![tr!("quit.daemon_unknown")], None));
+            let _ = this.update(cx, |this, cx| {
+                this.update_check_pending = false;
+                this.capture_and_save_current_composer_draft(cx);
+                this.install_checked_update(install, blockers, reservation, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn install_checked_update(
+        &mut self,
+        install: Option<Uuid>,
+        blockers: Vec<String>,
+        reservation: Option<launcher_client::ChildDrain>,
+        cx: &mut Context<Self>,
+    ) {
+        if install.is_none() && self.updater_status != crate::updater::UpdateStatus::Available {
+            return;
+        }
+        let allowed = !self.has_unsynced_work() && blockers.is_empty();
+        if !allowed {
+            let mut message = tr!("daemon.service_busy");
+            if !blockers.is_empty() {
+                message.push_str(&format!(" ({})", blockers.join(", ")));
+            }
+            self.show_warning_toast(message);
+            cx.notify();
+        }
         let started = cx
             .try_global::<crate::updater::UpdaterState>()
             .and_then(|state| state.0.as_ref())
-            .is_some_and(|updater| updater.install_available_update());
+            .is_some_and(|updater| {
+                #[cfg(target_os = "macos")]
+                if let Some(id) = install {
+                    return updater.finish_install(id, allowed) && allowed;
+                }
+                allowed && updater.install_available_update()
+            });
         if started {
+            self.child_drain = reservation;
             self.updater_status = crate::updater::UpdateStatus::Updating;
             self.reset_updater_button_animation();
             cx.notify();
@@ -823,13 +892,12 @@ impl Launcher {
             })
             .map(|session| session.project_id)
             .collect::<HashSet<_>>();
-        let projectless_root = crate::projectless::workspace_root();
         let paths = self
             .state
             .projects
             .iter()
             .filter(|project| local_project_ids.contains(&project.id))
-            .filter(|project| !sidebar_project_is_projectless(project, projectless_root.as_deref()))
+            .filter(|project| !project.is_projectless())
             .map(|project| project.path.clone())
             .collect::<HashSet<_>>();
         if paths.is_empty() {
@@ -1102,14 +1170,11 @@ impl Launcher {
                     .iter()
                     .map(|session| (session.id, sidebar_session_timestamp(session)))
                     .collect::<HashMap<_, _>>();
-                let projectless_root = crate::projectless::workspace_root();
                 let projectless_project_ids = self
                     .state
                     .projects
                     .iter()
-                    .filter(|project| {
-                        sidebar_project_is_projectless(project, projectless_root.as_deref())
-                    })
+                    .filter(|project| project.is_projectless())
                     .map(|project| project.id)
                     .collect::<HashSet<_>>();
                 for (group, sessions) in
@@ -1206,11 +1271,10 @@ impl Launcher {
     fn collapsed_group_attention(&self, group: SidebarGroup) -> Option<CollapsedGroupAttention> {
         let today = matches!(group, SidebarGroup::Updated(_)).then(|| Local::now().date_naive());
         let projectless_ids = matches!(group, SidebarGroup::Projectless).then(|| {
-            let root = crate::projectless::workspace_root();
             self.state
                 .projects
                 .iter()
-                .filter(|project| sidebar_project_is_projectless(project, root.as_deref()))
+                .filter(|project| project.is_projectless())
                 .map(|project| project.id)
                 .collect::<HashSet<_>>()
         });
@@ -1322,7 +1386,7 @@ impl Launcher {
                         .flex()
                         .items_center()
                         .justify_center()
-            .cursor_pointer()
+                        .cursor_pointer()
                         .opacity(0.0)
                         .group_hover(group_name.clone(), |style| style.w(px(20.0)).opacity(1.0))
                         .focus_visible(|style| {
@@ -1387,7 +1451,7 @@ impl Launcher {
             .rounded(tokens::radius::sm())
             .border_1()
             .border_color(gpui::transparent_black())
-.cursor_pointer()
+            .cursor_pointer()
             .when(show_folder_icon, |el| {
                 el.text_size(tokens::font::body())
                     .font_weight(FontWeight::MEDIUM)
@@ -1498,7 +1562,7 @@ impl Launcher {
             .tab_index(0)
             .tab_stop(true)
             .flex_none()
-.cursor_pointer()
+            .cursor_pointer()
             .text_size(tokens::font::subhead())
             .text_color(theme.text_tertiary)
             .focus_visible(|style| style.text_color(theme.text))
@@ -1689,8 +1753,9 @@ impl Launcher {
             session.status,
             SessionStatus::Connecting | SessionStatus::Working
         );
-        let unread =
-            session.status == SessionStatus::Idle && !selected && self.is_session_unread(session_id);
+        let unread = session.status == SessionStatus::Idle
+            && !selected
+            && self.is_session_unread(session_id);
         let project = self
             .state
             .projects
@@ -1785,7 +1850,7 @@ impl Launcher {
             .rounded(tokens::radius::sm())
             .border_1()
             .border_color(gpui::transparent_black())
-.cursor_pointer()
+            .cursor_pointer()
             .when(selected, |element| {
                 element.bg(theme.sidebar_item_background)
             })
@@ -1842,7 +1907,11 @@ impl Launcher {
                     .line_height(tokens::font::subhead_line())
                     .when_some(detail_label, |element, label| {
                         element
-                            .child(icon(detail_icon, tokens::size::ICON_XS, theme.text_tertiary))
+                            .child(icon(
+                                detail_icon,
+                                tokens::size::ICON_XS,
+                                theme.text_tertiary,
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -2004,7 +2073,7 @@ impl Launcher {
                                 .rounded_full()
                                 .flex()
                                 .items_center()
-                    .cursor_pointer()
+                                .cursor_pointer()
                                 .bg(theme.inverse)
                                 .text_color(theme.on_inverse)
                                 .text_size(tokens::font::body())
@@ -2034,7 +2103,7 @@ impl Launcher {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
-                    .cursor_pointer()
+                                .cursor_pointer()
                                 .text_color(theme.text_secondary)
                                 .text_size(tokens::font::body())
                                 .hover(|element| element.bg(theme.overlay))
@@ -2372,24 +2441,10 @@ mod tests {
     }
 
     #[test]
-    fn projectless_sidebar_projects_are_paths_under_the_workspace_root() {
-        let root = Path::new("/tmp/.launcher/projects");
-        let projectless = Project {
-            id: Uuid::from_u128(1),
-            name: "Task".to_owned(),
-            path: root.join("2026-08-23/task"),
-            created_at: 0,
-        };
-        let ordinary = Project {
-            id: Uuid::from_u128(2),
-            name: "Ordinary".to_owned(),
-            path: PathBuf::from("/tmp/dev/ordinary"),
-            created_at: 0,
-        };
-
-        assert!(sidebar_project_is_projectless(&projectless, Some(root)));
-        assert!(!sidebar_project_is_projectless(&ordinary, Some(root)));
-        assert!(!sidebar_project_is_projectless(&projectless, None));
+    fn sidebar_uses_project_kind_even_for_a_different_host_os() {
+        let mut project = Project::from_path(r"C:\private\projects\task".into());
+        project.projectless = Some(true);
+        assert!(project.is_projectless());
     }
 
     #[test]

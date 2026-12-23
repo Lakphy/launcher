@@ -510,6 +510,7 @@ impl Render for Launcher {
         let command_palette = self.render_command_palette(window, cx);
         let commit_dialog = self.render_commit_dialog(cx);
         let goal_dialog = self.render_goal_dialog(window, cx);
+        let host_picker = self.render_host_picker(window, cx);
         let provider_editor = self.render_provider_editor_modal(cx);
         let image_preview = self.render_image_preview(cx);
         let task_switcher = self.render_task_switcher(window, cx);
@@ -575,8 +576,10 @@ impl Render for Launcher {
             .children(command_palette)
             .children(commit_dialog)
             .children(goal_dialog)
+            .children(host_picker)
             .children(provider_editor)
             .children(image_preview)
+            .children(self.render_path_downloads(theme, cx))
             .children(task_switcher)
             .into_any_element();
 
@@ -665,7 +668,11 @@ impl Launcher {
             .hover(|element| element.bg(theme.overlay))
             .active(|element| element.bg(theme.overlay_strong))
             .tooltip(Tooltip::text(tr!("common.dismiss_notification")))
-            .child(icon("icons/x.svg", tokens::size::ICON_SM, theme.text_tertiary))
+            .child(icon(
+                "icons/x.svg",
+                tokens::size::ICON_SM,
+                theme.text_tertiary,
+            ))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.hide_toast();
                 cx.notify();

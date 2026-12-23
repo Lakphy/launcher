@@ -43,13 +43,15 @@ const PROVIDERS = new Set<ProviderKind>([
   'pi',
 ])
 
+// This cache is valid only for the current page lifetime.
+const values = new Map<string, string>()
+const volatileStorage: StorageLike = {
+  getItem: (key) => values.get(key) ?? null,
+  setItem: (key, value) => { values.set(key, value) },
+}
+
 export function browserComposerPreferenceStorage(): StorageLike | null {
-  if (typeof window === 'undefined') return null
-  try {
-    return window.localStorage
-  } catch {
-    return null
-  }
+  return typeof window === 'undefined' ? null : volatileStorage
 }
 
 export function readComposerPreferences(

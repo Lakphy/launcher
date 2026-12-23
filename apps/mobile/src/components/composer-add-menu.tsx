@@ -1,14 +1,18 @@
 import { MenuView, type MenuAction } from '@expo/ui/community/menu';
-import { StyleSheet, View } from 'react-native';
+import { Platform, StyleSheet, View } from 'react-native';
 
 import { AppSymbol } from './app-symbol';
 import { Radius } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 
-export type ComposerAttachmentSource = 'files' | 'camera' | 'photo';
+export type ComposerAttachmentSource = 'host' | 'files' | 'folder' | 'camera' | 'photo';
 
 const AttachmentActions: MenuAction[] = [
-  { id: 'files', title: 'Files', image: 'folder' },
+  { id: 'host', title: 'Choose on host', image: 'folder' },
+  { id: 'files', title: 'Upload from this device', image: 'arrow.up.doc' },
+  ...(Platform.OS === 'ios' || Platform.OS === 'android'
+    ? [{ id: 'folder', title: 'Upload folder from this device', image: 'folder.badge.plus' }] satisfies MenuAction[]
+    : []),
   { id: 'camera', title: 'Camera', image: 'camera' },
   { id: 'photo', title: 'Photo', image: 'photo' },
 ];
@@ -51,7 +55,7 @@ export function ComposerAddMenu({
         // Let the native menu finish dismissing before presenting a picker.
         setTimeout(() => {
           if (source === 'command' || source === 'mention') onChooseContext(source === 'command' ? 'command' : 'file');
-          else if (source === 'files' || source === 'camera' || source === 'photo') onChoose?.(source);
+          else if (source === 'host' || source === 'files' || source === 'folder' || source === 'camera' || source === 'photo') onChoose?.(source);
         }, 160);
       }}>
       {trigger}

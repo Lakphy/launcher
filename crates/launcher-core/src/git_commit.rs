@@ -39,6 +39,14 @@ pub fn inspect(cwd: &Path) -> anyhow::Result<Snapshot> {
     let checkout = Checkout::open(&root)?;
     let mut snapshot = inspect_checkout(&checkout)?;
     let scope = worktree_scope(&root, cwd)?;
+    let (working, paths) = crate::workspace::staging_plan(&checkout, &scope)?;
+    // With no staging targets, the confirmed tree is exactly the index.
+    if !paths.is_empty()
+        && let Some(revision) = &mut snapshot.revision
+    {
+        revision.push(':');
+        revision.push_str(&working);
+    }
     let status = worktree_status(&checkout, &scope)?;
     snapshot.has_unstaged = status
         .lines()
@@ -177,6 +185,7 @@ pub fn commit(cwd: &Path, message: &str, include_unstaged: bool) -> anyhow::Resu
         false,
         None,
     )
+    .map(|_| ())
 }
 
 pub fn push(cwd: &Path) -> anyhow::Result<()> {
@@ -305,7 +314,10 @@ impl CommitTarget {
     fn verify(&self, checkout: &Checkout<'_>, expected: Option<&str>) -> anyhow::Result<()> {
         if let Some(expected) = expected {
             ensure!(
-                self.revision(checkout)? == expected,
+                self.revision(checkout)?
+                    == expected
+                        .split_once(':')
+                        .map_or(expected, |(index, _)| index),
                 "Git target changed since inspection"
             );
         }
@@ -321,7 +333,7 @@ pub(crate) fn commit_and_push(
     add_from: Option<&Path>,
     push: bool,
     expected_revision: Option<&str>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<crate::WorkspaceResult> {
     let checkout = Checkout::open(root)?;
     let _write = checkout.begin_write()?;
     let message = message.trim();
@@ -329,7 +341,25 @@ pub(crate) fn commit_and_push(
     let target = CommitTarget::read(&checkout)?;
     target.verify(&checkout, expected_revision)?;
     if let Some(cwd) = add_from {
-        checkout.add_changes(&worktree_scope(root, cwd)?)?;
+        let scope = worktree_scope(root, cwd)?;
+        let (working, paths) = crate::workspace::staging_plan(&checkout, &scope)?;
+        if let Some(expected) = expected_revision {
+            ensure!(
+                expected
+                    .split_once(':')
+                    .map_or(paths.is_empty(), |(_, proof)| proof == working),
+                "Git working tree changed since inspection"
+            );
+        }
+        // Never pass a directory or an empty pathspec to git add. A new file
+        // created after verification must stay outside the confirmed commit.
+        if !paths.is_empty() {
+            let result = checkout.capture(
+                checkout.command().args(crate::repo_sync::ADD_ARGS),
+                Some(paths),
+            )?;
+            ensure!(result.status.success(), "could not stage workspace changes");
+        }
     }
     match checkout
         .run(&["diff", "--cached", "--no-ext-diff", "--quiet", "--"])?
@@ -342,10 +372,12 @@ pub(crate) fn commit_and_push(
     }
     let output = checkout.run(&["commit", "-m", message])?;
     ensure!(output.status.success(), "Git commit failed");
-    if push {
-        push_after_commit(&checkout, &target).context("commit succeeded but push failed")?;
+    if push && let Err(error) = push_after_commit(&checkout, &target) {
+        return Ok(crate::WorkspaceResult::CommitPushFailed {
+            target_changed: error.to_string() == "Git target changed since inspection",
+        });
     }
-    Ok(())
+    Ok(crate::WorkspaceResult::Ack)
 }
 
 fn review_branch(checkout: &Checkout<'_>) -> anyhow::Result<Option<String>> {
@@ -999,6 +1031,26 @@ mod tests {
     }
 
     #[test]
+    fn staging_rejects_different_bytes_or_files_without_touching_the_index() {
+        let root = repository();
+        fs::write(root.join("README.md"), "one\ntwo\n").unwrap();
+        let before = inspect(&root).unwrap();
+        let submit =
+            || commit_and_push(&root, "old", Some(&root), false, before.revision.as_deref());
+        fs::write(root.join("README.md"), "one\nsix\n").unwrap();
+        assert!(submit().is_err());
+        fs::write(root.join("README.md"), "one\ntwo\n").unwrap();
+        fs::write(root.join("unseen.txt"), "later").unwrap();
+        assert!(submit().is_err());
+        assert!(!inspect(&root).unwrap().has_staged);
+        assert_eq!(
+            git_stdout(&root, &["show", "HEAD:README.md"]).unwrap(),
+            "one"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn staged_only_commit_leaves_later_worktree_edit() {
         let root = repository();
         fs::write(root.join("README.md"), "one\ntwo\n").unwrap();
@@ -1189,8 +1241,11 @@ mod tests {
             message: "Initial change\n\nMore detail.".into(),
             push: true,
         })
-        .unwrap_err();
-        assert_eq!(partial.to_string(), "commit succeeded but push failed");
+        .unwrap();
+        assert!(matches!(
+            partial,
+            crate::WorkspaceResult::CommitPushFailed { .. }
+        ));
         assert_eq!(
             git_stdout(&child, &["show", "HEAD:README.md"]).unwrap(),
             "staged"

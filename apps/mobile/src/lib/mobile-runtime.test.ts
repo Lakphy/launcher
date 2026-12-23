@@ -121,6 +121,20 @@ describe('mobile runtime projection', () => {
     });
   });
 
+  test('inline paths preserve UTF-16 positions and reach the agent exactly once', () => {
+    let id = 0;
+    const prefix = '🙂 看 ';
+    const path = '/daemon/an image.png';
+    const tagged: MessageAttachment = {
+      ...attachment, path, mention: path,
+      tag: { id: 'item', source: 'managed', start: prefix.length, end: prefix.length + path.length },
+    };
+    const started = beginTurn(session(), prefix + path, {
+      nowSeconds: () => 42, randomUUID: () => `id-${++id}`,
+    }, [tagged]);
+    expect(started.messages.at(-1)).toMatchObject({ content: prefix + path, attachments: [tagged] });
+  });
+
   test('allows an attachment-only turn and uses its name for the title', () => {
     let id = 0;
     const started = beginTurn(session(), '', {

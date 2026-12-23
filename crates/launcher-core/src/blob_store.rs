@@ -68,7 +68,11 @@ pub fn is_blob_reference(value: &str) -> bool {
 
 fn resolve_path(root: &Path, reference: &str) -> Option<PathBuf> {
     let name = reference.strip_prefix(BLOB_SCHEME)?;
-    if name.is_empty() || name.contains('/') || name.contains("..") {
+    if !name.as_bytes().get(..2)?.iter().all(u8::is_ascii_hexdigit)
+        || name.contains(['/', '\\', ':'])
+        || name.contains("..")
+        || name.ends_with(['.', ' '])
+    {
         return None;
     }
     let shard = name.get(..2)?;
@@ -156,7 +160,7 @@ impl BlobStore {
 
     /// Deletes blobs no longer named by any live reference.
     pub fn retain(&self, live: &std::collections::HashSet<String>) -> io::Result<u64> {
-        self.retain_with_cutoff(live, None)
+        self.retain_with_cutoff(|reference| live.contains(reference), None)
     }
 
     /// Deletes unreferenced blobs only when their last write predates
@@ -167,12 +171,12 @@ impl BlobStore {
         live: &std::collections::HashSet<String>,
         cutoff: SystemTime,
     ) -> io::Result<u64> {
-        self.retain_with_cutoff(live, Some(cutoff))
+        self.retain_with_cutoff(|reference| live.contains(reference), Some(cutoff))
     }
 
-    fn retain_with_cutoff(
+    pub(crate) fn retain_with_cutoff(
         &self,
-        live: &std::collections::HashSet<String>,
+        mut keep: impl FnMut(&str) -> bool,
         cutoff: Option<SystemTime>,
     ) -> io::Result<u64> {
         let mut reclaimed = 0;
@@ -187,7 +191,7 @@ impl BlobStore {
                 let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
-                if live.contains(&format!("{BLOB_SCHEME}{name}")) {
+                if keep(&format!("{BLOB_SCHEME}{name}")) {
                     continue;
                 }
                 let metadata = match entry.metadata() {
@@ -320,5 +324,7 @@ mod tests {
         let store = BlobStore::new(temporary_root());
         assert!(store.path_for("launcher-blob:../../etc/passwd").is_none());
         assert!(store.path_for("data:image/png;base64,AAAA").is_none());
+        assert!(store.path_for(r"launcher-blob:C:\temp\test.png").is_none());
+        assert!(store.path_for(r"launcher-blob:ab\test.png").is_none());
     }
 }

@@ -22,6 +22,8 @@ export function requestPanelKey(sessionId: string, requestId: string): string {
 }
 
 export interface NewSessionOptions {
+  /** Ephemeral composer identity. It must never enter a session snapshot. */
+  computerDraft?: string;
   model?: string | null;
   reasoningEffort?: string | null;
   serviceTier?: string | null;
@@ -59,10 +61,10 @@ export function beginTurn(
 ): AgentSession {
   const now = clock.nowSeconds();
   const turnId = clock.randomUUID();
-  const visiblePrompt = prompt.trim();
+  const visiblePrompt = attachments.some((a) => a.tag) ? prompt : prompt.trim();
   const providerPrompt = providerPromptOverride === undefined
     ? providerPromptForSubmission(visiblePrompt, attachments)
-    : providerPromptOverride.trim();
+    : attachments.some((a) => a.tag) ? providerPromptOverride : providerPromptOverride.trim();
   return {
     ...session,
     ...(queuedMessageId ? {
@@ -173,10 +175,10 @@ export function queueSubmission(
   providerPromptOverride?: string,
 ): AgentSession {
   const now = clock.nowSeconds();
-  const visiblePrompt = prompt.trim();
+  const visiblePrompt = attachments.some((a) => a.tag) ? prompt : prompt.trim();
   const providerPrompt = providerPromptOverride === undefined
     ? providerPromptForSubmission(visiblePrompt, attachments)
-    : providerPromptOverride.trim();
+    : attachments.some((a) => a.tag) ? providerPromptOverride : providerPromptOverride.trim();
   return {
     ...session,
     updated_at: now,
@@ -199,8 +201,8 @@ export function providerPromptForSubmission(
   attachments: MessageAttachment[],
 ): string {
   return [
-    prompt.trim(),
-    attachments.map((attachment) => `@${attachment.mention}`).join(' '),
+    attachments.some((a) => a.tag) ? prompt : prompt.trim(),
+    attachments.filter((attachment) => !attachment.tag).map((attachment) => `@${attachment.mention}`).join(' '),
   ].filter(Boolean).join(' ');
 }
 

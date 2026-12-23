@@ -393,7 +393,7 @@ function applyEventToDraft(
       if (
         settleTurn(
           draft,
-          success ? 'completed' : 'failed',
+          value?.interrupted === true ? 'interrupted' : success ? 'completed' : 'failed',
           typeof value?.summary === 'string' ? value.summary : null,
           clock,
         )
@@ -692,7 +692,7 @@ function settleTurn(
   const hasAssistant = session.messages.some(
     (message) => message.turn_id === turn.id && message.role === 'assistant',
   )
-  if (!hasAssistant) {
+  if (!hasAssistant && status !== 'interrupted') {
     const idx = session.messages.length
     session.messages.push({
       id: clock.randomUUID(),
@@ -711,7 +711,7 @@ function settleTurn(
   turn.status = status
   turn.completed_at = clock.nowSeconds()
   session.last_reply_at = turn.completed_at
-  session.status = status === 'completed' ? 'idle' : 'failed'
+  session.status = status === 'failed' ? 'failed' : 'idle'
   return true
 }
 

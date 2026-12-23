@@ -160,7 +160,10 @@ impl Launcher {
                 .is_some(),
         };
         let prefix = site.slot_prefix();
-        let handle = self.menu_handle(format!("{prefix}-repository-actions-{}", root.display()), cx);
+        let handle = self.menu_handle(
+            format!("{prefix}-repository-actions-{}", root.display()),
+            cx,
+        );
         let commit_pending = self.pending_commit_repository() == Some(root);
         let commit_label = if commit_pending {
             self.commit_operation_status_label()?
@@ -186,11 +189,13 @@ impl Launcher {
         .tooltip(Tooltip::text(format!(
             "{label} · {commit_label} · {compare_label}"
         )))
-        .child(if commit_pending || (include_remote && busy) || (include_remote && discard_pending) {
-            motion::spin_slow(icon("icons/loader-circle.svg", 14.0, theme.text_secondary))
-        } else {
-            icon("icons/ellipsis.svg", 14.0, theme.text_secondary).into_any_element()
-        });
+        .child(
+            if commit_pending || (include_remote && busy) || (include_remote && discard_pending) {
+                motion::spin_slow(icon("icons/loader-circle.svg", 14.0, theme.text_secondary))
+            } else {
+                icon("icons/ellipsis.svg", 14.0, theme.text_secondary).into_any_element()
+            },
+        );
         let can_commit = target.can_commit(self);
         let can_discard = !busy && status.is_some_and(|s| s.uncommitted > 0);
         let show_discard = status.is_some();
@@ -199,7 +204,10 @@ impl Launcher {
         let weak = cx.entity().downgrade();
         Some(dropdown_menu(
             trigger,
-            SharedString::from(format!("{prefix}-repository-actions-menu-{}", root.display())),
+            SharedString::from(format!(
+                "{prefix}-repository-actions-menu-{}",
+                root.display()
+            )),
             &handle,
             MenuAlign::BelowRight,
             move |_| {
@@ -313,13 +321,14 @@ impl Launcher {
             let repo_label = row.label.to_string();
             let busy = pending == Some(&Operation::DiscardAll);
             let enabled = !disabled_by_operation;
-            let focus = self.transcript_control_focus(
-                format!("{prefix}-repository-discard-{index}"),
-                cx,
-            );
+            let focus =
+                self.transcript_control_focus(format!("{prefix}-repository-discard-{index}"), cx);
             let workspace = self
                 .selected_workspace_path()
-                .or_else(|| self.selected_project().map(|project| project.path.as_path()))
+                .or_else(|| {
+                    self.selected_project()
+                        .map(|project| project.path.as_path())
+                })
                 .map(Path::to_owned);
             div()
                 .id(SharedString::from(format!("{prefix}-discard-{index}")))
@@ -764,25 +773,75 @@ impl Launcher {
             ),
         };
         let session = self.state.selected_session;
-        let decision = window.prompt(
-            gpui::PromptLevel::Warning,
-            &title,
-            Some(&detail),
-            &[
-                gpui::PromptButton::cancel(tr!("common.cancel")),
-                gpui::PromptButton::new(tr!("diff.discard")),
-            ],
-            cx,
-        );
+        let connection = self.daemon.client();
+        let client = launcher_client::WorkspaceClient::new(connection.clone());
+        let prepare = WorkspaceOperation::PrepareDiscard {
+            cwd: workspace.clone(),
+            repository: root.clone(),
+            relative_path: Some(PathBuf::from(&path)),
+            scope,
+        };
+        let handle = window.window_handle();
         cx.spawn(async move |launcher, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.request(prepare) })
+                .await;
+            let (revision, paths) = match result {
+                Ok(launcher_client::WorkspaceResult::DiscardPlan { revision, paths })
+                    if !paths.is_empty() =>
+                {
+                    (revision, paths)
+                }
+                other => {
+                    let _ = launcher.update(cx, |this, cx| {
+                        this.show_warning_toast(
+                            other
+                                .err()
+                                .map(|e| e.to_string())
+                                .unwrap_or_else(|| tr!("repositories.save_before_discard")),
+                        );
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let summary = paths
+                .iter()
+                .take(12)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            let more = if paths.len() > 12 {
+                format!("\n… (+{})", paths.len() - 12)
+            } else {
+                String::new()
+            };
+            let detail = format!("{detail}\n\n{summary}{more}");
+            let Ok(decision) = handle.update(cx, |_, window, cx| {
+                window.prompt(
+                    gpui::PromptLevel::Warning,
+                    &title,
+                    Some(&detail),
+                    &[
+                        gpui::PromptButton::cancel(tr!("common.cancel")),
+                        gpui::PromptButton::new(tr!("diff.discard")),
+                    ],
+                    cx,
+                )
+            }) else {
+                return;
+            };
             if decision.await != Ok(1) {
                 return;
             }
             let _ = launcher.update(cx, |this, cx| {
-                if this.state.selected_session != session {
+                if this.state.selected_session != session
+                    || !connection.same_connection(&this.daemon.client())
+                {
                     return;
                 }
-                this.discard_review_file(workspace, root, label, path, scope, cx);
+                this.discard_review_file(workspace, root, label, path, scope, revision, cx);
             });
         })
         .detach();
@@ -795,6 +854,7 @@ impl Launcher {
         label: String,
         path: String,
         scope: launcher_client::DiscardScope,
+        revision: String,
         cx: &mut Context<Self>,
     ) {
         if self.repository_busy(&root) || !self.has_review_repository(&root) {
@@ -809,6 +869,7 @@ impl Launcher {
             cwd: workspace.clone(),
             repository: root.clone(),
             relative_path: PathBuf::from(&path),
+            expected_revision: Some(revision),
             scope,
         };
         let client = launcher_client::WorkspaceClient::supervised(&self.daemon);
@@ -841,9 +902,9 @@ impl Launcher {
                 }
                 this.refresh_changed_repository(&workspace, &root, cx);
                 if success
-                    && this
-                        .selected_workspace_path()
-                        .is_some_and(|current| current.starts_with(&root) || root.starts_with(current))
+                    && this.selected_workspace_path().is_some_and(|current| {
+                        current.starts_with(&root) || root.starts_with(current)
+                    })
                 {
                     this.reload_clean_right_panel_file_editors(cx);
                 }
@@ -881,25 +942,75 @@ impl Launcher {
             ),
         };
         let session = self.state.selected_session;
-        let decision = window.prompt(
-            gpui::PromptLevel::Warning,
-            &title,
-            Some(&detail),
-            &[
-                gpui::PromptButton::cancel(tr!("common.cancel")),
-                gpui::PromptButton::new(tr!("diff.discard_all")),
-            ],
-            cx,
-        );
+        let connection = self.daemon.client();
+        let client = launcher_client::WorkspaceClient::new(connection.clone());
+        let prepare = WorkspaceOperation::PrepareDiscard {
+            cwd: workspace.clone(),
+            repository: root.clone(),
+            relative_path: None,
+            scope,
+        };
+        let handle = window.window_handle();
         cx.spawn(async move |launcher, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.request(prepare) })
+                .await;
+            let (revision, paths) = match result {
+                Ok(launcher_client::WorkspaceResult::DiscardPlan { revision, paths })
+                    if !paths.is_empty() =>
+                {
+                    (revision, paths)
+                }
+                other => {
+                    let _ = launcher.update(cx, |this, cx| {
+                        this.show_warning_toast(
+                            other
+                                .err()
+                                .map(|e| e.to_string())
+                                .unwrap_or_else(|| tr!("repositories.save_before_discard")),
+                        );
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let summary = paths
+                .iter()
+                .take(12)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            let more = if paths.len() > 12 {
+                format!("\n… (+{})", paths.len() - 12)
+            } else {
+                String::new()
+            };
+            let detail = format!("{detail}\n\n{summary}{more}");
+            let Ok(decision) = handle.update(cx, |_, window, cx| {
+                window.prompt(
+                    gpui::PromptLevel::Warning,
+                    &title,
+                    Some(&detail),
+                    &[
+                        gpui::PromptButton::cancel(tr!("common.cancel")),
+                        gpui::PromptButton::new(tr!("diff.discard_all")),
+                    ],
+                    cx,
+                )
+            }) else {
+                return;
+            };
             if decision.await != Ok(1) {
                 return;
             }
             let _ = launcher.update(cx, |this, cx| {
-                if this.state.selected_session != session {
+                if this.state.selected_session != session
+                    || !connection.same_connection(&this.daemon.client())
+                {
                     return;
                 }
-                this.discard_repository_changes(workspace, root, label, scope, cx);
+                this.discard_repository_changes(workspace, root, label, scope, revision, cx);
             });
         })
         .detach();
@@ -911,6 +1022,7 @@ impl Launcher {
         root: PathBuf,
         label: String,
         scope: launcher_client::DiscardScope,
+        revision: String,
         cx: &mut Context<Self>,
     ) {
         if self.repository_busy(&root) || !self.has_review_repository(&root) {
@@ -924,6 +1036,7 @@ impl Launcher {
         let operation = WorkspaceOperation::DiscardRepositoryChanges {
             cwd: workspace.clone(),
             repository: root.clone(),
+            expected_revision: Some(revision),
             scope,
         };
         let client = launcher_client::WorkspaceClient::supervised(&self.daemon);
@@ -964,9 +1077,9 @@ impl Launcher {
                 }
                 this.refresh_changed_repository(&workspace, &root, cx);
                 if success
-                    && this
-                        .selected_workspace_path()
-                        .is_some_and(|current| current.starts_with(&root) || root.starts_with(current))
+                    && this.selected_workspace_path().is_some_and(|current| {
+                        current.starts_with(&root) || root.starts_with(current)
+                    })
                 {
                     this.reload_clean_right_panel_file_editors(cx);
                 }

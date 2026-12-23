@@ -51,11 +51,22 @@ fn main() -> anyhow::Result<()> {
         .filter(|s| !s.trim().is_empty());
     let verifier = launcher_protocol::web_password::WEB_PASSWORD_ENV;
     let password = std::env::var_os(verifier);
+    let desktop_control = std::env::var(launcher_protocol::DESKTOP_CONTROL_ENV)
+        .ok()
+        .and_then(|s| uuid::Uuid::parse_str(&s).ok())
+        .filter(|key| !key.is_nil());
+    let host_key = launcher_protocol::computer_use::HOST_KEY_ENV;
+    let computer_host = std::env::var(host_key)
+        .ok()
+        .and_then(|s| uuid::Uuid::parse_str(&s).ok())
+        .filter(|key| cfg!(debug_assertions) && !key.is_nil());
     // SAFETY: still single-threaded. Strip secrets before diagnostics starts
     // its writer, and before any provider or workspace process can inherit them.
     unsafe {
         std::env::remove_var(DAEMON_TOKEN_ENV);
         std::env::remove_var(verifier);
+        std::env::remove_var(host_key);
+        std::env::remove_var(launcher_protocol::DESKTOP_CONTROL_ENV);
     }
     launcher_diagnostics::start_in(
         "daemon",
@@ -66,7 +77,16 @@ fn main() -> anyhow::Result<()> {
     let mut stage = "credentials";
     let outcome = token
         .context("launcher-daemon authentication token is missing")
-        .and_then(|token| run(arguments, token, password, &mut stage));
+        .and_then(|token| {
+            run(
+                arguments,
+                token,
+                password,
+                computer_host,
+                desktop_control,
+                &mut stage,
+            )
+        });
     if let Err(error) = &outcome {
         let mut event = launcher_diagnostics::Event::new("daemon.failed");
         event.operation = Some(stage);
@@ -85,6 +105,8 @@ fn run(
     arguments: Arguments,
     token: String,
     password: Option<std::ffi::OsString>,
+    computer_host: Option<uuid::Uuid>,
+    desktop_control: Option<uuid::Uuid>,
     stage: &mut &'static str,
 ) -> anyhow::Result<()> {
     *stage = "web_ui";
@@ -160,21 +182,8 @@ fn run(
             launcher_core::DaemonSettings::default_path(),
         )
     };
-    let app_settings_path = task_path.with_file_name("app.json");
+    // A desktop language preference must never configure a shared service.
     let client_settings_path = task_path.with_file_name("settings.json");
-    let daemon_language = [&app_settings_path, &client_settings_path]
-        .into_iter()
-        .find_map(|path| {
-            std::fs::read_to_string(path)
-                .ok()
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-                .and_then(|value| value.get("language").cloned())
-                .and_then(|value| {
-                    serde_json::from_value::<launcher_core::i18n::AppLanguage>(value).ok()
-                })
-        })
-        .unwrap_or_default();
-    launcher_core::i18n::set_language(daemon_language);
     let settings =
         launcher_core::DaemonSettingsStore::open_with_legacy(settings_path, [client_settings_path])
             .context("could not load daemon settings")?;
@@ -194,9 +203,10 @@ fn run(
         launcher_core::persistence::StateStore::daemon(task_path)
     };
     *stage = "backend";
-    let backend = Arc::new(launcher_core::daemon::LauncherBackend::new(
-        settings, task_store,
-    )?);
+    let backend = Arc::new(
+        launcher_core::daemon::LauncherBackend::new(settings, task_store)?
+            .with_computer_host(computer_host),
+    );
     if arguments.managed {
         // Let the manager budget a slow database open or schema migration
         // separately from the short, authenticated network probe.
@@ -224,7 +234,9 @@ fn run(
                 },
             }),
             allowed_origins: arguments.allowed_origins.into_iter().collect(),
-            allow_shutdown: !arguments.managed && arguments.parent_pid.is_some(),
+            allow_shutdown: false,
+            desktop_control: desktop_control
+                .filter(|_| !arguments.managed && arguments.parent_pid.is_some()),
             enable_background_quota: !arguments.no_background_quota,
             web_ui,
         },

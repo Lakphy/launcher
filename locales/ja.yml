@@ -3,6 +3,12 @@ _version: 1
 menu.about: "%{app} について"
 menu.check_for_updates: アップデートを確認…
 menu.settings: 設定…
+quit.daemon_busy: 終了して内蔵 daemon を停止しますか？
+quit.daemon_busy_detail: 他のデバイスで開いたものを含め、このホストの実行中のタスクとターミナルが終了します。
+quit.daemon_unknown: ホストの稼働状況を確認できません。
+quit.unsynced: 未同期の変更があります。終了しますか？
+quit.unsynced_detail: 再起動後は daemon が受信した内容のみ復元できます。
+quit.discard: 終了する
 menu.quit: "%{app} を終了"
 menu.file: ファイル
 menu.new_task: 新規タスク
@@ -94,6 +100,7 @@ daemon.status_local: このマシンのみ
 daemon.status_exposed: 公開中
 daemon.status_restarting: 再起動中
 daemon.connection_title: リスナーアクセス
+daemon.connection_changed: ホストへの接続が変更されました。もう一度お試しください。
 daemon.connection_description: ブラウザのオリジンは完全一致が必要です。複数指定する場合はカンマで区切ります。
 daemon.web_enable: Web UI を有効にする
 daemon.web_hide_password: パスワードを隠す
@@ -223,14 +230,14 @@ common.revoke: 許可を解除
 common.retry: 再試行
 common.creating: 作成中…
 
-settings.local_by_default: デフォルトでローカルに保存
-settings.local_by_default_description: プロジェクト、会話、設定はこのコンピュータに保存されます
+settings.local_by_default: デーモンのストレージ
+settings.local_by_default_description: プロジェクト、会話、エージェントの設定は接続先のデーモンホストに保存され、表示設定はこのデバイスに保存されます。
 settings.local_by_default_web_description: プロジェクト、会話、添付ファイルは接続先デーモンのホストに保存されます。Launcher Web の設定はこのブラウザに保存されます。
 settings.automatic_updates: 自動アップデート
 settings.automatic_updates_description: バックグラウンドで新しいバージョンを確認し、インストールを案内します
 
 providers.coding_agents: コーディングエージェント
-providers.description: Launcher はこのコンピュータにインストールされたエージェントの CLI を使用します。各エージェントの CLI をインストールするかログインしてから、更新してください
+providers.description: Launcher はデーモンホストのエージェント CLI を使用します。ホスト上でインストールまたはログインしてから更新してください。
 providers.web_description: Launcher はデーモンホストにインストールされたエージェント CLI を使用します。各エージェントの CLI をインストールするかログインしてから、更新してください
 providers.check_failed: "%{command} を確認できませんでした：%{error}"
 providers.show_settings: "%{provider} の設定を表示"
@@ -252,7 +259,18 @@ providers.checked_just_now: たった今確認済み
 providers.checked_minutes_ago: "%{count} 分前に確認済み"
 providers.checked_hours_ago: "%{count} 時間前に確認済み"
 
+computer_use.invitation: ホストの招待コード
+computer_use.invite: 使い捨て招待コードをコピー（5 分間有効）
+computer_use.paste_invite: クリップボードの招待コードを使用
+computer_use.authorize: この接続を承認
+computer_use.authorized: この接続でホストのデスクトップを操作できます。
+computer_use.start_for_task: このタスクの次回起動時にコンピュータ操作を有効にする
+computer_use.watch: ホストの画面を表示
+computer_use.close_preview: プレビューを閉じる
+computer_use.stop_host: コンピュータ操作を停止
+computer_use.wait_preview: ホストの画面を待っています…
 computer_use.allow_apps: Launcher にアプリの操作を許可
+computer_use.unavailable_host: このデーモンではコンピュータ操作を利用できません。
 computer_use.availability: コンピュータ操作は Codex、OpenCode、Grok、Pi で利用できます
 computer_use.desktop_access: デスクトップのアクセス権
 computer_use.windows_access_description: 現在の Windows デスクトップセッションでアプリを操作します。管理者権限で実行中のアプリやセキュリティで保護されたデスクトップへのアクセスは Windows により制限される場合があります。
@@ -275,7 +293,10 @@ common.copy: コピー
 common.remove: 削除
 common.rename: 名前を変更
 
+session.unread: 未読
 session.new_task: 新規タスク
+session.switcher: タスクの切り替え
+session.resumed: 「%{title}」を再開しました
 
 sidebar.today: 今日
 sidebar.search: 検索
@@ -311,6 +332,7 @@ sidebar.status_background: バックグラウンドタスク待ち
 sidebar.status_failed: 失敗
 
 project.new_project: 新規プロジェクト…
+project.opened: プロジェクト「%{project}」を開きました
 project.no_project: プロジェクトを使用しない
 project.no_project_name: プロジェクトなし
 project.none_found: プロジェクトが見つかりません
@@ -360,7 +382,7 @@ repositories.collapse: "折りたたむ"
 repositories.pin: "リポジトリを先頭に固定"
 repositories.unpin: "固定を解除"
 onboarding.open_project_to_begin: プロジェクトを開いて始めましょう
-onboarding.description: Launcher は選択したフォルダでコーディングエージェントを実行します。コード、タスク、履歴はこのコンピュータに保存されます
+onboarding.description: デーモンホスト上のフォルダを選択してください。コーディングエージェントはそこで実行され、コード、タスク、履歴はホストに保存されます。
 onboarding.web_description: デーモンホスト上のパスを選ぶか、プロジェクトなしで開始してください。
 onboarding.open_project_folder: プロジェクトフォルダを開く…
 onboarding.what_should_we_build: 何を作りましょうか？
@@ -375,6 +397,7 @@ common.copy_to_composer: 入力欄にコピー
 common.copy_code: コードをコピー
 common.copy_expression: 数式をコピー
 common.cancel: キャンセル
+common.confirm: 確認
 common.send: 送信
 
 session.fork_task: タスクをフォーク
@@ -855,8 +878,6 @@ right_panel.add_tab: パネルタブを追加
 right_panel.hide: 右パネルを隠す
 right_panel.close_tab: "%{title} を閉じる"
 
-open_in.open: "プロジェクトを %{app} で開く"
-open_in.choose: プロジェクトを開くアプリを選択…
 
 environment.title: 環境
 environment.session_info: セッション情報
@@ -965,6 +986,29 @@ files.file_unavailable: ファイルを利用できません
 files.loading_editor: エディタを読み込み中
 files.preparing_editor: エディタを準備中…
 files.preparing_syntax: シンタックスハイライトを準備しています。
+file_picker.hidden: "隠し項目を表示"
+file_picker.path: "ホスト上のパス"
+file_picker.more: "さらに読み込む"
+file_picker.show_files: "ホスト上のファイルを開く"
+file_picker.unsupported: "ホスト上のファイルを参照するにはデーモンを更新してください。"
+files.save_as: "名前を付けて保存…"
+terminal.open_path: "パス・リンクを開く"
+files.link_unsupported: "ワークスペースでこのリンクを開けません。"
+files.show_on_host: "ホストのフォルダーで表示"
+files.preview_blocked: プレビューを開くにはポップアップを許可してください。
+files.draft_available: "ホストに下書きがあります"
+files.draft_conflict: "以前のファイルに基づく下書きです"
+files.draft_restore: "下書きを復元"
+files.draft_discard: "下書きを破棄"
+files.draft_confirm_discard: "すべての端末でこのホストの下書きを破棄しますか？"
+files.draft_failed: "下書きを同期できませんでした。"
+files.draft_saved: "下書きをホストに保存しました"
+files.copy_path: "このワークスペース内の別のパスにコピー"
+files.confirm_replace: "ホスト上の %{path} を置き換えますか？"
+files.replace: "置き換える"
+files.copy_saved: "ホストにコピーを保存しました。元のファイルは変更されていません。"
+files.download_host: "ホストのファイルをこのデバイスにダウンロード"
+files.unavailable_image: "このワークスペースで画像を表示できません"
 file_picker.open_project: プロジェクトを開く
 file_picker.attach: 添付
 file_picker.daemon_folders: デーモンのフォルダ
@@ -994,6 +1038,7 @@ file_picker.none: なし
 file_picker.opening: 開いています…
 file_picker.attaching: 添付しています…
 file_picker.open: 開く
+file_picker.go: 移動
 file_picker.folder: フォルダ
 file_picker.file: ファイル
 file_picker.typed_file: "%{type} ファイル"
@@ -1360,7 +1405,7 @@ provider_page.redetect: 再検出
 provider_page.update_cli: CLI を更新
 provider_page.version_label: 現在のバージョン
 provider_page.resolved_path_label: 検出された実行ファイル
-provider_page.reveal_in_finder: Finder で表示
+provider_page.reveal_in_finder: ホスト上で表示
 provider_page.capabilities_title: 機能と環境
 provider_page.config_dir_label: 設定ディレクトリ
 provider_page.cap_model_discovery: モデル自動検出
@@ -1484,3 +1529,6 @@ mode.adjusted: プロバイダーが「%{requested}」から「%{effective}」�
 session.steer_unknown: 送信は未確認です。再送の前にプロバイダーの履歴を確認してください。%{message}
 
 codex.skip_optional: "この任意項目をスキップ"
+composer.upload_device: このデバイスからアップロード
+composer.cancel_upload: アップロードをキャンセル
+composer.path_pending: アップロードを待つか、未完了のタグを削除してファイルを選び直してください。

@@ -75,6 +75,50 @@ pub enum WorkspaceOperation {
         #[ts(type = "string | null")]
         path: Option<PathBuf>,
     },
+    HostContext,
+    OpenPreview {
+        url: String,
+    },
+    ClosePreview {
+        preview_id: Uuid,
+    },
+    VerifyLocalHost {
+        challenge: Uuid,
+    },
+    EnsureProject {
+        path: PathBuf,
+    },
+    BrowseDirectoryPage {
+        path: Option<PathBuf>,
+        query: String,
+        hidden: bool,
+        directories_only: bool,
+        cursor: Option<String>,
+        limit: usize,
+    },
+    ResolveResource {
+        root: PathBuf,
+        base: Option<PathBuf>,
+        path: PathBuf,
+        image: bool,
+    },
+    ReadEditorDraft {
+        root: PathBuf,
+        relative_path: PathBuf,
+    },
+    PutEditorDraft {
+        root: PathBuf,
+        relative_path: PathBuf,
+        expected_revision: Option<Uuid>,
+        base_version: String,
+        content: Option<String>,
+    },
+    SaveAs {
+        root: PathBuf,
+        relative_path: PathBuf,
+        content: String,
+        expected_version: Option<String>,
+    },
     ReadTextFile {
         #[ts(type = "string")]
         root: PathBuf,
@@ -183,6 +227,12 @@ pub enum WorkspaceOperation {
         relative_path: PathBuf,
         staged: bool,
     },
+    PrepareDiscard {
+        cwd: PathBuf,
+        repository: PathBuf,
+        relative_path: Option<PathBuf>,
+        scope: DiscardScope,
+    },
     DiscardReviewFile {
         #[ts(type = "string")]
         cwd: PathBuf,
@@ -192,6 +242,9 @@ pub enum WorkspaceOperation {
         relative_path: PathBuf,
         #[serde(default)]
         scope: DiscardScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_revision: Option<String>,
     },
     DiscardRepositoryChanges {
         #[ts(type = "string")]
@@ -200,6 +253,9 @@ pub enum WorkspaceOperation {
         repository: PathBuf,
         #[serde(default)]
         scope: DiscardScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_revision: Option<String>,
     },
     ReviewCommit {
         #[ts(type = "string")]
@@ -248,6 +304,9 @@ impl WorkspaceOperation {
             self,
             Self::CheckoutBranch { .. }
                 | Self::WriteTextFile { .. }
+                | Self::EnsureProject { .. }
+                | Self::SaveAs { .. }
+                | Self::PutEditorDraft { .. }
                 | Self::Commit { .. }
                 | Self::Push { .. }
                 | Self::SetReviewFileStaged { .. }
@@ -266,6 +325,10 @@ impl WorkspaceOperation {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum WorkspaceResult {
     Ack,
+    /// The commit exists locally. Never submit the same commit a second time.
+    CommitPushFailed {
+        target_changed: bool,
+    },
     WorkingTree {
         entries: Vec<WorkingTreeEntry>,
     },
@@ -279,6 +342,51 @@ pub enum WorkspaceResult {
         #[ts(type = "string")]
         filesystem_root: PathBuf,
         entries: Vec<WorkingTreeEntry>,
+    },
+    HostContext {
+        os: String,
+        home: Option<PathBuf>,
+        roots: Vec<PathBuf>,
+        projectless_root: Option<PathBuf>,
+        separator: String,
+        terminal: bool,
+    },
+    LocalHostProof {
+        proof: Uuid,
+    },
+    ServicePreview {
+        preview_id: Uuid,
+        url: String,
+        expires_in: u32,
+    },
+    Project {
+        project: crate::model::Project,
+    },
+    DirectoryPage {
+        path: PathBuf,
+        parent: Option<PathBuf>,
+        home: PathBuf,
+        filesystem_root: PathBuf,
+        entries: Vec<WorkingTreeEntry>,
+        next_cursor: Option<String>,
+    },
+    Resource {
+        path: PathBuf,
+        relative_path: PathBuf,
+        is_dir: bool,
+        image_data_url: Option<String>,
+    },
+    EditorDraft {
+        revision: Option<Uuid>,
+        base_version: Option<String>,
+        content: Option<String>,
+    },
+    DiscardPlan {
+        revision: String,
+        paths: Vec<String>,
+    },
+    FileExists {
+        version: String,
     },
     TextFile {
         content: String,

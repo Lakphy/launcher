@@ -6,6 +6,18 @@ menu.check_for_updates:
   en: Check for Updates…
 menu.settings:
   en: Settings…
+quit.daemon_busy:
+  en: Quit and stop the built-in daemon?
+quit.daemon_busy_detail:
+  en: Quitting ends active tasks and terminals on this host, including those opened from other devices.
+quit.daemon_unknown:
+  en: Unable to check host activity.
+quit.unsynced:
+  en: Quit with unsynchronized changes?
+quit.unsynced_detail:
+  en: Only changes received by the daemon will be available after restart.
+quit.discard:
+  en: Quit Anyway
 menu.quit:
   en: Quit %{app}
 menu.file:
@@ -184,6 +196,8 @@ daemon.status_restarting:
   en: Restarting
 daemon.connection_title:
   en: Listener access
+daemon.connection_changed:
+  en: The host connection changed. Try again.
 daemon.connection_description:
   en: Browser origins must match exactly. Separate multiple origins with commas.
 daemon.web_enable:
@@ -440,9 +454,9 @@ common.creating:
   en: Creating…
 
 settings.local_by_default:
-  en: Local by default
+  en: Daemon storage
 settings.local_by_default_description:
-  en: Projects, conversations, and settings are stored on this computer
+  en: The connected daemon stores projects, conversations and agent settings. Display preferences stay on this device.
 settings.local_by_default_web_description:
   en: Projects, conversations, and attachments stay on the connected daemon host. Launcher Web preferences stay in this browser.
 settings.automatic_updates:
@@ -453,7 +467,7 @@ settings.automatic_updates_description:
 providers.coding_agents:
   en: Coding agents
 providers.description:
-  en: Launcher drives agent CLIs installed on this computer. Install or sign in with each agent's own CLI, then refresh
+  en: Launcher uses agent CLIs installed on the daemon host. Install or sign in there, then refresh.
 providers.web_description:
   en: Launcher drives agent CLIs installed on the daemon host. Install or sign in with each agent's own CLI, then refresh
 providers.check_failed:
@@ -495,8 +509,30 @@ providers.checked_minutes_ago:
 providers.checked_hours_ago:
   en: Checked %{count}h ago
 
+computer_use.invitation:
+  en: Host invitation code
+computer_use.invite:
+  en: Copy one-time invitation (5 min)
+computer_use.paste_invite:
+  en: Use invitation from clipboard
+computer_use.authorize:
+  en: Authorize this connection
+computer_use.authorized:
+  en: This connection can now use the host desktop.
+computer_use.start_for_task:
+  en: Enable Computer Use the next time this task starts
+computer_use.watch:
+  en: View host preview
+computer_use.close_preview:
+  en: Close preview
+computer_use.stop_host:
+  en: Stop Computer Use
+computer_use.wait_preview:
+  en: Waiting for a host screenshot…
 computer_use.allow_apps:
   en: Let Launcher use apps
+computer_use.unavailable_host:
+  en: Computer Use is unavailable on this daemon.
 computer_use.availability:
   en: Computer Use is available with Codex, OpenCode, Grok, and Pi
 computer_use.desktop_access:
@@ -539,8 +575,14 @@ common.remove:
 common.rename:
   en: Rename
 
+session.unread:
+  en: Unread
 session.new_task:
   en: New task
+session.switcher:
+  en: Task switcher
+session.resumed:
+  en: Resumed %{title}
 
 sidebar.today:
   en: Today
@@ -609,6 +651,8 @@ sidebar.status_failed:
 
 project.new_project:
   en: New project…
+project.opened:
+  en: Opened %{project}
 project.no_project:
   en: Don't work in a project
 project.no_project_name:
@@ -707,7 +751,7 @@ repositories.unpin:
 onboarding.open_project_to_begin:
   en: Open a project to begin
 onboarding.description:
-  en: Launcher runs coding agents in folders you choose. Your code, sessions, and history stay on this computer
+  en: Choose a folder on the daemon host. Launcher runs coding agents there and keeps your code, tasks and history on that host.
 onboarding.web_description:
   en: Choose a path on the daemon host, or start without a project.
 onboarding.open_project_folder:
@@ -735,6 +779,8 @@ common.copy_expression:
   en: Copy Expression
 common.cancel:
   en: Cancel
+common.confirm:
+  en: Confirm
 common.send:
   en: Send
 
@@ -1671,11 +1717,6 @@ right_panel.hide:
 right_panel.close_tab:
   en: Close %{title}
 
-open_in.open:
-  en: Open project in %{app}
-open_in.choose:
-  en: Open project in…
-
 environment.title:
   en: Environment
 environment.session_info:
@@ -1888,6 +1929,52 @@ files.preparing_editor:
 files.preparing_syntax:
   en: Preparing syntax highlighting.
 
+file_picker.hidden:
+  en: "Show hidden"
+file_picker.path:
+  en: "Path on host"
+file_picker.more:
+  en: "Load more"
+file_picker.show_files:
+  en: "Open a file on the host"
+file_picker.unsupported:
+  en: "Update the daemon to browse host files."
+files.save_as:
+  en: "Save as…"
+terminal.open_path:
+  en: "Open path or link"
+files.link_unsupported:
+  en: "This link cannot be opened in the workspace."
+files.show_on_host:
+  en: "Show in host folder"
+files.preview_blocked:
+  en: Allow pop-ups to open a preview.
+files.draft_available:
+  en: "Host draft available"
+files.draft_conflict:
+  en: "Draft from an older file version"
+files.draft_restore:
+  en: "Restore draft"
+files.draft_discard:
+  en: "Discard draft"
+files.draft_confirm_discard:
+  en: "Discard this host draft for all devices?"
+files.draft_failed:
+  en: "Draft sync failed."
+files.draft_saved:
+  en: "Draft saved on host"
+files.copy_path:
+  en: "Copy to a different path in this workspace"
+files.confirm_replace:
+  en: "Replace %{path} on the host?"
+files.replace:
+  en: "Replace"
+files.copy_saved:
+  en: "Copy saved on host. Original unchanged."
+files.download_host:
+  en: "Download host file to this device"
+files.unavailable_image:
+  en: "Image unavailable in this workspace"
 file_picker.open_project:
   en: Open Project
 file_picker.attach:
@@ -1946,6 +2033,8 @@ file_picker.attaching:
   en: Attaching…
 file_picker.open:
   en: Open
+file_picker.go:
+  en: Go
 file_picker.folder:
   en: Folder
 file_picker.file:
@@ -2671,7 +2760,7 @@ provider_page.version_label:
 provider_page.resolved_path_label:
   en: Resolved executable
 provider_page.reveal_in_finder:
-  en: Reveal in Finder
+  en: Show on host
 provider_page.capabilities_title:
   en: Capabilities & Environment
 provider_page.config_dir_label:
@@ -2916,3 +3005,9 @@ session.steer_unknown:
 
 codex.skip_optional:
   en: "Skip this optional field"
+composer.upload_device:
+  en: Upload from this device
+composer.cancel_upload:
+  en: Cancel upload
+composer.path_pending:
+  en: Wait for the upload or remove the unfinished tag and choose the file again.

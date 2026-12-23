@@ -332,6 +332,7 @@ pub(super) struct CommandPaletteUi {
     message_matches: HashMap<Uuid, crate::persistence::SessionMessageMatch>,
     message_search_pending: bool,
     provider_sessions: Vec<ProviderSessionSummary>,
+    provider_source: Option<launcher_client::DaemonClient>,
     resume_provider: ProviderKind,
     provider_sessions_pending: bool,
     provider_session_import: Option<ProviderResumeCursor>,
@@ -358,6 +359,7 @@ impl CommandPaletteUi {
             message_matches: HashMap::new(),
             message_search_pending: false,
             provider_sessions: Vec::new(),
+            provider_source: None,
             resume_provider: ProviderKind::default(),
             provider_sessions_pending: false,
             provider_session_import: None,
@@ -547,6 +549,23 @@ impl Launcher {
         }
     }
 
+    pub(super) fn command_palette_host_changed(&mut self, cx: &mut Context<Self>) {
+        self.command_palette.message_searches.clear();
+        self.command_palette.message_matches.clear();
+        self.command_palette.message_matches_query = None;
+        self.command_palette.provider_sessions.clear();
+        self.command_palette.provider_source = None;
+        if !self.command_palette.open {
+            return;
+        }
+        if self.command_palette.view == CommandPaletteView::Resume {
+            self.open_command_palette_resume_view(Some(self.command_palette.resume_provider), cx);
+        } else {
+            let query = self.command_palette.search.read(cx).content().to_owned();
+            self.command_palette_query_edited(&query, cx);
+        }
+    }
+
     pub(super) fn command_palette_query_edited(&mut self, query: &str, cx: &mut Context<Self>) {
         if !self.command_palette.open {
             return;
@@ -594,9 +613,9 @@ impl Launcher {
         let Some(token) = fetch else {
             return;
         };
-        let search = self
-            .store
-            .session_message_search(query.clone(), MESSAGE_SEARCH_LIMIT);
+        let client = self.daemon.client();
+        let search =
+            StateStore::session_message_search(client.clone(), query.clone(), MESSAGE_SEARCH_LIMIT);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(MESSAGE_SEARCH_DEBOUNCE)
@@ -620,6 +639,10 @@ impl Launcher {
                 .spawn(async move { search().unwrap_or_default() })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if !client.same_connection(&this.daemon.client()) || client.is_disconnected() {
+                    this.command_palette.message_searches.abandon(token);
+                    return;
+                }
                 if !this
                     .command_palette
                     .message_searches
@@ -1328,9 +1351,10 @@ impl Launcher {
         self.refresh_command_palette_results("", false, cx);
         cx.notify();
 
-        let fetch = self
-            .store
-            .provider_sessions(provider, PROVIDER_SESSION_CATALOG_LIMIT);
+        let client = self.daemon.client();
+        self.command_palette.provider_source = Some(client.clone());
+        let fetch =
+            StateStore::provider_sessions(client.clone(), provider, PROVIDER_SESSION_CATALOG_LIMIT);
         cx.spawn(async move |launcher, cx| {
             let result = cx.background_executor().spawn(async move { fetch() }).await;
             let _ = launcher.update(cx, |launcher, cx| {
@@ -1341,6 +1365,16 @@ impl Launcher {
                     return;
                 }
                 launcher.command_palette.provider_sessions_pending = false;
+                let result = result.and_then(|rows| {
+                    if !client.same_connection(&launcher.daemon.client())
+                        || client.is_disconnected()
+                    {
+                        return Err(std::io::Error::other(
+                            "Host connection changed. Reload sessions.",
+                        ));
+                    }
+                    Ok(rows)
+                });
                 match result {
                     Ok(sessions) => {
                         launcher.command_palette.provider_sessions = sessions;
@@ -1370,6 +1404,7 @@ impl Launcher {
         &mut self,
         summary: ProviderSessionSummary,
         history: ProviderSessionHistory,
+        project: Project,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1393,19 +1428,10 @@ impl Launcher {
             return;
         }
 
-        let project_id = if let Some(project) = self
-            .state
-            .projects
-            .iter()
-            .find(|project| project.path == summary.cwd)
-        {
-            project.id
-        } else {
-            let project = Project::from_path(summary.cwd.clone());
-            let project_id = project.id;
+        let project_id = project.id;
+        if !self.state.projects.iter().any(|p| p.id == project_id) {
             self.state.projects.push(project);
-            project_id
-        };
+        }
         let provider = summary.provider();
         let runtime_mode = self
             .selected_session()
@@ -1467,6 +1493,15 @@ impl Launcher {
             return;
         }
 
+        let Some(client) = self
+            .command_palette
+            .provider_source
+            .clone()
+            .filter(|c| c.same_connection(&self.daemon.client()) && !c.is_disconnected())
+        else {
+            self.open_command_palette_resume_view(Some(summary.provider()), cx);
+            return;
+        };
         self.command_palette.provider_session_import = Some(summary.cursor.clone());
         self.command_palette.provider_session_error = None;
         self.command_palette.provider_session_generation = self
@@ -1475,14 +1510,21 @@ impl Launcher {
             .wrapping_add(1);
         let generation = self.command_palette.provider_session_generation;
         let cursor = summary.cursor.clone();
-        let fetch = self
-            .store
-            .provider_session_history(cursor.clone(), summary.cwd.clone());
+        let cwd = summary.cwd.clone();
+        let fetch =
+            StateStore::provider_session_history(client.clone(), cursor.clone(), cwd.clone());
+        let workspace = launcher_client::WorkspaceClient::new(client.clone());
         let window_handle = window.window_handle();
         cx.notify();
 
         cx.spawn(async move |launcher, cx| {
-            let result = cx.background_executor().spawn(async move { fetch() }).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let history = fetch()?;
+                    Ok::<_, anyhow::Error>((workspace.ensure_project(cwd)?, history))
+                })
+                .await;
             let update = launcher.update(cx, |launcher, cx| {
                 if !launcher.command_palette.open
                     || launcher.command_palette.view != CommandPaletteView::Resume
@@ -1496,7 +1538,16 @@ impl Launcher {
                     return None;
                 }
                 match result {
-                    Ok(history) => Some((summary, history)),
+                    Ok((project, history))
+                        if client.same_connection(&launcher.daemon.client())
+                            && !client.is_disconnected() =>
+                    {
+                        Some((summary, history, project))
+                    }
+                    Ok(_) => {
+                        launcher.open_command_palette_resume_view(Some(summary.provider()), cx);
+                        None
+                    }
                     Err(error) => {
                         let error = error.to_string();
                         launcher.command_palette.provider_session_import = None;
@@ -1507,7 +1558,7 @@ impl Launcher {
                     }
                 }
             });
-            let Ok(Some((summary, history))) = update else {
+            let Ok(Some((summary, history, project))) = update else {
                 return;
             };
             let _ = window_handle.update(cx, |_, window, cx| {
@@ -1516,7 +1567,13 @@ impl Launcher {
                         && launcher.command_palette.view == CommandPaletteView::Resume
                         && launcher.command_palette.provider_session_generation == generation
                     {
-                        launcher.import_provider_session(summary, history, window, cx);
+                        if client.same_connection(&launcher.daemon.client())
+                            && !client.is_disconnected()
+                        {
+                            launcher.import_provider_session(summary, history, project, window, cx);
+                        } else {
+                            launcher.open_command_palette_resume_view(Some(summary.provider()), cx);
+                        }
                     }
                 });
             });

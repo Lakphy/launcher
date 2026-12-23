@@ -59,6 +59,10 @@ test('a recovered prompt survives replay and late replies only dismiss their own
   expect(client.request.mock.calls[0]?.[0]).toEqual({ type: 'hydrateSession', sessionId: id })
   const [, , emit, restore] = client.subscribe.mock.calls[0]!
   expect(runtime.permissions[id]?.requestId).toBe('p1')
+  const beforeReply = client.request.mock.calls.length
+  // A prompt with the same provider id may now belong to a new runtime.
+  await runtime.respond(id, 'p1', 'allow', { ...runtime.permissions[id]! })
+  expect(client.request.mock.calls.length).toBe(beforeReply)
   await act(async () => {
     const reply = runtime.respond(id, 'p1', 'allow')
     emit(wire('permission', { requestId: 'p2' }))
@@ -274,4 +278,47 @@ test('a pending option save preserves live frames and a rename skips the provide
   expect(client.request.mock.calls[0]![0]).toMatchObject({
     type: 'steer', submission: queued, context: { expected: { mode: 'ask' }, revision: 1 },
   })
+})
+
+
+test('a managed attachment loads effective access and leaves the queue to the daemon', async ({ onTestFinished }) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  client.subscribe.mockClear()
+  client.request.mockReset()
+  client.daemonInfo.capabilities.push('daemonRuntime', 'providerReceipts')
+  const root = createRoot(document.createElement('div'))
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  onTestFinished(() => {
+    act(() => root.unmount())
+    cache.clear()
+    client.daemonInfo.capabilities.length = 0
+    vi.unstubAllGlobals()
+  })
+  let runtime!: ReturnType<typeof useRuntime>
+  function Probe() { runtime = useRuntime(); return null }
+  await act(async () => root.render(
+    <QueryClientProvider client={cache}>
+      <RuntimeProvider><Probe /></RuntimeProvider>
+    </QueryClientProvider>,
+  ))
+  const session = beginTurn(createSession('project', 'codex', false), 'test')
+  const key = daemonKeys.session('host', session.id)
+  const queued = { id: 'existing', content: 'next task', created_at: 99 }
+  cache.setQueryData(key, { ...session, queued_messages: [queued] })
+  client.request.mockImplementation(async command => {
+    if (command.type === 'attachSession') return { type: 'sessionRuntime', runtimeId: 'r', supportsSteer: true }
+    if (command.type === 'readRuntimeOptions') return {
+      type: 'runtimeOptions', revision: 7, restartRequired: false,
+      options: { mode: 'ask', model: 'actual', serviceTier: null, reasoningEffort: null, contextWindow: null },
+    }
+    throw new Error(command.type)
+  })
+  await act(async () => { await runtime.attachSession(session) })
+  const emit = client.subscribe.mock.calls[0]![2]
+  await act(async () => {
+    emit({ sessionId: session.id, runtimeId: 'r', epoch: 'e', sequence: 1,
+      event: { kind: 'turnFinished', payload: { success: true } } })
+  })
+  expect(cache.getQueryData(key)).toMatchObject({ model: 'actual', runtime_mode: 'ask', queued_messages: [queued] })
+  expect(client.request.mock.calls.map(([cmd]) => cmd.type)).toEqual(['attachSession', 'readRuntimeOptions'])
 })

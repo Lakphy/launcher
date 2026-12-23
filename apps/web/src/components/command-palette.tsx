@@ -184,16 +184,21 @@ function CommandPaletteBody({
 }: CommandPaletteProps) {
   const { t } = useI18n()
   const { client } = useDaemon()
+  const origin = client?.generation
   const [openedAtSeconds] = useState(() => Math.floor(Date.now() / 1_000))
   const [mode, setMode] = useState<'commands' | 'resume'>(initialMode)
   const [resumeProvider, setResumeProvider] = useState<ProviderKind>(activeProvider)
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
   const [messageSearch, setMessageSearch] = useState<{
+    source?: typeof client
+    origin?: number
     query: string
     matches: SessionMessageMatch[]
   }>({ query: '', matches: [] })
   const [resumeState, setResumeState] = useState<{
+    source: typeof client
+    origin?: number
     provider: ProviderKind
     items: ProviderSessionSummary[]
   } | null>(null)
@@ -202,14 +207,14 @@ function CommandPaletteBody({
   const trimmedQuery = query.trim()
   const messageMatches = useMemo(
     () =>
-      mode === 'commands' && trimmedQuery.length >= 2 && messageSearch.query === trimmedQuery
+      mode === 'commands' && messageSearch.source === client && messageSearch.origin === origin && trimmedQuery.length >= 2 && messageSearch.query === trimmedQuery
         ? messageSearch.matches
         : [],
-    [mode, trimmedQuery, messageSearch],
+    [mode, trimmedQuery, messageSearch, client, origin],
   )
   const resumeSessions = useMemo(
-    () => (resumeState && resumeState.provider === resumeProvider ? resumeState.items : []),
-    [resumeState, resumeProvider],
+    () => (resumeState && resumeState.source === client && resumeState.origin === origin && resumeState.provider === resumeProvider ? resumeState.items : []),
+    [resumeState, resumeProvider, client, origin],
   )
   const loadingResume =
     mode === 'resume' && Boolean(client) && resumeState?.provider !== resumeProvider
@@ -225,35 +230,35 @@ function CommandPaletteBody({
     const timer = window.setTimeout(() => {
       void searchSessionMessages(client, trimmedQuery, 20)
         .then((matches) => {
-          if (!cancelled) setMessageSearch({ query: trimmedQuery, matches })
+          if (!cancelled) setMessageSearch({ source: client, origin, query: trimmedQuery, matches })
         })
         .catch(() => {
-          if (!cancelled) setMessageSearch({ query: trimmedQuery, matches: [] })
+          if (!cancelled) setMessageSearch({ source: client, origin, query: trimmedQuery, matches: [] })
         })
     }, 90)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [mode, trimmedQuery, client])
+  }, [mode, trimmedQuery, client, origin])
 
   useEffect(() => {
     if (mode !== 'resume' || !client) return
     let cancelled = false
     void listProviderSessions(client, resumeProvider, 150)
       .then((items) => {
-        if (!cancelled) setResumeState({ provider: resumeProvider, items })
+        if (!cancelled) setResumeState({ source: client, origin, provider: resumeProvider, items })
       })
       .catch((cause) => {
         if (!cancelled) {
-          setResumeState({ provider: resumeProvider, items: [] })
+          setResumeState({ source: client, origin, provider: resumeProvider, items: [] })
           toast.error(cause instanceof Error ? cause.message : String(cause))
         }
       })
     return () => {
       cancelled = true
     }
-  }, [mode, resumeProvider, client])
+  }, [mode, resumeProvider, client, origin])
 
   const projectNames = useMemo(
     () => new Map(projects.map((p) => [p.id, p.name])),
@@ -396,16 +401,17 @@ function CommandPaletteBody({
       },
     ]
 
+    const untitled = t('session.new_task')
     const taskEntries: PaletteEntry[] = sessions
       .filter((s) => {
         if (!q) return true
-        return fuzzyScore(q, `${displayTitle(s)} ${projectNames.get(s.project_id) ?? ''}`) !== null
+        return fuzzyScore(q, `${displayTitle(s, untitled)} ${projectNames.get(s.project_id) ?? ''}`) !== null
       })
       .slice(0, q ? 20 : 8)
       .map((s) => ({
         id: `task:${s.id}`,
         group: t('sidebar.tasks'),
-        title: displayTitle(s),
+        title: displayTitle(s, untitled),
         subtitle: projectNames.get(s.project_id),
         provider: s.provider,
         onSelect: () => {
@@ -422,7 +428,7 @@ function CommandPaletteBody({
         return {
           id: `match:${m.session_id}:${idx}`,
           group: t('palette.transcript_matches'),
-          title: s ? displayTitle(s) : m.session_id,
+          title: s ? displayTitle(s, untitled) : m.session_id,
           subtitle: m.snippet,
           icon: 'search',
           onSelect: () => {

@@ -81,10 +81,6 @@ fn default_render_math() -> bool {
     true
 }
 
-fn default_provider() -> ProviderKind {
-    ProviderKind::Codex
-}
-
 fn default_sidebar_width() -> f32 {
     DEFAULT_SIDEBAR_WIDTH
 }
@@ -105,12 +101,10 @@ pub struct RememberedModelTraits {
     context_window: Option<String>,
 }
 
-/// The daemon owns drafts. Only an unacknowledged final save to a managed
-/// local daemon can leave a private, manually recoverable copy on the desktop.
+/// Drafts are persisted only after the daemon accepts them.
 #[derive(Clone)]
 pub struct ComposerDraftStore {
     daemon: DaemonSupervisor,
-    recovery_directory: Option<PathBuf>,
     save_state: Arc<Mutex<ComposerDraftSaveState>>,
 }
 
@@ -161,8 +155,6 @@ impl ComposerDraftSaveState {
 impl ComposerDraftStore {
     pub fn remote(daemon: DaemonSupervisor) -> Self {
         Self {
-            recovery_directory: (!daemon.is_remote())
-                .then(|| StateStore::default_path().with_file_name("draft-recovery")),
             daemon,
             save_state: Arc::default(),
         }
@@ -192,8 +184,9 @@ impl ComposerDraftStore {
             .request(Uuid::nil(), Uuid::nil(), Command::LoadComposerDrafts)
             .map_err(to_io_error)?
         {
-            ResponsePayload::ComposerDrafts { drafts } => {
+            ResponsePayload::ComposerDrafts { mut drafts } => {
                 self.save_state.lock().snapshot = Arc::new(drafts.clone());
+                drafts.strip_pending_paths();
                 Ok(drafts)
             }
             _ => Err(io::Error::other(
@@ -214,13 +207,15 @@ impl ComposerDraftStore {
         mut generation: u64,
         quit: Option<draft_quit::Quit>,
     ) -> io::Result<()> {
+        // Keep the live editor and its undo stack intact. Only the daemon
+        // snapshot used for persistence and compare-and-set is projected.
+        Arc::make_mut(&mut drafts).strip_pending_paths();
         let mut state = self.save_state.lock();
         if generation < state.requested {
             return Ok(());
         }
         state.requested = generation;
-        if let Some(mut quit) = quit {
-            quit.start_recovery(self, &state, drafts.clone(), generation);
+        if let Some(quit) = quit {
             state.quit = Some(quit);
         }
         if state.writing {
@@ -296,10 +291,8 @@ impl ComposerDraftStore {
                 }
             });
             if let Some(quit) = state.quit.take() {
-                // Conflict replies also confirm the host saved the text.
-                let saved = state.acknowledged >= generation;
                 drop(state);
-                quit.complete(result, saved);
+                quit.complete(result);
                 return Ok(());
             }
             return result;
@@ -476,10 +469,6 @@ pub struct AppSettings {
     pub code_font_size: f32,
     pub render_math: bool,
     pub daemon_exposure: DaemonExposureSettings,
-    /// Preferred target of the header's "open project in app" control, by
-    /// catalog id. `None` — and an id no longer installed — fall back to the
-    /// platform file manager.
-    pub open_in_app: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -492,7 +481,6 @@ impl Default for AppSettings {
             code_font_size: DEFAULT_CODE_FONT_SIZE,
             render_math: true,
             daemon_exposure: DaemonExposureSettings::default(),
-            open_in_app: None,
         }
     }
 }
@@ -520,24 +508,6 @@ pub fn sanitized_code_font_size(size: f32) -> f32 {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct AppState {
     app_state_version: u32,
-    #[serde(default)]
-    selected_project: Option<Uuid>,
-    #[serde(default)]
-    selected_session: Option<Uuid>,
-    #[serde(default = "default_provider")]
-    last_provider: ProviderKind,
-    #[serde(default)]
-    last_runtime_mode: RuntimeMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_reasoning_effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_service_tier: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_context_window: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    remembered_model_traits: Vec<RememberedModelTraits>,
     #[serde(default = "default_sidebar_visibility")]
     sidebar_visible: bool,
     #[serde(default = "default_right_panel_visibility")]
@@ -556,10 +526,6 @@ struct AppState {
     markdown_preview: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_state: Option<PersistedWindowState>,
-    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
-    unread_sessions: HashSet<Uuid>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pinned_repositories: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -596,8 +562,6 @@ pub struct PersistedState {
     pub render_math: bool,
     #[serde(default)]
     pub daemon_exposure: DaemonExposureSettings,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub open_in_app: Option<String>,
     #[serde(default = "default_sidebar_visibility")]
     pub sidebar_visible: bool,
     #[serde(default = "default_right_panel_visibility")]
@@ -685,7 +649,6 @@ impl PersistedState {
             code_font_size: DEFAULT_CODE_FONT_SIZE,
             render_math: true,
             daemon_exposure: DaemonExposureSettings::default(),
-            open_in_app: None,
             sidebar_visible: true,
             right_panel_visible: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
@@ -783,6 +746,29 @@ impl PersistedState {
             .unwrap_or_default()
     }
 
+    /// Navigation never changes under another device. Workspace flags, on
+    /// the other hand, belong to the host and are merged one member at a time.
+    pub fn update_workspace_flags(&mut self) -> bool {
+        let mut unread: Vec<_> = self.persistable_unread_sessions().into_iter().collect();
+        unread.sort_unstable();
+        let mut changed = false;
+        for (name, value) in [
+            (
+                "workspace_pins",
+                serde_json::json!(self.pinned_repositories),
+            ),
+            ("workspace_unread", serde_json::json!(unread)),
+        ] {
+            let current = self.daemon_settings_extra.get(name);
+            if current == Some(&value) || (current.is_none() && value == serde_json::json!([])) {
+                continue;
+            }
+            self.daemon_settings_extra.insert(name.into(), value);
+            changed = true;
+        }
+        changed
+    }
+
     pub fn daemon_settings(&self) -> DaemonSettings {
         DaemonSettings {
             computer_use_enabled: self.computer_use_enabled,
@@ -802,6 +788,16 @@ impl PersistedState {
         self.computer_use_allowed_apps = settings.computer_use_allowed_apps;
         self.disabled_providers = settings.disabled_providers;
         self.provider_binary_overrides = settings.provider_binary_overrides;
+        if let Some(value) = settings.extra.get("workspace_pins")
+            && let Ok(pins) = serde_json::from_value(value.clone())
+        {
+            self.pinned_repositories = pins;
+        }
+        if let Some(value) = settings.extra.get("workspace_unread")
+            && let Ok(unread) = serde_json::from_value(value.clone())
+        {
+            self.unread_sessions = unread;
+        }
         self.daemon_settings_extra = settings.extra;
     }
 
@@ -814,22 +810,12 @@ impl PersistedState {
             code_font_size: self.code_font_size,
             render_math: self.render_math,
             daemon_exposure: self.daemon_exposure.clone(),
-            open_in_app: self.open_in_app.clone(),
         }
     }
 
     fn app_state(&self) -> AppState {
         AppState {
             app_state_version: APP_STATE_VERSION,
-            selected_project: self.selected_project,
-            selected_session: self.persistable_selected_session(),
-            last_provider: self.last_provider,
-            last_runtime_mode: self.last_runtime_mode,
-            last_model: self.last_model.clone(),
-            last_reasoning_effort: self.last_reasoning_effort.clone(),
-            last_service_tier: self.last_service_tier.clone(),
-            last_context_window: self.last_context_window.clone(),
-            remembered_model_traits: self.remembered_model_traits.clone(),
             sidebar_visible: self.sidebar_visible,
             right_panel_visible: self.right_panel_visible,
             sidebar_width: self.sidebar_width,
@@ -838,8 +824,6 @@ impl PersistedState {
             right_panel_width: self.right_panel_width,
             markdown_preview: self.markdown_preview,
             window_state: self.window_state,
-            unread_sessions: self.persistable_unread_sessions(),
-            pinned_repositories: self.pinned_repositories.clone(),
         }
     }
 
@@ -851,19 +835,9 @@ impl PersistedState {
         self.code_font_size = sanitized_code_font_size(settings.code_font_size);
         self.render_math = settings.render_math;
         self.daemon_exposure = settings.daemon_exposure;
-        self.open_in_app = settings.open_in_app;
     }
 
     fn apply_app_state(&mut self, app_state: AppState) {
-        self.selected_project = app_state.selected_project;
-        self.selected_session = app_state.selected_session;
-        self.last_provider = app_state.last_provider;
-        self.last_runtime_mode = app_state.last_runtime_mode;
-        self.last_model = app_state.last_model;
-        self.last_reasoning_effort = app_state.last_reasoning_effort;
-        self.last_service_tier = app_state.last_service_tier;
-        self.last_context_window = app_state.last_context_window;
-        self.remembered_model_traits = app_state.remembered_model_traits;
         self.sidebar_visible = app_state.sidebar_visible;
         self.right_panel_visible = app_state.right_panel_visible;
         self.sidebar_width = app_state.sidebar_width;
@@ -872,28 +846,17 @@ impl PersistedState {
         self.right_panel_width = app_state.right_panel_width;
         self.markdown_preview = app_state.markdown_preview;
         self.window_state = app_state.window_state;
-        self.unread_sessions = app_state.unread_sessions;
-        self.pinned_repositories = app_state.pinned_repositories;
     }
 
     fn persistable_unread_sessions(&self) -> HashSet<Uuid> {
-        self.unread_sessions
+        if self.unread_sessions.is_empty() {
+            return HashSet::new();
+        }
+        self.sessions
             .iter()
-            .copied()
-            .filter(|id| {
-                self.sessions
-                    .iter()
-                    .any(|session| session.id == *id && session.has_started())
-            })
+            .filter(|session| self.unread_sessions.contains(&session.id) && session.has_started())
+            .map(|session| session.id)
             .collect()
-    }
-
-    fn persistable_selected_session(&self) -> Option<Uuid> {
-        self.selected_session.filter(|selected| {
-            self.sessions
-                .iter()
-                .any(|session| session.id == *selected && session.has_started())
-        })
     }
 
     fn ensure_runtime_session(&mut self) {
@@ -1153,6 +1116,7 @@ pub struct StateStore {
     legacy_settings_paths: Vec<PathBuf>,
     daemon: DaemonSupervisor,
     remote_default_cwd: Mutex<Option<PathBuf>>,
+    host_home: Mutex<Option<PathBuf>>,
     /// A task snapshot may only be written after this client has successfully
     /// loaded the daemon's authoritative state. Falling back to an empty UI
     /// after a transient RPC failure must never turn the next ordinary save
@@ -1188,19 +1152,18 @@ impl StateStore {
             saves: saves::SaveQueue::new(daemon.clone()),
             daemon,
             remote_default_cwd: Mutex::new(None),
+            host_home: Mutex::new(None),
             task_state_loaded: AtomicBool::new(false),
             settings_read_failed: AtomicBool::new(false),
         }
     }
 
     pub fn session_message_search(
-        &self,
+        client: crate::DaemonClient,
         query: String,
         limit: usize,
     ) -> impl FnOnce() -> io::Result<Vec<SessionMessageMatch>> + Send + 'static {
-        let daemon = self.daemon.clone();
-        move || match daemon
-            .client()
+        move || match client
             .request(
                 Uuid::nil(),
                 Uuid::nil(),
@@ -1216,13 +1179,11 @@ impl StateStore {
     }
 
     pub fn provider_sessions(
-        &self,
+        client: crate::DaemonClient,
         provider: ProviderKind,
         limit: usize,
     ) -> impl FnOnce() -> io::Result<Vec<ProviderSessionSummary>> + Send + 'static {
-        let daemon = self.daemon.clone();
-        move || match daemon
-            .client()
+        move || match client
             .request(
                 Uuid::nil(),
                 Uuid::nil(),
@@ -1238,13 +1199,11 @@ impl StateStore {
     }
 
     pub fn provider_session_history(
-        &self,
+        client: crate::DaemonClient,
         cursor: ProviderResumeCursor,
         cwd: PathBuf,
     ) -> impl FnOnce() -> io::Result<ProviderSessionHistory> + Send + 'static {
-        let daemon = self.daemon.clone();
-        move || match daemon
-            .client()
+        move || match client
             .request(
                 Uuid::nil(),
                 Uuid::nil(),
@@ -1277,7 +1236,7 @@ impl StateStore {
         state
     }
 
-    pub fn load_or_fresh(&self, cwd: PathBuf) -> PersistedState {
+    pub fn load_or_fresh(&self) -> PersistedState {
         let mut state = match self.load().inspect_err(|error| {
             launcher_diagnostics::failed("state.load_fallback", error);
         }) {
@@ -1288,20 +1247,15 @@ impl StateStore {
             Err(_) => {
                 // A failed catalog request must not reset the local listener
                 // token, window settings or preferences on the next save.
-                let mut state = self.external_startup();
-                if cwd.parent().is_some() {
-                    let project = Project::from_path(cwd);
-                    state.selected_project = Some(project.id);
-                    state.projects.push(project);
-                }
-                state
+                return self.external_startup();
             }
         };
         if state.projects.is_empty()
             && let Some(cwd) = self.remote_default_cwd.lock().clone()
             && cwd.parent().is_some()
+            && let Ok(project) =
+                crate::WorkspaceClient::new(self.daemon.client()).ensure_project(cwd)
         {
-            let project = Project::from_path(cwd);
             let session = state.new_session(project.id, state.last_provider);
             state.selected_project = Some(project.id);
             state.selected_session = Some(session.id);
@@ -1322,6 +1276,10 @@ impl StateStore {
         state
     }
 
+    pub fn host_home(&self) -> Option<PathBuf> {
+        self.host_home.lock().clone()
+    }
+
     pub fn load(&self) -> io::Result<PersistedState> {
         let (projects, mut sessions, default_cwd) = match self
             .daemon
@@ -1334,8 +1292,14 @@ impl StateStore {
                 sessions,
                 default_cwd,
                 projectless_root,
+                home_directory,
             } => {
-                launcher_protocol::projectless::set_workspace_root(projectless_root);
+                let mut projects = projects;
+                launcher_protocol::projectless::classify_legacy(
+                    &mut projects,
+                    projectless_root.as_deref(),
+                );
+                *self.host_home.lock() = home_directory;
                 (projects, sessions, default_cwd)
             }
             _ => {
@@ -1381,15 +1345,6 @@ impl StateStore {
                 session.detail_loaded = true;
                 Ok(())
             }
-        }
-    }
-
-    pub fn blob_sweep(&self) -> impl FnOnce() + Send + 'static {
-        let daemon = self.daemon.clone();
-        move || {
-            let _ = daemon
-                .client()
-                .request(Uuid::nil(), Uuid::nil(), Command::SweepBlobs);
         }
     }
 
@@ -1481,6 +1436,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_editor_preference_is_ignored_and_dropped_on_save() {
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"open_in_app":"zed","render_math":false}"#).unwrap();
+        assert!(!settings.render_math);
+        assert!(
+            serde_json::to_value(settings)
+                .unwrap()
+                .get("open_in_app")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn math_rendering_defaults_on_and_persists_as_an_app_preference() {
         let defaults: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(defaults.render_math);
@@ -1552,7 +1520,12 @@ mod tests {
 
         assert_eq!(state.sidebar_grouping, SidebarGrouping::Updated);
         assert_eq!(state.sidebar_ordering, SidebarOrdering::Newest);
-        assert_eq!(state.last_runtime_mode, RuntimeMode::FullAccess);
+        assert!(
+            serde_json::to_value(state)
+                .unwrap()
+                .get("last_runtime_mode")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1563,7 +1536,12 @@ mod tests {
         let session = state.new_session(state.projects[0].id, ProviderKind::OpenCode);
 
         assert_eq!(session.runtime_mode, RuntimeMode::Ask);
-        assert_eq!(state.app_state().last_runtime_mode, RuntimeMode::Ask);
+        assert!(
+            serde_json::to_value(state.app_state())
+                .unwrap()
+                .get("last_runtime_mode")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1580,6 +1558,7 @@ mod tests {
             sessions: vec![session],
             default_cwd: PathBuf::from("/daemon/project"),
             projectless_root: None,
+            home_directory: None,
         })
         .unwrap();
         let ResponsePayload::TaskState { mut sessions, .. } =

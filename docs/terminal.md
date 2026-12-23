@@ -3,7 +3,10 @@
 On macOS, open **Terminal** in the right panel or use `/terminal`. The shell
 starts in the selected workspace on the Unix machine running Launcher’s daemon.
 This also applies when the daemon runs on the same Mac. Ghostty is embedded in
-Launcher. No separate terminal app, SSH command or tmux installation is needed.
+Launcher. Linux and Windows desktops use the Alacritty renderer. Both
+renderers consume the same daemon connection, replay and input lease. A
+Windows client can use a Unix daemon's terminal. No separate terminal app,
+SSH command or tmux installation is needed.
 
 ## Working across devices
 
@@ -24,6 +27,15 @@ Launcher. No separate terminal app, SSH command or tmux installation is needed.
   the child daemon. Keep a separately managed daemon running for handoff
   while the desktop app is closed. Reconnecting never silently starts a new
   shell in place of a lost one.
+
+## Opening terminal links
+
+Desktop and Web route recognized terminal links through the same workspace
+handler as conversation links. On iOS the native view forwards Ghostty's
+user-activated links. On Android select the text and choose **Open link**.
+The mobile terminal also accepts a pasted path or URL in its **Open link**
+field. A relative location is resolved by the daemon against the terminal
+directory. Loopback URLs follow the [preview rules](daemon-workspace.md#isolated-development-previews).
 
 ## Transport
 
@@ -57,8 +69,10 @@ shows a warning and renders the remaining bytes. This is a rolling history,
 so a full-screen application may need a redraw after a gap.
 
 Legacy daemons support only open, write, resize and close. Closing their tab
-ends the shell. Linux and Windows desktop builds retain the local Alacritty
-terminal. The Windows daemon has no Unix PTY capability.
+ends the shell. A current daemon advertising host workspace operations
+without `terminalV2` has no shared terminal backend. This includes Windows
+hosts. Clients leave the terminal unavailable and never launch a shell on
+the viewing device. Do not infer terminal support from the client OS.
 
 ## Apple builds and checks
 
@@ -77,7 +91,7 @@ the pinned versions or shared Swift files in an existing install, rerun
 The desktop build works independently of the mobile install.
 
 Release builds and CI require Ghostty. Debug builds can use
-`LAUNCHER_GHOSTTY=off` for the local fallback or `LAUNCHER_GHOSTTY=required`
+`LAUNCHER_GHOSTTY=off` for the alternate renderer or `LAUNCHER_GHOSTTY=required`
 to insist on Ghostty. The default debug build can fall back when a download
 is unavailable. Hash or compile failures fail the build.
 

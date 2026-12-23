@@ -1,3 +1,4 @@
+import { editPaths, inlineLegacyPaths, resolvePendingPath, shiftTags, withoutPendingPaths } from '@launcher/client'
 import type {
   ComposerDraft,
   ComposerDraftChange,
@@ -12,6 +13,8 @@ export type DraftInput = { text: string; attachments: MessageAttachment[] }
 export type DeferredDraftEdit =
   | { type: 'appendAttachments' }
   | { type: 'restore' }
+  | { type: 'resolvePath'; id: string }
+  | { type: 'insertPaths'; start: number; end: number }
 
 /** An upload or failed send can finish after more typing, navigation or
  * even a save. Resolve the original key against the latest local edit or,
@@ -25,12 +28,20 @@ export function mergeDeferredDraft(
 ): DraftInput {
   const saved = local[composerDraftId(target)] ?? composerDraftFor(cached, target)
   const latest = { text: saved.text ?? '', attachments: saved.attachments ?? [] }
+  if (edit.type === 'insertPaths') {
+    const current = inlineLegacyPaths(latest)
+    return editPaths(current, {
+      start: Math.min(edit.start, current.text.length),
+      end: Math.min(edit.end, current.text.length),
+    }, '', draft.attachments)
+  }
+  if (edit.type === 'resolvePath') return resolvePendingPath(latest, edit.id, draft.attachments[0])
   if (edit.type === 'appendAttachments') {
     return { text: latest.text, attachments: [...latest.attachments, ...draft.attachments] }
   }
   return {
     text: [draft.text, latest.text].filter(Boolean).join('\n\n'),
-    attachments: [...draft.attachments, ...latest.attachments],
+    attachments: [...draft.attachments, ...shiftTags(latest.attachments, draft.text.length + (draft.text && latest.text ? 2 : 0))],
   }
 }
 
@@ -95,10 +106,10 @@ export function composerDraftFor(
   const draft = target.type === 'newSession'
     ? drafts.new_sessions?.[target.projectId]
     : drafts.sessions?.[target.sessionId]
-  return {
+  return withoutPendingPaths({
     text: draft?.text ?? '',
     attachments: draft?.attachments ?? [],
-  }
+  })
 }
 
 export function setComposerDraft(

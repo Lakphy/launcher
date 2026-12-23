@@ -7,6 +7,8 @@ fn start_driver(mut request: DriverStartRequest, cwd: PathBuf) -> anyhow::Result
     let (runtime_id, handle) = driver::start_remote(
         request.daemon,
         request.session_id,
+        request.project_id,
+        request.expected_runtime_id,
         request.provider,
         request.options,
         event_tx,
@@ -16,6 +18,16 @@ fn start_driver(mut request: DriverStartRequest, cwd: PathBuf) -> anyhow::Result
         handle,
         events,
     })
+}
+
+impl PreparedDriver {
+    /// A managed start may have attached to another writer's provider.
+    /// Only legacy starts own the process and should close it on discard.
+    fn discard(self) {
+        if !self.handle.daemon_runtime() {
+            self.handle.close();
+        }
+    }
 }
 
 fn attach_driver(
@@ -45,6 +57,27 @@ fn attach_driver(
     let Some(runtime_id) = runtime_id else {
         return Ok(None);
     };
+    if client
+        .daemon_info()
+        .capabilities
+        .iter()
+        .any(|cap| cap == "daemonRuntime")
+        && let launcher_client::ResponsePayload::RuntimeOptions {
+            options,
+            restart_required: false,
+            ..
+        } = client.request(
+            session_id,
+            runtime_id,
+            launcher_client::Command::ReadRuntimeOptions,
+        )?
+    {
+        session.runtime_mode = launcher_client::decode_enum(&options.mode)?;
+        session.model = options.model;
+        session.reasoning_effort = options.reasoning_effort;
+        session.service_tier = options.service_tier;
+        session.context_window = options.context_window;
+    }
     let (event_tx, events) = driver::event_channel(event_wake);
     for challenge in restored_challenges(&mut session, runtime_id, pending_challenges) {
         let _ = event_tx.send(challenge);
@@ -172,12 +205,14 @@ fn load_remote_task_state(
         projects,
         mut sessions,
         projectless_root,
+        home_directory,
         ..
     } = response
     else {
         anyhow::bail!("launcher-daemon returned an invalid task-state response");
     };
-    launcher_client::projectless::set_workspace_root(projectless_root);
+    let mut projects = projects;
+    launcher_client::projectless::classify_legacy(&mut projects, projectless_root.as_deref());
     let resync = client.take_resync_sessions();
     let mut runtimes = HashMap::new();
     for session in &mut sessions {
@@ -230,6 +265,7 @@ fn load_remote_task_state(
         }
     }
     Ok(RemoteTaskStateSnapshot {
+        home_directory,
         resync,
         runtimes,
         source: Some(client.clone()),
@@ -253,6 +289,36 @@ pub(super) fn submitted_prompt_identity(session: &AgentSession) -> (Option<Uuid>
         .find(|message| message.turn_id == Some(turn_id) && message.role == MessageRole::User)
         .map(|message| message.id);
     (Some(turn_id), message_id)
+}
+
+/// Only the exact optimistic user row can be returned to the editor. A
+/// delayed error must never unwind a provider-started or replacement turn.
+fn rejected_submission(
+    session: &mut AgentSession,
+    turn_id: Uuid,
+    message_id: Uuid,
+) -> Option<ComposerSubmission> {
+    if session.active_turn_id() != Some(turn_id)
+        || session.turns.last()?.provider_turn_started
+        || session
+            .queued_messages
+            .iter()
+            .any(|entry| entry.id == message_id)
+    {
+        return None;
+    }
+    let row = session.messages.iter().find(|row| {
+        row.id == message_id && row.turn_id == Some(turn_id) && row.role == MessageRole::User
+    })?;
+    let submission = ComposerSubmission {
+        queued_message_id: None,
+        prompt: row.content.clone(),
+        display_content: row.display_content.clone(),
+        attachments: row.attachments.clone(),
+    };
+    session.unwind_unstarted_turn(turn_id);
+    session.status = SessionStatus::Idle;
+    Some(submission)
 }
 
 pub(super) fn session_has_active_provider_turn(session: &AgentSession) -> bool {
@@ -773,7 +839,6 @@ fn perform_response_fork(mut request: ResponseForkRequest) -> Result<PreparedRes
 impl Launcher {
     pub(super) fn restart_task_state_sync(&self) {
         let clients = self.daemon.subscribe_clients();
-        let external = self.daemon.is_remote();
         let results = self.task_state_sync_tx.clone();
         let settings_tx = self.daemon_settings_sync_tx.clone();
         let provider_config_tx = self.daemon_provider_config_tx.clone();
@@ -795,7 +860,7 @@ impl Launcher {
                     let quota_updates = client.subscribe_quota_updates();
                     let mut result =
                         load_remote_task_state(&client, true).map_err(|error| error.to_string());
-                    if external && !client.is_disconnected() {
+                    if !client.is_disconnected() {
                         if let Ok(launcher_client::ResponsePayload::Settings { settings }) = client
                             .request(
                                 Uuid::nil(),
@@ -803,7 +868,7 @@ impl Launcher {
                                 launcher_client::Command::GetSettings,
                             )
                         {
-                            let _ = settings_tx.send(settings);
+                            let _ = settings_tx.send((client.clone(), settings));
                         }
                         if let Ok(snapshot) = &mut result
                             && let Ok(launcher_client::ResponsePayload::ComposerDrafts { drafts }) =
@@ -865,7 +930,7 @@ impl Launcher {
                                         launcher_client::Command::GetSettings,
                                     )
                                 {
-                                    if settings_tx.send(settings).is_err() {
+                                    if settings_tx.send((client.clone(), settings)).is_err() {
                                         return;
                                     }
                                     signal_event_pump(&event_wake);
@@ -878,7 +943,7 @@ impl Launcher {
                                     };
                                     break replacement;
                                 };
-                                if provider_config_tx.send(provider).is_err() {
+                                if provider_config_tx.send((client.clone(), provider)).is_err() {
                                     return;
                                 }
                                 signal_event_pump(&event_wake);
@@ -890,7 +955,7 @@ impl Launcher {
                                     };
                                     break replacement;
                                 };
-                                if quota_tx.send(provider).is_err() {
+                                if quota_tx.send((client.clone(), provider)).is_err() {
                                     return;
                                 }
                                 signal_event_pump(&event_wake);
@@ -905,8 +970,10 @@ impl Launcher {
 
     fn drain_daemon_settings_sync_events(&mut self, cx: &mut Context<Self>) -> bool {
         let mut latest = None;
-        while let Ok(settings) = self.daemon_settings_sync_events.try_recv() {
-            latest = Some(settings);
+        while let Ok((source, settings)) = self.daemon_settings_sync_events.try_recv() {
+            if !source.is_disconnected() && source.same_connection(&self.daemon.client()) {
+                latest = Some(settings);
+            }
         }
         let Some(settings) = latest else {
             return false;
@@ -920,6 +987,12 @@ impl Launcher {
             || self.state.provider_binary_overrides != settings.provider_binary_overrides;
         self.daemon.sync_observed_settings(settings.clone());
         self.state.apply_daemon_settings(settings);
+        if cx.active_window().is_some()
+            && self.active_page.is_none()
+            && self.selected_session().is_some_and(|s| s.detail_loaded)
+        {
+            self.clear_selected_session_unread();
+        }
         if providers_changed {
             self.sync_quota_availability(cx);
             self.refresh_provider_detection(None);
@@ -934,8 +1007,10 @@ impl Launcher {
 
     fn drain_daemon_provider_config_events(&mut self, cx: &mut Context<Self>) -> bool {
         let mut updated = HashSet::new();
-        while let Ok(provider) = self.daemon_provider_config_events.try_recv() {
-            updated.insert(provider);
+        while let Ok((source, provider)) = self.daemon_provider_config_events.try_recv() {
+            if !source.is_disconnected() && source.same_connection(&self.daemon.client()) {
+                updated.insert(provider);
+            }
         }
         if updated.is_empty() {
             return false;
@@ -952,8 +1027,10 @@ impl Launcher {
 
     fn drain_daemon_quota_events(&mut self, cx: &mut Context<Self>) -> bool {
         let mut updated = HashSet::new();
-        while let Ok(provider) = self.daemon_quota_events.try_recv() {
-            updated.insert(provider);
+        while let Ok((source, provider)) = self.daemon_quota_events.try_recv() {
+            if !source.is_disconnected() && source.same_connection(&self.daemon.client()) {
+                updated.insert(provider);
+            }
         }
         if updated.is_empty() {
             return false;
@@ -1015,19 +1092,36 @@ impl Launcher {
         mut snapshot: RemoteTaskStateSnapshot,
         cx: &mut Context<Self>,
     ) {
-        if snapshot
-            .source
-            .as_ref()
-            .is_some_and(|client| !client.same_connection(&self.daemon.client()))
-        {
+        if snapshot.source.as_ref().is_some_and(|client| {
+            client.is_disconnected() || !client.same_connection(&self.daemon.client())
+        }) {
             return;
         }
+        if let Some(client) = &snapshot.source
+            && self.host_images.reconnect(client, cx)
+        {
+            self.reconnect_editor_drafts(client, cx);
+            self.command_palette_host_changed(cx);
+            self.provider_versions.clear();
+            self.refresh_provider_detection(None);
+            self.computer_peer = client.clone();
+            self.computer_permissions = ComputerPermissions::default();
+            self.computer_permission_request_pending = false;
+            self.request_computer_permissions(false, cx);
+            self.provider_page.invalidate_inspections();
+            self.invalidate_composer_sources(cx);
+            if let Some(AppPage::Provider(provider)) = self.active_page {
+                self.ensure_provider_inspection(provider, true, cx);
+            }
+        }
+        self.home_directory = snapshot.home_directory.take();
         let initial = self.daemon.is_remote() && self.state.sessions.is_empty();
         if initial
             && self.composer_draft_save_generation == 0
-            && let Some(drafts) = snapshot.drafts.take()
+            && let Some(mut drafts) = snapshot.drafts.take()
             && self.composer_draft_store.adopt_initial_drafts(&drafts)
         {
+            drafts.strip_pending_paths();
             self.composer_drafts = drafts;
         }
         let mut protected =
@@ -1512,7 +1606,10 @@ impl Launcher {
                     Ok(launcher_client::ResponsePayload::ProviderProbe { probe, .. }) => probe,
                     _ => probe,
                 };
-                if provider_probe_tx.send((generation, discovered)).is_ok() {
+                if provider_probe_tx
+                    .send((daemon, generation, discovered))
+                    .is_ok()
+                {
                     signal_event_pump(&event_wake);
                 }
             })
@@ -1828,7 +1925,8 @@ impl Launcher {
                 let cwd = self
                     .workspace_path_for_session(session)
                     .ok_or_else(|| anyhow::anyhow!(tr!("errors.prepare_task_project_not_found")))?;
-                let request = self.driver_start_request_for_session(session, cwd.to_owned())?;
+                let mut request = self.driver_start_request_for_session(session, cwd.to_owned())?;
+                request.expected_runtime_id = self.runtimes.get(&session.id).map(|r| r.runtime_id);
                 // A stopped turn may have intentionally parked follow-ups.
                 // Only resume the queue if it was empty before the restart.
                 Ok((request, session.queued_messages.is_empty()))
@@ -1893,7 +1991,7 @@ impl Launcher {
                             this.install_prepared_driver(id, driver);
                         }
                         Ok(driver) => {
-                            driver.handle.close();
+                            driver.discard();
                             if pending {
                                 failure.get_or_insert_with(|| tr!("models.restart_changed"));
                             }
@@ -1943,6 +2041,7 @@ impl Launcher {
                 continue;
             }
             let provider_version_tx = self.provider_version_tx.clone();
+            let generation = self.provider_detection_generation;
             let event_wake = self.event_wake_tx.clone();
             let daemon = self.daemon.client();
             let binary_override = self.state.provider_binary_overrides.get(&provider).cloned();
@@ -1964,7 +2063,10 @@ impl Launcher {
                         }
                         _ => None,
                     };
-                    if provider_version_tx.send((provider, version)).is_ok() {
+                    if provider_version_tx
+                        .send((daemon, generation, provider, version))
+                        .is_ok()
+                    {
                         signal_event_pump(&event_wake);
                     }
                 })
@@ -1977,7 +2079,15 @@ impl Launcher {
 
     pub(super) fn drain_provider_version_events(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((provider, version)) = self.provider_version_events.try_recv() {
+        while let Ok((source, generation, provider, version)) =
+            self.provider_version_events.try_recv()
+        {
+            if generation != self.provider_detection_generation
+                || source.is_disconnected()
+                || !source.same_connection(&self.daemon.client())
+            {
+                continue;
+            }
             self.provider_version_probes_pending.remove(&provider);
             self.provider_versions.insert(provider, version);
             changed = true;
@@ -1990,9 +2100,9 @@ impl Launcher {
     /// model discovery and version probes for whatever the detection finds
     /// installed.
     pub(super) fn refresh_provider_detection(&mut self, scope: Option<ProviderKind>) {
-        if self.provider_detection_remaining > 0 {
-            return;
-        }
+        // An edit can supersede a startup probe. Restart the whole pass if it
+        // was still running so no provider is left waiting for the old pass.
+        let scope = scope.filter(|_| self.provider_detection_remaining == 0);
         let mut providers = match scope {
             Some(provider) => vec![provider],
             None => ProviderKind::ALL.to_vec(),
@@ -2005,6 +2115,9 @@ impl Launcher {
         if providers.is_empty() {
             return;
         }
+        self.provider_detection_generation = self.provider_detection_generation.wrapping_add(1);
+        let generation = self.provider_detection_generation;
+        self.provider_version_probes_pending.clear();
         self.provider_detection_remaining = providers.len();
         let overrides = self.state.provider_binary_overrides.clone();
         let provider_detection_tx = self.provider_detection_tx.clone();
@@ -2037,7 +2150,10 @@ impl Launcher {
                             agent_presets: crate::model_catalog::fallback_agent_presets(provider),
                         },
                     };
-                    if provider_detection_tx.send(probe).is_ok() {
+                    if provider_detection_tx
+                        .send((daemon.clone(), generation, probe))
+                        .is_ok()
+                    {
                         signal_event_pump(&event_wake);
                     }
                 }
@@ -2051,6 +2167,7 @@ impl Launcher {
         // clearing the per-launch guard lets each one's catalog discovery run
         // again as its detection lands below.
         for provider in providers {
+            self.provider_model_discoveries_pending.remove(&provider);
             self.provider_model_discoveries.remove(&provider);
         }
     }
@@ -2058,7 +2175,17 @@ impl Launcher {
     pub(super) fn drain_provider_detection_events(&mut self) -> bool {
         let mut changed = false;
         let mut installed_providers = Vec::new();
-        while let Ok(probe) = self.provider_detection_events.try_recv() {
+        while let Ok((source, generation, probe)) = self.provider_detection_events.try_recv() {
+            if generation != self.provider_detection_generation
+                || !source.same_connection(&self.daemon.client())
+            {
+                continue;
+            }
+            if source.is_disconnected() {
+                self.provider_detection_remaining =
+                    self.provider_detection_remaining.saturating_sub(1);
+                continue;
+            }
             let provider = probe.provider;
             let installed = probe.installed;
             self.provider_detection_remaining = self.provider_detection_remaining.saturating_sub(1);
@@ -2178,6 +2305,10 @@ impl Launcher {
     }
 
     pub(super) fn save(&mut self) {
+        if self.state.update_workspace_flags() {
+            self.save_with_daemon_settings();
+            return;
+        }
         self.save_state(None);
     }
 
@@ -2188,6 +2319,9 @@ impl Launcher {
             .daemon
             .update_settings(self.state.daemon_settings())
             .err();
+        if error.is_some() {
+            self.state.apply_daemon_settings(self.daemon.settings());
+        }
         self.save_state(error);
     }
 
@@ -2652,17 +2786,27 @@ impl Launcher {
         session: &AgentSession,
         cwd: PathBuf,
     ) -> anyhow::Result<DriverStartRequest> {
-        let binary = self
-            .probes
+        let binary = if self
+            .daemon
+            .client()
+            .daemon_info()
+            .capabilities
             .iter()
-            .find(|probe| probe.provider == session.provider)
-            .and_then(|probe| probe.path.clone())
-            .ok_or_else(|| {
-                anyhow::anyhow!(tr!(
-                    "errors.provider_not_found",
-                    provider = session.provider.display_name()
-                ))
-            })?;
+            .any(|cap| cap == "daemonRuntime")
+        {
+            PathBuf::new()
+        } else {
+            self.probes
+                .iter()
+                .find(|probe| probe.provider == session.provider)
+                .and_then(|probe| probe.path.clone())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(tr!(
+                        "errors.provider_not_found",
+                        provider = session.provider.display_name()
+                    ))
+                })?
+        };
         let agent_preset = self.agent_preset_for_session(session);
         let SessionOptions {
             mode,
@@ -2673,6 +2817,8 @@ impl Launcher {
         } = self.session_options(&session);
         Ok(DriverStartRequest {
             session_id: session.id,
+            project_id: session.project_id,
+            expected_runtime_id: None,
             provider: session.provider,
             options: DriverStartOptions {
                 binary,
@@ -2794,14 +2940,19 @@ impl Launcher {
             return false;
         };
         let cwd = started.cwd.clone();
-        let request = self.driver_start_request_for_session(session, cwd.clone());
+        let mut request = self.driver_start_request_for_session(session, cwd.clone());
         if request.as_ref().is_ok_and(|next| {
             launch_still_matches((*provider, started), (next.provider, &next.options))
         }) {
             return false;
         }
         if let Some(Ok(old)) = prepared.driver.take() {
-            old.handle.close();
+            if old.handle.daemon_runtime()
+                && let Ok(next) = &mut request
+            {
+                next.expected_runtime_id = Some(old.runtime_id);
+            }
+            old.discard();
         }
         let workspace = prepared.workspace.clone();
         let submission = submission.cloned();
@@ -2870,7 +3021,7 @@ impl Launcher {
             // The task was removed while its provider was starting.
             self.pending_goal_operations.remove(&session_id);
             if let Some(Ok(prepared)) = driver {
-                prepared.handle.close();
+                prepared.discard();
             }
             return;
         }
@@ -2889,7 +3040,7 @@ impl Launcher {
                 if self.runtimes.contains_key(&session_id) {
                     // Another path installed a runtime meanwhile; that thread
                     // is the session's, so the goal routes there instead.
-                    prepared.handle.close();
+                    prepared.discard();
                     self.drain_pending_goal_operations(session_id);
                 } else {
                     // Install drains the pending operations itself.
@@ -2937,9 +3088,7 @@ impl Launcher {
                 stream_remeasure_pending: false,
                 pending_permission: None,
                 pending_user_input: None,
-                pending_computer_approval: None,
                 computer_use_previews: Vec::new(),
-                computer_session_grants: HashSet::new(),
                 last_driver_error: None,
                 last_active_at: Instant::now(),
                 last_background_refresh_at: Instant::now()
@@ -3128,7 +3277,9 @@ impl Launcher {
         mut submission: ComposerSubmission,
         cx: &mut Context<Self>,
     ) {
-        submission.prompt = submission.prompt.trim().to_owned();
+        if !submission.attachments.iter().any(|item| item.tag.is_some()) {
+            submission.prompt = submission.prompt.trim().to_owned();
+        }
         if submission.prompt.is_empty() {
             return;
         }
@@ -3183,7 +3334,7 @@ impl Launcher {
             return;
         }
         // Check before removing the message so both drafts remain available.
-        if !self.composer.read(cx).content(cx).is_empty() || !self.composer_attachments.is_empty() {
+        if !self.composer.read(cx).content(cx).is_empty() {
             self.show_warning_toast(tr!("composer.finish_draft_before_edit"));
             cx.notify();
             return;
@@ -3528,7 +3679,7 @@ impl Launcher {
                 ..
             }) = prepared
             {
-                unused.handle.close();
+                unused.discard();
             }
             return;
         }
@@ -3593,7 +3744,7 @@ impl Launcher {
         if !can_start {
             Diagnostic::scoped("desktop.preparation_discarded", session_id, Uuid::nil()).warn();
             if let Some(Ok(unused)) = prepared.driver {
-                unused.handle.close();
+                unused.discard();
             }
             self.submission_preparations.remove(&session_id);
             cx.notify();
@@ -3634,7 +3785,6 @@ impl Launcher {
             runtime.stream_phase = None;
             runtime.pending_permission = None;
             runtime.pending_user_input = None;
-            runtime.pending_computer_approval = None;
             runtime.last_active_at = Instant::now();
         }
         let driver_prompt = submission.prompt;
@@ -3661,8 +3811,41 @@ impl Launcher {
                     .map(|runtime| runtime.runtime_id);
                 event.turn = turn_id;
                 event.provider = Some(session.provider.id());
+                let runtime = event.runtime;
                 event.emit();
-                driver.prompt(driver_prompt, turn_id, message_id, context);
+                let direct = submission.queued_message_id.is_none();
+                let reply = driver.prompt(driver_prompt, turn_id, message_id, context);
+                cx.spawn(async move |launcher, cx| {
+                    let (error, refused) = match reply {
+                        Err(error) => (error, true),
+                        Ok(reply) => match reply.await {
+                            Ok(()) => return,
+                            Err(error) => {
+                                let refused = launcher_client::DaemonClient::rejected_reply(&error);
+                                (error, refused)
+                            }
+                        },
+                    };
+                    let _ = launcher.update(cx, |this, cx| {
+                        if direct
+                            && refused
+                            && this.runtimes.get(&session_id).map(|r| r.runtime_id) == runtime
+                            && let (Some(turn), Some(message)) = (turn_id, message_id)
+                            && let Some(session) = this.state.session_mut(session_id)
+                            && let Some(draft) = rejected_submission(session, turn, message)
+                        {
+                            if this.state.selected_session == Some(session_id) {
+                                this.transcript_anchor.set(None);
+                                this.transcript_anchor_following.set(false);
+                                this.sync_transcript_rows();
+                            }
+                            this.restore_paused_submission(session_id, draft, cx);
+                        }
+                        this.show_warning_toast(format!("prompt: {error}"));
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             Err(error) => {
                 self.record_preparation_failure(session_id, "driver", &error);
@@ -3778,7 +3961,10 @@ impl Launcher {
 
     pub(super) fn drain_provider_probe_events(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((generation, probe)) = self.provider_probe_events.try_recv() {
+        while let Ok((source, generation, probe)) = self.provider_probe_events.try_recv() {
+            if source.is_disconnected() || !source.same_connection(&self.daemon.client()) {
+                continue;
+            }
             if self.provider_model_discoveries_pending.get(&probe.provider) != Some(&generation) {
                 continue;
             }
@@ -3806,8 +3992,14 @@ impl Launcher {
 
     pub(super) fn drain_computer_permission_events(&mut self) -> bool {
         let mut changed = false;
-        while let Ok(result) = self.computer_permission_events.try_recv() {
+        while let Ok((source, result)) = self.computer_permission_events.try_recv() {
+            if !source.same_connection(&self.computer_peer) {
+                continue;
+            }
             self.computer_permission_request_pending = false;
+            if !source.computer_authorized() {
+                continue;
+            }
             match result {
                 Ok(permissions) => self.computer_permissions = permissions,
                 Err(error) => self.show_toast(error),
@@ -3865,6 +4057,7 @@ impl Launcher {
                         | DriverEvent::SteerAccepted { .. }
                         | DriverEvent::SteerRejected { .. }
                         | DriverEvent::TurnFinished { .. }
+                        | DriverEvent::TurnInterrupted
                         | DriverEvent::Error(_)
                         | DriverEvent::ProcessExited
                 );
@@ -4130,6 +4323,21 @@ mod queue_tests {
     use super::*;
 
     #[test]
+    fn a_refused_prompt_restores_only_the_matching_unstarted_turn() {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+        let turn = session.begin_turn("look here");
+        let message = session.messages.last().unwrap().id;
+        assert!(rejected_submission(&mut session, turn, Uuid::new_v4()).is_none());
+        let mut running = session.clone();
+        running.mark_active_turn_provider_started();
+        assert!(rejected_submission(&mut running, turn, message).is_none());
+        let draft = rejected_submission(&mut session, turn, message).unwrap();
+        assert_eq!(draft.prompt, "look here");
+        assert!(session.active_turn_id().is_none());
+        assert!(rejected_submission(&mut session, turn, message).is_none());
+    }
+
+    #[test]
     fn unsent_steers_recover_presentation_and_lost_acks_do_not_requeue() {
         let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Cursor);
         session.begin_turn("running");
@@ -4143,6 +4351,7 @@ mod queue_tests {
                 path: "/tmp/attachment".into(),
                 is_dir: false,
                 is_image: false,
+                tag: None,
                 blob_reference: Some("blob".into()),
             }],
         );
@@ -4470,6 +4679,7 @@ mod save_catalog_tests {
         let remote_id = remote.id;
         let protected = HashSet::from([existing, created, deleted.id]);
         let mut snapshot = RemoteTaskStateSnapshot {
+            home_directory: None,
             resync: HashSet::new(),
             runtimes: HashMap::new(),
             source: None,

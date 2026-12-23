@@ -129,6 +129,23 @@ impl Operation {
         })
     }
 
+    /// The checkout belongs to a task, not an individual socket or an RPC
+    /// attempt. Bind the project in the digest so a stale move cannot reuse it.
+    pub(crate) fn task_workspace(session_id: Uuid, project_id: Uuid) -> Self {
+        let mut digest = Sha256::new();
+        digest.update(b"launcher:task-workspace:");
+        digest.update(session_id.as_bytes());
+        let id = digest.clone().finalize();
+        digest.update(project_id.as_bytes());
+        Self {
+            id: Uuid::from_slice(&id[..16]).expect("16 bytes"),
+            session_id,
+            turn_id: None,
+            digest: format!("{:x}", digest.finalize()),
+            kind: "taskWorkspace",
+        }
+    }
+
     /// A queue entry keeps its own identity even when two prompts have
     /// identical content. Domain-separate this internal key from a provider
     /// submission, which may use the message UUID as its operation ID.
@@ -362,6 +379,41 @@ impl StateStore {
 
     pub(crate) fn session_head(&self, id: Uuid) -> io::Result<Head> {
         self.with_db(|db| head(db, id))
+    }
+
+    /// Keep the client-supplied runtime identity single-use across process
+    /// restarts. A retained marker has no transcript and never needs review.
+    pub(crate) fn reserve_runtime(&self, session_id: Uuid, runtime_id: Uuid) -> io::Result<()> {
+        let mut digest = Sha256::new();
+        digest.update(b"launcher:runtime-generation:");
+        digest.update(session_id.as_bytes());
+        digest.update(runtime_id.as_bytes());
+        let digest = digest.finalize();
+        let marker = Operation {
+            id: Uuid::from_slice(&digest[..16]).expect("16 bytes"),
+            session_id,
+            turn_id: None,
+            digest: format!("{digest:x}"),
+            kind: "runtimeGeneration",
+        };
+        self.with_db(|db| {
+            let revision = head(db, session_id)?.revision;
+            let used: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM operations WHERE
+                 instance_id=(SELECT instance_id FROM session_authority_metadata WHERE singleton=1)
+                 AND operation_id=?1)",
+                    [marker.id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(to_io_error)?;
+            if used {
+                return Err(io::Error::other(
+                    "this runtime generation has already been used",
+                ));
+            }
+            marker.insert(db, revision, "retired", None, Some(revision))
+        })
     }
 
     /// Older snapshots cannot restore an explicitly removed or dispatched

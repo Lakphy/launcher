@@ -1,3 +1,4 @@
+import { DaemonFilePicker } from './daemon-file-picker'
 import * as stylex from '@stylexjs/stylex'
 import type {
   DaemonSettings,
@@ -511,6 +512,7 @@ export function ProviderSettingsPage({
   const setTab = (next: ProviderTab) =>
     setSectionByProvider((prev) => ({ ...prev, [provider]: next }))
 
+  const [choosingBinary, setChoosingBinary] = useState(false)
   const savedBinary = settings?.provider_binary_overrides?.[provider] ?? ''
   const binaryKey = `${provider}\0${savedBinary}`
   const [binaryState, setBinaryState] = useState<{ key: string; value: string } | null>(null)
@@ -631,9 +633,15 @@ export function ProviderSettingsPage({
   }, [probe?.models, searchFilter])
 
   async function saveSettingsPatch(next: DaemonSettings) {
-    if (!client || !config) return
-    await updateDaemonSettings(client, next)
-    queryClient.setQueryData(daemonKeys.settings(config.address), next)
+    if (!client || !config || !settings) return
+    const key = daemonKeys.settings(config.address)
+    try {
+      const saved = await updateDaemonSettings(client, settings, next)
+      queryClient.setQueryData(key, saved)
+    } catch (error) {
+      void queryClient.invalidateQueries({ queryKey: key })
+      throw error
+    }
   }
 
   async function toggleEnabled(nextEnabled: boolean) {
@@ -924,6 +932,8 @@ export function ProviderSettingsPage({
 
   return (
     <div {...stylex.props(styles.twoCardRoot)}>
+      <DaemonFilePicker key={provider} open={choosingBinary} onOpenChange={setChoosingBinary}
+        mode="file" onSelect={setBinaryDraft} />
       <div {...stylex.props(styles.leftCard)}>
         <div {...stylex.props(styles.providerHead)}>
           <span {...stylex.props(styles.providerIconBox, (!installed || !enabled) && styles.dimmed)}>
@@ -1111,6 +1121,10 @@ export function ProviderSettingsPage({
                         placeholder={`/usr/local/bin/${providerCommand(provider)}`}
                         xstyle={styles.flex1}
                       />
+                      <Button variant="ghost" size="sm" disabled={busyAction}
+                        onClick={() => setChoosingBinary(true)}>
+                        {t('file_picker.show_files')}
+                      </Button>
                       <Button
                         variant="secondary"
                         size="sm"

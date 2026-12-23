@@ -364,11 +364,6 @@ pub(super) struct MessageRender<'a> {
     pub(super) user_message_viewport: Option<&'a UserMessageScrollViewport>,
     pub(super) attachment_menus: Vec<ContextMenuHandle>,
     pub(super) attachment_images: Vec<Option<Arc<gpui::Image>>>,
-    /// Captured from the selected daemon before the virtualized row is built.
-    /// A row is laid out while the root `Launcher` entity is already updating, so
-    /// it must not read that entity again just to decide whether Finder reveal
-    /// is available.
-    pub(super) attachments_can_reveal: bool,
     /// The parsed human or assistant body. System messages remain verbatim.
     pub(super) markdown: Option<&'a MarkdownView>,
     pub(super) ctx: &'a MarkdownCtx<'a>,
@@ -382,7 +377,6 @@ fn render_sent_message_attachments(
     attachments: &[MessageAttachment],
     attachment_menus: &[ContextMenuHandle],
     attachment_images: &[Option<Arc<gpui::Image>>],
-    can_reveal: bool,
     launcher: &gpui::WeakEntity<Launcher>,
     theme: &Theme,
 ) -> Option<AnyElement> {
@@ -519,12 +513,14 @@ fn render_sent_message_attachments(
                 }
             });
         }
-        let reveal_path = attachment.path.clone();
+        let host_path = attachment.path.clone();
+        let is_dir = attachment.is_dir;
+        let owner = launcher.clone();
         row = row.child(context_menu(
             tile,
             SharedString::from(format!("message-{message_id}-attachment-{index}-menu")),
             menu,
-            move |_| image_preview::attachment_menu_items(reveal_path.clone(), can_reveal),
+            move |_| image_preview::attachment_menu_items(host_path.clone(), is_dir, owner.clone()),
         ));
     }
     Some(row.into_any_element())
@@ -561,7 +557,6 @@ pub(super) fn render_message(params: MessageRender) -> AnyElement {
         user_message_viewport,
         attachment_menus,
         attachment_images,
-        attachments_can_reveal,
         markdown,
         ctx,
         menu,
@@ -594,7 +589,6 @@ pub(super) fn render_message(params: MessageRender) -> AnyElement {
                 &message.attachments,
                 &attachment_menus,
                 &attachment_images,
-                attachments_can_reveal,
                 &launcher,
                 theme,
             ) {

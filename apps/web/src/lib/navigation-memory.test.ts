@@ -5,7 +5,7 @@ import {
   taskRemovalDestination,
   writeRememberedNavigation,
 } from './navigation-memory'
-import { createProject, createSession } from './daemon-api'
+import { createSession } from './daemon-api'
 
 describe('remembered navigation', () => {
   test('restores a new task and its project per daemon', () => {
@@ -51,7 +51,7 @@ describe('browser route transitions', () => {
 
 describe('selected task removal', () => {
   test('opens the newest remaining task in the same project', () => {
-    const project = { ...createProject('/repos/launcher'), id: 'launcher' }
+    const project = { path: '/repos/launcher', name: 'launcher', id: 'launcher', created_at: 1 }
     const removed = { ...createSession(project.id, 'codex', false), id: 'removed' }
     const older = {
       ...createSession(project.id, 'codex', false),
@@ -73,7 +73,7 @@ describe('selected task removal', () => {
   })
 
   test('opens a fresh task in the same ordinary project when history is empty', () => {
-    const project = { ...createProject('/repos/launcher'), id: 'launcher' }
+    const project = { path: '/repos/launcher', name: 'launcher', id: 'launcher', created_at: 1 }
     const removed = createSession(project.id, 'codex', false)
     expect(taskRemovalDestination([project], [project], [], removed)).toEqual({
       kind: 'newTask',
@@ -83,7 +83,7 @@ describe('selected task removal', () => {
 
   test('creates a fresh projectless workspace after deleting its last task', () => {
     const project = {
-      ...createProject('/home/user/.launcher/projects/old-task'),
+      path: '/home/user/.launcher/projects/old-task', created_at: 1,
       id: 'projectless',
       name: 'No project',
     }

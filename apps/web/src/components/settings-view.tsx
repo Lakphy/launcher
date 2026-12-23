@@ -7,6 +7,7 @@ import { bundledWebUI, useDaemon } from '@/lib/daemon-context'
 import { APP_LANGUAGES, languageLabel, useI18n } from '@/lib/i18n'
 import { providerKindFromSettingsPage, type SettingsPageId } from '@/lib/router'
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
+import { useHostDialogs } from './host-dialogs'
 import { LauncherIcon } from './launcher-icon'
 import {
   ActionMenu,
@@ -138,7 +139,7 @@ export function SettingsView({
   if (providerKind) {
     return (
       <ProviderSettingsPage
-        key={providerKind}
+        key={JSON.stringify([config?.address, client?.generation, providerKind, activeProjectRoot])}
         provider={providerKind}
         settings={settings}
         projects={projects}
@@ -371,19 +372,25 @@ export function SettingsView({
 
 export function ServicePanel({ service }: { service: ServiceController }) {
   const { t } = useI18n()
+  const { askConfirm, dialogs } = useHostDialogs(service)
   const { status, update, error, busy, paused, lastSeenAt } = useSyncExternalStore(service.subscribe, service.snapshot)
   useEffect(() => { void service.refresh() }, [service])
-  function confirmUpdate(mode: 'now' | 'whenIdle') {
+  async function confirmUpdate(mode: 'now' | 'whenIdle') {
     if (!update || !status?.instanceId) return
     const title = mode === 'now' ? t('daemon.service_apply') : t('daemon.service_schedule')
-    if (window.confirm([
+    const confirmed = await askConfirm([
       title, service.address, status.instanceId,
       `Daemon / Manager / CLI · ${status.runningVersion ?? '—'} → ${update.latestEligible}`,
-      update.targetDigest,
-    ].join('\n'))) void service.apply(mode, update)
+      update.targetDigest, t('daemon.service_confirm'),
+    ].join('\n'))
+    if (!confirmed) return
+    const current = service.snapshot()
+    if (current.busy || current.update !== update || current.status?.instanceId !== status.instanceId) return
+    void service.apply(mode, update)
   }
   return (
     <div {...stylex.props(styles.card)}>
+      {dialogs}
       <div {...stylex.props(styles.row, styles.rowFirst)}>
         <div {...stylex.props(styles.rowLeft)} aria-live="polite">
           <span {...stylex.props(styles.rowTitle)}>{t('daemon.external_title')}</span>
@@ -418,10 +425,10 @@ export function ServicePanel({ service }: { service: ServiceController }) {
             <Button variant="secondary" size="sm" disabled={busy} onClick={service.check}>{t('daemon.service_check')}</Button>
           )}
           {update?.latestEligible && update.planId && update.canApplyNow && (
-            <Button variant="secondary" size="sm" disabled={busy} onClick={() => confirmUpdate('now')}>{t('daemon.service_apply')}</Button>
+            <Button variant="secondary" size="sm" disabled={busy} onClick={() => void confirmUpdate('now')}>{t('daemon.service_apply')}</Button>
           )}
           {update?.latestEligible && update.planId && update.canSchedule && (
-            <Button variant="secondary" size="sm" disabled={busy} onClick={() => confirmUpdate('whenIdle')}>{t('daemon.service_schedule')}</Button>
+            <Button variant="secondary" size="sm" disabled={busy} onClick={() => void confirmUpdate('whenIdle')}>{t('daemon.service_schedule')}</Button>
           )}
           {activeUpdate(update) && update?.canCancel !== false && (
             <Button variant="secondary" size="sm" disabled={busy} onClick={() => void service.cancel(update?.operationId)}>{t('daemon.service_cancel')}</Button>

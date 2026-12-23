@@ -114,6 +114,7 @@
   "patchedDependencies": {
     "@wterm/ghostty@0.6.1": "patches/@wterm%2Fghostty@0.6.1.patch",
     "@mattermost/react-native-paste-input@2.0.1": "patches/@mattermost%2Freact-native-paste-input@2.0.1.patch",
+    "expo-file-system@58.0.18": "patches/expo-file-system@58.0.18.patch",
     "expo-libghostty@0.8.1": "patches/expo-libghostty@0.8.1.patch",
   },
   "overrides": {

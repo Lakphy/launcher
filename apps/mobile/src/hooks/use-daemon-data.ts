@@ -1,5 +1,5 @@
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { ProviderKind } from '@launcher/client';
+import { hostReadScope, type ProviderKind } from '@launcher/client';
 import {
   PROVIDER_PROBE_CACHE_STALE_TIME,
   readProviderProbeCache,
@@ -20,7 +20,7 @@ import { persistentStorageSync } from '@/lib/composer-preferences-store';
 import { useDaemon } from '@/lib/daemon-context';
 import { providerLabel } from '@/lib/session-presentation';
 
-const PROVIDERS: ProviderKind[] = [
+export const PROVIDERS: ProviderKind[] = [
   'codex',
   'claude',
   'antigravity',
@@ -49,7 +49,7 @@ export function useTaskState() {
 export function useWorkspaceBranches(cwd: string | null) {
   const { activeProfile, client, phase } = useDaemon();
   return useQuery({
-    queryKey: daemonKeys.branches(activeProfile?.id ?? 'disconnected', cwd ?? 'missing'),
+    queryKey: [...daemonKeys.branches(activeProfile?.id ?? 'disconnected', cwd ?? 'missing'), ...hostReadScope(client)],
     queryFn: () => inspectBranches(requireClient(client), cwd!),
     enabled: phase === 'connected' && Boolean(activeProfile && client && cwd),
     staleTime: 30_000,

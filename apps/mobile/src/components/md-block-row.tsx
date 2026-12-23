@@ -1,12 +1,12 @@
-import { memo, useEffect, useMemo, useReducer, useRef, type ReactNode } from 'react';
+import { memo, useContext, useEffect, useMemo, useReducer, useRef, type ReactNode } from 'react';
 import { Animated, StyleSheet } from 'react-native';
 
+import { HostLinkContext } from './host-link';
 import { MonoFont } from '@/constants/theme';
 import { useReducedMotion } from '@/hooks/use-reduced-motion';
 import { useTheme } from '@/hooks/use-theme';
 import type { MarkdownBlock } from '@/md/parse';
 import {
-  openLinkExternally,
   renderBlock,
   type MarkdownStyles,
   type RenderContext,
@@ -140,14 +140,14 @@ export class VeilRegistry {
   }
 }
 
-function staticContext(styles: MarkdownStyles): RenderContext {
+function staticContext(styles: MarkdownStyles, onOpenLink: RenderContext['onOpenLink']): RenderContext {
   return {
     styles,
     veil: null,
     now: 0,
     ordinal: { value: 0 },
     hadSpans: false,
-    onOpenLink: openLinkExternally,
+    onOpenLink,
   };
 }
 
@@ -191,7 +191,7 @@ export const MdBlockSettled = memo(
     source: string;
     styles: MarkdownStyles;
   }) {
-    return <>{renderBlock(node, staticContext(styles), 'b')}</>;
+    return <>{renderBlock(node, staticContext(styles, useContext(HostLinkContext).open), 'b')}</>;
   },
   (previous, next) => previous.source === next.source && previous.styles === next.styles,
 );
@@ -235,7 +235,7 @@ export function MdBlockLive({
     now: Date.now(),
     ordinal: { value: 0 },
     hadSpans: false,
-    onOpenLink: openLinkExternally,
+    onOpenLink: useContext(HostLinkContext).open,
   };
   veil?.beginFrame();
   const children = blocks.map((block, index) => renderBlock(block.node, ctx, index));

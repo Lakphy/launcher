@@ -3,6 +3,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::md::highlight::{self, Lang, TokenClass};
+use crate::persistence::ComposerDraft;
 use crate::ui::menu::{ContextMenuHandle, MenuItem, context_menu};
 use crate::ui::scrollbar::{self, ScrollbarState};
 use gpui::{
@@ -314,6 +315,7 @@ const UNDO_HISTORY_CAP: usize = 1000;
 /// place while a run of typing or deleting coalesces into it, so the stack
 /// stays proportional to gestures, not keystrokes.
 struct EditRecord {
+    paths: Option<path_tags::Spans>,
     start: usize,
     old: String,
     new: String,
@@ -387,6 +389,7 @@ impl EditHistory {
             }
         }
         self.push(EditRecord {
+            paths: None,
             start,
             old,
             new,
@@ -426,6 +429,7 @@ impl EditHistory {
             last.sealed = true;
         }
         self.push(EditRecord {
+            paths: None,
             start: range.start,
             old: content[range.clone()].to_owned(),
             new: new_text.to_owned(),
@@ -640,10 +644,12 @@ const AUTO_HEIGHT_MAX: Pixels = px(300.);
 /// editing and IME composition, grouped undo history, mouse selection, and
 /// paint-only syntax colouring, specialised through config rather than forks.
 pub struct TextInput {
+    path_spans: path_tags::Spans,
     focus_handle: FocusHandle,
     mode: FieldMode,
     read_only: bool,
     password: bool,
+    tab_stop: bool,
     /// Enter submits this multi-line field instead of inserting a newline;
     /// Shift+Enter still breaks the line. (One-line fields always submit.)
     submit_on_enter: bool,
@@ -707,7 +713,7 @@ pub struct TextInput {
     vertical_navigation: Option<VerticalNavigation>,
     /// Sent prompts the composer can recall, oldest first. Empty on every
     /// other field. Not a second log: the session already stores these.
-    sent_prompts: Vec<String>,
+    sent_prompts: Rc<[ComposerDraft]>,
     /// An in-progress Up/Down walk over `sent_prompts`, plus the draft that
     /// was on screen when the walk started. `None` once the caret moves or
     /// the walk reaches either end.
@@ -739,9 +745,9 @@ struct LayoutMetrics {
 #[derive(Clone)]
 struct PromptRecall {
     /// Snapshot of the sent prompts when the walk began, oldest first.
-    prompts: Vec<String>,
-    /// Composer text before the first recall, restored by Down.
-    draft: String,
+    prompts: Rc<[ComposerDraft]>,
+    /// Composer draft before the first recall, restored by Down.
+    draft: ComposerDraft,
     /// Index into `prompts`. The draft is the position just past the end.
     index: usize,
     /// Caret this step left behind. A different caret ends the walk.
@@ -786,6 +792,7 @@ impl TextInput {
             mode: FieldMode::SingleLine,
             read_only: false,
             password: false,
+            tab_stop: false,
             submit_on_enter: false,
             auto_height: false,
             accepts_media_paste: false,
@@ -793,6 +800,7 @@ impl TextInput {
             select_all_on_focus_click: false,
             focus_click_select_all: false,
             language: None,
+            path_spans: Vec::new(),
             highlight: Vec::new(),
             search_matches: Vec::new(),
             active_search_match: None,
@@ -809,7 +817,7 @@ impl TextInput {
             last_layout: None,
             last_layout_metrics: None,
             vertical_navigation: None,
-            sent_prompts: Vec::new(),
+            sent_prompts: Rc::default(),
             prompt_recall: None,
             is_selecting: false,
             selected_word_range: None,
@@ -937,6 +945,12 @@ impl TextInput {
         self
     }
 
+    /// Include this field in the containing dialog's keyboard traversal.
+    pub fn tab_stop(mut self) -> Self {
+        self.tab_stop = true;
+        self
+    }
+
     pub fn password(mut self) -> Self {
         self.password = true;
         self
@@ -1004,6 +1018,7 @@ impl TextInput {
     /// Re-tokenize after a content change. Cheap for a composer (no language),
     /// one linear pass for a code editor.
     fn refresh_highlight(&mut self) {
+        self.color_paths();
         let Some(language) = self.language else {
             return;
         };
@@ -1049,6 +1064,7 @@ impl TextInput {
         }
         // A discrete undo step: picking a completion or replacing a match
         // must not coalesce with the typing around it.
+        let range = self.path_range(range);
         self.history.seal();
         self.record_edit_history(&range, text, false);
         self.content =
@@ -1144,6 +1160,7 @@ impl TextInput {
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.path_spans.clear();
         self.abandon_prompt_recall();
         let changed = !self.content.is_empty();
         self.content = "".into();
@@ -1165,6 +1182,7 @@ impl TextInput {
     }
 
     pub fn set_content(&mut self, content: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.path_spans.clear();
         self.abandon_prompt_recall();
         let content = content.into();
         let changed = self.content != content;
@@ -1270,18 +1288,6 @@ impl TextInput {
         cx.notify();
     }
 
-    /// Sent prompts for Up-to-recall. Empty except on the composer, which
-    /// fills this from the session's user messages.
-    pub fn set_sent_prompts(&mut self, prompts: Vec<String>) {
-        if self.sent_prompts != prompts {
-            self.sent_prompts = prompts;
-        }
-    }
-
-    pub fn sent_prompts(&self) -> &[String] {
-        &self.sent_prompts
-    }
-
     fn abandon_prompt_recall(&mut self) {
         self.prompt_recall = None;
     }
@@ -1307,12 +1313,12 @@ impl TextInput {
                     if let Some(walk) = self.prompt_recall.as_mut() {
                         walk.index = index;
                     }
-                    self.show_recalled(&text, cx);
+                    self.show_recalled(text, cx);
                     return true;
                 }
                 let draft = walk.draft;
                 self.prompt_recall = None;
-                self.show_recalled(&draft, cx);
+                self.show_recalled(draft, cx);
                 return true;
             }
             if walk.index == 0 {
@@ -1324,7 +1330,7 @@ impl TextInput {
             if let Some(walk) = self.prompt_recall.as_mut() {
                 walk.index = index;
             }
-            self.show_recalled(&text, cx);
+            self.show_recalled(text, cx);
             return true;
         }
 
@@ -1339,18 +1345,20 @@ impl TextInput {
         let index = prompts.len() - 1;
         let text = prompts[index].clone();
         self.prompt_recall = Some(PromptRecall {
-            draft: self.content.to_string(),
+            draft: path_tags::expand(&self.content, &self.path_spans, 0..self.content.len()),
             prompts,
             index,
             placed: 0,
         });
-        self.show_recalled(&text, cx);
+        self.show_recalled(text, cx);
         true
     }
 
-    fn show_recalled(&mut self, text: &str, cx: &mut Context<Self>) {
-        let text: SharedString = text.to_owned().into();
-        let changed = self.content != text;
+    fn show_recalled(&mut self, draft: ComposerDraft, cx: &mut Context<Self>) {
+        let (text, spans) = path_tags::project(draft);
+        let text: SharedString = text.into();
+        let changed = self.content != text || self.path_spans != spans;
+        self.path_spans = spans;
         self.content = text;
         let offset = self.content.len();
         self.selected_range = offset..offset;
@@ -1972,9 +1980,7 @@ impl TextInput {
             cx.propagate();
             return;
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(
-            self.content[self.selected_range.clone()].to_string(),
-        ));
+        cx.write_to_clipboard(ClipboardItem::new_string(self.path_selection()));
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
@@ -1982,9 +1988,7 @@ impl TextInput {
             return;
         }
         if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+            cx.write_to_clipboard(ClipboardItem::new_string(self.path_selection()));
             // Like paste, a cut never coalesces with surrounding deletions.
             self.history.seal();
             self.replace_text_in_range(None, "", window, cx);
@@ -1996,6 +2000,8 @@ impl TextInput {
     /// splices amend the open composition step, everything else records —
     /// and possibly coalesces — normally.
     fn record_edit_history(&mut self, range: &Range<usize>, new_text: &str, composing: bool) {
+        let previous = self.accepts_media_paste.then(|| self.path_spans.clone());
+        self.move_paths(range, new_text.len());
         if composing {
             self.history.record_composition(
                 &self.content,
@@ -2015,6 +2021,11 @@ impl TextInput {
                 Instant::now(),
             );
         }
+        if let Some(paths) = previous
+            && let Some(edit) = self.history.undo.last_mut()
+        {
+            edit.paths.get_or_insert(paths);
+        }
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
@@ -2022,6 +2033,14 @@ impl TextInput {
         // active composition would desync it.
         if self.read_only || self.marked_range.is_some() {
             return;
+        }
+        if let Some(paths) = self
+            .history
+            .undo
+            .last_mut()
+            .and_then(|edit| edit.paths.as_mut())
+        {
+            std::mem::swap(&mut self.path_spans, paths);
         }
         let Some((content, selection, selection_reversed)) = self.history.undo(&self.content)
         else {
@@ -2033,6 +2052,14 @@ impl TextInput {
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
         if self.read_only || self.marked_range.is_some() {
             return;
+        }
+        if let Some(paths) = self
+            .history
+            .redo
+            .last_mut()
+            .and_then(|edit| edit.paths.as_mut())
+        {
+            std::mem::swap(&mut self.path_spans, paths);
         }
         let Some((content, selection, selection_reversed)) = self.history.redo(&self.content)
         else {
@@ -2136,6 +2163,7 @@ impl TextInput {
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let offset = self.path_boundary(offset, offset > self.cursor_offset());
         self.abandon_prompt_recall();
         self.selected_range = offset..offset;
         self.selection_reversed = false;
@@ -2177,6 +2205,7 @@ impl TextInput {
     /// Move the selection's live end to `offset`, keeping the soft-wrap
     /// affinity for callers that track a row themselves.
     fn extend_selection_to(&mut self, offset: usize) {
+        let offset = self.path_boundary(offset, offset > self.cursor_offset());
         if self.selection_reversed {
             self.selected_range.start = offset;
         } else {
@@ -2343,6 +2372,7 @@ impl EntityInputHandler for TextInput {
                 .map(|range| self.range_from_utf16(range))
                 .unwrap_or(self.selected_range.clone())
         });
+        let range = self.path_range(range);
         self.record_edit_history(&range, new_text, composing);
         let previous = self.content.clone();
         self.content =
@@ -2387,6 +2417,7 @@ impl EntityInputHandler for TextInput {
             (None, Some(marked)) => marked.clone(),
             (None, None) => self.selected_range.clone(),
         };
+        let range = self.path_range(range);
         self.record_edit_history(&range, new_text, true);
         let previous = self.content.clone();
         self.content =
@@ -3182,7 +3213,7 @@ impl Render for TextInput {
             .key_context("TextInput")
             .id("composer-field")
             .track_focus(&self.focus_handle(cx))
-            .when(self.password, |field| field.tab_index(0))
+            .when(self.password || self.tab_stop, |field| field.tab_index(0))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
@@ -3448,13 +3479,27 @@ impl ComposerInput {
 
     /// Prompts Up can recall, oldest first. The session already stores these;
     /// this only points the field at that list.
-    pub fn set_sent_prompts(&mut self, prompts: Vec<String>, cx: &mut Context<Self>) {
+    pub(crate) fn set_prompt_history(
+        &mut self,
+        prompts: Vec<ComposerDraft>,
+        cx: &mut Context<Self>,
+    ) {
         self.input
-            .update(cx, |input, _| input.set_sent_prompts(prompts));
+            .update(cx, |input, _| input.sent_prompts = prompts.into());
     }
 
-    pub fn sent_prompts(&self, cx: &App) -> Vec<String> {
-        self.input.read(cx).sent_prompts().to_vec()
+    #[cfg(test)]
+    fn set_sent_prompts(&mut self, prompts: Vec<String>, cx: &mut Context<Self>) {
+        self.set_prompt_history(
+            prompts
+                .into_iter()
+                .map(|text| ComposerDraft {
+                    text,
+                    attachments: Vec::new(),
+                })
+                .collect(),
+            cx,
+        );
     }
 
     pub fn set_placeholder(
@@ -3538,7 +3583,7 @@ mod tests {
         px,
     };
 
-    use super::TokenClass;
+    use super::{ComposerDraft, TokenClass};
     use super::{
         ComposerEvent, ComposerInput, DeleteToLineEnd, DeleteToLineStart, DeleteToParagraphEnd,
         EditHistory, FieldMode, SearchPaint, TextInput, UNDO_GROUP_INTERVAL, UNDO_HISTORY_CAP,
@@ -3801,6 +3846,48 @@ mod tests {
         cx.read_entity(&composer, |composer, cx| {
             assert_eq!(composer.content(cx), "first");
             assert_eq!(composer.cursor(cx), 0);
+        });
+    }
+
+    #[gpui::test]
+    fn recalling_equal_labels_preserves_each_managed_path_and_restores_the_draft(
+        cx: &mut TestAppContext,
+    ) {
+        let (composer, cx) = setup_composer(cx);
+        let make = |id: &str| {
+            let path = format!("/{id}/same.png");
+            ComposerDraft {
+                text: path.clone(),
+                attachments: vec![crate::persistence::ComposerDraftAttachment {
+                    path: path.clone().into(),
+                    mention: path.clone(),
+                    name: "same.png".into(),
+                    is_dir: false,
+                    is_image: true,
+                    tag: Some(launcher_client::attachments::PathTag {
+                        id: id.to_owned(),
+                        start: 0,
+                        end: path.len(),
+                        source: launcher_client::attachments::PathSource::Managed,
+                    }),
+                    blob_reference: Some(format!("launcher-attachment:{id}")),
+                }],
+            }
+        };
+        composer.update(cx, |composer, cx| {
+            composer.set_prompt_history(vec![make("sent")], cx);
+            composer.set_path_draft(make("draft"), cx);
+            composer
+                .input
+                .update(cx, |input, cx| input.select_range(0..0, cx));
+        });
+        cx.simulate_keystrokes("up");
+        cx.read_entity(&composer, |composer, cx| {
+            assert_eq!(composer.path_draft(cx), make("sent"))
+        });
+        cx.simulate_keystrokes("down");
+        cx.read_entity(&composer, |composer, cx| {
+            assert_eq!(composer.path_draft(cx), make("draft"))
         });
     }
 
@@ -4974,3 +5061,5 @@ mod tests {
         );
     }
 }
+
+mod path_tags;

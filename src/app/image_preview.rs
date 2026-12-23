@@ -30,14 +30,34 @@ pub(super) struct ImagePreviewState {
     generation: u64,
 }
 
-pub(super) fn attachment_menu_items(path: PathBuf, can_reveal: bool) -> Vec<MenuItem> {
-    vec![
-        MenuItem::new(tr!("common.reveal_in_finder"), move |_, cx| {
-            crate::platform::reveal_in_file_manager(&path, cx);
+pub(super) fn attachment_menu_items(
+    path: PathBuf,
+    is_dir: bool,
+    launcher: gpui::WeakEntity<Launcher>,
+) -> Vec<MenuItem> {
+    let folder = if is_dir {
+        Some(path.clone())
+    } else {
+        // Preserve the host separator, including the root slash of a drive.
+        let text = path.to_string_lossy();
+        text.rfind(['/', '\\']).map(|i| PathBuf::from(&text[..=i]))
+    };
+    let owner = launcher.clone();
+    let mut items = vec![
+        MenuItem::new(tr!("files.show_on_host"), move |_, cx| {
+            let _ = owner.update(cx, |this, cx| this.browse_host_files(folder.clone(), cx));
         })
-        .icon("icons/folder.svg")
-        .disabled(!can_reveal),
-    ]
+        .icon("icons/folder.svg"),
+    ];
+    if !is_dir {
+        items.push(
+            MenuItem::new(tr!("files.download_host"), move |_, cx| {
+                let _ = launcher.update(cx, |this, cx| this.download_host_path(path.clone(), cx));
+            })
+            .icon("icons/download.svg"),
+        );
+    }
+    items
 }
 
 impl Launcher {

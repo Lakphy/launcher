@@ -365,10 +365,18 @@ impl StateStore {
             let index = state.sessions.iter().position(|s| s.id == id)?;
             Some((index, state.sessions.remove(index)))
         });
-        let projects_in_use: HashSet<_> = state.sessions.iter().map(|s| s.project_id).collect();
-        state
-            .projects
-            .retain(|p| !p.is_projectless() || projects_in_use.contains(&p.id));
+        // A newly registered workspace can still be awaiting its first task
+        // on another connection. Only reap the project whose last owner left.
+        if let Some((_, session)) = &deleted
+            && !state
+                .sessions
+                .iter()
+                .any(|s| s.project_id == session.project_id)
+        {
+            state
+                .projects
+                .retain(|p| p.id != session.project_id || !p.is_projectless());
+        }
 
         if let Err(error) = self.save_changes(state, removed, change, None, &[]) {
             if let Some((index, session)) = deleted {

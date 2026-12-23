@@ -651,6 +651,10 @@ pub fn parse_cli_version(output: &str) -> Option<String> {
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 pub struct Project {
+    /// Decided by the host, including when the client uses a different path syntax.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub projectless: Option<bool>,
     pub id: Uuid,
     pub name: String,
     pub path: PathBuf,
@@ -725,12 +729,14 @@ impl Project {
             id: Uuid::new_v4(),
             name,
             path,
+            projectless: None,
             created_at: unix_time(),
         }
     }
 
     pub fn is_projectless(&self) -> bool {
-        crate::projectless::is_projectless_path(&self.path)
+        self.projectless
+            .unwrap_or(self.name == Self::PROJECTLESS_NAME)
     }
 }
 
@@ -1769,6 +1775,9 @@ pub struct MessageAttachment {
     pub name: String,
     pub is_dir: bool,
     pub is_image: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tag: Option<crate::attachments::PathTag>,
     /// Durable daemon-issued blob or attachment reference. The legacy field
     /// name is retained for storage compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2050,6 +2059,8 @@ pub enum DriverEvent {
     /// or (`None`) cleared. Carries the whole goal so late subscribers need
     /// no earlier event.
     GoalUpdated(Option<ThreadGoal>),
+    /// The daemon accepted a cancellation before the provider settled.
+    TurnInterrupted,
     TurnFinished {
         success: bool,
         summary: Option<String>,
@@ -3708,6 +3719,7 @@ mod tests {
             name: "reference.png".to_owned(),
             is_dir: false,
             is_image: true,
+            tag: None,
             blob_reference: Some("launcher-blob:ab/reference.png".to_owned()),
         };
 
@@ -4210,18 +4222,13 @@ mod tests {
     }
 
     #[test]
-    fn projectless_projects_use_projects_root_and_recognize_legacy_paths() {
-        let home = dirs::home_dir().expect("test user has a home directory");
-        let root = home.join(".launcher");
-        let legacy = Project::from_path(root.clone());
-        let legacy_dated = Project::from_path(root.join("2026-08-08/new-chat"));
-        let project = Project::from_path(root.join("projects/2026-08-08/new-chat"));
-        let ordinary = Project::from_path(home.join("dev/launcher"));
-
-        assert!(legacy.is_projectless());
-        assert!(legacy_dated.is_projectless());
+    fn host_classification_beats_display_name_and_device_paths() {
+        let mut project = Project::from_path("No project".into());
+        project.projectless = Some(false);
+        assert!(!project.is_projectless());
+        project.name = "Task".into();
+        project.projectless = Some(true);
         assert!(project.is_projectless());
-        assert!(!ordinary.is_projectless());
     }
 
     #[test]

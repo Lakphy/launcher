@@ -1,14 +1,21 @@
-use std::borrow::Cow;
-use std::cell::Cell;
+//! GPUI terminal backed exclusively by the connected daemon. Alacritty owns
+//! the VT state and visible grid. Only the shared transport touches a shell.
+mod connection;
+mod status;
+
+use connection::{Action, Connection, InputGate, Status, Update};
+use futures::{StreamExt, channel::mpsc};
+use launcher_client::DaemonSupervisor;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::time::Duration;
+use uuid::Uuid;
 
 use crate::ui::menu::{ContextMenuHandle, MenuItem, context_menu};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{BidirectionalIterator, Dimensions, Scroll};
 use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point as TerminalPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -16,17 +23,16 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::tty::{self, Shell};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
-use anyhow::{Context as _, Result};
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
+use anyhow::Result;
+use crossbeam_channel::{Receiver, Sender, bounded};
 use gpui::{
     App, AppContext, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable,
     FontFallbacks, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta,
     ScrollWheelEvent, SharedString, StrikethroughStyle, Styled, StyledText, Subscription, Task,
-    TextRun, UnderlineStyle, Window, canvas, div, font, px, rgb,
+    TextRun, UnderlineStyle, Window, canvas, div, font, prelude::*, px, rgb,
 };
 use parking_lot::Mutex;
 
@@ -62,12 +68,14 @@ const TERMINAL_SCROLLBACK_LINES: usize = 10_000;
 const TERMINAL_CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const TERMINAL_CURSOR_BLINK_PAUSE: Duration = Duration::from_millis(300);
 
-/// Alacritty's default URL hint plus local file paths containing a slash.
+/// Alacritty's default URL hint plus host paths and bare dev server links.
 /// Requiring a slash keeps ordinary dotted words from becoming links.
 #[rustfmt::skip]
 const TERMINAL_LINK_REGEX: &str = "((ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file:|git://|ssh:|ftp://)|\
+                                    ((localhost|127\\.[0-9.]+|0\\.0\\.0\\.0|\\[::1\\]):[0-9])|\
                                     (/|~/|\\./|\\.\\./|[A-Za-z0-9._@%+~-]+/))\
-                                   [^\u{0000}-\u{001F}\u{007F}-\u{009F}<>\"\\s{-}\\^⟨⟩`\\\\]+";
+                                   [^\u{0000}-\u{001F}\u{007F}-\u{009F}<>\"\\s{-}\\^⟨⟩`\\\\]+|\
+                                   [A-Za-z]:[/\\\\][^\u{0000}-\u{001F}\u{007F}-\u{009F}<>\"\\s]+";
 const MAX_TERMINAL_LINK_SEARCH_LINES: i32 = 100;
 
 /// Icon glyphs (nerd-font private-use codepoints) and CJK characters resolve
@@ -88,68 +96,106 @@ fn terminal_font() -> gpui::Font {
     terminal_font
 }
 
-enum TerminalUiEvent {
-    Title(String),
-    ResetTitle,
-    ClipboardStore(String),
-    ClipboardLoad(Arc<dyn Fn(&str) -> String + Send + Sync>),
-    Exited,
+// Output bursts enqueue at most one outstanding redraw until GPUI has
+// consumed the previous one. Idle and background terminals need no poller.
+struct GridWake {
+    queued: AtomicBool,
+    updates: mpsc::UnboundedSender<Update>,
+}
+
+impl GridWake {
+    fn wake(&self) {
+        if !self.queued.swap(true, Ordering::AcqRel) {
+            let _ = self.updates.unbounded_send(Update::Grid);
+        }
+    }
 }
 
 #[derive(Clone)]
 struct TerminalEventProxy {
-    dirty: Arc<AtomicBool>,
-    sender: Arc<OnceLock<EventLoopSender>>,
-    ui_events: Sender<TerminalUiEvent>,
+    connection: Arc<OnceLock<Weak<Connection>>>,
+    read_only: Arc<AtomicBool>,
+    input_gate: Arc<InputGate>,
+    titles: Sender<String>,
     window_size: Arc<Mutex<WindowSize>>,
-    /// Palette OSC replies run on the PTY thread; `snapshot` refreshes this
-    /// so they track the active theme.
     dark_theme: Arc<AtomicBool>,
 }
 
 impl TerminalEventProxy {
-    fn write_pty(&self, bytes: impl Into<Cow<'static, [u8]>>) {
-        if let Some(sender) = self.sender.get() {
-            let _ = sender.send(Msg::Input(bytes.into()));
+    fn write(&self, bytes: Vec<u8>) -> bool {
+        if bytes.is_empty() || self.read_only.load(Ordering::Acquire) {
+            return false;
         }
+        let Some(generation) = self.input_gate.generation() else {
+            return false;
+        };
+        self.connection
+            .get()
+            .and_then(Weak::upgrade)
+            .is_some_and(|connection| connection.send(Action::Input(bytes, generation)))
     }
 }
 
 impl EventListener for TerminalEventProxy {
     fn send_event(&self, event: Event) {
         match event {
-            Event::Wakeup | Event::MouseCursorDirty | Event::CursorBlinkingChange => {
-                self.dirty.store(true, Ordering::Release);
-            }
             Event::Title(title) => {
-                let _ = self.ui_events.send(TerminalUiEvent::Title(title));
+                let _ = self.titles.try_send(title);
             }
             Event::ResetTitle => {
-                let _ = self.ui_events.send(TerminalUiEvent::ResetTitle);
+                let _ = self.titles.try_send(String::new());
             }
-            Event::ClipboardStore(_, text) => {
-                let _ = self.ui_events.send(TerminalUiEvent::ClipboardStore(text));
+            // A remote shell may never read or replace the device clipboard
+            // via OSC. Explicit copy and paste remain user actions.
+            Event::ClipboardStore(..) | Event::ClipboardLoad(..) => {}
+            Event::PtyWrite(text) => {
+                self.write(text.into_bytes());
             }
-            Event::ClipboardLoad(_, formatter) => {
-                let _ = self
-                    .ui_events
-                    .send(TerminalUiEvent::ClipboardLoad(formatter));
-            }
-            Event::PtyWrite(text) => self.write_pty(text.into_bytes()),
             Event::ColorRequest(index, formatter) => {
-                let is_dark = self.dark_theme.load(Ordering::Acquire);
-                self.write_pty(formatter(terminal_rgb(index, is_dark)).into_bytes());
+                self.write(
+                    formatter(terminal_rgb(index, self.dark_theme.load(Ordering::Acquire)))
+                        .into_bytes(),
+                );
             }
             Event::TextAreaSizeRequest(formatter) => {
-                self.write_pty(formatter(*self.window_size.lock()).into_bytes());
+                if let Some(size) = self.window_size.try_lock() {
+                    self.write(formatter(*size).into_bytes());
+                }
             }
-            Event::Bell => {}
-            Event::Exit | Event::ChildExit(_) => {
-                let _ = self.ui_events.send(TerminalUiEvent::Exited);
-                self.dirty.store(true, Ordering::Release);
-            }
+            _ => {}
         }
     }
+}
+
+/// Owned by the serial transport worker. Parsing finishes before its resume
+/// cursor advances; replay cannot send terminal replies back to the shell.
+struct TerminalWriter {
+    term: Arc<FairMutex<Term<TerminalEventProxy>>>,
+    parser: RefCell<Processor>,
+    read_only: Arc<AtomicBool>,
+    dirty: Arc<GridWake>,
+}
+
+impl TerminalWriter {
+    fn set_read_only(&self, value: bool) {
+        self.read_only.store(value, Ordering::Release);
+    }
+    fn receive(&self, data: &[u8]) {
+        let mut parser = self.parser.borrow_mut();
+        for part in data.chunks(16 * 1024) {
+            parser.advance(&mut *self.term.lock(), part);
+        }
+        self.dirty.wake();
+    }
+    fn receive_replay(&self, data: &[u8]) {
+        self.set_read_only(true);
+        self.receive(data);
+    }
+    fn reset(&self) {
+        *self.parser.borrow_mut() = Processor::new();
+        self.receive_replay(b"\x18\x1bc\x1b[3J");
+    }
+    fn drain(&self) {} // receive() is synchronous on the transport worker.
 }
 
 struct TerminalDimensions {
@@ -173,17 +219,42 @@ impl Dimensions for TerminalDimensions {
 
 struct TerminalSession {
     term: Arc<FairMutex<Term<TerminalEventProxy>>>,
-    sender: EventLoopSender,
-    dirty: Arc<AtomicBool>,
-    ui_events: Receiver<TerminalUiEvent>,
-    window_size: Arc<Mutex<WindowSize>>,
+    proxy: TerminalEventProxy,
+    dirty: Arc<GridWake>,
+    titles: Receiver<String>,
+    connection: Option<Arc<Connection>>,
     grid_size: (usize, usize),
-    dark_theme: Arc<AtomicBool>,
+    resize_pending: bool,
     url_regex: RegexSearch,
 }
 
 impl TerminalSession {
-    fn new(working_directory: &Path, columns: usize, rows: usize) -> Result<Self> {
+    fn new(
+        daemon: DaemonSupervisor,
+        terminal_id: Uuid,
+        existing: Option<Uuid>,
+        cwd: PathBuf,
+        size: (usize, usize),
+        updates: mpsc::UnboundedSender<Update>,
+    ) -> Result<Self> {
+        let mut session = Self::emulator(size, updates.clone())?;
+        let window_size = *session.proxy.window_size.lock();
+        let connection = Arc::new(Connection::start(
+            daemon,
+            terminal_id,
+            existing,
+            cwd,
+            (window_size.num_cols, window_size.num_lines),
+            &session,
+            updates,
+        )?);
+        let _ = session.proxy.connection.set(Arc::downgrade(&connection));
+        session.connection = Some(connection);
+        Ok(session)
+    }
+
+    fn emulator(size: (usize, usize), updates: mpsc::UnboundedSender<Update>) -> Result<Self> {
+        let (columns, rows) = size;
         let columns = columns.max(TERMINAL_MIN_COLUMNS);
         let rows = rows.max(TERMINAL_MIN_ROWS);
         let window_size = WindowSize {
@@ -192,19 +263,20 @@ impl TerminalSession {
             cell_width: TERMINAL_CELL_WIDTH.round() as u16,
             cell_height: TERMINAL_CELL_HEIGHT.round() as u16,
         };
-        let shared_window_size = Arc::new(Mutex::new(window_size));
-        let dirty = Arc::new(AtomicBool::new(true));
-        let sender_slot = Arc::new(OnceLock::new());
-        let dark_theme = Arc::new(AtomicBool::new(true));
-        let (ui_event_tx, ui_events) = unbounded();
+        let dirty = Arc::new(GridWake {
+            queued: AtomicBool::new(false),
+            updates,
+        });
+        let (title_tx, titles) = bounded(64);
         let url_regex = RegexSearch::new(TERMINAL_LINK_REGEX)
             .map_err(|error| anyhow::anyhow!("compile terminal link regex: {error}"))?;
         let proxy = TerminalEventProxy {
-            dirty: dirty.clone(),
-            sender: sender_slot.clone(),
-            ui_events: ui_event_tx,
-            window_size: shared_window_size.clone(),
-            dark_theme: dark_theme.clone(),
+            connection: Arc::default(),
+            read_only: Arc::new(AtomicBool::new(true)),
+            input_gate: Arc::default(),
+            titles: title_tx,
+            window_size: Arc::new(Mutex::new(window_size)),
+            dark_theme: Arc::new(AtomicBool::new(true)),
         };
 
         let config = Config {
@@ -218,70 +290,69 @@ impl TerminalSession {
             proxy.clone(),
         )));
 
-        let shell = crate::command_env::default_terminal_shell();
-        let shell_args = crate::command_env::default_terminal_shell_args(&shell);
-        let mut options = tty::Options {
-            shell: Some(Shell::new(shell.to_string_lossy().into_owned(), shell_args)),
-            working_directory: Some(working_directory.to_path_buf()),
-            drain_on_exit: false,
-            ..Default::default()
-        };
-        options.env.insert("TERM".into(), "xterm-256color".into());
-        options.env.insert("COLORTERM".into(), "truecolor".into());
-        if let Some(path) = crate::command_env::executable_search_path() {
-            options
-                .env
-                .insert("PATH".into(), path.to_string_lossy().into_owned());
-        }
-
-        let pty = tty::new(&options, window_size, 0)
-            .with_context(|| format!("spawn terminal in {}", working_directory.display()))?;
-        let event_loop = EventLoop::new(term.clone(), proxy, pty, false, false)
-            .context("create Alacritty PTY event loop")?;
-        let sender = event_loop.channel();
-        sender_slot
-            .set(sender.clone())
-            .map_err(|_| anyhow::anyhow!("initialize Alacritty PTY sender"))?;
-        event_loop.spawn();
-
         Ok(Self {
             term,
-            sender,
+            proxy,
             dirty,
-            ui_events,
-            window_size: shared_window_size,
+            titles,
+            connection: None,
             grid_size: (columns, rows),
-            dark_theme,
+            resize_pending: false,
             url_regex,
         })
     }
 
-    fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
-        let bytes = bytes.into();
-        if !bytes.is_empty() {
-            let _ = self.sender.send(Msg::Input(bytes));
+    fn writer(&self) -> TerminalWriter {
+        TerminalWriter {
+            term: self.term.clone(),
+            parser: RefCell::new(Processor::new()),
+            read_only: self.proxy.read_only.clone(),
+            dirty: self.dirty.clone(),
         }
+    }
+
+    fn input_gate(&self) -> &Arc<InputGate> {
+        &self.proxy.input_gate
+    }
+
+    fn send(&self, action: Action) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|connection| connection.send(action))
     }
 
     fn resize(&mut self, columns: usize, rows: usize, cell_width: f32) {
         let columns = columns.max(TERMINAL_MIN_COLUMNS);
         let rows = rows.max(TERMINAL_MIN_ROWS);
         if self.grid_size == (columns, rows) {
+            if self.resize_pending {
+                self.resize_pending = !self.send(Action::Resize(
+                    columns.min(u16::MAX as usize) as u16,
+                    rows.min(u16::MAX as usize) as u16,
+                ));
+            }
             return;
         }
 
-        self.grid_size = (columns, rows);
+        let Some(mut term) = self.term.try_lock_unfair() else {
+            return;
+        };
+        let Some(mut window_size) = self.proxy.window_size.try_lock() else {
+            return;
+        };
         let dimensions = TerminalDimensions { columns, rows };
-        self.term.lock().resize(dimensions);
+        term.resize(dimensions);
         let size = WindowSize {
             num_lines: rows.min(u16::MAX as usize) as u16,
             num_cols: columns.min(u16::MAX as usize) as u16,
             cell_width: cell_width.round() as u16,
             cell_height: TERMINAL_CELL_HEIGHT.round() as u16,
         };
-        *self.window_size.lock() = size;
-        let _ = self.sender.send(Msg::Resize(size));
-        self.dirty.store(true, Ordering::Release);
+        *window_size = size;
+        self.grid_size = (columns, rows);
+        // A full or closed action queue must not schedule frames forever.
+        // The current frame already snapshots the resized local grid.
+        self.resize_pending = !self.send(Action::Resize(size.num_cols, size.num_lines));
     }
 
     fn mode(&self) -> TermMode {
@@ -293,18 +364,14 @@ impl TerminalSession {
             return;
         }
         self.term.lock().scroll_display(Scroll::Delta(lines));
-        self.dirty.store(true, Ordering::Release);
-    }
-
-    fn take_dirty(&self) -> bool {
-        self.dirty.swap(false, Ordering::AcqRel)
+        self.dirty.wake();
     }
 
     fn link_at(&mut self, point: TerminalPoint) -> Option<TerminalLink> {
         let TerminalSession {
             term, url_regex, ..
         } = self;
-        let term = term.lock();
+        let term = term.try_lock_unfair()?;
         let (value, bounds) =
             hyperlink_at(&term, point).or_else(|| plain_link_at(&term, url_regex, point))?;
         Some(TerminalLink { value, bounds })
@@ -316,9 +383,11 @@ impl TerminalSession {
         selection_color: Hsla,
         cursor_style: TerminalCursorStyle,
         hovered_link: Option<&Match>,
-    ) -> TerminalSnapshot {
-        self.dark_theme.store(theme.is_dark, Ordering::Release);
-        let term = self.term.lock();
+    ) -> Option<TerminalSnapshot> {
+        self.proxy
+            .dark_theme
+            .store(theme.is_dark, Ordering::Release);
+        let term = self.term.try_lock_unfair()?;
         let content = term.renderable_content();
         let columns = self.grid_size.0;
         let rows = self.grid_size.1;
@@ -418,19 +487,16 @@ impl TerminalSession {
                     runs.push(TerminalRun { len, style });
                 }
             }
-            rendered_rows.push(TerminalRow { text, runs });
+            rendered_rows.push(TerminalRow {
+                text: text.into(),
+                runs,
+            });
         }
 
-        TerminalSnapshot {
+        Some(TerminalSnapshot {
             rows: rendered_rows,
             outline_cursor,
-        }
-    }
-}
-
-impl Drop for TerminalSession {
-    fn drop(&mut self) {
-        let _ = self.sender.send(Msg::Shutdown);
+        })
     }
 }
 
@@ -440,7 +506,7 @@ impl Drop for TerminalSession {
 #[derive(Clone)]
 struct TerminalScrollbarTarget {
     term: Arc<FairMutex<Term<TerminalEventProxy>>>,
-    dirty: Arc<AtomicBool>,
+    dirty: Arc<GridWake>,
     viewport_rows: usize,
 }
 
@@ -450,11 +516,17 @@ impl scrollbar::Scrollable for TerminalScrollbarTarget {
     }
 
     fn max_offset(&self) -> Pixels {
-        px(self.term.lock().grid().history_size() as f32 * TERMINAL_CELL_HEIGHT)
+        px(self
+            .term
+            .try_lock_unfair()
+            .map_or(0, |term| term.grid().history_size()) as f32
+            * TERMINAL_CELL_HEIGHT)
     }
 
     fn scrolled(&self) -> Pixels {
-        let term = self.term.lock();
+        let Some(term) = self.term.try_lock_unfair() else {
+            return px(0.);
+        };
         let grid = term.grid();
         let lines_above = grid.history_size().saturating_sub(grid.display_offset());
         px(lines_above as f32 * TERMINAL_CELL_HEIGHT)
@@ -469,7 +541,7 @@ impl scrollbar::Scrollable for TerminalScrollbarTarget {
         let delta = target_offset as i32 - term.grid().display_offset() as i32;
         if delta != 0 {
             term.scroll_display(Scroll::Delta(delta));
-            self.dirty.store(true, Ordering::Release);
+            self.dirty.wake();
         }
     }
 }
@@ -515,7 +587,7 @@ struct TerminalRun {
 }
 
 struct TerminalRow {
-    text: String,
+    text: SharedString,
     runs: Vec<TerminalRun>,
 }
 
@@ -528,12 +600,6 @@ struct TerminalSnapshot {
 struct TerminalLink {
     value: String,
     bounds: Match,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum TerminalLinkTarget {
-    Url(String),
-    File(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -624,9 +690,11 @@ impl TerminalCursorBlink {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TerminalViewEvent {
     Focused,
+    Metadata,
+    OpenLink(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -651,10 +719,20 @@ impl Default for TerminalCorners {
 pub struct TerminalView {
     session: Option<TerminalSession>,
     error: Option<String>,
-    focus_handle: FocusHandle,
+    focus: FocusHandle,
+    clear_focus: FocusHandle,
+    control_focus: FocusHandle,
+    terminate_focus: FocusHandle,
+    restart_focus: FocusHandle,
+    terminal_id: Uuid,
+    daemon: DaemonSupervisor,
+    status: Status,
+    gap: bool,
+    corners: TerminalCorners,
+    pane_focused_hint: Option<bool>,
+    last_snapshot: Option<TerminalSnapshot>,
     working_directory: PathBuf,
     title: String,
-    exited: bool,
     scroll_accumulator: f32,
     panel_width: f32,
     /// Advance width of one grid cell, measured from the terminal font on
@@ -671,54 +749,35 @@ pub struct TerminalView {
 }
 
 impl TerminalView {
-    pub fn new(working_directory: PathBuf, cx: &mut Context<Self>) -> Self {
-        let terminal_cwd = working_directory.clone();
-        cx.spawn(async move |this, cx| {
-            let started = cx
-                .background_executor()
-                .spawn(async move { TerminalSession::new(&terminal_cwd, 52, 36) })
-                .await;
-            if this
-                .update(cx, |this, cx| {
-                    match started {
-                        Ok(session) => this.session = Some(session),
-                        Err(error) => this.error = Some(error.to_string()),
-                    }
-                    cx.notify();
-                })
-                .is_err()
-            {
-                return;
-            }
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(24))
-                    .await;
-                if this
-                    .update(cx, |this, cx| {
-                        if this.poll(cx) {
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
-
+    pub fn new(
+        working_directory: PathBuf,
+        terminal_id: Uuid,
+        existing: Option<Uuid>,
+        daemon: DaemonSupervisor,
+        tab_focus: Option<FocusHandle>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let context_menu = ContextMenuHandle::new(cx);
         let cursor_blink = cx.new(|_| TerminalCursorBlink::new());
         let subscriptions = vec![cx.observe(&cursor_blink, |_, _, cx| cx.notify())];
 
-        Self {
+        let view = Self {
             session: None,
             error: None,
-            focus_handle: cx.focus_handle(),
+            focus: tab_focus.unwrap_or_else(|| cx.focus_handle()),
+            clear_focus: cx.focus_handle(),
+            control_focus: cx.focus_handle(),
+            terminate_focus: cx.focus_handle(),
+            restart_focus: cx.focus_handle(),
+            terminal_id,
+            daemon,
+            status: Status::Connecting,
+            gap: false,
+            corners: TerminalCorners::default(),
+            pane_focused_hint: None,
+            last_snapshot: None,
             title: tr!("right_panel.terminal"),
             working_directory,
-            exited: false,
             scroll_accumulator: 0.0,
             panel_width: DEFAULT_RIGHT_PANEL_WIDTH,
             measured_cell_width: None,
@@ -730,7 +789,115 @@ impl TerminalView {
             cursor_focus_tracking_started: false,
             context_menu,
             _subscriptions: subscriptions,
+        };
+        view.start_connection(existing, (80, 24), cx);
+        view
+    }
+
+    fn start_connection(
+        &self,
+        existing: Option<Uuid>,
+        size: (usize, usize),
+        cx: &mut Context<Self>,
+    ) {
+        let daemon = self.daemon.clone();
+        let cwd = self.working_directory.clone();
+        let id = self.terminal_id;
+        let (tx, mut rx) = mpsc::unbounded();
+        cx.spawn(async move |this, cx| {
+            let started = cx
+                .background_executor()
+                .spawn(async move { TerminalSession::new(daemon, id, existing, cwd, size, tx) })
+                .await;
+            let installed = this.update(cx, |this, cx| {
+                if this.terminal_id != id {
+                    return false;
+                }
+                match started {
+                    Ok(session) => this.session = Some(session),
+                    Err(error) => {
+                        this.error = Some(error.to_string());
+                        this.status = Status::Failed;
+                    }
+                }
+                cx.emit(TerminalViewEvent::Metadata);
+                cx.notify();
+                this.session.is_some()
+            });
+            if !matches!(installed, Ok(true)) {
+                return;
+            }
+            while let Some(update) = rx.next().await {
+                let grid = matches!(update, Update::Grid);
+                let active = this.update(cx, |this, cx| {
+                    if this.terminal_id != id {
+                        return false;
+                    }
+                    match update {
+                        Update::Grid => {
+                            if let Some(session) = &this.session {
+                                session.dirty.queued.store(false, Ordering::Release);
+                                if let Some(title) = session.titles.try_iter().last() {
+                                    this.title = title;
+                                    cx.emit(TerminalViewEvent::Metadata);
+                                }
+                            }
+                        }
+                        Update::State(status) => this.status = status,
+                        Update::Gap => this.gap = true,
+                        Update::InputInterrupted(detail) => {
+                            if this.input_paused() {
+                                this.error = Some(
+                                    detail.unwrap_or_else(|| tr!("terminal.input_interrupted")),
+                                );
+                            }
+                        }
+                        Update::Failed(error) => {
+                            this.status = Status::Failed;
+                            this.error = Some(error);
+                        }
+                    }
+                    if !grid {
+                        cx.emit(TerminalViewEvent::Metadata);
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(active, Ok(true)) {
+                    break;
+                }
+                if grid {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let size = self.session.take().map(|s| s.grid_size).unwrap_or((80, 24));
+        self.terminal_id = Uuid::new_v4();
+        self.status = Status::Connecting;
+        self.error = None;
+        self.gap = false;
+        self.title.clear();
+        self.last_snapshot = None;
+        self.start_connection(None, size, cx);
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn send(&mut self, action: Action, cx: &mut Context<Self>) {
+        if !self.session.as_ref().is_some_and(|s| s.send(action)) {
+            self.error = Some(tr!("terminal.transport_failed"));
+            cx.notify();
         }
+    }
+
+    pub fn daemon_terminal_id(&self) -> Uuid {
+        self.terminal_id
     }
 
     pub fn working_directory(&self) -> &Path {
@@ -741,9 +908,13 @@ impl TerminalView {
         self.panel_width = width;
     }
 
-    pub fn set_corners(&mut self, _: TerminalCorners) {}
+    pub fn set_corners(&mut self, corners: TerminalCorners) {
+        self.corners = corners;
+    }
 
-    pub fn set_pane_focused_hint(&mut self, _: Option<bool>) {}
+    pub fn set_pane_focused_hint(&mut self, hint: Option<bool>) {
+        self.pane_focused_hint = hint;
+    }
 
     pub fn refresh_localized_text(&mut self, cx: &mut Context<Self>) {
         if matches!(self.title.as_str(), "Terminal" | "终端") {
@@ -764,22 +935,35 @@ impl TerminalView {
     }
 
     pub fn is_exited(&self) -> bool {
-        self.exited
+        matches!(self.status, Status::Exited(_))
     }
-
     pub fn is_reconnecting(&self) -> bool {
-        false
+        matches!(self.status, Status::Reconnecting)
     }
-
     pub fn is_read_only(&self) -> bool {
-        false
+        !matches!(self.status, Status::Connected { writable: true, .. }) || self.input_paused()
     }
-
     pub fn detaches_on_close(&self) -> bool {
-        false
+        matches!(
+            self.status,
+            Status::Connected { managed: true, .. } | Status::Reconnecting
+        )
+    }
+    fn input_paused(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.input_gate().generation().is_none())
+    }
+    fn resume_input(&self) {
+        if let Some(session) = &self.session {
+            session.input_gate().resume();
+        }
     }
 
     fn clear_screen(&mut self, cx: &mut Context<Self>) {
+        if self.is_read_only() {
+            return;
+        }
         let Some(session) = &self.session else {
             return;
         };
@@ -791,35 +975,9 @@ impl TerminalView {
                 alacritty_terminal::vte::ansi::ClearMode::All,
             );
         }
-        session.write(b"\x0c".as_slice());
-        session.dirty.store(true, Ordering::Release);
+        let _ = session.proxy.write(vec![0x0c]);
+        session.dirty.wake();
         cx.notify();
-    }
-
-    fn poll(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(session) = &self.session else {
-            return false;
-        };
-        let mut changed = session.take_dirty();
-        while let Ok(event) = session.ui_events.try_recv() {
-            changed = true;
-            match event {
-                TerminalUiEvent::Title(title) => self.title = title,
-                TerminalUiEvent::ResetTitle => self.title = tr!("right_panel.terminal"),
-                TerminalUiEvent::ClipboardStore(text) => {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                }
-                TerminalUiEvent::ClipboardLoad(formatter) => {
-                    let text = cx
-                        .read_from_clipboard()
-                        .and_then(|item| item.text())
-                        .unwrap_or_default();
-                    session.write(formatter(&text).into_bytes());
-                }
-                TerminalUiEvent::Exited => self.exited = true,
-            }
-        }
-        changed
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -842,6 +1000,9 @@ impl TerminalView {
             return;
         }
 
+        if self.is_read_only() {
+            return;
+        }
         let Some(session) = &self.session else {
             return;
         };
@@ -851,8 +1012,10 @@ impl TerminalView {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 session.term.lock().selection = None;
                 let bytes = bracketed_paste(text, session.mode());
-                session.write(bytes);
-                session.dirty.store(true, Ordering::Release);
+                if !session.proxy.write(bytes) {
+                    self.error = Some(tr!("terminal.input_rejected"));
+                }
+                session.dirty.wake();
                 window.prevent_default();
                 cx.stop_propagation();
             }
@@ -861,8 +1024,10 @@ impl TerminalView {
 
         if let Some(bytes) = terminal_key_bytes(keystroke, session.mode()) {
             session.term.lock().selection = None;
-            session.write(bytes);
-            session.dirty.store(true, Ordering::Release);
+            if !session.proxy.write(bytes) {
+                self.error = Some(tr!("terminal.input_rejected"));
+            }
+            session.dirty.wake();
             window.prevent_default();
             cx.stop_propagation();
         }
@@ -879,7 +1044,7 @@ impl TerminalView {
     ) -> Option<(TerminalPoint, Side)> {
         let bounds = self.grid_bounds.get()?;
         let session = self.session.as_ref()?;
-        let display_offset = session.term.lock().grid().display_offset();
+        let display_offset = session.term.try_lock_unfair()?.grid().display_offset();
         terminal_grid_point(
             bounds,
             position,
@@ -904,7 +1069,7 @@ impl TerminalView {
         if self.scrollbar_state.engaged() {
             return;
         }
-        window.focus(&self.focus_handle, cx);
+        window.focus(&self.focus, cx);
         let Some((point, side)) = self.grid_point_for_position(event.position, false) else {
             return;
         };
@@ -914,17 +1079,10 @@ impl TerminalView {
                 .session
                 .as_mut()
                 .and_then(|session| session.link_at(point))
-            && let Some(target) =
-                terminal_link_target(&link.value, self.working_directory.as_path())
         {
             self.selecting = false;
+            cx.emit(TerminalViewEvent::OpenLink(link.value.clone()));
             self.hovered_link = Some(link);
-            match target {
-                TerminalLinkTarget::Url(url) => cx.open_url(&url),
-                TerminalLinkTarget::File(path) => {
-                    crate::platform::reveal_in_file_manager(&path, cx)
-                }
-            }
             window.prevent_default();
             cx.stop_propagation();
             cx.notify();
@@ -951,7 +1109,7 @@ impl TerminalView {
         drop(term);
 
         self.selecting = true;
-        session.dirty.store(true, Ordering::Release);
+        session.dirty.wake();
         cx.stop_propagation();
         cx.notify();
     }
@@ -977,7 +1135,7 @@ impl TerminalView {
 
         if let Some(selection) = session.term.lock().selection.as_mut() {
             selection.update(point, side);
-            session.dirty.store(true, Ordering::Release);
+            session.dirty.wake();
             cx.stop_propagation();
             cx.notify();
         } else if hover_changed {
@@ -1043,13 +1201,18 @@ impl TerminalView {
     }
 
     fn paste(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.is_read_only() {
+            return;
+        }
         self.pause_cursor_blink(cx);
         let Some(session) = &self.session else {
             return;
         };
         session.term.lock().selection = None;
-        session.write(bracketed_paste(text, session.mode()));
-        session.dirty.store(true, Ordering::Release);
+        if !session.proxy.write(bracketed_paste(text, session.mode())) {
+            self.error = Some(tr!("terminal.input_rejected"));
+        }
+        session.dirty.wake();
         cx.notify();
     }
 
@@ -1064,7 +1227,7 @@ impl TerminalView {
         selection.update(end, Side::Right);
         term.selection = Some(selection);
         drop(term);
-        session.dirty.store(true, Ordering::Release);
+        session.dirty.wake();
         cx.notify();
     }
 
@@ -1097,7 +1260,7 @@ impl TerminalView {
         }
         self.cursor_focus_tracking_started = true;
 
-        let focus_handle = self.focus_handle.clone();
+        let focus_handle = self.focus.clone();
         self._subscriptions.extend([
             cx.observe_window_activation(window, |terminal, window, cx| {
                 terminal.update_cursor_blinking(window, cx);
@@ -1114,7 +1277,7 @@ impl TerminalView {
     }
 
     fn update_cursor_blinking(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let focused = window.is_window_active() && self.focus_handle.is_focused(window);
+        let focused = window.is_window_active() && self.focus.is_focused(window);
         self.cursor_blink.update(cx, |cursor, cx| {
             if focused {
                 cursor.start(cx);
@@ -1133,7 +1296,7 @@ impl EventEmitter<TerminalViewEvent> for TerminalView {}
 
 impl Focusable for TerminalView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
+        self.focus.clone()
     }
 }
 
@@ -1163,7 +1326,7 @@ impl Render for TerminalView {
         });
         let (columns, rows) = terminal_grid_size(grid_size, cell_width);
 
-        let terminal_focused = window.is_window_active() && self.focus_handle.is_focused(window);
+        let terminal_focused = window.is_window_active() && self.focus.is_focused(window);
         let cursor_style =
             terminal_cursor_style(terminal_focused, self.cursor_blink.read(cx).visible());
         if let Some(session) = self.session.as_mut() {
@@ -1178,21 +1341,12 @@ impl Render for TerminalView {
             );
         }
         let hovered_link = self.hovered_link.as_ref().map(|link| &link.bounds);
-        let snapshot = self
-            .session
-            .as_ref()
-            .map(|session| session.snapshot(theme, selection_color, cursor_style, hovered_link));
-        let title = if self.title.trim().is_empty() {
-            tr!("right_panel.terminal")
-        } else {
-            self.title.clone()
-        };
-        let directory = self
-            .working_directory
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| tr!("workspace.workspace"));
+        if let Some(snapshot) = self.session.as_ref().and_then(|session| {
+            session.snapshot(theme, selection_color, cursor_style, hovered_link)
+        }) {
+            self.last_snapshot = Some(snapshot);
+        }
+        let snapshot = self.last_snapshot.as_ref();
 
         let mut screen = div()
             .flex_1()
@@ -1222,7 +1376,7 @@ impl Render for TerminalView {
             for row in snapshot_rows {
                 let runs = row
                     .runs
-                    .into_iter()
+                    .iter()
                     .map(|run| {
                         let mut run_font = terminal_font();
                         if run.style.bold {
@@ -1256,10 +1410,10 @@ impl Render for TerminalView {
                         .whitespace_nowrap()
                         .text_size(px(TERMINAL_FONT_SIZE))
                         .line_height(px(TERMINAL_CELL_HEIGHT))
-                        .child(StyledText::new(row.text).with_runs(runs)),
+                        .child(StyledText::new(row.text.clone()).with_runs(runs)),
                 );
             }
-            if let Some((row, column)) = outline_cursor {
+            if let Some((row, column)) = *outline_cursor {
                 screen = screen.child(
                     div()
                         .absolute()
@@ -1315,10 +1469,11 @@ impl Render for TerminalView {
             &self.context_menu,
             move |cx| {
                 let has_selection = context_terminal.read(cx).selected_text().is_some();
-                let can_paste = cx
-                    .read_from_clipboard()
-                    .and_then(|item| item.text())
-                    .is_some_and(|text| !text.is_empty());
+                let can_paste = !context_terminal.read(cx).is_read_only()
+                    && cx
+                        .read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .is_some_and(|text| !text.is_empty());
                 let has_session = context_terminal.read(cx).session.is_some();
 
                 let copy_terminal = context_terminal.clone();
@@ -1379,13 +1534,18 @@ impl Render for TerminalView {
             .child(screen)
             .children(scrollbar);
 
+        let note = self
+            .error
+            .clone()
+            .or_else(|| self.gap.then(|| tr!("right_panel.terminal_gap")));
+        let status_bar = self.render_status_bar(cx);
         div()
             .id("alacritty-terminal")
             .key_context("Terminal")
             .on_action(cx.listener(|this, _: &crate::TerminalClear, _, cx| {
                 this.clear_screen(cx);
             }))
-            .track_focus(&self.focus_handle)
+            .track_focus(&self.focus)
             .size_full()
             .min_h_0()
             .min_w_0()
@@ -1394,46 +1554,19 @@ impl Render for TerminalView {
             .rounded(inner_radius)
             .bg(theme.terminal)
             .child(grid)
-            .child(
-                div()
-                    .h(px(TERMINAL_TOOLBAR_HEIGHT))
-                    .flex_none()
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .rounded_b(inner_radius)
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .bg(theme.surface)
-                    .child(
-                        div()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .rounded_full()
-                            .bg(if self.exited {
-                                theme.danger
-                            } else {
-                                theme.accent
-                            }),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_size(crate::ui::tokens::font::caption())
-                            .text_color(theme.text_tertiary)
-                            .child(SharedString::from(title.to_owned())),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(crate::ui::tokens::font::caption())
-                            .text_color(theme.text_tertiary)
-                            .child(directory),
-                    ),
-            )
+            .when_some(note, |container, note| {
+                container.child(
+                    div()
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .text_color(theme.danger)
+                        .bg(theme.surface)
+                        .text_size(crate::ui::tokens::font::caption())
+                        .child(note),
+                )
+            })
+            .child(status_bar)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
     }
@@ -1609,49 +1742,6 @@ fn hyperlink_at<T: EventListener>(term: &Term<T>, point: TerminalPoint) -> Optio
     }
 
     Some((hyperlink.uri().to_owned(), start..=end))
-}
-
-fn terminal_link_target(value: &str, working_directory: &Path) -> Option<TerminalLinkTarget> {
-    if let Some(path) = existing_terminal_file_path(value, working_directory) {
-        return Some(TerminalLinkTarget::File(path));
-    }
-
-    let url = url::Url::parse(value).ok()?;
-    if url.scheme() == "file" {
-        return None;
-    }
-    Some(TerminalLinkTarget::Url(url.to_string()))
-}
-
-fn existing_terminal_file_path(value: &str, working_directory: &Path) -> Option<PathBuf> {
-    let mut path = match url::Url::parse(value) {
-        Ok(url) if url.scheme() == "file" => url.to_file_path().ok()?,
-        Ok(_) => return None,
-        Err(_) => {
-            if let Some(relative) = value.strip_prefix("~/") {
-                dirs::home_dir()?.join(relative)
-            } else {
-                let path = Path::new(value);
-                if path.is_absolute() {
-                    path.to_path_buf()
-                } else {
-                    working_directory.join(path)
-                }
-            }
-        }
-    };
-
-    loop {
-        if path.exists() {
-            return Some(path);
-        }
-        let value = path.to_string_lossy();
-        let (prefix, suffix) = value.rsplit_once(':')?;
-        if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        path = PathBuf::from(prefix);
-    }
 }
 
 fn bracketed_paste(text: String, mode: TermMode) -> Vec<u8> {
@@ -1908,6 +1998,44 @@ mod tests {
     }
 
     #[test]
+    fn daemon_replay_preserves_split_sequences_and_resets_on_a_gap() {
+        let (tx, mut updates) = mpsc::unbounded();
+        let session = TerminalSession::emulator((40, 8), tx).unwrap();
+        let writer = session.writer();
+        writer.receive_replay(b"\x1b]2;demo\x07abc\x1b[");
+        writer.receive_replay(b"2D!");
+        writer.drain();
+        assert_eq!(session.titles.try_recv().unwrap(), "demo");
+        assert!(session.proxy.read_only.load(Ordering::Acquire));
+        assert_eq!(session.term.lock().grid()[Line(0)][Column(1)].c, '!');
+        // Multiple packets in one frame still require just one redraw.
+        assert!(matches!(updates.try_recv(), Ok(Update::Grid)));
+        assert!(updates.try_recv().is_err());
+        writer.set_read_only(false);
+        writer.receive(b"\x1b[");
+        writer.reset();
+        writer.receive_replay(b"new");
+        assert!(session.proxy.read_only.load(Ordering::Acquire));
+        let term = session.term.lock();
+        assert_eq!(term.grid()[Line(0)][Column(0)].c, 'n');
+        assert_eq!(term.grid()[Line(0)][Column(2)].c, 'w');
+        assert_eq!(term.grid().history_size(), 0);
+    }
+
+    #[test]
+    fn remote_osc_clipboard_requests_are_ignored() {
+        let (tx, mut updates) = mpsc::unbounded();
+        let session = TerminalSession::emulator((40, 8), tx).unwrap();
+        session.proxy.send_event(Event::ClipboardStore(
+            alacritty_terminal::term::ClipboardType::Clipboard,
+            "remote".into(),
+        ));
+        assert!(updates.try_recv().is_err());
+        assert!(session.titles.try_recv().is_err());
+        assert!(!session.proxy.write(b"ignored".to_vec()));
+    }
+
+    #[test]
     fn detects_plain_and_osc8_terminal_links() {
         let content = "visit (https://example.com/docs). next";
         let term = parse_terminal(content.as_bytes());
@@ -1930,6 +2058,17 @@ mod tests {
     }
 
     #[test]
+    fn detects_bare_dev_servers_and_remote_windows_files() {
+        for link in ["localhost:3000/foo", "[::1]:4000", r"C:\foo\bar.rs:3:4"] {
+            let term = parse_terminal(link.as_bytes());
+            assert_eq!(
+                plain_link_value(&term, TerminalPoint::new(Line(0), Column(2))).as_deref(),
+                Some(link)
+            );
+        }
+    }
+
+    #[test]
     fn detects_links_across_soft_wrapped_lines() {
         let content = "prefix https://example.com/a/very/long/path/that/wraps suffix";
         let term = parse_terminal(content.as_bytes());
@@ -1940,27 +2079,6 @@ mod tests {
         assert_eq!(value, "https://example.com/a/very/long/path/that/wraps");
         assert_eq!(*bounds.start(), terminal_point_for(content, "https"));
         assert_eq!(bounds.end().line, Line(1));
-    }
-
-    #[test]
-    fn resolves_terminal_urls_and_existing_project_paths() {
-        let working_directory = Path::new(env!("CARGO_MANIFEST_DIR"));
-        assert_eq!(
-            terminal_link_target("https://example.com/docs", working_directory),
-            Some(TerminalLinkTarget::Url(
-                "https://example.com/docs".to_owned()
-            ))
-        );
-        assert_eq!(
-            terminal_link_target("src/terminal.rs:42:8", working_directory),
-            Some(TerminalLinkTarget::File(
-                working_directory.join("src/terminal.rs")
-            ))
-        );
-        assert_eq!(
-            terminal_link_target("src/does-not-exist.rs", working_directory),
-            None
-        );
     }
 
     #[test]

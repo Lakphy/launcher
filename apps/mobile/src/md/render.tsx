@@ -18,8 +18,6 @@ import type {
 } from 'mdast';
 import type { ReactNode } from 'react';
 import {
-  Image,
-  Linking,
   Pressable,
   ScrollView,
   Text,
@@ -29,6 +27,7 @@ import {
   type ViewStyle,
 } from 'react-native';
 
+import { HostImage } from '@/components/host-link';
 import { applyAlpha } from './color';
 import { PENDING_LINK_URL } from './mend';
 import { splitRunAtSpans, type RowVeil, type VeilSpan } from './veil';
@@ -83,9 +82,7 @@ interface InlineContext {
   ink: string;
 }
 
-export function openLinkExternally(url: string) {
-  Linking.openURL(url).catch(() => {});
-}
+
 
 /** Visible text of an inline tree. Must mirror `renderInline`'s traversal
  * exactly — the veil's span offsets are positions in this string. */
@@ -308,10 +305,10 @@ function MarkdownImage({
   onOpenLink: (url: string) => void;
 }) {
   const image = (
-    <Image
+    <HostImage
       accessibilityLabel={label || undefined}
       resizeMode="contain"
-      source={{ uri: url }}
+      url={url}
       style={styles.image}
     />
   );

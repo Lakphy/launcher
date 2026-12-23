@@ -19,10 +19,10 @@
 //! without ever reflowing, and what keeps the transcript's row measurements
 //! stable while a selection is dragged across it.
 
+use super::host_image::ImageScope;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -445,11 +445,7 @@ impl Palette {
                 "icons/message-square-warning.svg",
                 "Important",
             ),
-            AlertKind::Warning => (
-                hue(dark, 0xD29922, 0x9A6700),
-                "icons/alert.svg",
-                "Warning",
-            ),
+            AlertKind::Warning => (hue(dark, 0xD29922, 0x9A6700), "icons/alert.svg", "Warning"),
             AlertKind::Caution => (
                 hue(dark, 0xF85149, 0xCF222E),
                 "icons/octagon-alert.svg",
@@ -543,12 +539,11 @@ pub fn flatten(
     let mut sub_ranges: Vec<Range<usize>> = Vec::new();
     let mut math = Vec::new();
 
-    let push_merged = |ranges: &mut Vec<Range<usize>>, start: usize, end: usize| match ranges
-        .last_mut()
-    {
-        Some(range) if range.end == start => range.end = end,
-        _ => ranges.push(start..end),
-    };
+    let push_merged =
+        |ranges: &mut Vec<Range<usize>>, start: usize, end: usize| match ranges.last_mut() {
+            Some(range) if range.end == start => range.end = end,
+            _ => ranges.push(start..end),
+        };
 
     for run in runs {
         if run.text.is_empty() {
@@ -1041,9 +1036,8 @@ pub struct Ctx<'a> {
     selection: TranscriptSelection,
     search: Option<SearchHighlights>,
     link_handler: Option<LinkHandler>,
-    /// Optional base directory for resolving relative image paths in local
-    /// Markdown file previews (no blocking I/O on the UI thread).
-    base_dir: Option<PathBuf>,
+    /// Host connection, root and optional Markdown source directory.
+    image_scope: Option<ImageScope>,
     /// Cross-frame flatten cache, when this render has one to consult.
     cache: Option<RenderCache<'a>>,
     next_ordinal: Cell<usize>,
@@ -1072,7 +1066,7 @@ impl<'a> Ctx<'a> {
             selection,
             search: None,
             link_handler: None,
-            base_dir: None,
+            image_scope: None,
             cache: None,
             next_ordinal: Cell::new(0),
             starts_block: Cell::new(true),
@@ -1093,8 +1087,8 @@ impl<'a> Ctx<'a> {
         self
     }
 
-    pub fn with_base_dir(mut self, base_dir: PathBuf) -> Self {
-        self.base_dir = Some(base_dir);
+    pub fn with_image_scope(mut self, image_scope: ImageScope) -> Self {
+        self.image_scope = Some(image_scope);
         self
     }
 
@@ -1137,7 +1131,7 @@ impl<'a> Ctx<'a> {
             selection: self.selection.clone(),
             search: self.search.clone(),
             link_handler: self.link_handler.clone(),
-            base_dir: self.base_dir.clone(),
+            image_scope: self.image_scope.clone(),
             cache: Some(RenderCache::from_view(view)),
             next_ordinal: Cell::new(self.next_ordinal.get()),
             starts_block: Cell::new(self.starts_block.get()),
@@ -1159,7 +1153,7 @@ impl<'a> Ctx<'a> {
             selection: self.selection.clone(),
             search: self.search.clone(),
             link_handler: self.link_handler.clone(),
-            base_dir: self.base_dir.clone(),
+            image_scope: self.image_scope.clone(),
             cache: self.cache,
             next_ordinal: Cell::new(self.next_ordinal.get()),
             starts_block: Cell::new(self.starts_block.get()),
@@ -1181,7 +1175,7 @@ impl<'a> Ctx<'a> {
             selection: self.selection.clone(),
             search: self.search.clone(),
             link_handler: self.link_handler.clone(),
-            base_dir: self.base_dir.clone(),
+            image_scope: self.image_scope.clone(),
             cache: self.cache,
             next_ordinal: Cell::new(self.next_ordinal.get()),
             starts_block: Cell::new(self.starts_block.get()),
@@ -1203,7 +1197,7 @@ impl<'a> Ctx<'a> {
             selection: self.selection.clone(),
             search: self.search.clone(),
             link_handler: self.link_handler.clone(),
-            base_dir: self.base_dir.clone(),
+            image_scope: self.image_scope.clone(),
             cache: self.cache,
             next_ordinal: Cell::new(self.next_ordinal.get()),
             starts_block: Cell::new(self.starts_block.get()),
@@ -1339,7 +1333,7 @@ fn text_element_with_selection(
                     if let Some(url) = urls.get(clicked) {
                         if let Some(handler) = &link_handler {
                             handler(url, window, cx);
-                        } else {
+                        } else if crate::md::host::external(url) {
                             cx.open_url(url);
                         }
                     }
@@ -1520,8 +1514,9 @@ impl gpui::Element for CachedWrappedText {
         let align = style.text_align;
         let flat = self.flat.clone();
         let geometry = self.geometry.clone();
-        let layout_id =
-            window.request_measured_layout(Default::default(), move |known, available, window, _| {
+        let layout_id = window.request_measured_layout(
+            Default::default(),
+            move |known, available, window, _| {
                 let wrap_width = known
                     .width
                     .or(match available.width {
@@ -1586,9 +1581,11 @@ impl gpui::Element for CachedWrappedText {
                     }
                 };
                 let size = block.size;
-                *geometry.0.borrow_mut() = Some((Bounds::new(point(px(0.0), px(0.0)), size), block));
+                *geometry.0.borrow_mut() =
+                    Some((Bounds::new(point(px(0.0), px(0.0)), size), block));
                 size
-            });
+            },
+        );
         (layout_id, align)
     }
 
@@ -1677,8 +1674,8 @@ impl gpui::Element for CachedWrappedText {
             let local_clip_bottom = f32::from(clip.bottom() - bounds.origin.y);
             // Binary-search directly to the first hard line whose bottom edge
             // reaches `local_clip_top` (line `i`'s bottom is `line_tops[i + 1]`).
-            let first_visible = block.line_tops[1..]
-                .partition_point(|&bottom| bottom < local_clip_top);
+            let first_visible =
+                block.line_tops[1..].partition_point(|&bottom| bottom < local_clip_top);
             let has_veil = !self.veil_spans.is_empty();
             for line_ix in first_visible..block.lines.len() {
                 let top = block.line_tops[line_ix];
@@ -1692,10 +1689,8 @@ impl gpui::Element for CachedWrappedText {
                     let end = (start + line.len()).min(self.flat.text.len());
                     let local_veil = local_line_veil_spans(&self.veil_spans, &(start..end));
                     if !local_veil.is_empty() {
-                        let runs = apply_veil(
-                            slice_text_runs(&self.flat.runs, start..end),
-                            &local_veil,
-                        );
+                        let runs =
+                            apply_veil(slice_text_runs(&self.flat.runs, start..end), &local_veil);
                         if let Ok(veiled) = window.text_system().shape_text(
                             SharedString::new(&self.flat.text[start..end]),
                             block.font_size,
@@ -1717,14 +1712,7 @@ impl gpui::Element for CachedWrappedText {
                         }
                     }
                 }
-                let _ = line.paint(
-                    origin,
-                    block.line_height,
-                    *align,
-                    Some(bounds),
-                    window,
-                    cx,
-                );
+                let _ = line.paint(origin, block.line_height, *align, Some(bounds), window, cx);
             }
         }
     }
@@ -2181,7 +2169,10 @@ fn search_block(
         } => {
             // 1 ordinal for the details toggle ID, then 1 for summary text, then children.
             *ordinal += 1;
-            let summary_text = summary.iter().map(|run| run.text.as_str()).collect::<String>();
+            let summary_text = summary
+                .iter()
+                .map(|run| run.text.as_str())
+                .collect::<String>();
             let summary_ord = *ordinal;
             *ordinal += 1;
             if search_text(&summary_text, summary_ord, regex, cap, matches) {
@@ -2197,7 +2188,11 @@ fn search_block(
                 .any(|child| search_block(child, ordinal, regex, cap, matches))
         }),
         Block::DefinitionList { items } => items.iter().any(|item| {
-            let term_text = item.term.iter().map(|r| r.text.as_str()).collect::<String>();
+            let term_text = item
+                .term
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<String>();
             let term_ord = *ordinal;
             *ordinal += 1;
             if search_text(&term_text, term_ord, regex, cap, matches) {
@@ -2298,7 +2293,7 @@ struct MarkdownBlocks {
     selection: TranscriptSelection,
     search: Option<SearchHighlights>,
     link_handler: Option<LinkHandler>,
-    base_dir: Option<PathBuf>,
+    image_scope: Option<ImageScope>,
     math_enabled: bool,
     math_menu: Option<ContextMenuHandle>,
     now: Instant,
@@ -2306,9 +2301,7 @@ struct MarkdownBlocks {
 
 impl MarkdownBlocks {
     fn build_block(&self, block_ix: usize, top_margin: f32, with_veil: bool) -> AnyElement {
-        let veil = with_veil
-            .then(|| self.veil.as_deref())
-            .flatten();
+        let veil = with_veil.then(|| self.veil.as_deref()).flatten();
         let ctx = Ctx {
             row: self.row.clone(),
             palette: &self.palette,
@@ -2318,7 +2311,7 @@ impl MarkdownBlocks {
             selection: self.selection.clone(),
             search: self.search.clone(),
             link_handler: self.link_handler.clone(),
-            base_dir: self.base_dir.clone(),
+            image_scope: self.image_scope.clone(),
             cache: Some(RenderCache {
                 flats: &self.flats,
                 table_layouts: &self.table_layouts,
@@ -2717,7 +2710,7 @@ fn markdown_capped<'a>(
             selection: ctx.selection.clone(),
             search: ctx.search.clone(),
             link_handler: ctx.link_handler.clone(),
-            base_dir: ctx.base_dir.clone(),
+            image_scope: ctx.image_scope.clone(),
             math_enabled: ctx.math_enabled,
             math_menu: ctx.math_menu.clone(),
             now: ctx.now,
@@ -2750,7 +2743,8 @@ fn markdown_capped<'a>(
     let mut prev_block: Option<&Block> = None;
     for (block_ix, block) in leading.iter().enumerate().skip(first) {
         ctx.next_ordinal.set(block_ordinal_base(block_ix));
-        let top_margin = prev_block.map_or(0.0, |prev| block_gap_between(prev, block, &ctx.metrics));
+        let top_margin =
+            prev_block.map_or(0.0, |prev| block_gap_between(prev, block, &ctx.metrics));
         children.push(render_block(block, top_margin, &ctx));
         prev_block = Some(block);
         debug_assert!(
@@ -2826,10 +2820,7 @@ fn render_block(block: &Block, top_margin: f32, ctx: &Ctx) -> AnyElement {
                 .into_any_element()
         }
         Block::Heading {
-            level,
-            runs,
-            align,
-            ..
+            level, runs, align, ..
         } => {
             let (size, line_height, weight) = heading_metrics(*level, &ctx.metrics);
             let color = if *level >= 6 {
@@ -2953,7 +2944,8 @@ fn render_list(
     top_margin: f32,
     ctx: &Ctx,
 ) -> AnyElement {
-    let max_ordered = ordered_start.map(|start| start.saturating_add(items.len().saturating_sub(1) as u64));
+    let max_ordered =
+        ordered_start.map(|start| start.saturating_add(items.len().saturating_sub(1) as u64));
     let has_tasks = items.iter().any(|item| item.task.is_some());
     let task_box = task_checkbox_size(&ctx.metrics);
     let mut marker_width: f32 = match max_ordered {
@@ -3300,7 +3292,12 @@ fn render_definition_list(items: &[DefinitionItem], top_margin: f32, ctx: &Ctx) 
     for item in items {
         let term_key = ctx.next_key();
         let term_flat = ctx.flat(term_key.index, || {
-            flatten(&item.term, ctx.palette, FontWeight::SEMIBOLD, ctx.text_color)
+            flatten(
+                &item.term,
+                ctx.palette,
+                FontWeight::SEMIBOLD,
+                ctx.text_color,
+            )
         });
         let defs = render_block_sequence(&item.definitions, 0.75, ctx);
         rows.push(
@@ -3409,11 +3406,21 @@ fn render_frontmatter(entries: &[(String, String)], top_margin: f32, ctx: &Ctx) 
     for (index, (k, v)) in entries.iter().enumerate() {
         let k_key = ctx.next_key();
         let k_flat = ctx.flat(k_key.index, || {
-            flatten_plain(k.clone(), MONO_FAMILY, FontWeight::MEDIUM, ctx.palette.tertiary)
+            flatten_plain(
+                k.clone(),
+                MONO_FAMILY,
+                FontWeight::MEDIUM,
+                ctx.palette.tertiary,
+            )
         });
         let v_key = ctx.next_key();
         let v_flat = ctx.flat(v_key.index, || {
-            flatten_plain(v.clone(), SANS_FAMILY, FontWeight::NORMAL, ctx.palette.secondary)
+            flatten_plain(
+                v.clone(),
+                SANS_FAMILY,
+                FontWeight::NORMAL,
+                ctx.palette.secondary,
+            )
         });
         rows.push(
             div()
@@ -3464,30 +3471,32 @@ fn render_frontmatter(entries: &[(String, String)], top_margin: f32, ctx: &Ctx) 
         .into_any_element()
 }
 
-/// Resolve an image URL to either a decoded `data:` image, a local file path
-/// (resolved against `ctx.base_dir` when relative), or a remote URL string.
-fn build_img_element(
+/// Only a decoded data URI or a public web URL can be loaded directly.
+pub(crate) fn build_img_element(
     url: &str,
     id: SharedString,
-    base_dir: Option<&PathBuf>,
+    image_scope: Option<&ImageScope>,
 ) -> gpui::Stateful<gpui::Img> {
-    if let Some(decoded) = decode_data_url(url) {
-        return img(decoded).id(id);
-    }
-    let is_remote = url.starts_with("http://")
-        || url.starts_with("https://")
-        || url.starts_with("data:")
-        || url.starts_with("file://");
-    if !is_remote {
-        let path = std::path::Path::new(url);
-        if path.is_absolute() {
-            return img(path.to_path_buf()).id(id);
-        }
-        if let Some(base) = base_dir {
-            return img(base.join(path)).id(id);
-        }
-    }
-    img(url.to_owned()).id(id)
+    let source: gpui::ImageSource = if let Some(decoded) = decode_data_url(url) {
+        decoded.into()
+    } else if super::host::public_image(url) {
+        url.to_owned().into()
+    } else if let (Some(scope), Some(target)) = (image_scope, super::host::file_target(url)) {
+        scope.source(target.path)
+    } else {
+        gpui::ImageSource::from(|_: &mut gpui::Window, _: &mut gpui::App| {
+            Some(Err(gpui::ImageCacheError::from(anyhow::anyhow!(
+                "Unsupported image URL"
+            ))))
+        })
+    };
+    img(source)
+        .with_fallback(|| {
+            div()
+                .child(tr!("files.unavailable_image"))
+                .into_any_element()
+        })
+        .id(id)
 }
 
 /// Wrap an image element in a keyboard- and pointer-accessible link trigger
@@ -3516,7 +3525,7 @@ fn wrap_linked_image(
         .on_click(move |_, window, cx| {
             if let Some(handler) = &click_handler {
                 handler(&click_href, window, cx);
-            } else {
+            } else if crate::md::host::external(&click_href) {
                 cx.open_url(&click_href);
             }
         })
@@ -3524,7 +3533,7 @@ fn wrap_linked_image(
             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                 if let Some(handler) = &key_handler {
                     handler(&key_href, window, cx);
-                } else {
+                } else if crate::md::host::external(&key_href) {
                     cx.open_url(&key_href);
                 }
                 cx.stop_propagation();
@@ -3545,7 +3554,7 @@ fn render_image(item: &ImageItem, top_margin: f32, ctx: &Ctx) -> AnyElement {
         return div().into_any_element();
     };
     let id = SharedString::from(format!("image-{}-{}", key.row, key.index));
-    let mut image = build_img_element(resolved_url, id, ctx.base_dir.as_ref())
+    let mut image = build_img_element(resolved_url, id, ctx.image_scope.as_ref())
         .max_w(relative(1.0))
         .max_h(px(item.height.map_or(MAX_HEIGHT, |h| h.clamp(16.0, 640.0))))
         .rounded(tokens::radius::sm())
@@ -3567,15 +3576,18 @@ fn render_image(item: &ImageItem, top_margin: f32, ctx: &Ctx) -> AnyElement {
         .flex_col()
         .gap(px(4.0))
         .child(image_el)
-        .when(!item.alt.trim().is_empty() && item.link.is_none(), |element| {
-            element.child(
-                div()
-                    .text_size(px((ctx.metrics.text_size - 2.0).max(12.5)))
-                    .line_height(px(ctx.metrics.line_height - 4.0))
-                    .text_color(ctx.palette.ghost)
-                    .child(SharedString::from(item.alt.clone())),
-            )
-        })
+        .when(
+            !item.alt.trim().is_empty() && item.link.is_none(),
+            |element| {
+                element.child(
+                    div()
+                        .text_size(px((ctx.metrics.text_size - 2.0).max(12.5)))
+                        .line_height(px(ctx.metrics.line_height - 4.0))
+                        .text_color(ctx.palette.ghost)
+                        .child(SharedString::from(item.alt.clone())),
+                )
+            },
+        )
         .into_any_element()
 }
 
@@ -3589,7 +3601,7 @@ fn render_image_row(images: &[ImageItem], top_margin: f32, ctx: &Ctx) -> AnyElem
             continue;
         };
         let id = SharedString::from(format!("image-{}-{}", key.row, key.index));
-        let mut image = build_img_element(resolved_url, id, ctx.base_dir.as_ref())
+        let mut image = build_img_element(resolved_url, id, ctx.image_scope.as_ref())
             .max_h(px(item
                 .height
                 .map_or(MAX_INLINE_HEIGHT, |h| h.clamp(14.0, 320.0))))
@@ -3937,12 +3949,7 @@ fn render_mermaid(source: &str, top_margin: f32, ctx: &Ctx) -> AnyElement {
         .into_any_element()
 }
 
-fn render_code_block(
-    language: Option<&str>,
-    code: &str,
-    top_margin: f32,
-    ctx: &Ctx,
-) -> AnyElement {
+fn render_code_block(language: Option<&str>, code: &str, top_margin: f32, ctx: &Ctx) -> AnyElement {
     let key = ctx.next_key();
     // Tokenizing is the most expensive flatten in the document, so a settled
     // code block is exactly the case the cache exists for.
@@ -4160,7 +4167,7 @@ struct VirtualizedTableBody {
     selection: TranscriptSelection,
     search: Option<SearchHighlights>,
     link_handler: Option<LinkHandler>,
-    base_dir: Option<PathBuf>,
+    image_scope: Option<ImageScope>,
     math_enabled: bool,
     math_menu: Option<ContextMenuHandle>,
 }
@@ -4176,7 +4183,7 @@ impl VirtualizedTableBody {
             selection: self.selection.clone(),
             search: self.search.clone(),
             link_handler: self.link_handler.clone(),
-            base_dir: self.base_dir.clone(),
+            image_scope: self.image_scope.clone(),
             cache: Some(RenderCache {
                 flats: &self.flats,
                 table_layouts: &self.table_layouts,
@@ -4579,7 +4586,7 @@ fn render_table(
             selection: ctx.selection.clone(),
             search: ctx.search.clone(),
             link_handler: ctx.link_handler.clone(),
-            base_dir: ctx.base_dir.clone(),
+            image_scope: ctx.image_scope.clone(),
             math_enabled: ctx.math_enabled,
             math_menu: ctx.math_menu.clone(),
         });
@@ -5199,7 +5206,8 @@ mod tests {
         }
 
         let mut source = String::new();
-        source.push_str("```rust\nfn main() {\n    let x = 42;\n    println!(\"{x}\");\n}\n```\n\n");
+        source
+            .push_str("```rust\nfn main() {\n    let x = 42;\n    println!(\"{x}\");\n}\n```\n\n");
         for i in 0..35 {
             source.push_str(&format!(
                 "Paragraph {i}: 这是第 {i} 段中文正文，用于验证长文档块级虚拟化只挂载视口内可见区块。\n\n"
@@ -5396,7 +5404,8 @@ mod tests {
             }
         }
 
-        let mut source = String::from("| ID | Name | Status | Notes |\n| --- | --- | --- | --- |\n");
+        let mut source =
+            String::from("| ID | Name | Status | Notes |\n| --- | --- | --- | --- |\n");
         for i in 0..100 {
             source.push_str(&format!("| {i} | Row-{i} | OK | Detail {i} |\n"));
         }
@@ -5462,12 +5471,7 @@ mod tests {
         impl gpui::Render for Harness {
             fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
                 let palette = Palette::from_theme(&Theme::dark());
-                let ctx = Ctx::new(
-                    "gfm-suite",
-                    &palette,
-                    Metrics::BODY,
-                    self.selection.clone(),
-                );
+                let ctx = Ctx::new("gfm-suite", &palette, Metrics::BODY, self.selection.clone());
                 div()
                     .w(px(640.0))
                     .h(px(2400.0))
@@ -5580,9 +5584,7 @@ FINDME_DETAILS_BODY
     }
 
     #[gpui::test]
-    fn mermaid_source_toggle_switches_between_diagram_and_selectable_code(
-        cx: &mut TestAppContext,
-    ) {
+    fn mermaid_source_toggle_switches_between_diagram_and_selectable_code(cx: &mut TestAppContext) {
         struct Harness {
             markdown: MarkdownView,
             selection: TranscriptSelection,
@@ -5636,7 +5638,10 @@ FINDME_DETAILS_BODY
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert!(ready, "valid mermaid diagram should rasterize on background worker");
+        assert!(
+            ready,
+            "valid mermaid diagram should rasterize on background worker"
+        );
 
         cx.run_until_parked();
         let text_visible = |cx: &gpui::VisualTestContext, text: &str| {
@@ -5678,7 +5683,8 @@ FINDME_DETAILS_BODY
                 registry
                     .entries()
                     .iter()
-                    .any(|e| e.key.index == block_ordinal_base(1) && e.text.as_ref() == "After diagram."),
+                    .any(|e| e.key.index == block_ordinal_base(1)
+                        && e.text.as_ref() == "After diagram."),
                 "block after mermaid must preserve its ordinal"
             );
         });

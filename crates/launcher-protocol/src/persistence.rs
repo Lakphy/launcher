@@ -16,7 +16,56 @@ pub struct ComposerDraftAttachment {
     pub is_dir: bool,
     pub is_image: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tag: Option<crate::attachments::PathTag>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob_reference: Option<String>,
+}
+
+impl From<ComposerDraftAttachment> for crate::model::MessageAttachment {
+    fn from(item: ComposerDraftAttachment) -> Self {
+        let ComposerDraftAttachment {
+            path,
+            mention,
+            name,
+            is_dir,
+            is_image,
+            tag,
+            blob_reference,
+        } = item;
+        Self {
+            path,
+            mention,
+            name,
+            is_dir,
+            is_image,
+            tag,
+            blob_reference,
+        }
+    }
+}
+
+impl From<crate::model::MessageAttachment> for ComposerDraftAttachment {
+    fn from(item: crate::model::MessageAttachment) -> Self {
+        let crate::model::MessageAttachment {
+            path,
+            mention,
+            name,
+            is_dir,
+            is_image,
+            tag,
+            blob_reference,
+        } = item;
+        Self {
+            path,
+            mention,
+            name,
+            is_dir,
+            is_image,
+            tag,
+            blob_reference,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
@@ -30,6 +79,60 @@ pub struct ComposerDraft {
 impl ComposerDraft {
     pub fn is_empty(&self) -> bool {
         self.text.is_empty() && self.attachments.is_empty()
+    }
+
+    /// A pending tag belongs to a live editor and transfer. A saved draft
+    /// has no way to resume it. Remove only verified U+FFFC intervals, not
+    /// arbitrary text at stale offsets, and rebase later UTF-16 path tags.
+    pub fn strip_pending_paths(&mut self) {
+        use crate::attachments::PathSource;
+        if !self.attachments.iter().any(|item| {
+            item.tag
+                .as_ref()
+                .is_some_and(|t| t.source == PathSource::Pending)
+        }) {
+            return;
+        }
+        let mut remaining = self.text.as_str();
+        let mut text = String::with_capacity(remaining.len());
+        let mut offset = 0;
+        let mut removed = 0;
+        self.attachments.retain_mut(|item| {
+            let Some(tag) = item.tag.as_mut() else {
+                return true;
+            };
+            if tag.source != PathSource::Pending {
+                tag.start = tag.start.saturating_sub(removed);
+                tag.end = tag.end.saturating_sub(removed);
+                return true;
+            }
+            while offset < tag.start && !remaining.is_empty() {
+                let ch = remaining.chars().next().unwrap();
+                text.push(ch);
+                remaining = &remaining[ch.len_utf8()..];
+                offset += ch.len_utf16();
+            }
+            if offset == tag.start
+                && tag.end == offset + 1
+                && let Some(rest) = remaining.strip_prefix('\u{fffc}')
+            {
+                remaining = rest;
+                offset += 1;
+                removed += 1;
+            }
+            false
+        });
+        text.push_str(remaining);
+        // A paste consisting exclusively of pending files also inserts a
+        // single space between each pair. Do not create a whitespace draft.
+        if self.attachments.is_empty()
+            && removed > 1
+            && text.len() == removed - 1
+            && self.text.split(' ').all(|entry| entry == "\u{fffc}")
+        {
+            text.clear();
+        }
+        self.text = text;
     }
 
     /// A content version covers the text and the ordered attachment metadata.
@@ -132,6 +235,15 @@ impl ComposerDraftKey {
 }
 
 impl ComposerDrafts {
+    pub fn strip_pending_paths(&mut self) {
+        for drafts in [&mut self.sessions, &mut self.new_sessions] {
+            drafts.retain(|_, draft| {
+                draft.strip_pending_paths();
+                !draft.is_empty()
+            });
+        }
+    }
+
     pub fn get_for(&self, session: &AgentSession) -> Option<&ComposerDraft> {
         self.get(ComposerDraftKey::for_session(session))
     }

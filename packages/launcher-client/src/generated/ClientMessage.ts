@@ -20,6 +20,10 @@ probeOnly?: boolean, supportsResync?: boolean, supportsChunks?: boolean,
  */
 supportsProviderReceipts?: boolean,
 /**
+ * This client only observes queued turns and background work.
+ */
+supportsDaemonRuntime?: boolean,
+/**
  * Negotiated attachment socket. It carries no subscription or replay.
  */
 transferOnly?: boolean, } | { "type": "resumePage", cursors: Array<ReplayCursor>, } | { "type": "request" } & Request | { "type": "shutdown" };

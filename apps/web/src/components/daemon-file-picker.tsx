@@ -1,8 +1,8 @@
 import * as stylex from '@stylexjs/stylex'
-import { toast } from '@ui-sdk/react/toast'
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Virtuoso } from 'react-virtuoso'
-import { browseDaemonDirectory, type DaemonDirectory } from '@/lib/daemon-api'
+import { browseHostDirectory, hostFileOwner } from '@launcher/client'
+import { useInfiniteQuery } from '@tanstack/react-query'
+import { useMemo, useRef, useState } from 'react'
+import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso'
 import { useDaemon } from '@/lib/daemon-context'
 import { useI18n } from '@/lib/i18n'
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
@@ -134,91 +134,106 @@ const styles = stylex.create({
   },
 })
 
-export function DaemonFilePicker({
-  open,
-  onOpenChange,
-  mode,
-  workspacePath,
-  onSelect,
-}: {
+interface PickerProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   mode: 'directory' | 'file' | 'attachment'
   workspacePath?: string | null
   onSelect: (path: string) => void
-}) {
-  const { t } = useI18n()
-  const { client } = useDaemon()
-  const workspaceBase = workspacePath ?? null
-  const [directory, setDirectory] = useState<DaemonDirectory | null>(null)
-  const [navState, setNavState] = useState<{ base: string | null; path: string | null }>({
-    base: workspaceBase,
-    path: workspaceBase,
-  })
-  const currentPath = navState.base === workspaceBase ? navState.path : workspaceBase
-  const setCurrentPath = useCallback(
-    (path: string | null) => setNavState({ base: workspaceBase, path }),
-    [workspaceBase],
+}
+
+export function DaemonFilePicker(props: PickerProps) {
+  const { client, config, connectionCount } = useDaemon()
+  // Start with the new workspace before the first request on a replacement
+  // connection. An effect would first submit the previous host's directory.
+  const scope = JSON.stringify([
+    config?.address, hostFileOwner(client), connectionCount, client?.generation, props.mode, props.workspacePath,
+  ])
+  return (
+    <ModalDialog open={props.open} onOpenChange={props.onOpenChange} size="xl" xstyle={styles.dialog}>
+      <PickerContents key={scope} {...props} />
+    </ModalDialog>
   )
-  const [loadedKey, setLoadedKey] = useState<string | null>(null)
+}
+
+function PickerContents({ open, onOpenChange, mode, workspacePath, onSelect }: PickerProps) {
+  const { t } = useI18n()
+  const { client, config, connectionCount, phase } = useDaemon()
+  const [path, setPath] = useState(workspacePath ?? null)
+  const [typedPath, setTypedPath] = useState<string | null>(null)
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
   const [filter, setFilter] = useState('')
-  const requestKey = open ? (currentPath ?? '__HOME__') : null
-  const loading = Boolean(open && client && loadedKey !== requestKey)
+  const [hidden, setHidden] = useState(false)
+  const list = useRef<VirtuosoHandle>(null)
+  const rows = useRef(new Map<number, HTMLButtonElement>())
+  const pendingFocus = useRef<number | null>(null)
+  const [cursor, setCursor] = useState(0)
+  // Dialog content stays mounted through its exit animation. Keep the last
+  // listing visible while stopping requests and selection on close.
+  const connected = !!client && phase === 'connected'
+  const active = open && connected
+  const generation = client?.generation
+  const owner = hostFileOwner(client)
+  const pages = useInfiniteQuery({
+    queryKey: ['daemon', config?.address, 'directory-page', owner, connectionCount, generation, path, mode, filter, hidden],
+    queryFn: ({ pageParam }) => browseHostDirectory(client!, path, filter, hidden, mode === 'directory', pageParam),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_cursor,
+    enabled: active,
+    gcTime: 0,
+    retry: false,
+    refetchOnWindowFocus: false,
+  })
+  const directory = connected ? pages.data?.pages[0] : undefined
+  const draft = typedPath ?? directory?.path ?? path ?? ''
+  const entries = useMemo(() => pages.data?.pages.flatMap((page) => page.entries) ?? [], [pages.data])
+  const selected = entries.find((entry) => entry.absolutePath === selectedPath)
+  const target = directory && !pages.isError
+    ? selected && (!selected.isDir || mode !== 'file') ? selected.absolutePath : mode !== 'file' ? directory.path : null
+    : null
 
-  function navigateTo(nextPath: string | null) {
+  function resetSelection() {
+    pendingFocus.current = null
+    setCursor(0)
     setSelectedPath(null)
-    setFilter('')
-    setCurrentPath(nextPath)
   }
 
-  useEffect(() => {
-    if (!open || !client) return
-    let cancelled = false
-    const key = currentPath ?? '__HOME__'
-    void browseDaemonDirectory(client, currentPath)
-      .then((dir) => {
-        if (cancelled) return
-        setDirectory(dir)
-        setCurrentPath(dir.path)
-        setLoadedKey(dir.path)
-      })
-      .catch((cause) => {
-        if (cancelled) return
-        setLoadedKey(key)
-        toast.error(cause instanceof Error ? cause.message : String(cause))
-      })
-    return () => {
-      cancelled = true
+  function focusEntry(index: number) {
+    if (entries.length === 0) return
+    const next = Math.max(0, Math.min(index, entries.length - 1))
+    setCursor(next)
+    const node = rows.current.get(next)
+    if (node) node.focus()
+    else {
+      pendingFocus.current = next
+      list.current?.scrollToIndex({ index: next, align: 'center' })
     }
-  }, [open, client, currentPath, setCurrentPath])
+  }
 
-  const entries = useMemo(() => {
-    const q = filter.trim().toLowerCase()
-    const raw = directory?.entries ?? []
-    return raw.filter((entry) => {
-      if (mode === 'directory' && !entry.isDir) return false
-      if (q && !entry.name.toLowerCase().includes(q)) return false
-      return true
-    })
-  }, [directory, filter, mode])
+  function navigateTo(nextPath: string | null) {
+    if (!active) return
+    resetSelection()
+    setFilter('')
+    setTypedPath(null)
+    if (nextPath === path && !filter) void pages.refetch()
+    setPath(nextPath)
+  }
 
   const title =
     mode === 'directory'
       ? t('picker.choose_folder')
       : mode === 'attachment'
         ? t('picker.attach_path')
-        : t('picker.open_file')
+        : t('file_picker.show_files')
 
-  function confirmSelection() {
-    const target = selectedPath ?? (mode === 'directory' ? directory?.path ?? null : null)
-    if (!target) return
-    onSelect(target)
+  function confirmSelection(value = target) {
+    if (!value || !active || !client?.connected || client.generation !== generation || owner !== hostFileOwner(client) || pages.isError || draft !== directory?.path) return
+    onSelect(value)
     onOpenChange(false)
   }
 
   return (
-    <ModalDialog open={open} onOpenChange={onOpenChange} size="xl" xstyle={styles.dialog}>
+    <>
       <div {...stylex.props(styles.header)}>
         <ModalTitle>{title}</ModalTitle>
         <IconButton icon="x" size="sm" aria-label={t('actions.close')} onClick={() => onOpenChange(false)} />
@@ -234,12 +249,37 @@ export function DaemonFilePicker({
         />
         <TextField
           size="compact"
+          aria-label={t('file_picker.path')}
+          value={draft}
+          onChange={(e) => setTypedPath(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') navigateTo(draft.trim() ? draft : null) }}
+          xstyle={styles.flex1}
+        />
+        <Button size="sm" disabled={!active} onClick={() => navigateTo(draft.trim() ? draft : null)}>{t('file_picker.go')}</Button>
+      </div>
+      <div {...stylex.props(styles.toolbar)}>
+        <TextField
+          size="compact"
           leadingIcon="search"
+          aria-label={t('picker.filter_placeholder')}
           value={filter}
-          onChange={(e) => setFilter(e.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'ArrowDown' || event.key === 'Enter') {
+              event.preventDefault()
+              focusEntry(0)
+            }
+          }}
+          onChange={(e) => { resetSelection(); setFilter(e.target.value) }}
           placeholder={t('picker.filter_placeholder')}
           xstyle={styles.flex1}
         />
+        <label {...stylex.props(styles.locBtn)}>
+          <input type="checkbox" checked={hidden} onChange={(e) => {
+            resetSelection()
+            setHidden(e.target.checked)
+          }} />
+          {t('file_picker.hidden')}
+        </label>
       </div>
 
       <div {...stylex.props(styles.body)}>
@@ -264,35 +304,75 @@ export function DaemonFilePicker({
           </button>
           <button
             type="button"
-            onClick={() => navigateTo('/')}
+            disabled={!directory?.filesystem_root}
+            onClick={() => navigateTo(directory?.filesystem_root ?? null)}
             {...stylex.props(styles.locBtn)}
           >
             <LauncherIcon name="server" size="sm" />
-            <span>/</span>
+            <span>{t('file_picker.file_system')}</span>
           </button>
         </div>
 
         <div {...stylex.props(styles.listPane)}>
-          {loading ? (
+          {!connected || pages.error ? (
+            <div role="alert" style={{ padding: 12 }}>
+              {pages.error?.message ?? t('file_picker.daemon_disconnected')}
+              <Button size="sm" disabled={!active} onClick={() => void pages.refetch()}>
+                {t('file_picker.refresh')}
+              </Button>
+            </div>
+          ) : pages.isPending ? (
             <div style={{ padding: 20, textAlign: 'center', fontSize: 12 }}>
               <LauncherIcon name="loaderCircle" size="sm" spin />
             </div>
           ) : (
             <Virtuoso
+              ref={list}
+              key={JSON.stringify([path, filter, hidden])}
               style={{ flex: 1 }}
+              endReached={() => {
+                if (active && pages.hasNextPage && !pages.isFetching) void pages.fetchNextPage()
+              }}
+              components={{ Footer: () => pages.hasNextPage ?
+                <Button size="sm" disabled={!active || pages.isFetching} onClick={() => void pages.fetchNextPage()}>
+                  {t('file_picker.more')}
+                </Button> : null,
+                EmptyPlaceholder: () => <div style={{ padding: 12 }}>{t('file_picker.no_matching_items')}</div>,
+              }}
               data={entries}
-              itemContent={(_idx, entry) => {
+              itemContent={(index, entry) => {
                 const isSelected = selectedPath === entry.absolutePath
                 return (
                   <button
                     type="button"
-                    onClick={() => setSelectedPath(entry.absolutePath)}
-                    onDoubleClick={() => {
-                      if (entry.isDir) {
+                    ref={(node) => {
+                      if (!node) { rows.current.delete(index); return }
+                      rows.current.set(index, node)
+                      if (pendingFocus.current === index) {
+                        pendingFocus.current = null
+                        node.focus()
+                      }
+                    }}
+                    tabIndex={index === Math.min(cursor, entries.length - 1) ? 0 : -1}
+                    onFocus={() => setCursor(index)}
+                    aria-pressed={isSelected}
+                    onClick={() => entry.isDir ? navigateTo(entry.absolutePath) : setSelectedPath(entry.absolutePath)}
+                    onDoubleClick={() => { if (!entry.isDir) confirmSelection(entry.absolutePath) }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'ArrowUp' || event.key === 'ArrowDown' ||
+                          event.key === 'Home' || event.key === 'End') {
+                        event.preventDefault()
+                        focusEntry(event.key === 'Home' ? 0 : event.key === 'End' ? entries.length - 1
+                          : index + (event.key === 'ArrowDown' ? 1 : -1))
+                      } else if (event.key === 'ArrowLeft' && directory?.parent) {
+                        event.preventDefault()
+                        navigateTo(directory.parent)
+                      } else if (entry.isDir && event.key === 'ArrowRight') {
+                        event.preventDefault()
                         navigateTo(entry.absolutePath)
-                      } else if (mode !== 'directory') {
-                        onSelect(entry.absolutePath)
-                        onOpenChange(false)
+                      } else if (!entry.isDir && event.key === 'Enter') {
+                        event.preventDefault()
+                        confirmSelection(entry.absolutePath)
                       }
                     }}
                     {...stylex.props(styles.entryRow, isSelected && styles.entrySelected)}
@@ -322,13 +402,13 @@ export function DaemonFilePicker({
           <Button
             variant="primary"
             size="sm"
-            disabled={!selectedPath && mode !== 'directory'}
-            onClick={confirmSelection}
+            disabled={!active || !target || draft !== directory?.path}
+            onClick={() => confirmSelection()}
           >
             {mode === 'directory' ? t('actions.select_folder') : t('actions.select')}
           </Button>
         </div>
       </div>
-    </ModalDialog>
+    </>
   )
 }

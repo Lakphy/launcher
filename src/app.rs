@@ -22,7 +22,6 @@ use uuid::Uuid;
 use crate::composer_complete::{FileEntry, SlashCommand};
 use crate::computer_use::{
     ComputerPermissions, ComputerTarget, ComputerUsePhase, ComputerUseState,
-    PendingComputerApproval,
 };
 use crate::driver::{self, DriverHandle, DriverStartOptions, SessionOptions};
 use crate::git_branch::BranchSnapshot;
@@ -395,29 +394,6 @@ fn paused_toast_duration(remaining: Duration, elapsed: Duration) -> Duration {
         .max(MINIMUM_TOAST_RESUME_DURATION)
 }
 
-/// A file dropped onto the composer, staged as a chip until the next
-/// submission carries it as an `@` mention.
-#[derive(Clone, Debug)]
-struct ComposerAttachment {
-    /// Materialized path on the daemon host. This is the only path sent to a
-    /// provider or persisted with a task.
-    path: PathBuf,
-    /// Ephemeral decoded client image used only for an immediate preview after
-    /// upload. It is never persisted or sent to the daemon.
-    client_preview_image: Option<Arc<gpui::Image>>,
-    /// What the submission sends: relative to the project root when the file
-    /// is inside it, absolute otherwise, directories with a trailing slash.
-    mention: String,
-    /// Basename drawn on the chip.
-    name: SharedString,
-    is_dir: bool,
-    /// Whether the chip shows a thumbnail. Decided by extension at drop time
-    /// so render never touches the filesystem.
-    is_image: bool,
-    /// Daemon-issued durable reference retained by task persistence.
-    blob_reference: Option<String>,
-}
-
 #[derive(Clone, Debug)]
 enum RemoteImageState {
     Loading,
@@ -457,6 +433,23 @@ impl ComposerSubmission {
     }
 
     fn resolve_once(&mut self, transport: String) {
+        // A host object named "/review" is not a typed slash command.
+        if self
+            .attachments
+            .first()
+            .and_then(|item| item.tag.as_ref())
+            .is_some_and(|tag| {
+                tag.start
+                    <= self
+                        .prompt
+                        .chars()
+                        .take_while(|c| c.is_whitespace())
+                        .map(char::len_utf16)
+                        .sum::<usize>()
+            })
+        {
+            return;
+        }
         if self.prompt != transport {
             let typed = std::mem::replace(&mut self.prompt, transport);
             self.display_content.get_or_insert(typed);
@@ -679,6 +672,8 @@ struct PreparedSubmission {
 /// worktree path by the background preparation task.
 struct DriverStartRequest {
     session_id: Uuid,
+    project_id: Uuid,
+    expected_runtime_id: Option<Uuid>,
     provider: ProviderKind,
     options: DriverStartOptions,
     event_wake: smol::channel::Sender<()>,
@@ -700,6 +695,7 @@ struct RuntimeSnapshot {
 }
 
 struct RemoteTaskStateSnapshot {
+    home_directory: Option<PathBuf>,
     resync: HashSet<Uuid>,
     runtimes: HashMap<Uuid, RuntimeSnapshot>,
     source: Option<launcher_client::DaemonClient>,
@@ -846,6 +842,10 @@ impl Render for LauncherPane {
 
 struct RightPanelFileEditor {
     state: Entity<TextInput>,
+    /// The host that supplied the disk baseline. A path and byte version
+    /// alone cannot identify a file on two different machines.
+    source: Option<launcher_client::DaemonClient>,
+    host_changed: bool,
     /// A planned worktree initially displays the original project's files.
     /// A dirty buffer must never follow the task into a different checkout.
     workspace: Option<PathBuf>,
@@ -853,6 +853,7 @@ struct RightPanelFileEditor {
     /// A read from an older daemon with no conditional-write support is read-only.
     version: Option<String>,
     saves: right_panel::EditorSaves,
+    draft: Option<editor_draft::DraftWriter>,
     dirty: bool,
     /// A read is in flight on the background executor. Set from the moment the
     /// editor is created, because `render` may not touch the filesystem: until
@@ -1002,10 +1003,8 @@ struct SessionRuntime {
     stream_remeasure_pending: bool,
     pending_permission: Option<PendingPermission>,
     pending_user_input: Option<PendingUserInput>,
-    pending_computer_approval: Option<PendingComputerApproval>,
     /// Back-to-front stack of window previews captured during the active turn.
     computer_use_previews: Vec<ComputerUsePreview>,
-    computer_session_grants: HashSet<String>,
     last_driver_error: Option<String>,
     /// When this session last sent or received anything, for idle reaping.
     last_active_at: Instant,
@@ -1209,6 +1208,9 @@ pub struct Launcher {
     daemon_origins_input: Entity<TextInput>,
     daemon_web_password_input: Entity<TextInput>,
     daemon_reconfigure_pending: bool,
+    quit_check_pending: bool,
+    update_check_pending: bool,
+    child_drain: Option<launcher_client::ChildDrain>,
     service: service::ServiceState,
     daemon_token_revealed: bool,
     page_focus: FocusHandle,
@@ -1229,8 +1231,8 @@ pub struct Launcher {
     updater_button_animation_from_reveal: f32,
     updater_button_animation_generation: u64,
     probes: Vec<ProviderProbe>,
-    provider_probe_tx: Sender<(u64, ProviderProbe)>,
-    provider_probe_events: Receiver<(u64, ProviderProbe)>,
+    provider_probe_tx: Sender<(launcher_client::DaemonClient, u64, ProviderProbe)>,
+    provider_probe_events: Receiver<(launcher_client::DaemonClient, u64, ProviderProbe)>,
     provider_actions: HashMap<ProviderKind, ProviderAction>,
     provider_update_progress: HashMap<ProviderKind, ProviderUpdateProgress>,
     provider_model_discoveries: HashSet<ProviderKind>,
@@ -1239,17 +1241,28 @@ pub struct Launcher {
     /// CLI version per provider, probed off-thread. Missing key means the
     /// probe has not answered yet; `None` means it ran and found nothing.
     provider_versions: HashMap<ProviderKind, Option<String>>,
-    provider_version_tx: Sender<(ProviderKind, Option<String>)>,
-    provider_version_events: Receiver<(ProviderKind, Option<String>)>,
+    provider_version_tx: Sender<(
+        launcher_client::DaemonClient,
+        u64,
+        ProviderKind,
+        Option<String>,
+    )>,
+    provider_version_events: Receiver<(
+        launcher_client::DaemonClient,
+        u64,
+        ProviderKind,
+        Option<String>,
+    )>,
     /// Providers with a version probe in flight, so a re-detect cannot stack
     /// a second subprocess on one that has not answered.
     provider_version_probes_pending: HashSet<ProviderKind>,
     /// Fast provider detection results from the daemon, including its cached
     /// model catalog. Live discovery revalidates these probes afterward.
-    provider_detection_tx: Sender<ProviderProbe>,
-    provider_detection_events: Receiver<ProviderProbe>,
+    provider_detection_tx: Sender<(launcher_client::DaemonClient, u64, ProviderProbe)>,
+    provider_detection_events: Receiver<(launcher_client::DaemonClient, u64, ProviderProbe)>,
     /// Providers the running re-detection has not answered for yet; empty
     /// means no re-detection is in flight.
+    provider_detection_generation: u64,
     provider_detection_remaining: usize,
     /// When provider detection last completed, for the page's "Checked" label.
     provider_detection_checked_at: Option<Instant>,
@@ -1269,9 +1282,16 @@ pub struct Launcher {
     /// Bumped whenever `provider_reported_commands` or session available commands
     /// change, so provider-page caches invalidate cleanly.
     provider_reported_commands_generation: u64,
+    computer_peer: launcher_client::DaemonClient,
     computer_permissions: ComputerPermissions,
-    computer_permission_tx: Sender<Result<ComputerPermissions, String>>,
-    computer_permission_events: Receiver<Result<ComputerPermissions, String>>,
+    computer_permission_tx: Sender<(
+        launcher_client::DaemonClient,
+        Result<ComputerPermissions, String>,
+    )>,
+    computer_permission_events: Receiver<(
+        launcher_client::DaemonClient,
+        Result<ComputerPermissions, String>,
+    )>,
     computer_permission_request_pending: bool,
     quota_page: quota::QuotaPage,
     /// Account quota snapshots shared by settings and the composer.
@@ -1338,13 +1358,6 @@ pub struct Launcher {
     /// The chart plot's window bounds, written during paint so the mouse-move
     /// handler can map positions to day indices.
     usage_chart_bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
-    computer_use_app_icons: RefCell<HashMap<String, Option<std::sync::Arc<gpui::Image>>>>,
-    computer_use_app_icon_loads: RefCell<HashSet<String>>,
-    /// Installed folder-capable apps for the header's "open project in"
-    /// control, icons included, resolved once at launch on the background
-    /// executor. Render only reads this; empty means not resolved yet (or
-    /// nothing to offer) and hides the control.
-    open_in_apps: Rc<Vec<crate::platform::ExternalApp>>,
     model_picker_tab: ModelPickerTab,
     /// Keyboard cursor over the model picker's filtered rows. `None` means the
     /// keyboard has not moved yet, so `enter` takes the first row.
@@ -1369,6 +1382,11 @@ pub struct Launcher {
     project_search: Entity<TextInput>,
     /// Keyboard cursor over the project picker's rows, then its pinned
     /// actions. `None` means the keyboard has not moved yet.
+    host_picker: Option<host_picker::HostPicker>,
+    host_images: md::host_image::HostImages,
+    host_navigation: u64,
+    host_location: Option<(Uuid, String, usize, usize)>,
+    host_source: Option<(Uuid, String)>,
     project_picker_highlight: Option<usize>,
     project_picker_list_state: ListState,
     project_picker_row_cache: RefCell<Vec<Uuid>>,
@@ -1426,9 +1444,11 @@ pub struct Launcher {
     /// has no `Context` to rebuild the drawn index itself.
     composer_sources_stale: bool,
     composer_autocomplete: autocomplete::AutocompleteUi,
-    /// Files dropped onto the composer, drawn as chips above the input and
-    /// drained into the next submission.
-    composer_attachments: Vec<ComposerAttachment>,
+    /// Cancellable inline path imports, keyed by the stable tag id.
+    path_uploads: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
+    /// User-requested device saves. Only their names and cancellation flags
+    /// are needed for the floating transfer controls.
+    path_downloads: HashMap<Uuid, (SharedString, Arc<std::sync::atomic::AtomicBool>)>,
     /// Window-modal expansion of an image attachment. The path is already
     /// cached attachment metadata; render never probes the filesystem.
     image_preview: Option<image_preview::ImagePreviewState>,
@@ -1442,12 +1462,18 @@ pub struct Launcher {
     event_wake_tx: smol::channel::Sender<()>,
     task_state_sync_tx: Sender<Result<RemoteTaskStateSnapshot, String>>,
     task_state_sync_events: Receiver<Result<RemoteTaskStateSnapshot, String>>,
-    daemon_settings_sync_tx: Sender<launcher_client::DaemonSettings>,
-    daemon_settings_sync_events: Receiver<launcher_client::DaemonSettings>,
-    daemon_provider_config_tx: Sender<ProviderKind>,
-    daemon_provider_config_events: Receiver<ProviderKind>,
-    daemon_quota_tx: Sender<ProviderKind>,
-    daemon_quota_events: Receiver<ProviderKind>,
+    daemon_settings_sync_tx: Sender<(
+        launcher_client::DaemonClient,
+        launcher_client::DaemonSettings,
+    )>,
+    daemon_settings_sync_events: Receiver<(
+        launcher_client::DaemonClient,
+        launcher_client::DaemonSettings,
+    )>,
+    daemon_provider_config_tx: Sender<(launcher_client::DaemonClient, ProviderKind)>,
+    daemon_provider_config_events: Receiver<(launcher_client::DaemonClient, ProviderKind)>,
+    daemon_quota_tx: Sender<(launcher_client::DaemonClient, ProviderKind)>,
+    daemon_quota_events: Receiver<(launcher_client::DaemonClient, ProviderKind)>,
     runtimes: HashMap<Uuid, SessionRuntime>,
     runtime_attach_pending: HashSet<Uuid>,
     runtime_attach_misses: HashMap<Uuid, u8>,
@@ -1756,8 +1782,11 @@ mod commit_dialog;
 mod components;
 mod composer;
 mod drafts;
+mod editor_draft;
 mod file_search;
 mod goal_dialog;
+mod host_picker;
+mod host_preview;
 mod image_preview;
 mod project_picker;
 mod provider_editors;
@@ -1792,6 +1821,7 @@ pub use command_palette::init as init_command_palette;
 pub use commit_dialog::init as init_commit_dialog_keys;
 use components::*;
 pub use goal_dialog::init as init_goal_dialog_keys;
+use host_picker::HostPickerMode;
 pub use image_preview::init as init_image_preview_keys;
 use project_picker::ProjectPickerSite;
 pub use provider_editors::init as init_provider_editor_keys;
@@ -1836,46 +1866,6 @@ pub(super) fn next_time_label_change(sessions: &[AgentSession], now: u64) -> Opt
         }
     }
     next
-}
-
-fn migrate_legacy_projectless_projects(
-    state: &mut PersistedState,
-    workspace: &launcher_client::WorkspaceClient,
-) -> (bool, Option<anyhow::Error>) {
-    let legacy_indices = state
-        .projects
-        .iter()
-        .enumerate()
-        .filter_map(|(index, project)| {
-            crate::projectless::needs_migration(&project.path).then_some(index)
-        })
-        .collect::<Vec<_>>();
-    if legacy_indices.is_empty() {
-        return (false, None);
-    }
-
-    let mut changed = false;
-    for index in legacy_indices {
-        let path = state.projects[index].path.clone();
-        let response = workspace
-            .request(launcher_client::WorkspaceOperation::MigrateProjectlessWorkspace { path });
-        let cwd = match response {
-            Ok(launcher_client::WorkspaceResult::ProjectlessWorkspace { cwd }) => cwd,
-            Ok(_) => {
-                return (
-                    changed,
-                    Some(anyhow::anyhow!(
-                        "the daemon returned an invalid projectless response"
-                    )),
-                );
-            }
-            Err(error) => return (changed, Some(error)),
-        };
-        state.projects[index].name = Project::PROJECTLESS_NAME.to_owned();
-        state.projects[index].path = cwd;
-        changed = true;
-    }
-    (changed, None)
 }
 
 impl Launcher {
@@ -1934,14 +1924,23 @@ impl Launcher {
         match event {
             crate::updater::UpdaterEvent::StatusChanged(status) => {
                 self.updater_status = status;
+                if status != crate::updater::UpdateStatus::Updating {
+                    self.child_drain.take();
+                }
                 self.reset_updater_button_animation();
             }
+            #[cfg(target_os = "macos")]
+            crate::updater::UpdaterEvent::ReadyToInstall(id) => {
+                self.prepare_desktop_update(Some(id), cx);
+            }
             crate::updater::UpdaterEvent::UpToDate => {
+                self.child_drain.take();
                 self.updater_status = crate::updater::UpdateStatus::Idle;
                 self.reset_updater_button_animation();
                 self.show_success_toast(tr!("updater.up_to_date"));
             }
             crate::updater::UpdaterEvent::Failed(error) => {
+                self.child_drain.take();
                 launcher_diagnostics::failure("updater.failed", &error);
                 self.updater_status = crate::updater::UpdateStatus::Idle;
                 self.reset_updater_button_animation();
@@ -2099,7 +2098,6 @@ impl Launcher {
         cx: &mut App,
         daemon: launcher_client::DaemonSupervisor,
     ) -> Entity<Self> {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let (event_wake_tx, event_wake_events) = smol::channel::bounded(1);
         let mut store = StateStore::remote(daemon.clone());
         store.set_save_wake(event_wake_tx.clone());
@@ -2113,16 +2111,11 @@ impl Launcher {
                     launcher_diagnostics::failed("draft.load_failed", &error);
                     ComposerDrafts::default()
                 }),
-                store.load_or_fresh(cwd),
+                store.load_or_fresh(),
             )
         };
-        let home_directory = crate::projectless::home_directory();
+        let home_directory = store.host_home();
         state.apply_daemon_settings(daemon.settings());
-        if !daemon.is_remote()
-            && let Err(error) = daemon.update_settings(state.daemon_settings())
-        {
-            launcher_diagnostics::failed("settings.migration_failed", error.root_cause());
-        }
         crate::i18n::set_language(state.language);
         // Chrome text is authored in `sp` rems against the default UI font
         // size, so the window's rem size *is* the UI font size setting.
@@ -2197,18 +2190,6 @@ impl Launcher {
         let sidebar_pane = LauncherPane::new(Launcher::sidebar_pane_content, cx);
         let transcript_pane = LauncherPane::new(Launcher::transcript_pane_content, cx);
         let right_panel_pane = LauncherPane::new(Launcher::right_panel_pane_content, cx);
-        let workspace_client = launcher_client::WorkspaceClient::new(daemon.client());
-        let (projectless_migrated, projectless_migration_error) =
-            migrate_legacy_projectless_projects(&mut state, &workspace_client);
-        let projectless_save_error = projectless_migrated
-            .then(|| store.save(&state).err())
-            .flatten();
-        let startup_toast = projectless_migration_error
-            .map(|error| tr!("errors.move_projectless_task", error = error))
-            .or_else(|| {
-                projectless_save_error
-                    .map(|error| tr!("errors.save_projectless_migration", error = error))
-            });
         let sidebar_visible = state.sidebar_visible;
         let right_panel_visible = state.right_panel_visible;
         let sidebar_width = sanitize_panel_width(
@@ -2298,17 +2279,9 @@ impl Launcher {
             .and_then(|session| composer_drafts.get_for(session))
             .cloned()
             .unwrap_or_default();
-        let crate::persistence::ComposerDraft {
-            text: initial_composer_text,
-            attachments: initial_composer_attachments,
-        } = initial_composer_draft;
-        if !initial_composer_text.is_empty() {
-            composer.update(cx, |input, cx| input.set_content(initial_composer_text, cx));
-        }
-        let composer_attachments = initial_composer_attachments
-            .into_iter()
-            .map(ComposerAttachment::from)
-            .collect();
+        composer.update(cx, |input, cx| {
+            input.set_path_draft(initial_composer_draft, cx)
+        });
         let probes = ProviderKind::ALL
             .into_iter()
             .map(|provider| ProviderProbe {
@@ -2330,31 +2303,6 @@ impl Launcher {
         let (daemon_settings_sync_tx, daemon_settings_sync_events) = unbounded();
         let (daemon_provider_config_tx, daemon_provider_config_events) = unbounded();
         let (daemon_quota_tx, daemon_quota_events) = unbounded();
-        #[cfg(target_os = "macos")]
-        if crate::computer_use::is_available() {
-            let computer_permission_tx = computer_permission_tx.clone();
-            let event_wake = event_wake_tx.clone();
-            let daemon = daemon.client();
-            std::thread::Builder::new()
-                .name("launcher-computer-permission-probe".into())
-                .spawn(move || {
-                    let result = match daemon.request(
-                        Uuid::nil(),
-                        Uuid::nil(),
-                        launcher_client::Command::ProbeComputerPermissions { prompt: false },
-                    ) {
-                        Ok(launcher_client::ResponsePayload::ComputerPermissions {
-                            permissions,
-                        }) => Ok(permissions),
-                        Ok(_) => Err("the daemon returned an invalid permission response".into()),
-                        Err(error) => Err(error.to_string()),
-                    };
-                    if computer_permission_tx.send(result).is_ok() {
-                        signal_event_pump(&event_wake);
-                    }
-                })
-                .ok();
-        }
         let model_picker_tab = ModelPickerTab::Provider(
             state
                 .selected_session
@@ -2479,6 +2427,11 @@ impl Launcher {
 
             cx.observe_window_activation(window, |this: &mut Self, window, cx| {
                 if window.is_window_active() {
+                    if this.active_page.is_none()
+                        && this.selected_session().is_some_and(|s| s.detail_loaded)
+                    {
+                        this.clear_selected_session_unread();
+                    }
                     this.reload_clean_right_panel_file_editors(cx);
                     // The working tree and branch may have moved while another
                     // app had focus — a checkout in a terminal, an edit in an
@@ -2519,27 +2472,15 @@ impl Launcher {
                             }
                         }
                     }
-                    ComposerEvent::SteerQueued => {
-                        // Staged attachments make this a real draft even when
-                        // the text field is empty. Preserve the shortcut's
-                        // previous no-op behavior until that draft is sent or
-                        // cleared.
-                        if this.composer_attachments.is_empty() {
-                            this.steer_oldest_queued_message(cx);
-                        }
-                    }
+                    ComposerEvent::SteerQueued => this.steer_oldest_queued_message(cx),
                     ComposerEvent::Edited => {
                         this.prepare_file_mentions(cx);
+                        this.cancel_removed_paths(cx);
                         this.schedule_composer_draft_save(cx);
                         cx.notify();
                     }
                     ComposerEvent::Focus => cx.notify(),
-                    ComposerEvent::BackspaceOnEmpty => {
-                        if this.composer_attachments.pop().is_some() {
-                            this.schedule_composer_draft_save(cx);
-                            cx.notify();
-                        }
-                    }
+                    ComposerEvent::BackspaceOnEmpty => {}
                 },
             )
             .detach();
@@ -2582,6 +2523,9 @@ impl Launcher {
             App::on_app_quit(cx, move |cx| {
                 root.update(cx, |this, cx| {
                     launcher_diagnostics::Event::new("desktop.quit_requested").emit();
+                    if let Some(reservation) = this.child_drain.take() {
+                        reservation.commit();
+                    }
                     this.capture_current_composer_draft(cx);
                     this.composer_draft_save_generation =
                         this.composer_draft_save_generation.saturating_add(1);
@@ -2608,12 +2552,6 @@ impl Launcher {
                         launcher_diagnostics::failed("settings.save_failed", error.root_cause());
                     }
                 }
-            })
-            .detach();
-
-            let root = cx.entity();
-            App::on_app_quit(cx, move |cx| {
-                root.update(cx, |this, cx| this.recover_unsaved_inputs_on_quit(cx))
             })
             .detach();
 
@@ -2864,7 +2802,7 @@ impl Launcher {
                 Rc::new(move |target, _, cx| {
                     let handled = launcher
                         .update(cx, |launcher, cx| launcher.open_transcript_link(target, cx))
-                        .unwrap_or(false);
+                        .unwrap_or(true);
                     if !handled {
                         cx.open_url(target);
                     }
@@ -2872,6 +2810,8 @@ impl Launcher {
             };
 
             Self {
+                host_images: md::host_image::HostImages::new(daemon.client()),
+                computer_peer: daemon.client(),
                 daemon,
                 daemon_hostname,
                 session_hydrations: HashSet::new(),
@@ -2894,6 +2834,9 @@ impl Launcher {
                 daemon_origins_input,
                 daemon_web_password_input,
                 daemon_reconfigure_pending: false,
+                quit_check_pending: false,
+                update_check_pending: false,
+                child_drain: None,
                 service: service::ServiceState::default(),
                 daemon_token_revealed: false,
                 page_focus,
@@ -2927,6 +2870,7 @@ impl Launcher {
                 provider_version_probes_pending: HashSet::new(),
                 provider_detection_tx,
                 provider_detection_events,
+                provider_detection_generation: 0,
                 provider_detection_remaining: 0,
                 provider_detection_checked_at: None,
                 provider_page: provider_page::ProviderPageState::new(provider_filter_input, cx),
@@ -2965,9 +2909,6 @@ impl Launcher {
                 usage_projects_scale: Cell::new((0.0, true)),
                 usage_chart_hover: None,
                 usage_chart_bounds: Rc::default(),
-                computer_use_app_icons: RefCell::new(HashMap::new()),
-                computer_use_app_icon_loads: RefCell::new(HashSet::new()),
-                open_in_apps: Rc::new(Vec::new()),
                 model_picker_tab,
                 model_picker_highlight: None,
                 model_picker_scroll: ListState::new(0, ListAlignment::Top, px(116.0)),
@@ -2977,6 +2918,10 @@ impl Launcher {
                 branch_picker_highlight: None,
                 branch_picker_list_state,
                 branch_picker_row_cache: RefCell::new(Vec::new()),
+                host_picker: None,
+                host_navigation: 0,
+                host_location: None,
+                host_source: None,
                 project_picker_highlight: None,
                 project_picker_list_state,
                 project_picker_row_cache: RefCell::new(Vec::new()),
@@ -3012,7 +2957,8 @@ impl Launcher {
                 mention_file_index_loading: false,
                 composer_sources_stale: false,
                 composer_autocomplete: autocomplete::AutocompleteUi::new(),
-                composer_attachments,
+                path_uploads: HashMap::new(),
+                path_downloads: HashMap::new(),
                 image_preview: None,
                 image_preview_generation: 0,
                 remote_images: RefCell::new(HashMap::new()),
@@ -3126,15 +3072,7 @@ impl Launcher {
                 right_panel_chooser_scroll: ScrollHandle::new(),
                 right_panel_chooser_scrollbar: ScrollbarState::new(),
                 header_drag_armed: false,
-                toast: startup_toast.map(|message| ToastState {
-                    message,
-                    tone: ToastTone::Error,
-                    id: 0,
-                    timer_generation: 0,
-                    duration_remaining: DEFAULT_TOAST_DURATION,
-                    timer_started: None,
-                    hovered: false,
-                }),
+                toast: None,
                 toast_generation: 0,
                 copied_control_feedback: HashMap::new(),
                 copied_control_generation: 0,
@@ -3236,9 +3174,7 @@ impl Launcher {
             // discovery for every CLI it finds, including nvm/fnm-managed
             // installs.
             this.refresh_provider_detection(None);
-            // And the header's "open project in app" targets, so its menu
-            // lists installed apps and icons without ever probing on a frame.
-            this.detect_open_in_apps(cx);
+            this.request_computer_permissions(false, cx);
         });
         entity
     }

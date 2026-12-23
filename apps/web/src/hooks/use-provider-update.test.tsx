@@ -5,7 +5,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, test, vi } from 'vitest'
 import { daemonKeys } from '@/lib/daemon-api'
-import { readProviderProbeCache, writeProviderProbeCache } from '@/lib/provider-probe-cache'
+import { browserProviderProbeStorage, readProviderProbeCache, writeProviderProbeCache } from '@/lib/provider-probe-cache'
 import { useProviderProbe } from './use-daemon-data'
 import { useProviderUpdate } from './use-provider-update'
 
@@ -88,7 +88,7 @@ test.each([false, true])('a slow catalog read cannot overwrite the verified vers
   cache.setQueryData(daemonKeys.settings('test'), {})
   cache.setQueryData(key, probe)
   if (warm) {
-    writeProviderProbeCache(window.localStorage, 'test', 'pi', null, {
+    writeProviderProbeCache(browserProviderProbeStorage(), 'test', 'pi', null, {
       ...probe, instance_id: 'prior-instance', catalog_source: 'live',
     })
   }
@@ -122,7 +122,8 @@ test.each([false, true])('a slow catalog read cannot overwrite the verified vers
     // verified CLI has a different instance or catalog generation.
     expect(client.request).toHaveBeenCalledTimes(2)
     expect(cache.getQueryData(key)).toMatchObject({ version: '2.0.0' })
-    expect(readProviderProbeCache(window.localStorage, 'test', 'pi')?.data.version).toBe('2.0.0')
+    expect(readProviderProbeCache(browserProviderProbeStorage(), 'test', 'pi')?.data.version).toBe('2.0.0')
+    expect(readProviderProbeCache(window.localStorage, 'test', 'pi')).toBeUndefined()
   } finally {
     await act(async () => root.unmount())
     cache.clear()

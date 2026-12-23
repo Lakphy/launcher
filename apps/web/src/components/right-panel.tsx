@@ -1,6 +1,17 @@
 import * as stylex from '@stylexjs/stylex'
 import {
   firstSubagentPage,
+  hostFileOwner,
+  hostReadScope,
+  hostParent,
+  resolveHostFile,
+  isHostImagePath,
+  EditorDraftSync,
+  supportsEditorDrafts,
+  saveHostTextAs,
+  supportsHostFiles,
+  type FileLocation,
+  type HostLink,
   listTerminals,
   subagentHistoryQuery,
   subagentNavigation,
@@ -19,9 +30,12 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
+  useEffectEvent,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react'
 import { Virtuoso } from 'react-virtuoso'
 import { useWorkspaceRepositories } from '@/hooks/use-daemon-data'
@@ -30,6 +44,7 @@ import {
   collectWorkspaceDiff,
   daemonKeys,
   discardRepositoryChanges,
+  prepareDiscard,
   discardReviewFile,
   fetchRepository,
   pullRepository,
@@ -55,7 +70,10 @@ import { backgroundKeyId, canStopBackgroundWork, isLiveBackgroundStatus, type Ba
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
 import type { CodeDiffSurfaceHandle, DiffSurfaceFile } from './code-surfaces'
 import { FileTypeIcon, LauncherIcon, type LauncherIconName } from './launcher-icon'
-import { MarkdownView } from './markdown-view'
+import { MarkdownView, TranscriptLinkContext, WorkspaceImage } from './markdown-view'
+import { downloadHostPath } from '@/lib/device-transfer'
+import { useHostDialogs } from './host-dialogs'
+import { DaemonFilePicker } from './daemon-file-picker'
 import { RepositoryBar } from './repository-bar'
 import { PanelResizeHandle } from './panel-resize-handle'
 import {
@@ -80,7 +98,7 @@ const LazyTerminalSurface = lazy(() =>
 )
 
 export type RightPanelTab =
-  | { id: string; kind: 'files'; selectedPath: string | null }
+  | { id: string; kind: 'files'; selectedPath: string | null; location?: FileLocation; directory?: string }
   | { id: string; kind: 'diff'; source: ReviewDiffSource; repository?: string; workspace?: string; reviewWidth?: number }
   | { id: string; kind: 'terminal'; title: string; target: TerminalTarget }
   | { id: string; kind: 'background'; itemKey: string }
@@ -247,7 +265,11 @@ const styles = stylex.create({
     color: colors.textTertiary,
   },
   subHeader: {
-    height: 36,
+    minHeight: 36,
+    minWidth: 0,
+    paddingBlock: 5,
+    flexWrap: 'wrap',
+    overflowWrap: 'anywhere',
     paddingInline: 10,
     borderBottomWidth: 1,
     borderBottomStyle: 'solid',
@@ -258,6 +280,14 @@ const styles = stylex.create({
     gap: 8,
     flexShrink: 0,
   },
+  fileActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 4,
+    maxWidth: '100%',
+    minWidth: 0,
+  },
   splitBody: {
     flex: 1,
     minHeight: 0,
@@ -266,7 +296,7 @@ const styles = stylex.create({
   },
   mainPane: {
     flex: 1,
-    minWidth: 140,
+    minWidth: 0,
     minHeight: 0,
     display: 'flex',
     flexDirection: 'column',
@@ -330,6 +360,7 @@ const styles = stylex.create({
   },
   findRow: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
     gap: 4,
   },
@@ -450,11 +481,13 @@ function stripAnsi(text: string): string {
 }
 
 interface FileEdit {
+  owner: string
   cwd: string
   version: string
   content: string
   revision: number
   save?: 'saving' | 'unconfirmed'
+  draft?: EditorDraftSync
 }
 
 type SavedFileEdit = { edit: FileEdit; version: string | null }
@@ -474,6 +507,7 @@ export interface RightPanelProps {
   onUpdateTab: (id: string, patch: Partial<RightPanelTab>) => void
   workspaceGit?: { root: string; branch: string | null; commit: () => void; compare: () => void }
   onPublish: (root: string, pushOnly: boolean) => void
+  onHostLink?: (target: HostLink) => void
   onOpenFile?: (path: string, currentDirty: boolean) => void
   onStopBackgroundWork: (item: BackgroundWorkItem) => Promise<void>
   onOpenBackgroundWork?: (item: BackgroundWorkItem) => void
@@ -496,6 +530,7 @@ export function RightPanel({
   onUpdateTab,
   workspaceGit,
   onPublish,
+  onHostLink,
   onOpenFile,
   onStopBackgroundWork,
   onOpenBackgroundWork,
@@ -523,11 +558,16 @@ export function RightPanel({
   )
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0] ?? null
 
+  useLayoutEffect(() => {
+    if (!active || !activeTab?.id) return
+    tabRefs.current.get(activeTab.id)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+  }, [active, activeTab?.id, width])
+
   const updateEdit = useCallback((path: string, edit: FileEdit | null, saved?: SavedFileEdit) => {
     setEdits((prev) => {
       const current = prev.get(path)
       if (!edit && !current) return prev
-      if (saved && (saved.edit.cwd !== current?.cwd || saved.edit.version !== current.version)) return prev
+      if (saved && (saved.edit.owner !== current?.owner || saved.edit.cwd !== current.cwd || saved.edit.version !== current.version)) return prev
       const next = new Map(prev)
       if (saved && current && saved.version === null) {
         // Losing the reply can leave the disk at either version. Keep the
@@ -545,13 +585,19 @@ export function RightPanel({
     })
   }, [])
 
-  function handleTabClose(tab: RightPanelTab) {
+  const { askConfirm, dialogs } = useHostDialogs(JSON.stringify([active, cwd, activeTabId, ...hostReadScope(client)]))
+  const currentEdits = useRef(edits)
+  useLayoutEffect(() => { currentEdits.current = edits }, [edits])
+
+  async function handleTabClose(tab: RightPanelTab) {
     if (tab.kind === 'files' && tab.selectedPath && edits.has(tab.selectedPath)) {
       if (edits.get(tab.selectedPath)?.save === 'saving') {
         toast.error(t('common.saving'))
         return
       }
-      if (!window.confirm(t('files.discard_unsaved'))) return
+      const edit = edits.get(tab.selectedPath)
+      if (!await askConfirm(t('files.discard_unsaved')) || currentEdits.current.get(tab.selectedPath) !== edit) return
+      void edit?.draft?.discardLocal()
       updateEdit(tab.selectedPath, null)
     }
     onCloseTab(tab.id)
@@ -625,6 +671,7 @@ export function RightPanel({
 
   return (
     <section {...stylex.props(styles.shell)} style={{ width }} aria-label="Workspace inspector">
+      {dialogs}
       <div {...stylex.props(styles.topStrip)}>
         <div {...stylex.props(styles.tabsScroll)} role="tablist">
           {tabs.map((tab, tabIdx) => {
@@ -703,10 +750,10 @@ export function RightPanel({
                   icon="x"
                   size="xs"
                   aria-label={tab.kind === 'terminal' && client && supportsTerminalSessions(client)
-                    ? `${t('web.terminal_detach')} · ${label}` : `Close ${label}`}
+                    ? `${t('web.terminal_detach')} · ${label}` : t('right_panel.close_tab', { title: label })}
                   onClick={(e) => {
                     e.stopPropagation()
-                    handleTabClose(tab)
+                    void handleTabClose(tab)
                   }}
                 />
               </div>
@@ -780,10 +827,14 @@ export function RightPanel({
           </div>
         ) : activeTab.kind === 'files' ? (
           <FilesSurface
+            panelWidth={width}
             key={JSON.stringify([cwd, activeTab.id])}
             cwd={cwd}
             active={active}
             selectedPath={activeTab.selectedPath}
+            location={activeTab.location}
+            directory={activeTab.directory}
+            onHostLink={onHostLink}
             onSelectPath={(path, currentDirty) => {
               if (onOpenFile) {
                 onOpenFile(path, currentDirty)
@@ -796,6 +847,7 @@ export function RightPanel({
           />
         ) : activeTab.kind === 'diff' ? (
           <DiffSurface
+            panelWidth={width}
             key={JSON.stringify([cwd, activeTab.id])}
             active={active}
             cwd={cwd}
@@ -856,6 +908,7 @@ export function RightPanel({
                 <Suspense fallback={<div {...stylex.props(styles.emptyCenter)}>{t('terminal.starting')}</div>}>
                   <LazyTerminalSurface
                     target={tab.target}
+                    onHostLink={onHostLink}
                     visible={isTerminalVisible}
                     onTitleChange={(title) => onUpdateTab(tab.id, { title })}
                   />
@@ -916,17 +969,32 @@ function compileSearchRegexWithError(
   }
 }
 
+// A 280px inspector cannot fit an editor beside a 184px tree. Preserve the
+// requested width for later expansion, and keep both panes accessible now.
+function treeLayout(panelWidth: number, requested: number, limit: number) {
+  const maxTreeWidth = Math.min(limit, panelWidth - 260)
+  return { stacked: maxTreeWidth < 140, treeWidth: Math.min(requested, Math.max(140, maxTreeWidth)), maxTreeWidth }
+}
+
 function FilesSurface({
+  panelWidth,
   cwd,
   active,
   selectedPath,
+  location,
+  directory,
+  onHostLink,
   onSelectPath,
   localEdit,
   updateEdit,
 }: {
+  panelWidth: number
   cwd: string
   active: boolean
   selectedPath: string | null
+  location?: FileLocation
+  directory?: string
+  onHostLink?: (target: HostLink) => void
   onSelectPath: (path: string, currentDirty: boolean) => void
   localEdit?: FileEdit
   updateEdit: (path: string, edit: FileEdit | null, saved?: SavedFileEdit) => void
@@ -937,12 +1005,23 @@ function FilesSurface({
   const { client, config } = useDaemon()
   const queryClient = useQueryClient()
   const [expanded, setExpanded] = useState<string[]>([])
-  const [treeWidth, setTreeWidth] = useState(184)
+  const [pickerState, setPickerState] = useState({ directory, open: Boolean(directory) })
+  const picker = pickerState.open
+  const setPicker = (open: boolean) => setPickerState({ directory, open })
+  if (directory !== pickerState.directory) setPicker(Boolean(directory))
+  const [copying, setCopying] = useState(false)
+  const { askPath, askConfirm, dialogs } = useHostDialogs(JSON.stringify([active, selectedPath, ...hostReadScope(client)]))
+  const [requestedWidth, setTreeWidth] = useState(184)
+  const { stacked, treeWidth, maxTreeWidth } = treeLayout(panelWidth, requestedWidth, 360)
   const [treeFocusIndex, setTreeFocusIndex] = useState(0)
   const treeRowRefs = useRef<Map<number, HTMLButtonElement>>(new Map())
   // The file tab can unmount while a write is in flight.
   const saving = localEdit?.save === 'saving'
-  const [mdMode, setMdModeState] = useState<'source' | 'preview'>(readStoredMdMode)
+  const [markdown, setMarkdown] = useState(() => ({
+    location, mode: location ? 'source' as const : readStoredMdMode(),
+  }))
+  const mdMode = markdown.mode
+  if (location !== markdown.location) setMarkdown({ location, mode: location ? 'source' : mdMode })
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [replaceText, setReplaceText] = useState('')
@@ -952,50 +1031,85 @@ function FilesSurface({
   const [activeMatchIdx, setActiveMatchIdx] = useState(0)
 
   const setMdMode = useCallback((mode: 'source' | 'preview') => {
-    setMdModeState(mode)
+    setMarkdown({ location, mode })
     try {
       window.localStorage.setItem(MD_MODE_STORAGE_KEY, mode)
     } catch {
       // ignore
     }
-  }, [])
+  }, [location])
 
+  const owner = hostFileOwner(client)
+  const scope = hostReadScope(client)
   const treeQuery = useQuery({
-    queryKey: daemonKeys.workspaceTree(config?.address ?? 'disconnected', cwd, expanded),
+    queryKey: [...daemonKeys.workspaceTree(config?.address ?? 'disconnected', cwd, expanded), ...scope],
     queryFn: () => listWorkspaceTree(client!, cwd, expanded),
     enabled: Boolean(active && client && config && cwd),
   })
 
-  const moved = Boolean(localEdit && localEdit.cwd !== cwd)
+  const moved = Boolean(localEdit && (localEdit.cwd !== cwd || localEdit.owner !== owner))
+  const raster = !localEdit && isHostImagePath(selectedPath)
   const fileQuery = useQuery({
-    queryKey: daemonKeys.workspaceFile(
+    queryKey: [...daemonKeys.workspaceFile(
       config?.address ?? 'disconnected',
       cwd,
       selectedPath ?? '',
-    ),
+    ), ...scope],
     queryFn: () => readWorkspaceTextFile(client!, cwd, selectedPath!),
-    enabled: Boolean(active && client && config && cwd && selectedPath && !moved),
+    enabled: Boolean(active && client && config && cwd && selectedPath && !moved && !raster),
     retry: false,
   })
 
   const savedContent = fileQuery.data?.content ?? ''
   const savedVersion = fileQuery.data?.version
-  const readOnly = Boolean(fileQuery.data && !savedVersion)
+  const readOnly = Boolean(fileQuery.data && (!savedVersion ||
+    !client?.daemonInfo?.capabilities.includes('versionedFiles')))
   const content = localEdit?.content ?? savedContent
-  const revision = localEdit?.revision ?? 0
+  const revision = localEdit?.revision ?? fileQuery.dataUpdatedAt
   const dirty = Boolean(localEdit && (localEdit.save || moved || content !== savedContent))
   const changedOnDisk = Boolean(localEdit && (moved || fileQuery.isError || (dirty && localEdit.version !== savedVersion)))
+  const storedDraft = localEdit?.draft
+  const draftClient = savedVersion && !readOnly && !moved && !raster && supportsEditorDrafts(client) ? client : null
+  const draftGeneration = draftClient?.generation
+  const draft = useMemo(() => {
+    if (!selectedPath || !draftClient) return
+    if (storedDraft?.client === draftClient && storedDraft.generation === draftGeneration && storedDraft.owner === owner) return storedDraft
+    return new EditorDraftSync(draftClient, cwd, selectedPath)
+  }, [draftClient, draftGeneration, storedDraft, owner, cwd, selectedPath])
+  // Bind the latest edit when a new connection takes over. Typing must not
+  // retrigger effect cleanup and flush the debounced writer on every key.
+  const resumeEdit = useEffectEvent((writer: EditorDraftSync) => {
+    if (localEdit && localEdit.draft !== writer) {
+      writer.schedule(localEdit.content, localEdit.version)
+      updateEdit(writer.path, { ...localEdit, draft: writer })
+    }
+  })
+  useEffect(() => {
+    if (!draft || !active) return
+    resumeEdit(draft)
+    draft.start()
+    return () => { void draft.flush() }
+  }, [draft, active])
+  const draftState = useSyncExternalStore(
+    draft?.subscribe ?? (() => () => {}), draft?.getSnapshot ?? (() => undefined),
+  )
+
   function editContent(next: string, nextRevision: number) {
-    if (!selectedPath || moved || !savedVersion) return
+    if (!selectedPath || moved || readOnly || !savedVersion) return
     // Undo to the old disk text during a save is still an unsaved change
     // once the in-flight replacement succeeds.
     if (!localEdit?.save && next === savedContent) {
+      draft?.schedule(null, savedVersion)
       updateEdit(selectedPath, null)
       return
     }
+    const version = dirty && localEdit ? localEdit.version : savedVersion
+    draft?.schedule(next, version)
     updateEdit(selectedPath, {
+      owner,
       cwd,
-      version: dirty && localEdit ? localEdit.version : savedVersion,
+      version,
+      draft,
       content: next,
       revision: nextRevision,
       save: localEdit?.save,
@@ -1004,15 +1118,47 @@ function FilesSurface({
 
   const isMarkdown = Boolean(selectedPath && /\.(md|mdx|markdown)$/i.test(selectedPath))
 
+  const target = useRef({ client, selectedPath, active, revision })
+  useLayoutEffect(() => {
+    target.current = { client, selectedPath, active, revision }
+  }, [client, selectedPath, active, revision])
+
+  async function saveCopy() {
+    if (!selectedPath || !client || !config || copying || saving || moved) return
+    const origin = target.current
+    const generation = client.generation
+    const current = () => origin === target.current && client.connected && client.generation === generation
+    setCopying(true)
+    try {
+      const next = await askPath(t('files.copy_path'), selectedPath)
+      if (!next?.trim() || !current()) return
+      if (next === selectedPath) return toast.error(t('files.copy_path'))
+      const version = await saveHostTextAs(client, cwd, next, content, async () =>
+        current() && await askConfirm(t('files.confirm_replace', { path: next })) && current())
+      if (!version) return
+      await queryClient.invalidateQueries({ queryKey: daemonKeys.workspaceFile(config.address, cwd, next) })
+      void queryClient.invalidateQueries({ queryKey: ['daemon', config.address, 'workspace-tree', cwd] })
+      void invalidateGitQueries(queryClient, config.address, cwd)
+      toast.success(t('files.copy_saved'))
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    } finally {
+      setCopying(false)
+    }
+  }
+
   const saveFile = useCallback(async () => {
-    if (!client || !config || !selectedPath || !localEdit || !dirty || saving || changedOnDisk || fileQuery.isError) return
+    if (!client || !config || !selectedPath || !localEdit || !dirty || saving || changedOnDisk || readOnly || fileQuery.isError) return
+    const generation = client.generation
     updateEdit(selectedPath, { ...localEdit, save: 'saving' })
-    const queryKey = daemonKeys.workspaceFile(config.address, cwd, selectedPath)
+    const queryKey = [...daemonKeys.workspaceFile(config.address, cwd, selectedPath), ...hostReadScope(client)]
     try {
       const version = await writeWorkspaceTextFile(client, cwd, selectedPath, content, localEdit.version)
       // A focus refresh may still be returning the pre-save bytes.
       await queryClient.cancelQueries({ queryKey, exact: true })
+      if (!client.connected || generation !== client.generation || owner !== hostFileOwner(client)) throw new Error('The host connection changed.')
       queryClient.setQueryData(queryKey, { content, version })
+      void draft?.saved(content, version)
       updateEdit(selectedPath, null, { edit: localEdit, version })
       void invalidateGitQueries(queryClient, config.address, cwd)
       toast.success(t('files.saved'))
@@ -1021,7 +1167,7 @@ function FilesSurface({
       void queryClient.invalidateQueries({ queryKey, exact: true })
       toast.error(cause instanceof Error ? cause.message : String(cause))
     }
-  }, [client, config, cwd, selectedPath, content, dirty, saving, changedOnDisk, fileQuery.isError, queryClient, updateEdit, localEdit, t])
+  }, [client, config, owner, cwd, selectedPath, content, dirty, saving, changedOnDisk, readOnly, fileQuery.isError, queryClient, updateEdit, localEdit, draft, t])
 
   useEffect(() => {
     if (!active) return
@@ -1029,13 +1175,13 @@ function FilesSurface({
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
         if (dirty) {
           event.preventDefault()
-          void saveFile()
+          if (!copying && !dialogs && !picker && !document.querySelector('[role="dialog"]')) void saveFile()
         }
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [active, dirty, saveFile])
+  }, [active, dirty, copying, dialogs, picker, saveFile])
 
   const { regex: searchRegex, invalid: invalidRegex } = useMemo(
     () => compileSearchRegexWithError(findQuery, matchCase, wholeWord, useRegex),
@@ -1094,9 +1240,13 @@ function FilesSurface({
 
   return (
     <>
+      {dialogs}
       <div {...stylex.props(styles.subHeader)}>
         <span
+          title={selectedPath ?? cwd}
           style={{
+            minWidth: 0,
+            flex: '1 1 90px',
             fontSize: 12,
             fontFamily: 'var(--launcher-mono)',
             overflow: 'hidden',
@@ -1106,7 +1256,26 @@ function FilesSurface({
         >
           {selectedPath ?? cwd}
         </span>
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+        <div {...stylex.props(styles.fileActions)}>
+          {supportsHostFiles(client) && onHostLink ? (
+            <>
+              <IconButton size="sm" icon="folderOpen" aria-label={t('file_picker.show_files')} onClick={() => setPicker(true)} />
+              <DaemonFilePicker open={picker} onOpenChange={setPicker} mode="file" workspacePath={directory ?? cwd}
+                onSelect={(path) => onHostLink({ kind: 'file', path })} />
+            </>
+          ) : null}
+          {selectedPath && client && supportsHostFiles(client) && !moved ? (
+            <>
+              <IconButton size="sm" icon="download" aria-label={t('files.download_host')} onClick={() => {
+                void resolveHostFile(client, cwd, { kind: 'file', path: selectedPath })
+                  .then((file) => downloadHostPath(client, file.path))
+                  .catch((cause) => toast.error(cause instanceof Error ? cause.message : String(cause)))
+              }} />
+              {localEdit || savedVersion ? (
+                <Button size="sm" disabled={copying || saving} onClick={() => void saveCopy()}>{t('files.save_as')}</Button>
+              ) : null}
+            </>
+          ) : null}
           {isMarkdown ? (
             <Segmented
               compact
@@ -1119,7 +1288,7 @@ function FilesSurface({
               ]}
             />
           ) : null}
-          {selectedPath && !fileQuery.isError && !changedOnDisk ? (
+          {selectedPath && !raster && !fileQuery.isError && !changedOnDisk ? (
             <IconButton
               icon="search"
               size="sm"
@@ -1128,20 +1297,50 @@ function FilesSurface({
               onClick={() => setFindOpen((prev) => !prev)}
             />
           ) : null}
-          {changedOnDisk ? (
-            <span role="alert">{t(moved ? 'files.workspace_changed' : 'files.changed_on_disk')}</span>
-          ) : readOnly ? (
-            <span role="status">{t('files.could_not_save_read_only', { path: selectedPath ?? '' })}</span>
-          ) : null}
           {dirty ? (
-            <Button variant="primary" size="sm" disabled={saving || changedOnDisk || fileQuery.isError} onClick={() => void saveFile()}>
+            <Button variant="primary" size="sm" disabled={saving || changedOnDisk || readOnly || fileQuery.isError} onClick={() => void saveFile()}>
               {saving ? t('common.saving') : t('actions.save')}
             </Button>
           ) : null}
         </div>
       </div>
 
-      {findOpen && selectedPath && !fileQuery.isError && !changedOnDisk ? (
+      {changedOnDisk ? (
+        <div role="alert" {...stylex.props(styles.subHeader)}>{t(moved ? 'files.workspace_changed' : 'files.changed_on_disk')}</div>
+      ) : readOnly ? (
+        <div role="status" {...stylex.props(styles.subHeader)}>{t('files.could_not_save_read_only', { path: selectedPath ?? '' })}</div>
+      ) : null}
+
+      {draft && draftState?.available && selectedPath ? (
+        <div role="status" {...stylex.props(styles.subHeader)}>
+          <span>{t(draftState.available.baseVersion === savedVersion ? 'files.draft_available' : 'files.draft_conflict')}</span>
+          <Button size="sm" disabled={dirty || saving} onClick={() => {
+            const restored = draft.restore()
+            if (!restored) return
+            if (restored.content === savedContent) {
+              void draft.discardLocal()
+              return
+            }
+            setMarkdown({ location, mode: 'source' })
+            updateEdit(selectedPath, { owner, cwd, version: restored.baseVersion,
+              revision: revision + 1, content: restored.content, draft })
+          }}>{t('files.draft_restore')}</Button>
+          <Button size="sm" disabled={saving} onClick={async () => {
+            if (await askConfirm(t('files.draft_confirm_discard')) && draft.getSnapshot().available === draftState.available) {
+              draft.discardAvailable()
+            }
+          }}>{t('files.draft_discard')}</Button>
+        </div>
+      ) : draftState?.status === 'failed' ? (
+        <div role="alert" {...stylex.props(styles.subHeader)}>
+          <span>{t('files.draft_failed')} {draftState.error}</span>
+          <Button size="sm" onClick={() => draft?.retry()}>{t('common.retry')}</Button>
+        </div>
+      ) : draftState?.status === 'saved' && dirty ? (
+        <div role="status" {...stylex.props(styles.subHeader)}>{t('files.draft_saved')}</div>
+      ) : null}
+
+      {findOpen && selectedPath && !raster && !fileQuery.isError && !changedOnDisk ? (
         <div {...stylex.props(styles.findReplaceBar)}>
           <div {...stylex.props(styles.findRow)}>
             <TextField
@@ -1231,10 +1430,16 @@ function FilesSurface({
         </div>
       ) : null}
 
-      <div {...stylex.props(styles.splitBody)}>
-        <div {...stylex.props(styles.mainPane)}>
+      <div {...stylex.props(styles.splitBody)} style={{ flexDirection: stacked ? 'column' : 'row' }}>
+        <div {...stylex.props(styles.mainPane)} style={stacked && !selectedPath ? { display: 'none' } : undefined}>
           {!selectedPath ? (
             <div {...stylex.props(styles.emptyCenter)}>{t('files.select_file')}</div>
+          ) : raster ? (
+            <div {...stylex.props(styles.emptyCenter)}>
+              <TranscriptLinkContext.Provider value={{ cwd, onOpenLink: onHostLink ?? (() => {}) }}>
+                <WorkspaceImage hostPath src={selectedPath} alt={selectedPath} />
+              </TranscriptLinkContext.Provider>
+            </div>
           ) : changedOnDisk && localEdit ? (
             <textarea
               readOnly
@@ -1250,15 +1455,22 @@ function FilesSurface({
             </div>
           ) : isMarkdown && mdMode === 'preview' ? (
             <div {...stylex.props(styles.mdPreviewWrap)}>
-              <MarkdownView content={content} />
+              <TranscriptLinkContext.Provider value={{
+                cwd,
+                base: hostParent(cwd, selectedPath),
+                onOpenLink: onHostLink ?? (() => {}),
+              }}>
+                <MarkdownView content={content} />
+              </TranscriptLinkContext.Provider>
             </div>
           ) : readOnly ? (
             <textarea readOnly aria-label={selectedPath} style={{ flex: 1 }} value={content} />
           ) : (
             <Suspense fallback={<div {...stylex.props(styles.emptyCenter)}>{t('files.loading_editor')}</div>}>
               <LazyCodeFileSurface
-                key={`${selectedPath}:${localEdit ? revision : `disk:${fileQuery.dataUpdatedAt}`}`}
+                key={JSON.stringify([owner, cwd, selectedPath, revision])}
                 path={selectedPath}
+                location={location}
                 contents={content}
                 onChange={(next) => editContent(next, revision)}
               />
@@ -1266,17 +1478,21 @@ function FilesSurface({
           )}
         </div>
 
-        <PanelResizeHandle
-          side="right"
-          floating={false}
-          value={treeWidth}
-          min={140}
-          max={360}
-          label={t('files.resize_tree')}
-          onChange={setTreeWidth}
-        />
+        {!stacked && (
+          <PanelResizeHandle
+            side="right"
+            floating={false}
+            value={treeWidth}
+            min={140}
+            max={maxTreeWidth}
+            label={t('files.resize_tree')}
+            onChange={setTreeWidth}
+          />
+        )}
 
-        <div {...stylex.props(styles.treePane)} style={{ width: treeWidth }}>
+        <div {...stylex.props(styles.treePane)} style={stacked
+          ? { height: selectedPath ? '32%' : '100%', borderTop: '1px solid var(--color-border)' }
+          : { width: treeWidth }}>
           <Virtuoso
             style={{ flex: 1 }}
             data={treeEntries}
@@ -1362,8 +1578,10 @@ function parseNumstatTotals(numstat: string): { additions: number; deletions: nu
 const REVIEW_SOURCES: ReviewDiffSource[] = ['uncommitted', 'unstaged', 'staged', 'committed', 'branch']
 
 function DiffSurface({
+  panelWidth,
   active, cwd, source, selected, workspaceRoot, onTargetChange, onPublish,
 }: {
+  panelWidth: number
   active: boolean
   cwd: string
   source: ReviewDiffSource
@@ -1396,7 +1614,9 @@ function DiffSurface({
   const [parsed, setParsed] = useState<{ patch: string; files: DiffSurfaceFile[] } | null>(null)
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null)
   const [filter, setFilter] = useState('')
-  const [treeWidth, setTreeWidth] = useState(220)
+  const { askConfirm, dialogs } = useHostDialogs(JSON.stringify([active, root, source, unsaved, ...hostReadScope(client)]))
+  const [requestedWidth, setTreeWidth] = useState(220)
+  const { stacked, treeWidth, maxTreeWidth } = treeLayout(panelWidth, requestedWidth, 320)
   // Legacy daemons can only read the workspace checkout, never a nested target.
   const readable = Boolean(root) || (repos.data === null && (!selected || selected === workspaceRoot))
   const diffQuery = useQuery({
@@ -1427,17 +1647,33 @@ function DiffSurface({
     }
     const repo = repositoryLabel(cwd, root)
     const scope = action === 'discardAll' ? (reviewDiscardScope(source) ?? 'all') : (reviewDiscardScope(source) ?? 'all')
+    let revision = ''
+    let summary = ''
+    const generation = client.generation
+    if (action === 'discardFile' || action === 'discardAll') {
+      if (action === 'discardFile' && (!path || stageDisabled)) return
+      try {
+        const plan = await prepareDiscard(client, cwd, root, path ?? null, scope)
+        if (generation !== client.generation) return
+        revision = plan.revision
+        summary = plan.paths.slice(0, 12).join('\n')
+        if (plan.paths.length > 12) summary += '\n… (+' + (plan.paths.length - 12) + ')'
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error))
+        return
+      }
+    }
     if (action === 'discardFile') {
       if (!path || stageDisabled) return
       const prompt = scope === 'unstaged'
         ? `${t('diff.discard_unstaged_file_confirm', { path })}\n\n${t('diff.discard_unstaged_file_detail', { repo })}`
         : `${t('diff.discard_file_confirm', { path })}\n\n${t('diff.discard_file_detail', { repo })}`
-      if (!window.confirm(prompt)) return
+      if (!await askConfirm(prompt + '\n\n' + summary) || generation !== client.generation) return
     } else if (action === 'discardAll') {
       const prompt = scope === 'unstaged'
         ? `${t('repositories.discard_unstaged_all_confirm', { repo })}\n\n${t('repositories.discard_unstaged_all_detail')}`
         : `${t('repositories.discard_all_confirm', { repo })}\n\n${t('repositories.discard_all_detail')}`
-      if (!window.confirm(prompt)) return
+      if (!await askConfirm(prompt + '\n\n' + summary) || generation !== client.generation) return
     }
     try {
       await run(async () => {
@@ -1447,10 +1683,10 @@ function DiffSurface({
             else await fetchRepository(client, root)
             toast.success(t(action === 'pull' ? 'repositories.pulled' : 'repositories.fetched', { repo }))
           } else if (action === 'discardAll') {
-            await discardRepositoryChanges(client, cwd, root, scope)
+            await discardRepositoryChanges(client, cwd, root, scope, revision)
             toast.success(t(scope === 'unstaged' ? 'repositories.discarded_unstaged_all' : 'repositories.discarded_all', { repo }))
           } else if (action === 'discardFile' && path) {
-            await discardReviewFile(client, cwd, root, path, scope)
+            await discardReviewFile(client, cwd, root, path, scope, revision)
             toast.success(t('diff.discarded_file', { path }))
           } else if (path && !stageDisabled) {
             await setReviewFileStaged(client, cwd, root, path, action === 'stage')
@@ -1507,6 +1743,7 @@ function DiffSurface({
 
   return (
     <>
+      {dialogs}
       {repos.data ? (
         <RepositoryBar
           cwd={cwd}
@@ -1564,7 +1801,7 @@ function DiffSurface({
         />
       </div>
 
-      <div {...stylex.props(styles.splitBody)}>
+      <div {...stylex.props(styles.splitBody)} style={{ flexDirection: stacked ? 'column' : 'row' }}>
         <div {...stylex.props(styles.mainPane)}>
           {!connected ? (
             <div {...stylex.props(styles.emptyCenter)}>{t('web.daemon_connection_closed')}</div>
@@ -1592,16 +1829,20 @@ function DiffSurface({
 
         {files.length > 0 ? (
           <>
-            <PanelResizeHandle
-              side="right"
-              floating={false}
-              value={treeWidth}
-              min={140}
-              max={320}
-              label={t('diff.resize_tree')}
-              onChange={setTreeWidth}
-            />
-            <div {...stylex.props(styles.treePane)} style={{ width: treeWidth }}>
+            {!stacked && (
+              <PanelResizeHandle
+                side="right"
+                floating={false}
+                value={treeWidth}
+                min={140}
+                max={maxTreeWidth}
+                label={t('diff.resize_tree')}
+                onChange={setTreeWidth}
+              />
+            )}
+            <div {...stylex.props(styles.treePane)} style={stacked
+              ? { height: '34%', borderTop: '1px solid var(--color-border)' }
+              : { width: treeWidth }}>
               <div style={{ padding: 6 }}>
                 <TextField
                   size="compact"

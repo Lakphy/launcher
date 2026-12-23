@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::computer_use::ComputerToolRequest;
 use crate::model::{
     BackgroundWorkEvent, BackgroundWorkItem, BackgroundWorkKey, BackgroundWorkKind, DriverEvent,
     ProviderKind, ProviderResumeCursor, RuntimeEventCursor,
@@ -19,32 +18,53 @@ pub use launcher_client::driver::{
 pub(crate) fn start_remote(
     daemon: launcher_client::DaemonSupervisor,
     session_id: uuid::Uuid,
+    project_id: uuid::Uuid,
+    expected_runtime_id: Option<uuid::Uuid>,
     provider: ProviderKind,
     options: DriverStartOptions,
     events: DriverEventSender,
 ) -> anyhow::Result<(uuid::Uuid, DriverHandle)> {
     let client = daemon.client();
     let runtime_id = uuid::Uuid::new_v4();
-    let command = launcher_client::Command::Start {
-        options: launcher_client::WireDriverStartOptions {
-            provider: launcher_client::encode_enum(provider)?,
-            binary: options.binary,
-            cwd: options.cwd,
-            mode: launcher_client::encode_enum(options.mode)?,
-            model: options.model,
-            reasoning_effort: options.reasoning_effort,
-            service_tier: options.service_tier,
-            context_window: options.context_window,
-            agent_preset: options.agent_preset,
-            computer_use_enabled: options.computer_use_enabled,
-            provider_cursor: options
-                .provider_cursor
-                .map(serde_json::to_value)
-                .transpose()?,
-        },
+    let managed = client
+        .daemon_info()
+        .capabilities
+        .iter()
+        .any(|cap| cap == "daemonRuntime");
+    let options = launcher_client::WireDriverStartOptions {
+        provider: launcher_client::encode_enum(provider)?,
+        binary: options.binary,
+        cwd: options.cwd,
+        mode: launcher_client::encode_enum(options.mode)?,
+        model: options.model,
+        reasoning_effort: options.reasoning_effort,
+        service_tier: options.service_tier,
+        context_window: options.context_window,
+        agent_preset: options.agent_preset,
+        computer_use_enabled: options.computer_use_enabled && client.computer_authorized(),
+        provider_cursor: options
+            .provider_cursor
+            .map(serde_json::to_value)
+            .transpose()?,
     };
-    let supports_steer = match client.request(session_id, runtime_id, command) {
-        Ok(launcher_client::ResponsePayload::Started { supports_steer }) => supports_steer,
+    let command = if managed {
+        launcher_client::Command::StartTask {
+            project_id,
+            expected_runtime_id,
+            options,
+        }
+    } else {
+        launcher_client::Command::Start { options }
+    };
+    let (runtime_id, supports_steer) = match client.request(session_id, runtime_id, command) {
+        Ok(launcher_client::ResponsePayload::Started { supports_steer }) => {
+            (runtime_id, supports_steer)
+        }
+        Ok(launcher_client::ResponsePayload::SessionRuntime {
+            runtime_id: Some(active),
+            supports_steer,
+            ..
+        }) => (active, supports_steer),
         Ok(_) => anyhow::bail!("launcher-daemon returned an invalid start response"),
         Err(error) => return Err(error),
     };
@@ -208,8 +228,12 @@ fn connect_remote(
             let mut client = thread_initial_client;
             let mut replay_cursor = replay.transcript;
             let mut children = ChildReplay::new(session_id, runtime_id, replay.subagents);
-            let mut remote_events = client.subscribe(session_id, runtime_id);
+            let mut route = client.subscribe_runtime(session_id, runtime_id);
             loop {
+                let remote_events = route.events();
+                if client.computer_authorized() {
+                    let _ = client.notify(session_id, runtime_id, launcher_client::Command::WatchComputerUse { watching: true });
+                }
                 let disconnected = loop {
                     if children.pending.is_some() && remote_events.is_empty() {
                         children.flush(&forwarding_events);
@@ -220,6 +244,15 @@ fn connect_remote(
                             let Ok(sequenced) = sequenced else {
                                 break true;
                             };
+                            if sequenced.event.kind == "promptSubmitted" && client.computer_authorized() {
+                                let _ = client.notify(session_id, runtime_id, launcher_client::Command::WatchComputerUse { watching: true });
+                            }
+                            if sequenced.sequence == 0 && sequenced.event.kind == "computerUseUpdated" {
+                                if let Ok(event) = launcher_client::event_from_wire(sequenced.event) {
+                                    let _ = forwarding_events.send(event);
+                                }
+                                continue;
+                            }
                             if replay_cursor.is_some_and(|cursor| {
                                 cursor.runtime_id == sequenced.runtime_id
                                     && cursor.epoch == sequenced.epoch
@@ -262,7 +295,6 @@ fn connect_remote(
                         }
                     }
                 };
-                client.unsubscribe(session_id, runtime_id);
                 if !disconnected || forwarding_closed.load(Ordering::Acquire) {
                     break;
                 }
@@ -324,21 +356,25 @@ fn connect_remote(
                 }
                 *forwarding_client.lock() = replacement.clone();
                 client = replacement;
-                remote_events = client.subscribe(session_id, runtime_id);
+                route = client.subscribe_runtime(session_id, runtime_id);
             }
         });
-    if let Err(error) = spawn {
-        initial_client.unsubscribe(session_id, runtime_id);
-        return Err(error.into());
-    }
+    spawn?;
     let authoritative_stream = active_client
         .lock()
         .daemon_info()
         .capabilities
         .iter()
         .any(|cap| cap == "providerReceipts");
+    let daemon_runtime = active_client
+        .lock()
+        .daemon_info()
+        .capabilities
+        .iter()
+        .any(|cap| cap == "daemonRuntime");
     Ok(DriverHandle::from_control(Arc::new(RemoteDriverControl {
         authoritative_stream,
+        daemon_runtime,
         revision: AtomicU64::new(0),
         daemon,
         client: active_client,
@@ -353,6 +389,7 @@ fn connect_remote(
 
 struct RemoteDriverControl {
     authoritative_stream: bool,
+    daemon_runtime: bool,
     revision: AtomicU64,
     daemon: launcher_client::DaemonSupervisor,
     client: Arc<Mutex<launcher_client::DaemonClient>>,
@@ -431,6 +468,18 @@ fn steer_command(
 }
 
 impl DriverControl for RemoteDriverControl {
+    fn daemon_runtime(&self) -> bool {
+        self.daemon_runtime
+    }
+
+    fn stop_computer_use(&self, turn_id: uuid::Uuid) {
+        self.request(launcher_client::Command::StopComputerUse { turn_id });
+    }
+
+    fn cancel_turn(&self, turn_id: uuid::Uuid) {
+        self.request(launcher_client::Command::CancelTurn { turn_id });
+    }
+
     fn authoritative_stream(&self) -> bool {
         self.authoritative_stream
     }
@@ -440,15 +489,21 @@ impl DriverControl for RemoteDriverControl {
         turn_id: Option<uuid::Uuid>,
         message_id: Option<uuid::Uuid>,
         mut context: launcher_client::TurnContext,
-    ) {
+    ) -> anyhow::Result<launcher_client::driver::ControlReply> {
         let revision = self.revision.load(Ordering::Acquire);
         context.revision = (revision > 0).then_some(revision);
-        self.request(launcher_client::Command::Prompt {
+        let command = launcher_client::Command::Prompt {
             context: self.authoritative_stream.then(|| Box::new(context)),
             prompt,
             turn_id,
             message_id,
-        });
+        };
+        let client = self.client.lock().clone();
+        Ok(Box::pin(client.request_control(
+            self.session_id,
+            self.runtime_id,
+            command,
+        )?))
     }
 
     fn supports_steer(&self) -> bool {
@@ -532,27 +587,6 @@ impl DriverControl for RemoteDriverControl {
         self.request(launcher_client::Command::RenameSession { title });
     }
 
-    fn run_computer_tool(&self, request: ComputerToolRequest) {
-        self.request(launcher_client::Command::RunComputerTool {
-            request: launcher_client::WireComputerToolRequest {
-                call_id: request.call_id,
-                tool: request.tool,
-                arguments: request.arguments,
-            },
-        });
-    }
-
-    fn reject_computer_tool(&self, request: ComputerToolRequest, reason: String) {
-        self.request(launcher_client::Command::RejectComputerTool {
-            request: launcher_client::WireComputerToolRequest {
-                call_id: request.call_id,
-                tool: request.tool,
-                arguments: request.arguments,
-            },
-            reason,
-        });
-    }
-
     fn apply_options(&self, options: SessionOptions) -> bool {
         let options = options.into();
         let client = self.client.lock().clone();
@@ -599,8 +633,6 @@ impl Drop for RemoteDriverControl {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
         let _ = self.shutdown.try_send(());
-        let client = self.client.lock().clone();
-        client.unsubscribe(self.session_id, self.runtime_id);
     }
 }
 

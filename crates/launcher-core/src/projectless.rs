@@ -24,9 +24,7 @@ pub struct Workspace {
     pub workspace_root: PathBuf,
 }
 
-/// The daemon root is cached because `Project::is_projectless` is reached from
-/// row builders and render paths. A remote client installs the daemon-host
-/// value during task-state loading; callers then perform path compares only.
+/// Set at daemon startup. Clients only consume the classified project rows.
 fn workspace_root_slot() -> &'static RwLock<Option<PathBuf>> {
     static ROOT: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
     ROOT.get_or_init(|| {
@@ -35,7 +33,6 @@ fn workspace_root_slot() -> &'static RwLock<Option<PathBuf>> {
 }
 
 pub fn set_workspace_root(root: Option<PathBuf>) {
-    launcher_protocol::projectless::set_workspace_root(root.clone());
     if let Ok(mut current) = workspace_root_slot().write() {
         *current = root;
     }
@@ -45,22 +42,42 @@ pub fn workspace_root() -> Option<PathBuf> {
     workspace_root_slot().read().ok()?.clone()
 }
 
-/// Home directory on the host that owns the configured projectless root.
-/// Remote desktops use this only to abbreviate daemon paths for display.
-pub fn home_directory() -> Option<PathBuf> {
-    let root = workspace_root()?;
-    root.parent()?.parent().map(Path::to_path_buf)
+/// Compare both old lexical paths and canonical daemon identities, including
+/// Windows verbatim paths. Resolve the data directory once per catalog read,
+/// even when the projects directory has not been created yet. Keep using the
+/// original root for creation so the symlink checks still see that directory.
+pub(crate) struct WorkspaceRoots {
+    configured: Option<PathBuf>,
+    canonical: Option<PathBuf>,
 }
 
-/// Existing builds created dated workspaces directly under `~/.launcher`; keep
-/// recognizing those paths while all new workspaces live under `projects/`.
+impl WorkspaceRoots {
+    pub(crate) fn load() -> Self {
+        Self::new(workspace_root())
+    }
+
+    fn new(configured: Option<PathBuf>) -> Self {
+        let canonical = configured
+            .as_ref()
+            .and_then(|root| Some(root.parent()?.canonicalize().ok()?.join(root.file_name()?)));
+        Self {
+            configured,
+            canonical,
+        }
+    }
+
+    pub(crate) fn contains(&self, path: &Path) -> bool {
+        self.configured.iter().chain(&self.canonical).any(|root| {
+            path.starts_with(root)
+                || root
+                    .parent()
+                    .is_some_and(|legacy| is_legacy_workspace_path(path, legacy))
+        })
+    }
+}
+
 pub fn is_projectless_path(path: &Path) -> bool {
-    workspace_root().is_some_and(|root| {
-        path.starts_with(&root)
-            || root
-                .parent()
-                .is_some_and(|legacy_root| is_legacy_workspace_path(path, legacy_root))
-    })
+    WorkspaceRoots::load().contains(path)
 }
 
 /// Whether an existing projectless workspace still uses the pre-`projects/`
@@ -307,6 +324,19 @@ mod tests {
 
     fn test_root() -> PathBuf {
         std::env::temp_dir().join(format!("launcher-projectless-{}", Uuid::new_v4()))
+    }
+
+    #[test]
+    fn project_kind_survives_aliases_and_canonical_registration() {
+        let data = test_root();
+        fs::create_dir_all(data.join("alias")).unwrap();
+        let configured = data.join("alias/../projects");
+        let roots = WorkspaceRoots::new(Some(configured.clone()));
+        let canonical = data.canonicalize().unwrap();
+        assert!(roots.contains(&configured.join("chat")));
+        assert!(roots.contains(&canonical.join("projects/chat")));
+        assert!(!roots.contains(&canonical.join("projects-other/chat")));
+        fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

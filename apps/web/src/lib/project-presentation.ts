@@ -22,17 +22,17 @@ export function isProjectlessPath(
 }
 
 export function isProjectlessProject(
-  project: Pick<Project, 'name'> & { path?: string },
+  project: Pick<Project, 'name' | 'projectless'> & { path?: string },
   projectlessRoot?: string | null,
 ): boolean {
-  return (
+  return project.projectless ?? (
     project.name === PROJECTLESS_NAME
     || isProjectlessPath(project.path, projectlessRoot)
   )
 }
 
 export function projectDisplayName(
-  project: Pick<Project, 'name'> & { path?: string },
+  project: Pick<Project, 'name' | 'projectless'> & { path?: string },
   projectlessName: string,
   projectlessRoot?: string | null,
 ): string {

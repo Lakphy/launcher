@@ -284,11 +284,24 @@ fn mcp_url(raw: &str) -> Option<String> {
         return None;
     }
     let url = url::Url::parse(raw).ok()?;
-    (url.scheme() == "https"
-        && url.has_host()
-        && url.username().is_empty()
-        && url.password().is_none())
-    .then(|| url.to_string())
+    // A URL elicitation opens on the approving device. The provider's
+    // localhost must never become a link to an unrelated device service.
+    let on_device = match url.host()? {
+        url::Host::Domain(host) => {
+            let host = host.trim_end_matches('.');
+            host == "localhost" || host.ends_with(".localhost")
+        }
+        url::Host::Ipv4(ip) => ip.is_loopback() || ip.is_unspecified(),
+        url::Host::Ipv6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
+        }
+    };
+    (url.scheme() == "https" && !on_device && url.username().is_empty() && url.password().is_none())
+        .then(|| url.to_string())
 }
 
 // Clients store drafts in plain objects indexed by question id.
@@ -881,6 +894,14 @@ mod tests {
     fn mcp_urls_use_a_canonical_target_and_reject_ambiguous_authority() {
         for raw in [
             "https:///example.org",
+            "https://localhost:8443",
+            "https://service.LOCALHOST./login",
+            "https://127.1:9000/",
+            "https://2130706433/",
+            "https://0.0.0.0/",
+            "https://[::1]/",
+            "https://[::]/",
+            "https://[::ffff:127.0.0.1]/",
             "https://@example.org",
             "https://a\\@b",
             "https://example.org/\u{202e}txt",
@@ -911,6 +932,7 @@ mod tests {
         };
         for params in [
             json!({"mode":"openai/userVerification","challenge":"opaque"}),
+            json!({"mode":"url","url":"https://localhost/auth","serverName":"test","message":"go"}),
             json!({"mode":"url","url":"file:///tmp/test","serverName":"test","message":"go"}),
             json!({"mode":"url","url":"https://user:secret@example.org","serverName":"test","message":"go"}),
             json!({"mode":"form","serverName":"test","message":"go","requestedSchema":{"type":"object","properties":{"nested":{"type":"object"}}}}),

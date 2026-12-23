@@ -27,7 +27,11 @@ export function supportsTerminalSessions(client: LauncherClient): boolean {
 }
 
 export async function listTerminals(client: LauncherClient, cwd: string): Promise<TerminalInfo[]> {
-  if (!supportsTerminalSessions(client)) return [];
+  if (!supportsTerminalSessions(client)) {
+    if (client.daemonInfo?.capabilities.includes("hostWorkspace"))
+      throw new Error("This daemon does not support terminals");
+    return [];
+  }
   const result = await client.request({ type: "listTerminals", cwd });
   if (result.type !== "terminalList") throw new Error("Invalid terminal list");
   return result.terminals;
@@ -133,6 +137,10 @@ export class TerminalSession {
     this.unlisten();
     const generation = this.generation;
     const resumable = supportsTerminalSessions(this.client);
+    if (!resumable && this.client.daemonInfo?.capabilities.includes("hostWorkspace")) {
+      this.fail(new Error("This daemon does not support terminals"));
+      return;
+    }
     // A restarted daemon cannot own this process. Never recreate a shell
     // just because a socket became available again or a capability changed.
     if ((this.attempted && (this.epoch !== this.client.serverEpoch || !this.status.resumable)) ||

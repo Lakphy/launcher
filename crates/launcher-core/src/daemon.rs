@@ -3,6 +3,7 @@
 mod authority;
 pub(crate) mod discovery;
 mod reducer;
+mod runtime_start;
 mod subagents;
 use crate::persistence::journal::Operation;
 use authority::Authority;
@@ -30,9 +31,7 @@ use crate::driver::{self, DriverHandle, DriverStartOptions, SessionOptions};
 #[cfg(test)]
 use crate::model::ActivityKind;
 use crate::model::{AgentSession, DriverEvent, ProviderKind, ProviderResumeCursor, SessionStatus};
-use crate::persistence::{
-    ComposerDraftChange, ComposerDraftStore, ComposerDraftTarget, PersistedState, StateStore,
-};
+use crate::persistence::{ComposerDraftStore, PersistedState, StateStore};
 use crate::settings::DaemonSettingsStore;
 use launcher_protocol::provider_session::{ProviderSessionFork, ProviderSessionForkRequest};
 
@@ -53,6 +52,8 @@ fn trim_resident_transcripts(state: &mut PersistedState, pinned: &HashSet<Uuid>)
 }
 
 pub struct LauncherBackend {
+    computer_host: Option<Uuid>,
+    computer_guard: parking_lot::RwLock<()>,
     tasks: Arc<Authority>,
     updating_providers: crate::provider_maintenance::Updates,
     discovery: discovery::Discovery,
@@ -71,11 +72,17 @@ pub struct LauncherBackend {
             (std::time::Instant, crate::usage_history::UsageHistory),
         >,
     >,
-    usage_rates_dir: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
     default_cwd: std::path::PathBuf,
 }
 
 impl LauncherBackend {
+    pub fn with_computer_host(mut self, credential: Option<Uuid>) -> Self {
+        self.computer_host =
+            credential.filter(|key| !key.is_nil() && crate::computer_use::host_available());
+        self
+    }
+
     pub fn new(settings: DaemonSettingsStore, task_store: StateStore) -> anyhow::Result<Self> {
         let mut task_state = task_store
             .load()
@@ -90,7 +97,7 @@ impl LauncherBackend {
                 .unwrap_or_else(|| std::path::Path::new("."))
                 .join("attachments"),
         );
-        let usage_rates_dir = task_store
+        let data_dir = task_store
             .path()
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
@@ -104,7 +111,14 @@ impl LauncherBackend {
             Arc::clone(&quota_history),
         ));
         Ok(Self {
-            tasks: Arc::new(Authority::new(task_store, task_state, removed_session_ids)?),
+            computer_host: None,
+            computer_guard: parking_lot::RwLock::new(()),
+            tasks: Arc::new(Authority::new(
+                task_store,
+                task_state,
+                removed_session_ids,
+                Arc::clone(&settings),
+            )?),
             updating_providers: Default::default(),
             discovery: discovery::Discovery::default(),
             terminals: crate::terminal::Registry::new()?,
@@ -117,7 +131,7 @@ impl LauncherBackend {
             quota,
             usage_scan_cache: Mutex::new(HashMap::new()),
             usage_snapshot_cache: Mutex::new(HashMap::new()),
-            usage_rates_dir,
+            data_dir,
             default_cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
         })
     }
@@ -154,6 +168,21 @@ impl LauncherBackend {
 /// rows and the directories name paths on its host. Persist after each move
 /// so a later failure cannot leave an earlier project pointing at its old
 /// location in SQLite.
+fn host_project(path: PathBuf) -> anyhow::Result<crate::model::Project> {
+    anyhow::ensure!(
+        path.is_absolute(),
+        "Choose an absolute directory on the daemon host"
+    );
+    let path = std::fs::canonicalize(path)?;
+    std::fs::read_dir(&path).context("Cannot open project directory")?;
+    let mut project = crate::model::Project::from_path(path);
+    project.projectless = Some(crate::projectless::is_projectless_path(&project.path));
+    if project.is_projectless() {
+        project.name = crate::model::Project::PROJECTLESS_NAME.to_owned();
+    }
+    Ok(project)
+}
+
 fn migrate_projectless_state(
     task_store: &StateStore,
     task_state: &mut PersistedState,
@@ -191,7 +220,79 @@ impl LauncherBackend {
     ) -> anyhow::Result<ResponsePayload> {
         let session_id = request.session_id;
         let runtime_id = request.runtime_id;
+        if self.tasks.computer_runtime(session_id)
+            && matches!(
+                request.command,
+                Command::Prompt { .. }
+                    | Command::Steer { .. }
+                    | Command::Cancel
+                    | Command::CancelTurn { .. }
+                    | Command::Respond { .. }
+                    | Command::RespondUserInput { .. }
+                    | Command::ApplyOptions { .. }
+                    | Command::Goal { .. }
+                    | Command::RenameSession { .. }
+                    | Command::Fork { .. }
+                    | Command::ForkSessionFromResponse { .. }
+                    | Command::StopBackgroundWork { .. }
+                    | Command::CloseSession
+                    | Command::RemoveSession
+                    | Command::CommitSession { .. }
+                    | Command::Start { .. }
+                    | Command::StartTask { .. }
+            )
+        {
+            events.require_computer(false)?;
+        }
         match request.command {
+            Command::AuthorizeComputerUse { credential } => {
+                events.authorize_computer(credential)?;
+                Ok(ResponsePayload::Ack)
+            }
+            Command::SetComputerUse { enabled } => {
+                events.require_computer(true)?;
+                if !enabled {
+                    self.tasks.revoke_computer(&events)?;
+                }
+                self.settings.set_computer_use_enabled(enabled)?;
+                Ok(ResponsePayload::Ack)
+            }
+            Command::RevokeComputerApp { bundle_id } => {
+                events.require_computer(true)?;
+                self.tasks.revoke_computer(&events)?;
+                let mut apps = self.settings.get().computer_use_allowed_apps;
+                apps.retain(|app| app.bundle_id != bundle_id);
+                self.settings.set_computer_use_allowed_apps(apps)?;
+                Ok(ResponsePayload::Ack)
+            }
+            Command::InviteComputerUse => {
+                anyhow::ensure!(
+                    self.settings.get().computer_use_enabled,
+                    "Computer Use is disabled"
+                );
+                Ok(ResponsePayload::ComputerUseInvite {
+                    credential: events.invite_computer()?,
+                })
+            }
+            Command::WatchComputerUse { watching } => {
+                anyhow::ensure!(
+                    !watching || self.tasks.computer_runtime(session_id),
+                    "Computer Use is not active"
+                );
+                events.watch_computer(watching)?;
+                Ok(ResponsePayload::Ack)
+            }
+            Command::StopComputerUse { turn_id } => {
+                events.require_computer(false)?;
+                self.tasks
+                    .stop_computer(session_id, runtime_id, Some(turn_id), &events)?;
+                Ok(ResponsePayload::Ack)
+            }
+            Command::CancelComputerUse
+            | Command::RunComputerTool { .. }
+            | Command::RejectComputerTool { .. } => {
+                bail!("legacy Computer Use controls are disabled")
+            }
             Command::AttachSession => {
                 let runtime = self.tasks.sessions.lock().get(&session_id).cloned();
                 let Some((runtime_id, driver)) = runtime else {
@@ -212,23 +313,34 @@ impl LauncherBackend {
                         .subagent_snapshot(session_id, runtime_id, &events)?,
                 })
             }
-            Command::GetSettings => Ok(ResponsePayload::Settings {
-                settings: self.settings.get(),
-            }),
+            Command::GetSettings => {
+                let settings = self.settings.get();
+                events.remember_settings(&settings);
+                Ok(ResponsePayload::Settings { settings })
+            }
+            Command::PatchSettings { base, settings } => {
+                let settings = self.settings.patch(&base, &settings)?;
+                events.remember_settings(&settings);
+                Ok(ResponsePayload::Settings { settings })
+            }
             Command::UpdateSettings { settings } => {
-                self.settings.replace(settings)?;
+                let base = events
+                    .observed_settings()
+                    .context("Reload settings before editing")?;
+                let saved = self.settings.patch(&base, &settings)?;
+                events.remember_settings(&saved);
                 Ok(ResponsePayload::Ack)
             }
-            Command::SetLocale { language } => {
-                crate::i18n::set_language(crate::i18n::AppLanguage::parse_wire(&language));
-                Ok(ResponsePayload::Ack)
-            }
+            // Compatibility acknowledgement for older clients. The UI locale belongs to the device.
+            Command::SetLocale { .. } => Ok(ResponsePayload::Ack),
             Command::ProbeProvider {
                 provider,
-                binary_override,
+                binary_override: _,
                 discover_models,
                 probe_version,
             } => {
+                let settings = self.settings.get();
+                let binary_override = settings.provider_binary_overrides.get(&provider).cloned();
                 ensure_shell_environment();
                 let mut probe = match binary_override.as_deref() {
                     override_value if discover_models || probe_version => {
@@ -317,8 +429,10 @@ impl LauncherBackend {
             }
             Command::RefreshProviderModels {
                 provider,
-                binary_override,
+                binary_override: _,
             } => {
+                let settings = self.settings.get();
+                let binary_override = settings.provider_binary_overrides.get(&provider).cloned();
                 ensure_shell_environment();
                 let mut probe = crate::model::provider_probe(provider, binary_override.as_deref());
                 let binary = probe
@@ -340,8 +454,10 @@ impl LauncherBackend {
             Command::InspectProvider {
                 provider,
                 project_root,
-                binary_override,
+                binary_override: _,
             } => {
+                let settings = self.settings.get();
+                let binary_override = settings.provider_binary_overrides.get(&provider).cloned();
                 ensure_shell_environment();
                 let snapshot = crate::provider_inspect::inspect_provider(
                     provider,
@@ -500,9 +616,19 @@ impl LauncherBackend {
                 Ok(ResponsePayload::PlanUsage { usage })
             }
             Command::ProbeComputerPermissions { prompt } => {
-                Ok(ResponsePayload::ComputerPermissions {
-                    permissions: crate::computer_use::probe_permissions(prompt)?,
-                })
+                events.require_computer(prompt)?;
+                let mut permissions = if cfg!(target_os = "macos") || prompt {
+                    crate::computer_use::probe_permissions(prompt)?
+                } else {
+                    // Other hosts check access through Cua Driver. Do not
+                    // interpret their capabilities as macOS TCC permissions.
+                    Default::default()
+                };
+                permissions.host_os = Some(std::env::consts::OS.to_owned());
+                permissions.helper_name =
+                    cfg!(target_os = "macos").then(crate::computer_use::helper_display_name);
+                permissions.can_manage = Some(events.require_computer(true).is_ok());
+                Ok(ResponsePayload::ComputerPermissions { permissions })
             }
             Command::LoadUsageHistory {
                 window,
@@ -530,7 +656,7 @@ impl LauncherBackend {
                         history: cached_history.clone(),
                     });
                 }
-                let rates = crate::usage_history::load_rate_table(&self.usage_rates_dir);
+                let rates = crate::usage_history::load_rate_table(&self.data_dir);
                 let history = crate::usage_history::scan(
                     &mut self.usage_scan_cache.lock(),
                     &rates,
@@ -557,6 +683,7 @@ impl LauncherBackend {
                         .collect(),
                     default_cwd: self.default_cwd.clone(),
                     projectless_root: crate::projectless::workspace_root(),
+                    home_directory: dirs::home_dir(),
                 })
             }
             Command::SessionHead => Ok(self.tasks.task_store.session_head(session_id)?.response()),
@@ -586,6 +713,12 @@ impl LauncherBackend {
                 live_session_ids: _,
                 sessions,
             } => {
+                if sessions
+                    .iter()
+                    .any(|session| self.tasks.computer_runtime(session.id))
+                {
+                    events.require_computer(false)?;
+                }
                 let active_runtimes = self
                     .tasks
                     .sessions
@@ -593,15 +726,43 @@ impl LauncherBackend {
                     .iter()
                     .map(|(session_id, (runtime_id, _))| (*session_id, *runtime_id))
                     .collect::<HashMap<_, _>>();
+                // v9 can register a project with its first task. Only the id is
+                // supplied by that client. Never stat old snapshot entries, which
+                // can point at moved, unmounted or migrated directories.
+                let mut additions = Vec::new();
+                if !projects.is_empty() {
+                    let known: HashSet<_> = self
+                        .tasks
+                        .task_state
+                        .lock()
+                        .projects
+                        .iter()
+                        .map(|p| p.id)
+                        .collect();
+                    for candidate in projects {
+                        if !known.contains(&candidate.id) {
+                            anyhow::ensure!(!candidate.id.is_nil(), "Missing project identity");
+                            let mut project = host_project(candidate.path)?;
+                            project.id = candidate.id;
+                            additions.push(project);
+                        }
+                    }
+                }
                 let mut state = self.tasks.task_state.lock();
                 let mut merged_projects = state.projects.clone();
-                for project in projects {
-                    if let Some(existing) = merged_projects.iter_mut().find(|p| p.id == project.id)
-                    {
-                        *existing = project;
-                    } else {
-                        merged_projects.push(project);
+                for project in additions {
+                    if let Some(existing) = merged_projects.iter().find(|p| p.id == project.id) {
+                        anyhow::ensure!(
+                            existing.path == project.path,
+                            "Project identity changed. Refresh projects."
+                        );
+                        continue;
                     }
+                    anyhow::ensure!(
+                        !merged_projects.iter().any(|p| p.path == project.path),
+                        "Project already registered on this daemon. Refresh projects."
+                    );
+                    merged_projects.push(project);
                 }
                 let removed_session_ids = self.tasks.removed_session_ids.lock();
                 let mut late_queues = Vec::new();
@@ -624,6 +785,45 @@ impl LauncherBackend {
                         && let Some(current) = existing.as_deref_mut()
                     {
                         self.tasks.task_store.hydrate(current)?;
+                    }
+                    // A save can rename or edit a task but cannot retarget it.
+                    // Materialized paths come from the daemon's creation receipt.
+                    use crate::model::SessionWorkspace;
+                    if let Some(current) = existing.as_deref() {
+                        anyhow::ensure!(
+                            incoming.project_id == current.project_id,
+                            "Task project changed. Reload this task."
+                        );
+                        if current.has_started() || current.workspace.path().is_some() {
+                            incoming.workspace = current.workspace.clone();
+                        }
+                    } else if incoming.detail_loaded {
+                        anyhow::ensure!(
+                            merged_projects.iter().any(|p| p.id == incoming.project_id),
+                            "Register the project on this daemon first."
+                        );
+                    }
+                    if incoming.workspace.path().is_some()
+                        && existing
+                            .as_deref()
+                            .is_none_or(|s| s.workspace.path().is_none())
+                    {
+                        let Some(ResponsePayload::Workspace {
+                            result: WorkspaceResult::WorktreeCreated { worktree },
+                        }) = self
+                            .tasks
+                            .task_store
+                            .replay_operation(&Operation::task_workspace(
+                                incoming.id,
+                                incoming.project_id,
+                            ))?
+                        else {
+                            bail!("Create the task worktree on this daemon first.")
+                        };
+                        incoming.workspace = SessionWorkspace::Worktree {
+                            path: worktree.path,
+                            branch: worktree.branch,
+                        };
                     }
                     let retired = self
                         .tasks
@@ -809,18 +1009,10 @@ impl LauncherBackend {
                 }
                 let removed = self.tasks.sessions.lock().remove(&session_id);
                 self.tasks.forget(session_id);
+                self.tasks.set_unread(session_id, None, &events);
                 events.remember_queue(session_id, Vec::new(), None);
                 drop(removed);
-                let _ = self
-                    .composer_drafts
-                    .apply_changes(vec![ComposerDraftChange {
-                        target: ComposerDraftTarget::Session { session_id },
-                        draft: None,
-                    }]);
-                let sweep = self.tasks.task_store.blob_sweep();
-                let _ = std::thread::Builder::new()
-                    .name("launcher-remove-session-sweep".into())
-                    .spawn(sweep);
+                let _ = self.composer_drafts.remove_session(session_id);
                 Ok(ResponsePayload::Ack)
             }
             Command::HydrateSession { session_id } => {
@@ -871,7 +1063,11 @@ impl LauncherBackend {
                 .task_store
                 .read_subagent_output(session_id, id, offset)?),
             Command::SearchSessionMessages { query, limit } => {
-                let matches = self.tasks.task_store.session_message_search(query, limit)()?;
+                anyhow::ensure!(query.len() <= 4096, "search query is too long");
+                let matches = self
+                    .tasks
+                    .task_store
+                    .session_message_search(query, limit.min(200))()?;
                 Ok(ResponsePayload::SessionMessageMatches { matches })
             }
             Command::ListProviderSessions { provider, limit } => {
@@ -1065,6 +1261,9 @@ impl LauncherBackend {
                     .ok_or_else(|| anyhow!("stored blob has no daemon path"))?;
                 Ok(ResponsePayload::BlobStored { reference, path })
             }
+            Command::Transfer { operation } => Ok(ResponsePayload::Transfer {
+                result: events.transfers()?.apply(&self.attachments, operation)?,
+            }),
             Command::ImportAttachment { name, upload } => Ok(ResponsePayload::AttachmentStored {
                 attachment: self.attachments.import(&name, upload)?,
             }),
@@ -1085,10 +1284,9 @@ impl LauncherBackend {
             Command::ReadAttachment { reference, path } => Ok(ResponsePayload::BlobData {
                 bytes: self.attachments.read_file(&reference, &path)?,
             }),
-            Command::SweepBlobs => {
-                self.tasks.task_store.blob_sweep()();
-                Ok(ResponsePayload::Ack)
-            }
+            // Legacy clients used to trigger a whole-database scan after
+            // every removal. The daemon now batches reclamation itself.
+            Command::SweepBlobs => Ok(ResponsePayload::Ack),
             ref cmd @ Command::ForkSessionFromResponse {
                 turn_count,
                 expected_tail_id,
@@ -1112,9 +1310,81 @@ impl LauncherBackend {
                     result: fork_provider_session(request)?,
                 })
             }
-            Command::Workspace { operation } => Ok(ResponsePayload::Workspace {
-                result: crate::workspace::execute_for_client(operation, Some(&events))?,
+            Command::Workspace {
+                operation: WorkspaceOperation::EnsureProject { path },
+            } => {
+                let project = host_project(path)?;
+                // Probe aliases from old clients outside the catalog lock. New
+                // registrations always compare canonical paths under that lock.
+                let snapshot = self.tasks.task_state.lock().projects.clone();
+                let alias = snapshot
+                    .iter()
+                    .find(|p| p.path == project.path)
+                    .or_else(|| {
+                        snapshot.iter().find(|p| {
+                            std::fs::canonicalize(&p.path).is_ok_and(|path| path == project.path)
+                        })
+                    })
+                    .map(|p| p.id);
+                let mut state = self.tasks.task_state.lock();
+                let project = if let Some(existing) = state
+                    .projects
+                    .iter()
+                    .find(|p| p.path == project.path || Some(p.id) == alias)
+                {
+                    existing.clone()
+                } else {
+                    state.projects.push(project.clone());
+                    if let Err(error) = self.tasks.task_store.save(&mut state) {
+                        state.projects.pop();
+                        return Err(error.into());
+                    }
+                    project
+                };
+                Ok(ResponsePayload::Workspace {
+                    result: WorkspaceResult::Project { project },
+                })
+            }
+            Command::Workspace {
+                operation:
+                    WorkspaceOperation::CreateWorktree {
+                        project_id,
+                        session_id,
+                        prompt,
+                        base_branch,
+                        ..
+                    },
+            } => self.create_task_workspace(project_id, session_id, prompt, base_branch),
+            Command::Workspace {
+                operation:
+                    operation @ (WorkspaceOperation::ReadEditorDraft { .. }
+                    | WorkspaceOperation::PutEditorDraft { .. }),
+            } => Ok(ResponsePayload::Workspace {
+                result: crate::workspace::editor_draft::execute(&self.data_dir, operation)?,
             }),
+            Command::Workspace { mut operation } => {
+                match &mut operation {
+                    WorkspaceOperation::DiscoverSlashCommands {
+                        provider,
+                        binary_override,
+                        ..
+                    } => {
+                        *binary_override = self
+                            .settings
+                            .get()
+                            .provider_binary_overrides
+                            .get(provider)
+                            .cloned()
+                    }
+                    WorkspaceOperation::GenerateCommitMessage { invocation, .. } => {
+                        invocation.binary = self.provider_binary(invocation.provider)?
+                    }
+                    _ => {}
+                }
+                Ok(ResponsePayload::Workspace {
+                    result: crate::workspace::execute_for_client(operation, Some(&events))?,
+                })
+            }
             command @ (Command::OpenTerminal { .. }
             | Command::CreateTerminal { .. }
             | Command::ListTerminals { .. }
@@ -1131,9 +1401,27 @@ impl LauncherBackend {
                 events,
                 |cwd, cols, rows, output| self.open_terminal(cwd, cols, rows, output),
             ),
-            Command::Start { options } => {
+            Command::ReadRuntimeOptions => self.tasks.runtime_options(session_id, runtime_id),
+            command @ (Command::Start { .. } | Command::StartTask { .. }) => {
+                let (options, target, expected) = match command {
+                    Command::Start { options } => (options, None, None),
+                    Command::StartTask {
+                        options,
+                        project_id,
+                        expected_runtime_id,
+                    } => (options, Some(project_id), expected_runtime_id),
+                    _ => unreachable!(),
+                };
                 let provider: ProviderKind = decode_enum(&options.provider)?;
-                let options = DriverStartOptions {
+                anyhow::ensure!(
+                    !runtime_id.is_nil() && !session_id.is_nil(),
+                    "a task and runtime identity are required"
+                );
+                anyhow::ensure!(
+                    !self.settings.get().disabled_providers.contains(&provider),
+                    "provider is disabled"
+                );
+                let mut options = DriverStartOptions {
                     binary: options.binary,
                     cwd: options.cwd,
                     mode: decode_enum(&options.mode)?,
@@ -1158,16 +1446,80 @@ impl LauncherBackend {
                     provider.display_name()
                 );
                 self.tasks.settle_stalled(session_id, None)?;
+                // A racing attach must not silently inherit privileges, or
+                // silently turn a requested Computer Use start into chat.
+                options.computer_use_enabled &= provider.supports_computer_use();
+                if options.computer_use_enabled {
+                    events.require_computer(false)?;
+                }
+                let workspace = target
+                    .map(|project_id| {
+                        self.resolve_runtime_target(session_id, project_id, provider, &mut options)
+                    })
+                    .transpose()?;
                 let previous_id = self
                     .tasks
                     .sessions
                     .lock()
                     .get(&session_id)
                     .map(|(id, _)| *id);
+                if let Some(expected) = expected.filter(|_| previous_id != Some(runtime_id)) {
+                    anyhow::ensure!(
+                        previous_id == Some(expected),
+                        "the runtime changed before restart"
+                    );
+                } else if let (Some(project), Some(active)) = (target, previous_id) {
+                    self.tasks
+                        .check_attachment(session_id, project, provider, &options)?;
+                    let driver = self
+                        .tasks
+                        .sessions
+                        .lock()
+                        .get(&session_id)
+                        .context("runtime changed")?
+                        .1
+                        .clone();
+                    self.tasks.observe_runtime(session_id, &events);
+                    return Ok(ResponsePayload::SessionRuntime {
+                        runtime_id: Some(active),
+                        supports_steer: driver.supports_steer(),
+                        pending_challenges: Some(self.tasks.pending_challenges(session_id)),
+                        subagents: self.tasks.subagent_snapshot(session_id, active, &events)?,
+                    });
+                }
+                if options.computer_use_enabled {
+                    anyhow::ensure!(
+                        crate::computer_use::host_available()
+                            && self.settings.get().computer_use_enabled,
+                        "Computer Use is disabled or unavailable on this host"
+                    );
+                    #[cfg(target_os = "macos")]
+                    {
+                        let permissions = crate::computer_use::probe_permissions(false)?;
+                        anyhow::ensure!(
+                            permissions.screen_recording && permissions.accessibility,
+                            "Computer Use requires host Screen Recording and Accessibility access"
+                        );
+                    }
+                }
+                // Resolve from the daemon's current configuration, including
+                // legacy requests carrying a stale executable path.
+                options.binary = self.provider_binary(provider)?;
+                let identity = target
+                    .map(|_| runtime_start::WorkspaceIdentity::read(&options.cwd))
+                    .transpose()?;
                 if let Some(previous_id) = previous_id {
+                    self.tasks.check_restart(session_id, target.is_none())?;
                     if previous_id == runtime_id {
                         bail!("runtime is already running; attach to it instead");
                     }
+                }
+                // Only fresh launches consume a generation. Reserve before
+                // closing the old provider so a delayed retry cannot evict it.
+                self.tasks
+                    .task_store
+                    .reserve_runtime(session_id, runtime_id)?;
+                if previous_id.is_some() {
                     self.tasks.interrupt_active(session_id)?;
                     self.tasks.forget(session_id);
                     let previous = self.tasks.sessions.lock().remove(&session_id);
@@ -1180,6 +1532,12 @@ impl LauncherBackend {
                 let (event_sender, event_receiver) = driver::bounded_event_channel(wake, 1024);
                 let started = std::time::Instant::now();
                 let queue_changed = self.tasks.seed(session_id, provider, &options);
+                if let (Some(project_id), Some(workspace), Some(identity)) =
+                    (target, workspace, identity)
+                {
+                    self.tasks
+                        .set_workspace(session_id, project_id, workspace, identity);
+                }
                 self.tasks.observe_runtime(session_id, &events);
                 let start_failed = |operation, error: &anyhow::Error| {
                     self.tasks.forget(session_id);
@@ -1248,6 +1606,7 @@ impl LauncherBackend {
                     .submit(session_id, runtime_id, request.request_id, command, &events)
             }
             Command::Cancel
+            | Command::CancelTurn { .. }
             | Command::Respond { .. }
             | Command::RespondUserInput { .. }
             | Command::Fork { .. } => self.tasks.control(
@@ -1266,6 +1625,11 @@ impl LauncherBackend {
                     .get(&session_id)
                     .is_some_and(|(rid, _)| *rid == runtime_id)
                 {
+                    // A release from an obsolete preparation can arrive after
+                    // another device submitted the next turn to this runtime.
+                    if self.tasks.managed_runtime(session_id) {
+                        self.tasks.check_restart(session_id, false)?;
+                    }
                     self.tasks.interrupt_active(session_id)?;
                 }
                 let removed = {
@@ -1295,6 +1659,9 @@ impl LauncherBackend {
                     }
                     driver.clone()
                 };
+                if matches!(command, Command::Goal { .. }) {
+                    self.tasks.validate_workspace(session_id)?;
+                }
                 if let Command::StopBackgroundWork { key, control_id } = &command {
                     let key: crate::model::BackgroundWorkKey = serde_json::from_value(key.clone())?;
                     if key.kind == crate::model::BackgroundWorkKind::Subagent
@@ -1312,12 +1679,32 @@ impl LauncherBackend {
 }
 
 impl Backend for LauncherBackend {
+    fn computer_host(&self) -> Option<Uuid> {
+        self.computer_host
+    }
+
     fn manages_runtime_start(&self) -> bool {
         true
     }
 
     fn handle(&self, request: Request, events: EventSink) -> anyhow::Result<ResponsePayload> {
         self.discovery.run(request, |request| {
+            // Grant revocation and privileged process creation must never
+            // cross. Acquire this lock before taking any session gates.
+            let _change = matches!(
+                request.command,
+                Command::SetComputerUse { .. } | Command::RevokeComputerApp { .. }
+            )
+            .then(|| self.computer_guard.write());
+            let _start = matches!(
+                request.command,
+                Command::Start { .. } | Command::StartTask { .. } | Command::InviteComputerUse
+            )
+            .then(|| self.computer_guard.read());
+            anyhow::ensure!(
+                _change.is_none() || request.session_id.is_nil(),
+                "host controls cannot target a task"
+            );
             self.tasks
                 .with_session_access(request, |request| self.execute_request(request, events))
         })
@@ -1333,6 +1720,10 @@ impl Backend for LauncherBackend {
         if enable_quota_scheduler {
             Arc::clone(&self.quota).start_scheduler(shutdown);
         }
+    }
+
+    fn sweep_assets(&self) {
+        self.tasks.task_store.blob_sweep()();
     }
 
     fn maintenance_blockers(&self) -> Vec<(&'static str, usize)> {
@@ -1491,7 +1882,6 @@ fn merge_skeleton_metadata(existing: &mut AgentSession, incoming: AgentSession) 
         if incoming.auto_title.is_some() {
             existing.auto_title = incoming.auto_title;
         }
-        existing.project_id = incoming.project_id;
         existing.updated_at = incoming.updated_at;
     }
 }
@@ -1551,7 +1941,6 @@ fn merge_legacy_projection(
         && !retired
         && (!head.explicit_edit || incoming.updated_at > existing.updated_at)
         && (existing.title != incoming.title
-            || existing.project_id != incoming.project_id
             || existing.workspace != incoming.workspace
             || existing.model != incoming.model
             || existing.runtime_mode != incoming.runtime_mode
@@ -1561,7 +1950,6 @@ fn merge_legacy_projection(
     {
         let saved = changed.get_or_insert_with(|| existing.clone());
         saved.title = incoming.title;
-        saved.project_id = incoming.project_id;
         saved.workspace = incoming.workspace;
         saved.model = incoming.model;
         saved.runtime_mode = incoming.runtime_mode;
@@ -1627,7 +2015,6 @@ fn merge_stale_session_metadata(existing: &mut AgentSession, incoming: AgentSess
     if incoming.updated_at >= existing.updated_at {
         existing.title = incoming.title;
         existing.auto_title = incoming.auto_title;
-        existing.project_id = incoming.project_id;
         existing.workspace = incoming.workspace;
         existing.provider = incoming.provider;
         existing.model = incoming.model;
@@ -2119,7 +2506,7 @@ fn handle_driver_command(
     match command {
         Command::Prompt { prompt, .. } => driver.prompt(prompt),
         Command::Steer { prompt, .. } => driver.steer(prompt),
-        Command::Cancel => driver.cancel(),
+        Command::Cancel | Command::CancelTurn { .. } => driver.cancel(),
         Command::CancelComputerUse => driver.cancel_computer_use(),
         Command::RefreshBackgroundWork => driver.refresh_background_work(),
         Command::StopBackgroundWork { key, control_id } => {
@@ -2162,7 +2549,16 @@ fn handle_driver_command(
         }
         Command::AttachSession
         | Command::Start { .. }
+        | Command::StartTask { .. }
+        | Command::ReadRuntimeOptions
+        | Command::SetComputerUse { .. }
+        | Command::AuthorizeComputerUse { .. }
+        | Command::RevokeComputerApp { .. }
+        | Command::InviteComputerUse
+        | Command::WatchComputerUse { .. }
+        | Command::StopComputerUse { .. }
         | Command::GetSettings
+        | Command::PatchSettings { .. }
         | Command::UpdateSettings { .. }
         | Command::SetLocale { .. }
         | Command::UpdateProviderClient { .. }
@@ -2200,6 +2596,7 @@ fn handle_driver_command(
         | Command::ApplyComposerDraftChanges { .. }
         | Command::CompareComposerDraftChanges { .. }
         | Command::StoreBlob { .. }
+        | Command::Transfer { .. }
         | Command::ImportAttachment { .. }
         | Command::ImportPathAttachment { .. }
         | Command::ReadBlob { .. }
@@ -2359,6 +2756,124 @@ use launcher_protocol::event_to_wire;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_registration_uses_one_host_identity_across_aliases() {
+        let dir = std::env::temp_dir().join(format!("launcher-register-{}", Uuid::new_v4()));
+        let path = dir.join("project");
+        std::fs::create_dir_all(path.join("sub")).unwrap();
+        let backend = LauncherBackend::new(
+            DaemonSettingsStore::open(dir.join("settings.json")).unwrap(),
+            StateStore::daemon(dir.join("app.db")),
+        )
+        .unwrap();
+        let register = |path| {
+            let response = backend
+                .execute_request(
+                    Request {
+                        request_id: Uuid::new_v4(),
+                        session_id: Uuid::nil(),
+                        runtime_id: Uuid::nil(),
+                        command: Command::Workspace {
+                            operation: WorkspaceOperation::EnsureProject { path },
+                        },
+                    },
+                    crate::server::fixture_sink(Uuid::nil(), Uuid::nil()),
+                )
+                .unwrap();
+            let ResponsePayload::Workspace {
+                result: WorkspaceResult::Project { project },
+            } = response
+            else {
+                panic!()
+            };
+            project.id
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| register(path.clone()));
+            let second = register(path.join("sub").join(".."));
+            assert_eq!(first.join().unwrap(), second);
+        });
+        assert_eq!(
+            backend
+                .tasks
+                .task_state
+                .lock()
+                .projects
+                .iter()
+                .filter(|p| p.path == path.canonicalize().unwrap())
+                .count(),
+            1
+        );
+        drop(backend);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn task_saves_cannot_register_aliases_or_move_existing_tasks() {
+        use crate::model::{Project, SessionWorkspace};
+        let dir = std::env::temp_dir().join(format!("launcher-catalog-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("project/sub")).unwrap();
+        let backend = LauncherBackend::new(
+            DaemonSettingsStore::open(dir.join("settings.json")).unwrap(),
+            StateStore::daemon(dir.join("app.db")),
+        )
+        .unwrap();
+        let save = |projects, sessions| {
+            backend.execute_request(
+                Request {
+                    request_id: Uuid::new_v4(),
+                    session_id: Uuid::nil(),
+                    runtime_id: Uuid::nil(),
+                    command: Command::SaveTaskState {
+                        projects,
+                        live_session_ids: vec![],
+                        sessions,
+                        compact_ack: None,
+                    },
+                },
+                crate::server::fixture_sink(Uuid::nil(), Uuid::nil()),
+            )
+        };
+        let mut project = Project::from_path(dir.join("project"));
+        project.name = "Untrusted name".into();
+        project.created_at = 0;
+        project.projectless = Some(true);
+        let mut session = AgentSession::new(project.id, ProviderKind::Codex);
+        session.begin_turn("hello");
+        save(vec![project.clone()], vec![session.clone()]).unwrap();
+        let alias = Project::from_path(dir.join("project/sub/.."));
+        assert!(save(vec![alias], vec![]).is_err());
+        let mut moved = session.clone();
+        moved.project_id = Uuid::new_v4();
+        assert!(save(vec![], vec![moved]).is_err());
+        project.path = dir.clone();
+        session.workspace = SessionWorkspace::Worktree {
+            path: dir.clone(),
+            branch: "fake".into(),
+        };
+        save(vec![project], vec![session.clone()]).unwrap();
+        session.id = Uuid::new_v4();
+        assert!(save(vec![], vec![session]).is_err());
+        let mut state = backend.tasks.task_state.lock();
+        assert_eq!(state.projects.len(), 1);
+        assert_eq!(state.projects[0].name, "project");
+        assert!(!state.projects[0].is_projectless());
+        assert_ne!(state.projects[0].created_at, 0);
+        assert_eq!(
+            state.projects[0].path,
+            dir.join("project").canonicalize().unwrap()
+        );
+        assert!(state.sessions[0].workspace.is_local());
+        let mut pending = Project::from_path(dir.join("project/sub"));
+        pending.projectless = Some(true);
+        state.projects.push(pending);
+        drop(state);
+        save(vec![], vec![]).unwrap();
+        assert_eq!(backend.tasks.task_state.lock().projects.len(), 2);
+        drop(backend);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn queue_edits_follow_the_writers_cursor_and_runtime() {

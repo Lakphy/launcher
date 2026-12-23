@@ -137,6 +137,7 @@ impl<'a> Checkout<'a> {
         command
     }
 
+    #[cfg(test)]
     pub(crate) fn add_changes(&self, scope: &str) -> Result<()> {
         let paths = add_pathspecs(&mut self.command(), scope, self.deadline)?;
         let output = self.capture(self.command().args(ADD_ARGS), Some(paths))?;
@@ -407,12 +408,14 @@ mod tests {
                 staged: true,
             },
             WorkspaceOperation::DiscardReviewFile {
+                expected_revision: None,
                 cwd: fixture.root.clone(),
                 repository: cwd.clone(),
                 relative_path: "sub/change".into(),
                 scope: launcher_protocol::DiscardScope::All,
             },
             WorkspaceOperation::DiscardRepositoryChanges {
+                expected_revision: None,
                 cwd: fixture.root.clone(),
                 repository: cwd.clone(),
                 scope: launcher_protocol::DiscardScope::All,

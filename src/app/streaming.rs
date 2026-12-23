@@ -287,6 +287,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> bool {
         runtime.last_active_at = Instant::now();
+        let allow_queue_drain = allow_queue_drain && !runtime.driver.daemon_runtime();
         match event {
             DriverEvent::RuntimeEventCursorAdvanced(cursor) => {
                 // Hydration can overtake buffered background output. Its
@@ -311,7 +312,9 @@ impl Launcher {
             DriverEvent::Connected { provider_cursor } => {
                 runtime.last_driver_error = None;
                 runtime.last_background_refresh_at = Instant::now();
-                runtime.driver.refresh_background_work();
+                if !runtime.driver.daemon_runtime() {
+                    runtime.driver.refresh_background_work();
+                }
                 if let Some(session) = self.state.session_mut(session_id) {
                     if let Some(ProviderResumeCursor::Claude {
                         resume_at: Some(message_id),
@@ -646,7 +649,8 @@ impl Launcher {
                     .and_then(|i| runtime.pending_steers.remove(i));
                 if let Some(session) = self.state.session_mut(session_id) {
                     session.apply_steer_receipt(&receipt);
-                    if receipt.outcome == SteerOutcome::Queued
+                    if allow_queue_drain
+                        && receipt.outcome == SteerOutcome::Queued
                         && session.status == SessionStatus::Idle
                         && session.turns.last().is_some_and(|t| {
                             t.id == receipt.turn_id && t.status == TurnStatus::Completed
@@ -804,6 +808,28 @@ impl Launcher {
                     self.state.mark_session_dirty(session_id);
                 }
             }
+            DriverEvent::TurnInterrupted => {
+                let previous_kinds = self.snapshot_selected_transcript_rows(session_id);
+                self.finish_streaming_assistant(session_id);
+                self.complete_turn_blocks(session_id);
+                self.settle_foreground_work(session_id, BackgroundWorkStatus::Stopped);
+                if let Some(session) = self.state.session_mut(session_id) {
+                    session.status = SessionStatus::Idle;
+                }
+                self.finish_active_turn(session_id, TurnStatus::Interrupted);
+                runtime.awaiting_text = None;
+                runtime.stream_phase = None;
+                runtime.park_announced = false;
+                runtime.pending_permission = None;
+                runtime.pending_user_input = None;
+                runtime.computer_use_previews.clear();
+                if self.state.selected_session == Some(session_id) {
+                    self.workspace_queries_stale = true;
+                }
+                if let Some(previous_kinds) = previous_kinds.as_deref() {
+                    self.splice_active_transcript_rows_after_visibility_change(previous_kinds);
+                }
+            }
             DriverEvent::TurnFinished { success, summary } => {
                 runtime.awaiting_text = None;
                 self.settle_foreground_work(
@@ -882,10 +908,12 @@ impl Launcher {
                         );
                     }
                 }
-                if success {
-                    self.mark_session_unread_if_unseen(session_id);
-                } else {
-                    self.clear_session_unread(session_id);
+                if !runtime.driver.daemon_runtime() {
+                    if success {
+                        self.mark_session_unread_if_unseen(session_id);
+                    } else {
+                        self.clear_session_unread(session_id);
+                    }
                 }
                 if let Some((turn, _)) = self.finish_active_turn(
                     session_id,
@@ -908,8 +936,9 @@ impl Launcher {
                 }
                 runtime.pending_permission = None;
                 runtime.pending_user_input = None;
-                runtime.pending_computer_approval = None;
-                runtime.driver.cancel_computer_use();
+                if !runtime.driver.daemon_runtime() {
+                    runtime.driver.cancel_computer_use();
+                }
                 // The agent may have edited files or switched branches, so the
                 // cached view of the workspace is no longer trustworthy. This
                 // handler has no `Context`, so the drain loop acts on the flag.
@@ -917,7 +946,9 @@ impl Launcher {
                     self.workspace_queries_stale = true;
                 }
                 runtime.computer_use_previews.clear();
-                runtime.driver.refresh_background_work();
+                if !runtime.driver.daemon_runtime() {
+                    runtime.driver.refresh_background_work();
+                }
                 if allow_queue_drain && success {
                     // Start the next queued follow-up once the runtime has
                     // been re-inserted so the same process is reused.
@@ -990,8 +1021,9 @@ impl Launcher {
                 runtime.stream_phase = None;
                 runtime.pending_permission = None;
                 runtime.pending_user_input = None;
-                runtime.pending_computer_approval = None;
-                runtime.driver.cancel_computer_use();
+                if !runtime.driver.daemon_runtime() {
+                    runtime.driver.cancel_computer_use();
+                }
                 runtime.computer_use_previews.clear();
                 let needs_fallback = !self.turn_has_assistant_message(session_id);
                 let failure_message = runtime

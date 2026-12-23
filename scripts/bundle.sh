@@ -190,7 +190,7 @@ fi
 check_current
 web_staging="$bundle_dir/web-ui"
 rm -rf "$web_staging"
-bun scripts/bundle-web.ts "$web_staging"
+bun scripts/bundle-web.ts "$web_staging" "$profile"
 check_current
 if [ "$profile" = "release" ]; then
   rm -rf "$bundle"

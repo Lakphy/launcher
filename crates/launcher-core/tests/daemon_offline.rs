@@ -102,6 +102,9 @@ struct Wire {
 
 impl Wire {
     fn open(addr: SocketAddr, token: &str) -> Result<Self> {
+        Self::open_with_runtime(addr, token, false)
+    }
+    fn open_with_runtime(addr: SocketAddr, token: &str, managed: bool) -> Result<Self> {
         let stream = TcpStream::connect_timeout(&addr, TIMEOUT)?;
         stream.set_read_timeout(Some(TIMEOUT))?;
         stream.set_write_timeout(Some(TIMEOUT))?;
@@ -123,6 +126,7 @@ impl Wire {
             expected_instance_id: None,
             supports_chunks: None,
             supports_provider_receipts: None,
+            supports_daemon_runtime: managed.then_some(true),
             transfer_only: None,
         })?;
         ensure!(
@@ -219,6 +223,7 @@ fn offline_turn() -> Result<()> {
         run_fixture(&root, Scenario::Unseeded)?;
         run_fixture(&root, Scenario::Queued)?;
         run_fixture(&root, Scenario::PassiveObserver)?;
+        run_fixture(&root, Scenario::FrozenSubmitter)?;
         return run_fixture(&root, Scenario::OwnerLeavesAfterTurn);
     }
     let root = std::env::temp_dir().join(format!("launcher-offline-{}", Uuid::new_v4()));
@@ -255,6 +260,7 @@ enum Scenario {
     Unseeded,
     Queued,
     PassiveObserver,
+    FrozenSubmitter,
     OwnerLeavesAfterTurn,
 }
 
@@ -263,6 +269,7 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
         scenario,
         Scenario::Queued
             | Scenario::PassiveObserver
+            | Scenario::FrozenSubmitter
             | Scenario::OwnerLeavesAfterTurn
             | Scenario::DelayedQueue
     );
@@ -283,8 +290,14 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
     fs::write(&binary, FAKE)?;
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
     let db = dir.join("app.db");
+    let settings = DaemonSettingsStore::open(dir.join("settings.json"))?;
+    let mut config = settings.get();
+    config
+        .provider_binary_overrides
+        .insert(ProviderKind::Codex, binary.to_string_lossy().into_owned());
+    settings.replace(config)?;
     let backend = Arc::new(LauncherBackend::new(
-        DaemonSettingsStore::open(dir.join("settings.json"))?,
+        settings,
         StateStore::daemon(db.clone()),
     )?);
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -323,7 +336,9 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
         message_id: Some(mid),
     };
     let probe = (|| -> Result<(u64, Uuid)> {
-        let mut first = Wire::open(addr, &token).context("connecting submitting client")?;
+        let mut first =
+            Wire::open_with_runtime(addr, &token, scenario == Scenario::FrozenSubmitter)
+                .context("connecting submitting client")?;
         if scenario != Scenario::Unseeded {
             let ResponsePayload::TaskStateSaved { sessions } = first.request(
                 Uuid::nil(),
@@ -396,7 +411,13 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
         } else {
             None
         };
-        if matches!(
+        let mut frozen = None;
+        if scenario == Scenario::FrozenSubmitter {
+            // Keep the submitting socket alive but never read another frame
+            // until the daemon committed both turns independently.
+            frozen = Some(first);
+            fs::write(dir.join("disconnected"), b"")?;
+        } else if matches!(
             scenario,
             Scenario::OwnerLeavesAfterTurn | Scenario::DelayedQueue
         ) {
@@ -610,6 +631,9 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
             "duplicate provider submission"
         );
         drop(reader);
+        if let Some(owner) = frozen {
+            owner.close()?;
+        }
         if let Some(observer) = observer {
             observer.close()?;
         }
@@ -924,8 +948,9 @@ fn run_fixture(root: &Path, scenario: Scenario) -> Result<()> {
 // A new backend opens the same SQLite database. No connected driver, CLI
 // process or in-memory replay window survives the restart.
 fn verify_restarted_history(dir: &Path, sid: Uuid, rid: Uuid) -> Result<()> {
+    let settings = DaemonSettingsStore::open(dir.join("settings.json"))?;
     let backend = Arc::new(LauncherBackend::new(
-        DaemonSettingsStore::open(dir.join("settings.json"))?,
+        settings,
         StateStore::daemon(dir.join("app.db")),
     )?);
     let listener = TcpListener::bind("127.0.0.1:0")?;

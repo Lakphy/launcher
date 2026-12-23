@@ -1,4 +1,4 @@
-import { supportsAccessMode } from '@launcher/client'
+import { isMcpApprovalUrl, editPaths, startsWithTaggedPath, pendingPath, hasPendingPath, inlineLegacyPaths, resolvePendingPath, type TransferOptions, supportsAccessMode, type PathDocument } from '@launcher/client'
 import * as stylex from '@stylexjs/stylex'
 import type {
   AgentSession,
@@ -52,7 +52,7 @@ import {
   type useWorkspaceGitAccess,
 } from '@/hooks/use-daemon-data'
 import { invalidateGitQueries, useGitOperation } from '@/hooks/use-git-operation'
-import { importDaemonPathAttachment, importFiles } from '@/lib/attachments'
+import { clipboardUploads, importDaemonPathAttachment, importFiles, importHandle, pickUploadFolder } from '@/lib/attachments'
 import type { DeferredDraftEdit } from '@/lib/composer-drafts'
 import {
   checkoutWorkspaceBranch,
@@ -67,16 +67,12 @@ import {
 } from '@/lib/escape-stop'
 import type { PendingPermission, PendingUserInput } from '@/lib/event-reducer'
 import { goalChipKey, useI18n } from '@/lib/i18n'
-import {
-  attachmentCacheKey,
-  fetchCachedAttachmentImage,
-  getCachedImageUrl,
-} from '@/lib/image-cache'
+import { PathEditor } from './path-editor'
+import { downloadHostPath } from '@/lib/device-transfer'
 import { projectDisplayName } from '@/lib/project-presentation'
 import { colors, fonts, radii } from '@/styles/tokens.stylex'
 import { DaemonFilePicker } from './daemon-file-picker'
 import { GoalDialog } from './goal-dialog'
-import { ImagePreview } from './image-preview'
 import { FileTypeIcon, LauncherIcon, type LauncherIconName } from './launcher-icon'
 import { ModelPicker } from './model-picker'
 import {
@@ -307,53 +303,6 @@ const styles = stylex.create({
   },
   cardDragOver: {
     borderColor: colors.accent,
-  },
-  attachmentsStrip: {
-    paddingInline: 12,
-    paddingBottom: 8,
-    display: 'flex',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  attTile: {
-    position: 'relative',
-    width: 64,
-    height: 64,
-    borderRadius: radii.sm,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.border,
-    backgroundColor: colors.inset,
-    display: 'flex',
-    flexDirection: 'column',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 3,
-    padding: 4,
-    overflow: 'hidden',
-  },
-  attRemove: {
-    position: 'absolute',
-    top: 2,
-    right: 2,
-    width: 18,
-    height: 18,
-    borderRadius: radii.full,
-    backgroundColor: colors.canvas,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.borderStrong,
-    color: colors.text,
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    cursor: 'pointer',
-    transitionProperty: 'background-color, transform',
-    transitionDuration: '120ms',
-    transform: {
-      default: 'scale(1)',
-      ':active': 'scale(0.9)',
-    },
   },
   textarea: {
     width: '100%',
@@ -674,7 +623,95 @@ export function Composer({
   const [escapeArm, setEscapeArm] = useState<EscapeStopArm | null>(null)
   const [goalDialogOpen, setGoalDialogOpen] = useState(false)
   const [daemonPickerOpen, setDaemonPickerOpen] = useState(false)
-  const [previewImage, setPreviewImage] = useState<{ src: string; alt: string } | null>(null)
+  const selection = useRef({ start: draftText.length, end: draftText.length })
+  const allowMcpUrl = session.provider === 'codex' && permission && isMcpApprovalUrl(permission.detail)
+  const transfers = useRef(new Map<string, { controller: AbortController; discard: () => void }>())
+  const owner = useMemo(() => ({ client, connectionCount, session: session.id }), [client, connectionCount, session.id])
+  const activeOwner = useRef(owner)
+  activeOwner.current = owner
+  const [progress, setProgress] = useState<Record<string, number>>({})
+  useEffect(() => {
+    const active = transfers.current
+    return () => {
+      for (const { controller, discard } of active.values()) {
+        if (controller.signal.aborted) continue
+        controller.abort()
+        discard()
+      }
+      active.clear()
+    }
+  }, [client, connectionCount])
+  const undo = useRef<PathDocument[]>([])
+  const redo = useRef<PathDocument[]>([])
+  const doc = useMemo(() => inlineLegacyPaths({ text: draftText, attachments: draftAttachments }), [draftText, draftAttachments])
+  const pending = hasPendingPath(doc.attachments)
+  useEffect(() => {
+    selection.current = { start: draftText.length, end: draftText.length }
+    undo.current = []
+    redo.current = []
+  }, [session.id, connectionCount])
+  function cancelRemoved(next: PathDocument) {
+    for (const item of doc.attachments) {
+      const id = item.tag?.id
+      if (!id || item.tag?.source !== 'pending' || next.attachments.some((a) => a.tag?.id === id)) continue
+      transfers.current.get(id)?.controller.abort()
+      // A cancelled upload has no path to restore on undo.
+      undo.current = undo.current.map((snapshot) => resolvePendingPath(snapshot, id))
+      redo.current = redo.current.map((snapshot) => resolvePendingPath(snapshot, id))
+    }
+  }
+  function change(next: PathDocument) {
+    undo.current = [...undo.current.slice(-99), doc]
+    redo.current = []
+    cancelRemoved(next)
+    onDraftChange(next.text, next.attachments)
+  }
+  function insertPaths(load: Array<(options: TransferOptions) => Promise<MessageAttachment>>) {
+    if (!load.length || activeOwner.current !== owner) return
+    const input = textareaRef.current
+    const position = input ? { start: input.selectionStart, end: input.selectionEnd } : selection.current
+    const placeholders = load.map(() => pendingPath(crypto.randomUUID()))
+    const next = editPaths(doc, position, '', placeholders)
+    const end = next.attachments.find((a) => a.tag?.id === placeholders.at(-1)!.tag!.id)!.tag!.end
+    selection.current = { start: end, end }
+    undo.current = [...undo.current.slice(-99), doc]
+    redo.current = []
+    cancelRemoved(next)
+    onDraftChange('', placeholders, { type: 'insertPaths', ...position })
+    load.forEach(async (operation, index) => {
+      const id = placeholders[index]!.tag!.id
+      const controller = new AbortController()
+      transfers.current.set(id, {
+        controller,
+        // Keep this transfer's original draft key, even after navigation.
+        discard: () => onDraftChange('', [], { type: 'resolvePath', id }),
+      })
+      try {
+        const item = await operation({
+          signal: controller.signal,
+          progress: (done, total) => setProgress((previous) => ({ ...previous, [id]: Math.floor(100 * done / total) })),
+        })
+        if (controller.signal.aborted) return
+        undo.current = undo.current.map((snapshot) => resolvePendingPath(snapshot, id, item))
+        redo.current = redo.current.map((snapshot) => resolvePendingPath(snapshot, id, item))
+        onDraftChange('', [item], { type: 'resolvePath', id })
+      } catch (cause) {
+        if (!controller.signal.aborted) {
+          undo.current = undo.current.map((snapshot) => resolvePendingPath(snapshot, id))
+          redo.current = redo.current.map((snapshot) => resolvePendingPath(snapshot, id))
+          onDraftChange('', [], { type: 'resolvePath', id })
+          toast.error(cause instanceof Error ? cause.message : String(cause))
+        }
+      } finally {
+        transfers.current.delete(id)
+        setProgress((previous) => {
+          const rest = { ...previous }
+          delete rest[id]
+          return rest
+        })
+      }
+    })
+  }
   const [acState, setAcState] = useState<{ key: string; index: number }>({ key: '', index: 0 })
   const [cursorPos, setCursorPos] = useState(0)
   const [historyIndex, setHistoryIndex] = useState<number | null>(null)
@@ -703,18 +740,18 @@ export function Composer({
   const userHistory = useMemo(
     () => [
       ...(session.queued_messages ?? [])
-        .map((m) => (m.display_content ?? m.content).trim())
-        .filter(Boolean)
+        .map((m) => ({ text: m.display_content ?? m.content, attachments: m.attachments ?? [] }))
+        .filter((m) => m.text || m.attachments.length)
         .reverse(),
       ...session.messages
         .filter((m) => m.role === 'user')
-        .map((m) => (m.display_content ?? m.content).trim())
-        .filter(Boolean)
+        .map((m) => ({ text: m.display_content ?? m.content, attachments: m.attachments ?? [] }))
+        .filter((m) => m.text || m.attachments.length)
         .reverse(),
     ],
     [session.messages, session.queued_messages],
   )
-  const historySavedDraftRef = useRef('')
+  const historySavedDraftRef = useRef<PathDocument>({ text: '', attachments: [] })
   const [acDismissedKey, setAcDismissedKey] = useState<string | null>(null)
 
   // Auto-resize textarea height
@@ -828,7 +865,9 @@ export function Composer({
     if (!acTrigger) return
     const next = replaceComposerTrigger(draftText, acTrigger, item)
     if (item.kind === 'command' && handleLocalSlashCommand(next.text, true)) return
-    onDraftChange(next.text, draftAttachments)
+    const nextDoc = editPaths(doc, { start: acTrigger.start, end: cursorPos }, next.text.slice(acTrigger.start, next.cursor))
+    change(nextDoc)
+    selection.current = { start: next.cursor, end: next.cursor }
     setCursorPos(next.cursor)
     window.requestAnimationFrame(() => {
       textareaRef.current?.focus()
@@ -836,32 +875,27 @@ export function Composer({
     })
   }
 
-  async function handleFilesUpload(fileList: FileList | File[]) {
+  function handleFilesUpload(fileList: FileList | File[]) {
     if (!client) return
-    const files = Array.from(fileList)
-    if (!files.length) return
-    try {
-      const uploaded = await importFiles(client, files)
-      onDraftChange('', uploaded, { type: 'appendAttachments' })
-    } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : String(cause))
-    }
+    insertPaths(Array.from(fileList, (file) => async (options) => (await importFiles(client, [file], options))[0]!))
+  }
+
+  function insertClipboard(data: DataTransfer) {
+    if (!client) return false
+    const uploads = clipboardUploads(client, data)
+    if (!uploads.length) return false
+    insertPaths(uploads)
+    return true
   }
 
   function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
-    const files = Array.from(event.clipboardData.files ?? [])
-    if (files.length > 0) {
-      event.preventDefault()
-      void handleFilesUpload(files)
-    }
+    if (insertClipboard(event.clipboardData)) event.preventDefault()
   }
 
   function handleDrop(event: DragEvent<HTMLDivElement>) {
     event.preventDefault()
     setDragOver(false)
-    if (event.dataTransfer.files?.length) {
-      void handleFilesUpload(event.dataTransfer.files)
-    }
+    insertClipboard(event.dataTransfer)
   }
 
   function canSteerQueued(message: QueuedMessage) {
@@ -889,7 +923,8 @@ export function Composer({
   }
 
   async function triggerSend(mode: 'send' | 'steer' = 'send') {
-    const trimmed = draftText.trim()
+    if (pending) return
+    const trimmed = doc.text.trim()
     if (mode === 'steer' && !trimmed && draftAttachments.length === 0 && isRunning && supportsSteer) {
       const oldest = (session.queued_messages ?? [])[0]
       if (oldest) await steerQueued(oldest)
@@ -898,13 +933,14 @@ export function Composer({
     if ((!trimmed && draftAttachments.length === 0) || submitting) return
 
     // Local slash commands matching desktop behavior
-    if (trimmed === '/resume') {
+    const local = !doc.attachments.length
+    if (local && trimmed === '/resume') {
       onDraftChange('', draftAttachments)
       onOpenResumePicker()
       return
     }
 
-    const goalCmd = parseGoalSubmission(session.provider, trimmed, mergedCommands)
+    const goalCmd = local && parseGoalSubmission(session.provider, trimmed, mergedCommands)
     if (goalCmd) {
       onDraftChange('', draftAttachments)
       if (goalCmd.kind === 'show' || goalCmd.kind === 'edit') {
@@ -938,7 +974,7 @@ export function Composer({
       return
     }
 
-    if (isFastModeToggleSubmission(session.provider, trimmed, mergedCommands)) {
+    if (local && isFastModeToggleSubmission(session.provider, trimmed, mergedCommands)) {
       onDraftChange('', draftAttachments)
       const nextTier = toggledFastServiceTier(
         session.service_tier,
@@ -953,38 +989,53 @@ export function Composer({
       return
     }
 
-    if (trimmed.startsWith('/') && handleLocalSlashCommand(trimmed)) return
+    if (local && trimmed.startsWith('/') && handleLocalSlashCommand(trimmed)) return
 
-    const expanded = expandedComposerSubmission(session.provider, trimmed, mergedCommands)
+    const expanded = startsWithTaggedPath(doc.text, doc.attachments) ? null : expandedComposerSubmission(session.provider, trimmed, mergedCommands)
     const providerPromptOverride =
       expanded !== null
         ? [
             expanded,
-            draftAttachments.map((attachment) => `@${attachment.mention}`).join(' '),
+            doc.attachments.filter((attachment) => !attachment.tag).map((attachment) => `@${attachment.mention}`).join(' '),
           ]
             .filter(Boolean)
             .join(' ')
         : undefined
 
     setSubmitting(true)
-    const attachmentsToSend = draftAttachments
+    const attachmentsToSend = doc.attachments
+    undo.current = []
+    redo.current = []
     onDraftChange('', [])
     setHistoryIndex(null)
     try {
       if (mode === 'steer' && isRunning && supportsSteer) {
-        await onSteer(draftText, attachmentsToSend, providerPromptOverride)
+        await onSteer(doc.text, attachmentsToSend, providerPromptOverride)
       } else {
-        await onSubmit(draftText, attachmentsToSend, providerPromptOverride)
+        await onSubmit(doc.text, attachmentsToSend, providerPromptOverride)
       }
     } catch (cause) {
-      onDraftChange(draftText, attachmentsToSend, { type: 'restore' })
+      onDraftChange(doc.text, attachmentsToSend, { type: 'restore' })
       toast.error(cause instanceof Error ? cause.message : String(cause))
     } finally {
       setSubmitting(false)
     }
   }
 
-  function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+  function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement | HTMLDivElement>) {
+    if (event.nativeEvent.isComposing) return
+    if (event.key.toLowerCase() === 'z' && (event.ctrlKey || event.metaKey)) {
+      const stack = event.shiftKey ? redo.current : undo.current
+      const destination = event.shiftKey ? undo.current : redo.current
+      if (stack.length && (doc.attachments.length || stack.at(-1)?.attachments.length)) {
+        event.preventDefault()
+        destination.push(doc)
+        const restored = stack.pop()!
+        cancelRemoved(restored)
+        onDraftChange(restored.text, restored.attachments)
+        return
+      }
+    }
     if (acItems.length > 0) {
       if (event.key === 'ArrowDown' || (event.ctrlKey && event.key.toLowerCase() === 'n')) {
         event.preventDefault()
@@ -1028,10 +1079,11 @@ export function Composer({
     }
 
     // Prompt history recall on Up/Down when empty or already navigating history
-    const atStart = (event.currentTarget.selectionStart ?? 0) === 0 && (event.currentTarget.selectionEnd ?? 0) === 0
+    const target = event.currentTarget
+    const { start, end } = 'selectionStart' in target ? { start: target.selectionStart, end: target.selectionEnd } : selection.current
+    const atStart = start === 0 && end === 0
     const atEnd =
-      (event.currentTarget.selectionStart ?? 0) === draftText.length &&
-      (event.currentTarget.selectionEnd ?? 0) === draftText.length
+      start === draftText.length && end === draftText.length
     if (
       event.key === 'ArrowUp' &&
       userHistory.length > 0 &&
@@ -1039,20 +1091,20 @@ export function Composer({
     ) {
       event.preventDefault()
       if (historyIndex === null) {
-        historySavedDraftRef.current = draftText
+        historySavedDraftRef.current = doc
       }
       const nextIdx = historyIndex === null ? 0 : Math.min(userHistory.length - 1, historyIndex + 1)
       setHistoryIndex(nextIdx)
-      onDraftChange(userHistory[nextIdx]!, draftAttachments)
+      onDraftChange(userHistory[nextIdx]!.text, userHistory[nextIdx]!.attachments)
     } else if (event.key === 'ArrowDown' && historyIndex !== null && (atStart || atEnd)) {
       event.preventDefault()
       if (historyIndex === 0) {
         setHistoryIndex(null)
-        onDraftChange(historySavedDraftRef.current, draftAttachments)
+        onDraftChange(historySavedDraftRef.current.text, historySavedDraftRef.current.attachments)
       } else {
         const nextIdx = historyIndex - 1
         setHistoryIndex(nextIdx)
-        onDraftChange(userHistory[nextIdx]!, draftAttachments)
+        onDraftChange(userHistory[nextIdx]!.text, userHistory[nextIdx]!.attachments)
       }
     }
   }
@@ -1211,14 +1263,13 @@ export function Composer({
             </div>
             {permission.detail ? (
               <pre {...stylex.props(styles.approvalDetail)}>
-                {session.provider === 'codex' && permission.detail.startsWith('https://') &&
-                permission.options.some((option) => option.id === 'confirmMcpUrl') ? (
+                {allowMcpUrl && permission.options.some((option) => option.id === 'confirmMcpUrl') ? (
                   <a href={permission.detail} target="_blank" rel="noopener noreferrer">{permission.detail}</a>
                 ) : permission.detail}
               </pre>
             ) : null}
             <div {...stylex.props(styles.approvalActions)}>
-              {permission.options.map((opt) => (
+              {permission.options.filter((opt) => opt.id !== 'confirmMcpUrl' || allowMcpUrl).map((opt) => (
                 <Button
                   key={opt.id}
                   variant={opt.allow ? 'primary' : 'secondary'}
@@ -1330,25 +1381,17 @@ export function Composer({
           onDragLeave={() => setDragOver(false)}
           onDrop={handleDrop}
         >
-          {draftAttachments.length > 0 ? (
-            <div {...stylex.props(styles.attachmentsStrip)}>
-              {draftAttachments.map((att, idx) => (
-                <DraftAttachmentTile
-                  key={`${att.path}-${idx}`}
-                  attachment={att}
-                  scopeKey={session.id}
-                  onPreview={(src, alt) => setPreviewImage({ src, alt })}
-                  onRemove={() =>
-                    onDraftChange(
-                      draftText,
-                      draftAttachments.filter((_, i) => i !== idx),
-                    )
-                  }
-                />
-              ))}
-            </div>
-          ) : null}
-
+          {doc.attachments.length ? (
+            <PathEditor
+              doc={doc} progress={progress} selection={selection} onChange={change} onKeyDown={handleKeyDown}
+              onFiles={insertClipboard} onCursor={setCursorPos}
+              onOpen={(item) => {
+                if (item.tag?.source === 'pending') change(editPaths(doc, item.tag, ''))
+                else if (client) void downloadHostPath(client, item.path, item.is_dir).catch((cause) => toast.error(String(cause)))
+              }}
+              {...stylex.props(styles.textarea)}
+            />
+          ) : (
           <textarea
             ref={textareaRef}
             rows={1}
@@ -1366,6 +1409,7 @@ export function Composer({
             }
             {...stylex.props(styles.textarea)}
           />
+          )}
 
           <div {...stylex.props(styles.toolbar)}>
             <div {...stylex.props(styles.toolbarGroup)}>
@@ -1469,6 +1513,19 @@ export function Composer({
                         onSelect: () => fileInputRef.current?.click(),
                       },
                       {
+                        id: 'upload-folder',
+                        label: t('composer.upload_folder'),
+                        icon: 'folder',
+                        onSelect: () => {
+                          if (!client) return
+                          void pickUploadFolder().then((directory) => {
+                            insertPaths([(options) => importHandle(client, directory, options)])
+                          }).catch((cause) => {
+                            if (cause?.name !== 'AbortError') toast.error(String(cause))
+                          })
+                        },
+                      },
+                      {
                         id: 'daemon-path',
                         label: t('composer.attach_daemon_path'),
                         icon: 'folder',
@@ -1503,6 +1560,7 @@ export function Composer({
                   {hasDraft ? (
                     <HintTooltip label={t('composer.queue_message')} side="top">
                       <button
+                        disabled={pending}
                         type="button"
                         onClick={() => void triggerSend()}
                         {...stylex.props(styles.submitBtn)}
@@ -1524,7 +1582,7 @@ export function Composer({
                 <button
                   type="button"
                   aria-label={t('actions.send')}
-                  disabled={!hasDraft || submitting}
+                  disabled={!hasDraft || submitting || pending}
                   onClick={() => void triggerSend()}
                   {...stylex.props(styles.submitBtn)}
                 >
@@ -1762,79 +1820,10 @@ export function Composer({
         workspacePath={cwd}
         onSelect={(path) => {
           if (!client) return
-          void importDaemonPathAttachment(client, path)
-            .then((att) => onDraftChange('', [att], { type: 'appendAttachments' }))
-            .catch((cause) =>
-              toast.error(cause instanceof Error ? cause.message : String(cause)),
-            )
+          insertPaths([() => importDaemonPathAttachment(client, path)])
         }}
       />
 
-      <ImagePreview image={previewImage} onClose={() => setPreviewImage(null)} />
-    </div>
-  )
-}
-
-function DraftAttachmentTile({
-  attachment,
-  scopeKey,
-  onPreview,
-  onRemove,
-}: {
-  attachment: MessageAttachment
-  scopeKey: string
-  onPreview: (src: string, alt: string) => void
-  onRemove: () => void
-}) {
-  const { client } = useDaemon()
-  const isImage = attachment.is_image
-  const cacheKey = attachmentCacheKey(scopeKey, attachment)
-  const [src, setSrc] = useState<string | null>(() => getCachedImageUrl(cacheKey) ?? null)
-
-  useEffect(() => {
-    if (!isImage || !client || src) return
-    let mounted = true
-    void fetchCachedAttachmentImage(client, attachment, scopeKey).then((url) => {
-      if (mounted && url) setSrc(url)
-    })
-    return () => {
-      mounted = false
-    }
-  }, [isImage, client, attachment, scopeKey, src])
-
-  return (
-    <div {...stylex.props(styles.attTile)} title={attachment.name}>
-      {isImage && src ? (
-        <img
-          src={src}
-          alt={attachment.name}
-          style={{ width: '100%', height: '100%', objectFit: 'cover', cursor: 'zoom-in' }}
-          onClick={() => onPreview(src, attachment.name)}
-        />
-      ) : (
-        <>
-          <FileTypeIcon path={attachment.name} size="md" />
-          <span
-            style={{
-              fontSize: 10,
-              maxWidth: '100%',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            {attachment.name}
-          </span>
-        </>
-      )}
-      <button
-        type="button"
-        aria-label={`Remove ${attachment.name}`}
-        onClick={onRemove}
-        {...stylex.props(styles.attRemove)}
-      >
-        <LauncherIcon name="x" size="xs" />
-      </button>
     </div>
   )
 }

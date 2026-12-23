@@ -1439,7 +1439,7 @@ impl Launcher {
             .as_ref()
             .and_then(|history| history.home_dir.as_deref())
             .map(std::path::PathBuf::from)
-            .or_else(crate::projectless::home_directory);
+            .or_else(|| self.home_directory.clone());
         (name, Some(usage_project_path(path, home.as_deref())))
     }
 }
@@ -1706,21 +1706,25 @@ fn usage_cell(width: f32, text: String, color: Hsla) -> Div {
 
 /// Per-model costs, largest first.
 fn usage_model_table(history: &UsageHistory, theme: &Theme) -> Div {
-    let mut table = div().flex().flex_col().text_size(tokens::font::subhead()).child(
-        div()
-            .pb(px(7.0))
-            .border_b_1()
-            .border_color(theme.border)
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .text_size(tokens::font::subhead())
-            .text_color(theme.text_tertiary)
-            .child(div().flex_1().min_w_0().child(tr!("usage.model")))
-            .child(usage_cell(84.0, tr!("usage.cost"), theme.text_tertiary))
-            .child(usage_cell(64.0, tr!("usage.share"), theme.text_tertiary))
-            .child(usage_cell(84.0, tr!("usage.tokens"), theme.text_tertiary)),
-    );
+    let mut table = div()
+        .flex()
+        .flex_col()
+        .text_size(tokens::font::subhead())
+        .child(
+            div()
+                .pb(px(7.0))
+                .border_b_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .text_size(tokens::font::subhead())
+                .text_color(theme.text_tertiary)
+                .child(div().flex_1().min_w_0().child(tr!("usage.model")))
+                .child(usage_cell(84.0, tr!("usage.cost"), theme.text_tertiary))
+                .child(usage_cell(64.0, tr!("usage.share"), theme.text_tertiary))
+                .child(usage_cell(84.0, tr!("usage.tokens"), theme.text_tertiary)),
+        );
     if history.models.is_empty() {
         return table.child(usage_table_empty_row(theme));
     }
@@ -1797,7 +1801,11 @@ fn usage_day_table(history: &UsageHistory, theme: &Theme) -> Div {
         .child(usage_cell(84.0, tr!("usage.total"), theme.text_tertiary))
         .child(usage_cell(84.0, tr!("usage.tokens"), theme.text_tertiary));
 
-    let mut table = div().flex().flex_col().text_size(tokens::font::subhead()).child(header);
+    let mut table = div()
+        .flex()
+        .flex_col()
+        .text_size(tokens::font::subhead())
+        .child(header);
     if history.daily.is_empty() {
         return table.child(usage_table_empty_row(theme));
     }
@@ -2010,9 +2018,7 @@ fn usage_skeleton(view: UsageViewMode, theme: &Theme) -> AnyElement {
                                 .child(skeleton::line(170.0, 8.0, theme)),
                         )
                         .when(view == UsageViewMode::Projects, |element| {
-                            element.child(
-                                skeleton::line(240.0, tokens::size::CONTROL_MD, theme),
-                            )
+                            element.child(skeleton::line(240.0, tokens::size::CONTROL_MD, theme))
                         }),
                 );
             for _ in 0..4 {

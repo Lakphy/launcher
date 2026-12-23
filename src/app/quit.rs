@@ -1,132 +1,161 @@
-//! Inputs outside the normal composer draft and task save queues.
-//! Only the managed desktop keeps a private, manual recovery copy.
+//! Unsynchronized edits are deliberately kept in memory only.
 use super::*;
 
-#[derive(serde::Serialize)]
-struct UnsavedFile {
-    session_id: Option<Uuid>,
-    workspace: Option<PathBuf>,
-    relative_path: String,
-    text: String,
-}
-
-#[derive(Default, serde::Serialize)]
-struct UnsavedInputs {
-    preparing: HashMap<Uuid, ComposerSubmission>,
-    submitted: HashMap<Uuid, Message>,
-    steering: HashMap<Uuid, VecDeque<ComposerSubmission>>,
-    files: Vec<UnsavedFile>,
-}
-
-impl UnsavedInputs {
-    fn is_empty(&self) -> bool {
-        self.preparing.is_empty()
-            && self.submitted.is_empty()
-            && self.steering.is_empty()
-            && self.files.is_empty()
-    }
-
-    // The driver can have accepted a command into its local channel while
-    // neither the provider nor the task writer has confirmed the prompt.
-    fn capture_submissions(&mut self, sessions: &[AgentSession]) {
-        for session in sessions {
-            if !self.preparing.contains_key(&session.id)
-                && let Some(turn) = session.turns.last()
-                && turn.status == TurnStatus::Running
-                && !turn.provider_turn_started
-                && let Some(message) = session
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.turn_id == Some(turn.id) && m.role == MessageRole::User)
-            {
-                self.submitted.insert(session.id, message.clone());
-            }
-        }
-    }
-
-    fn capture_editors(
-        &mut self,
-        session_id: Option<Uuid>,
-        editors: &HashMap<String, RightPanelFileEditor>,
-        cx: &App,
-    ) {
-        for (path, editor) in editors {
-            if editor.dirty && !editor.reading {
-                self.files.push(UnsavedFile {
-                    session_id,
-                    workspace: editor.workspace.clone(),
-                    relative_path: path.clone(),
-                    text: editor.state.read(cx).content().to_owned(),
-                });
-            }
-        }
-    }
-}
-
 impl Launcher {
-    pub(super) fn recover_unsaved_inputs_on_quit(
-        &self,
-        cx: &App,
-    ) -> impl Future<Output = ()> + use<> {
-        let save = (!self.daemon.is_remote())
-            .then(|| {
-                let mut inputs = UnsavedInputs {
-                    preparing: self.submission_preparations.clone(),
-                    steering: self
-                        .runtimes
-                        .iter()
-                        .filter(|(_, runtime)| {
-                            !runtime.driver.authoritative_stream()
-                                && !runtime.pending_steers.is_empty()
-                        })
-                        .map(|(&id, runtime)| (id, runtime.pending_steers.clone()))
-                        .collect(),
-                    ..Default::default()
-                };
-                inputs.capture_submissions(&self.state.sessions);
-                inputs.capture_editors(
-                    self.state.selected_session,
-                    &self.right_panel_file_editors,
-                    cx,
-                );
-                for (&id, parked) in &self.right_panel_session_states {
-                    inputs.capture_editors(Some(id), &parked.file_editors, cx);
-                }
-                inputs
-            })
-            .filter(|inputs| !inputs.is_empty())
-            .map(|inputs| self.store.save_inputs_on_quit(inputs));
-        async move {
-            if let Some(save) = save
-                && let Err(error) = save.await
-            {
-                launcher_diagnostics::failed("input.recovery_failed", &error);
-            }
-        }
+    pub(crate) fn has_unsynced_work(&self) -> bool {
+        self.store.pending_remote_save(&self.state)
+            || !self
+                .composer_draft_store
+                .saved_through(self.composer_draft_save_generation)
+            || self.daemon.has_pending_settings()
+            || !self.path_uploads.is_empty()
+            || !self.path_downloads.is_empty()
+            || !self.submission_preparations.is_empty()
+            || !self.promptless_runtime_starts.is_empty()
+            || self
+                .runtimes
+                .values()
+                .any(|runtime| !runtime.pending_steers.is_empty())
+            || self
+                .right_panel_file_editors
+                .values()
+                .any(|editor| editor.dirty)
+            || self
+                .right_panel_session_states
+                .values()
+                .any(|parked| parked.file_editors.values().any(|editor| editor.dirty))
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn can_close_immediately(&self) -> bool {
+        self.daemon.is_remote() && !self.has_unsynced_work()
+    }
 
-    #[test]
-    fn only_unconfirmed_input_survives_the_handoff_from_preparation() {
-        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
-        session.begin_turn("last input");
-        let mut inputs = UnsavedInputs::default();
-        inputs
-            .preparing
-            .insert(session.id, ComposerSubmission::plain("last input".into()));
-        inputs.capture_submissions(std::slice::from_ref(&session));
-        assert!(inputs.submitted.is_empty());
-        inputs.preparing.clear();
-        inputs.capture_submissions(std::slice::from_ref(&session));
-        assert_eq!(inputs.submitted[&session.id].content, "last input");
-        session.mark_active_turn_provider_started();
-        let mut confirmed = UnsavedInputs::default();
-        confirmed.capture_submissions(&[session]);
-        assert!(confirmed.is_empty());
+    pub(crate) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quit_check_pending || self.update_check_pending {
+            return;
+        }
+        self.capture_and_save_current_composer_draft(cx);
+        if self.daemon.is_remote() || self.child_drain.is_some() {
+            if self.has_unsynced_work() {
+                self.confirm_quit(Vec::new(), false, window, cx);
+            } else {
+                cx.quit();
+            }
+            return;
+        }
+        self.prepare_child_exit(None, window, cx);
+    }
+
+    fn prepare_child_exit(
+        &mut self,
+        confirmed: Option<Vec<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use launcher_client::ChildShutdown;
+        self.quit_check_pending = true;
+        let daemon = self.daemon.clone();
+        let handle = window.window_handle();
+        // An unanswered discard prompt must not interrupt other devices.
+        let inspect_only = confirmed.is_none() && self.has_unsynced_work();
+        let discard = confirmed.is_some();
+        let draft_generation = self.composer_draft_save_generation;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if inspect_only {
+                        daemon.child_blockers().map(ChildShutdown::Blocked)
+                    } else {
+                        daemon.drain_child(confirmed.as_deref().unwrap_or_default())
+                    }
+                })
+                .await;
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.quit_check_pending = false;
+                    this.capture_and_save_current_composer_draft(cx);
+                    let discard =
+                        discard && draft_generation == this.composer_draft_save_generation;
+                    match result {
+                        Ok(ChildShutdown::Ready(reservation))
+                            if discard || !this.has_unsynced_work() =>
+                        {
+                            reservation.commit();
+                            cx.quit();
+                        }
+                        Ok(ChildShutdown::Ready(_)) => {
+                            this.confirm_quit(Vec::new(), true, window, cx)
+                        }
+                        Ok(ChildShutdown::Blocked(blockers)) => {
+                            if blockers.is_empty() && !this.has_unsynced_work() {
+                                this.prepare_child_exit(None, window, cx);
+                            } else {
+                                this.confirm_quit(blockers, true, window, cx);
+                            }
+                        }
+                        // Older children without an owner channel can only
+                        // be stopped by explicit confirmation of unknown work.
+                        Err(_) => {
+                            this.confirm_quit(vec![tr!("quit.daemon_unknown")], false, window, cx)
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_quit(
+        &mut self,
+        blockers: Vec<String>,
+        drain: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let unsynced = self.has_unsynced_work();
+        let title = if blockers.is_empty() {
+            tr!("quit.unsynced")
+        } else {
+            tr!("quit.daemon_busy")
+        };
+        let mut details = Vec::new();
+        if !blockers.is_empty() {
+            details.push(tr!("quit.daemon_busy_detail"));
+            details.push(blockers.join(", "));
+        }
+        if unsynced {
+            details.push(tr!("quit.unsynced_detail"));
+        }
+        self.quit_check_pending = true;
+        let decision = window.prompt(
+            gpui::PromptLevel::Warning,
+            &title,
+            Some(&details.join("\n")),
+            &[
+                gpui::PromptButton::cancel(tr!("common.cancel")),
+                gpui::PromptButton::new(tr!("quit.discard")),
+            ],
+            cx,
+        );
+        let handle = window.window_handle();
+        let draft_generation = self.composer_draft_save_generation;
+        cx.spawn(async move |this, cx| {
+            let confirmed = decision.await == Ok(1);
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.quit_check_pending = false;
+                    if confirmed && draft_generation != this.composer_draft_save_generation {
+                        this.request_quit(window, cx);
+                    } else if confirmed && drain {
+                        this.prepare_child_exit(Some(blockers), window, cx);
+                    } else if confirmed {
+                        cx.quit();
+                    }
+                });
+            });
+        })
+        .detach();
     }
 }

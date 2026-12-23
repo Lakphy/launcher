@@ -16,3 +16,73 @@ index bb61e476b7209445164ab7e79e5ea8eb5816252c..cc0739a03e5f43bcc0aa0a5a7d75a093
      raise Pod::Informative, "react-native-paste-input #{package["version"]} requires the React Native New Architecture (Fabric/TurboModules)."
    end
  
+diff --git a/ios/UIPasteboard+GetImageInfo.m b/ios/UIPasteboard+GetImageInfo.m
+--- a/ios/UIPasteboard+GetImageInfo.m
++++ b/ios/UIPasteboard+GetImageInfo.m
+@@ -63,9 +63,13 @@
+         NSString *tempFilename = [NSString stringWithFormat:@"%@.%@", [[NSProcessInfo processInfo] globallyUniqueString], extension];
+-        NSURL *tempFileURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:tempFilename]];
+-        BOOL success = [fileData writeToURL:tempFileURL atomically:YES];
+-        if (success) {
++        // Launcher passes paste data directly to the bounded in-memory
++        // uploader. Never materialize pasted bytes in the app sandbox.
++        if ([fileData length] > 32 * 1024 * 1024) {
++          [fileInfos addObject:@{ @"error": @"Attachment exceeds 32 MB" }];
+           added = YES;
+-          uri = tempFileURL.absoluteString;
++        } else if ([fileData length] > 0) {
++          added = YES;
++          uri = [NSString stringWithFormat:@"data:%@;base64,%@", mimeType,
++                 [fileData base64EncodedStringWithOptions:0]];
+           [fileInfos addObject:@{
+             @"fileName": tempFilename,
+             @"fileSize": @([fileData length]),
+diff --git a/android/src/main/java/com/mattermost/pasteinputtext/PasteInputListener.kt b/android/src/main/java/com/mattermost/pasteinputtext/PasteInputListener.kt
+--- a/android/src/main/java/com/mattermost/pasteinputtext/PasteInputListener.kt
++++ b/android/src/main/java/com/mattermost/pasteinputtext/PasteInputListener.kt
+@@ -27,31 +27,8 @@
+     var files: WritableArray? = null
+     var error: WritableMap? = null
+-
+-    // Special handle for Google docs
+-    if (uriString == "content://com.google.android.apps.docs.editors.kix.editors.clipboard") {
+-      val clipboardManager = reactContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+-      val clipData = clipboardManager.primaryClip ?: return
+-      val item = clipData.getItemAt(0) ?: return
+-      val htmlText = item.htmlText
+-
+-      // Find uri from html
+-      val matcher = Patterns.WEB_URL.matcher(htmlText)
+-      if (matcher.find()) {
+-        uriString = htmlText.substring(matcher.start(1), matcher.end())
+-      }
+-    } else if (uriString.startsWith("http")) {
+-      val pastImageFromUrlThread = Thread(PasteInputFileFromUrl(
+-        mEditText,
+-        uriString,
+-        mSurfaceId,
+-        eventDispatcher
+-      ))
+-      pastImageFromUrlThread.start()
+-      return
+-    } else {
+-      uriString = RealPathUtil.getRealPathFromURI(reactContext, itemUri) ?: return
+-    }
+-
+-    val extension: String = MimeTypeMap.getFileExtensionFromUrl(uriString) ?: return
+-    mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: return
++
++    // Keep the original content URI and its grant. Resolving a local
++    // filesystem path can create a private copy in the app cache.
++    if (itemUri.scheme != "content" && itemUri.scheme != "file") return
++    mimeType = reactContext.contentResolver.getType(itemUri) ?: return
+     val fileName: String = URLUtil.guessFileName(uriString, null, mimeType)
+@@ -66,7 +43,6 @@
+       file.putString("type", mimeType)
+       file.putDouble("fileSize", fileSize.toDouble())
+       file.putString("fileName", fileName)
+-      file.putString("uri", "file://$uriString")
+-
++      file.putString("uri", uriString)
+       files.pushMap(file)
+       assetFileDescriptor.close()

@@ -1,4 +1,6 @@
-import type { AgentSession } from '@launcher/client';
+import { acknowledgeRead, unreadSessions, visibleUnread, type AgentSession } from '@launcher/client';
+import { useQueryClient } from '@tanstack/react-query';
+import { daemonKeys } from '@/lib/daemon-api';
 import * as Haptics from 'expo-haptics';
 import { router, useGlobalSearchParams, usePathname } from 'expo-router';
 import {
@@ -37,7 +39,7 @@ import { ProviderIcon } from '@/components/provider-icon';
 import { RenameDialog } from '@/components/rename-dialog';
 import { TaskRowMenu } from '@/components/task-row-menu';
 import { NativeTint, Radius, Spacing } from '@/constants/theme';
-import { useTaskState } from '@/hooks/use-daemon-data';
+import { useDaemonSettings, useSession, useTaskState } from '@/hooks/use-daemon-data';
 import { useTheme } from '@/hooks/use-theme';
 import { useDaemon } from '@/lib/daemon-context';
 import { sessionIsRunning } from '@/lib/mobile-runtime';
@@ -107,12 +109,57 @@ export function TaskDrawerHost({ children }: { children: ReactNode }) {
           onClose={closeTaskDrawer}
           onOpen={openTaskDrawer}>
           {children}
+          <UnreadActivity sessionId={selectedSessionId} open={open} show={openTaskDrawer} />
         </Drawer>
       ) : (
         <>{children}</>
       )}
     </TaskDrawerContext.Provider>
   );
+}
+
+// Mounted once for the current route, never for a hidden screen kept in
+// the navigation stack. Only the count is surfaced outside the drawer.
+function UnreadActivity({ sessionId, open, show }: { sessionId: string | null; open: boolean; show: () => void }) {
+  const theme = useTheme();
+  const { client, phase, activeProfile } = useDaemon();
+  const queryClient = useQueryClient();
+  const insets = useSafeAreaInsets();
+  const settings = useDaemonSettings().data;
+  const unread = useMemo(() => unreadSessions(settings), [settings]);
+  const current = useSession(sessionId && unread.has(sessionId) ? sessionId : undefined);
+  const [foreground, setForeground] = useState(AppState.currentState === 'active');
+  const [notice, setNotice] = useState(false);
+  const readId = !open && foreground && !current.isPlaceholderData && visibleUnread(settings, current.data)
+    && sessionId === current.data?.id ? sessionId : null;
+  const count = unread.size - (sessionId && unread.has(sessionId) ? 1 : 0);
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', state => setForeground(state === 'active'));
+    return () => subscription.remove();
+  }, []);
+  useEffect(() => {
+    if (!client || phase !== 'connected' || !activeProfile || !settings || !readId) return;
+    const key = daemonKeys.settings(activeProfile.id);
+    void acknowledgeRead(client, settings, readId).then(saved => {
+      if (!saved) return;
+      if (queryClient.getQueryData(key) === settings) queryClient.setQueryData(key, saved);
+      else void queryClient.invalidateQueries({ queryKey: key });
+    }).catch(() => {});
+  }, [client, phase, activeProfile, settings, readId, queryClient]);
+  useEffect(() => {
+    if (!foreground || open || !count || phase !== 'connected') {
+      setNotice(false);
+      return;
+    }
+    setNotice(true);
+    const timer = setTimeout(() => setNotice(false), 5000);
+    return () => clearTimeout(timer);
+  }, [foreground, open, count, phase, settings?.workspace_unread_turns]);
+  if (!notice || !count || open || !foreground) return null;
+  return <Pressable accessibilityRole="button" onPress={show}
+    style={{ position: 'absolute', top: insets.top + 48, alignSelf: 'center', padding: 13, borderRadius: 16, backgroundColor: theme.inverse }}>
+    <Text accessibilityLiveRegion="polite" style={{ color: theme.onInverse }}>{count} unread {count === 1 ? 'task' : 'tasks'} · View history</Text>
+  </Pressable>;
 }
 
 export function useTaskDrawer(): TaskDrawerContextValue {
@@ -137,7 +184,27 @@ function TaskDrawerContent({
   const daemon = useDaemon();
   const runtime = useRuntime();
   const taskState = useTaskState();
+  const settings = useDaemonSettings().data;
+  const unread = useMemo(() => unreadSessions(settings), [settings]);
   const [search, setSearch] = useState('');
+  const [matches, setMatches] = useState<{ query: string; client: typeof daemon.client; ids: Set<string> }>();
+  const query = search.trim().toLocaleLowerCase();
+  useEffect(() => {
+    const client = daemon.client;
+    if (!open || !client || daemon.phase !== 'connected' || query.length < 2) {
+      setMatches(undefined);
+      return;
+    }
+    let cancelled = false;
+    const generation = client.generation;
+    const timer = setTimeout(() => {
+      void client.request({ type: 'searchSessionMessages', query, limit: 40 }).then(response => {
+        if (cancelled || generation !== client.generation || response.type !== 'sessionMessageMatches') return;
+        setMatches({ query, client, ids: new Set(response.matches.map(match => match.session_id)) });
+      }).catch(() => { if (!cancelled) setMatches(undefined); });
+    }, 150);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [daemon.client, daemon.phase, daemon.connections, open, query]);
   const [refreshing, setRefreshing] = useState(false);
   const [daemonPickerOpen, setDaemonPickerOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<AgentSession | null>(null);
@@ -163,15 +230,15 @@ function TaskDrawerContent({
     };
   }, [open]);
   const listExtraData = useMemo(
-    () => ({ runtimes: runtime.runtimes, now }),
-    [runtime.runtimes, now],
+    () => ({ runtimes: runtime.runtimes, now, unread }),
+    [runtime.runtimes, now, unread],
   );
   const visibleSessions = useMemo(() => {
     if (!taskState.data) return [];
-    const query = search.trim().toLocaleLowerCase();
     if (!query) return taskState.data.sessions;
     const projects = new Map(taskState.data.projects.map((project) => [project.id, project]));
     return taskState.data.sessions.filter((session) => {
+      if (matches?.client === daemon.client && matches?.query === query && matches.ids.has(session.id)) return true;
       const project = projects.get(session.project_id);
       return [
         displaySessionTitle(session),
@@ -181,7 +248,7 @@ function TaskDrawerContent({
         session.model,
       ].some((value) => value?.toLocaleLowerCase().includes(query));
     });
-  }, [search, taskState.data]);
+  }, [query, matches, daemon.client, taskState.data]);
   const sections = useMemo(
     () => taskState.data ? groupSessions(taskState.data.projects, visibleSessions) : [],
     [taskState.data, visibleSessions],
@@ -272,6 +339,7 @@ function TaskDrawerContent({
             drawerWidth={drawerWidth}
             item={item}
             now={now}
+            unread={unread.has(item.session.id)}
             running={runtime.runtimes[item.session.id]?.running ?? sessionIsRunning(item.session)}
             selected={item.session.id === selectedSessionId}
             onDelete={() => confirmDelete(item.session)}
@@ -477,6 +545,7 @@ function SessionRow({
   item,
   now,
   running,
+  unread,
   selected,
   onDelete,
   onRename,
@@ -486,6 +555,7 @@ function SessionRow({
   item: SessionListItem;
   now: number;
   running: boolean;
+  unread: boolean;
   selected: boolean;
   onDelete: () => void;
   onRename: () => void;
@@ -499,7 +569,7 @@ function SessionRow({
     : relativeSessionTime(session.last_reply_at, now);
   return (
     <TaskRowMenu
-      accessibilityLabel={`${displaySessionTitle(session)}, ${providerLabel(session.provider)} in ${item.projectName}${running ? ', Running' : ''}${lastReplyTime ? `, Last reply: ${lastReplyTime}` : ''}`}
+      accessibilityLabel={`${displaySessionTitle(session)}, ${providerLabel(session.provider)} in ${item.projectName}${unread ? ', Unread' : ''}${running ? ', Running' : ''}${lastReplyTime ? `, Last reply: ${lastReplyTime}` : ''}`}
       onDelete={onDelete}
       onRename={onRename}
       onSelect={onSelect}
@@ -518,6 +588,7 @@ function SessionRow({
             <Text numberOfLines={1} style={[styles.sessionTitle, { color: theme.text }]}>
               {displaySessionTitle(session)}
             </Text>
+            {unread && <Text style={{ color: theme.text, fontWeight: '600' }}>Unread</Text>}
             {running && (
               <ActivityIndicator
                 accessibilityLabel="Running"

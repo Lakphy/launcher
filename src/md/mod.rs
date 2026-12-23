@@ -1,5 +1,7 @@
 pub mod emoji;
 pub mod highlight;
+pub(crate) mod host;
+pub(crate) mod host_image;
 pub mod html;
 mod math;
 pub mod mend;

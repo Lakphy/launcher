@@ -14,13 +14,13 @@ pub mod persistence;
 mod process;
 mod workspace_client;
 
-pub use client::{DaemonClient, ProbeError, TerminalSubscription};
+pub use client::{DaemonClient, ProbeError, RuntimeSubscription, TerminalSubscription};
 pub use launcher_protocol::*;
 pub use process::{
-    DEFAULT_EXPOSED_DAEMON_PORT, DaemonExposureSettings, DaemonProcess, DaemonSupervisor,
-    parse_allowed_origins,
+    ChildDrain, ChildShutdown, DEFAULT_EXPOSED_DAEMON_PORT, DaemonExposureSettings, DaemonProcess,
+    DaemonSupervisor, parse_allowed_origins,
 };
-pub use workspace_client::WorkspaceClient;
+pub use workspace_client::{EditorDraft, WorkspaceClient};
 
 pub mod git_branch {
     pub use launcher_protocol::git::{BranchEntry, BranchSnapshot};

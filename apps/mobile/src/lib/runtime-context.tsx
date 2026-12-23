@@ -1,6 +1,9 @@
 import { useQueryClient } from '@tanstack/react-query';
 import {
   turnContext,
+  bindComputerDraft,
+  startComputerTask,
+  readLiveOptions,
   mergeSessionEdits,
   liveOptions,
   liveOptionsChanged,
@@ -140,13 +143,15 @@ interface RuntimeContextValue {
     prompt: string,
     options?: NewSessionOptions,
     providerPromptOverride?: string,
+    attachments?: MessageAttachment[],
   ) => Promise<AgentSession>;
-  cancel: (sessionId: string) => Promise<void>;
-  respond: (sessionId: string, requestId: string, optionId: string) => Promise<void>;
+  cancel: (sessionId: string, observedTurn?: string | null) => Promise<void>;
+  respond: (sessionId: string, requestId: string, optionId: string, observed?: PendingPermission) => Promise<void>;
   respondUserInput: (
     sessionId: string,
     requestId: string,
     answers: UserInputAnswer[],
+    observed?: PendingUserInput,
   ) => Promise<void>;
   updateSessionOptions: (sessionId: string, changes: SessionOptionChanges) => Promise<void>;
   sendGoalOperation: (session: AgentSession, operation: GoalOperation) => Promise<void>;
@@ -542,9 +547,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         const timer = persistTimers.current.get(session.id);
         if (timer) clearTimeout(timer);
         persistTimers.current.delete(session.id);
-        void persistOrdered(state.current)
+        const managed = client.daemonInfo?.capabilities.includes('daemonRuntime');
+        void (managed ? Promise.resolve() : persistOrdered(state.current))
           .then(() => queryClient.invalidateQueries({ queryKey: daemonKeys.taskState(profileId) }))
-          .then(() => drainQueue(session.id))
+          .then(() => managed ? undefined : drainQueue(session.id))
           .catch((cause) => {
             setErrors((values) => ({ ...values, [session.id]: errorMessage(cause) }));
           });
@@ -555,6 +561,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     };
 
     const unsubscribe = client.subscribe(session.id, runtimeId, (event) => {
+      if (event.event.kind === 'computerUseUpdated') return;
       if (entries.current.get(session.id) !== entry) return;
       entry.pending.push(event);
       if (event.event.kind === 'turnStarted') entry.awaitingText = true;
@@ -610,17 +617,25 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       const hydrated = await loadFullSession(session.id);
       const attached = await attachDaemonSession(client, session.id);
       if (!client.connected || !attached) return false;
-      const current = queryClient.getQueryData<AgentSession>(
+      const live = await readLiveOptions(client, session.id, attached.runtimeId);
+      if (!client.connected || entries.current.has(session.id)) return entries.current.has(session.id);
+      let current = queryClient.getQueryData<AgentSession>(
         daemonKeys.session(profileId, session.id),
       ) ?? hydrated;
-      subscribe(current, attached.runtimeId, attached);
+      if (live && !live.restartRequired) {
+        current = { ...current, ...live.fields };
+        cacheSession(current);
+      }
+      const entry = subscribe(current, attached.runtimeId, attached);
+      entry.optionsRevision = live?.revision;
+      entry.restartWhenIdle = live?.restartRequired;
       return true;
     })().finally(() => {
       if (attachRequests.current.get(session.id) === request) attachRequests.current.delete(session.id);
     });
     attachRequests.current.set(session.id, request);
     return request;
-  }, [daemon.activeProfile?.id, daemon.client, daemon.phase, loadFullSession, queryClient, subscribe]);
+  }, [cacheSession, daemon.activeProfile?.id, daemon.client, daemon.phase, loadFullSession, queryClient, subscribe]);
 
   const sendPrompt = useCallback(async (
     inputSession: AgentSession,
@@ -634,11 +649,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     if (!client || !profileId || daemon.phase !== 'connected') {
       throw new Error('launcher-daemon is disconnected');
     }
-    const prompt = rawPrompt.trim();
+    const prompt = attachments.some((a) => a.tag) ? rawPrompt : rawPrompt.trim();
     if (!prompt && attachments.length === 0) return inputSession;
     const providerPrompt = providerPromptOverride === undefined
       ? providerPromptForSubmission(prompt, attachments)
-      : providerPromptOverride.trim();
+      : attachments.some((a) => a.tag) ? providerPromptOverride : providerPromptOverride.trim();
     // The screen can hand over a task-list skeleton while hydration is
     // still in flight; building the turn on that would persist a transcript
     // with only the new messages. Always start from the full session.
@@ -655,8 +670,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
     if (!entries.current.has(current.id)) await attachSession(current);
     let runtime = entries.current.get(current.id);
+    const managed = client.daemonInfo?.capabilities.includes('daemonRuntime');
+    const expectedRuntimeId = runtime?.restartWhenIdle ? runtime.runtimeId : undefined;
     if (runtime?.restartWhenIdle) {
-      await client.request({ type: 'closeSession' }, current.id, runtime.runtimeId);
+      if (!managed) await client.request({ type: 'closeSession' }, current.id, runtime.runtimeId);
+      if (entries.current.get(current.id) !== runtime) throw new Error('Runtime changed during restart');
       removeRuntime(current.id);
       runtime = undefined;
     }
@@ -675,21 +693,25 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         cacheSession(current);
         current = await persistOrdered(current);
       }
-      const settings = await loadDaemonSettings(client);
-      const probe = await probeProvider(client, current.provider, settings);
-      if (!probe.installed || !probe.path) {
-        throw new Error(`${current.provider} is not installed on the daemon host`);
+      if (managed) {
+        startup = { binary: '', cwd: sessionCwd(current, project) };
+      } else {
+        const settings = await loadDaemonSettings(client);
+        const probe = await probeProvider(client, current.provider, settings);
+        if (!probe.installed || !probe.path) {
+          throw new Error(`${current.provider} is not installed on the daemon host`);
+        }
+        if (daemon.activeProfile) {
+          writeProviderProbeCache(
+            persistentStorageSync(),
+            daemon.activeProfile.address,
+            current.provider,
+            settings.provider_binary_overrides?.[current.provider] ?? null,
+            probe,
+          );
+        }
+        startup = { binary: probe.path, cwd: sessionCwd(current, project) };
       }
-      if (daemon.activeProfile) {
-        writeProviderProbeCache(
-          persistentStorageSync(),
-          daemon.activeProfile.address,
-          current.provider,
-          settings.provider_binary_overrides?.[current.provider] ?? null,
-          probe,
-        );
-      }
-      startup = { binary: probe.path, cwd: sessionCwd(current, project) };
     }
 
     current = beginTurn(current, prompt, clock, attachments, providerPrompt, queuedMessageId);
@@ -698,7 +720,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     // same rows instead of minting its own.
     const submitted = submittedTurnIdentity(current);
     cacheSession(current);
-    if (!runtime || !client.daemonInfo?.capabilities.includes('providerReceipts')) {
+    if (!client.daemonInfo?.capabilities.includes('daemonRuntime') &&
+      (!runtime || !client.daemonInfo?.capabilities.includes('providerReceipts'))) {
       current = await persistOrdered(current);
     }
     try {
@@ -706,7 +729,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         const runtimeId = Crypto.randomUUID();
         runtime = subscribe(current, runtimeId);
         const response = await client.request({
-          type: 'start',
+          ...(client.daemonInfo?.capabilities.includes('daemonRuntime')
+            ? { type: 'startTask' as const, projectId: current.project_id, expectedRuntimeId }
+            : { type: 'start' as const }),
           options: {
             provider: current.provider,
             binary: startup!.binary,
@@ -717,11 +742,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             serviceTier: current.service_tier ?? null,
             contextWindow: current.context_window ?? null,
             agentPreset: current.agent_preset ?? null,
-            computerUseEnabled: false,
-            providerCursor: current.provider_cursor as never,
+            computerUseEnabled: typeof __DEV__ !== 'undefined' && __DEV__ && startComputerTask(client, current.provider, current.id),
+            providerCursor: client.daemonInfo?.capabilities.includes('daemonRuntime') ? null : current.provider_cursor as never,
           },
         }, current.id, runtimeId);
-        if (response.type !== 'started') {
+        if (response.type === 'sessionRuntime' && response.runtimeId) {
+          runtime.unsubscribe();
+          runtime = subscribe(current, response.runtimeId, { ...response, runtimeId: response.runtimeId });
+        } else if (response.type !== 'started') {
           throw new Error(`Expected daemon response started, received ${response.type}`);
         }
         runtime.supportsSteer = response.supportsSteer;
@@ -778,11 +806,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     providerPromptOverride?: string,
   ) => {
     const client = daemon.client;
-    const prompt = rawPrompt.trim();
+    const prompt = attachments.some((a) => a.tag) ? rawPrompt : rawPrompt.trim();
     if (!prompt && attachments.length === 0) return;
     const providerPrompt = providerPromptOverride === undefined
       ? providerPromptForSubmission(prompt, attachments)
-      : providerPromptOverride.trim();
+      : attachments.some((a) => a.tag) ? providerPromptOverride : providerPromptOverride.trim();
     if (!client || daemon.phase !== 'connected') throw new Error('launcher-daemon is disconnected');
     await optionChanges.current.ready(session.id);
     const runtime = entries.current.get(session.id);
@@ -819,6 +847,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     prompt: string,
     options: NewSessionOptions = {},
     providerPromptOverride?: string,
+    attachments: MessageAttachment[] = [],
   ): Promise<AgentSession> => {
     const profileId = daemon.activeProfile?.id;
     if (!profileId || !daemon.client || daemon.phase !== 'connected') {
@@ -827,8 +856,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     const draft = createSession(projectId, provider, isolated, clock, options);
     cacheSession(draft);
     const saved = await persistOrdered(draft);
+    if (typeof __DEV__ !== 'undefined' && __DEV__ && options.computerDraft && saved.id === draft.id) {
+      bindComputerDraft(daemon.client, options.computerDraft, saved.id);
+    }
     try {
-      return await sendPrompt(saved, prompt, [], providerPromptOverride);
+      return await sendPrompt(saved, prompt, attachments, providerPromptOverride);
     } catch (cause) {
       setErrors((values) => ({ ...values, [saved.id]: errorMessage(cause) }));
       return queryClient.getQueryData<AgentSession>(
@@ -851,9 +883,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       const state = await loadTaskState(client);
       const project = state.projects.find((item) => item.id === current.project_id);
       if (!project) throw new Error('This task’s project is no longer available on the daemon');
-      const settings = await loadDaemonSettings(client);
-      const probe = await probeProvider(client, current.provider, settings);
-      if (!probe.installed || !probe.path) throw new Error('Codex is not installed on the daemon host');
+      let binary = '';
+      if (!client.daemonInfo?.capabilities.includes('daemonRuntime')) {
+        const probe = await probeProvider(client, current.provider, await loadDaemonSettings(client));
+        if (!probe.installed || !probe.path) throw new Error('Codex is not installed on the daemon host');
+        binary = probe.path;
+      }
       current = await materializeWorktree(
         client, current, project.path,
         operation.kind === 'set' ? operation.objective || 'goal' : 'goal',
@@ -864,10 +899,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       runtime = subscribe(current, runtimeId);
       try {
         const response = await client.request({
-          type: 'start',
+          ...(client.daemonInfo?.capabilities.includes('daemonRuntime')
+            ? { type: 'startTask' as const, projectId: current.project_id }
+            : { type: 'start' as const }),
           options: {
             provider: current.provider,
-            binary: probe.path,
+            binary,
             cwd: sessionCwd(current, project),
             mode: current.runtime_mode,
             model: current.model ?? null,
@@ -875,11 +912,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             serviceTier: current.service_tier ?? null,
             contextWindow: current.context_window ?? null,
             agentPreset: current.agent_preset ?? null,
-            computerUseEnabled: false,
-            providerCursor: current.provider_cursor as never,
+            computerUseEnabled: typeof __DEV__ !== 'undefined' && __DEV__ && startComputerTask(client, current.provider, current.id),
+            providerCursor: client.daemonInfo?.capabilities.includes('daemonRuntime') ? null : current.provider_cursor as never,
           },
         }, current.id, runtimeId);
-        if (response.type !== 'started') throw new Error('The daemon could not start Codex');
+        if (response.type === 'sessionRuntime' && response.runtimeId) {
+          runtime.unsubscribe();
+          runtime = subscribe(current, response.runtimeId, { ...response, runtimeId: response.runtimeId });
+        } else if (response.type !== 'started') throw new Error('The daemon could not start Codex');
         runtime.supportsSteer = response.supportsSteer;
         runtime.starting = false;
         setRuntimes((values) => ({ ...values, [current.id]: publicRuntime(runtime!) }));
@@ -913,13 +953,22 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     }
   }, [daemon.client, daemon.phase]);
 
-  const cancel = useCallback(async (sessionId: string) => {
+  const cancel = useCallback(async (sessionId: string, observedTurn?: string | null) => {
     const client = daemon.client;
     if (!client) throw new Error('launcher-daemon is disconnected');
     const runtime = entries.current.get(sessionId);
     if (!runtime) throw new Error('This task has no live agent runtime');
+    if (client.daemonInfo?.capabilities.includes('daemonRuntime')) {
+      const profileId = daemon.activeProfile?.id;
+      const session = profileId ? queryClient.getQueryData<AgentSession>(daemonKeys.session(profileId, sessionId)) : undefined;
+      const turn = session?.turns.at(-1);
+      if (turn?.status === 'running' && (observedTurn === undefined || turn.id === observedTurn)) {
+        await client.request({ type: 'cancelTurn', turnId: turn.id }, sessionId, runtime.runtimeId);
+      }
+      return;
+    }
     await client.request({ type: 'cancel' }, sessionId, runtime.runtimeId);
-  }, [daemon.client]);
+  }, [daemon.client, daemon.activeProfile?.id, queryClient]);
 
   const markWorking = useCallback((sessionId: string, runtime: RuntimeEntry) => {
     const profileId = daemon.activeProfile?.id;
@@ -930,16 +979,18 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       || session.runtime_event_cursor?.runtime_id !== runtime.runtimeId) return;
     const updated = { ...session, status: 'working' as const };
     cacheSession(updated);
+    if (daemon.client?.daemonInfo?.capabilities.includes('daemonRuntime')) return;
     void persistOrdered(updated).catch((cause) => {
       setErrors((values) => ({ ...values, [sessionId]: errorMessage(cause) }));
     });
-  }, [cacheSession, daemon.activeProfile?.id, persistOrdered, queryClient]);
+  }, [cacheSession, daemon.activeProfile?.id, daemon.client, persistOrdered, queryClient]);
 
-  const respond = useCallback(async (sessionId: string, requestId: string, optionId: string) => {
+  const respond = useCallback(async (sessionId: string, requestId: string, optionId: string, observed?: PendingPermission) => {
     const client = daemon.client;
     const runtime = entries.current.get(sessionId);
     if (!client || !runtime) throw new Error('This task has no live agent runtime');
     const permission = runtime.permission;
+    if (permission?.requestId !== requestId || (observed && observed !== permission)) return;
     await client.request({ type: 'respond', requestId, optionId }, sessionId, runtime.runtimeId);
     if (entries.current.get(sessionId) !== runtime || permission?.requestId !== requestId || runtime.permission !== permission) return;
     runtime.permission = undefined;
@@ -951,11 +1002,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     sessionId: string,
     requestId: string,
     answers: UserInputAnswer[],
+    observed?: PendingUserInput,
   ) => {
     const client = daemon.client;
     const runtime = entries.current.get(sessionId);
     if (!client || !runtime) throw new Error('This task has no live agent runtime');
     const userInput = runtime.userInput;
+    if (userInput?.requestId !== requestId || (observed && observed !== userInput)) return;
     await client.request(
       { type: 'respondUserInput', requestId, answers },
       sessionId,
@@ -993,7 +1046,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         if (response.type === 'optionsApplied') runtime.optionsRevision = response.revision;
         applied = response.type === 'optionsApplied' && response.applied;
         if (!applied && entries.current.get(sessionId) === runtime) {
-          if (sessionBusy(await loadFullSession(sessionId))) runtime.restartWhenIdle = true;
+          if (client.daemonInfo?.capabilities.includes('daemonRuntime') || sessionBusy(await loadFullSession(sessionId))) runtime.restartWhenIdle = true;
           else {
             await client.request({ type: 'closeSession' }, sessionId, runtime.runtimeId);
             removeRuntime(sessionId);

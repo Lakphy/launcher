@@ -49,6 +49,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { resolve } from 'node:path';
+import { createServer, request as httpRequest } from 'node:http';
 
 const cli = process.argv[2];
 const trusted = { ...process.env, SSL_CERT_FILE: resolve('ca.pem') };
@@ -66,7 +67,17 @@ const host = query(['init', '--instance', 'tls', '--remote', '--bind', '127.0.0.
 const token = readFileSync(host.tokenFile, 'utf8');
 const run = ['service', 'run', '--instance', 'tls'];
 const stress = process.env.LAUNCHER_WSS_STRESS === '1';
-const manager = spawn(cli, run, { stdio: ['ignore','pipe', stress ? 'pipe' : 'inherit'] });
+// Use the actual management gateway and worker with a disposable isolated
+// listener. Access the loopback ingress as a TLS terminator would.
+const spare = createServer();
+spare.listen(0, '127.0.0.1');
+await once(spare, 'listening');
+const previewPort = spare.address().port;
+await new Promise(resolve => spare.close(resolve));
+const manager = spawn(cli, run, {
+  stdio: ['ignore','pipe', stress ? 'pipe' : 'inherit'],
+  env: { ...process.env, LAUNCHER_PREVIEW_DOMAIN:'preview.invalid', LAUNCHER_PREVIEW_PORT:String(previewPort) },
+});
 if (stress) manager.stderr.resume(); // Many expected abnormal-close diagnostics.
 const finished = once(manager, 'exit');
 const bench = process.env.LAUNCHER_WSS_BENCH === '1';
@@ -117,6 +128,29 @@ try {
         assert.equal(response.outcome.status, 'ok');
         assert.equal(response.outcome.payload.type, 'settings');
       }
+      if (!samples) {
+        const call = async operation => (await roundtrip({ type:'request', requestId:randomUUID(),
+          sessionId, runtimeId, command:{ type:'workspace', operation } })).outcome;
+        assert(hello.capabilities.includes('servicePreview'));
+        const control = await call({ type:'openPreview', url:'https://' + ready.address });
+        assert.equal(control.status,'error');
+        const grant = await call({ type:'openPreview', url:'http://127.0.0.1:30123/app' });
+        assert.equal(grant.status,'ok');
+        const {url,preview_id} = grant.payload.result;
+        const target = new URL(url);
+        const use = () => new Promise((resolve,reject) => {
+          const req = httpRequest({host:'127.0.0.1',port:previewPort,path:target.pathname,
+            headers:{Host:target.host}}, response => {
+            response.resume();
+            resolve(response.statusCode);
+          });
+          req.on('error',reject);
+          req.end();
+        });
+        assert.equal(await use(),303);
+        assert.equal(await use(),403);
+        assert.equal((await call({type:'closePreview', preview_id})).payload.result.type,'ack');
+      }
       return timings;
     } finally { socket.close(); }
   }
@@ -125,6 +159,7 @@ try {
   console.log('PASS business identity is checked independently of the management connection');
   await rpc(token);
   console.log('PASS TLS trust, authenticated business RPC and management on one WSS address');
+  console.log('PASS managed preview ticket, replay rejection and gateway port exclusion');
 
   const remote=(...args)=>query(['remote',...args]);
   const invite=resolve('invite.json'), paired=resolve('device-token');

@@ -195,8 +195,15 @@ async function exercise(client: LauncherClient, other: LauncherClient) {
 printf '%s\\n' "$@" > "$HOME/prompt"
 echo "Selected changes"
 `, { mode: 0o700 });
+  const hostSettings = await client.request({ type: "getSettings" });
+  assert(hostSettings.type === "settings");
+  const configured = await client.request({
+    type: "patchSettings", base: hostSettings.settings,
+    settings: { ...hostSettings.settings, provider_binary_overrides: { codex: binary } },
+  });
+  assert(configured.type === "settings" && configured.settings.provider_binary_overrides.codex === binary);
   const invocation = {
-    provider: "codex", binary, model: null, reasoning_effort: null,
+    provider: "codex", binary: join(home, "ignore-client-binary"), model: null, reasoning_effort: null,
   } as const;
   const message = await generateWorkspaceCommitMessage(client, workspace, true, invocation, nested);
   assert.equal(message, "Selected changes");
@@ -293,7 +300,7 @@ done
   );
   assert.equal(git(workspace, "branch", "--show-current"), "parent");
   await assert.rejects(
-    commitWorkspace(client, workspace, "Stale selection", false, false, nested),
+    commitWorkspace(client, workspace, "Stale selection", false, false, nested, before.revision),
     /no longer available/,
   );
   assert.equal(head(workspace), parentHead);
@@ -302,15 +309,29 @@ done
 
   // Without a review selection the regular Commit RPC runs in the workspace.
   // Its missing remote must leave a single local commit ready for Push alone.
+  const parent = await inspectWorkspaceCommit(client, workspace);
   await assert.rejects(
-    commitWorkspace(client, workspace, "Parent change", false, true),
-    { name: "LauncherRpcError", message: "commit succeeded but push failed" },
+    commitWorkspace(client, workspace, "Unconfirmed", false, true),
+    /Inspect the Git target/,
+  );
+  const unseen = join(workspace, "late change.txt");
+  writeFileSync(unseen, "unconfirmed");
+  await assert.rejects(
+    commitWorkspace(other, workspace, "Stale paths", true, false, null, parent.revision),
+    /changed since inspection/,
+  );
+  assert.equal(git(workspace, "write-tree"), parentIndex);
+  rmSync(unseen);
+  console.log("PASS unconfirmed or expanded workspace commits leave the index unchanged");
+  await assert.rejects(
+    commitWorkspace(client, workspace, "Parent change", false, true, null, parent.revision),
+    { message: "commit succeeded but push failed" },
   );
   const local = head(workspace);
   assert.equal(git(workspace, "rev-parse", "HEAD^"), parentHead);
   assert.equal(git(workspace, "rev-parse", "HEAD^{tree}"), parentIndex);
   git(workspace, "remote", "add", "origin", origin);
-  await pushWorkspace(client, workspace);
+  await pushWorkspace(client, workspace, null, (await inspectWorkspaceCommit(client, workspace)).revision);
   assert.equal(head(workspace), local);
   assert.equal(git(origin, "rev-parse", "refs/heads/parent"), local);
   console.log("PASS workspace commit with failed push and push-only retry");

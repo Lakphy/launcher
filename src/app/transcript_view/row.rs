@@ -154,7 +154,6 @@ fn message_row(
             )
         })
         .collect();
-    let attachments_can_reveal = !launcher.daemon.is_remote();
     let menu = launcher.menu_handle(format!("message-{}", message.id), cx);
     let user_message_viewport = (message.role == MessageRole::User).then(|| {
         launcher
@@ -200,7 +199,6 @@ fn message_row(
         user_message_viewport: user_message_viewport.as_ref(),
         attachment_menus,
         attachment_images,
-        attachments_can_reveal,
         markdown: view,
         ctx: &ctx,
         menu,

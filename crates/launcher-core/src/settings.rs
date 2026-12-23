@@ -109,9 +109,177 @@ impl DaemonSettingsStore {
         ))
     }
 
-    pub fn replace(&self, mut settings: DaemonSettings) -> io::Result<()> {
-        settings.discard_legacy_app_keys();
+    /// Store the turn that raised each flag so an old acknowledgement
+    /// cannot clear the next reply in the same task. None removes a deleted
+    /// task. Provider commits run on the daemon worker, independent of peers.
+    pub(crate) fn set_unread_turn(&self, id: Uuid, turn: Option<Uuid>) -> io::Result<bool> {
         let mut current = self.settings.lock();
+        let mut document = current.document.clone();
+        let mut ids = document
+            .extra
+            .get("workspace_unread")
+            .map(|value| serde_json::from_value::<Vec<Uuid>>(value.clone()))
+            .transpose()
+            .map_err(to_io_error)?
+            .unwrap_or_default();
+        let id_key = id.to_string();
+        let mut turns = document
+            .extra
+            .get("workspace_unread_turns")
+            .and_then(|value| value.as_object())
+            .cloned()
+            .unwrap_or_default();
+        if let Some(turn) = turn {
+            let turn = serde_json::json!(turn);
+            if turns.get(&id_key) == Some(&turn) {
+                return Ok(false);
+            }
+            turns.insert(id_key, turn);
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        } else {
+            if turns.remove(&id_key).is_none() && !ids.contains(&id) {
+                return Ok(false);
+            }
+            ids.retain(|v| v != &id);
+        }
+        document
+            .extra
+            .insert("workspace_unread".into(), serde_json::json!(ids));
+        document
+            .extra
+            .insert("workspace_unread_turns".into(), turns.into());
+        self.commit(&mut current, document)?;
+        Ok(true)
+    }
+
+    pub fn patch(
+        &self,
+        base: &DaemonSettings,
+        next: &DaemonSettings,
+    ) -> io::Result<DaemonSettings> {
+        let mut current = self.settings.lock();
+        let mut merged = current.document.clone();
+        for provider in ProviderKind::ALL {
+            let before = base.provider_binary_overrides.get(&provider);
+            let after = next.provider_binary_overrides.get(&provider);
+            if before != after {
+                let value = merged.provider_binary_overrides.get(&provider);
+                if value != before && value != after {
+                    return Err(io::Error::other(format!(
+                        "{} executable changed on another client. Refresh settings before saving.",
+                        provider.display_name()
+                    )));
+                }
+                if let Some(binary) = after {
+                    merged
+                        .provider_binary_overrides
+                        .insert(provider, binary.clone());
+                } else {
+                    merged.provider_binary_overrides.remove(&provider);
+                }
+            }
+            let disabled = next.disabled_providers.contains(&provider);
+            if base.disabled_providers.contains(&provider) != disabled {
+                merged.disabled_providers.retain(|p| *p != provider);
+                if disabled {
+                    merged.disabled_providers.push(provider);
+                }
+            }
+        }
+        // A snapshot that did not observe a pin or unread task cannot remove it.
+        for key in ["workspace_pins", "workspace_unread"] {
+            if base.extra.get(key) == next.extra.get(key) {
+                continue;
+            }
+            let entries = |settings: &DaemonSettings| -> io::Result<Vec<String>> {
+                match settings.extra.get(key) {
+                    Some(value) => serde_json::from_value(value.clone()).map_err(to_io_error),
+                    None => Ok(Vec::new()),
+                }
+            };
+            let before = entries(base)?
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>();
+            let after = entries(next)?;
+            let keep = after.iter().collect::<std::collections::HashSet<_>>();
+            let mut values = entries(&merged)?;
+            values.retain(|v| {
+                if !before.contains(v) || keep.contains(v) {
+                    return true;
+                }
+                if key == "workspace_unread" {
+                    let observed = base
+                        .extra
+                        .get("workspace_unread_turns")
+                        .and_then(|turns| turns.get(v.as_str()));
+                    let current = merged
+                        .extra
+                        .get("workspace_unread_turns")
+                        .and_then(|turns| turns.get(v.as_str()));
+                    if observed != current {
+                        return true;
+                    }
+                    if let Some(turns) = merged
+                        .extra
+                        .get_mut("workspace_unread_turns")
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        turns.remove(v);
+                    }
+                }
+                false
+            });
+            let mut seen = values
+                .iter()
+                .cloned()
+                .collect::<std::collections::HashSet<_>>();
+            for v in after {
+                // Legacy clients mirrored completions. They must not resurrect
+                // a flag already acknowledged by another device.
+                if key != "workspace_unread" && !before.contains(&v) && seen.insert(v.clone()) {
+                    values.push(v);
+                }
+            }
+            if values.len() > 100_000
+                || values.iter().any(|v| {
+                    v.len() > 32768 || (key == "workspace_unread" && Uuid::parse_str(v).is_err())
+                })
+            {
+                return Err(io::Error::other("Invalid workspace settings"));
+            }
+            merged.extra.insert(key.into(), serde_json::json!(values));
+        }
+        if merged != current.document {
+            self.commit(&mut current, merged.clone())?;
+        }
+        Ok(merged)
+    }
+
+    pub fn set_computer_use_enabled(&self, enabled: bool) -> io::Result<()> {
+        let mut current = self.settings.lock();
+        let mut document = current.document.clone();
+        document.computer_use_enabled = enabled;
+        self.commit(&mut current, document)
+    }
+
+    pub fn set_computer_use_allowed_apps(
+        &self,
+        apps: Vec<launcher_protocol::computer_use::ComputerAppGrant>,
+    ) -> io::Result<()> {
+        let mut current = self.settings.lock();
+        let mut document = current.document.clone();
+        document.computer_use_allowed_apps = apps;
+        self.commit(&mut current, document)
+    }
+
+    pub fn replace(&self, settings: DaemonSettings) -> io::Result<()> {
+        self.commit(&mut self.settings.lock(), settings)
+    }
+
+    fn commit(&self, current: &mut StoredSettings, mut settings: DaemonSettings) -> io::Result<()> {
+        settings.discard_legacy_app_keys();
         write_atomic(&self.path, &settings)?;
         if current.document.disabled_providers != settings.disabled_providers
             || current.document.provider_binary_overrides != settings.provider_binary_overrides
@@ -157,6 +325,35 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use uuid::Uuid;
+
+    #[test]
+    fn field_edits_merge_and_cannot_restore_host_permissions() {
+        let path = std::env::temp_dir().join(format!("launcher-settings-{}.json", Uuid::new_v4()));
+        let store = DaemonSettingsStore::open(path.clone()).unwrap();
+        store.set_computer_use_enabled(true).unwrap();
+        let base = store.get();
+        let mut first = base.clone();
+        first
+            .provider_binary_overrides
+            .insert(ProviderKind::Codex, "one".into());
+        let mut second = base.clone();
+        second.disabled_providers.push(ProviderKind::Claude);
+        store.set_computer_use_enabled(false).unwrap();
+        store.patch(&base, &first).unwrap();
+        let merged = store.patch(&base, &second).unwrap();
+        assert!(!merged.computer_use_enabled);
+        assert!(merged.disabled_providers.contains(&ProviderKind::Claude));
+        assert_eq!(
+            merged.provider_binary_overrides[&ProviderKind::Codex],
+            "one"
+        );
+        second
+            .provider_binary_overrides
+            .insert(ProviderKind::Codex, "two".into());
+        assert!(store.patch(&base, &second).is_err());
+        assert_eq!(store.get(), merged);
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn quota_probe_expires_only_when_its_provider_is_toggled() {

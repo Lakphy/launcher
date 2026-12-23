@@ -770,8 +770,11 @@ impl CodexDriver {
                             message
                         }
                         CommandMessage::RefreshBackgroundWork => {
-                            if writer_background_rpcs.lock().unsupported {
-                                continue;
+                            {
+                                let pending = writer_background_rpcs.lock();
+                                if pending.unsupported || !pending.lists.is_empty() {
+                                    continue;
+                                }
                             }
                             let Some(thread_id) = wait_for_thread_id(&writer_thread_id) else {
                                 continue;

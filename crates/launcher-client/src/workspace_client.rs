@@ -5,6 +5,15 @@ use uuid::Uuid;
 use crate::client::MissingReply;
 use crate::{DaemonClient, DaemonSupervisor};
 
+/// Recovery data belongs to the daemon and has a separate revision from the
+/// file's version. Adopting it does not authorize overwriting a newer file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditorDraft {
+    pub revision: Uuid,
+    pub base_version: String,
+    pub content: String,
+}
+
 /// Typed convenience wrapper around daemon-owned filesystem and Git RPCs.
 #[derive(Clone)]
 pub struct WorkspaceClient {
@@ -26,6 +35,100 @@ impl WorkspaceClient {
         Self {
             client: supervisor.client(),
             supervisor: Some(supervisor.clone()),
+        }
+    }
+
+    /// The connection pinned for this operation, even if the supervisor reconnects.
+    pub fn connection(&self) -> &DaemonClient {
+        &self.client
+    }
+
+    pub fn ensure_project(
+        &self,
+        path: std::path::PathBuf,
+    ) -> anyhow::Result<launcher_protocol::model::Project> {
+        if !self
+            .client
+            .daemon_info()
+            .capabilities
+            .iter()
+            .any(|v| v == "hostWorkspace")
+        {
+            anyhow::bail!("Update the daemon to register a project on this host.");
+        }
+        match self.request(WorkspaceOperation::EnsureProject { path })? {
+            WorkspaceResult::Project { project } => Ok(project),
+            _ => anyhow::bail!("Unexpected project registration response"),
+        }
+    }
+
+    pub fn supports_editor_drafts(&self) -> bool {
+        self.client
+            .daemon_info()
+            .capabilities
+            .iter()
+            .any(|c| c == "editorDrafts")
+    }
+
+    pub fn read_editor_draft(
+        &self,
+        root: &std::path::Path,
+        relative_path: &std::path::Path,
+    ) -> anyhow::Result<Option<EditorDraft>> {
+        self.draft_request(WorkspaceOperation::ReadEditorDraft {
+            root: root.to_owned(),
+            relative_path: relative_path.to_owned(),
+        })
+    }
+
+    pub fn put_editor_draft(
+        &self,
+        root: &std::path::Path,
+        relative_path: &std::path::Path,
+        expected_revision: Option<Uuid>,
+        base_version: String,
+        content: Option<String>,
+    ) -> anyhow::Result<Option<EditorDraft>> {
+        anyhow::ensure!(
+            !base_version.is_empty() && (content.is_some() || expected_revision.is_some()),
+            "A draft version is required"
+        );
+        let editing = content.is_some();
+        let result = self.draft_request(WorkspaceOperation::PutEditorDraft {
+            root: root.to_owned(),
+            relative_path: relative_path.to_owned(),
+            expected_revision,
+            base_version,
+            content,
+        })?;
+        anyhow::ensure!(
+            editing == result.is_some(),
+            "Unconfirmed editor draft update"
+        );
+        Ok(result)
+    }
+
+    fn draft_request(&self, operation: WorkspaceOperation) -> anyhow::Result<Option<EditorDraft>> {
+        anyhow::ensure!(
+            self.supports_editor_drafts(),
+            "Update the daemon to share editor drafts"
+        );
+        match self.request(operation)? {
+            WorkspaceResult::EditorDraft {
+                revision: None,
+                base_version: None,
+                content: None,
+            } => Ok(None),
+            WorkspaceResult::EditorDraft {
+                revision: Some(revision),
+                base_version: Some(base_version),
+                content: Some(content),
+            } if !base_version.is_empty() => Ok(Some(EditorDraft {
+                revision,
+                base_version,
+                content,
+            })),
+            _ => anyhow::bail!("Invalid editor draft response"),
         }
     }
 

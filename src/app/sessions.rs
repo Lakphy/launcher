@@ -47,7 +47,53 @@ impl Launcher {
     }
 
     pub(crate) fn open_task_from_notification(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
-        self.select_session(session_id, cx);
+        // A notification is only a navigation hint. Do not act on a cached
+        // challenge, or display a removed session from a previous connection.
+        let client = self.daemon.client();
+        let original = self.state.selected_session;
+        cx.spawn(async move |this, cx| {
+            let probe = client.clone();
+            let live = cx
+                .background_executor()
+                .spawn(async move {
+                    use launcher_client::{Command, ResponsePayload};
+                    if probe
+                        .daemon_info()
+                        .capabilities
+                        .iter()
+                        .any(|c| c == "sessionHeads")
+                    {
+                        matches!(
+                            probe.request(session_id, Uuid::nil(), Command::SessionHead),
+                            Ok(ResponsePayload::SessionHead {
+                                deleted: false,
+                                revision: 1..,
+                                ..
+                            })
+                        )
+                    } else {
+                        matches!(
+                            probe.request(
+                                session_id,
+                                Uuid::nil(),
+                                Command::HydrateSession { session_id }
+                            ),
+                            Ok(ResponsePayload::Session { session: Some(_) })
+                        )
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !client.same_connection(&this.daemon.client()) || client.is_disconnected() {
+                    return;
+                }
+                client.retry_snapshots(HashSet::from([session_id]));
+                if live && this.state.selected_session == original {
+                    this.select_session(session_id, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn select_project(&mut self, project_id: Uuid, cx: &mut Context<Self>) {
@@ -436,14 +482,6 @@ impl Launcher {
             self.save();
             cx.notify();
         }
-
-        // Only now is the row gone, so the sweep can see which blobs are
-        // genuinely unreferenced. It reads the database and walks the blob
-        // directory, so it stays off the UI thread.
-        let sweep = self.store.blob_sweep();
-        cx.background_executor()
-            .spawn(async move { sweep() })
-            .detach();
     }
 
     pub(super) fn new_session_action(
@@ -822,6 +860,11 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Bound actions run before the picker's raw key handler in GPUI.
+        if self.host_picker.is_some() {
+            self.focus_host_picker_path(window, cx);
+            return;
+        }
         self.active_page = None;
         self.clear_selected_session_unread();
         let focus_handle = self.composer_focus(cx);
@@ -835,6 +878,11 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Escape must never arm or cancel a running turn through a modal.
+        if self.host_picker.is_some() {
+            self.cancel_host_picker(window, cx);
+            return;
+        }
         // The switcher focus lands after its deferred overlay is painted.
         // Route the root Escape action here too so an immediate press always
         // cancels the provisional selection instead of reaching the session.
@@ -954,7 +1002,9 @@ impl Launcher {
 
     pub(super) fn reset_session_runtime(&mut self, session_id: Uuid) {
         if let Some(runtime) = self.runtimes.remove(&session_id) {
-            runtime.driver.cancel();
+            if !runtime.driver.daemon_runtime() {
+                runtime.driver.cancel();
+            }
             runtime.driver.close();
             self.mark_background_work_lost(session_id);
         }
@@ -1245,6 +1295,23 @@ impl Launcher {
         // objective after this stop and begin pursuing it; the user asked to
         // stop, so they leave with the turn.
         self.pending_goal_operations.remove(&session_id);
+        if let Some(runtime) = self.runtimes.get(&session_id)
+            && runtime.driver.daemon_runtime()
+        {
+            if let Some(turn_id) = self
+                .state
+                .sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .and_then(AgentSession::active_turn_id)
+            {
+                runtime.driver.cancel_turn(turn_id);
+            }
+            self.pending_queue_drains.retain(|id| *id != session_id);
+            // Only a committed cancellation changes the projection. A
+            // buffered completion may already belong to the previous turn.
+            return;
+        }
         let mut runtime = self.runtimes.remove(&session_id);
         if let Some(runtime) = runtime.as_ref() {
             runtime.driver.cancel();
@@ -1287,7 +1354,6 @@ impl Launcher {
             runtime.stream_phase = None;
             runtime.pending_permission = None;
             runtime.pending_user_input = None;
-            runtime.pending_computer_approval = None;
             runtime.computer_use_previews.clear();
         }
         if has_active_turn {
@@ -1543,54 +1609,6 @@ impl Launcher {
         cx.notify();
     }
 
-    pub(super) fn respond_computer_permission(
-        &mut self,
-        decision: &'static str,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(session_id) = self.state.selected_session else {
-            return;
-        };
-        let Some(mut runtime) = self.runtimes.remove(&session_id) else {
-            return;
-        };
-        let Some(pending) = runtime.pending_computer_approval.take() else {
-            self.runtimes.insert(session_id, runtime);
-            return;
-        };
-
-        if decision == "deny" {
-            runtime.driver.reject_computer_tool(
-                pending.request,
-                "The user denied control of this app.".into(),
-            );
-        } else {
-            let key = pending.target.grant_key();
-            runtime.computer_session_grants.insert(key);
-            if decision == "always" && pending.target.persistable() {
-                let grant = crate::computer_use::ComputerAppGrant {
-                    bundle_id: pending.target.bundle_id.clone(),
-                    app_name: pending.target.app_name.clone(),
-                };
-                if !self
-                    .state
-                    .computer_use_allowed_apps
-                    .iter()
-                    .any(|existing| existing.key() == grant.key())
-                {
-                    self.state.computer_use_allowed_apps.push(grant);
-                    self.save_with_daemon_settings();
-                }
-            }
-            runtime.driver.run_computer_tool(pending.request);
-        }
-        if let Some(session) = self.state.session_mut(session_id) {
-            session.status = SessionStatus::Working;
-        }
-        self.runtimes.insert(session_id, runtime);
-        cx.notify();
-    }
-
     pub(super) fn bring_computer_use_to_front(&mut self, window_id: u64, cx: &mut Context<Self>) {
         if let Some(runtime) = self
             .state
@@ -1626,40 +1644,54 @@ impl Launcher {
                 preview.visible = false;
                 preview.decode_task = None;
                 preview.frames = Default::default();
+                if runtime
+                    .computer_use_previews
+                    .iter()
+                    .all(|preview| !preview.visible)
+                    && let Some(session_id) = self.state.selected_session
+                {
+                    let _ = self.daemon.client().notify(
+                        session_id,
+                        runtime.runtime_id,
+                        launcher_client::Command::WatchComputerUse { watching: false },
+                    );
+                }
             }
         }
         cx.notify();
     }
 
     pub(super) fn add_project(&mut self, cx: &mut Context<Self>) {
-        if self.daemon.is_remote() {
-            self.show_toast(tr!("errors.remote_project_picker"));
-            cx.notify();
-            return;
-        }
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(tr!("project.add_project").into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await
-                && let Some(path) = paths.into_iter().next()
-            {
+        self.pick_host_path(HostPickerMode::Directory, None, cx, |this, path, cx| {
+            let client = this.daemon.client();
+            let workspace = launcher_client::WorkspaceClient::new(client.clone());
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { workspace.ensure_project(path) })
+                    .await;
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(existing) = this.state.projects.iter().find(|p| p.path == path) {
-                        this.select_project(existing.id, cx);
+                    if !client.same_connection(&this.daemon.client()) || client.is_disconnected() {
                         return;
                     }
-                    let project = Project::from_path(path);
-                    let project_id = project.id;
-                    this.state.projects.push(project);
-                    this.create_session_for(project_id, this.state.last_provider, cx);
+                    match result {
+                        Ok(project) if this.state.projects.iter().any(|p| p.id == project.id) => {
+                            this.select_project(project.id, cx)
+                        }
+                        Ok(project) => {
+                            let id = project.id;
+                            this.state.projects.push(project);
+                            this.create_session_for(id, this.state.last_provider, cx);
+                        }
+                        Err(error) => {
+                            this.show_toast(error.to_string());
+                            cx.notify();
+                        }
+                    }
                 });
-            }
-        })
-        .detach();
+            })
+            .detach();
+        });
     }
 
     pub(super) fn create_projectless_session(&mut self, cx: &mut Context<Self>) {
@@ -1679,26 +1711,25 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         let draft = source.map(|(_, key)| key);
-        if let Some(draft_id) = self
-            .state
-            .sessions
-            .iter()
-            .find(|session| {
-                !session.has_started()
-                    && self.state.projects.iter().any(|project| {
-                        project.id == session.project_id
-                            && project.is_projectless()
-                            && !crate::projectless::is_legacy_root_path(&project.path)
-                    })
-            })
-            .map(|session| session.id)
+        if let Some(draft_id) =
+            self.state
+                .sessions
+                .iter()
+                .find(|session| {
+                    !session.has_started()
+                        && self.state.projects.iter().any(|project| {
+                            project.id == session.project_id && project.is_projectless()
+                        })
+                })
+                .map(|session| session.id)
         {
             self.select_session(draft_id, cx);
             self.move_composer_draft_after_project_change(draft, cx);
             return;
         }
 
-        let workspace = launcher_client::WorkspaceClient::new(self.daemon.client());
+        let client = self.daemon.client();
+        let workspace = launcher_client::WorkspaceClient::new(client.clone());
         cx.spawn(async move |launcher, cx| {
             let result = cx
                 .background_executor()
@@ -1708,12 +1739,17 @@ impl Launcher {
                             prompt: None,
                         },
                     )? {
-                        launcher_client::WorkspaceResult::ProjectlessWorkspace { cwd } => Ok(cwd),
+                        launcher_client::WorkspaceResult::ProjectlessWorkspace { cwd } => {
+                            workspace.ensure_project(cwd)
+                        }
                         _ => anyhow::bail!("the daemon returned an invalid projectless response"),
                     }
                 })
                 .await;
             let _ = launcher.update(cx, |launcher, cx| {
+                if !client.same_connection(&launcher.daemon.client()) || client.is_disconnected() {
+                    return;
+                }
                 if source.is_some()
                     && (launcher.pending_session_activation.is_some()
                         || project_change_source(launcher.selected_session()) != source)
@@ -1721,11 +1757,11 @@ impl Launcher {
                     return;
                 }
                 match result {
-                    Ok(cwd) => {
-                        let mut project = Project::from_path(cwd);
-                        project.name = Project::PROJECTLESS_NAME.to_owned();
+                    Ok(project) => {
                         let project_id = project.id;
-                        launcher.state.projects.push(project);
+                        if !launcher.state.projects.iter().any(|p| p.id == project_id) {
+                            launcher.state.projects.push(project);
+                        }
                         launcher.create_session_for(project_id, launcher.state.last_provider, cx);
                         launcher.move_composer_draft_after_project_change(draft, cx);
                     }

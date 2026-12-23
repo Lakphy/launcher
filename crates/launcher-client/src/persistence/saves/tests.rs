@@ -203,6 +203,23 @@ fn saves_are_serial_coalesced_and_fenced_by_session_generation() {
 }
 
 #[test]
+fn acknowledged_sessions_and_device_only_quit_send_no_empty_patch() {
+    with_peer(true, |store, peer, state| {
+        store.protect_catalog(state, Instant::now(), true);
+        store.save_tasks(state).unwrap();
+        assert!(matches!(peer.next().command, Command::SaveTaskState { .. }));
+        peer.ack();
+        store.poll_saves(state).unwrap();
+        store.save_tasks(state).unwrap();
+        assert!(!store.pending_remote_save(state));
+        state.sidebar_width = 418.;
+        smol::block_on(store.finish_saves(state)).unwrap();
+        assert!(peer.requests.is_empty());
+        assert_eq!(store.external_startup().sidebar_width, 418.);
+    });
+}
+
+#[test]
 fn failed_save_stays_dirty_and_retries_latest_on_reconnection_to_legacy_peer() {
     with_peer(false, |store, peer, state| {
         let id = state.sessions[0].id;
@@ -282,7 +299,7 @@ fn wait_until(mut ready: impl FnMut() -> bool) {
 }
 
 #[test]
-fn quitting_before_the_catalog_arrives_keeps_selection_and_unread() {
+fn quitting_before_the_catalog_arrives_persists_only_device_layout() {
     with_peer(true, |store, peer, state| {
         let id = state.sessions[0].id;
         state.unread_sessions.insert(id);
@@ -290,10 +307,13 @@ fn quitting_before_the_catalog_arrives_keeps_selection_and_unread() {
         let mut offline = store.external_startup();
         assert!(offline.sessions.is_empty());
         offline.sidebar_width = 377.;
-        smol::block_on(store.finish_saves(&offline, None)).unwrap();
+        smol::block_on(store.finish_saves(&offline)).unwrap();
         let restored = store.external_startup();
-        assert_eq!(restored.selected_session, Some(id));
-        assert!(restored.unread_sessions.contains(&id));
+        assert!(restored.selected_session.is_none());
+        assert!(restored.unread_sessions.is_empty());
+        let json = fs::read_to_string(&store.app_state_path).unwrap();
+        assert!(!json.contains(&id.to_string()));
+        assert!(!json.contains("pinned_repositories"));
         assert_eq!(restored.sidebar_width, 377.);
         assert!(peer.requests.is_empty());
     });
@@ -304,7 +324,7 @@ fn failing_to_write_settings_still_saves_the_window_state() {
     with_peer(true, |store, _, state| {
         fs::create_dir(&store.app_settings_path).unwrap();
         state.sidebar_width = 361.;
-        assert!(smol::block_on(store.finish_saves(state, None)).is_err());
+        assert!(smol::block_on(store.finish_saves(state)).is_err());
         assert_eq!(
             read_app_state_file(&store.app_state_path)
                 .unwrap()
@@ -355,7 +375,7 @@ fn unreadable_settings_are_not_replaced_with_offline_defaults() {
     with_peer(true, |store, _, _| {
         fs::write(&store.app_settings_path, b"unreadable").unwrap();
         let state = store.external_startup();
-        assert!(smol::block_on(store.finish_saves(&state, None)).is_err());
+        assert!(smol::block_on(store.finish_saves(&state)).is_err());
         assert_eq!(fs::read(&store.app_settings_path).unwrap(), b"unreadable");
         assert!(!store.app_settings_path.with_extension("json.quit").exists());
     });
@@ -378,22 +398,14 @@ fn queued_input_survives_a_stalled_writer_until_the_final_ack() {
             .path
             .with_file_name("input-recovery")
             .join("queue.json");
-        let flushed = store.finish_saves(state, Some(path.clone()));
-        wait_until(|| path.is_file());
-        let bytes = fs::read(&path).unwrap();
-        let expected = BTreeMap::from([(id, vec![message])]);
-        assert_eq!(bytes, serde_json::to_vec_pretty(&expected).unwrap());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
-        }
+        let flushed = store.finish_saves(state);
+        assert!(!path.exists());
         peer.ack();
         let Command::SaveTaskState { sessions, .. } = peer.next().command else {
             panic!()
         };
-        assert_eq!(sessions[0].queued_messages[0].id, expected[&id][0].id);
-        assert!(path.exists());
+        assert_eq!(sessions[0].queued_messages[0].id, message.id);
+        assert!(!path.exists());
         peer.answer(ResponseOutcome::Ok {
             payload: ResponsePayload::TaskStateSaved { sessions },
         });
@@ -403,7 +415,7 @@ fn queued_input_survives_a_stalled_writer_until_the_final_ack() {
 }
 
 #[test]
-fn a_successful_merge_that_omits_our_queue_keeps_the_manual_copy() {
+fn a_merge_that_omits_our_queue_fails_without_a_manual_copy() {
     with_peer(true, |store, peer, state| {
         store.protect_catalog(state, Instant::now(), true);
         state.sessions[0]
@@ -413,7 +425,7 @@ fn a_successful_merge_that_omits_our_queue_keeps_the_manual_copy() {
             .path
             .with_file_name("input-recovery")
             .join("queue.json");
-        let flushed = store.finish_saves(state, Some(path.clone()));
+        let flushed = store.finish_saves(state);
         assert!(matches!(
             peer.next().command,
             Command::SaveTaskState {
@@ -425,7 +437,7 @@ fn a_successful_merge_that_omits_our_queue_keeps_the_manual_copy() {
             payload: ResponsePayload::TaskStateSaved { sessions: vec![] },
         });
         assert!(smol::block_on(flushed).is_err());
-        assert!(fs::read_to_string(path).unwrap().contains("unconfirmed"));
+        assert!(!path.exists());
     });
 }
 
@@ -438,8 +450,7 @@ fn external_daemon_never_creates_a_desktop_input_copy() {
             .push(launcher_protocol::model::QueuedMessage::new(
                 "external queue",
             ));
-        smol::block_on(store.save_inputs_on_quit("private edit")).unwrap();
-        smol::block_on(store.finish_saves(state, store.local_recovery_path())).unwrap();
+        smol::block_on(store.finish_saves(state)).unwrap();
         assert!(!store.path.with_file_name("input-recovery").exists());
     });
 }
@@ -503,10 +514,6 @@ fn reply_to_draft(peer: &Peer) {
 fn draft_saves_coalesce_without_replaying_a_reverted_rejected_write() {
     with_peer(true, |store, peer, _| {
         let writer = ComposerDraftStore::remote(store.daemon.clone());
-        assert!(
-            writer.recovery_directory.is_none(),
-            "external drafts stay on the host"
-        );
         let key = ComposerDraftKey::Session(Uuid::new_v4());
         let other = ComposerDraftKey::NewSession(Uuid::new_v4());
         let mut drafts = ComposerDrafts::default();
@@ -565,6 +572,50 @@ fn guarded_draft_changes(peer: &Peer) -> Vec<ConditionalDraftChange> {
         panic!("expected guarded draft changes")
     };
     changes
+}
+
+#[test]
+fn desktop_writer_projects_pending_uploads_before_comparing_and_saving() {
+    use launcher_protocol::attachments::{PathSource, PathTag};
+    with_capabilities(true, true, |store, peer, _| {
+        let writer = ComposerDraftStore::remote(store.daemon.clone());
+        let key = ComposerDraftKey::Session(Uuid::new_v4());
+        let mut drafts = ComposerDrafts::default();
+        let mut editing = draft("🙂\u{fffc}");
+        editing
+            .attachments
+            .push(launcher_protocol::persistence::ComposerDraftAttachment {
+                path: Default::default(),
+                mention: String::new(),
+                name: String::new(),
+                is_dir: false,
+                is_image: false,
+                blob_reference: None,
+                tag: Some(PathTag {
+                    id: "transfer".into(),
+                    start: 2,
+                    end: 3,
+                    source: PathSource::Pending,
+                }),
+            });
+        drafts.set(key, editing);
+        reply_to_draft(peer);
+        writer.save(drafts.clone(), 1).unwrap();
+        let first = guarded_draft_changes(peer).pop().unwrap();
+        assert_eq!(first.change.draft, Some(draft("🙂")));
+        writer.save(drafts.clone(), 2).unwrap();
+        assert!(peer.requests.is_empty());
+        drafts.set(key, draft("🙂 updated"));
+        reply_to_draft(peer);
+        writer.save(drafts, 3).unwrap();
+        let next = guarded_draft_changes(peer).pop().unwrap();
+        assert_eq!(
+            next.expected,
+            Some(launcher_protocol::persistence::ExpectedDraft::Version(
+                draft("🙂").version().unwrap()
+            ))
+        );
+    });
 }
 
 #[test]
@@ -704,11 +755,10 @@ fn draft_conflict_keeps_one_recovery_id_and_does_not_replay_unrelated_edits() {
 }
 
 #[test]
-fn draft_quit_recovers_only_unsaved_text_while_an_older_request_is_stalled() {
+fn draft_quit_keeps_edits_in_memory_while_an_older_request_is_stalled() {
     with_peer(true, |store, peer, _| {
-        let mut writer = ComposerDraftStore::remote(store.daemon.clone());
+        let writer = ComposerDraftStore::remote(store.daemon.clone());
         let directory = store.path.with_file_name("draft-recovery");
-        writer.recovery_directory = Some(directory.clone());
         let key = ComposerDraftKey::NewSession(Uuid::new_v4());
         let unrelated = ComposerDraftKey::Session(Uuid::new_v4());
         let submitted = ComposerDraftKey::Session(Uuid::new_v4());
@@ -728,34 +778,22 @@ fn draft_quit_recovers_only_unsaved_text_while_an_older_request_is_stalled() {
         let result = smol::block_on(writer.flush_on_quit(drafts, 2));
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(!writer.saved_through(2));
-        let mut files = fs::read_dir(&directory).unwrap();
-        let path = files.next().unwrap().unwrap().path();
-        assert!(files.next().is_none());
-        #[cfg(unix)]
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        let mut expected = ComposerDrafts::default();
-        expected.set(key, draft("inside debounce window"));
-        let saved: ComposerDrafts = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved, expected);
+        assert!(!directory.exists());
         reply_to_draft(peer);
         assert_eq!(draft_changes(peer).len(), 2);
-        assert!(path.exists(), "the older ACK cannot cover the final edit");
+        assert!(!writer.saved_through(2));
         reply_to_draft(peer);
         first.join().unwrap().unwrap();
         assert!(writer.saved_through(2));
-        assert!(!path.exists());
+        assert!(!directory.exists());
     });
 }
 
 #[test]
-fn first_draft_save_at_quit_can_time_out_and_recover_before_ack() {
+fn first_draft_save_timeout_leaves_no_device_copy_before_ack() {
     with_peer(true, |store, peer, _| {
-        let mut writer = ComposerDraftStore::remote(store.daemon.clone());
+        let writer = ComposerDraftStore::remote(store.daemon.clone());
         let directory = store.path.with_file_name("draft-recovery");
-        writer.recovery_directory = Some(directory.clone());
         let mut drafts = ComposerDrafts::default();
         drafts.set(
             ComposerDraftKey::Session(Uuid::new_v4()),
@@ -764,15 +802,7 @@ fn first_draft_save_at_quit_can_time_out_and_recover_before_ack() {
         let result = smol::block_on(writer.flush_on_quit(drafts.clone(), 1));
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(!writer.saved_through(1));
-        let path = fs::read_dir(directory)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let saved: ComposerDrafts = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert_eq!(saved, drafts);
-
+        assert!(!directory.exists());
         // A late ACK must still reach the writer after the quit future returns.
         assert_eq!(draft_changes(peer).len(), 1);
         reply_to_draft(peer);
@@ -787,9 +817,8 @@ fn first_draft_save_at_quit_can_time_out_and_recover_before_ack() {
 #[test]
 fn acknowledged_draft_quit_and_deletion_only_failures_leave_no_recovery_files() {
     with_peer(true, |store, peer, _| {
-        let mut writer = ComposerDraftStore::remote(store.daemon.clone());
+        let writer = ComposerDraftStore::remote(store.daemon.clone());
         let directory = store.path.with_file_name("draft-recovery");
-        writer.recovery_directory = Some(directory.clone());
         let key = ComposerDraftKey::Session(Uuid::new_v4());
         let mut drafts = ComposerDrafts::default();
         drafts.set(key, draft("saved"));
@@ -812,11 +841,10 @@ fn acknowledged_draft_quit_and_deletion_only_failures_leave_no_recovery_files() 
 }
 
 #[test]
-fn dropping_the_quit_waiter_does_not_cancel_draft_submission_or_recovery() {
+fn dropping_the_quit_waiter_does_not_cancel_draft_submission() {
     with_peer(true, |store, peer, _| {
-        let mut writer = ComposerDraftStore::remote(store.daemon.clone());
+        let writer = ComposerDraftStore::remote(store.daemon.clone());
         let directory = store.path.with_file_name("draft-recovery");
-        writer.recovery_directory = Some(directory.clone());
         let key = ComposerDraftKey::NewSession(Uuid::new_v4());
         let mut drafts = ComposerDrafts::default();
         drafts.set(key, draft("inside debounce"));
@@ -824,23 +852,10 @@ fn dropping_the_quit_waiter_does_not_cancel_draft_submission_or_recovery() {
         // GPUI can run out of time before it polls all of its quit futures.
         drop(writer.flush_on_quit(drafts.clone(), 1));
         assert_eq!(draft_changes(peer)[0].draft.as_ref(), drafts.get(key));
-        let deadline = Instant::now() + WAIT;
-        let path = loop {
-            if let Ok(mut entries) = fs::read_dir(&directory)
-                && let Some(Ok(entry)) = entries.next()
-                && entry.path().extension().is_some_and(|ext| ext == "json")
-            {
-                break entry.path();
-            }
-            assert!(Instant::now() < deadline, "no recovery while ACK is held");
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        let saved: ComposerDrafts = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved, drafts);
-
+        assert!(!directory.exists());
         reply_to_draft(peer);
         let deadline = Instant::now() + WAIT;
-        while !writer.saved_through(1) || path.exists() {
+        while !writer.saved_through(1) {
             assert!(Instant::now() < deadline, "late ACK left an obsolete copy");
             std::thread::sleep(Duration::from_millis(5));
         }

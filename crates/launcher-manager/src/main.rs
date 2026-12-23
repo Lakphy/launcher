@@ -210,6 +210,7 @@ async fn supervise(root: PathBuf, stage: &mut &'static str) -> Result<()> {
         root.clone(),
         release,
         host.config.instance_id,
+        listener.local_addr()?.port(),
         quota,
         endpoint,
         stop_rx,

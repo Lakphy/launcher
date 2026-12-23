@@ -1,6 +1,7 @@
+import { uploadDeviceFile } from './device-transfer';
 import { queryOptions } from '@tanstack/react-query';
 import {
-  MAX_WIRE_MESSAGE_BYTES,
+  MAX_WIRE_MESSAGE_BYTES, uploadEntries, type TransferOptions,
   type MessageAttachment,
   type LauncherClient,
 } from '@launcher/client';
@@ -14,6 +15,7 @@ export const MAX_ATTACHMENT_BYTES = Math.min(
 
 export interface LocalAttachmentFile {
   uri: string;
+  temporary?: boolean;
   name: string;
   mimeType?: string | null;
   size?: number | null;
@@ -68,11 +70,30 @@ export function attachmentImageQuery(
 export async function importLocalAttachment(
   client: LauncherClient,
   local: LocalAttachmentFile,
+  options?: TransferOptions,
 ): Promise<MessageAttachment> {
   if (local.size != null && local.size > MAX_ATTACHMENT_BYTES) {
     throw attachmentTooLarge(local.name);
   }
 
+  if (client.daemonInfo?.capabilities.includes('pathTransfers')) {
+    const data = local.base64?.split(',').at(-1);
+    if (data) {
+      const size = base64ByteLength(data);
+      return uploadEntries(client, local.name, [{
+        components: [], isDir: false, size,
+        read: async (offset, count) => {
+          const start = Math.floor(offset / 3) * 4;
+          const end = Math.ceil((offset + count) / 3) * 4;
+          const slice = atob(data.slice(start, end)).slice(offset % 3, offset % 3 + count);
+          return Uint8Array.from(slice, (c) => c.charCodeAt(0));
+        },
+      }], options);
+    }
+    const { File, FileMode } = await import('expo-file-system');
+    const source = new File(local.uri);
+    return uploadDeviceFile(client, local.name, local.size, () => source.open(FileMode.ReadOnly), options);
+  }
   const encoded = local.base64 ?? await readBase64(local.uri);
   const dataBase64 = encoded.includes(',') ? encoded.slice(encoded.indexOf(',') + 1) : encoded;
   if (base64ByteLength(dataBase64) > MAX_ATTACHMENT_BYTES) {
