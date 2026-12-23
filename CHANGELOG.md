@@ -16,6 +16,11 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.5.4]
+
+- Discard changes for a single file or an entire repository directly from the Git cards and Review panel on desktop and web, with confirmation prompts and unsaved-edit protection.
+- Show added and deleted line counts (`+N -M`) in green and red on Git cards, the repository picker, and the web repository bar instead of file counts.
+
 ## [0.5.3]
 
 - Find active subagents and background processes in the right panel. Choose **More** beside Subagents to browse current and past runs, check their status and read their output.
