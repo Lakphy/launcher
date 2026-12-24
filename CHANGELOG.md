@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.7.1]
+
+- Unified all desktop UI icons on Lucide 1.75px with automatic asset embedding at build time.
+- Polished browser toolbar buttons (macOS sizing, focus ring, and keyboard activation), host file picker list framing, and Git action icon sizing.
+- Replaced the Sparkle `SUPublicEDKey` with Launcher's own Ed25519 public key.
+
 ## [0.7.0]
 
 - Launcher now builds on the official GPUI 0.3 release. On macOS, menus, popovers and the command palette draw over the built-in browser and terminal instead of hiding the page, and keyboard focus moves cleanly between them and the rest of the window.
