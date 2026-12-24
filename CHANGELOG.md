@@ -16,6 +16,13 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.7.0]
+
+- Launcher now builds on the official GPUI 0.3 release. On macOS, menus, popovers and the command palette draw over the built-in browser and terminal instead of hiding the page, and keyboard focus moves cleanly between them and the rest of the window.
+- App, browser and terminal shortcuts keep working while a page or terminal has focus, including terminal pane navigation, resizing, zoom and font size, while pages and shells keep their own editing keys.
+- On Windows, the built-in browser runs as a native WebView2 window and shows a snapshot of the page while a menu is open over it.
+- Long lists in the sidebar, usage page and side panel keep their full scroll range when the window or panels are resized.
+
 ## [0.6.0]
 
 - Browse projects, folders and files on the connected daemon from desktop, web and mobile. Open file links from messages and terminals in Launcher's built-in editor.
