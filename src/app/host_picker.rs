@@ -682,12 +682,16 @@ impl Launcher {
                         } else {
                             "icons/file.svg"
                         },
-                        14.,
+                        tokens::size::ICON_SM,
                         row_theme.text_secondary,
                     ))
                     .child(div().truncate().child(entry.name.clone()))
                     .when(ix == row, |item| {
-                        item.child(icon("icons/chevron-right.svg", 12., row_theme.text))
+                        item.child(icon(
+                            "icons/chevron-right.svg",
+                            tokens::size::ICON_XS,
+                            row_theme.text,
+                        ))
                     })
                     .on_click(move |_, _, cx| {
                         let _ = weak.update(cx, |this, cx| {
@@ -726,7 +730,11 @@ impl Launcher {
                                 &theme,
                             )
                             .when(picker.hidden, |item| {
-                                item.child(icon("icons/check.svg", 12., theme.text))
+                                item.child(icon(
+                                    "icons/check.svg",
+                                    tokens::size::ICON_XS,
+                                    theme.text,
+                                ))
                             })
                             .child(tr!("file_picker.hidden"))
                             .on_activation(cx, |this, _, cx| {
@@ -746,6 +754,9 @@ impl Launcher {
                         .h(px(300.))
                         .min_h_0()
                         .relative()
+                        .rounded(tokens::radius::md())
+                        .bg(theme.surface)
+                        .overflow_hidden()
                         .border_1()
                         .border_color(theme.border)
                         .focus_visible(|style| style.border_color(theme.accent))

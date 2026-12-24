@@ -77,8 +77,8 @@ sed -i "s|^Icon=dev.lakphy.launcher$|Icon=$HOME/.local/launcher.app/share/icons/
 
 ## Updating
 
-In-app updates are off in this fork. They stay off until `SUPublicEDKey` is
-replaced and a feed you control is compiled in. Re-run the install script to
+In-app updates are off until a feed you control is compiled in and signed with
+`SPARKLE_PRIVATE_KEY` matching `SUPublicEDKey`. Re-run the install script to
 upgrade a `~/.local/launcher.app` install. Once a feed is configured, that
 install checks once per launch; an available release appears in the sidebar
 footer. Clicking it validates the staged installation, quits through Launcher's

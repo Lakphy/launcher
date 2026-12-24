@@ -76,9 +76,18 @@ impl Launcher {
             .tab_stop(!discard_disabled)
             .tooltip(Tooltip::text(tip))
             .child(if pending {
-                motion::spin(icon("icons/loader-circle.svg", 13.0, theme.text_secondary))
+                motion::spin(icon(
+                    "icons/loader-circle.svg",
+                    tokens::size::ICON_SM,
+                    theme.text_secondary,
+                ))
             } else {
-                icon("icons/rewind.svg", 14.0, theme.text_secondary).into_any_element()
+                icon(
+                    "icons/rewind.svg",
+                    tokens::size::ICON_SM,
+                    theme.text_secondary,
+                )
+                .into_any_element()
             })
             .when(!compact, |el| el.child(tr!("diff.discard_all")))
             .on_activation(cx, move |this, window, cx| {
@@ -293,9 +302,18 @@ impl Launcher {
             })
             .tooltip(Tooltip::text(tip))
             .child(if pending {
-                motion::spin(icon("icons/loader-circle.svg", 13.0, theme.text_secondary))
+                motion::spin(icon(
+                    "icons/loader-circle.svg",
+                    tokens::size::ICON_SM,
+                    theme.text_secondary,
+                ))
             } else {
-                icon("icons/rewind.svg", 13.5, theme.text_secondary).into_any_element()
+                icon(
+                    "icons/rewind.svg",
+                    tokens::size::ICON_SM,
+                    theme.text_secondary,
+                )
+                .into_any_element()
             })
             .when(labels, |el| el.child(tr!("diff.discard")))
             .on_activation(cx, move |this, window, cx| {

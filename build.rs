@@ -7,6 +7,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-check-cfg=cfg(launcher_ghostty)");
+    generate_embedded_icons();
     export_sparkle_public_key();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         build_ghostty();
@@ -54,6 +55,58 @@ fn build_ghostty() {
         );
     } else {
         panic!("building the macOS Ghostty terminal failed ({status})");
+    }
+}
+
+/// Generate the embedded SVG icon table from `assets/icons/` so every icon on
+/// disk is automatically registered in `Assets` without a hand-maintained list.
+fn generate_embedded_icons() {
+    use std::fmt::Write as _;
+    use std::path::{Path, PathBuf};
+
+    fn collect_svgs(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        println!(
+            "cargo:rerun-if-changed={}",
+            dir.to_string_lossy().replace('\\', "/")
+        );
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .expect("read assets/icons directory")
+            .map(|entry| entry.expect("dir entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                collect_svgs(root, &path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("svg") {
+                let rel = path
+                    .strip_prefix(root)
+                    .expect("icon path under assets/icons")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                println!("cargo:rerun-if-changed=assets/icons/{rel}");
+                out.push(rel);
+            }
+        }
+    }
+
+    let icons_root = Path::new("assets/icons");
+    let mut rel_paths = Vec::new();
+    collect_svgs(icons_root, icons_root, &mut rel_paths);
+    rel_paths.sort();
+
+    let mut generated = String::from("const ICONS: &[(&str, &[u8])] = &[\n");
+    for rel in &rel_paths {
+        let _ = writeln!(
+            generated,
+            "    (\"icons/{rel}\", include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/assets/icons/{rel}\")).as_slice()),"
+        );
+    }
+    generated.push_str("];\n");
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let dest = out_dir.join("embedded_icons.rs");
+    if std::fs::read_to_string(&dest).ok().as_deref() != Some(generated.as_str()) {
+        std::fs::write(&dest, generated).expect("write embedded_icons.rs");
     }
 }
 

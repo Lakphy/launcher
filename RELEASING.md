@@ -2,11 +2,10 @@
 
 Launcher can ship signed in-app updates on macOS, Linux, and Windows once you
 publish them yourself. Do not publish to Waku's host, `releases.waku.sh`, and
-do not sign with Waku's Sparkle key. The copy of `SUPublicEDKey` in
-`resources/Info.plist` is still Waku's public key, and `SUFeedURL` is unset so
-the app does not download Waku archives. Generate a new key, replace
-`SUPublicEDKey`, set a feed you control, and set `LAUNCHER_DOWNLOAD_URL_PREFIX`
-before turning updates on. macOS uses
+do not sign with Waku's Sparkle key. `SUPublicEDKey` in `resources/Info.plist`
+holds Launcher's own Ed25519 public key, and `SUFeedURL` is unset until you
+configure a feed you control and set `SPARKLE_PRIVATE_KEY` /
+`LAUNCHER_DOWNLOAD_URL_PREFIX` before turning updates on. macOS uses
 [Sparkle](https://sparkle-project.org), including binary deltas when available;
 the native Linux and Windows updaters read architecture-specific feeds and
 verify artifacts with the same EdDSA key. One release workflow produces all
@@ -49,10 +48,8 @@ with `brew install create-dmg`.
 ### 1. Sparkle signing keys
 
 Updates are signed with an ed25519 key; the private half stays in the login
-keychain and the public half ships in Info.plist as `SUPublicEDKey`.
-
-Generate a new key for Launcher. The public key currently in Info.plist belongs
-to Waku; leaving it in place means only archives signed by that key will verify.
+keychain (and `SPARKLE_PRIVATE_KEY` in GitHub Actions) and the public half ships
+in `resources/Info.plist` as `SUPublicEDKey`.
 
 On the release machine, use the Sparkle tools (they land in
 `.launcher-cache/sparkle/<version>/bin` after any build, or download the release

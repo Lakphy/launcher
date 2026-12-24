@@ -1901,10 +1901,15 @@ impl BrowserView {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        use crate::ui::ActivationExt as _;
+        use crate::ui::tokens;
+
         let base = div()
             .id(id)
-            .size(px(26.0))
-            .rounded(crate::ui::tokens::radius::sm())
+            .size(tokens::size::toolbar_button())
+            .rounded(tokens::radius::sm())
+            .border_1()
+            .border_color(gpui::transparent_black())
             .flex_none()
             .flex()
             .items_center()
@@ -1912,16 +1917,16 @@ impl BrowserView {
         if !enabled {
             return base
                 .cursor_default()
-                .child(icon(icon_path, 14.0, theme.text_ghost));
+                .child(icon(icon_path, tokens::size::ICON_MD, theme.text_ghost));
         }
-        let base = base.cursor_pointer();
-        base.hover(|element| element.bg(theme.overlay))
+        base.tab_index(0)
+            .cursor_pointer()
+            .focus_visible(|style| style.border_color(theme.accent))
+            .hover(|element| element.bg(theme.overlay))
             .active(|element| element.bg(theme.overlay_strong))
-            .child(icon(icon_path, 14.0, theme.text_secondary))
+            .child(icon(icon_path, tokens::size::ICON_MD, theme.text_secondary))
             .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                on_click(this, window, cx);
-            }))
+            .on_activation(cx, on_click)
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {

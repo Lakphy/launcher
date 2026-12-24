@@ -361,9 +361,18 @@ impl Launcher {
                     repo = row.label.clone()
                 )))
                 .child(if busy {
-                    motion::spin(icon("icons/loader-circle.svg", 13.0, theme.text_tertiary))
+                    motion::spin(icon(
+                        "icons/loader-circle.svg",
+                        tokens::size::ICON_SM,
+                        theme.text_tertiary,
+                    ))
                 } else {
-                    icon("icons/rewind.svg", 13.5, theme.text_secondary).into_any_element()
+                    icon(
+                        "icons/rewind.svg",
+                        tokens::size::ICON_SM,
+                        theme.text_secondary,
+                    )
+                    .into_any_element()
                 })
                 .on_activation(cx, move |this, window, cx| {
                     if enabled

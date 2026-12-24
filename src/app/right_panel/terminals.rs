@@ -65,7 +65,11 @@ impl Launcher {
                             .line_height(tokens::font::subhead_line())
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_secondary)
-                            .child(icon("icons/terminal.svg", 15.0, theme.text_secondary))
+                            .child(icon(
+                                "icons/terminal.svg",
+                                tokens::size::ICON_MD,
+                                theme.text_secondary,
+                            ))
                             .child(
                                 div()
                                     .min_w_0()
@@ -151,7 +155,11 @@ impl Launcher {
                             .child(format!("{} · {} × {}", &short[..8], item.cols, item.rows)),
                     )
                     .when(item.keep_alive, |el| {
-                        el.child(icon("icons/pin.svg", 12.0, theme.text_tertiary))
+                        el.child(icon(
+                            "icons/pin.svg",
+                            tokens::size::ICON_XS,
+                            theme.text_tertiary,
+                        ))
                     })
                     .child(
                         div()
