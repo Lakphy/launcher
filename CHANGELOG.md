@@ -16,6 +16,11 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.7.2]
+
+- Adopted `gpui-component` (`longbridge/gpui-kit`) across the desktop interface, unifying buttons, toggles, switches, checkboxes, segmented tab bars, tooltips, skeletons, spinners, linear and circular progress indicators, alerts, tags, empty states, separators, and keyboard shortcut chips under Launcher's monochrome macOS palette.
+- Hosted the main window in `gpui_component::Root` with synchronized theme, UI font size, locale, macOS sidebar vibrancy, Linux client-side window borders, and Windows WebView2 overlay occlusion.
+
 ## [0.7.1]
 
 - Unified all desktop UI icons on Lucide 1.75px with automatic asset embedding at build time.
