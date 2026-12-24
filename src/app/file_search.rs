@@ -1031,7 +1031,6 @@ impl Launcher {
                 .into_any_element(),
         )
     }
-
 }
 
 #[derive(Clone, Copy)]

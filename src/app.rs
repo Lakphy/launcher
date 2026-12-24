@@ -1615,14 +1615,6 @@ pub struct Launcher {
     /// A Browser surface was just opened; the next right panel render moves
     /// focus into its address bar.
     right_panel_pending_browser_focus: Option<Uuid>,
-    /// GPUI is compositing deferred draws on a plane above native views, so
-    /// menus render over the live webview and no snapshot occlusion is needed.
-    /// Enabled lazily on the first live browser webview so windows that never
-    /// open a browser avoid allocating a second full-window overlay layer.
-    /// When enabling fails, the browser falls back to swapping in frozen page
-    /// pixels while an overlay is open.
-    scene_overlay_enabled: bool,
-    scene_overlay_attempted: bool,
     active_page: Option<AppPage>,
     /// Scroll position of the settings content column, tracked so the pane
     /// can draw a scrollbar and mark the titlebar boundary once content
@@ -3060,8 +3052,6 @@ impl Launcher {
                 right_panel_browser_lru_clock: 0,
                 right_panel_browser_last_active: None,
                 right_panel_pending_browser_focus: None,
-                scene_overlay_enabled: false,
-                scene_overlay_attempted: false,
                 active_page: None,
                 settings_scroll: ScrollHandle::new(),
                 settings_scrollbar: ScrollbarState::new(),

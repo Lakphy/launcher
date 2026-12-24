@@ -35,9 +35,7 @@ pub fn expand_shortcodes(text: &str) -> Cow<'_, str> {
         if end > start && end < bytes.len() && bytes[end] == b':' {
             // Also guard against `foo:x::bar` where the closing colon is part of `::`.
             let followed_by_colon = end + 1 < bytes.len() && bytes[end + 1] == b':';
-            if !followed_by_colon
-                && let Some(emoji) = lookup(&text[start..end])
-            {
+            if !followed_by_colon && let Some(emoji) = lookup(&text[start..end]) {
                 let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
                 buf.push_str(&text[copied_until..i]);
                 buf.push_str(emoji);

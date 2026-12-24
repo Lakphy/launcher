@@ -8,7 +8,7 @@ well-scoped features are welcome.
 The debug app requires:
 
 - macOS, Linux (Wayland or X11), or Windows 10 1809 and newer
-- Rust 1.96.1 or newer
+- Rust 1.100.1 or newer
 - Bun matching `packageManager` in [package.json](package.json)
 - A supported agent CLI when testing a provider integration
 

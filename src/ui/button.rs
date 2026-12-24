@@ -1,6 +1,4 @@
-use gpui::{
-    Div, ElementId, FontWeight, InteractiveElement, Stateful, Styled, div, prelude::*, px,
-};
+use gpui::{Div, ElementId, FontWeight, InteractiveElement, Stateful, Styled, div, prelude::*, px};
 
 use crate::theme::Theme;
 
@@ -53,10 +51,18 @@ pub fn button(
     };
 
     let (border_color, bg_color, text_color) = match variant {
-        ButtonVariant::Primary => (gpui::transparent_black(), Some(theme.inverse), theme.on_inverse),
+        ButtonVariant::Primary => (
+            gpui::transparent_black(),
+            Some(theme.inverse),
+            theme.on_inverse,
+        ),
         ButtonVariant::Secondary => (theme.border_strong, Some(theme.surface), theme.text),
         ButtonVariant::Ghost => (gpui::transparent_black(), None, theme.text_secondary),
-        ButtonVariant::Destructive => (theme.border_strong, Some(theme.surface), theme.text_secondary),
+        ButtonVariant::Destructive => (
+            theme.border_strong,
+            Some(theme.surface),
+            theme.text_secondary,
+        ),
     };
 
     div()

@@ -1088,9 +1088,7 @@ impl Launcher {
                                     el.max_h(px(320.0))
                                         .overflow_y_scroll()
                                         .track_scroll(&scroll)
-                                        .on_scroll_wheel(move |_, _, cx| {
-                                            contain_scroll(&scroll, cx)
-                                        })
+                                        .on_scroll(move |_, _, cx| contain_scroll(&scroll, cx))
                                 })
                                 .p(px(8.0))
                                 .text_size(tokens::font::subhead())

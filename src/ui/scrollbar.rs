@@ -451,11 +451,19 @@ mod tests {
         impl gpui::Render for Transcript {
             fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
                 let builds = self.1.clone();
-                gpui::list(self.0.clone(), move |_, _, _| {
-                    builds.set(builds.get() + 1);
-                    gpui::div().h(px(40.0)).w_full().into_any()
-                })
-                .size_full()
+                gpui::div()
+                    .size_full()
+                    .child(
+                        gpui::list(self.0.clone(), move |_, _, _| {
+                            builds.set(builds.get() + 1);
+                            gpui::div().h(px(40.0)).w_full().into_any()
+                        })
+                        .size_full(),
+                    )
+                    .child(crate::ui::list_hints::keep_item_height_hints(
+                        &self.0,
+                        px(40.0),
+                    ))
             }
         }
         let view = cx.update(|_, cx| cx.new(|_| Transcript(rows.clone(), builds.clone())));

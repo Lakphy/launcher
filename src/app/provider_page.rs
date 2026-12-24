@@ -1566,11 +1566,11 @@ impl Launcher {
                         .flex_1(),
                     )
                     .child(
-                        outlined_icon_button("provider-path-browse", ButtonSize::Sm, false, theme)
+                        outlined_icon_button("provider-path-browse", ButtonSize::Md, false, theme)
                             .tooltip(Tooltip::text(tr!("file_picker.show_files")))
                             .child(icon(
                                 "icons/folder-open.svg",
-                                tokens::size::ICON_XS,
+                                tokens::size::ICON_SM,
                                 theme.text_secondary,
                             ))
                             .on_activation(cx, move |this, _, cx| {

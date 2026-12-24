@@ -4,9 +4,10 @@
 //! needs them. Opening a preview therefore changes only in-memory UI state;
 //! the frame path never probes the filesystem or performs RPC.
 
-use gpui::{KeyBinding, actions};
+use gpui::actions;
 
 use super::*;
+use crate::platform::key_binding;
 
 actions!(launcher_image_preview, [DismissImagePreview]);
 
@@ -14,10 +15,11 @@ const IMAGE_PREVIEW_CONTEXT: &str = "ImagePreview";
 const IMAGE_PREVIEW_ANIMATION_DURATION: Duration = Duration::from_millis(140);
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([key_binding(
         "escape",
         DismissImagePreview,
         Some(IMAGE_PREVIEW_CONTEXT),
+        cx,
     )]);
 }
 

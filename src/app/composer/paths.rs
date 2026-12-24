@@ -605,9 +605,11 @@ impl Launcher {
 
     pub(super) fn path_menu(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let handle = self.menu_handle("composer-paths", cx);
+        let menu_open = handle.is_open();
         let weak = cx.entity().downgrade();
         dropdown_menu(
             icon_button("composer-paths", "icons/paperclip.svg", theme)
+                .when(menu_open, |element| element.bg(theme.overlay_strong))
                 .tooltip(Tooltip::text(tr!("file_picker.attach"))),
             "composer-paths-menu",
             &handle,
@@ -634,6 +636,7 @@ impl Launcher {
                 ];
                 if let Some(entity) = weak.upgrade() {
                     let this = entity.read(cx);
+                    let mut attachment_items = Vec::new();
                     for item in this.composer.read(cx).path_draft(cx).attachments {
                         let Some(tag) = item.tag else {
                             continue;
@@ -641,18 +644,21 @@ impl Launcher {
                         let owner = weak.clone();
                         if tag.source == PathSource::Pending {
                             let id = tag.id;
-                            items.push(MenuItem::new(
-                                tr!("composer.remove_attachment"),
-                                move |_, cx| {
-                                    let _ = owner.update(cx, |this, cx| {
-                                        this.composer
-                                            .update(cx, |input, cx| input.remove_path(&id, cx))
-                                    });
-                                },
-                            ));
+                            attachment_items.push(
+                                MenuItem::new(
+                                    tr!("composer.remove_attachment", name = item.name),
+                                    move |_, cx| {
+                                        let _ = owner.update(cx, |this, cx| {
+                                            this.composer
+                                                .update(cx, |input, cx| input.remove_path(&id, cx))
+                                        });
+                                    },
+                                )
+                                .icon("icons/x.svg"),
+                            );
                         } else {
                             let path = item.path;
-                            items.push(
+                            attachment_items.push(
                                 MenuItem::new(
                                     format!("{} · {}", tr!("files.download_host"), path.display()),
                                     move |_, cx| {
@@ -664,6 +670,10 @@ impl Launcher {
                                 .icon("icons/download.svg"),
                             );
                         }
+                    }
+                    if !attachment_items.is_empty() {
+                        items.push(MenuItem::Separator);
+                        items.extend(attachment_items);
                     }
                 }
                 items

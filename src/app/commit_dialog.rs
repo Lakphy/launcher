@@ -3,11 +3,12 @@
 //! Git inspection, mutation, and one-shot agent CLI generation all run on the
 //! background executor. UI surfaces only paint the cached state below.
 
-use gpui::{KeyBinding, actions};
+use gpui::actions;
 use launcher_client::{WorkspaceClient, WorkspaceOperation, WorkspaceResult};
 
 use super::*;
 use crate::git_commit::Snapshot as CommitSnapshot;
+use crate::platform::key_binding;
 
 actions!(
     launcher_commit_dialog,
@@ -19,13 +20,19 @@ const DIALOG_INPUT_CONTEXT: &str = "CommitDialog > TextInput";
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new(
+        key_binding(
             "secondary-enter",
             ConfirmCommitDialog,
             Some(DIALOG_INPUT_CONTEXT),
+            cx,
         ),
-        KeyBinding::new("secondary-enter", ConfirmCommitDialog, Some(DIALOG_CONTEXT)),
-        KeyBinding::new("escape", DismissCommitDialog, Some(DIALOG_CONTEXT)),
+        key_binding(
+            "secondary-enter",
+            ConfirmCommitDialog,
+            Some(DIALOG_CONTEXT),
+            cx,
+        ),
+        key_binding("escape", DismissCommitDialog, Some(DIALOG_CONTEXT), cx),
     ]);
 }
 

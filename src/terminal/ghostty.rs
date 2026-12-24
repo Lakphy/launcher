@@ -10,12 +10,11 @@ use std::{
     },
 };
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use futures::channel::mpsc::UnboundedSender;
-use gpui::{Bounds, Pixels, Window};
+use gpui::{App, NativeView, Window};
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSView;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::connection::InputGate;
 use crate::ui::tokens::radius;
@@ -24,7 +23,6 @@ type Handle = *mut c_void;
 type EventCallback = unsafe extern "C" fn(*const c_void, u8, *const u8, usize, u16, u16);
 unsafe extern "C" {
     fn launcher_ghostty_new(
-        parent: Handle,
         context: *const c_void,
         event: EventCallback,
         release: unsafe extern "C" fn(*const c_void),
@@ -32,9 +30,7 @@ unsafe extern "C" {
         radius: f64,
     ) -> Handle;
     fn launcher_ghostty_view(host: Handle) -> *const NSView;
-    fn launcher_ghostty_resize(host: Handle, x: f64, y: f64, width: f64, height: f64);
     fn launcher_ghostty_visible(host: Handle, visible: bool);
-    fn launcher_ghostty_focus(host: Handle, focused: bool);
     fn launcher_ghostty_edit(host: Handle, action: u8);
     fn launcher_ghostty_dark(host: Handle, dark: bool);
     fn launcher_ghostty_corners(host: Handle, mask: u8);
@@ -50,7 +46,6 @@ pub(super) enum GhosttyEvent {
     Resize { cols: u16, rows: u16 },
     Input(Vec<u8>, usize),
     Title(String),
-    Focus(bool),
     Error(String),
     OpenUrl(String),
 }
@@ -77,7 +72,6 @@ impl Callbacks {
                 GhosttyEvent::Input(bytes.to_vec(), generation)
             }
             3 => GhosttyEvent::Title(text()),
-            4 => GhosttyEvent::Focus(cols != 0),
             5 => GhosttyEvent::Error(text()),
             6 => GhosttyEvent::OpenUrl(text()),
             _ => return,
@@ -113,10 +107,30 @@ unsafe extern "C" fn release_context(context: *const c_void) {
     drop(unsafe { Box::from_raw(context.cast_mut().cast::<Weak<Callbacks>>()) });
 }
 
+/// One retained Swift host, which keeps its view alive outside any hierarchy
+/// until it is freed. It is !Send + !Sync.
+struct SwiftHost(NonNull<c_void>);
+
+impl SwiftHost {
+    fn as_ptr(&self) -> Handle {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for SwiftHost {
+    fn drop(&mut self) {
+        unsafe { launcher_ghostty_free(self.0.as_ptr()) };
+    }
+}
+
+/// The Ghostty view, handed to GPUI as a [`NativeView`]: GPUI composites it
+/// beneath its own content, owns its frame, and makes it first responder
+/// exactly when its focus handle is focused.
 pub(super) struct GhosttyHost {
-    host: NonNull<c_void>,
+    // Fields drop in order: GPUI detaches the view before Swift frees it.
+    pub(super) native: NativeView,
+    host: SwiftHost,
     callbacks: Arc<Callbacks>,
-    last_frame: Cell<Option<[f64; 4]>>,
     visible: Cell<bool>,
     dark: Cell<bool>,
     top_corners: Cell<u8>,
@@ -125,6 +139,7 @@ pub(super) struct GhosttyHost {
 impl GhosttyHost {
     pub(super) fn new(
         window: &mut Window,
+        cx: &mut App,
         dark: bool,
         events: UnboundedSender<GhosttyEvent>,
     ) -> Result<Self> {
@@ -132,10 +147,6 @@ impl GhosttyHost {
             MainThreadMarker::new().is_some(),
             "Ghostty needs the AppKit thread"
         );
-        let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window)?.as_raw()
-        else {
-            return Err(anyhow!("Missing AppKit parent view"));
-        };
         let callbacks = Arc::new(Callbacks {
             events,
             input_gate: Arc::default(),
@@ -143,11 +154,8 @@ impl GhosttyHost {
             replaying: AtomicBool::new(false),
         });
         let context = Box::into_raw(Box::new(Arc::downgrade(&callbacks)));
-        // The host owns one retained Swift object and is !Send + !Sync.
-        // The parent NSView is borrowed only while installing the child.
         let host = unsafe {
             launcher_ghostty_new(
-                handle.ns_view.as_ptr(),
                 context.cast(),
                 receive_event,
                 release_context,
@@ -155,34 +163,28 @@ impl GhosttyHost {
                 radius::concentric(radius::LG, 1.0) as f64,
             )
         };
+        let host =
+            SwiftHost(NonNull::new(host).ok_or_else(|| anyhow!("Ghostty initialization failed"))?);
+        let view = unsafe { launcher_ghostty_view(host.as_ptr()) };
+        let view = NonNull::new(view.cast_mut()).ok_or_else(|| anyhow!("Ghostty has no view"))?;
+        let native = unsafe { NativeView::new(view.cast(), window, cx) }
+            .context("GPUI could not host the terminal")?;
+        crate::reserve_terminal_shortcuts(&native);
         Ok(Self {
-            host: NonNull::new(host).ok_or_else(|| anyhow!("Ghostty initialization failed"))?,
+            native,
+            host,
             callbacks,
-            last_frame: Cell::new(None),
             visible: Cell::new(false),
             dark: Cell::new(dark),
             top_corners: Cell::new(3),
         })
     }
 
-    fn view(&self) -> &NSView {
-        // The retained host owns this child until launcher_ghostty_free.
-        unsafe { &*launcher_ghostty_view(self.host.as_ptr()) }
-    }
-
-    pub(super) fn sync_bounds(&self, bounds: Bounds<Pixels>, scale: f32) {
-        let [x, y, w, h] = frame(bounds, scale);
-        if w <= 0. || h <= 0. || self.last_frame.replace(Some([x, y, w, h])) == Some([x, y, w, h]) {
-            return;
-        }
-        unsafe { launcher_ghostty_resize(self.host.as_ptr(), x, y, w, h) };
-        crate::platform::invalidate_scene_overlay_cursor_rects_for_sibling(self.view());
-    }
-
+    /// Whether Ghostty renders. GPUI hides the view in any frame that does
+    /// not paint it; this pauses the renderer to match.
     pub(super) fn set_visible(&self, visible: bool) {
         if self.visible.replace(visible) != visible {
             unsafe { launcher_ghostty_visible(self.host.as_ptr(), visible) };
-            crate::platform::invalidate_scene_overlay_cursor_rects_for_sibling(self.view());
         }
     }
 
@@ -201,14 +203,6 @@ impl GhosttyHost {
 
     pub(super) fn set_read_only(&self, read_only: bool) {
         self.callbacks.read_only.store(read_only, Ordering::Release);
-    }
-
-    pub(super) fn focus(&self) {
-        unsafe { launcher_ghostty_focus(self.host.as_ptr(), true) };
-    }
-
-    pub(super) fn blur(&self) {
-        unsafe { launcher_ghostty_focus(self.host.as_ptr(), false) };
     }
 
     pub(super) fn copy(&self) {
@@ -241,17 +235,6 @@ impl GhosttyHost {
         unsafe { launcher_ghostty_edit(self.host.as_ptr(), 6) };
     }
 
-    pub(super) fn native_focus_within(&self) -> bool {
-        let view = self.view();
-        view.window()
-            .and_then(|window| window.firstResponder())
-            .is_some_and(|responder| {
-                responder
-                    .downcast_ref::<NSView>()
-                    .is_some_and(|responder| responder.isDescendantOf(view))
-            })
-    }
-
     pub(super) fn input_gate(&self) -> &Arc<InputGate> {
         &self.callbacks.input_gate
     }
@@ -267,18 +250,10 @@ impl GhosttyHost {
     }
 }
 
-fn frame(bounds: Bounds<Pixels>, scale: f32) -> [f64; 4] {
-    let align = |v: Pixels| ((f32::from(v) * scale).round() / scale) as f64;
-    let x = align(bounds.origin.x);
-    let y = align(bounds.origin.y);
-    [x, y, align(bounds.right()) - x, align(bounds.bottom()) - y]
-}
-
 impl Drop for GhosttyHost {
     fn drop(&mut self) {
         self.set_read_only(true);
         self.set_visible(false);
-        unsafe { launcher_ghostty_free(self.host.as_ptr()) };
     }
 }
 
@@ -341,13 +316,6 @@ impl GhosttyWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{point, px, size};
-
-    #[test]
-    fn bounds_align_both_edges_to_retina_pixels() {
-        let bounds = Bounds::new(point(px(3.26), px(6.24)), size(px(372.25), px(200.5)));
-        assert_eq!(frame(bounds, 2.), [3.5, 6., 372., 200.5]);
-    }
 
     #[test]
     fn read_only_and_replay_suppress_input_but_keep_metadata() {

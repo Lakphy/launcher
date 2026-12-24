@@ -1218,12 +1218,12 @@ pub fn scan(
                 ));
                 continue;
             }
-            let antigravity_projects = if provider == UsageProvider::Antigravity && !files.is_empty()
-            {
-                load_antigravity_projects(&root, project_roots)
-            } else {
-                HashMap::new()
-            };
+            let antigravity_projects =
+                if provider == UsageProvider::Antigravity && !files.is_empty() {
+                    load_antigravity_projects(&root, project_roots)
+                } else {
+                    HashMap::new()
+                };
             for (path, size, mtime_ms) in files {
                 scanned_files += 1;
                 let cached = cache.get(&path);
@@ -1260,7 +1260,11 @@ pub fn scan(
                 for record in records {
                     let project_override = (provider == UsageProvider::Antigravity
                         && record.project.is_empty())
-                    .then(|| antigravity_projects.get(&record.session_id).map(String::as_str))
+                    .then(|| {
+                        antigravity_projects
+                            .get(&record.session_id)
+                            .map(String::as_str)
+                    })
                     .flatten();
                     aggregator.add_with_project(record, project_override, rates);
                 }
@@ -2035,10 +2039,11 @@ mod tests {
         let user_line = r#"{"type":"USER_INPUT","step_index":0,"created_at":"2026-12-05T18:45:35Z","content":"hi"}"#;
         assert!(parse_antigravity_line(user_line, &mut state).is_none());
 
-        let planner_line = r#"{"type":"PLANNER_RESPONSE","step_index":4,"created_at":"2026-12-05T18:45:43Z",
+        let planner_line =
+            r#"{"type":"PLANNER_RESPONSE","step_index":4,"created_at":"2026-12-05T18:45:43Z",
             "model":"gemini-4-neon-high","input_tokens":2616,"output_tokens":114,
             "cache_read_tokens":13230,"source":"MODEL","status":"DONE"}"#
-            .replace('\n', " ");
+                .replace('\n', " ");
         let planner = parse_antigravity_line(&planner_line, &mut state)
             .expect("planner response carries token usage");
         assert_eq!(planner.provider, UsageProvider::Antigravity);
@@ -2052,10 +2057,11 @@ mod tests {
         assert_eq!(planner.totals.total(), 2616 + 13230 + 114);
 
         // CHECKPOINT compaction steps omit `model` and reuse the session's active model.
-        let checkpoint_line = r#"{"type":"CHECKPOINT","step_index":371,"created_at":"2026-12-05T19:00:00Z",
+        let checkpoint_line =
+            r#"{"type":"CHECKPOINT","step_index":371,"created_at":"2026-12-05T19:00:00Z",
             "input_tokens":4052,"output_tokens":4698,"cache_read_tokens":432936,
             "source":"SYSTEM","status":"DONE"}"#
-            .replace('\n', " ");
+                .replace('\n', " ");
         let checkpoint = parse_antigravity_line(&checkpoint_line, &mut state)
             .expect("checkpoint inherits last planner model");
         assert_eq!(checkpoint.model, "gemini-4-neon-high");
@@ -2085,10 +2091,8 @@ mod tests {
 
     #[test]
     fn antigravity_brain_listing_and_summary_db_resolve_projects() {
-        let root = std::env::temp_dir().join(format!(
-            "launcher-agy-usage-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("launcher-agy-usage-test-{}", uuid::Uuid::new_v4()));
         let log_dir = root
             .join("brain")
             .join("conv-abc")

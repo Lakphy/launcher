@@ -125,14 +125,17 @@ private final class Callbacks: @unchecked Sendable {
     let session: InMemoryTerminalSession
     let callbacks: Callbacks
     var ready = false
+    var visible = false
     private var pendingTitle: String?
+    private var surfaceScheduled = false
+    private var frameObserver: NSObjectProtocol?
 
-    init(_ parent: NSView, _ callbacks: Callbacks, dark: Bool, radius: CGFloat) {
+    // GPUI's `NativeView` parents, frames, shows, and focuses the view.
+    init(_ callbacks: Callbacks, dark: Bool, radius: CGFloat) {
         self.callbacks = callbacks
         // The resize delegate fires *after* the raw surface has been registered.
         // The earlier C backend resize callback can arrive during construction.
         session = InMemoryTerminalSession(write: { callbacks.send(.input, $0) }, resize: { _ in })
-        view.isHidden = true
         view.setSurfaceVisible(false)
         view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         view.delegate = self
@@ -179,10 +182,35 @@ private final class Callbacks: @unchecked Sendable {
         }
         view.controller = controller
         view.cornerRadius = radius
-        if let overlay = parent.subviews.first(where: { NSStringFromClass(type(of: $0)) == "GPUIOverlayView" }) {
-            parent.addSubview(view, positioned: .below, relativeTo: overlay)
-        } else {
-            parent.addSubview(view)
+        view.postsFrameChangedNotifications = true
+        frameObserver = NotificationCenter.default.addObserver(
+            forName: NSView.frameDidChangeNotification, object: view, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.prepareSurface() }
+        }
+    }
+
+    func detach() {
+        if let frameObserver { NotificationCenter.default.removeObserver(frameObserver) }
+        frameObserver = nil
+        show(false)
+        view.delegate = nil
+    }
+
+    // The first non-empty frame in a window creates the Metal surface. Let
+    // GPUI finish placing its native views before Ghostty allocates it.
+    private func prepareSurface() {
+        guard !ready, !surfaceScheduled, view.window != nil, !view.frame.isEmpty else { return }
+        surfaceScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.surfaceScheduled = false
+            guard !self.ready, self.view.window != nil, !self.view.frame.isEmpty else { return }
+            self.view.fitToSize()
+            if self.view.surface == nil {
+                let problem = self.view.controller?.lastConfigurationIssue ?? "Ghostty surface initialization failed"
+                self.callbacks.send(.error, Data(problem.utf8))
+            }
         }
     }
 
@@ -206,42 +234,18 @@ private final class Callbacks: @unchecked Sendable {
             self.callbacks.send(.title, Data(title.prefix(160).utf8))
         }
     }
-    func terminalDidChangeFocus(_ focused: Bool) { callbacks.send(.focus, Data(), focused ? 1 : 0) }
+    // GPUI's focus is authoritative for the native view.
+    func terminalDidChangeFocus(_: Bool) {}
     func terminalDidRequestOpenURL(_ url: String, kind: TerminalOpenURLKind) {
         callbacks.send(.openURL, Data(url.utf8))
     }
 
-    func resize(_ frame: NSRect) {
-        guard let parent = view.superview else { return }
-        var rect = frame
-        if !parent.isFlipped { rect.origin.y = parent.bounds.height - frame.maxY }
-        view.frame = rect
-        if !ready && view.window != nil && !rect.isEmpty {
-            view.fitToSize()
-            if view.surface == nil {
-                let problem = view.controller?.lastConfigurationIssue ?? "Ghostty surface initialization failed"
-                callbacks.send(.error, Data(problem.utf8))
-            }
-        }
-    }
-
-    func focus(_ enabled: Bool) {
-        // Changing first responder can synchronously re-enter GPUI. Apply
-        // the change after GPUI's frame/update and ignore detached views.
-        DispatchQueue.main.async { [weak view] in
-            guard let view, let window = view.window else { return }
-            if enabled && !view.isHidden {
-                window.makeFirstResponder(view)
-            } else if window.firstResponder === view {
-                window.makeFirstResponder(view.superview)
-            }
-        }
-    }
-
+    // Pauses Ghostty's renderer while GPUI keeps the view off screen.
     func show(_ visible: Bool) {
-        if !visible { focus(false) }
-        view.isHidden = !visible
+        guard self.visible != visible else { return }
+        self.visible = visible
         view.setSurfaceVisible(visible)
+        if visible { prepareSurface() }
     }
 }
 
@@ -251,12 +255,11 @@ private final class Callbacks: @unchecked Sendable {
 
 @_cdecl("launcher_ghostty_new")
 @MainActor public func makeHost(
-    _ rawParent: UnsafeMutableRawPointer, _ context: UnsafeRawPointer,
+    _ context: UnsafeRawPointer,
     _ event: @escaping LauncherEvent, _ release: @escaping LauncherRelease,
     _ dark: Bool, _ radius: Double
 ) -> UnsafeMutableRawPointer {
-    let parent = Unmanaged<NSView>.fromOpaque(rawParent).takeUnretainedValue()
-    let value = Host(parent, Callbacks(context, event, release), dark: dark, radius: radius)
+    let value = Host(Callbacks(context, event, release), dark: dark, radius: radius)
     return Unmanaged.passRetained(value).toOpaque()
 }
 
@@ -265,23 +268,11 @@ private final class Callbacks: @unchecked Sendable {
     Unmanaged.passUnretained(host(handle).view).toOpaque()
 }
 
-@_cdecl("launcher_ghostty_resize")
-@MainActor public func hostResize(_ handle: UnsafeMutableRawPointer, _ x: Double, _ y: Double, _ w: Double, _ h: Double) {
-    let value = host(handle)
-    let frame = NSRect(x: x, y: y, width: w, height: h)
-    if value.ready {
-        value.resize(frame)
-    } else {
-        // The first non-empty size creates a Metal surface. Let the canvas
-        // finish measuring and painting before Ghostty allocates it.
-        DispatchQueue.main.async { [weak value] in value?.resize(frame) }
-    }
-}
-
 @_cdecl("launcher_ghostty_edit")
 @MainActor public func hostEdit(_ handle: UnsafeMutableRawPointer, _ action: UInt8) {
-    let view = host(handle).view
-    guard !view.isHidden else { return }
+    let value = host(handle)
+    guard value.visible else { return }
+    let view = value.view
     switch action {
     case 0: view.copy(nil)
     case 1: view.paste(nil)
@@ -292,11 +283,6 @@ private final class Callbacks: @unchecked Sendable {
     case 6: _ = view.performBindingAction("reset_font_size")
     default: break
     }
-}
-
-@_cdecl("launcher_ghostty_focus")
-@MainActor public func hostFocus(_ handle: UnsafeMutableRawPointer, _ focus: Bool) {
-    host(handle).focus(focus)
 }
 
 @_cdecl("launcher_ghostty_visible")
@@ -322,9 +308,7 @@ private final class Callbacks: @unchecked Sendable {
 @_cdecl("launcher_ghostty_free")
 @MainActor public func dropHost(_ handle: UnsafeMutableRawPointer) {
     let value = Unmanaged<Host>.fromOpaque(handle).takeRetainedValue()
-    value.show(false)
-    value.view.delegate = nil
-    value.view.removeFromSuperview()
+    value.detach()
     // Clearing a session waits for in-flight C calls. A parser stalled on
     // a full mailbox needs the main actor to tick before it can finish.
     let session = value.session

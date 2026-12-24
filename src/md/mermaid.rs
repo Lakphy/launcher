@@ -272,18 +272,15 @@ pub(super) fn launcher_theme(is_dark: bool) -> MermaidTheme {
         theme.sequence_activation_border = "#71717A".to_owned();
         theme.text_color = "#E6E7EA".to_owned();
         theme.git_colors = [
-            "#8AB4F8", "#81C995", "#C58AF9", "#FDD663", "#F28B82", "#78D9EC", "#F6AEA9",
-            "#A8DAB5",
+            "#8AB4F8", "#81C995", "#C58AF9", "#FDD663", "#F28B82", "#78D9EC", "#F6AEA9", "#A8DAB5",
         ]
         .map(str::to_owned);
         theme.git_inv_colors = [
-            "#141416", "#141416", "#141416", "#141416", "#141416", "#141416", "#141416",
-            "#141416",
+            "#141416", "#141416", "#141416", "#141416", "#141416", "#141416", "#141416", "#141416",
         ]
         .map(str::to_owned);
         theme.git_branch_label_colors = [
-            "#141416", "#141416", "#141416", "#141416", "#141416", "#141416", "#141416",
-            "#141416",
+            "#141416", "#141416", "#141416", "#141416", "#141416", "#141416", "#141416", "#141416",
         ]
         .map(str::to_owned);
         theme.git_commit_label_color = "#E6E7EA".to_owned();
@@ -292,8 +289,8 @@ pub(super) fn launcher_theme(is_dark: bool) -> MermaidTheme {
         theme.git_tag_label_background = "#2A2A30".to_owned();
         theme.git_tag_label_border = "#52525B".to_owned();
         theme.pie_colors = [
-            "#8AB4F8", "#81C995", "#C58AF9", "#FDD663", "#F28B82", "#78D9EC", "#669DF6",
-            "#5BB974", "#AF5CF7", "#FCC934", "#EE675C", "#4ECDE6",
+            "#8AB4F8", "#81C995", "#C58AF9", "#FDD663", "#F28B82", "#78D9EC", "#669DF6", "#5BB974",
+            "#AF5CF7", "#FCC934", "#EE675C", "#4ECDE6",
         ]
         .map(str::to_owned);
         theme.pie_title_text_color = "#E6E7EA".to_owned();
@@ -326,8 +323,8 @@ pub(super) fn launcher_theme(is_dark: bool) -> MermaidTheme {
         theme.sequence_activation_border = "#A1A1AA".to_owned();
         theme.text_color = "#1F1F1F".to_owned();
         theme.pie_colors = [
-            "#1A73E8", "#1E8E3E", "#9334E6", "#F9AB00", "#D93025", "#12B5CB", "#4285F4",
-            "#34A853", "#A142F4", "#FBBC04", "#EA4335", "#24C1E0",
+            "#1A73E8", "#1E8E3E", "#9334E6", "#F9AB00", "#D93025", "#12B5CB", "#4285F4", "#34A853",
+            "#A142F4", "#FBBC04", "#EA4335", "#24C1E0",
         ]
         .map(str::to_owned);
         theme.pie_title_text_color = "#1F1F1F".to_owned();
@@ -355,10 +352,7 @@ pub(super) fn render_svg_source(source: &str, is_dark: bool) -> anyhow::Result<(
     let dims = measure_svg_dimensions(&layout, &options.layout, None);
     let svg = render_svg(&layout, &options.theme, &options.layout);
     anyhow::ensure!(
-        dims.width.is_finite()
-            && dims.height.is_finite()
-            && dims.width > 0.0
-            && dims.height > 0.0,
+        dims.width.is_finite() && dims.height.is_finite() && dims.width > 0.0 && dims.height > 0.0,
         "invalid mermaid dimensions"
     );
     Ok((svg, dims.width, dims.height))

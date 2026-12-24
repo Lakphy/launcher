@@ -746,9 +746,7 @@ fn fork_session_at_in(
     let cutoff = transcript
         .iter()
         .position(|entry| entry.get("uuid").and_then(Value::as_str) == Some(up_to_message_id))
-        .ok_or_else(|| {
-            anyhow!("Claude message {up_to_message_id} is missing from the session")
-        })?;
+        .ok_or_else(|| anyhow!("Claude message {up_to_message_id} is missing from the session"))?;
     transcript.truncate(cutoff + 1);
     if transcript.is_empty() {
         bail!("Claude session {session_id} has no messages to fork");

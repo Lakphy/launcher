@@ -16,15 +16,14 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use gpui::{
-    Anchor, App, Bounds, HighlightStyle, KeyBinding, Pixels, StyledText, anchored, deferred,
-};
+use gpui::{Anchor, App, Bounds, HighlightStyle, Pixels, StyledText, anchored, deferred};
 use nucleo_matcher::Matcher;
 
 use crate::composer_complete::{
     self, FILE_INDEX_CAP, FileEntry, Scored, SlashCommand, Trigger, TriggerKind,
     highlight_byte_ranges,
 };
+use crate::platform::key_binding;
 use crate::ui::menu::{ConfirmEntry, DismissMenu, SelectNextEntry, SelectPreviousEntry};
 
 use super::composer::{GitCommands, next_picker_highlight};
@@ -46,16 +45,26 @@ fn has_file_mention(text: &str) -> bool {
 /// and the tie goes to whichever was registered last.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("down", SelectNextEntry, Some(AUTOCOMPLETE_CONTEXT)),
-        KeyBinding::new("up", SelectPreviousEntry, Some(AUTOCOMPLETE_CONTEXT)),
+        key_binding("down", SelectNextEntry, Some(AUTOCOMPLETE_CONTEXT), cx),
+        key_binding("up", SelectPreviousEntry, Some(AUTOCOMPLETE_CONTEXT), cx),
         // The field binds the emacs spelling of the arrows too; while the
         // popup owns them they must move the highlight, not the caret.
-        KeyBinding::new("ctrl-n", SelectNextEntry, Some(AUTOCOMPLETE_CONTEXT)),
-        KeyBinding::new("ctrl-p", SelectPreviousEntry, Some(AUTOCOMPLETE_CONTEXT)),
-        KeyBinding::new("enter", ConfirmEntry, Some(AUTOCOMPLETE_CONTEXT)),
-        KeyBinding::new("tab", ConfirmEntry, Some(AUTOCOMPLETE_CONTEXT)),
-        KeyBinding::new("escape", DismissMenu, Some(AUTOCOMPLETE_CONTEXT)),
-        KeyBinding::new("escape", DismissMenu, Some(AUTOCOMPLETE_LOADING_CONTEXT)),
+        key_binding("ctrl-n", SelectNextEntry, Some(AUTOCOMPLETE_CONTEXT), cx),
+        key_binding(
+            "ctrl-p",
+            SelectPreviousEntry,
+            Some(AUTOCOMPLETE_CONTEXT),
+            cx,
+        ),
+        key_binding("enter", ConfirmEntry, Some(AUTOCOMPLETE_CONTEXT), cx),
+        key_binding("tab", ConfirmEntry, Some(AUTOCOMPLETE_CONTEXT), cx),
+        key_binding("escape", DismissMenu, Some(AUTOCOMPLETE_CONTEXT), cx),
+        key_binding(
+            "escape",
+            DismissMenu,
+            Some(AUTOCOMPLETE_LOADING_CONTEXT),
+            cx,
+        ),
     ]);
 }
 

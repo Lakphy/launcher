@@ -83,7 +83,10 @@ impl HtmlTag {
         if numeric.ends_with('%') {
             return None;
         }
-        numeric.parse::<f32>().ok().filter(|&v| v > 0.0 && v.is_finite())
+        numeric
+            .parse::<f32>()
+            .ok()
+            .filter(|&v| v > 0.0 && v.is_finite())
     }
 }
 
@@ -343,7 +346,10 @@ pub enum InlineHtmlAction {
     /// `<br>` hard line break.
     Break,
     /// Opening inline style tag.
-    StyleOpen { tag: String, style: InlineHtmlStyle },
+    StyleOpen {
+        tag: String,
+        style: InlineHtmlStyle,
+    },
     /// Closing inline style tag.
     StyleClose(String),
     /// Standalone `<img>` element.
@@ -466,9 +472,9 @@ pub fn classify_inline_html(raw: &str, current_link: Option<&str>) -> InlineHtml
     if tag.is_closing {
         return match tag.name.as_str() {
             "picture" => InlineHtmlAction::PictureClose,
-            "b" | "strong" | "i" | "em" | "cite" | "var" | "dfn" | "s" | "del" | "strike"
-            | "u" | "ins" | "code" | "tt" | "samp" | "kbd" | "mark" | "sup" | "sub" | "a"
-            | "span" | "small" | "abbr" | "q" | "bdi" | "bdo" | "ruby" | "rt" | "rp" => {
+            "b" | "strong" | "i" | "em" | "cite" | "var" | "dfn" | "s" | "del" | "strike" | "u"
+            | "ins" | "code" | "tt" | "samp" | "kbd" | "mark" | "sup" | "sub" | "a" | "span"
+            | "small" | "abbr" | "q" | "bdi" | "bdo" | "ruby" | "rt" | "rp" => {
                 InlineHtmlAction::StyleClose(tag.name)
             }
             "br" | "wbr" | "img" | "source" => InlineHtmlAction::Ignore,
@@ -782,7 +788,8 @@ impl<'a> HtmlBlockParser<'a> {
                         if let Some((inner_end, after_close)) =
                             self.find_balanced_close("summary", inner_start)
                         {
-                            let summary = parse_inline_html_runs(&self.input[inner_start..inner_end]);
+                            let summary =
+                                parse_inline_html_runs(&self.input[inner_start..inner_end]);
                             out.push(HtmlBlockToken::Summary(summary));
                             self.pos = after_close;
                         } else {
@@ -796,7 +803,8 @@ impl<'a> HtmlBlockParser<'a> {
                         if let Some((inner_end, after_close)) =
                             self.find_balanced_close("center", inner_start)
                         {
-                            let children = parse_html_fragment_blocks(&self.input[inner_start..inner_end]);
+                            let children =
+                                parse_html_fragment_blocks(&self.input[inner_start..inner_end]);
                             if !children.is_empty() {
                                 out.push(HtmlBlockToken::Block(Block::Aligned {
                                     align: BlockAlign::Center,
@@ -1437,12 +1445,16 @@ fn parse_inline_html_pieces(input: &str) -> Vec<InlinePiece> {
                     InlineHtmlAction::Image(item) => {
                         pieces.push(InlinePiece::Image(item));
                     }
-                    InlineHtmlAction::StyleOpen { tag: tag_name, style: delta } => {
+                    InlineHtmlAction::StyleOpen {
+                        tag: tag_name,
+                        style: delta,
+                    } => {
                         style_stack.push((tag_name, style.clone()));
                         delta.apply(&mut style);
                     }
                     InlineHtmlAction::StyleClose(tag_name) => {
-                        if let Some(idx) = style_stack.iter().rposition(|(name, _)| name == &tag_name)
+                        if let Some(idx) =
+                            style_stack.iter().rposition(|(name, _)| name == &tag_name)
                         {
                             style = style_stack[idx].1.clone();
                             style_stack.truncate(idx);
@@ -1532,7 +1544,10 @@ mod tests {
 
     #[test]
     fn decodes_named_and_numeric_entities() {
-        assert_eq!(decode_entities("a &amp; b &lt;c&gt; &quot;d&quot;"), "a & b <c> \"d\"");
+        assert_eq!(
+            decode_entities("a &amp; b &lt;c&gt; &quot;d&quot;"),
+            "a & b <c> \"d\""
+        );
         assert_eq!(decode_entities("&#65; &#x1F680; &mdash;"), "A 🚀 —");
         assert_eq!(decode_entities("plain text"), Cow::Borrowed("plain text"));
     }

@@ -149,7 +149,10 @@ pub(crate) fn yaml_scalar(value: &str) -> String {
         || clean.contains(": ")
         || clean.contains(" #")
         || clean.starts_with('#')
-        || clean.starts_with(['-', '?', ':', '[', ']', '{', '}', ',', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`', ' '])
+        || clean.starts_with([
+            '-', '?', ':', '[', ']', '{', '}', ',', '&', '*', '!', '|', '>', '\'', '"', '%', '@',
+            '`', ' ',
+        ])
         || clean.ends_with(' ')
         || clean.chars().any(|c| c.is_control());
     if !needs_quotes {
@@ -189,7 +192,8 @@ mod tests {
     #[test]
     fn upsert_preserves_unknown_frontmatter_and_quotes_trailing_colon() {
         let existing = "\u{feff}---\nname: old\ndescription: old desc\nallowed-tools: [Bash, Read]\nlicense: MIT\n---\n\nOld body\n";
-        let rendered = upsert_frontmatter_fields(Some(existing), "new-skill", "Deploy:", "New body");
+        let rendered =
+            upsert_frontmatter_fields(Some(existing), "new-skill", "Deploy:", "New body");
         assert!(rendered.contains("allowed-tools: [Bash, Read]"));
         assert!(rendered.contains("license: MIT"));
         assert!(rendered.contains("description: \"Deploy:\""));

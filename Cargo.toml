@@ -29,10 +29,10 @@ base64 = "0.22"
 chrono = "0.4"
 crossbeam-channel = "0.5"
 dirs = "6.0"
-# The waku-webview fork provides native surfaces and scene overlays so GPUI
-# can composite menus above WKWebView. Upstream PR #61945 closed unmerged.
-gpui = { git = "https://github.com/egoist/zed", branch = "waku-webview" }
-gpui_platform = { git = "https://github.com/egoist/zed", branch = "waku-webview", features = [
+# Official GPUI from zed-industries/gpui. `NativeView` composites the macOS
+# browser and terminal beneath GPUI content, so menus draw over them.
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = [
   "font-kit",
   "wayland",
   "x11",
@@ -71,9 +71,12 @@ nucleo-matcher = "0.3.1"
 # happens instead of coalescing into the display link's next one — a panel
 # resize drew once per mouse-move event rather than once per displayed frame.
 [dev-dependencies]
-gpui = { git = "https://github.com/egoist/zed", branch = "waku-webview", features = [
-  "test-support",
-] }
+gpui = { version = "0.3.0", features = ["test-support"] }
+
+# The CoreText text system on its own: font tests run off the main thread,
+# where GPUI refuses to create the full macOS platform.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui_platform_apple = { version = "0.3.0", features = ["font-kit"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -84,13 +87,11 @@ block2 = "0.6"
 # GPUI enables the image codecs we use. Keep parallel processing without
 # pulling in the AVIF encoder, which Launcher never invokes.
 image = { version = "0.25", default-features = false, features = ["rayon"] }
-objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGImage"] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
   "std",
   "block2",
   "objc2-app-kit",
   "WKWebView",
-  "WKSnapshotConfiguration",
 ] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
@@ -98,20 +99,11 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
   "NSAccessibility",
   "NSAppearance",
   "NSApplication",
-  "NSBitmapImageRep",
-  "NSCell",
   "NSColor",
-  "NSCursor",
-  "NSEvent",
-  "NSGraphics",
-  "NSGraphicsContext",
-  "NSImage",
-  "NSImageRep",
   "NSMenu",
   "NSMenuItem",
   "NSResponder",
   "NSRunningApplication",
-  "NSTrackingArea",
   "NSView",
   "NSVisualEffectView",
   "NSWindow",
@@ -124,12 +116,10 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
   "std",
   "NSArray",
   "NSBundle",
-  "NSData",
   "NSDictionary",
   "NSError",
   "NSFileManager",
   "NSGeometry",
-  "NSKeyValueObserving",
   "NSLocale",
   "NSProcessInfo",
   "NSString",
@@ -166,22 +156,22 @@ embed-resource = "3.0"
 [target.'cfg(target_os = "windows")'.dependencies]
 raw-window-handle = "0.6"
 # The browser surface. WebView2 is evergreen on Windows 10 and in-box on 11.
-# Launcher drives it through `webview2-com` rather than wry because it needs the
-# *composition* controller, which renders into a DirectComposition visual
-# instead of a child HWND — see `browser::host` for why, and note that only
-# the environment can create one, so it cannot be reached from wry's
-# `WebViewExtWindows` after the fact.
-webview2-com = "0.38"
-# Same version GPUI is built against, so the portal's `IDCompositionVisual`
-# hands straight to `SetRootVisualTarget` with no ABI bridging. `windows-sys`
-# stays for the plain Win32 calls that do not need COM.
-windows = { version = "0.61", features = [
+# Launcher drives a windowed controller through `webview2-com` directly; it
+# needs a narrow slice (bounds, visibility, focus, navigation, preview capture)
+# and none of wry's window-lifecycle machinery. See `browser::host`.
+webview2-com = "0.39"
+# Same version GPUI and webview2-com are built against. `windows-sys` stays for
+# the plain Win32 calls that do not need COM.
+windows = { version = "0.62", features = [
   "Win32_Foundation",
-  "Win32_Graphics_DirectComposition",
   "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Memory",
   "Win32_UI_WindowsAndMessaging",
 ] }
-windows-core = "0.61"
+windows-core = "0.62"
+# Decodes WebView2's PNG preview into the snapshot drawn under GPUI overlays.
+image = { version = "0.25", default-features = false, features = ["png"] }
 # GPUI does not read the Windows animation preference, so Launcher asks
 # `SystemParametersInfoW` itself. Same major version as the one already in the
 # graph through GPUI.
@@ -220,9 +210,6 @@ launcher-manager = { opt-level = 1 }
 launcher-protocol = { opt-level = 1 }
 launcher-transport = { opt-level = 1 }
 
-# `block` 0.1.6 declares an extern static with an uninhabited type. This fork
-# is the crates.io release plus the future-incompatibility fix only.
 [patch.crates-io]
 # usvg 0.46.0 with opt-in, cluster-preserving fallback for Mermaid labels.
 usvg = { path = "patches/usvg" }
-block = { git = "https://github.com/Dicklesworthstone/rust-block", rev = "b39ae859d1ee8e8cb5eef6a516471f1578d26b96" }

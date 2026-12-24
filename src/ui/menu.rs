@@ -70,32 +70,40 @@ const PANEL_FIELD_CONTEXT: &str = "LauncherMenu > TextInput";
 /// field's own bindings, and the tie goes to whichever was registered last.
 /// That is what lets `enter` here beat the field's submit.
 pub fn init(cx: &mut App) {
-    use gpui::KeyBinding;
     cx.bind_keys([
-        KeyBinding::new(
+        key_binding(
             "secondary-shift-u",
             UpdatePickerClient,
             Some("ProviderModelPicker"),
+            cx,
         ),
-        KeyBinding::new(
+        key_binding(
             "secondary-shift-r",
             RestartPickerProvider,
             Some("ProviderModelPicker"),
+            cx,
         ),
-        KeyBinding::new(
+        key_binding(
             "secondary-r",
             RefreshPickerModels,
             Some("ProviderModelPicker"),
+            cx,
         ),
-        KeyBinding::new("escape", DismissMenu, Some(MENU_CONTEXT)),
-        KeyBinding::new("down", SelectNextEntry, Some(PANEL_FIELD_CONTEXT)),
-        KeyBinding::new("up", SelectPreviousEntry, Some(PANEL_FIELD_CONTEXT)),
-        KeyBinding::new("tab", SelectNextTab, Some(PANEL_FIELD_CONTEXT)),
-        KeyBinding::new("shift-tab", SelectPreviousTab, Some(PANEL_FIELD_CONTEXT)),
-        KeyBinding::new("enter", ConfirmEntry, Some(PANEL_FIELD_CONTEXT)),
+        key_binding("escape", DismissMenu, Some(MENU_CONTEXT), cx),
+        key_binding("down", SelectNextEntry, Some(PANEL_FIELD_CONTEXT), cx),
+        key_binding("up", SelectPreviousEntry, Some(PANEL_FIELD_CONTEXT), cx),
+        key_binding("tab", SelectNextTab, Some(PANEL_FIELD_CONTEXT), cx),
+        key_binding(
+            "shift-tab",
+            SelectPreviousTab,
+            Some(PANEL_FIELD_CONTEXT),
+            cx,
+        ),
+        key_binding("enter", ConfirmEntry, Some(PANEL_FIELD_CONTEXT), cx),
     ]);
 }
 
+use crate::platform::key_binding;
 use crate::theme::Theme;
 use crate::ui::{icon, tokens};
 
@@ -726,14 +734,6 @@ impl Element for FloatingSurface {
         cx: &mut App,
     ) {
         self.child.paint(window, cx);
-    }
-}
-
-impl IntoElement for FloatingSurface {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

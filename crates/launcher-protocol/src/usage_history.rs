@@ -121,7 +121,10 @@ impl UsageProvider {
 }
 
 pub fn provider_day(by_provider: &[ProviderDay], provider: UsageProvider) -> ProviderDay {
-    by_provider.get(provider.index()).copied().unwrap_or_default()
+    by_provider
+        .get(provider.index())
+        .copied()
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]

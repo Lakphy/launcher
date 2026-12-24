@@ -50,7 +50,10 @@ pub(crate) fn run(cwd: &Path, args: &[&str]) -> String {
         cwd.display(),
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim_end()
+        .to_owned()
 }
 
 /// Writes deterministic local config into a test repository so production Git

@@ -1101,6 +1101,7 @@ impl Launcher {
             && self.host_images.reconnect(client, cx)
         {
             self.reconnect_editor_drafts(client, cx);
+            self.terminal_page.clear_directory_terminals();
             self.command_palette_host_changed(cx);
             self.provider_versions.clear();
             self.refresh_provider_detection(None);

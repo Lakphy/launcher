@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::model::ProviderKind;
 pub use launcher_protocol::composer::{
-    CommandScope, FILTER_CAP, FILE_INDEX_CAP, FileEntry, SlashCommand, Trigger, TriggerKind,
+    CommandScope, FILE_INDEX_CAP, FILTER_CAP, FileEntry, SlashCommand, Trigger, TriggerKind,
     dedup_commands_by_precedence, detect_trigger, expand_command_template,
     is_reserved_launcher_command, merge_reported_commands, resolved_skill_submission,
     resolved_submission, sort_commands_for_display,
@@ -138,7 +138,11 @@ fn assemble_slash_commands_with_options(
                     false,
                     &mut commands,
                 );
-                scan_skills(&project_root.join(".claude/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(
+                    &project_root.join(".claude/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
             }
             if let Some(config_dir) = claude_config_dir.as_deref() {
                 scan_command_files(
@@ -152,7 +156,11 @@ fn assemble_slash_commands_with_options(
         }
         ProviderKind::Codex => {
             if let Some(project_root) = project_root {
-                scan_skills(&project_root.join(".codex/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(
+                    &project_root.join(".codex/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
             }
             if let Some(codex_home) = codex_home.as_deref() {
                 scan_command_files(
@@ -175,9 +183,17 @@ fn assemble_slash_commands_with_options(
                         &mut commands,
                     );
                 }
-                scan_skills(&project_root.join(".opencode/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(
+                    &project_root.join(".opencode/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
                 // OpenCode also loads Claude-compatible skill trees.
-                scan_skills(&project_root.join(".claude/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(
+                    &project_root.join(".claude/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
             }
             if let Some(home) = home.as_deref() {
                 for directory in [".config/opencode/command", ".config/opencode/commands"] {
@@ -188,8 +204,16 @@ fn assemble_slash_commands_with_options(
                         &mut commands,
                     );
                 }
-                scan_skills(&home.join(".config/opencode/skills"), &mut commands, &mut plugin_cache);
-                scan_skills(&home.join(".claude/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(
+                    &home.join(".config/opencode/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
+                scan_skills(
+                    &home.join(".claude/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
             }
         }
         ProviderKind::Cursor => {
@@ -200,7 +224,11 @@ fn assemble_slash_commands_with_options(
                     true,
                     &mut commands,
                 );
-                scan_skills(&project_root.join(".cursor/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(
+                    &project_root.join(".cursor/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
             }
             if let Some(home) = home.as_deref() {
                 scan_command_files(
@@ -209,8 +237,16 @@ fn assemble_slash_commands_with_options(
                     true,
                     &mut commands,
                 );
-                scan_skills(&home.join(".cursor/skills"), &mut commands, &mut plugin_cache);
-                scan_skills(&home.join(".cursor/skills-cursor"), &mut commands, &mut plugin_cache);
+                scan_skills(
+                    &home.join(".cursor/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
+                scan_skills(
+                    &home.join(".cursor/skills-cursor"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
             }
         }
         ProviderKind::Fx => {
@@ -231,9 +267,21 @@ fn assemble_slash_commands_with_options(
                 scan_skills(&fx_home.join("skills"), &mut commands, &mut plugin_cache);
             }
             if let Some(home) = home.as_deref() {
-                scan_skills(&home.join(".config/opencode/skills"), &mut commands, &mut plugin_cache);
-                scan_skills(&home.join(".codex/skills"), &mut commands, &mut plugin_cache);
-                scan_skills(&home.join(".claude/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(
+                    &home.join(".config/opencode/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
+                scan_skills(
+                    &home.join(".codex/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
+                scan_skills(
+                    &home.join(".claude/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
                 scan_skills(&home.join(".claw/skills"), &mut commands, &mut plugin_cache);
             }
         }
@@ -245,7 +293,11 @@ fn assemble_slash_commands_with_options(
                     true,
                     &mut commands,
                 );
-                scan_skills(&project_root.join(".pi/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(
+                    &project_root.join(".pi/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
             }
             if let Some(pi_dir) = pi_agent_dir.as_deref() {
                 scan_command_files(
@@ -265,7 +317,11 @@ fn assemble_slash_commands_with_options(
                     true,
                     &mut commands,
                 );
-                scan_skills(&project_root.join(".omp/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(
+                    &project_root.join(".omp/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
             }
             if let Some(home) = home.as_deref() {
                 scan_command_files(
@@ -274,20 +330,36 @@ fn assemble_slash_commands_with_options(
                     true,
                     &mut commands,
                 );
-                scan_skills(&home.join(".omp/agent/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(
+                    &home.join(".omp/agent/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
             }
         }
         ProviderKind::Amp => {
             if let Some(home) = home.as_deref() {
-                scan_skills(&home.join(".config/agents/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(
+                    &home.join(".config/agents/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
             }
         }
         ProviderKind::Antigravity => {
             if let Some(project_root) = project_root {
-                scan_skills(&project_root.join(".agent/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(
+                    &project_root.join(".agent/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
             }
             if let Some(home) = home.as_deref() {
-                scan_skills(&home.join(".gemini/config/skills"), &mut commands, &mut plugin_cache);
+                scan_skills(
+                    &home.join(".gemini/config/skills"),
+                    &mut commands,
+                    &mut plugin_cache,
+                );
                 scan_skills(
                     &home.join(".gemini/antigravity/builtin/skills"),
                     &mut commands,
@@ -311,7 +383,11 @@ fn assemble_slash_commands_with_options(
     // The cross-tool skill standard, read by Amp and OpenCode among others;
     // Launcher lists it for every provider.
     if let Some(project_root) = project_root {
-        scan_skills(&project_root.join(".agents/skills"), &mut commands, &mut plugin_cache);
+        scan_skills(
+            &project_root.join(".agents/skills"),
+            &mut commands,
+            &mut plugin_cache,
+        );
         scan_command_files(
             &project_root.join(".launcher/commands"),
             CommandScope::Project,
@@ -320,7 +396,11 @@ fn assemble_slash_commands_with_options(
         );
     }
     if let Some(home) = home.as_deref() {
-        scan_skills(&home.join(".agents/skills"), &mut commands, &mut plugin_cache);
+        scan_skills(
+            &home.join(".agents/skills"),
+            &mut commands,
+            &mut plugin_cache,
+        );
         scan_command_files(
             &home.join(".config/launcher/commands"),
             CommandScope::User,
@@ -382,10 +462,18 @@ fn provider_bridged_builtin_commands(provider: ProviderKind) -> Vec<SlashCommand
         ));
     }
     if matches!(provider, ProviderKind::Amp | ProviderKind::Cursor) {
-        list.push(bridged_builtin_cmd("fast", "commands.fast_description", None));
+        list.push(bridged_builtin_cmd(
+            "fast",
+            "commands.fast_description",
+            None,
+        ));
     }
     if provider.supports_conversation_fork() {
-        list.push(bridged_builtin_cmd("fork", "commands.fork_description", None));
+        list.push(bridged_builtin_cmd(
+            "fork",
+            "commands.fork_description",
+            None,
+        ));
     }
     if provider.supports_mcp() {
         list.push(bridged_builtin_cmd("mcp", "commands.mcp_description", None));
@@ -1413,9 +1501,15 @@ mod tests {
         assert_eq!(find("resume").scope, CommandScope::Launcher);
         assert_eq!(find("model").scope, CommandScope::Launcher);
         // Agent-native bridged capabilities show as Builtin (`bridged: true`).
-        for name in ["new", "mode", "effort", "rename", "diff", "usage", "quota", "skills", "mcp", "fork"] {
+        for name in [
+            "new", "mode", "effort", "rename", "diff", "usage", "quota", "skills", "mcp", "fork",
+        ] {
             let cmd = find(name);
-            assert_eq!(cmd.scope, CommandScope::Builtin, "/{name} should be Builtin");
+            assert_eq!(
+                cmd.scope,
+                CommandScope::Builtin,
+                "/{name} should be Builtin"
+            );
             assert!(cmd.bridged, "/{name} should be marked bridged");
         }
         // Only desktop workspace tools remain in CommandScope::Launcher.
@@ -1425,13 +1519,20 @@ mod tests {
         // Amp and Cursor advertise bridged /fast.
         for provider in [ProviderKind::Amp, ProviderKind::Cursor] {
             let list = assemble_slash_commands(provider, &root, Vec::new());
-            let fast = list.iter().find(|cmd| cmd.name == "fast").expect("missing /fast");
+            let fast = list
+                .iter()
+                .find(|cmd| cmd.name == "fast")
+                .expect("missing /fast");
             assert_eq!(fast.scope, CommandScope::Builtin);
             assert!(fast.bridged);
         }
         // Pi advertises native /name alias, and DeepSeek omits /mcp and /usage.
         let pi_list = assemble_slash_commands(ProviderKind::Pi, &root, Vec::new());
-        assert!(pi_list.iter().any(|cmd| cmd.name == "name" && cmd.scope == CommandScope::Builtin));
+        assert!(
+            pi_list
+                .iter()
+                .any(|cmd| cmd.name == "name" && cmd.scope == CommandScope::Builtin)
+        );
         let ds_list = assemble_slash_commands(ProviderKind::DeepSeek, &root, Vec::new());
         assert!(!ds_list.iter().any(|cmd| cmd.name == "mcp"));
         assert!(!ds_list.iter().any(|cmd| cmd.name == "usage"));

@@ -6,8 +6,8 @@
 
 use gpui::{
     AnyElement, App, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
-    px,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 
 use crate::theme::Theme;

@@ -2,8 +2,9 @@
 
 Launcher is Lakphy's modified version of [Waku](https://github.com/egoist/waku),
 licensed under GPL-3.0-only. Keep the product name, bundle id `dev.lakphy.launcher`,
-and data directories on Launcher. The GPUI git branch `waku-webview` is an
-upstream branch name and stays as written.
+and data directories on Launcher. GPUI comes from the official
+[zed-industries/gpui](https://github.com/zed-industries/gpui) crates.io
+releases; never depend on a GPUI fork or on the `zed-industries/zed` monorepo.
 
 ## Development runtime
 
@@ -52,10 +53,10 @@ upstream branch name and stays as written.
 
 ## Accessibility
 
-- Treat accessibility as a product requirement too. GPUI does not yet expose a
-  screen-reader tree, so here it means keyboard operability, honored system
-  settings, and legibility — none of which depend on that missing API, and all
-  of which regress silently if left unchecked.
+- Treat accessibility as a product requirement too: keyboard operability,
+  honored system settings, and legibility, all of which regress silently if
+  left unchecked. GPUI also exposes an AccessKit screen-reader tree; give new
+  interactive elements a `role` and an `aria_label`.
 - Every control reachable by mouse must be reachable and operable by keyboard.
   Use `track_focus` with `tab_index`, `tab_group`, and `tab_stop`, give focus a
   visible treatment via `focus_visible`, and support the conventional keys for
@@ -81,15 +82,15 @@ upstream branch name and stays as written.
   corrections, native platform behavior, or changes already specified clearly
   by the user. When T3 Code is relevant, inspect its current app or source
   rather than relying on an older screenshot or memory.
-- Use [Zed](https://github.com/zed-industries/zed) source code as a reference
-  when a task concerns GPUI implementation — layout and styling idioms, focus
-  and key dispatch, virtualized lists, menus and popovers, window and platform
-  behavior — or when an in-house `src/ui` primitive needs a proven native
-  precedent. Zed is the canonical GPUI codebase; read its crates rather than
-  `gpui-component`, and read the gpui revision pinned in `Cargo.toml` so the
-  APIs match what Launcher builds against.
+- Use [GPUI](https://github.com/zed-industries/gpui) source code as a
+  reference when a task concerns GPUI implementation — layout and styling
+  idioms, focus and key dispatch, virtualized lists, menus and popovers,
+  native views, window and platform behavior — or when an in-house `src/ui`
+  primitive needs a proven native precedent. Read its crates and examples
+  rather than `gpui-component`, at the release tag matching the `gpui`
+  version in `Cargo.toml`, so the APIs match what Launcher builds against.
 - Split the two references by concern: T3 Code answers what a coding-agent
-  client should do, Zed answers how a polished GPUI app implements it. The
+  client should do, GPUI answers how a polished GPUI app implements it. The
   same restraint applies to both — no reference spelunking for localized
   fixes or changes the user has already specified.
 - Use the reference as behavioral and design evidence, not as an instruction to

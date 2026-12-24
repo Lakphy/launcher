@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use gpui::{AnyElement, Div, IntoElement, ParentElement, Pixels, Styled, div, pulsating_between, px};
+use gpui::{
+    AnyElement, Div, IntoElement, ParentElement, Pixels, Styled, div, pulsating_between, px,
+};
 
 use crate::theme::Theme;
 
@@ -72,7 +74,10 @@ pub fn pulse(body: impl IntoElement + 'static) -> AnyElement {
     motion::pulse(Duration::from_millis(SKELETON_PULSE_MS), move |phase| {
         div()
             .child(body)
-            .opacity(pulsating_between(SKELETON_MIN_OPACITY, SKELETON_MAX_OPACITY)(phase))
+            .opacity(pulsating_between(
+                SKELETON_MIN_OPACITY,
+                SKELETON_MAX_OPACITY,
+            )(phase))
             .into_any_element()
     })
     .every(2)

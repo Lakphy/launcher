@@ -2087,7 +2087,7 @@ impl Launcher {
         if let Some(state) = state {
             for surface in &state.surfaces {
                 if let Some(terminal_id) = surface.terminal_id() {
-                    self.terminal_page.directory_terminals.clear();
+                    self.terminal_page.clear_directory_terminals();
                     self.right_panel_terminals.remove(&terminal_id);
                 }
                 if let Some(browser_id) = surface.browser_id() {
@@ -2506,6 +2506,7 @@ impl Launcher {
         } else {
             self.right_panel_pending_tab_reveal = None;
             self.refresh_revealed_repositories();
+            self.invalidate_revealed_workspace_terminals();
         }
         self.request_active_terminal_focus();
         self.request_active_browser_focus();
@@ -2594,6 +2595,12 @@ impl Launcher {
                 .is_none_or(|session| session.detail_loaded)
         {
             self.request_workspace_repositories(cx);
+        }
+        if self.right_panel_visible
+            && active.is_none()
+            && let Some(root) = self.selected_workspace_path().map(Path::to_owned)
+        {
+            self.request_directory_terminals(root, cx);
         }
         let repositories = repository_card::CardSite::right_panel(
             self.selected_session(),
@@ -2769,8 +2776,8 @@ impl Launcher {
     }
 
     /// Whether any GPUI overlay that could float above the right panel is
-    /// open. The native webview always draws over GPUI, so while this holds
-    /// the live page swaps for a frozen snapshot.
+    /// open. On Windows the native webview draws over GPUI, so while this
+    /// holds the live page swaps for a frozen snapshot.
     fn any_overlay_open(&self, cx: &App) -> bool {
         self.menus.borrow().values().any(ContextMenuHandle::is_open)
             || self.selected_runtime().is_some_and(|runtime| {
@@ -2794,9 +2801,8 @@ impl Launcher {
     }
 
     /// Once per frame, from the very top of the app's render: push down to
-    /// every browser whether its native view belongs on screen, lazily enable
-    /// GPUI's overlay plane on the first live webview, resume a suspended
-    /// active tab, and evict excess background webviews by LRU. This is the
+    /// every browser whether its native view belongs on screen, resume a
+    /// suspended active tab, and evict excess background webviews by LRU. This is the
     /// single authority — tab switches, panel toggles, session switches, the
     /// settings page and overlay menus all funnel through here, so a webview
     /// can never linger over unrelated UI.
@@ -2807,9 +2813,10 @@ impl Launcher {
         {
             return;
         }
-        // A webview composites above the GPUI scene, so the panel's clip does
-        // not apply to it: shown mid-slide it would hang over the transcript
-        // at full width. Keep it down until the panel has finished moving.
+        // A Windows webview composites above the GPUI scene, so the panel's
+        // clip does not apply to it: shown mid-slide it would hang over the
+        // transcript at full width. Keep it down until the panel has finished
+        // moving, which also spares a native frame update per slide frame.
         let active_browser = if self.active_page.is_none()
             && self.right_panel_visible
             && self.right_panel_slide.is_none()
@@ -2853,28 +2860,6 @@ impl Launcher {
             .values()
             .filter(|browser| browser.read(cx).has_live_webview())
             .count();
-        #[cfg(launcher_ghostty)]
-        let has_terminal =
-            !self.right_panel_terminals.is_empty() || !self.terminal_page.tabs.is_empty();
-        #[cfg(not(launcher_ghostty))]
-        let has_terminal = false;
-        if !self.scene_overlay_attempted && (live_count > 0 || has_terminal) {
-            crate::platform::install_scene_overlay_cursor_fix();
-            match window.enable_scene_overlay() {
-                Ok(()) => {
-                    self.scene_overlay_enabled = true;
-                    crate::platform::sync_scene_overlay_cursor_rects(window);
-                }
-                Err(error) => {
-                    self.scene_overlay_enabled = false;
-                    let mut event =
-                        launcher_diagnostics::Event::new("browser.scene_overlay_failed");
-                    event.describe(&error.to_string());
-                    event.warn();
-                }
-            }
-            self.scene_overlay_attempted = true;
-        }
         if live_count > MAX_LIVE_BROWSER_HOSTS {
             let live_browsers = self
                 .right_panel_browsers
@@ -2900,10 +2885,10 @@ impl Launcher {
                 }
             }
         }
-        // With the scene overlay compositing GPUI's deferred draws above
-        // native views, open menus never occlude the webview — the snapshot
-        // swap is purely the fallback for a window where enabling it failed.
-        let overlay_open = !self.scene_overlay_enabled && self.any_overlay_open(cx);
+        // macOS composites native views beneath GPUI's content, so open menus
+        // draw over them. Windows child windows draw above GPUI, so there the
+        // page swaps for a snapshot while an overlay is open.
+        let overlay_open = !cfg!(target_os = "macos") && self.any_overlay_open(cx);
         #[cfg(launcher_ghostty)]
         self.sync_terminal_visibility(window, overlay_open, cx);
         for (browser_id, browser) in &self.right_panel_browsers {
@@ -3366,6 +3351,27 @@ impl Launcher {
                 PanelTool::available(self.can_review_workspace())
                     .map(|(index, tool)| self.render_right_panel_tool(tool, index, cx)),
             );
+        let background_overview = self.render_background_overview(cx);
+        let workspace_terminals =
+            self.selected_workspace_path()
+                .map(Path::to_owned)
+                .and_then(|root| {
+                    self.render_workspace_terminals_overview(
+                        &root,
+                        background_overview.is_some(),
+                        cx,
+                    )
+                });
+        let overview_groups = (background_overview.is_some() || workspace_terminals.is_some())
+            .then(|| {
+                div()
+                    .w_full()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .children(background_overview)
+                    .children(workspace_terminals)
+            });
         let content = div()
             .w_full()
             .max_w(sp(560.0))
@@ -3391,11 +3397,8 @@ impl Launcher {
                     )
                     .child(tools),
             )
-            .when_some(self.selected_workspace_path(), |panel, root| {
-                panel.child(self.render_daemon_terminals(root.to_owned(), true, cx))
-            })
             .children(repositories)
-            .children(self.render_background_overview(cx));
+            .children(overview_groups);
 
         div()
             .flex_1()
@@ -3673,6 +3676,10 @@ impl Launcher {
                         cx.stop_propagation();
                     }))
                     .child(rows.size_full().py(px(5.0)))
+                    .child(crate::ui::list_hints::keep_item_height_hints(
+                        &self.right_panel_files_list,
+                        px(30.0),
+                    ))
                     .child(scrollbar::vertical(
                         &self.right_panel_files_list,
                         &self.right_panel_files_scrollbar,
@@ -4819,6 +4826,10 @@ impl Launcher {
                 )
                 .size_full(),
             )
+            .child(crate::ui::list_hints::keep_item_height_hints(
+                &self.right_panel_diff_list_state,
+                px(DiffRowStyle::review(self.state.code_font_size).row_height),
+            ))
             .when_some(sticky_header, |container, header| container.child(header))
             .child(scrollbar::vertical(
                 &self.right_panel_diff_list_state,
@@ -5311,6 +5322,10 @@ impl Launcher {
                         .size_full()
                         .py(px(4.0)),
                     )
+                    .child(crate::ui::list_hints::keep_item_height_hints(
+                        &self.right_panel_diff_tree_list_state,
+                        px(30.0),
+                    ))
                     .child(scrollbar::vertical(
                         &self.right_panel_diff_tree_list_state,
                         &self.right_panel_diff_tree_scrollbar,

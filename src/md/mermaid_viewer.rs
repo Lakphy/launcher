@@ -24,11 +24,15 @@ pub(super) fn open(diagram: Arc<Rendered>, parent: &mut Window, cx: &mut App) {
         }),
         ..Default::default()
     };
-    if let Err(error) = cx.open_window(options, move |window, cx| {
+    let opened = cx.open_window(options, move |window, cx| {
         cx.new(|cx| DiagramViewer::new(diagram, window, cx))
-    }) {
-        launcher_diagnostics::failed("mermaid.open_window_failed", error.root_cause());
-    }
+    });
+    cx.spawn(async move |_| {
+        if let Err(error) = opened.await {
+            launcher_diagnostics::failed("mermaid.open_window_failed", error.root_cause());
+        }
+    })
+    .detach();
 }
 
 struct DiagramViewer {
@@ -155,8 +159,8 @@ impl Render for DiagramViewer {
                 viewer.zoom_at_pointer(1.0 + event.delta, event.position, window);
                 cx.notify();
             }))
-            .on_scroll_wheel(
-                cx.listener(|viewer, event: &gpui::ScrollWheelEvent, window, cx| {
+            .on_scroll(
+                cx.listener(|viewer, event: &gpui::ScrollEvent, window, cx| {
                     let delta = event.delta.pixel_delta(px(16.0));
                     if !event.delta.precise() || event.modifiers.platform || event.modifiers.control
                     {
@@ -290,8 +294,7 @@ mod tests {
     use super::*;
     use crate::md::render::{Ctx, MarkdownView, Metrics, Palette, TranscriptSelection, markdown};
     use gpui::{
-        Modifiers, PinchEvent, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
-        point,
+        Modifiers, PinchEvent, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point,
     };
 
     #[gpui::test]
@@ -345,7 +348,7 @@ mod tests {
             assert_eq!(viewer.transform.zoom, 1.5);
             assert_eq!(viewer.transform.offset, point(px(-15.0), px(-5.0)));
         });
-        preview.simulate_event(ScrollWheelEvent {
+        preview.simulate_event(ScrollEvent {
             position: center,
             delta: ScrollDelta::Pixels(point(px(25.0), px(-40.0))),
             ..Default::default()
@@ -362,7 +365,7 @@ mod tests {
             assert_eq!(viewer.transform.offset, point(px(20.0), px(-30.0)));
             assert!(viewer.drag.is_none());
         });
-        preview.simulate_event(ScrollWheelEvent {
+        preview.simulate_event(ScrollEvent {
             position: center,
             delta: ScrollDelta::Lines(point(0.0, -1.0)),
             ..Default::default()

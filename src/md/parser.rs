@@ -478,10 +478,7 @@ pub fn parse_with_soft_break_folding(source: &str, fold_soft_breaks: bool) -> Bl
         while i < ref_order.len() {
             let label = ref_order[i].clone();
             let number = i + 1;
-            let mut def_blocks = cursor
-                .footnote_defs
-                .remove(&label)
-                .unwrap_or_default();
+            let mut def_blocks = cursor.footnote_defs.remove(&label).unwrap_or_default();
             for block in &mut def_blocks {
                 resolve_footnote_refs_in_block(
                     block,
@@ -1145,7 +1142,11 @@ fn parse_block_sequence(cursor: &mut Cursor) -> Vec<Block> {
         }
     }
     flush(&mut assembler, &mut inline, &mut inline_state);
-    assembler.finish().into_iter().map(|top| top.block).collect()
+    assembler
+        .finish()
+        .into_iter()
+        .map(|top| top.block)
+        .collect()
 }
 
 fn parse_table(cursor: &mut Cursor, align: Vec<TableAlign>) -> Block {
@@ -1481,7 +1482,12 @@ fn parse_inline_event(
                     cursor.bump();
                     break;
                 }
-                parse_inline_event(cursor, &mut alt_pieces, &InlineStyle::default(), &mut alt_html);
+                parse_inline_event(
+                    cursor,
+                    &mut alt_pieces,
+                    &InlineStyle::default(),
+                    &mut alt_html,
+                );
             }
             let alt = pieces_into_runs(alt_pieces)
                 .into_iter()
@@ -1784,7 +1790,10 @@ fn push_linkified_run(run: InlineRun, pieces: &mut Vec<InlinePiece>) {
             }
             matched.to_owned()
         } else if lower.starts_with("www.") {
-            let domain = matched.split(['/', '?', '#', ':']).next().unwrap_or_default();
+            let domain = matched
+                .split(['/', '?', '#', ':'])
+                .next()
+                .unwrap_or_default();
             if !is_valid_gfm_domain(domain) {
                 continue;
             }
@@ -2510,7 +2519,8 @@ mod tests {
 
     #[test]
     fn parses_yaml_frontmatter_and_emoji_shortcodes() {
-        let src = "---\ntitle: Launcher\nlicense: GPL-3.0\n---\n\nShip :rocket: now `code :rocket:`";
+        let src =
+            "---\ntitle: Launcher\nlicense: GPL-3.0\n---\n\nShip :rocket: now `code :rocket:`";
         let tree = parse(src);
         assert_eq!(tree.len(), 2);
         let Block::Frontmatter { entries } = &tree.blocks[0].block else {

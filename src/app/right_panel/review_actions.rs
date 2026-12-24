@@ -264,7 +264,11 @@ impl Launcher {
                     tr!("diff.discard_file", path = &file.path, repo = label)
                 }
                 launcher_client::DiscardScope::Unstaged => {
-                    tr!("diff.discard_unstaged_file", path = &file.path, repo = label)
+                    tr!(
+                        "diff.discard_unstaged_file",
+                        path = &file.path,
+                        repo = label
+                    )
                 }
             };
             let discard = button(

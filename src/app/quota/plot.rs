@@ -173,13 +173,12 @@ fn is_series_visible(visible_mask: u64, index: usize) -> bool {
     }
 }
 
-fn stroke_builder(width: f32, tolerance: f32) -> PathBuilder {
-    PathBuilder::default().with_style(PathStyle::Stroke(
-        StrokeOptions::default()
-            .with_line_width(width)
-            .with_miter_limit(1.5)
-            .with_tolerance(tolerance),
-    ))
+fn stroke_builder(width: f32) -> PathBuilder {
+    PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: width,
+        miter_limit: 1.5,
+        ..StrokeOptions::default()
+    }))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -491,11 +490,18 @@ impl RenderOnce for QuotaPlot {
                     .find(|&(idx, _)| idx == focus_idx)
                     .or_else(|| visible.first().copied())
             } else if let Some(py) = pointer_y {
-                visible.iter().copied().min_by(|&(idx_a, val_a), &(idx_b, val_b)| {
-                    let ya = 1.0 - history.axes[history.series[idx_a].axis].height_fraction(val_a) as f32;
-                    let yb = 1.0 - history.axes[history.series[idx_b].axis].height_fraction(val_b) as f32;
-                    (ya - py).abs().total_cmp(&(yb - py).abs())
-                })
+                visible
+                    .iter()
+                    .copied()
+                    .min_by(|&(idx_a, val_a), &(idx_b, val_b)| {
+                        let ya = 1.0
+                            - history.axes[history.series[idx_a].axis].height_fraction(val_a)
+                                as f32;
+                        let yb = 1.0
+                            - history.axes[history.series[idx_b].axis].height_fraction(val_b)
+                                as f32;
+                        (ya - py).abs().total_cmp(&(yb - py).abs())
+                    })
             } else {
                 visible.first().copied()
             };
@@ -689,7 +695,10 @@ fn time_ruler(
 
                 // Crisp 4px downward axis tick aligned to the exact timestamp.
                 win.paint_quad(fill(
-                    Bounds::new(point(left + tick_x, bounds.top()), gpui::size(px(1.), px(4.))),
+                    Bounds::new(
+                        point(left + tick_x, bounds.top()),
+                        gpui::size(px(1.), px(4.)),
+                    ),
                     theme.border_strong,
                 ));
                 let _ = line.paint(
@@ -713,9 +722,9 @@ fn time_ruler(
                         color: theme.on_inverse,
                         ..Default::default()
                     };
-                    let badge_line =
-                        win.text_system()
-                            .shape_line(label, badge_size, &[run], None);
+                    let badge_line = win
+                        .text_system()
+                        .shape_line(label, badge_size, &[run], None);
                     let pad_x = px(6.);
                     let pill_w = badge_line.width + pad_x * 2.;
                     let pill_h = sp(16.).to_pixels(win.rem_size());
@@ -751,19 +760,22 @@ struct SeriesPaths {
     series_index: usize,
     style: usize,
     is_flat_ceiling: bool,
-    wash: Option<gpui::Path<Pixels>>,
-    glow: Option<gpui::Path<Pixels>>,
-    line: Option<gpui::Path<Pixels>>,
-    gaps: Option<gpui::Path<Pixels>>,
+    wash: Option<gpui::Path>,
+    glow: Option<gpui::Path>,
+    line: Option<gpui::Path>,
+    gaps: Option<gpui::Path>,
     sparse_dots: Vec<gpui::Point<Pixels>>,
     terminal_dot: Option<gpui::Point<Pixels>>,
+    /// Horizontal extent of each solid run the line and wash cover.
+    #[cfg(test)]
+    run_spans: Vec<(Pixels, Pixels)>,
 }
 
 struct PlotPaths {
     scale: PlotScale,
     visible_mask: u64,
     history: std::sync::Weak<QuotaHistory>,
-    grid_dashes: Option<gpui::Path<Pixels>>,
+    grid_dashes: Option<gpui::Path>,
     series: Vec<SeriesPaths>,
 }
 
@@ -969,8 +981,10 @@ impl PlotPaths {
         }
 
         // Batch all interior horizontal dashed gridlines into one cached path.
-        if let Some(primary_axis) = data.axes.first() {
-            let mut grid = stroke_builder(1.0, 0.2).dash_array(&[px(4.), px(4.)]);
+        if let Some(primary_axis) = data.axes.first()
+            && primary_axis.ticks.len() > 1
+        {
+            let mut grid = stroke_builder(1.0).dash_array(&[px(4.), px(4.)]);
             let right = scale.left + px(scale.width);
             for &tick in primary_axis.ticks.iter().skip(1) {
                 let frac = primary_axis.height_fraction(tick);
@@ -978,11 +992,7 @@ impl PlotPaths {
                 grid.move_to(point(scale.left, y));
                 grid.line_to(point(right, y));
             }
-            if let Ok(path) = grid.build()
-                && !path.vertices.is_empty()
-            {
-                paths.grid_dashes = Some(path);
-            }
+            paths.grid_dashes = grid.build().ok();
         }
 
         let top_f = f32::from(scale.top);
@@ -1000,11 +1010,14 @@ impl PlotPaths {
                 && series.observed_bounds.0 >= 99.5
                 && series.observed_bounds.1 >= 99.5;
 
-            let mut line = stroke_builder(2.25, 0.03);
-            let mut glow = stroke_builder(6.0, 0.08);
+            let mut line = stroke_builder(2.25);
+            let mut glow = stroke_builder(6.0);
             let mut wash = PathBuilder::fill();
-            let mut gaps = stroke_builder(1.25, 0.1).dash_array(&[px(3.), px(4.)]);
+            let mut gaps = stroke_builder(1.25).dash_array(&[px(3.), px(4.)]);
             let mut has_gaps = false;
+            let mut has_runs = false;
+            #[cfg(test)]
+            let mut run_spans = Vec::new();
             let mut sparse_dots = Vec::new();
             let mut previous_end = None;
 
@@ -1039,6 +1052,9 @@ impl PlotPaths {
                 soften_steep_elbows(&mut knots);
                 let tangents = screen_monotone_tangents(&knots);
 
+                has_runs = true;
+                #[cfg(test)]
+                run_spans.push((first.x, last.x));
                 line.move_to(first);
                 glow.move_to(first);
                 wash.move_to(first);
@@ -1056,14 +1072,14 @@ impl PlotPaths {
                 series_index,
                 style,
                 is_flat_ceiling,
-                wash: wash.build().ok().filter(|p| !p.vertices.is_empty()),
-                glow: glow.build().ok().filter(|p| !p.vertices.is_empty()),
-                line: line.build().ok().filter(|p| !p.vertices.is_empty()),
-                gaps: has_gaps
-                    .then(|| gaps.build().ok().filter(|p| !p.vertices.is_empty()))
-                    .flatten(),
+                wash: has_runs.then(|| wash.build().ok()).flatten(),
+                glow: has_runs.then(|| glow.build().ok()).flatten(),
+                line: has_runs.then(|| line.build().ok()).flatten(),
+                gaps: has_gaps.then(|| gaps.build().ok()).flatten(),
                 sparse_dots,
                 terminal_dot,
+                #[cfg(test)]
+                run_spans,
             });
         }
         paths
@@ -1095,14 +1111,17 @@ impl PlotPaths {
 
         // 2. Crisp solid X-axis baseline.
         win.paint_quad(fill(
-            Bounds::new(point(scale.left, bottom), gpui::size(px(scale.width), px(1.))),
+            Bounds::new(
+                point(scale.left, bottom),
+                gpui::size(px(scale.width), px(1.)),
+            ),
             theme.border_strong,
         ));
 
         let visible_count = self.series.len();
         let has_fluctuating = self.series.iter().any(|s| !s.is_flat_ceiling);
-        let has_focus = focused_series
-            .is_some_and(|idx| self.series.iter().any(|s| s.series_index == idx));
+        let has_focus =
+            focused_series.is_some_and(|idx| self.series.iter().any(|s| s.series_index == idx));
         let ordered = |item: &SeriesPaths| usize::from(focused_series == Some(item.series_index));
         let mut draw_order: Vec<usize> = (0..self.series.len()).collect();
         draw_order.sort_by_key(|&i| ordered(&self.series[i]));
@@ -1213,7 +1232,8 @@ impl PlotPaths {
                 .filter(|&&(idx, _)| is_series_visible(visible_mask, idx))
                 .map(|&(idx, value)| {
                     let series = &data.series[idx];
-                    let p = scale.position(sample.at, data.axes[series.axis].height_fraction(value));
+                    let p =
+                        scale.position(sample.at, data.axes[series.axis].height_fraction(value));
                     (idx, series.style_index, p)
                 })
                 .collect();
@@ -1228,12 +1248,10 @@ impl PlotPaths {
                         .or_else(|| active_points.first())
                 } else if let Some(py) = pointer_y {
                     let target_y = scale.top + px(py * scale.height);
-                    active_points
-                        .iter()
-                        .min_by(|a, b| {
-                            f32::from((a.2.y - target_y).abs())
-                                .total_cmp(&f32::from((b.2.y - target_y).abs()))
-                        })
+                    active_points.iter().min_by(|a, b| {
+                        f32::from((a.2.y - target_y).abs())
+                            .total_cmp(&f32::from((b.2.y - target_y).abs()))
+                    })
                 } else {
                     active_points.first()
                 };
@@ -1543,15 +1561,11 @@ mod tests {
         let s0 = &paths.series[0];
         assert!(s0.gaps.is_some());
         assert!(!s0.sparse_dots.is_empty());
+        assert!(s0.line.is_some() && s0.wash.is_some());
         let mid = scale.x(400);
-        for path in [s0.line.as_ref().unwrap(), s0.wash.as_ref().unwrap()] {
-            assert!(!path.vertices.is_empty());
-            for tri in path.vertices.chunks_exact(3) {
-                assert!(
-                    tri.iter().all(|v| v.xy_position.x < mid)
-                        || tri.iter().all(|v| v.xy_position.x > mid)
-                );
-            }
+        assert!(!s0.run_spans.is_empty());
+        for &(start, end) in &s0.run_spans {
+            assert!(end < mid || start > mid);
         }
         assert!(time_ticks(0, 7 * 86400).len() >= 7);
     }

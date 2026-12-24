@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike as _, Local, NaiveDate, NaiveDateTime, TimeZone as _, Timelike as _};
+use chrono::{
+    DateTime, Datelike as _, Local, NaiveDate, NaiveDateTime, TimeZone as _, Timelike as _,
+};
 use gpui::SharedString;
 
 use crate::model::ProviderKind;
@@ -19,12 +21,8 @@ pub(super) enum QuotaRange {
 }
 
 impl QuotaRange {
-    pub(super) const CHOICES: [Self; 4] = [
-        Self::Hours(1),
-        Self::Hours(6),
-        Self::Hours(24),
-        Self::Week,
-    ];
+    pub(super) const CHOICES: [Self; 4] =
+        [Self::Hours(1), Self::Hours(6), Self::Hours(24), Self::Week];
 
     pub(super) fn bounds(self, now: i64) -> (i64, i64) {
         match self {
@@ -368,9 +366,9 @@ pub(super) fn prepare_history(samples: &[QuotaSample], cadence: Duration) -> Quo
                 );
                 lane.raw_point_count += 1;
                 let points = &mut lane.points;
-                let gap = points.last().is_some_and(|p| {
-                    index > entry.1 + 1 || sample.at - p.at > gap_threshold_secs
-                });
+                let gap = points
+                    .last()
+                    .is_some_and(|p| index > entry.1 + 1 || sample.at - p.at > gap_threshold_secs);
                 // A week of unchanged readings paints as one horizontal segment.
                 // Keep both endpoints, including either side of every gap.
                 if !gap

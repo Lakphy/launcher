@@ -65,7 +65,7 @@ fn wrap_transcript_list_with_scroll_boost(
     let accumulated_extra_y = Cell::new(Pixels::ZERO);
     div()
         .size_full()
-        .on_scroll_wheel(move |event, _, _| {
+        .on_scroll(move |event, _, _| {
             let extra_y = transcript_scroll_extra_y(event.delta);
             let total_extra_y = accumulated_extra_y.get() + extra_y;
             accumulated_extra_y.set(total_extra_y);
@@ -642,8 +642,12 @@ impl Render for ConversationNavigationRail {
             // Its list handles the wheel first; stop the same gesture here so
             // it never falls through to the transcript, including when the
             // rail is already at either end.
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(tick_list)
+            .child(crate::ui::list_hints::keep_item_height_hints(
+                &turn_list_state,
+                px(NAVIGATION_RAIL_TURN_HEIGHT),
+            ))
             .when(show_top_fade, |rail| {
                 rail.child(
                     div()
@@ -1847,7 +1851,7 @@ impl Launcher {
                                 .px(px(12.0))
                                 .py(px(8.0))
                                 .children(markdown)
-                                .on_scroll_wheel(move |_, window, cx| {
+                                .on_scroll(move |_, window, cx| {
                                     contain_scroll(&wheel_scroll, cx);
                                     let scroll = wheel_scroll.clone();
                                     let follow_tail = wheel_follow_tail.clone();
@@ -2057,7 +2061,7 @@ impl Launcher {
                                                 theme.text_secondary,
                                                 &ctx,
                                             ))
-                                            .on_scroll_wheel(move |_, window, cx| {
+                                            .on_scroll(move |_, window, cx| {
                                                 contain_scroll(&wheel_scroll, cx);
                                                 let scroll = wheel_scroll.clone();
                                                 let follow_tail = wheel_follow_tail.clone();
@@ -2152,7 +2156,7 @@ impl Launcher {
             .font_family(md::render::MONO_FAMILY)
             .text_size(px(diff_mono_size))
             .line_height(px(diff_mono_line))
-            .on_scroll_wheel(move |_, _, cx| contain_scroll(&wheel_scroll, cx));
+            .on_scroll(move |_, _, cx| contain_scroll(&wheel_scroll, cx));
         for (index, line) in diff.snapshot.lines.iter().enumerate() {
             rows = rows.child(self.render_activity_diff_row(
                 id,
@@ -2584,8 +2588,8 @@ mod turn_progress_tests {
 #[cfg(test)]
 mod navigation_rail_scroll_tests {
     use gpui::{
-        Context, Entity, IntoElement, ListAlignment, ListState, Render, ScrollDelta,
-        ScrollWheelEvent, TestAppContext, Window, div, list, point, px,
+        Context, Entity, IntoElement, ListAlignment, ListState, Render, ScrollDelta, ScrollEvent,
+        TestAppContext, Window, div, list, point, px,
     };
 
     use super::*;
@@ -2654,7 +2658,7 @@ mod navigation_rail_scroll_tests {
         let rail = cx.read_entity(&harness, |harness, _| harness.rail.clone());
         let transcript_offset = transcript.logical_scroll_top();
 
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: point(px(20.0), px(300.0)),
             delta: ScrollDelta::Pixels(point(px(0.0), px(60.0))),
             ..Default::default()
@@ -2668,7 +2672,7 @@ mod navigation_rail_scroll_tests {
             "a gesture at the rail boundary must not move the transcript",
         );
 
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: point(px(20.0), px(300.0)),
             delta: ScrollDelta::Pixels(point(px(0.0), px(-60.0))),
             ..Default::default()
@@ -2781,7 +2785,7 @@ mod navigation_rail_scroll_tests {
                     let size = transcript.viewport_bounds().size;
                     window.simulate_resize(gpui::size(size.width - px(80.0), size.height));
                 }
-                window.simulate_event(ScrollWheelEvent {
+                window.simulate_event(ScrollEvent {
                     position: point(px(120.0), px(120.0)),
                     delta: ScrollDelta::Pixels(point(px(0.0), px(direction * 1_024.0))),
                     ..Default::default()
@@ -2818,7 +2822,7 @@ mod navigation_rail_scroll_tests {
         assert_eq!(start, 0.0);
 
         // A fast downward flick (-40 px) moves ~70 px total (1.75x) instead of 40 px.
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: point(px(120.0), px(120.0)),
             delta: ScrollDelta::Pixels(point(px(0.0), px(-40.0))),
             ..Default::default()
@@ -2830,7 +2834,7 @@ mod navigation_rail_scroll_tests {
         );
 
         // A discrete mouse wheel notch (-2 lines) moves ~88 px (44 px/line) instead of 40 px.
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: point(px(120.0), px(120.0)),
             delta: ScrollDelta::Lines(point(0.0, -2.0)),
             ..Default::default()
@@ -2842,7 +2846,7 @@ mod navigation_rail_scroll_tests {
         );
 
         // Scrolling upward past the top clamps cleanly to 0.
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: point(px(120.0), px(120.0)),
             delta: ScrollDelta::Pixels(point(px(0.0), px(500.0))),
             ..Default::default()
@@ -2856,7 +2860,7 @@ mod navigation_rail_scroll_tests {
         // Scrolling downward past the end clamps cleanly to max_offset.
         let max_offset = f32::from(transcript.max_offset_for_scrollbar().y);
         assert!(max_offset > 200.0);
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: point(px(120.0), px(120.0)),
             delta: ScrollDelta::Pixels(point(px(0.0), px(-5000.0))),
             ..Default::default()

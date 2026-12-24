@@ -5,6 +5,7 @@ use gpui::{
 };
 
 pub mod button;
+pub mod list_hints;
 pub mod menu;
 pub mod motion;
 pub mod scrollbar;
@@ -81,7 +82,7 @@ pub fn toolbar_icon_button(
 
 /// Keeps a wheel gesture in a nested scrollable while it can consume the
 /// delta, then lets it chain to the ancestor at either boundary. Call from an
-/// `on_scroll_wheel` listener. GPUI's own scroll handler runs first during the
+/// `on_scroll` listener. GPUI's own scroll handler runs first during the
 /// bubble phase, so an offset outside the clamped range means this event tried
 /// to move past the top or bottom and must keep bubbling. A viewport whose
 /// content fits also keeps chaining so short blocks do not dead-zone the page.
@@ -175,18 +176,13 @@ where
         .flex()
         .items_center()
         .when(on, |element| element.justify_end())
-        .child(
-            div()
-                .size(px(14.0))
-                .rounded_full()
-                .bg(if on {
-                    theme.on_inverse
-                } else if theme.is_dark {
-                    theme.text_secondary
-                } else {
-                    theme.text_tertiary
-                }),
-        );
+        .child(div().size(px(14.0)).rounded_full().bg(if on {
+            theme.on_inverse
+        } else if theme.is_dark {
+            theme.text_secondary
+        } else {
+            theme.text_tertiary
+        }));
 
     if disabled {
         base
@@ -254,12 +250,7 @@ pub fn provider_polychrome_icon(provider: ProviderKind, is_dark: bool) -> Option
 /// A provider mark rendered in its authentic brand colors (polychrome `img()`
 /// for multi-color/gradient brands, brand-tinted or theme-adaptive `svg()` for
 /// single-color brands).
-pub fn provider_brand_mark(
-    provider: ProviderKind,
-    size: f32,
-    opacity: f32,
-    theme: &Theme,
-) -> Div {
+pub fn provider_brand_mark(provider: ProviderKind, size: f32, opacity: f32, theme: &Theme) -> Div {
     let container = div()
         .w(sp(size))
         .h(sp(size))
@@ -1017,9 +1008,6 @@ mod tests {
             ModelBrand::detect(Some("devstral-small"), None, None),
             Some(ModelBrand::Mistral)
         );
-        assert_eq!(
-            ModelBrand::detect(Some("auto"), Some("Auto"), None),
-            None
-        );
+        assert_eq!(ModelBrand::detect(Some("auto"), Some("Auto"), None), None);
     }
 }

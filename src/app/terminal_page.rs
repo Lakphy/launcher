@@ -10,10 +10,11 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use gpui::{ClickEvent, KeyBinding, actions, hsla};
+use gpui::{ClickEvent, actions, hsla};
 use launcher_client::{Command, ResponsePayload, TerminalInfo};
 
 use super::*;
+use crate::platform::key_binding;
 use crate::terminal::{TerminalCorners, TerminalViewEvent};
 
 actions!(launcher_terminal_page, [CancelTerminalGroupRename]);
@@ -28,10 +29,11 @@ const GROUP_RENAME_FIELD_CONTEXT: &str = "TerminalGroupRename > TextInput";
 /// Keep Escape inside the inline group rename field so it cancels the rename
 /// rather than bubbling to window-level actions.
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([key_binding(
         "escape",
         CancelTerminalGroupRename,
         Some(GROUP_RENAME_FIELD_CONTEXT),
+        cx,
     )]);
 }
 
@@ -707,6 +709,8 @@ pub(super) struct TerminalPageState {
     pub(super) renaming_group: Option<Uuid>,
     pub(super) group_rename_input: Entity<TextInput>,
     pub(super) directory_terminals: QueryCache<PathBuf, Result<Vec<TerminalInfo>, String>>,
+    pub(super) visible_directory_terminals:
+        Option<(PathBuf, Arc<Result<Vec<TerminalInfo>, String>>)>,
 }
 
 impl TerminalPageState {
@@ -722,7 +726,28 @@ impl TerminalPageState {
             renaming_group: None,
             group_rename_input,
             directory_terminals: QueryCache::new(4),
+            visible_directory_terminals: None,
         }
+    }
+
+    pub(super) fn clear_directory_terminals(&mut self) {
+        self.directory_terminals.clear();
+        self.visible_directory_terminals = None;
+    }
+
+    /// Returns the current listing for `cwd`, or the previous listing for the
+    /// same `cwd` while a refresh is in flight so the overview does not flicker
+    /// back to zero. Never reuses another workspace's listing.
+    pub(super) fn snapshot_directory_terminals(
+        &self,
+        cwd: &PathBuf,
+    ) -> Option<Arc<Result<Vec<TerminalInfo>, String>>> {
+        self.directory_terminals.peek(cwd).or_else(|| {
+            self.visible_directory_terminals
+                .as_ref()
+                .filter(|(path, _)| path == cwd)
+                .map(|(_, result)| Arc::clone(result))
+        })
     }
 
     pub(super) fn active_tab_ref(&self) -> Option<&TerminalPageTab> {
@@ -1287,7 +1312,40 @@ impl Launcher {
         cx.notify();
     }
 
-    fn refresh_terminal_page_directory(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn supports_terminal_v2(&self) -> bool {
+        self.daemon
+            .client()
+            .daemon_info()
+            .capabilities
+            .iter()
+            .any(|cap| cap == "terminalV2")
+    }
+
+    pub(super) fn invalidate_revealed_workspace_terminals(&mut self) {
+        if let Some(path) = self.selected_workspace_path().map(Path::to_owned)
+            && !self.terminal_page.directory_terminals.is_loading(&path)
+        {
+            self.terminal_page.directory_terminals.invalidate(&path);
+        }
+    }
+
+    /// Non-blocking cache read for the right panel overview: returns immediately
+    /// when cached or already in flight, and spawns one background RPC on miss.
+    pub(super) fn request_directory_terminals(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
+        let client = self.daemon.client();
+        if client.is_disconnected() || !self.supports_terminal_v2() {
+            return;
+        }
+        match self.terminal_page.directory_terminals.read(&cwd) {
+            Query::Ready(result) => {
+                self.terminal_page.visible_directory_terminals = Some((cwd, result));
+            }
+            Query::Pending => {}
+            Query::Missing(token) => self.spawn_directory_terminals_fetch(cwd, token, cx),
+        }
+    }
+
+    pub(super) fn refresh_terminal_page_directory(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
         if self.terminal_page.directory_terminals.is_loading(&cwd) {
             return;
         }
@@ -1295,13 +1353,24 @@ impl Launcher {
         let Query::Missing(token) = self.terminal_page.directory_terminals.read(&cwd) else {
             return;
         };
-        let daemon = self.daemon.clone();
+        self.spawn_directory_terminals_fetch(cwd, token, cx);
+        cx.notify();
+    }
+
+    fn spawn_directory_terminals_fetch(
+        &self,
+        cwd: PathBuf,
+        token: crate::query::FetchToken<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = self.daemon.client();
+        let request_client = origin.clone();
+        let request_cwd = cwd.clone();
         cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let client = daemon.client();
-                    if !client
+                    if !request_client
                         .daemon_info()
                         .capabilities
                         .iter()
@@ -1309,7 +1378,11 @@ impl Launcher {
                     {
                         return Err(tr!("right_panel.terminal_unsupported"));
                     }
-                    match client.request(Uuid::nil(), Uuid::nil(), Command::ListTerminals { cwd }) {
+                    match request_client.request(
+                        Uuid::nil(),
+                        Uuid::nil(),
+                        Command::ListTerminals { cwd: request_cwd },
+                    ) {
                         Ok(ResponsePayload::TerminalList { terminals }) => Ok(terminals),
                         Err(error) => Err(error.to_string()),
                         _ => Err(tr!("terminal.transport_failed")),
@@ -1317,17 +1390,23 @@ impl Launcher {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                if !origin.same_connection(&this.daemon.client()) {
+                    this.terminal_page.directory_terminals.abandon(token);
+                    return;
+                }
                 if this
                     .terminal_page
                     .directory_terminals
                     .fulfill(token, result)
                 {
+                    if let Some(snapshot) = this.terminal_page.directory_terminals.peek(&cwd) {
+                        this.terminal_page.visible_directory_terminals = Some((cwd, snapshot));
+                    }
                     cx.notify();
                 }
             });
         })
         .detach();
-        cx.notify();
     }
 
     pub(super) fn select_terminal_page_tab(
@@ -3413,7 +3492,7 @@ impl Launcher {
     ) -> Div {
         let theme = Theme::current(cx);
         let loading = self.terminal_page.directory_terminals.is_loading(&cwd);
-        let entries = self.terminal_page.directory_terminals.peek(&cwd);
+        let entries = self.terminal_page.snapshot_directory_terminals(&cwd);
         let refresh_cwd = cwd.clone();
 
         let mut section = div()

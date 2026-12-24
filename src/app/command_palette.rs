@@ -6,11 +6,12 @@
 //! SQLite scan. Caret blinks therefore repaint one in-memory snapshot instead
 //! of re-fuzzy-matching history or touching storage every frame.
 
-use gpui::{HighlightStyle, KeyBinding, StyledText, actions};
+use gpui::{HighlightStyle, StyledText, actions};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Matcher, Utf32Str};
 
 use super::*;
+use crate::platform::key_binding;
 
 actions!(
     launcher_command_palette,
@@ -49,21 +50,21 @@ const MAX_CARD_HEIGHT: f32 = 440.0;
 /// win either way.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("down", SelectNext, Some(SEARCH_CONTEXT)),
-        KeyBinding::new("up", SelectPrevious, Some(SEARCH_CONTEXT)),
-        KeyBinding::new("ctrl-n", SelectNext, Some(SEARCH_CONTEXT)),
-        KeyBinding::new("ctrl-p", SelectPrevious, Some(SEARCH_CONTEXT)),
-        KeyBinding::new("tab", SelectNext, Some(SEARCH_CONTEXT)),
-        KeyBinding::new("shift-tab", SelectPrevious, Some(SEARCH_CONTEXT)),
-        KeyBinding::new("home", SelectFirst, Some(SEARCH_CONTEXT)),
-        KeyBinding::new("end", SelectLast, Some(SEARCH_CONTEXT)),
-        KeyBinding::new("pagedown", SelectPageDown, Some(SEARCH_CONTEXT)),
-        KeyBinding::new("pageup", SelectPageUp, Some(SEARCH_CONTEXT)),
-        KeyBinding::new("enter", Confirm, Some(SEARCH_CONTEXT)),
+        key_binding("down", SelectNext, Some(SEARCH_CONTEXT), cx),
+        key_binding("up", SelectPrevious, Some(SEARCH_CONTEXT), cx),
+        key_binding("ctrl-n", SelectNext, Some(SEARCH_CONTEXT), cx),
+        key_binding("ctrl-p", SelectPrevious, Some(SEARCH_CONTEXT), cx),
+        key_binding("tab", SelectNext, Some(SEARCH_CONTEXT), cx),
+        key_binding("shift-tab", SelectPrevious, Some(SEARCH_CONTEXT), cx),
+        key_binding("home", SelectFirst, Some(SEARCH_CONTEXT), cx),
+        key_binding("end", SelectLast, Some(SEARCH_CONTEXT), cx),
+        key_binding("pagedown", SelectPageDown, Some(SEARCH_CONTEXT), cx),
+        key_binding("pageup", SelectPageUp, Some(SEARCH_CONTEXT), cx),
+        key_binding("enter", Confirm, Some(SEARCH_CONTEXT), cx),
         // Bound at the palette, not the field: the query field's own
         // clear-on-escape outranks this (deeper context) while it has text,
         // and an empty field propagates the keystroke down to it.
-        KeyBinding::new("escape", Dismiss, Some("CommandPalette")),
+        key_binding("escape", Dismiss, Some("CommandPalette"), cx),
     ]);
 }
 

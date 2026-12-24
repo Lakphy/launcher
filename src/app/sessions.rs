@@ -599,6 +599,7 @@ impl Launcher {
         self.right_panel_visible = visible;
         if visible {
             self.refresh_workspace_surfaces(cx);
+            self.invalidate_revealed_workspace_terminals();
         }
         // The greeting and overview share the same repository snapshot.
         // During a chat the panel is the only site, so refresh on reveal.

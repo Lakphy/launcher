@@ -181,8 +181,7 @@ pub mod size {
     /// Equal left & top inset for macOS traffic lights so they sit vertically
     /// centered inside `TITLEBAR_HEIGHT` (`(36 - 14) / 2 = 11 pt`) with
     /// identical distance from the top and left window edges.
-    pub const MACOS_TRAFFIC_LIGHT_INSET: f32 =
-        (TITLEBAR_HEIGHT - MACOS_TRAFFIC_LIGHT_SIZE) / 2.0;
+    pub const MACOS_TRAFFIC_LIGHT_INSET: f32 = (TITLEBAR_HEIGHT - MACOS_TRAFFIC_LIGHT_SIZE) / 2.0;
     /// Total width spanned by macOS's three traffic-light buttons (3×14 + 2×9).
     pub const MACOS_TRAFFIC_LIGHT_GROUP_WIDTH: f32 = 60.0;
     /// Leading titlebar clearance reserved for macOS traffic lights, with equal

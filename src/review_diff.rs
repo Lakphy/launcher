@@ -379,6 +379,7 @@ pub fn parse_collected(data: &launcher_client::workspace::ReviewDiffData) -> Sna
 /// already understands. `Source` is meaningless here — nothing reads it on a
 /// tool-call diff — and context is never complete, because the provider sent
 /// hunks rather than whole files.
+#[cfg(test)]
 pub fn from_file_changes(changes: &[crate::model::ActivityFileChange]) -> Snapshot {
     from_file_changes_limited(changes, MAX_RENDERED_DIFF_LINES).0
 }

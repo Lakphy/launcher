@@ -463,7 +463,8 @@ impl Launcher {
                 .to_string_lossy()
                 .into_owned()
                 .into();
-            let menu = self.repository_actions_menu(site, root, label.clone(), None, false, theme, cx)?;
+            let menu =
+                self.repository_actions_menu(site, root, label.clone(), None, false, theme, cx)?;
             container = container.child(
                 heading
                     .rounded_b(px(tokens::radius::concentric(tokens::radius::MD, 1.0)))

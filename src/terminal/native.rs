@@ -168,21 +168,17 @@ impl TerminalView {
         }
     }
 
-    /// Only the foreground surface can stay above the GPUI scene. Hiding it
+    /// Only the foreground surface paints its native view. Hiding it
     /// preserves the native grid and keeps processing the stream off-thread.
     pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.visible == visible {
             return;
         }
         self.visible = visible;
+        cx.notify();
         if let Some(host) = &self.host {
-            if !visible && host.native_focus_within() {
-                host.blur();
-            }
             host.set_visible(visible);
-            if visible && self.focus.is_focused(window) {
-                host.focus();
-            }
+            self.focus_native(window, cx);
         } else if visible && !self.mounting {
             self.mounting = true;
             let weak = cx.weak_entity();
@@ -199,7 +195,8 @@ impl TerminalView {
 
     fn mount(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (tx, mut events) = mpsc::unbounded();
-        let host = match GhosttyHost::new(window, Theme::current(cx).is_dark, tx) {
+        let dark = Theme::current(cx).is_dark;
+        let host = match GhosttyHost::new(window, cx, dark, tx) {
             Ok(host) => Rc::new(host),
             Err(error) => {
                 self.error = Some(error.to_string());
@@ -210,24 +207,19 @@ impl TerminalView {
         host.set_visible(self.visible);
         self.host = Some(host);
         self.subscriptions
-            .push(cx.on_focus(&self.focus, window, |this, _, cx| {
+            .push(cx.on_focus(&self.focus, window, |this, window, cx| {
+                this.focus_native(window, cx);
+            }));
+        // Clicking into Ghostty focuses its native view directly, so the
+        // pane's focus event rides focus entering the grid at all.
+        self.subscriptions
+            .push(cx.on_focus_in(&self.focus, window, |_, _, cx| {
                 cx.emit(TerminalViewEvent::Focused);
-                if this.visible
-                    && let Some(host) = &this.host
-                {
-                    host.focus();
-                }
+                cx.notify();
             }));
         self.subscriptions
-            .push(cx.on_blur(&self.focus, window, |this, window, cx| {
-                if window.is_window_active()
-                    && window.focused(cx).is_some()
-                    && let Some(host) = &this.host
-                    && host.native_focus_within()
-                {
-                    host.blur();
-                }
-            }));
+            .push(cx.on_focus_out(&self.focus, window, |_, _, _, cx| cx.notify()));
+        self.focus_native(window, cx);
         cx.spawn_in(window, async move |weak, cx| {
             while let Some(event) = events.next().await {
                 if !matches!(
@@ -270,9 +262,7 @@ impl TerminalView {
                 return;
             }
         }
-        if self.visible && self.focus.is_focused(window) {
-            host.focus();
-        }
+        self.focus_native(window, cx);
         let terminal_id = self.terminal_id;
         cx.spawn(async move |weak, cx| {
             while let Some(update) = state.next().await {
@@ -363,18 +353,6 @@ impl TerminalView {
                     .collect();
                 cx.notify();
             }
-            GhosttyEvent::Focus(focused) => {
-                if focused
-                    && self.visible
-                    && let Some(host) = &self.host
-                    && host.native_focus_within()
-                {
-                    cx.emit(TerminalViewEvent::Focused);
-                    if !self.focus.is_focused(window) {
-                        window.focus(&self.focus, cx);
-                    }
-                }
-            }
             GhosttyEvent::OpenUrl(value) => cx.emit(TerminalViewEvent::OpenLink(value)),
             GhosttyEvent::Error(error) => {
                 self.error = Some(error);
@@ -408,6 +386,17 @@ impl Focusable for TerminalView {
 }
 
 impl TerminalView {
+    /// The tab's handle stands for the terminal in GPUI's focus order; when
+    /// it is focused, the keyboard belongs to Ghostty's native view inside.
+    fn focus_native(&self, window: &mut Window, cx: &mut App) {
+        if self.visible
+            && let Some(host) = &self.host
+            && self.focus.is_focused(window)
+        {
+            window.focus(&host.native.focus_handle(cx), cx);
+        }
+    }
+
     fn resume_input(&self) {
         if let Some(host) = &self.host {
             host.input_gate().resume();
@@ -421,7 +410,7 @@ impl TerminalView {
 }
 
 impl Render for TerminalView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current(cx);
         let radius = tokens::radius::concentric(tokens::radius::LG, 1.0);
         let corners = self.corners;
@@ -431,6 +420,18 @@ impl Render for TerminalView {
             .clone()
             .or_else(|| self.gap.then(|| tr!("right_panel.terminal_gap")));
         let host = self.host.clone();
+        let native = self
+            .host
+            .as_ref()
+            .filter(|_| self.visible)
+            .map(|host| host.native.clone());
+        if let Some(native) = &native {
+            native.set_background(theme.terminal, cx);
+        }
+        // Focus sits on the native view inside the grid, so the grid's own
+        // `focus_visible` never matches; draw the same ring for focus within.
+        let focus_ring =
+            window.last_input_was_keyboard() && self.focus.contains_focused(window, cx);
         div()
             .id("ghostty-terminal")
             .key_context("Terminal")
@@ -494,20 +495,21 @@ impl Render for TerminalView {
                     .border_1()
                     .border_color(gpui::transparent_black())
                     .focus_visible(|style| style.border_color(theme.accent))
+                    .when(focus_ring, |grid| grid.border_color(theme.accent))
                     .child(
                         canvas(
-                            move |bounds, window, _| {
+                            move |_, _, _| {
                                 if let Some(host) = &host {
                                     host.set_dark(theme.is_dark);
                                     host.set_top_corners(corners.top_left, corners.top_right);
-                                    host.sync_bounds(bounds, window.scale_factor());
                                 }
                             },
                             |_, _, _, _| {},
                         )
                         .absolute()
                         .inset_0(),
-                    ),
+                    )
+                    .children(native),
             )
             .when_some(note, |div, message| {
                 div.child(

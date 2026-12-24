@@ -30,9 +30,9 @@ use gpui::{
     App, AppContext, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable,
     FontFallbacks, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta,
-    ScrollWheelEvent, SharedString, StrikethroughStyle, Styled, StyledText, Subscription, Task,
-    TextRun, UnderlineStyle, Window, canvas, div, font, prelude::*, px, rgb,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent,
+    SharedString, StrikethroughStyle, Styled, StyledText, Subscription, Task, TextRun,
+    UnderlineStyle, Window, canvas, div, font, prelude::*, px, rgb,
 };
 use parking_lot::Mutex;
 
@@ -45,15 +45,20 @@ const TERMINAL_CELL_WIDTH: f32 = 7.8;
 const TERMINAL_CELL_HEIGHT: f32 = 18.0;
 const TERMINAL_FONT_SIZE: f32 = 12.5;
 
+/// Command on macOS, Control elsewhere: GPUI's `secondary` key.
 #[inline]
 fn primary_modifier_pressed(modifiers: &Modifiers) -> bool {
-    modifiers.secondary()
+    if cfg!(target_os = "macos") {
+        modifiers.platform
+    } else {
+        modifiers.control
+    }
 }
 
 #[inline]
 fn terminal_clipboard_modifier_pressed(modifiers: &Modifiers) -> bool {
     if cfg!(target_os = "macos") {
-        modifiers.secondary() && !modifiers.control && !modifiers.alt
+        modifiers.platform && !modifiers.control && !modifiers.alt
     } else {
         // Preserve Ctrl+C for SIGINT and follow Linux terminal convention.
         modifiers.control && modifiers.shift && !modifiers.alt && !modifiers.platform
@@ -1231,12 +1236,7 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_scroll_wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.session else {
             return;
         };
@@ -1568,7 +1568,7 @@ impl Render for TerminalView {
             })
             .child(status_bar)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
     }
 }
 

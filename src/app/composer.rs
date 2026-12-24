@@ -2775,7 +2775,7 @@ impl Launcher {
                     self.show_success_toast(tr!("commands.renamed", title = title));
                 } else {
                     self.emit_slash_command_event("rename", true);
-                    self.show_default_toast(tr!("commands.rename_unchanged"));
+                    self.show_default_toast(tr!("commands.rename_unchanged", title = title));
                 }
                 cx.notify();
             }

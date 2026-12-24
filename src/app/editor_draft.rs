@@ -305,16 +305,6 @@ impl Launcher {
 
     pub(super) fn editor_draft_notice(&self, path: &str, cx: &mut Context<Self>) -> Option<Div> {
         let editor = self.right_panel_file_editors.get(path)?;
-        if editor.host_changed || editor.workspace.as_deref() != self.selected_workspace_path() {
-            return Some(
-                div()
-                    .px(px(12.))
-                    .py(px(5.))
-                    .child(tr!("files.workspace_changed")),
-            );
-        }
-        let draft = editor.draft.clone()?;
-        let writer = draft.0.borrow();
         let theme = Theme::current(cx);
         let mut bar = div()
             .w_full()
@@ -326,6 +316,11 @@ impl Launcher {
             .bg(theme.inset)
             .text_color(theme.text_secondary)
             .text_size(tokens::font::subhead());
+        if editor.host_changed || editor.workspace.as_deref() != self.selected_workspace_path() {
+            return Some(bar.child(tr!("files.workspace_changed")));
+        }
+        let draft = editor.draft.clone()?;
+        let writer = draft.0.borrow();
         let name = path.to_owned();
         if writer.failed || writer.client.is_disconnected() {
             return Some(

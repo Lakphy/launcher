@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 pub use launcher_protocol::composer::{
-    CommandScope, FILTER_CAP, FILE_INDEX_CAP, FileEntry, SlashCommand, Trigger, TriggerKind,
+    CommandScope, FILE_INDEX_CAP, FILTER_CAP, FileEntry, SlashCommand, Trigger, TriggerKind,
     detect_trigger, expand_command_template, localized_command_description,
     merge_reported_commands, resolved_skill_submission, resolved_submission,
 };

@@ -1,0 +1,4 @@
+[toolchain]
+# GPUI 0.3 needs `str::trim_prefix`; zed-industries/gpui pins 1.100 too.
+channel = "1.100.1"
+profile = "minimal"

@@ -35,7 +35,7 @@ impl InputGate {
     pub(super) fn resume(&self) {
         let _ = self
             .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                 (value & 1 != 0).then_some(value.wrapping_add(1))
             });
     }
@@ -147,7 +147,7 @@ impl Connection {
         // Reject a full paste before enqueueing any of it. Never block GPUI.
         if self
             .queued_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(len)
                     .filter(|total| *total <= MAX_INPUT_BYTES)
             })

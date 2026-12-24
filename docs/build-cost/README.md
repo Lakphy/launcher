@@ -155,11 +155,11 @@ macOS 的 [dev watcher](../../scripts/dev.ts) 将 P1 的 `split-debuginfo="off"`
 
 ### 5. 优化冷构建与共享依赖
 
-[开发配置](../../.cargo/config.toml#L31)已有 `jobs = 4`、`line-tables-only`。[Cargo.toml](../../Cargo.toml#L197) 将开发包设为 O1、非工作区依赖设为 O2。发布版才显式用跨 crate 的 thin LTO 与单代码生成单元。按 [Cargo 配置优先级](https://doc.rust-lang.org/cargo/reference/profiles.html#overrides)，只加 `build-override` 盖不过通配包设置。先测冷构建关键路径，保留 GPUI、布局、文字和图像热路径优化。
+[开发配置](../../.cargo/config.toml#L31)已有 `jobs = 4`、`line-tables-only`。[Cargo.toml](../../Cargo.toml#L196) 将开发包设为 O1、非工作区依赖设为 O2。发布版才显式用跨 crate 的 thin LTO 与单代码生成单元。按 [Cargo 配置优先级](https://doc.rust-lang.org/cargo/reference/profiles.html#overrides)，只加 `build-override` 盖不过通配包设置。先测冷构建关键路径，保留 GPUI、布局、文字和图像热路径优化。
 
 1. **稳定目标集合**。macOS 普通及构建依赖按包 ID 去重，桌面 512、daemon 253、交集 214。按本机 timings 二者各有 730、350 个构建单元。相同包可因目标、构建角色、[特性合并](https://doc.rust-lang.org/cargo/reference/features.html#feature-unification)而产生不同产物。日志中同一轮确有两次编译 protocol/client 的情况。隔离测试一次 Cargo 调用同时选择三个 bin，对比冷启动与共享层改动。若采用，稳定选择集合，避免交替产生第三套指纹。验证 daemon 的序列化、错误隔离、热切换，若引入 UI 耦合或重复产物则保留分离路径。
-2. **移除不必要的构建依赖**。锁定的 [GPUI macOS 清单](https://github.com/egoist/zed/blob/57bd4fe181639797d395978d5de17bc9e10a6219/crates/gpui_macos/Cargo.toml#L67-L69) 另编一份宿主 GPUI。[build.rs](https://github.com/egoist/zed/blob/57bd4fe181639797d395978d5de17bc9e10a6219/crates/gpui_macos/build.rs#L71-L102) 使用它取得源码目录。在现有 `waku-webview` 分支对应的源码副本试验验证相邻目录后再定位，保留普通依赖、五个输入源文件跟踪和 cbindgen。只在仓库布局及独立发布方式都可用时推进上游补丁。逐项比较生成的 scene.h、Metal 两种模式及功能。不要原地改全局 Cargo 缓存。
-3. **检查 AVIF 编码可达性**。[通用 image 声明](../../Cargo.toml#L60)关闭默认特性，[macOS 声明](../../Cargo.toml#L86)又打开。锁定的 [GPUI 清单](https://github.com/egoist/zed/blob/57bd4fe181639797d395978d5de17bc9e10a6219/Cargo.toml#L640-L658) 已明确选择除 AVIF 编码外的格式。可试去掉 macOS 的重复声明，核查 `cargo tree -e features -i image` 及 `ravif` 链。保留右栏 AVIF 文件处理、截图、粘贴、WebView、Mermaid 及所有既有格式。发现任何依赖编码能力的入口就放弃该改动。
+2. **移除不必要的构建依赖**（迁移后已解决）。原 fork 的 GPUI macOS 清单把宿主 GPUI 作为构建依赖另编一份，供 build.rs 取得源码目录并生成 Metal 着色器头文件。官方 crates.io 发布的 `gpui_platform_macos` 0.3 不带构建脚本，这份重复构建随迁移消失，无需再推上游补丁。
+3. **检查 AVIF 编码可达性**。[通用 image 声明](../../Cargo.toml#L60)关闭默认特性，[macOS 声明](../../Cargo.toml#L89)又打开。锁定的 [GPUI 清单](https://github.com/zed-industries/gpui/blob/v0.3.0/crates/gpui/Cargo.toml) 已明确选择除 AVIF 编码外的格式。可试去掉 macOS 的重复声明，核查 `cargo tree -e features -i image` 及 `ravif` 链。保留右栏 AVIF 文件处理、截图、粘贴、WebView、Mermaid 及所有既有格式。发现任何依赖编码能力的入口就放弃该改动。
 
 ## 复现与合并门槛
 

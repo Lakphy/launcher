@@ -41,6 +41,10 @@ mod query;
 mod review_diff;
 #[cfg_attr(launcher_ghostty, path = "terminal/native.rs")]
 mod terminal;
+// The Alacritty grid backs the terminal only without Ghostty, a build cfg
+// Cargo's dependency table cannot express.
+#[cfg(launcher_ghostty)]
+use alacritty_terminal as _;
 mod theme;
 mod ui;
 mod updater;
@@ -51,12 +55,13 @@ pub use launcher_client::{
 };
 
 use gpui::{
-    App, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, point, px, size,
+    App, Application, Bounds, Menu, MenuItem, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions, actions, point, px, size,
 };
 
 use crate::app::Launcher;
 use crate::identity::{APP_ID, APP_NAME};
+use crate::platform::key_binding;
 actions!(
     launcher,
     [
@@ -143,6 +148,329 @@ actions!(
         WebviewSelectAll
     ]
 );
+
+/// Somewhere a focused native view can leave an action's bindings to GPUI.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) trait ReserveShortcuts {
+    fn reserve<A: gpui::Action>(&self);
+}
+
+#[cfg(target_os = "macos")]
+impl ReserveShortcuts for gpui::NativeView {
+    fn reserve<A: gpui::Action>(&self) {
+        self.reserve_action::<A>();
+    }
+}
+
+/// Offer Launcher's own chords to GPUI before a focused native view, which
+/// otherwise sees every key equivalent first: a page binding ⌘K, or a
+/// terminal program, must not swallow app navigation.
+///
+/// A reserved action's keys never reach the view, so only actions bound
+/// solely to Command or Control chords belong here. `SwitchTaskForward`, for
+/// one, is also bound to the bare arrows and would take them from every page
+/// and shell; `reserved_shortcuts_are_all_chords` enforces the rule.
+#[cfg(any(target_os = "macos", test))]
+fn reserve_app_shortcuts(view: &impl ReserveShortcuts) {
+    view.reserve::<Quit>();
+    view.reserve::<CloseWindow>();
+    view.reserve::<NewSession>();
+    view.reserve::<NewProject>();
+    view.reserve::<OpenSettings>();
+    view.reserve::<ToggleSidebar>();
+    view.reserve::<ToggleRightPanel>();
+    view.reserve::<ToggleCommandPalette>();
+    view.reserve::<ToggleFpsCounter>();
+    view.reserve::<NavigateBack>();
+    view.reserve::<NavigateForward>();
+    view.reserve::<FocusComposer>();
+    view.reserve::<ToggleModelPicker>();
+    view.reserve::<ToggleUsagePanel>();
+}
+
+/// The page keeps its editing chords, so copy and paste act on its own
+/// selection, and Escape, which also stops a load.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn reserve_browser_shortcuts(view: &impl ReserveShortcuts) {
+    reserve_app_shortcuts(view);
+    view.reserve::<BrowserBack>();
+    view.reserve::<BrowserForward>();
+    view.reserve::<BrowserReload>();
+    view.reserve::<BrowserHardReload>();
+    view.reserve::<BrowserDevtools>();
+    view.reserve::<FocusBrowserAddress>();
+}
+
+/// Ghostty's own keymap is cleared down to editing and scrolling, so font
+/// size and the tab and pane chords only work through GPUI; its editing
+/// chords run the same Ghostty actions there, behind the session's
+/// writability.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn reserve_terminal_shortcuts(view: &impl ReserveShortcuts) {
+    reserve_app_shortcuts(view);
+    view.reserve::<TerminalCopy>();
+    view.reserve::<TerminalPaste>();
+    view.reserve::<TerminalSelectAll>();
+    view.reserve::<TerminalClear>();
+    view.reserve::<TerminalZoomIn>();
+    view.reserve::<TerminalZoomOut>();
+    view.reserve::<TerminalZoomReset>();
+    view.reserve::<TerminalNewTab>();
+    view.reserve::<TerminalCloseTab>();
+    view.reserve::<TerminalNextTab>();
+    view.reserve::<TerminalPrevTab>();
+    view.reserve::<TerminalSplitRight>();
+    view.reserve::<TerminalSplitDown>();
+    view.reserve::<TerminalTogglePaneZoom>();
+    view.reserve::<TerminalFocusPaneLeft>();
+    view.reserve::<TerminalFocusPaneRight>();
+    view.reserve::<TerminalFocusPaneUp>();
+    view.reserve::<TerminalFocusPaneDown>();
+    view.reserve::<TerminalFocusPrevPane>();
+    view.reserve::<TerminalFocusNextPane>();
+    view.reserve::<TerminalResizePaneLeft>();
+    view.reserve::<TerminalResizePaneRight>();
+    view.reserve::<TerminalResizePaneUp>();
+    view.reserve::<TerminalResizePaneDown>();
+    view.reserve::<TerminalEqualizeSplits>();
+    view.reserve::<TerminalSelectTab1>();
+    view.reserve::<TerminalSelectTab2>();
+    view.reserve::<TerminalSelectTab3>();
+    view.reserve::<TerminalSelectTab4>();
+    view.reserve::<TerminalSelectTab5>();
+    view.reserve::<TerminalSelectTab6>();
+    view.reserve::<TerminalSelectTab7>();
+    view.reserve::<TerminalSelectTab8>();
+    view.reserve::<TerminalSelectTab9>();
+}
+
+/// Every key binding Launcher registers, in precedence order.
+fn init_key_bindings(cx: &mut App) {
+    crate::input::init(cx);
+    crate::ui::menu::init(cx);
+    crate::app::init_composer_autocomplete(cx);
+    crate::app::init_command_palette(cx);
+    crate::app::init_commit_dialog_keys(cx);
+    crate::app::init_goal_dialog_keys(cx);
+    crate::app::init_image_preview_keys(cx);
+    crate::app::init_provider_editor_keys(cx);
+    crate::app::init_sidebar_keys(cx);
+    crate::app::init_terminal_page_keys(cx);
+    cx.bind_keys([
+        // `secondary` is Command on macOS and Control elsewhere.
+        key_binding("secondary-q", Quit, None, cx),
+        key_binding("secondary-w", CloseWindow, None, cx),
+        key_binding("secondary-n", NewSession, None, cx),
+        key_binding("secondary-o", NewProject, None, cx),
+        key_binding("secondary-,", OpenSettings, None, cx),
+        key_binding("secondary-b", ToggleSidebar, None, cx),
+        key_binding("secondary-shift-b", ToggleRightPanel, None, cx),
+        key_binding("secondary-k", ToggleCommandPalette, None, cx),
+        key_binding("secondary-alt-shift-f", ToggleFpsCounter, None, cx),
+        key_binding("secondary-[", NavigateBack, Some("Launcher"), cx),
+        key_binding("secondary-]", NavigateForward, Some("Launcher"), cx),
+        key_binding("ctrl-tab", SwitchTaskForward, Some("Launcher"), cx),
+        key_binding("ctrl-shift-tab", SwitchTaskBackward, Some("Launcher"), cx),
+        key_binding("ctrl-escape", CancelTaskSwitch, Some("Launcher"), cx),
+        key_binding("ctrl-shift-escape", CancelTaskSwitch, Some("Launcher"), cx),
+        key_binding("down", SwitchTaskForward, Some("TaskSwitcher"), cx),
+        key_binding("right", SwitchTaskForward, Some("TaskSwitcher"), cx),
+        key_binding("up", SwitchTaskBackward, Some("TaskSwitcher"), cx),
+        key_binding("left", SwitchTaskBackward, Some("TaskSwitcher"), cx),
+        key_binding("home", SelectFirstTask, Some("TaskSwitcher"), cx),
+        key_binding("end", SelectLastTask, Some("TaskSwitcher"), cx),
+        key_binding("enter", ConfirmTaskSwitch, Some("TaskSwitcher"), cx),
+        key_binding("escape", CancelTaskSwitch, Some("TaskSwitcher"), cx),
+        key_binding("secondary-l", FocusComposer, None, cx),
+        key_binding("secondary-/", ToggleModelPicker, None, cx),
+        key_binding("secondary-u", ToggleUsagePanel, None, cx),
+        key_binding("secondary-s", SaveFile, None, cx),
+        key_binding("escape", CancelTurn, Some("Launcher"), cx),
+        key_binding("secondary-c", CopySelection, Some("Launcher"), cx),
+        // Find and replace in the right panel's file editor, on the
+        // conventional VS Code bindings. The primary shortcut + G cycles matches from
+        // the editor without moving focus to the bar.
+        key_binding("secondary-f", OpenFind, Some("Launcher"), cx),
+        // The text input's macOS-style Ctrl-F caret binding is more
+        // specific than Launcher's root context. Reassert the platform
+        // primary shortcut for inputs inside this window so Ctrl-F
+        // remains find-in-page on Linux/Windows while Cmd-F keeps the
+        // native behavior on macOS.
+        key_binding("secondary-f", OpenFind, Some("Launcher > TextInput"), cx),
+        key_binding("secondary-alt-f", OpenFindReplace, Some("Launcher"), cx),
+        key_binding("secondary-g", FindNext, Some("Launcher"), cx),
+        key_binding("secondary-shift-g", FindPrevious, Some("Launcher"), cx),
+        // Scoped to the editor pane: escape closes the bar there and
+        // falls through to CancelTurn anywhere else.
+        key_binding("escape", CloseFind, Some("FileEditorPane"), cx),
+        key_binding("escape", CloseFind, Some("FindBar"), cx),
+        key_binding(
+            "secondary-alt-c",
+            ToggleFindCaseSensitive,
+            Some("FileEditorPane"),
+            cx,
+        ),
+        key_binding(
+            "secondary-alt-w",
+            ToggleFindWholeWord,
+            Some("FileEditorPane"),
+            cx,
+        ),
+        key_binding(
+            "secondary-alt-r",
+            ToggleFindRegex,
+            Some("FileEditorPane"),
+            cx,
+        ),
+        key_binding("shift-enter", FindPrevious, Some("FindBar"), cx),
+        key_binding(
+            "secondary-alt-enter",
+            ReplaceAllMatches,
+            Some("FindBar"),
+            cx,
+        ),
+        // Browser surface. Deeper than "Launcher", so while focus is on the
+        // page or its address bar the browser reads the platform's
+        // conventional navigation shortcuts; the same keys elsewhere
+        // keep their app meanings. The clipboard trio is rebound
+        // because GPUI's window view claims key equivalents before
+        // AppKit can walk the responder chain into the webview.
+        key_binding("secondary-l", FocusBrowserAddress, Some("Browser"), cx),
+        key_binding("secondary-r", BrowserReload, Some("Browser"), cx),
+        key_binding("secondary-shift-r", BrowserHardReload, Some("Browser"), cx),
+        key_binding("secondary-[", BrowserBack, Some("Browser"), cx),
+        key_binding("secondary-]", BrowserForward, Some("Browser"), cx),
+        key_binding("escape", BrowserStop, Some("Browser"), cx),
+        key_binding("secondary-alt-i", BrowserDevtools, Some("Browser"), cx),
+        key_binding("secondary-c", WebviewCopy, Some("Browser"), cx),
+        key_binding("secondary-x", WebviewCut, Some("Browser"), cx),
+        key_binding("secondary-v", WebviewPaste, Some("Browser"), cx),
+        key_binding("secondary-a", WebviewSelectAll, Some("Browser"), cx),
+        key_binding("escape", BrowserAddressCancel, Some("BrowserAddress"), cx),
+        #[cfg(launcher_ghostty)]
+        key_binding("secondary-c", TerminalCopy, Some("Terminal"), cx),
+        #[cfg(launcher_ghostty)]
+        key_binding("secondary-v", TerminalPaste, Some("Terminal"), cx),
+        #[cfg(launcher_ghostty)]
+        key_binding("secondary-a", TerminalSelectAll, Some("Terminal"), cx),
+        key_binding("secondary-k", TerminalClear, Some("Terminal"), cx),
+        #[cfg(launcher_ghostty)]
+        key_binding("secondary-=", TerminalZoomIn, Some("Terminal"), cx),
+        #[cfg(launcher_ghostty)]
+        key_binding("secondary-+", TerminalZoomIn, Some("Terminal"), cx),
+        #[cfg(launcher_ghostty)]
+        key_binding("secondary--", TerminalZoomOut, Some("Terminal"), cx),
+        #[cfg(launcher_ghostty)]
+        key_binding("secondary-0", TerminalZoomReset, Some("Terminal"), cx),
+        key_binding("secondary-t", TerminalNewTab, Some("TerminalPage"), cx),
+        key_binding(
+            "secondary-shift-w",
+            TerminalCloseTab,
+            Some("TerminalPage"),
+            cx,
+        ),
+        key_binding("secondary-d", TerminalSplitRight, Some("TerminalPage"), cx),
+        key_binding(
+            "secondary-shift-d",
+            TerminalSplitDown,
+            Some("TerminalPage"),
+            cx,
+        ),
+        key_binding(
+            "secondary-shift-enter",
+            TerminalTogglePaneZoom,
+            Some("TerminalPage"),
+            cx,
+        ),
+        key_binding(
+            "secondary-alt-left",
+            TerminalFocusPaneLeft,
+            Some("TerminalPage"),
+            cx,
+        ),
+        key_binding(
+            "secondary-alt-right",
+            TerminalFocusPaneRight,
+            Some("TerminalPage"),
+            cx,
+        ),
+        key_binding(
+            "secondary-alt-up",
+            TerminalFocusPaneUp,
+            Some("TerminalPage"),
+            cx,
+        ),
+        key_binding(
+            "secondary-alt-down",
+            TerminalFocusPaneDown,
+            Some("TerminalPage"),
+            cx,
+        ),
+        key_binding(
+            "secondary-alt-[",
+            TerminalFocusPrevPane,
+            Some("TerminalPage"),
+            cx,
+        ),
+        key_binding(
+            "secondary-alt-]",
+            TerminalFocusNextPane,
+            Some("TerminalPage"),
+            cx,
+        ),
+        key_binding(
+            "secondary-ctrl-left",
+            TerminalResizePaneLeft,
+            Some("TerminalPage"),
+            cx,
+        ),
+        key_binding(
+            "secondary-ctrl-right",
+            TerminalResizePaneRight,
+            Some("TerminalPage"),
+            cx,
+        ),
+        key_binding(
+            "secondary-ctrl-up",
+            TerminalResizePaneUp,
+            Some("TerminalPage"),
+            cx,
+        ),
+        key_binding(
+            "secondary-ctrl-down",
+            TerminalResizePaneDown,
+            Some("TerminalPage"),
+            cx,
+        ),
+        key_binding(
+            "secondary-ctrl-=",
+            TerminalEqualizeSplits,
+            Some("TerminalPage"),
+            cx,
+        ),
+        key_binding(
+            "secondary-shift-[",
+            TerminalPrevTab,
+            Some("TerminalPage"),
+            cx,
+        ),
+        key_binding(
+            "secondary-shift-]",
+            TerminalNextTab,
+            Some("TerminalPage"),
+            cx,
+        ),
+        key_binding("secondary-1", TerminalSelectTab1, Some("TerminalPage"), cx),
+        key_binding("secondary-2", TerminalSelectTab2, Some("TerminalPage"), cx),
+        key_binding("secondary-3", TerminalSelectTab3, Some("TerminalPage"), cx),
+        key_binding("secondary-4", TerminalSelectTab4, Some("TerminalPage"), cx),
+        key_binding("secondary-5", TerminalSelectTab5, Some("TerminalPage"), cx),
+        key_binding("secondary-6", TerminalSelectTab6, Some("TerminalPage"), cx),
+        key_binding("secondary-7", TerminalSelectTab7, Some("TerminalPage"), cx),
+        key_binding("secondary-8", TerminalSelectTab8, Some("TerminalPage"), cx),
+        key_binding("secondary-9", TerminalSelectTab9, Some("TerminalPage"), cx),
+    ]);
+}
 
 const DEFAULT_WINDOW_WIDTH: f32 = 1380.0;
 const DEFAULT_WINDOW_HEIGHT: f32 = 880.0;
@@ -263,16 +591,7 @@ pub fn run_with_daemon_token(token: Option<String>) {
                     launcher_diagnostics::failed("desktop.fonts_failed", error.root_cause())
                 })
                 .expect("failed to register bundled fonts");
-            crate::input::init(cx);
-            crate::ui::menu::init(cx);
-            crate::app::init_composer_autocomplete(cx);
-            crate::app::init_command_palette(cx);
-            crate::app::init_commit_dialog_keys(cx);
-            crate::app::init_goal_dialog_keys(cx);
-            crate::app::init_image_preview_keys(cx);
-            crate::app::init_provider_editor_keys(cx);
-            crate::app::init_sidebar_keys(cx);
-            crate::app::init_terminal_page_keys(cx);
+            init_key_bindings(cx);
             crate::theme::init(cx);
             crate::platform::init_reduce_motion(cx);
 
@@ -289,177 +608,6 @@ pub fn run_with_daemon_token(token: Option<String>) {
             });
             cx.on_action(|_: &About, _| crate::platform::show_about_panel());
 
-            cx.bind_keys([
-                // `secondary` is Command on macOS and Control elsewhere.
-                KeyBinding::new("secondary-q", Quit, None),
-                KeyBinding::new("secondary-w", CloseWindow, None),
-                KeyBinding::new("secondary-n", NewSession, None),
-                KeyBinding::new("secondary-o", NewProject, None),
-                KeyBinding::new("secondary-,", OpenSettings, None),
-                KeyBinding::new("secondary-b", ToggleSidebar, None),
-                KeyBinding::new("secondary-shift-b", ToggleRightPanel, None),
-                KeyBinding::new("secondary-k", ToggleCommandPalette, None),
-                KeyBinding::new("secondary-alt-shift-f", ToggleFpsCounter, None),
-                KeyBinding::new("secondary-[", NavigateBack, Some("Launcher")),
-                KeyBinding::new("secondary-]", NavigateForward, Some("Launcher")),
-                KeyBinding::new("ctrl-tab", SwitchTaskForward, Some("Launcher")),
-                KeyBinding::new("ctrl-shift-tab", SwitchTaskBackward, Some("Launcher")),
-                KeyBinding::new("ctrl-escape", CancelTaskSwitch, Some("Launcher")),
-                KeyBinding::new("ctrl-shift-escape", CancelTaskSwitch, Some("Launcher")),
-                KeyBinding::new("down", SwitchTaskForward, Some("TaskSwitcher")),
-                KeyBinding::new("right", SwitchTaskForward, Some("TaskSwitcher")),
-                KeyBinding::new("up", SwitchTaskBackward, Some("TaskSwitcher")),
-                KeyBinding::new("left", SwitchTaskBackward, Some("TaskSwitcher")),
-                KeyBinding::new("home", SelectFirstTask, Some("TaskSwitcher")),
-                KeyBinding::new("end", SelectLastTask, Some("TaskSwitcher")),
-                KeyBinding::new("enter", ConfirmTaskSwitch, Some("TaskSwitcher")),
-                KeyBinding::new("escape", CancelTaskSwitch, Some("TaskSwitcher")),
-                KeyBinding::new("secondary-l", FocusComposer, None),
-                KeyBinding::new("secondary-/", ToggleModelPicker, None),
-                KeyBinding::new("secondary-u", ToggleUsagePanel, None),
-                KeyBinding::new("secondary-s", SaveFile, None),
-                KeyBinding::new("escape", CancelTurn, Some("Launcher")),
-                KeyBinding::new("secondary-c", CopySelection, Some("Launcher")),
-                // Find and replace in the right panel's file editor, on the
-                // conventional VS Code bindings. The primary shortcut + G cycles matches from
-                // the editor without moving focus to the bar.
-                KeyBinding::new("secondary-f", OpenFind, Some("Launcher")),
-                // The text input's macOS-style Ctrl-F caret binding is more
-                // specific than Launcher's root context. Reassert the platform
-                // primary shortcut for inputs inside this window so Ctrl-F
-                // remains find-in-page on Linux/Windows while Cmd-F keeps the
-                // native behavior on macOS.
-                KeyBinding::new("secondary-f", OpenFind, Some("Launcher > TextInput")),
-                KeyBinding::new("secondary-alt-f", OpenFindReplace, Some("Launcher")),
-                KeyBinding::new("secondary-g", FindNext, Some("Launcher")),
-                KeyBinding::new("secondary-shift-g", FindPrevious, Some("Launcher")),
-                // Scoped to the editor pane: escape closes the bar there and
-                // falls through to CancelTurn anywhere else.
-                KeyBinding::new("escape", CloseFind, Some("FileEditorPane")),
-                KeyBinding::new("escape", CloseFind, Some("FindBar")),
-                KeyBinding::new(
-                    "secondary-alt-c",
-                    ToggleFindCaseSensitive,
-                    Some("FileEditorPane"),
-                ),
-                KeyBinding::new(
-                    "secondary-alt-w",
-                    ToggleFindWholeWord,
-                    Some("FileEditorPane"),
-                ),
-                KeyBinding::new("secondary-alt-r", ToggleFindRegex, Some("FileEditorPane")),
-                KeyBinding::new("shift-enter", FindPrevious, Some("FindBar")),
-                KeyBinding::new("secondary-alt-enter", ReplaceAllMatches, Some("FindBar")),
-                // Browser surface. Deeper than "Launcher", so while focus is on the
-                // page or its address bar the browser reads the platform's
-                // conventional navigation shortcuts; the same keys elsewhere
-                // keep their app meanings. The clipboard trio is rebound
-                // because GPUI's window view claims key equivalents before
-                // AppKit can walk the responder chain into the webview.
-                KeyBinding::new("secondary-l", FocusBrowserAddress, Some("Browser")),
-                KeyBinding::new("secondary-r", BrowserReload, Some("Browser")),
-                KeyBinding::new("secondary-shift-r", BrowserHardReload, Some("Browser")),
-                KeyBinding::new("secondary-[", BrowserBack, Some("Browser")),
-                KeyBinding::new("secondary-]", BrowserForward, Some("Browser")),
-                KeyBinding::new("escape", BrowserStop, Some("Browser")),
-                KeyBinding::new("secondary-alt-i", BrowserDevtools, Some("Browser")),
-                KeyBinding::new("secondary-c", WebviewCopy, Some("Browser")),
-                KeyBinding::new("secondary-x", WebviewCut, Some("Browser")),
-                KeyBinding::new("secondary-v", WebviewPaste, Some("Browser")),
-                KeyBinding::new("secondary-a", WebviewSelectAll, Some("Browser")),
-                KeyBinding::new("escape", BrowserAddressCancel, Some("BrowserAddress")),
-                #[cfg(launcher_ghostty)]
-                KeyBinding::new("secondary-c", TerminalCopy, Some("Terminal")),
-                #[cfg(launcher_ghostty)]
-                KeyBinding::new("secondary-v", TerminalPaste, Some("Terminal")),
-                #[cfg(launcher_ghostty)]
-                KeyBinding::new("secondary-a", TerminalSelectAll, Some("Terminal")),
-                KeyBinding::new("secondary-k", TerminalClear, Some("Terminal")),
-                #[cfg(launcher_ghostty)]
-                KeyBinding::new("secondary-=", TerminalZoomIn, Some("Terminal")),
-                #[cfg(launcher_ghostty)]
-                KeyBinding::new("secondary-+", TerminalZoomIn, Some("Terminal")),
-                #[cfg(launcher_ghostty)]
-                KeyBinding::new("secondary--", TerminalZoomOut, Some("Terminal")),
-                #[cfg(launcher_ghostty)]
-                KeyBinding::new("secondary-0", TerminalZoomReset, Some("Terminal")),
-                KeyBinding::new("secondary-t", TerminalNewTab, Some("TerminalPage")),
-                KeyBinding::new("secondary-shift-w", TerminalCloseTab, Some("TerminalPage")),
-                KeyBinding::new("secondary-d", TerminalSplitRight, Some("TerminalPage")),
-                KeyBinding::new("secondary-shift-d", TerminalSplitDown, Some("TerminalPage")),
-                KeyBinding::new(
-                    "secondary-shift-enter",
-                    TerminalTogglePaneZoom,
-                    Some("TerminalPage"),
-                ),
-                KeyBinding::new(
-                    "secondary-alt-left",
-                    TerminalFocusPaneLeft,
-                    Some("TerminalPage"),
-                ),
-                KeyBinding::new(
-                    "secondary-alt-right",
-                    TerminalFocusPaneRight,
-                    Some("TerminalPage"),
-                ),
-                KeyBinding::new(
-                    "secondary-alt-up",
-                    TerminalFocusPaneUp,
-                    Some("TerminalPage"),
-                ),
-                KeyBinding::new(
-                    "secondary-alt-down",
-                    TerminalFocusPaneDown,
-                    Some("TerminalPage"),
-                ),
-                KeyBinding::new(
-                    "secondary-alt-[",
-                    TerminalFocusPrevPane,
-                    Some("TerminalPage"),
-                ),
-                KeyBinding::new(
-                    "secondary-alt-]",
-                    TerminalFocusNextPane,
-                    Some("TerminalPage"),
-                ),
-                KeyBinding::new(
-                    "secondary-ctrl-left",
-                    TerminalResizePaneLeft,
-                    Some("TerminalPage"),
-                ),
-                KeyBinding::new(
-                    "secondary-ctrl-right",
-                    TerminalResizePaneRight,
-                    Some("TerminalPage"),
-                ),
-                KeyBinding::new(
-                    "secondary-ctrl-up",
-                    TerminalResizePaneUp,
-                    Some("TerminalPage"),
-                ),
-                KeyBinding::new(
-                    "secondary-ctrl-down",
-                    TerminalResizePaneDown,
-                    Some("TerminalPage"),
-                ),
-                KeyBinding::new(
-                    "secondary-ctrl-=",
-                    TerminalEqualizeSplits,
-                    Some("TerminalPage"),
-                ),
-                KeyBinding::new("secondary-shift-[", TerminalPrevTab, Some("TerminalPage")),
-                KeyBinding::new("secondary-shift-]", TerminalNextTab, Some("TerminalPage")),
-                KeyBinding::new("secondary-1", TerminalSelectTab1, Some("TerminalPage")),
-                KeyBinding::new("secondary-2", TerminalSelectTab2, Some("TerminalPage")),
-                KeyBinding::new("secondary-3", TerminalSelectTab3, Some("TerminalPage")),
-                KeyBinding::new("secondary-4", TerminalSelectTab4, Some("TerminalPage")),
-                KeyBinding::new("secondary-5", TerminalSelectTab5, Some("TerminalPage")),
-                KeyBinding::new("secondary-6", TerminalSelectTab6, Some("TerminalPage")),
-                KeyBinding::new("secondary-7", TerminalSelectTab7, Some("TerminalPage")),
-                KeyBinding::new("secondary-8", TerminalSelectTab8, Some("TerminalPage")),
-                KeyBinding::new("secondary-9", TerminalSelectTab9, Some("TerminalPage")),
-            ]);
-
             // Unlike AppKit, Linux has no Dock activation path that can
             // restore a hidden last window. Follow Zed's GPUI precedent and
             // terminate when the final window closes.
@@ -472,117 +620,124 @@ pub fn run_with_daemon_token(token: Option<String>) {
             .detach();
 
             let (window_bounds, display_id) = restored_window_placement(cx);
-            let window = cx
-                .open_window(
-                    WindowOptions {
-                        titlebar: Some(TitlebarOptions {
-                            title: Some(APP_NAME.into()),
-                            // Windows creates the window without `WS_CAPTION`
-                            // either way; asking for the transparent titlebar
-                            // is what extends the client area over the frame
-                            // so Launcher's own header can host the caption
-                            // buttons and drag region.
-                            appears_transparent: cfg!(any(
-                                target_os = "macos",
-                                target_os = "windows"
-                            )),
-                            traffic_light_position: cfg!(target_os = "macos")
-                                .then(|| point(px(TRAFFIC_LIGHT_INSET), px(TRAFFIC_LIGHT_INSET))),
-                        }),
-                        // Launcher moves its custom macOS titlebar explicitly. Keep
-                        // the NSWindow movable so native controls and Window-menu
-                        // tiling remain enabled.
-                        is_movable: true,
-                        app_owns_titlebar_drag: cfg!(target_os = "macos"),
-                        window_background: if cfg!(target_os = "macos") {
-                            WindowBackgroundAppearance::Blurred
-                        } else {
-                            WindowBackgroundAppearance::Opaque
-                        },
-                        app_id: Some(APP_ID.to_owned()),
-                        // GPUI defaults to compositor/server decorations. If a
-                        // Wayland compositor declines them, it reports the
-                        // client fallback and Launcher renders that frame itself.
-                        #[cfg(target_os = "linux")]
-                        icon: crate::platform::linux_app_icon(),
-                        window_bounds: Some(window_bounds),
-                        display_id,
-                        window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
-                        ..Default::default()
+            let open_window = cx.open_window(
+                WindowOptions {
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(APP_NAME.into()),
+                        // Windows creates the window without `WS_CAPTION`
+                        // either way; asking for the transparent titlebar
+                        // is what extends the client area over the frame
+                        // so Launcher's own header can host the caption
+                        // buttons and drag region.
+                        appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
+                        traffic_light_position: cfg!(target_os = "macos")
+                            .then(|| point(px(TRAFFIC_LIGHT_INSET), px(TRAFFIC_LIGHT_INSET))),
+                    }),
+                    // Launcher moves its custom macOS titlebar explicitly. Keep
+                    // the NSWindow movable so native controls and Window-menu
+                    // tiling remain enabled.
+                    is_movable: true,
+                    app_owns_titlebar_drag: cfg!(target_os = "macos"),
+                    window_background: if cfg!(target_os = "macos") {
+                        WindowBackgroundAppearance::Blurred
+                    } else {
+                        WindowBackgroundAppearance::Opaque
                     },
-                    move |window, cx| {
-                        crate::platform::configure_main_window_close_behavior(window, cx);
-                        let launcher = Launcher::new(window, cx, daemon);
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            let view = launcher.downgrade();
-                            window.on_window_should_close(cx, move |window, cx| {
-                                view.update(cx, |launcher, cx| {
-                                    if launcher.can_close_immediately() {
-                                        return true;
-                                    }
-                                    launcher.request_quit(window, cx);
-                                    false
-                                })
-                                .unwrap_or(true)
-                            });
-                        }
-                        let composer_focus = launcher.read(cx).composer_focus(cx);
-                        window.focus(&composer_focus, cx);
-                        launcher
-                    },
-                )
-                .inspect_err(|error| {
-                    launcher_diagnostics::failed("desktop.window_failed", error.root_cause())
-                })
-                .expect("failed to open Launcher window");
+                    app_id: Some(APP_ID.to_owned()),
+                    // GPUI defaults to compositor/server decorations. If a
+                    // Wayland compositor declines them, it reports the
+                    // client fallback and Launcher renders that frame itself.
+                    #[cfg(target_os = "linux")]
+                    icon: crate::platform::linux_app_icon(),
+                    window_bounds: Some(window_bounds),
+                    display_id,
+                    window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    crate::platform::configure_main_window_close_behavior(window, cx);
+                    let launcher = Launcher::new(window, cx, daemon);
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let view = launcher.downgrade();
+                        window.on_window_should_close(cx, move |window, cx| {
+                            view.update(cx, |launcher, cx| {
+                                if launcher.can_close_immediately() {
+                                    return true;
+                                }
+                                launcher.request_quit(window, cx);
+                                false
+                            })
+                            .unwrap_or(true)
+                        });
+                    }
+                    let composer_focus = launcher.read(cx).composer_focus(cx);
+                    window.focus(&composer_focus, cx);
+                    launcher
+                },
+            );
+            cx.spawn(async move |cx| {
+                let window = open_window
+                    .await
+                    .inspect_err(|error| {
+                        launcher_diagnostics::failed("desktop.window_failed", error.root_cause())
+                    })
+                    .expect("failed to open Launcher window");
+                cx.update(|cx| main_window_opened(window, updater_available, started, cx));
+            })
+            .detach();
+        });
+    launcher_diagnostics::finish();
+}
 
-            cx.on_action(move |_: &Quit, cx| {
-                if window
-                    .update(cx, |launcher, window, cx| launcher.request_quit(window, cx))
-                    .is_err()
-                {
-                    cx.quit();
-                }
-            });
-            cx.on_system_notification_response({
-                let window = window;
-                move |response, cx| {
-                    let Some(session_id) = crate::app::task_id_from_notification_tag(&response.tag)
-                    else {
-                        return;
-                    };
-                    window
-                        .update(cx, |launcher, window, cx| {
-                            launcher.open_task_from_notification(session_id, cx);
-                            window.activate_window();
-                            cx.activate(true);
-                        })
-                        .ok();
-                    cx.dismiss_system_notification(&response.tag);
-                }
-            });
-
+fn main_window_opened(
+    window: gpui::WindowHandle<Launcher>,
+    updater_available: bool,
+    started: std::time::Instant,
+    cx: &mut App,
+) {
+    cx.on_action(move |_: &Quit, cx| {
+        if window
+            .update(cx, |launcher, window, cx| launcher.request_quit(window, cx))
+            .is_err()
+        {
+            cx.quit();
+        }
+    });
+    cx.on_system_notification_response({
+        let window = window;
+        move |response, cx| {
+            let Some(session_id) = crate::app::task_id_from_notification_tag(&response.tag) else {
+                return;
+            };
             window
-                .update(cx, |_, window, cx| {
-                    crate::platform::sync_scene_overlay_cursor_rects(window);
-                    crate::platform::configure_sidebar_material(
-                        window,
-                        crate::theme::Theme::current(cx).is_dark,
-                    );
+                .update(cx, |launcher, window, cx| {
+                    launcher.open_task_from_notification(session_id, cx);
+                    window.activate_window();
                     cx.activate(true);
                 })
                 .ok();
+            cx.dismiss_system_notification(&response.tag).detach();
+        }
+    });
 
-            set_app_menus(cx, updater_available);
-            // A Linux handoff retains the previous prefix until this freshly
-            // relaunched build has successfully opened its main window.
-            crate::updater::signal_relaunch_ready();
-            let mut event = launcher_diagnostics::Event::new("desktop.window_ready");
-            event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
-            event.emit();
-        });
-    launcher_diagnostics::finish();
+    window
+        .update(cx, |_, window, cx| {
+            crate::platform::configure_sidebar_material(
+                window,
+                crate::theme::Theme::current(cx).is_dark,
+            );
+            cx.activate(true);
+        })
+        .ok();
+
+    set_app_menus(cx, updater_available);
+    // A Linux handoff retains the previous prefix until this freshly
+    // relaunched build has successfully opened its main window.
+    crate::updater::signal_relaunch_ready();
+    let mut event = launcher_diagnostics::Event::new("desktop.window_ready");
+    event.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+    event.emit();
 }
 
 /// Rebuild the native menu bar in the active locale. GPUI menus own their
@@ -653,4 +808,235 @@ pub(crate) fn set_app_menus(cx: &mut App, updater_available: bool) {
             ],
         },
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read src directory") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn parse_en_placeholders(yaml: &str) -> BTreeMap<String, BTreeSet<String>> {
+        let mut map = BTreeMap::new();
+        let mut current_key: Option<String> = None;
+        for line in yaml.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("_version:") {
+                continue;
+            }
+            if !line.starts_with(' ') && !line.starts_with('\t') {
+                if let Some(key) = trimmed.strip_suffix(':') {
+                    current_key = Some(key.trim().trim_matches('"').to_owned());
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("en:")
+                && let Some(key) = current_key.clone()
+            {
+                let mut vars = BTreeSet::new();
+                let mut slice = rest;
+                while let Some(start) = slice.find("%{") {
+                    let after = &slice[start + 2..];
+                    let Some(end) = after.find('}') else {
+                        break;
+                    };
+                    vars.insert(after[..end].to_owned());
+                    slice = &after[end + 1..];
+                }
+                map.insert(key, vars);
+            }
+        }
+        map
+    }
+
+    fn top_level_named_args(args: &str) -> BTreeSet<String> {
+        let mut result = BTreeSet::new();
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let bytes = args.as_bytes();
+        let mut i = 0;
+        let mut segment_start = 0;
+        let mut segments = Vec::new();
+        while i < bytes.len() {
+            let ch = bytes[i] as char;
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+            } else {
+                match ch {
+                    '"' => in_string = true,
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => {
+                        segments.push(&args[segment_start..i]);
+                        segment_start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        segments.push(&args[segment_start..]);
+        for seg in segments {
+            if let Some((lhs, _)) = seg.split_once('=') {
+                let name = lhs.trim();
+                if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    result.insert(name.to_owned());
+                }
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn desktop_tr_calls_resolve_keys_and_pass_all_placeholders() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let app_yml = std::fs::read_to_string(root.join("locales/app.yml")).expect("read app.yml");
+        let placeholders = parse_en_placeholders(&app_yml);
+        assert!(
+            !placeholders.is_empty(),
+            "expected entries in locales/app.yml"
+        );
+
+        let mut files = Vec::new();
+        collect_rs_files(&root.join("src"), &mut files);
+
+        let mut problems = Vec::new();
+        for file in files {
+            let content = std::fs::read_to_string(&file).expect("read rust source");
+            let bytes = content.as_bytes();
+            let mut idx = 0;
+            while idx < bytes.len() {
+                let rem = &bytes[idx..];
+                let macro_len = if rem.starts_with(concat!("tr", "!(").as_bytes()) {
+                    4
+                } else if rem.starts_with(concat!("tr_cow", "!(").as_bytes()) {
+                    8
+                } else {
+                    idx += 1;
+                    continue;
+                };
+                if idx > 0 {
+                    let prev = bytes[idx - 1] as char;
+                    if prev.is_ascii_alphanumeric() || matches!(prev, '_' | '"' | '\'') {
+                        idx += 1;
+                        continue;
+                    }
+                }
+                let call_start = idx + macro_len;
+                let mut pos = call_start;
+                let mut depth = 1usize;
+                let mut in_string = false;
+                let mut escaped = false;
+                while pos < bytes.len() && depth > 0 {
+                    let ch = bytes[pos] as char;
+                    if in_string {
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == '"' {
+                            in_string = false;
+                        }
+                    } else {
+                        match ch {
+                            '"' => in_string = true,
+                            '(' => depth += 1,
+                            ')' => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    pos += 1;
+                }
+                let inner = content[call_start..pos.saturating_sub(1)].trim();
+                if let Some(after_quote) = inner.strip_prefix('"')
+                    && let Some(end_quote) = after_quote.find('"')
+                {
+                    let key = &after_quote[..end_quote];
+                    let rest = after_quote[end_quote + 1..].trim();
+                    let rest = rest.strip_prefix(',').unwrap_or(rest);
+                    let line = content[..idx].bytes().filter(|&b| b == b'\n').count() + 1;
+                    match placeholders.get(key) {
+                        None => {
+                            problems.push(format!("{}:{line}: unknown key {key:?}", file.display()))
+                        }
+                        Some(expected) => {
+                            let passed = top_level_named_args(rest);
+                            if &passed != expected {
+                                problems.push(format!(
+                                    "{}:{line}: key {key:?} expects placeholders {expected:?}, got {passed:?}",
+                                    file.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+                idx = call_start;
+            }
+        }
+
+        assert!(
+            problems.is_empty(),
+            "desktop i18n call mismatches:\n{}",
+            problems.join("\n")
+        );
+    }
+
+    #[derive(Default)]
+    struct ReservedActions(std::cell::RefCell<Vec<std::any::TypeId>>);
+
+    impl super::ReserveShortcuts for ReservedActions {
+        fn reserve<A: gpui::Action>(&self) {
+            self.0.borrow_mut().push(std::any::TypeId::of::<A>());
+        }
+    }
+
+    #[gpui::test]
+    fn reserved_shortcuts_are_all_chords(cx: &mut gpui::TestAppContext) {
+        let reserved = ReservedActions::default();
+        super::reserve_browser_shortcuts(&reserved);
+        super::reserve_terminal_shortcuts(&reserved);
+        let reserved: BTreeSet<_> = reserved.0.into_inner().into_iter().collect();
+        cx.update(|cx| {
+            super::init_key_bindings(cx);
+            let keymap = cx.key_bindings();
+            let mut bound = BTreeSet::new();
+            for binding in keymap.borrow().bindings() {
+                let action = binding.action().as_any().type_id();
+                if !reserved.contains(&action) {
+                    continue;
+                }
+                bound.insert(action);
+                for keystroke in binding.keystrokes() {
+                    let modifiers = keystroke.inner().modifiers;
+                    assert!(
+                        modifiers.platform || modifiers.control,
+                        "reserving {} would take {:?} from native views",
+                        binding.action().name(),
+                        keystroke.inner(),
+                    );
+                }
+            }
+            // Ghostty's editing and font-size bindings only exist with Ghostty.
+            if cfg!(launcher_ghostty) {
+                assert_eq!(bound, reserved, "every reserved action has a binding");
+            } else {
+                assert!(bound.len() > reserved.len() / 2);
+            }
+        });
+    }
 }

@@ -9,10 +9,11 @@
 
 use std::path::PathBuf;
 
-use gpui::{FocusHandle, KeyBinding, actions, relative};
+use gpui::{FocusHandle, actions, relative};
 use launcher_protocol::provider_inspect::{McpTransportKind, ProviderMcpConfig};
 
 use super::*;
+use crate::platform::key_binding;
 
 actions!(
     launcher_provider_editor,
@@ -24,17 +25,19 @@ const DIALOG_INPUT_CONTEXT: &str = "ProviderEditor > TextInput";
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new(
+        key_binding(
             "secondary-enter",
             ConfirmProviderEditor,
             Some(DIALOG_INPUT_CONTEXT),
+            cx,
         ),
-        KeyBinding::new(
+        key_binding(
             "secondary-enter",
             ConfirmProviderEditor,
             Some(DIALOG_CONTEXT),
+            cx,
         ),
-        KeyBinding::new("escape", DismissProviderEditor, Some(DIALOG_CONTEXT)),
+        key_binding("escape", DismissProviderEditor, Some(DIALOG_CONTEXT), cx),
     ]);
 }
 

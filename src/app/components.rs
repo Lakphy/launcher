@@ -631,7 +631,7 @@ pub(super) fn render_message(params: MessageRender) -> AnyElement {
                                             let wheel_scroll = viewport.scroll_handle.clone();
                                             body.overflow_y_scroll()
                                                 .track_scroll(&viewport.scroll_handle)
-                                                .on_scroll_wheel(move |_, _, cx| {
+                                                .on_scroll(move |_, _, cx| {
                                                     contain_scroll(&wheel_scroll, cx);
                                                 })
                                         })

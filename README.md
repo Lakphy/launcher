@@ -6,7 +6,7 @@ modifications are licensed under the GNU GPL v3.0 only. See [NOTICE](NOTICE)
 and [LICENSE](LICENSE). There is no warranty.
 
 Launcher is a fast, native desktop app for working with local coding agents. It is
-built in Rust with [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)
+built in Rust with [GPUI](https://github.com/zed-industries/gpui)
 and keeps projects, sessions, transcripts on your machine.
 
 ## Install
@@ -179,7 +179,7 @@ native crashes.
 ## Development
 
 Development is supported on macOS, Linux, and Windows and requires
-[Rust 1.96.1 or newer](https://www.rust-lang.org/tools/install) and the
+[Rust 1.100.1 or newer](https://www.rust-lang.org/tools/install) and the
 [Bun](https://bun.sh/) version pinned in [package.json](package.json).
 Linux supports both Wayland and X11, and Windows needs the MSVC toolchain.
 Install the native build prerequisites listed in

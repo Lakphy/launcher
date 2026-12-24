@@ -2,7 +2,7 @@
 //!
 //! There is nothing to parse here: provider payloads are normalized into
 //! unified-diff bodies when the tool event arrives, and
-//! [`review_diff::from_file_changes`] turns those into the same positioned,
+//! [`review_diff::from_file_changes_limited`] turns those into the same positioned,
 //! syntax-tokenized rows the Review panel reads. This module only decides how
 //! much of that snapshot a transcript row should carry.
 

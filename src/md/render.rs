@@ -1243,13 +1243,6 @@ impl<'a> Ctx<'a> {
 /// selection geometry and find-in-page bounds stay exact.
 struct ViewportCulled(AnyElement);
 
-impl IntoElement for ViewportCulled {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl gpui::Element for ViewportCulled {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -1476,13 +1469,6 @@ fn local_line_veil_spans(
         }
     }
     out
-}
-
-impl IntoElement for CachedWrappedText {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl gpui::Element for CachedWrappedText {
@@ -2460,13 +2446,6 @@ enum MarkdownBlocksLayout {
     Full {
         children: Vec<(AnyElement, gpui::LayoutId, f32)>,
     },
-}
-
-impl IntoElement for MarkdownBlocks {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl gpui::Element for MarkdownBlocks {
@@ -4337,13 +4316,6 @@ enum VirtualizedTableLayout {
     },
 }
 
-impl IntoElement for VirtualizedTableBody {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl gpui::Element for VirtualizedTableBody {
     type RequestLayoutState = VirtualizedTableLayout;
     type PrepaintState = Vec<AnyElement>;
@@ -5135,10 +5107,17 @@ mod tests {
 
     #[test]
     fn bundled_google_sans_and_code_weights_resolve_distinctly() {
+        // Tests run off the main thread, where the macOS platform cannot be
+        // created; CoreText's text system needs no platform.
+        #[cfg(target_os = "macos")]
+        let platform_text_system: std::sync::Arc<dyn gpui::PlatformTextSystem> =
+            std::sync::Arc::new(gpui_platform_apple::AppleTextSystem::new());
         // Windows headless mode installs NoopTextSystem, which returns the same
         // FontId for every face. Use DirectWrite there, without opening a window.
-        let platform = gpui_platform::current_platform(!cfg!(target_os = "windows"));
-        let text_system = gpui::TextSystem::new(platform.text_system());
+        #[cfg(not(target_os = "macos"))]
+        let platform_text_system =
+            gpui_platform::current_platform(!cfg!(target_os = "windows")).text_system();
+        let text_system = gpui::TextSystem::new(platform_text_system);
         crate::assets::register_fonts_with(&text_system).expect("bundled fonts should register");
 
         let mut regular = crate::assets::sans_font();

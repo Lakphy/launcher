@@ -4,16 +4,16 @@ use std::time::{Duration, Instant};
 
 use crate::md::highlight::{self, Lang, TokenClass};
 use crate::persistence::ComposerDraft;
+use crate::platform::key_binding;
 use crate::ui::menu::{ContextMenuHandle, MenuItem, context_menu};
 use crate::ui::scrollbar::{self, ScrollbarState};
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, DispatchPhase, Element,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement, KeyBinding, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ScrollHandle, SharedString, StyledText, Subscription, Task, TextLayout, TextRun,
-    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
-    size,
+    Focusable, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollHandle,
+    SharedString, StyledText, Subscription, Task, TextLayout, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -80,154 +80,190 @@ const CURSOR_BLINK_PAUSE: Duration = Duration::from_millis(300);
 /// `docs/text-field-keys.md`.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("backspace", Backspace, Some("TextInput")),
-        KeyBinding::new("delete", Delete, Some("TextInput")),
+        key_binding("backspace", Backspace, Some("TextInput"), cx),
+        key_binding("delete", Delete, Some("TextInput"), cx),
         // Bindings match modifiers exactly, so an unbound shift chord would
         // swallow the keystroke; native fields treat it as a plain delete.
-        KeyBinding::new("shift-backspace", Backspace, Some("TextInput")),
-        KeyBinding::new("shift-delete", Delete, Some("TextInput")),
-        KeyBinding::new("alt-backspace", DeleteToPreviousWord, Some("TextInput")),
-        KeyBinding::new("alt-delete", DeleteToNextWord, Some("TextInput")),
-        KeyBinding::new("left", Left, Some("TextInput")),
-        KeyBinding::new("right", Right, Some("TextInput")),
-        KeyBinding::new("up", Up, Some("TextInput")),
-        KeyBinding::new("down", Down, Some("TextInput")),
-        KeyBinding::new("shift-left", SelectLeft, Some("TextInput")),
-        KeyBinding::new("shift-right", SelectRight, Some("TextInput")),
+        key_binding("shift-backspace", Backspace, Some("TextInput"), cx),
+        key_binding("shift-delete", Delete, Some("TextInput"), cx),
+        key_binding("alt-backspace", DeleteToPreviousWord, Some("TextInput"), cx),
+        key_binding("alt-delete", DeleteToNextWord, Some("TextInput"), cx),
+        key_binding("left", Left, Some("TextInput"), cx),
+        key_binding("right", Right, Some("TextInput"), cx),
+        key_binding("up", Up, Some("TextInput"), cx),
+        key_binding("down", Down, Some("TextInput"), cx),
+        key_binding("shift-left", SelectLeft, Some("TextInput"), cx),
+        key_binding("shift-right", SelectRight, Some("TextInput"), cx),
         // Home and End are platform-split below: macOS points them at the
         // document, Windows and the Linux desktops at the line.
         //
         // Shift extends by one rendered row, and past the first or last row it
         // reaches the field's own start or end the way a native field does.
-        KeyBinding::new("shift-up", SelectUp, Some("TextInput")),
-        KeyBinding::new("shift-down", SelectDown, Some("TextInput")),
-        KeyBinding::new("alt-left", MoveToPreviousWord, Some("TextInput")),
-        KeyBinding::new("alt-right", MoveToNextWord, Some("TextInput")),
-        KeyBinding::new("alt-shift-left", SelectToPreviousWord, Some("TextInput")),
-        KeyBinding::new("alt-shift-right", SelectToNextWord, Some("TextInput")),
-        KeyBinding::new("secondary-a", SelectAll, Some("TextInput")),
-        KeyBinding::new("secondary-v", Paste, Some("TextInput")),
-        KeyBinding::new("secondary-c", Copy, Some("TextInput")),
-        KeyBinding::new("secondary-x", Cut, Some("TextInput")),
-        KeyBinding::new("secondary-z", Undo, Some("TextInput")),
-        KeyBinding::new("secondary-shift-z", Redo, Some("TextInput")),
-        KeyBinding::new("enter", Enter, Some("TextInput")),
-        KeyBinding::new("shift-enter", Newline, Some("TextInput")),
+        key_binding("shift-up", SelectUp, Some("TextInput"), cx),
+        key_binding("shift-down", SelectDown, Some("TextInput"), cx),
+        key_binding("alt-left", MoveToPreviousWord, Some("TextInput"), cx),
+        key_binding("alt-right", MoveToNextWord, Some("TextInput"), cx),
+        key_binding(
+            "alt-shift-left",
+            SelectToPreviousWord,
+            Some("TextInput"),
+            cx,
+        ),
+        key_binding("alt-shift-right", SelectToNextWord, Some("TextInput"), cx),
+        key_binding("secondary-a", SelectAll, Some("TextInput"), cx),
+        key_binding("secondary-v", Paste, Some("TextInput"), cx),
+        key_binding("secondary-c", Copy, Some("TextInput"), cx),
+        key_binding("secondary-x", Cut, Some("TextInput"), cx),
+        key_binding("secondary-z", Undo, Some("TextInput"), cx),
+        key_binding("secondary-shift-z", Redo, Some("TextInput"), cx),
+        key_binding("enter", Enter, Some("TextInput"), cx),
+        key_binding("shift-enter", Newline, Some("TextInput"), cx),
         // Native field editors take ctrl-enter and alt-enter as a literal line
         // break where Enter itself would submit.
-        KeyBinding::new("ctrl-enter", Newline, Some("TextInput")),
-        KeyBinding::new("alt-enter", Newline, Some("TextInput")),
+        key_binding("ctrl-enter", Newline, Some("TextInput"), cx),
+        key_binding("alt-enter", Newline, Some("TextInput"), cx),
         // While a turn is running, Enter queues a follow-up; the platform's
         // primary modifier + Enter injects it when the provider supports it.
-        KeyBinding::new("secondary-enter", SubmitSteer, Some("TextInput")),
+        key_binding("secondary-enter", SubmitSteer, Some("TextInput"), cx),
         // Two-stage escape for fields that opt in via `clear_on_escape`:
         // the handler propagates when the field is empty (or not opted in),
         // and the keystroke falls through to the surface's own escape —
         // dismiss a popover, close the palette, cancel the turn.
-        KeyBinding::new("escape", Clear, Some("TextInput")),
+        key_binding("escape", Clear, Some("TextInput"), cx),
         // Native text views scroll on these. A field that cannot move gives
         // the key back, which is what lets the transcript page.
-        KeyBinding::new("pageup", PageUp, Some("TextInput")),
-        KeyBinding::new("pagedown", PageDown, Some("TextInput")),
+        key_binding("pageup", PageUp, Some("TextInput"), cx),
+        key_binding("pagedown", PageDown, Some("TextInput"), cx),
     ]);
 
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         // Home and End reach the document ends on macOS; the line ends live on
         // the cmd and emacs chords below.
-        KeyBinding::new("home", Home, Some("TextInput")),
-        KeyBinding::new("end", End, Some("TextInput")),
-        KeyBinding::new("shift-home", SelectToStart, Some("TextInput")),
-        KeyBinding::new("shift-end", SelectToEnd, Some("TextInput")),
+        key_binding("home", Home, Some("TextInput"), cx),
+        key_binding("end", End, Some("TextInput"), cx),
+        key_binding("shift-home", SelectToStart, Some("TextInput"), cx),
+        key_binding("shift-end", SelectToEnd, Some("TextInput"), cx),
         // cmd-backspace clears the line, not the whole field: a stray chord in
         // a long draft should cost one line, not the draft.
-        KeyBinding::new("cmd-backspace", DeleteToLineStart, Some("TextInput")),
-        KeyBinding::new("cmd-delete", DeleteToLineEnd, Some("TextInput")),
-        KeyBinding::new("ctrl-h", Backspace, Some("TextInput")),
-        KeyBinding::new("ctrl-d", Delete, Some("TextInput")),
+        key_binding("cmd-backspace", DeleteToLineStart, Some("TextInput"), cx),
+        key_binding("cmd-delete", DeleteToLineEnd, Some("TextInput"), cx),
+        key_binding("ctrl-h", Backspace, Some("TextInput"), cx),
+        key_binding("ctrl-d", Delete, Some("TextInput"), cx),
         // Native macOS maps ctrl-backspace to a (decomposing) backspace and
         // ctrl-forward-delete to a plain forward delete; with shift held as
         // well the chord still deletes.
-        KeyBinding::new("ctrl-backspace", Backspace, Some("TextInput")),
-        KeyBinding::new("ctrl-delete", Delete, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-backspace", Backspace, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-delete", Delete, Some("TextInput")),
+        key_binding("ctrl-backspace", Backspace, Some("TextInput"), cx),
+        key_binding("ctrl-delete", Delete, Some("TextInput"), cx),
+        key_binding("ctrl-shift-backspace", Backspace, Some("TextInput"), cx),
+        key_binding("ctrl-shift-delete", Delete, Some("TextInput"), cx),
         // The emacs kills work on the logical line — `deleteToEndOfParagraph:`
         // in AppKit, the whole input line in readline — so a soft wrap does
         // not stop them; only cmd-backspace/cmd-delete are row-scoped.
-        KeyBinding::new("ctrl-u", DeleteToParagraphStart, Some("TextInput")),
-        KeyBinding::new("ctrl-k", DeleteToParagraphEnd, Some("TextInput")),
+        key_binding("ctrl-u", DeleteToParagraphStart, Some("TextInput"), cx),
+        key_binding("ctrl-k", DeleteToParagraphEnd, Some("TextInput"), cx),
         // Emacs word motion and the ctrl-alt spelling of the word backspace.
-        KeyBinding::new(
+        key_binding(
             "ctrl-alt-backspace",
             DeleteToPreviousWord,
             Some("TextInput"),
+            cx,
         ),
-        KeyBinding::new("ctrl-alt-b", MoveToPreviousWord, Some("TextInput")),
-        KeyBinding::new("ctrl-alt-f", MoveToNextWord, Some("TextInput")),
-        KeyBinding::new("ctrl-alt-shift-b", SelectToPreviousWord, Some("TextInput")),
-        KeyBinding::new("ctrl-alt-shift-f", SelectToNextWord, Some("TextInput")),
-        KeyBinding::new("ctrl-b", Left, Some("TextInput")),
-        KeyBinding::new("ctrl-f", Right, Some("TextInput")),
+        key_binding("ctrl-alt-b", MoveToPreviousWord, Some("TextInput"), cx),
+        key_binding("ctrl-alt-f", MoveToNextWord, Some("TextInput"), cx),
+        key_binding(
+            "ctrl-alt-shift-b",
+            SelectToPreviousWord,
+            Some("TextInput"),
+            cx,
+        ),
+        key_binding("ctrl-alt-shift-f", SelectToNextWord, Some("TextInput"), cx),
+        key_binding("ctrl-b", Left, Some("TextInput"), cx),
+        key_binding("ctrl-f", Right, Some("TextInput"), cx),
         // The vertical half of the emacs motion set, bound system-wide on
         // macOS and previously the only part of it missing here.
-        KeyBinding::new("ctrl-p", Up, Some("TextInput")),
-        KeyBinding::new("ctrl-n", Down, Some("TextInput")),
-        KeyBinding::new("cmd-left", LineStart, Some("TextInput")),
-        KeyBinding::new("cmd-right", LineEnd, Some("TextInput")),
+        key_binding("ctrl-p", Up, Some("TextInput"), cx),
+        key_binding("ctrl-n", Down, Some("TextInput"), cx),
+        key_binding("cmd-left", LineStart, Some("TextInput"), cx),
+        key_binding("cmd-right", LineEnd, Some("TextInput"), cx),
         // `moveToLeftEndOfLine:` / `moveToRightEndOfLine:`. The shift chords
         // below already select to those ends; the plain chords were unbound.
-        KeyBinding::new("ctrl-left", LineStart, Some("TextInput")),
-        KeyBinding::new("ctrl-right", LineEnd, Some("TextInput")),
-        KeyBinding::new("cmd-up", Home, Some("TextInput")),
-        KeyBinding::new("cmd-down", End, Some("TextInput")),
+        key_binding("ctrl-left", LineStart, Some("TextInput"), cx),
+        key_binding("ctrl-right", LineEnd, Some("TextInput"), cx),
+        key_binding("cmd-up", Home, Some("TextInput"), cx),
+        key_binding("cmd-down", End, Some("TextInput"), cx),
         // Like the kills, ctrl-a/ctrl-e are paragraph motion in AppKit
         // (`moveToBeginningOfParagraph:`, which stays put at a start); the row
         // ends belong to cmd-left/right. alt-up/alt-down are the stepping
         // pair (`moveParagraphBackward:`) that keeps going from a start.
-        KeyBinding::new("ctrl-a", ParagraphStart, Some("TextInput")),
-        KeyBinding::new("ctrl-e", ParagraphEnd, Some("TextInput")),
-        KeyBinding::new("alt-up", ParagraphBackward, Some("TextInput")),
-        KeyBinding::new("alt-down", ParagraphForward, Some("TextInput")),
-        KeyBinding::new("shift-cmd-left", SelectToLineStart, Some("TextInput")),
-        KeyBinding::new("shift-cmd-right", SelectToLineEnd, Some("TextInput")),
-        KeyBinding::new("cmd-shift-up", SelectToStart, Some("TextInput")),
-        KeyBinding::new("cmd-shift-down", SelectToEnd, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-a", SelectToParagraphStart, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-e", SelectToParagraphEnd, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-b", SelectLeft, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-f", SelectRight, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-p", SelectUp, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-n", SelectDown, Some("TextInput")),
-        KeyBinding::new("alt-shift-up", SelectParagraphBackward, Some("TextInput")),
-        KeyBinding::new("alt-shift-down", SelectParagraphForward, Some("TextInput")),
+        key_binding("ctrl-a", ParagraphStart, Some("TextInput"), cx),
+        key_binding("ctrl-e", ParagraphEnd, Some("TextInput"), cx),
+        key_binding("alt-up", ParagraphBackward, Some("TextInput"), cx),
+        key_binding("alt-down", ParagraphForward, Some("TextInput"), cx),
+        key_binding("shift-cmd-left", SelectToLineStart, Some("TextInput"), cx),
+        key_binding("shift-cmd-right", SelectToLineEnd, Some("TextInput"), cx),
+        key_binding("cmd-shift-up", SelectToStart, Some("TextInput"), cx),
+        key_binding("cmd-shift-down", SelectToEnd, Some("TextInput"), cx),
+        key_binding(
+            "ctrl-shift-a",
+            SelectToParagraphStart,
+            Some("TextInput"),
+            cx,
+        ),
+        key_binding("ctrl-shift-e", SelectToParagraphEnd, Some("TextInput"), cx),
+        key_binding("ctrl-shift-b", SelectLeft, Some("TextInput"), cx),
+        key_binding("ctrl-shift-f", SelectRight, Some("TextInput"), cx),
+        key_binding("ctrl-shift-p", SelectUp, Some("TextInput"), cx),
+        key_binding("ctrl-shift-n", SelectDown, Some("TextInput"), cx),
+        key_binding(
+            "alt-shift-up",
+            SelectParagraphBackward,
+            Some("TextInput"),
+            cx,
+        ),
+        key_binding(
+            "alt-shift-down",
+            SelectParagraphForward,
+            Some("TextInput"),
+            cx,
+        ),
         // AppKit's ctrl-shift-left/right select to the row ends
         // (`moveToLeftEndOfLineAndModifySelection:`); word-wise selection on
         // ctrl-shift is the Windows and Linux convention, bound below.
-        KeyBinding::new("ctrl-shift-left", SelectToLineStart, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-right", SelectToLineEnd, Some("TextInput")),
+        key_binding("ctrl-shift-left", SelectToLineStart, Some("TextInput"), cx),
+        key_binding("ctrl-shift-right", SelectToLineEnd, Some("TextInput"), cx),
     ]);
 
     // The chords Windows and the Linux desktops share: word motion on ctrl,
     // the line ends on Home/End, and the document ends one modifier up.
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
-        KeyBinding::new("home", LineStart, Some("TextInput")),
-        KeyBinding::new("end", LineEnd, Some("TextInput")),
-        KeyBinding::new("shift-home", SelectToLineStart, Some("TextInput")),
-        KeyBinding::new("shift-end", SelectToLineEnd, Some("TextInput")),
-        KeyBinding::new("ctrl-home", Home, Some("TextInput")),
-        KeyBinding::new("ctrl-end", End, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-home", SelectToStart, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-end", SelectToEnd, Some("TextInput")),
-        KeyBinding::new("ctrl-backspace", DeleteToPreviousWord, Some("TextInput")),
-        KeyBinding::new("ctrl-delete", DeleteToNextWord, Some("TextInput")),
-        KeyBinding::new("ctrl-left", MoveToPreviousWord, Some("TextInput")),
-        KeyBinding::new("ctrl-right", MoveToNextWord, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-left", SelectToPreviousWord, Some("TextInput")),
-        KeyBinding::new("ctrl-shift-right", SelectToNextWord, Some("TextInput")),
+        key_binding("home", LineStart, Some("TextInput"), cx),
+        key_binding("end", LineEnd, Some("TextInput"), cx),
+        key_binding("shift-home", SelectToLineStart, Some("TextInput"), cx),
+        key_binding("shift-end", SelectToLineEnd, Some("TextInput"), cx),
+        key_binding("ctrl-home", Home, Some("TextInput"), cx),
+        key_binding("ctrl-end", End, Some("TextInput"), cx),
+        key_binding("ctrl-shift-home", SelectToStart, Some("TextInput"), cx),
+        key_binding("ctrl-shift-end", SelectToEnd, Some("TextInput"), cx),
+        key_binding(
+            "ctrl-backspace",
+            DeleteToPreviousWord,
+            Some("TextInput"),
+            cx,
+        ),
+        key_binding("ctrl-delete", DeleteToNextWord, Some("TextInput"), cx),
+        key_binding("ctrl-left", MoveToPreviousWord, Some("TextInput"), cx),
+        key_binding("ctrl-right", MoveToNextWord, Some("TextInput"), cx),
+        key_binding(
+            "ctrl-shift-left",
+            SelectToPreviousWord,
+            Some("TextInput"),
+            cx,
+        ),
+        key_binding("ctrl-shift-right", SelectToNextWord, Some("TextInput"), cx),
         // The redo chord those platforms carry alongside ctrl-shift-z.
-        KeyBinding::new("ctrl-y", Redo, Some("TextInput")),
+        key_binding("ctrl-y", Redo, Some("TextInput"), cx),
     ]);
 }
 
@@ -2952,14 +2988,6 @@ fn input_text_runs(
             })
         })
         .collect()
-}
-
-impl IntoElement for InputElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for InputElement {

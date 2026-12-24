@@ -162,7 +162,8 @@ pub(crate) fn read(root: &Path, deadline: Instant) -> anyhow::Result<RepoStatus>
     };
 
     if status.staged > 0 {
-        if let Ok((exit, (added, deleted))) = diff_numstat(root, &overrides, &["--cached", "--"], deadline)
+        if let Ok((exit, (added, deleted))) =
+            diff_numstat(root, &overrides, &["--cached", "--"], deadline)
             && exit.success()
         {
             status.staged_additions = added;
@@ -192,9 +193,10 @@ pub(crate) fn read(root: &Path, deadline: Instant) -> anyhow::Result<RepoStatus>
     {
         status.uncommitted_additions = added.saturating_add(untracked_additions);
         status.uncommitted_deletions = deleted;
-    } else if let Ok((exit, tree)) =
-        output(git(root).args(["hash-object", "-t", "tree", "--stdin"]), deadline)
-        && exit.success()
+    } else if let Ok((exit, tree)) = output(
+        git(root).args(["hash-object", "-t", "tree", "--stdin"]),
+        deadline,
+    ) && exit.success()
     {
         let empty_tree = String::from_utf8_lossy(&tree).trim().to_owned();
         if !empty_tree.is_empty()
@@ -430,10 +432,7 @@ mod tests {
         assert_eq!(status.uncommitted, 3);
         assert_eq!(status.staged, 1);
         assert_eq!(status.unstaged, 3);
-        assert_eq!(
-            (status.staged_additions, status.staged_deletions),
-            (1, 0)
-        );
+        assert_eq!((status.staged_additions, status.staged_deletions), (1, 0));
         assert_eq!(
             (status.unstaged_additions, status.unstaged_deletions),
             (3, 1)
@@ -447,7 +446,8 @@ mod tests {
 
     #[test]
     fn reports_staged_unstaged_and_uncommitted_line_counts() {
-        let root = std::env::temp_dir().join(format!("launcher-status-lines-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("launcher-status-lines-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let run = |args: &[&str]| {
             let _ = crate::test_git::run(&root, args);

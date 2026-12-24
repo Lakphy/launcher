@@ -1,9 +1,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Datelike, Days, Local, NaiveDate, Utc};
-use gpui::{KeyBinding, actions};
+use gpui::actions;
 
 use super::*;
+use crate::platform::key_binding;
 
 actions!(launcher_sidebar, [CancelSessionRename]);
 
@@ -47,10 +48,11 @@ impl SidebarBranchScan {
 /// Keep Escape inside the focused inline editor so it cancels the rename,
 /// rather than falling through to the window-wide Stop action.
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([key_binding(
         "escape",
         CancelSessionRename,
         Some(SESSION_RENAME_FIELD_CONTEXT),
+        cx,
     )]);
 }
 
@@ -1005,20 +1007,27 @@ impl Launcher {
         let history = sidebar_ui::scroll_body(
             "sidebar-scroll",
             history_scrolled,
-            div().px(px(sidebar_ui::PADDING_X)).size_full().child(
-                list(
-                    self.sidebar_list_state.clone(),
-                    move |index, _window, cx| {
-                        entity
-                            .upgrade()
-                            .map(|entity| {
-                                entity.update(cx, |this, cx| this.sidebar_row(index, &rows, cx))
-                            })
-                            .unwrap_or_else(|| div().into_any_element())
-                    },
+            div()
+                .px(px(sidebar_ui::PADDING_X))
+                .size_full()
+                .child(
+                    list(
+                        self.sidebar_list_state.clone(),
+                        move |index, _window, cx| {
+                            entity
+                                .upgrade()
+                                .map(|entity| {
+                                    entity.update(cx, |this, cx| this.sidebar_row(index, &rows, cx))
+                                })
+                                .unwrap_or_else(|| div().into_any_element())
+                        },
+                    )
+                    .size_full(),
                 )
-                .size_full(),
-            ),
+                .child(crate::ui::list_hints::keep_item_height_hints(
+                    &self.sidebar_list_state,
+                    px(SIDEBAR_SESSION_ROW_HEIGHT),
+                )),
             scrollbar::vertical(&self.sidebar_list_state, &self.sidebar_scrollbar),
             &theme,
         );

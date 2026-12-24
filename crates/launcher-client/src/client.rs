@@ -1675,7 +1675,7 @@ fn run_client(
                             && event.runtime_id.is_nil()
                             && event.event.payload["accessRevoked"].as_bool() == Some(true)
                         {
-                            let _ = inner.computer_access.fetch_update(
+                            let _ = inner.computer_access.try_update(
                                 Ordering::AcqRel,
                                 Ordering::Acquire,
                                 |value| Some((value & !1).wrapping_add(2)),

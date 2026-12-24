@@ -181,6 +181,7 @@ const ICONS: &[(&str, &[u8])] = icons![
     "octagon-alert",
     "panel-left",
     "panel-right",
+    "paperclip",
     "pencil",
     "minus",
     "plus",
@@ -205,6 +206,7 @@ const ICONS: &[(&str, &[u8])] = icons![
     "regex",
     "replace",
     "replace-all",
+    "rewind",
     "rotate-cw",
     "search",
     "server",
@@ -333,5 +335,62 @@ impl AssetSource for Assets {
             .filter(|(name, _)| name.starts_with(path))
             .map(|(name, _)| SharedString::from(*name))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read src directory") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn every_referenced_icon_asset_is_embedded() {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&src_dir, &mut files);
+
+        let mut referenced = BTreeSet::new();
+        for file in files {
+            let content = std::fs::read_to_string(&file).expect("read rust source");
+            let mut rest = content.as_str();
+            while let Some(start) = rest.find("\"icons/") {
+                let after = &rest[start + 1..];
+                let Some(end) = after.find('"') else {
+                    break;
+                };
+                let literal = &after[..end];
+                if literal.ends_with(".svg") && !literal.contains('\\') {
+                    referenced.insert(literal.to_owned());
+                }
+                rest = &after[end + 1..];
+            }
+        }
+
+        assert!(
+            !referenced.is_empty(),
+            "expected icon references across src/"
+        );
+
+        let missing: Vec<_> = referenced
+            .into_iter()
+            .filter(|path| !matches!(Assets.load(path), Ok(Some(bytes)) if !bytes.is_empty()))
+            .collect();
+
+        assert!(
+            missing.is_empty(),
+            "icons referenced in src/ are missing from src/assets.rs ICONS: {missing:?}"
+        );
     }
 }

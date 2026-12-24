@@ -145,9 +145,7 @@ pub fn sort_commands_for_display(commands: &mut [SlashCommand]) {
 /// Caller should invoke `sort_commands_for_display` once all post-dedup
 /// additions (such as reserved pickers) are complete.
 pub fn dedup_commands_by_precedence(commands: &mut Vec<SlashCommand>) {
-    commands.sort_by(|a, b| {
-        (&a.name, a.scope, a.bridged).cmp(&(&b.name, b.scope, b.bridged))
-    });
+    commands.sort_by(|a, b| (&a.name, a.scope, a.bridged).cmp(&(&b.name, b.scope, b.bridged)));
     commands.dedup_by(|later, kept| later.name == kept.name);
 }
 

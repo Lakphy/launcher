@@ -1124,6 +1124,10 @@ impl Launcher {
                         .size_full(),
                     ),
                 )
+                .child(crate::ui::list_hints::keep_item_height_hints(
+                    &self.usage_projects_list,
+                    px(USAGE_PROJECT_ROW_HEIGHT),
+                ))
                 .child(scrollbar::vertical(
                     &self.usage_projects_list,
                     &self.usage_projects_scrollbar,
