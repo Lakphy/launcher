@@ -27,7 +27,7 @@ impl Launcher {
             .tab_index(0)
             .tab_stop(true)
             .flex_none()
-            .tooltip(Tooltip::text(tr!("right_panel.terminal_refresh")))
+            .tooltip(tr!("right_panel.terminal_refresh"))
             .when(loading, |el| el.opacity(0.45))
             .on_activation(cx, move |this, _, cx| {
                 if !loading {
@@ -43,7 +43,7 @@ impl Launcher {
             .tab_group()
             .tab_stop(false)
             .when(has_preceding_section, |el| {
-                el.child(div().mx(sp(12.0)).h(px(1.0)).flex_none().bg(theme.border))
+                el.child(h_divider(theme.border).mx(sp(12.0)))
             })
             .child(
                 div()
@@ -77,23 +77,17 @@ impl Launcher {
                                     .child(tr_cow!("right_panel.terminal")),
                             )
                             .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .h(sp(18.0))
-                                    .min_w(sp(18.0))
-                                    .px(sp(5.0))
-                                    .rounded_full()
-                                    .bg(theme.overlay)
-                                    .text_size(tokens::font::caption())
-                                    .text_color(if count > 0 {
+                                tag(
+                                    theme.overlay,
+                                    if count > 0 {
                                         theme.text
                                     } else {
                                         theme.text_tertiary
-                                    })
-                                    .child(count.to_string()),
+                                    },
+                                    gpui::transparent_black(),
+                                )
+                                .rounded(px(9999.0))
+                                .child(count.to_string()),
                             ),
                     )
                     .child(refresh),

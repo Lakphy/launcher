@@ -86,7 +86,7 @@ impl Launcher {
             )
     }
 
-    fn render_sidebar_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_sidebar_toggle(&self, cx: &mut Context<Self>) -> gpui_component::button::Button {
         let theme = Theme::current(cx);
         toolbar_icon_button("toggle-sidebar", "icons/panel-left.svg", theme)
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -105,25 +105,13 @@ impl Launcher {
         enabled: bool,
         navigate_back: bool,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> gpui_component::button::Button {
+        use gpui_component::Disableable as _;
         let theme = Theme::current(cx);
-        div()
-            .id(id)
-            .size(tokens::size::toolbar_button())
-            .flex_none()
-            .rounded(tokens::radius::sm())
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .flex()
-            .items_center()
-            .justify_center()
-            .focus_visible(|style| style.border_color(theme.accent))
-            .when(!enabled, |element| element.cursor_default().opacity(0.35))
+        toolbar_icon_button(id, icon_path, theme)
+            .disabled(!enabled)
             .when(enabled, |element| {
                 element
-                    .cursor_pointer()
-                    .hover(|element| element.bg(theme.overlay))
-                    .active(|element| element.bg(theme.overlay_strong))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -136,26 +124,19 @@ impl Launcher {
                         }
                     }))
             })
-            .child(icon(icon_path, tokens::size::ICON_MD, theme.text_secondary))
     }
 
-    fn render_command_palette_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_command_palette_button(&self, cx: &mut Context<Self>) -> gpui_component::button::Button {
         let theme = Theme::current(cx);
         toolbar_icon_button("open-command-palette", "icons/search.svg", theme)
             .tab_index(0)
-            .tooltip(Tooltip::text(tr!("sidebar.search")))
+            .tooltip(tr!("sidebar.search"))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
                 this.toggle_command_palette_action(&ToggleCommandPalette, window, cx);
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.toggle_command_palette_action(&ToggleCommandPalette, window, cx);
-                    cx.stop_propagation();
-                }
             }))
     }
 

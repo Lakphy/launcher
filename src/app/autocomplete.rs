@@ -580,11 +580,7 @@ impl Launcher {
                     .gap(px(8.0))
                     .text_size(tokens::font::subhead())
                     .text_color(theme.text_tertiary)
-                    .child(crate::ui::motion::spin(icon(
-                        "icons/loader-circle.svg",
-                        12.0,
-                        theme.text_tertiary,
-                    )))
+                    .child(crate::ui::spinner(12.0, theme.text_tertiary))
                     .child(tr!("composer.loading_suggestions")),
             );
         } else {

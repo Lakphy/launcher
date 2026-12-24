@@ -74,13 +74,9 @@ impl Launcher {
             )
             .track_focus(&focus)
             .tab_stop(!discard_disabled)
-            .tooltip(Tooltip::text(tip))
+            .tooltip(tip)
             .child(if pending {
-                motion::spin(icon(
-                    "icons/loader-circle.svg",
-                    tokens::size::ICON_SM,
-                    theme.text_secondary,
-                ))
+                spinner(tokens::size::ICON_SM, theme.text_secondary).into_any_element()
             } else {
                 icon(
                     "icons/rewind.svg",
@@ -140,7 +136,7 @@ impl Launcher {
                             button(id, variant, ButtonSize::Sm, disabled, &theme)
                                 .track_focus(&focus)
                                 .tab_stop(!disabled)
-                                .tooltip(Tooltip::text(tip))
+                                .tooltip(tip)
                                 .child(icon(glyph, 14.0, ink))
                                 .when(!compact, |el| el.child(text))
                                 .on_activation(cx, move |this, window, cx| {
@@ -215,9 +211,9 @@ impl Launcher {
             .tab_stop(!disabled)
             .when(labels, |el| el.bg(theme.overlay).px(px(7.0)).gap(px(3.0)))
             .when(!labels, |el| el.px_0().w(px(22.0)).h(px(22.0)))
-            .tooltip(Tooltip::text(tip))
+            .tooltip(tip)
             .child(if pending {
-                motion::spin(icon("icons/loader-circle.svg", 13.0, theme.text_secondary))
+                spinner(13.0, theme.text_secondary).into_any_element()
             } else {
                 icon(glyph, 15.0, theme.text_secondary).into_any_element()
             })
@@ -282,31 +278,18 @@ impl Launcher {
             };
             let discard = button(
                 (id, index),
-                ButtonVariant::Ghost,
+                ButtonVariant::Destructive,
                 ButtonSize::Sm,
                 disabled,
                 &theme,
             )
             .track_focus(&focus)
             .tab_stop(!disabled)
-            .when(labels, |el| el.bg(theme.overlay).px(px(7.0)).gap(px(3.0)))
+            .when(labels, |el| el.px(px(7.0)).gap(px(3.0)))
             .when(!labels, |el| el.px_0().w(px(22.0)).h(px(22.0)))
-            .when(!disabled, |el| {
-                el.hover(|style| {
-                    style
-                        .bg(theme.danger_soft)
-                        .border_color(theme.danger_border())
-                        .text_color(theme.danger)
-                })
-                .active(|style| style.bg(theme.danger_soft))
-            })
-            .tooltip(Tooltip::text(tip))
+            .tooltip(tip)
             .child(if pending {
-                motion::spin(icon(
-                    "icons/loader-circle.svg",
-                    tokens::size::ICON_SM,
-                    theme.text_secondary,
-                ))
+                spinner(tokens::size::ICON_SM, theme.text_secondary).into_any_element()
             } else {
                 icon(
                     "icons/rewind.svg",

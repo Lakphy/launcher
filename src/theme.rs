@@ -249,10 +249,161 @@ struct ActiveLauncherTheme(Theme);
 
 impl Global for ActiveLauncherTheme {}
 
+#[derive(Clone, Copy)]
+struct ActiveUiFontSize(f32);
+
+impl Global for ActiveUiFontSize {}
+
+/// Sync Launcher's monochrome macOS palette and typography into
+/// `gpui_component::Theme` so every `gpui-kit` widget matches Launcher's exact
+/// surface hierarchy, hairline borders, and WCAG AA contrast in both themes.
+fn sync_gpui_component_theme(theme: Theme, cx: &mut App) {
+    if !cx.has_global::<gpui_component::Theme>() {
+        return;
+    }
+    let mode = if theme.is_dark {
+        gpui_component::ThemeMode::Dark
+    } else {
+        gpui_component::ThemeMode::Light
+    };
+    let target_font_size = gpui::px(if cx.has_global::<ActiveUiFontSize>() {
+        cx.global::<ActiveUiFontSize>().0
+    } else {
+        launcher_client::persistence::DEFAULT_UI_FONT_SIZE
+    });
+    gpui_component::Theme::change(mode, None, cx);
+    gpui_component::Theme::update(cx, |kit| {
+        kit.font_family = crate::assets::SANS_FONT_FAMILY.into();
+        kit.mono_font_family = crate::assets::MONO_FONT_FAMILY.into();
+        kit.font_size = target_font_size;
+        kit.mono_font_size = gpui::px(launcher_client::persistence::DEFAULT_CODE_FONT_SIZE);
+        kit.radius = crate::ui::tokens::radius::sm();
+        kit.radius_lg = crate::ui::tokens::radius::lg();
+        kit.window_radius = gpui::px(10.0);
+        kit.shadow = false;
+
+        let c = &mut kit.colors;
+        c.background = theme.surface;
+        c.foreground = theme.text;
+        c.popover = theme.raised;
+        c.popover_foreground = theme.text;
+        c.border = theme.border_strong;
+        c.input = theme.border_strong;
+        c.ring = theme.accent;
+        c.caret = theme.accent;
+        c.selection = theme.selection;
+
+        c.primary = theme.inverse;
+        c.primary_foreground = theme.on_inverse;
+        c.primary_hover = theme.inverse.opacity(0.9);
+        c.primary_active = theme.inverse.opacity(0.8);
+
+        c.secondary = theme.surface;
+        c.secondary_foreground = theme.text;
+        c.secondary_hover = theme.overlay;
+        c.secondary_active = theme.overlay_strong;
+
+        c.button = theme.surface;
+        c.button_foreground = theme.text;
+        c.button_hover = theme.overlay;
+        c.button_active = theme.overlay_strong;
+
+        c.button_primary = c.primary;
+        c.button_primary_foreground = c.primary_foreground;
+        c.button_primary_hover = c.primary_hover;
+        c.button_primary_active = c.primary_active;
+
+        c.button_secondary = c.secondary;
+        c.button_secondary_foreground = c.secondary_foreground;
+        c.button_secondary_hover = c.secondary_hover;
+        c.button_secondary_active = c.secondary_active;
+
+        c.accent = theme.overlay_strong;
+        c.accent_foreground = theme.text;
+        c.muted = theme.overlay;
+        c.muted_foreground = theme.text_secondary;
+
+        c.group_box = theme.inset;
+        c.group_box_foreground = theme.text;
+
+        // `gpui-component` scales these solid semantic hues internally (e.g.
+        // 0.1 / 0.2 / 0.4 for outlined variants), so keep them opaque here.
+        c.danger = theme.danger;
+        c.danger_foreground = theme.on_inverse;
+        c.danger_hover = theme.danger;
+        c.danger_active = theme.danger;
+        c.button_danger = theme.danger;
+        c.button_danger_foreground = theme.on_inverse;
+        c.button_danger_hover = theme.danger;
+        c.button_danger_active = theme.danger;
+
+        c.warning = theme.warning;
+        c.warning_foreground = theme.on_inverse;
+        c.warning_hover = theme.warning;
+        c.warning_active = theme.warning;
+
+        c.success = theme.success;
+        c.success_foreground = theme.on_inverse;
+        c.success_hover = theme.success;
+        c.success_active = theme.success;
+
+        c.info = theme.link;
+        c.info_foreground = theme.on_inverse;
+        c.link = theme.link;
+        c.link_hover = theme.link.opacity(0.85);
+        c.link_active = theme.link.opacity(0.75);
+
+        // Keep switch track & thumb high-contrast in both light and dark modes.
+        c.switch = if theme.is_dark {
+            rgb(0x3A3A40).into()
+        } else {
+            rgb(0xD4D4D8).into()
+        };
+        c.switch_thumb = theme.on_inverse;
+
+        c.tab_bar = theme.surface;
+        c.tab_bar_segmented = theme.inset;
+        c.tab = transparent_black();
+        c.tab_active = if theme.is_dark {
+            theme.raised
+        } else {
+            theme.surface
+        };
+        c.tab_foreground = theme.text_secondary;
+        c.tab_active_foreground = theme.text;
+
+        c.list = theme.surface;
+        c.list_hover = theme.overlay;
+        c.list_active = theme.overlay_strong;
+        c.list_active_border = theme.border_strong;
+
+        c.progress_bar = theme.gauge;
+        c.skeleton = theme.overlay_strong;
+        c.overlay = hsla(0.0, 0.0, 0.0, if theme.is_dark { 0.45 } else { 0.25 });
+        c.window_border = theme.border_strong;
+    });
+}
+
+/// Keep `gpui_component::Theme::font_size` synchronized with Launcher's UI font
+/// size setting so `gpui_component::Root`'s per-frame `set_rem_size` matches it.
+pub fn sync_gpui_component_font_size(size: f32, cx: &mut App) {
+    cx.set_global(ActiveUiFontSize(size));
+    if !cx.has_global::<gpui_component::Theme>() {
+        return;
+    }
+    let size = gpui::px(size);
+    if gpui_component::Theme::global(cx).font_size != size {
+        gpui_component::Theme::update(cx, |kit| {
+            kit.font_size = size;
+        });
+    }
+}
+
 /// Publish the resolved palette. [`Theme::current`] reads it back from the
 /// global, which is how every view gets its colors.
 fn set_active_theme(theme: Theme, cx: &mut App) {
     cx.set_global(ActiveLauncherTheme(theme));
+    sync_gpui_component_theme(theme, cx);
 }
 
 /// Resolve and publish the startup palette, before any window exists.
@@ -388,5 +539,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn gpui_component_theme_preserves_custom_16px_font_size_across_theme_switches(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            init(cx);
+            assert_eq!(
+                gpui_component::Theme::global(cx).font_size,
+                gpui::px(launcher_client::persistence::DEFAULT_UI_FONT_SIZE)
+            );
+            sync_gpui_component_font_size(16.0, cx);
+            set_active_theme(Theme::dark(), cx);
+            assert_eq!(gpui_component::Theme::global(cx).font_size, gpui::px(16.0));
+            set_active_theme(Theme::light(), cx);
+            assert_eq!(gpui_component::Theme::global(cx).font_size, gpui::px(16.0));
+        });
     }
 }

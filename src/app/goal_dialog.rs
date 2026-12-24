@@ -512,7 +512,7 @@ impl Launcher {
             ));
         }
         let card = card
-            .child(div().mx(px(8.0)).h(px(1.0)).bg(theme.border))
+            .child(h_divider(theme.border).mx(px(8.0)))
             .child(actions_column);
 
         let scrim = tokens::scrim::modal(&theme);
@@ -577,25 +577,11 @@ fn render_goal_action_row(
         .child(icon(icon_path, 15.0, foreground))
         .child(div().min_w_0().flex_1().truncate().child(label))
         .when_some(shortcut, |row, shortcut| {
-            row.child(
-                div()
-                    .h(px(22.0))
-                    .min_w(px(34.0))
-                    .px(px(7.0))
-                    .rounded(tokens::radius::xs())
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(theme.overlay_strong)
-                    .text_size(tokens::font::subhead())
-                    .text_color(if enabled {
-                        theme.text_secondary
-                    } else {
-                        theme.text_ghost
-                    })
-                    .child(shortcut),
-            )
+            row.child(kbd(shortcut).text_color(if enabled {
+                theme.text_secondary
+            } else {
+                theme.text_ghost
+            }))
         })
         .when(enabled, |row| {
             row.on_click(move |_, window, cx| {

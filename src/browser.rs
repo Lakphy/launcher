@@ -28,7 +28,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, Div, Entity, FocusHandle, Focusable, IntoElement, Render, SharedString, Stateful,
+    App, Context, Div, Entity, FocusHandle, Focusable, IntoElement, Render, SharedString,
     Subscription, Window, div, prelude::*, px,
 };
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -40,7 +40,6 @@ use crate::input::{InputEvent, TextInput};
 use crate::theme::{Theme, sp};
 use crate::ui::icon;
 use crate::ui::text_field::TextField;
-use crate::ui::tooltip::Tooltip;
 use crate::{
     BrowserBack, BrowserDevtools, BrowserForward, BrowserHardReload, BrowserReload, BrowserStop,
     FocusBrowserAddress, WebviewCopy, WebviewCut, WebviewPaste, WebviewSelectAll,
@@ -1900,33 +1899,32 @@ impl BrowserView {
         theme: Theme,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> gpui_component::button::Button {
         use crate::ui::ActivationExt as _;
         use crate::ui::tokens;
+        use gpui_component::Disableable as _;
+        use gpui_component::button::{Button, ButtonVariants as _};
 
-        let base = div()
-            .id(id)
-            .size(tokens::size::toolbar_button())
+        let base = Button::new(id)
+            .ghost()
+            .compact()
+            .disabled(!enabled)
             .rounded(tokens::radius::sm())
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center();
+            .size(tokens::size::toolbar_button())
+            .p_0()
+            .child(icon(
+                icon_path,
+                tokens::size::ICON_MD,
+                if enabled {
+                    theme.text_secondary
+                } else {
+                    theme.text_ghost
+                },
+            ));
         if !enabled {
-            return base
-                .cursor_default()
-                .child(icon(icon_path, tokens::size::ICON_MD, theme.text_ghost));
+            return base;
         }
-        base.tab_index(0)
-            .cursor_pointer()
-            .focus_visible(|style| style.border_color(theme.accent))
-            .hover(|element| element.bg(theme.overlay))
-            .active(|element| element.bg(theme.overlay_strong))
-            .child(icon(icon_path, tokens::size::ICON_MD, theme.text_secondary))
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            .on_activation(cx, on_click)
+        base.tooltip(tooltip).on_activation(cx, on_click)
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
@@ -2014,14 +2012,13 @@ impl BrowserView {
                     .relative()
                     .when_some(progress, |element, progress| {
                         element.child(
-                            div()
+                            gpui_component::progress::Progress::new("browser-load-progress")
+                                .value((progress * 100.0) as f32)
+                                .color(theme.accent)
                                 .absolute()
                                 .bottom_0()
                                 .left_0()
-                                .h(px(2.0))
-                                .w(gpui::relative(progress as f32))
-                                .rounded_full()
-                                .bg(theme.accent),
+                                .h(px(2.0)),
                         )
                     }),
             )
@@ -2420,6 +2417,7 @@ mod tests {
 
     #[gpui::test]
     fn new_browser_tab_defers_native_webview_creation(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
         let (view, cx) = cx.add_window_view(|window, cx| BrowserView::new(window, cx));
         view.read_with(cx, |browser, _| {
             assert!(!browser.has_live_webview());

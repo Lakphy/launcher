@@ -233,7 +233,7 @@ impl Render for DiagramViewer {
         let control = |id, label: gpui::SharedString| {
             button(id, ButtonVariant::Ghost, ButtonSize::Md, false, &theme)
                 .role(gpui::Role::Button)
-                .aria_label(label)
+                .accessibility_label(label)
         };
         let toolbar = div()
             .absolute()
@@ -314,6 +314,7 @@ mod tests {
             }
         }
 
+        cx.update(gpui_component::init);
         let (_, transcript) = cx.add_window_view(|_, _| {
             let mut markdown = MarkdownView::new();
             markdown.set_text("```mermaid\nflowchart LR\n A --> B\n```", false);

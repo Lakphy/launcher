@@ -779,7 +779,7 @@ impl Launcher {
             });
 
         if !available {
-            let indicator = motion::spin_slow(icon("icons/loader-circle.svg", 14.0, foreground));
+            let indicator = spinner(14.0, foreground);
             return Some(
                 button
                     .tooltip(Tooltip::text(tr!("updater.updating")))
@@ -851,7 +851,7 @@ impl Launcher {
                 footer.child(
                     toolbar_icon_button("open-settings", "icons/settings.svg", theme)
                         .tab_index(0)
-                        .tooltip(Tooltip::text(tr_cow!("common.settings")))
+                        .tooltip(tr_cow!("common.settings"))
                         .on_activation(cx, |this, window, cx| {
                             this.open_settings_action(&OpenSettings, window, cx);
                         }),
@@ -2154,7 +2154,7 @@ impl Launcher {
             let handle = self.project_picker_handle(site, cx);
             let clear = icon_button("clear-empty-state-project", "icons/x.svg", theme)
                 .track_focus(&self.onboarding_projectless_focus)
-                .tooltip(Tooltip::text(tr!("project.no_project")))
+                .tooltip(tr!("project.no_project"))
                 .on_activation(cx, |this, window, cx| {
                     window.focus(&this.composer_focus(cx), cx);
                     this.create_projectless_session_from_composer(cx);

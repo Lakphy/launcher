@@ -103,7 +103,7 @@ impl Launcher {
                 .track_focus(&self.transcript_control_focus("header-workspace-files", cx))
                 .tab_index(0)
                 .tab_stop(true)
-                .tooltip(Tooltip::text(tr!("files.workspace_files")))
+                .tooltip(tr!("files.workspace_files"))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_activation(cx, |this, _, cx| {
                     this.open_right_panel_surface(RightPanelSurface::Files, cx);
@@ -136,8 +136,9 @@ impl Launcher {
         let theme = Theme::current(cx);
         let handle = self.menu_handle("session-info", cx);
         let trigger = toolbar_icon_button("session-info-trigger", "icons/info.svg", theme)
+            .track_focus(handle.trigger_focus())
             .when(handle.is_open(), |style| style.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(tr!("environment.session_info")));
+            .tooltip(tr!("environment.session_info"));
         popover(
             trigger,
             &handle,

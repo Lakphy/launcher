@@ -609,8 +609,9 @@ impl Launcher {
         let weak = cx.entity().downgrade();
         dropdown_menu(
             icon_button("composer-paths", "icons/paperclip.svg", theme)
+                .track_focus(handle.trigger_focus())
                 .when(menu_open, |element| element.bg(theme.overlay_strong))
-                .tooltip(Tooltip::text(tr!("file_picker.attach"))),
+                .tooltip(tr!("file_picker.attach")),
             "composer-paths-menu",
             &handle,
             MenuAlign::AboveLeft,

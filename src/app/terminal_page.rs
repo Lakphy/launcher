@@ -2374,7 +2374,7 @@ impl Launcher {
             .track_focus(&self.transcript_control_focus("terminal-page-new-tab", cx))
             .tab_index(0)
             .tab_stop(true)
-            .tooltip(Tooltip::text(new_tab_tooltip))
+            .tooltip(new_tab_tooltip)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_activation(cx, |this, window, cx| {
                 let cwd = this.terminal_page_new_tab_cwd();
@@ -2399,7 +2399,8 @@ impl Launcher {
         let handle = self.menu_handle("terminal-page-directory-menu", cx);
         let picker = dropdown_menu(
             icon_button("terminal-page-new-in-dir", "icons/chevron-down.svg", theme)
-                .tooltip(Tooltip::text(tr!("terminal.new_tab_in"))),
+                .track_focus(handle.trigger_focus())
+                .tooltip(tr!("terminal.new_tab_in")),
             "terminal-page-directory-menu",
             &handle,
             MenuAlign::BelowLeft,

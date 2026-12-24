@@ -1611,7 +1611,7 @@ impl Launcher {
         action: ProviderAction,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> gpui_component::button::Button {
         let pending = self.provider_actions.get(&kind) == Some(&action);
         let update = self
             .provider_update_progress
@@ -1674,11 +1674,11 @@ impl Launcher {
         button(id, ButtonVariant::Ghost, ButtonSize::Sm, disabled, theme)
             .track_focus(&focus)
             .tab_stop(!disabled)
-            .tooltip(Tooltip::text(if update.is_some() {
+            .tooltip(if update.is_some() {
                 label.clone()
             } else {
                 format!("{label} ({shortcut})")
-            }))
+            })
             .child(icon(glyph, 12.0, theme.text_secondary))
             .child(label)
             .when(!disabled, |button| {
@@ -2900,7 +2900,7 @@ impl Launcher {
                     theme.text_secondary,
                 ))
                 .child(tr!("composer.steer"))
-                .tooltip(Tooltip::text(tr!("composer.steer_current")))
+                .tooltip(tr!("composer.steer_current"))
                 .on_activation(cx, move |this, _, cx| {
                     this.steer_queued_message(session_id, message_id, cx);
                 })
@@ -2914,6 +2914,7 @@ impl Launcher {
                     "icons/ellipsis.svg",
                     theme,
                 )
+                .track_focus(menu_handle.trigger_focus())
                 .when(menu_open, |element| element.bg(theme.overlay_strong)),
                 SharedString::from(format!("queued-message-more-menu-{message_id}")),
                 &menu_handle,
@@ -3198,11 +3199,7 @@ impl Launcher {
                                 .justify_center()
                                 .cursor_default()
                                 .bg(theme.overlay_strong)
-                                .child(motion::spin(icon(
-                                    "icons/loader-circle.svg",
-                                    tokens::size::ICON_MD,
-                                    theme.text_secondary,
-                                )))
+                                .child(spinner(tokens::size::ICON_MD, theme.text_secondary))
                                 .tooltip(Tooltip::text(tr!("composer.preparing_task"))),
                             ComposerSubmitAction::Stop => div()
                                 .id("working-actions")
@@ -3682,7 +3679,7 @@ impl Launcher {
                         .child(rows)
                         .when_some(create_row, |element, create_row| {
                             element
-                                .child(div().mx(px(6.0)).my(px(4.0)).h(px(1.0)).bg(theme.border))
+                                .child(h_divider(theme.border).mx(px(6.0)).my(px(4.0)))
                                 .child(create_row)
                                 .child(div().h(px(4.0)))
                         })

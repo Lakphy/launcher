@@ -199,13 +199,11 @@ pub fn scroll_body(
         .child(scrollbar)
         .when(scrolled, |scroll| {
             scroll.child(
-                div()
+                super::h_divider(theme.border)
                     .absolute()
                     .top_0()
                     .left_0()
-                    .w_full()
-                    .h(px(1.0))
-                    .bg(theme.border),
+                    .w_full(),
             )
         })
 }

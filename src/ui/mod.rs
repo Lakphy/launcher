@@ -31,6 +31,55 @@ pub fn icon(path: &'static str, size: f32, color: Hsla) -> Svg {
         .text_color(color)
 }
 
+/// A loading spinner backed by `gpui_component::spinner::Spinner`, honoring
+/// `reduce_motion` automatically.
+pub fn spinner(size: f32, color: Hsla) -> gpui_component::spinner::Spinner {
+    use gpui_component::Sizable as _;
+    gpui_component::spinner::Spinner::new()
+        .with_size(gpui_component::Size::Size(px(size)))
+        .color(color)
+}
+
+/// A 1 px horizontal divider backed by `gpui_component::separator::Separator`.
+///
+/// Establishes a `relative` containing block and explicit 1 px height so the
+/// separator's internal line stays in flex flow instead of escaping to an
+/// enclosing positioned ancestor.
+pub fn h_divider(color: Hsla) -> gpui_component::separator::Separator {
+    gpui_component::separator::Separator::horizontal()
+        .relative()
+        .h(px(1.0))
+        .color(color)
+}
+
+/// A 1 px vertical divider backed by `gpui_component::separator::Separator`.
+pub fn v_divider(color: Hsla) -> gpui_component::separator::Separator {
+    gpui_component::separator::Separator::vertical()
+        .relative()
+        .w(px(1.0))
+        .color(color)
+}
+
+/// A compact status/metadata tag backed by `gpui_component::tag::Tag`, pinned
+/// to Launcher's minimum readable caption scale (`tokens::font::caption()`) so
+/// it never drops below 11 pt at Launcher's 14 px rem base, and marked
+/// `flex_none` so tight headers cannot crush it.
+pub fn tag(bg: Hsla, fg: Hsla, border: Hsla) -> gpui_component::tag::Tag {
+    use gpui_component::Sizable as _;
+    gpui_component::tag::Tag::custom(bg, fg, border)
+        .small()
+        .flex_none()
+        .text_size(tokens::font::caption())
+}
+
+/// A keyboard shortcut chip backed by `gpui_component::kbd::Kbd`, pinned to
+/// Launcher's caption scale (`tokens::font::caption()`) for legibility.
+pub fn kbd(label: impl Into<SharedString>) -> gpui_component::kbd::Kbd {
+    gpui_component::kbd::Kbd::label(label)
+        .flex_none()
+        .text_size(tokens::font::caption())
+}
+
 /// A polychrome file icon rendered as an image so the SVG's authored colors
 /// are preserved. GPUI's `svg()` element intentionally renders an alpha mask
 /// tinted with one text color.
@@ -38,45 +87,41 @@ pub fn file_icon(path: &'static str, size: f32) -> Img {
     img(path).w(sp(size)).h(sp(size)).flex_none()
 }
 
-/// A compact ghost icon button sized above macOS's 20 pt hit-target floor.
-pub fn icon_button(id: impl Into<ElementId>, path: &'static str, theme: Theme) -> Stateful<Div> {
-    div()
-        .id(id)
-        .size(tokens::size::control_sm())
+/// A compact ghost icon button sized above macOS's 20 pt hit-target floor,
+/// backed by `gpui_component::button::Button`.
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    path: &'static str,
+    theme: Theme,
+) -> gpui_component::button::Button {
+    use gpui_component::Sizable as _;
+    use gpui_component::button::ButtonVariants as _;
+
+    gpui_component::button::Button::new(id)
+        .ghost()
+        .compact()
+        .small()
         .rounded(tokens::radius::sm())
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .focus_visible(|style| style.border_color(theme.accent))
-        .hover(|element| element.bg(theme.overlay))
-        .active(|element| element.bg(theme.overlay_strong))
+        .size(tokens::size::control_sm())
+        .p_0()
         .child(icon(path, tokens::size::ICON_SM, theme.text_tertiary))
 }
 
 /// Standard macOS 28 × 28 pt toolbar icon button used in window headers and
-/// titlebar chrome.
+/// titlebar chrome, backed by `gpui_component::button::Button`.
 pub fn toolbar_icon_button(
     id: impl Into<ElementId>,
     path: &'static str,
     theme: Theme,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .size(tokens::size::toolbar_button())
-        .flex_none()
+) -> gpui_component::button::Button {
+    use gpui_component::button::ButtonVariants as _;
+
+    gpui_component::button::Button::new(id)
+        .ghost()
+        .compact()
         .rounded(tokens::radius::sm())
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .focus_visible(|style| style.border_color(theme.accent))
-        .hover(|element| element.bg(theme.overlay))
-        .active(|element| element.bg(theme.overlay_strong))
+        .size(tokens::size::toolbar_button())
+        .p_0()
         .child(icon(path, tokens::size::ICON_MD, theme.text_secondary))
 }
 
@@ -140,54 +185,46 @@ impl ActivationExt for Stateful<Div> {
     }
 }
 
-/// The shared pill switch used by settings and automation forms.
-///
-/// `activate` is ignored while `disabled` is true, but the control remains in
-/// the tab order so a pending operation does not move focus unexpectedly.
+impl ActivationExt for gpui_component::button::Button {
+    fn on_activation<E>(
+        self,
+        cx: &mut Context<E>,
+        activate: impl Fn(&mut E, &mut Window, &mut Context<E>) + 'static,
+    ) -> Self
+    where
+        E: 'static,
+    {
+        self.on_click(cx.listener(move |this, _, window, cx| {
+            activate(this, window, cx);
+            cx.stop_propagation();
+        }))
+    }
+}
+
+/// The shared pill switch used by settings and automation forms, backed by
+/// `gpui_component::switch::Switch` with spring thumb travel, keyboard
+/// Enter/Space activation, focus ring, and AccessKit `Role::Switch`.
 pub fn toggle_switch<E>(
     id: impl Into<ElementId>,
     on: bool,
     disabled: bool,
-    theme: Theme,
+    _theme: Theme,
     cx: &mut Context<E>,
     activate: impl Fn(&mut E, &mut Window, &mut Context<E>) + 'static,
-) -> Stateful<Div>
+) -> gpui_component::switch::Switch
 where
     E: 'static,
 {
-    let base = div()
-        .id(id)
-        .tab_index(0)
-        .focus_visible(|style| style.border_color(theme.accent))
-        .w(px(36.0))
-        .h(px(20.0))
-        .p(px(2.0))
-        .flex_none()
-        .rounded_full()
-        .when(disabled, |element| element.cursor_default().opacity(0.55))
-        .when(!disabled, |element| element.cursor_pointer())
-        .bg(if on { theme.accent } else { theme.inset })
-        .border_1()
-        .border_color(if on {
-            theme.accent
-        } else {
-            theme.border_strong
-        })
-        .flex()
-        .items_center()
-        .when(on, |element| element.justify_end())
-        .child(div().size(px(14.0)).rounded_full().bg(if on {
-            theme.on_inverse
-        } else if theme.is_dark {
-            theme.text_secondary
-        } else {
-            theme.text_tertiary
-        }));
-
+    use gpui_component::Disableable as _;
+    let switch = gpui_component::switch::Switch::new(id)
+        .checked(on)
+        .disabled(disabled);
     if disabled {
-        base
+        switch
     } else {
-        base.on_activation(cx, activate)
+        switch.on_change(cx.listener(move |this, _, window, cx| {
+            activate(this, window, cx);
+        }))
     }
 }
 
@@ -718,7 +755,7 @@ pub fn project_pill(
     name: SharedString,
     handle: &menu::ContextMenuHandle,
     theme: &Theme,
-    clear: Stateful<Div>,
+    clear: gpui_component::button::Button,
     with_picker: impl FnOnce(Stateful<Div>) -> AnyElement,
 ) -> Div {
     let open = handle.is_open();
@@ -780,7 +817,7 @@ pub fn project_pill(
         .relative()
         .child(handle.anchor_bounds_probe())
         .child(with_picker(trigger))
-        .child(clear.tab_index(1).flex_none().rounded_full())
+        .child(clear.tab_index(1).flex_none().rounded(px(9999.0)))
 }
 
 #[cfg(test)]
@@ -828,6 +865,7 @@ mod tests {
             }
         }
 
+        cx.update(gpui_component::init);
         let menu = cx.update(ContextMenuHandle::new);
         let clear_focus = cx.update(|cx| cx.focus_handle());
         let clears = Rc::new(Cell::new(0));
@@ -853,8 +891,77 @@ mod tests {
         }
         cx.update(|window, cx| window.focus(&clear_focus, cx));
         cx.simulate_keystrokes("space");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("space").unwrap(),
+        });
         assert!(!menu.is_open());
         assert_eq!(clears.get(), 3);
+    }
+
+    #[gpui::test]
+    fn dividers_stay_in_flex_flow_with_one_pixel_thickness(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, Render, point, size};
+
+        struct DividerHarness;
+
+        impl Render for DividerHarness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = Theme::current(cx);
+                div()
+                    .relative()
+                    .w(px(200.0))
+                    .h(px(120.0))
+                    .flex()
+                    .flex_col()
+                    .child(div().h(px(40.0)).w_full())
+                    .child(h_divider(theme.border).mx(px(10.0)))
+                    .child(
+                        div()
+                            .h(px(30.0))
+                            .flex()
+                            .items_center()
+                            .child(div().w(px(50.0)).h_full())
+                            .child(v_divider(theme.border).h(px(16.0))),
+                    )
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|_, _| DividerHarness);
+        cx.draw(
+            point(px(0.0), px(0.0)),
+            size(px(200.0), px(120.0)),
+            |_, _| view.clone().into_any_element(),
+        );
+        let (scale, quads) = cx.update(|window, _| {
+            (
+                window.scale_factor(),
+                window
+                    .painted_quads()
+                    .iter()
+                    .map(|quad| quad.bounds)
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let spx = |v: f32| px(v).scale(scale);
+        assert!(
+            quads.iter().any(|b| {
+                b.origin.x == spx(10.0)
+                    && b.origin.y == spx(40.0)
+                    && b.size.width == spx(180.0)
+                    && b.size.height == spx(1.0)
+            }),
+            "expected horizontal divider quad at (10, 40) 180x1, got {quads:?}"
+        );
+        assert!(
+            quads.iter().any(|b| {
+                b.origin.x == spx(50.0)
+                    && b.origin.y == spx(48.0)
+                    && b.size.width == spx(1.0)
+                    && b.size.height == spx(16.0)
+            }),
+            "expected vertical divider quad at (50, 48) 1x16, got {quads:?}"
+        );
     }
 
     #[test]

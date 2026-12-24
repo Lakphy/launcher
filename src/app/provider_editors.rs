@@ -1611,11 +1611,7 @@ fn modal_shell_card(
             .gap(px(8.0))
             .text_size(tokens::font::subhead())
             .text_color(theme.text_secondary)
-            .child(motion::spin_slow(icon(
-                "icons/loader-circle.svg",
-                tokens::size::ICON_SM,
-                theme.text_secondary,
-            )))
+            .child(spinner(tokens::size::ICON_SM, theme.text_secondary))
             .child(tr!("common.loading"))
             .into_any_element()
     } else if let Some(error) = load_error {
@@ -1694,18 +1690,10 @@ fn multiline_mono_box(
         .child(input)
 }
 
-fn modal_error_banner(error: &str, theme: &Theme) -> Div {
-    div()
-        .px(px(10.0))
-        .py(px(8.0))
-        .rounded(tokens::radius::sm())
-        .bg(theme.danger.opacity(0.1))
-        .border_1()
-        .border_color(theme.danger.opacity(0.35))
-        .text_size(tokens::font::caption())
-        .text_color(theme.danger)
-        .whitespace_normal()
-        .child(SharedString::from(error.to_owned()))
+fn modal_error_banner(error: &str, _theme: &Theme) -> gpui_component::alert::Alert {
+    use gpui_component::Sizable as _;
+    gpui_component::alert::Alert::error("provider-editor-error", SharedString::from(error.to_owned()))
+        .small()
 }
 
 fn modal_footer(
@@ -1779,35 +1767,20 @@ fn modal_field(label: String, control: AnyElement, theme: &Theme) -> Div {
         .child(control)
 }
 
-fn modal_pill_static(label: String, selected: bool, theme: &Theme) -> Div {
-    div()
+fn modal_pill_static(label: String, selected: bool, theme: &Theme) -> gpui_component::tag::Tag {
+    let (bg, fg, border) = if selected {
+        (
+            theme.accent.opacity(0.12),
+            theme.accent,
+            theme.accent.opacity(0.45),
+        )
+    } else {
+        (theme.inset, theme.text_secondary, theme.border)
+    };
+    tag(bg, fg, border)
         .h(px(26.0))
         .px(px(10.0))
         .rounded(tokens::radius::sm())
-        .border_1()
-        .border_color(if selected {
-            theme.accent.opacity(0.45)
-        } else {
-            theme.border
-        })
-        .bg(if selected {
-            theme.accent.opacity(0.12)
-        } else {
-            theme.inset
-        })
-        .flex()
-        .items_center()
-        .text_size(tokens::font::caption())
-        .font_weight(if selected {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::NORMAL
-        })
-        .text_color(if selected {
-            theme.accent
-        } else {
-            theme.text_secondary
-        })
         .child(SharedString::from(label))
 }
 
@@ -1816,55 +1789,27 @@ fn modal_pill_button(
     label: String,
     selected: bool,
     disabled: bool,
-    theme: &Theme,
+    _theme: &Theme,
     cx: &mut Context<Launcher>,
     on_activate: impl Fn(&mut Launcher, &mut Window, &mut Context<Launcher>) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .tab_index(0)
+) -> gpui_component::button::Toggle {
+    use gpui_component::button::{Toggle, ToggleVariants as _};
+    use gpui_component::{Disableable as _, Sizable as _};
+
+    Toggle::new(id)
+        .outline()
+        .small()
+        .checked(selected)
+        .disabled(disabled)
         .h(px(26.0))
         .px(px(10.0))
         .rounded(tokens::radius::sm())
-        .border_1()
-        .border_color(if selected {
-            theme.accent.opacity(0.45)
-        } else {
-            theme.border
-        })
-        .bg(if selected {
-            theme.accent.opacity(0.12)
-        } else {
-            theme.inset
-        })
-        .flex()
-        .items_center()
-        .text_size(tokens::font::caption())
-        .font_weight(if selected {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::NORMAL
-        })
-        .text_color(if selected {
-            theme.accent
-        } else {
-            theme.text_secondary
-        })
-        .focus_visible(|el| el.border_color(theme.accent))
-        .when(disabled, |el| el.cursor_default().opacity(0.55))
+        .label(label)
         .when(!disabled, |el| {
-            el.cursor_pointer()
-                .hover(|s| {
-                    if selected {
-                        s.bg(theme.accent.opacity(0.16))
-                    } else {
-                        s.bg(theme.overlay).text_color(theme.text)
-                    }
-                })
-                .active(|s| s.bg(theme.overlay_strong))
-                .on_activation(cx, on_activate)
+            el.on_click(cx.listener(move |this, _, window, cx| {
+                on_activate(this, window, cx);
+            }))
         })
-        .child(SharedString::from(label))
 }
 
 pub(super) fn primary_action_button(
@@ -1875,16 +1820,10 @@ pub(super) fn primary_action_button(
     theme: &Theme,
     cx: &mut Context<Launcher>,
     on_activate: impl Fn(&mut Launcher, &mut Window, &mut Context<Launcher>) + 'static,
-) -> Stateful<Div> {
+) -> gpui_component::button::Button {
     button(id, ButtonVariant::Primary, ButtonSize::Md, disabled, theme)
+        .loading(spinning)
         .when(!disabled, |el| el.on_activation(cx, on_activate))
-        .when(spinning, |el| {
-            el.child(motion::spin_slow(icon(
-                "icons/loader-circle.svg",
-                tokens::size::ICON_XS,
-                theme.on_inverse,
-            )))
-        })
         .child(SharedString::from(label))
 }
 

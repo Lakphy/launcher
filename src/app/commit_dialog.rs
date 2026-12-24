@@ -952,32 +952,16 @@ impl Launcher {
                 .when(include_enabled, |row| {
                     row.cursor_pointer().hover(|style| style.bg(theme.overlay))
                 })
-                .child(
-                    div()
-                        .size(px(16.0))
-                        .rounded(tokens::radius::xs())
-                        .border_1()
-                        .border_color(if include_unstaged {
-                            theme.accent
-                        } else {
-                            theme.border_strong
+                .child({
+                    use gpui_component::Disableable as _;
+                    gpui_component::checkbox::Checkbox::new("commit-dialog-include-checkbox")
+                        .checked(include_unstaged)
+                        .disabled(!include_enabled)
+                        .tab_stop(false)
+                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                            window.prevent_default();
                         })
-                        .bg(if include_unstaged {
-                            theme.accent
-                        } else {
-                            theme.inset
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(include_unstaged, |checkbox| {
-                            checkbox.child(icon(
-                                "icons/check.svg",
-                                tokens::size::ICON_XS,
-                                theme.on_inverse,
-                            ))
-                        }),
-                )
+                })
                 .child(
                     div()
                         .min_w_0()
@@ -1168,7 +1152,7 @@ impl Launcher {
                             .tab_index(0)
                             .tab_stop(true)
                             .flex_none()
-                            .tooltip(Tooltip::text(tr!("common.close")))
+                            .tooltip(tr!("common.close"))
                             .on_activation(cx, |this, window, cx| {
                                 this.close_commit_dialog(window, cx)
                             }),
@@ -1215,17 +1199,14 @@ impl Launcher {
                 )
             })
             .when_some(error, |card, error| {
+                use gpui_component::Sizable as _;
                 card.child(
-                    div()
-                        .px(px(20.0))
-                        .pb(px(10.0))
-                        .text_size(tokens::font::subhead())
-                        .line_height(sp(16.0))
-                        .text_color(theme.danger)
-                        .child(error),
+                    div().px(px(12.0)).pb(px(10.0)).child(
+                        gpui_component::alert::Alert::error("commit-dialog-error", error).small(),
+                    ),
                 )
             })
-            .child(div().mx(px(8.0)).h(px(1.0)).bg(theme.border))
+            .child(h_divider(theme.border).mx(px(8.0)))
             .child(
                 div()
                     .p(px(8.0))
@@ -1278,7 +1259,11 @@ fn render_commit_action_row(
         theme.text_ghost
     };
     let indicator = if active {
-        motion::spin(icon("icons/loader-circle.svg", 15.0, theme.text_secondary))
+        use gpui_component::Sizable as _;
+        gpui_component::spinner::Spinner::new()
+            .small()
+            .color(theme.text_secondary)
+            .into_any_element()
     } else {
         icon(icon_path, 15.0, foreground).into_any_element()
     };
@@ -1322,25 +1307,11 @@ fn render_commit_action_row(
             )
         })
         .when_some(shortcut, |row, shortcut| {
-            row.child(
-                div()
-                    .h(px(22.0))
-                    .min_w(px(34.0))
-                    .px(px(7.0))
-                    .rounded(tokens::radius::xs())
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(theme.overlay_strong)
-                    .text_size(tokens::font::subhead())
-                    .text_color(if enabled {
-                        theme.text_secondary
-                    } else {
-                        theme.text_ghost
-                    })
-                    .child(shortcut),
-            )
+            row.child(kbd(shortcut).text_color(if enabled {
+                theme.text_secondary
+            } else {
+                theme.text_ghost
+            }))
         })
         .when(enabled, |row| {
             row.on_click(move |_, window, cx| {

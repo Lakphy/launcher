@@ -103,18 +103,26 @@ pub(crate) fn register_fonts_with(text_system: &gpui::TextSystem) -> Result<()> 
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        Ok(ICONS
-            .binary_search_by_key(&path, |(name, _)| *name)
-            .ok()
-            .map(|idx| Cow::Borrowed(ICONS[idx].1)))
+        if let Ok(idx) = ICONS.binary_search_by_key(&path, |(name, _)| *name) {
+            return Ok(Some(Cow::Borrowed(ICONS[idx].1)));
+        }
+        gpui_kit_assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        Ok(ICONS
+        let mut items: Vec<SharedString> = ICONS
             .iter()
             .filter(|(name, _)| name.starts_with(path))
             .map(|(name, _)| SharedString::from(*name))
-            .collect())
+            .collect();
+        if let Ok(extra) = gpui_kit_assets::Assets.list(path) {
+            for item in extra {
+                if !items.contains(&item) {
+                    items.push(item);
+                }
+            }
+        }
+        Ok(items)
     }
 }
 

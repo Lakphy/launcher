@@ -413,7 +413,7 @@ impl Launcher {
         .tab_index(0)
         .tab_stop(true)
         .flex_none()
-        .tooltip(Tooltip::text(tr!("repositories.refresh")))
+        .tooltip(tr!("repositories.refresh"))
         .when(refreshing, |el| el.opacity(0.45))
         .on_activation(cx, move |this, _, cx| {
             if !refreshing {
@@ -870,13 +870,7 @@ fn metrics(
         .text_size(tokens::font::subhead())
         .line_height(tokens::font::subhead_line())
         .child(commits)
-        .child(
-            div()
-                .w(px(1.0))
-                .h(sp(12.0))
-                .flex_none()
-                .bg(theme.border_strong),
-        )
+        .child(v_divider(theme.border_strong).h(sp(12.0)))
         .child(reviews.pl(gutter))
 }
 

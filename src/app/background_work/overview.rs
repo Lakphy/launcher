@@ -112,25 +112,19 @@ impl Launcher {
                 .child(div().min_w_0().truncate().child(label))
         };
         let count = |n: usize| {
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(sp(18.0))
-                .min_w(sp(18.0))
-                .px(sp(5.0))
-                .rounded_full()
-                .bg(theme.overlay)
-                .text_size(tokens::font::caption())
-                .text_color(if n > 0 {
+            tag(
+                theme.overlay,
+                if n > 0 {
                     theme.text
                 } else {
                     theme.text_tertiary
-                })
-                .child(n.to_string())
+                },
+                gpui::transparent_black(),
+            )
+            .rounded(px(9999.0))
+            .child(n.to_string())
         };
-        let divider = || div().mx(sp(12.0)).h(px(1.0)).flex_none().bg(theme.border);
+        let divider = || h_divider(theme.border).mx(sp(12.0));
         let mut section = div()
             .w_full()
             .flex_none()
@@ -175,7 +169,7 @@ impl Launcher {
                                     .track_focus(&self.transcript_control_focus(id, cx))
                                     .tab_stop(true)
                                     .gap(sp(3.0))
-                                    .tooltip(Tooltip::text(tr!("background.history")))
+                                    .tooltip(tr!("background.history"))
                                     .child(tr_cow!("background.more"))
                                     .child(icon(
                                         "icons/chevron-right.svg",
@@ -273,7 +267,7 @@ impl Launcher {
             .tab_index(0)
             .tab_stop(true)
             .flex_none()
-            .tooltip(Tooltip::text(tr!("background.stop")))
+            .tooltip(tr!("background.stop"))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_activation(cx, move |this, _, cx| {
                 this.stop_background_work(session_id, stop_key.clone(), cx);

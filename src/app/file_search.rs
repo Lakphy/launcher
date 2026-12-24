@@ -894,13 +894,7 @@ impl Launcher {
                     })
                     .children(count_label),
             )
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(16.0))
-                    .flex_none()
-                    .bg(theme.border_strong),
-            )
+            .child(v_divider(theme.border_strong).h(px(16.0)))
             .child(find_bar_button(
                 "find-previous",
                 "icons/arrow-up.svg",
@@ -1040,7 +1034,8 @@ enum SearchFlagKind {
     Regex,
 }
 
-/// A compact square toggle inside the find input: quiet when off, accent-tinted when on.
+/// A compact square toggle inside the find input backed by
+/// `gpui_component::button::Toggle`.
 fn find_toggle(
     id: &'static str,
     icon_path: &'static str,
@@ -1048,29 +1043,18 @@ fn find_toggle(
     active: bool,
     theme: Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(id)
+) -> gpui_component::button::Toggle {
+    use gpui_component::Sizable as _;
+    use gpui_component::button::{Toggle, ToggleVariants as _};
+
+    Toggle::new(id)
+        .ghost()
+        .xsmall()
+        .checked(active)
         .size(tokens::size::control_xs())
-        .flex_none()
+        .p_0()
         .rounded(tokens::radius::xs())
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        // The border is always present so toggling never shifts the glyph.
-        .border_1()
-        .border_color(if active {
-            theme.accent.opacity(0.5)
-        } else {
-            gpui::transparent_black()
-        })
-        .when(active, |element| element.bg(theme.accent.opacity(0.22)))
-        .when(!active, |element| {
-            element
-                .hover(|element| element.bg(theme.overlay))
-                .active(|element| element.bg(theme.overlay_strong))
-        })
+        .tooltip(tooltip_label)
         .child(icon(
             icon_path,
             tokens::size::ICON_SM,
@@ -1080,14 +1064,13 @@ fn find_toggle(
                 theme.text_tertiary
             },
         ))
-        .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
-        .on_click(move |event, window, cx| {
+        .on_click(move |_, window, cx| {
             cx.stop_propagation();
-            on_click(event, window, cx);
+            on_click(&gpui::ClickEvent::default(), window, cx);
         })
 }
 
-/// A ghost icon button in the bar; disabled ones dim and ignore clicks.
+/// A ghost icon button in the bar backed by `gpui_component::button::Button`.
 fn find_bar_button(
     id: &'static str,
     icon_path: &'static str,
@@ -1095,18 +1078,20 @@ fn find_bar_button(
     enabled: bool,
     theme: Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(id)
+) -> gpui_component::button::Button {
+    use gpui_component::Disableable as _;
+    use gpui_component::Sizable as _;
+    use gpui_component::button::{Button, ButtonVariants as _};
+
+    Button::new(id)
+        .ghost()
+        .compact()
+        .small()
+        .disabled(!enabled)
         .size(tokens::size::control_sm())
-        .flex_none()
+        .p_0()
         .rounded(tokens::radius::sm())
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(!enabled, |element| element.cursor_default())
+        .tooltip(tooltip_label)
         .child(icon(
             icon_path,
             tokens::size::ICON_SM,
@@ -1116,16 +1101,11 @@ fn find_bar_button(
                 theme.text_ghost
             },
         ))
-        .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
         .when(enabled, |element| {
-            element
-                .cursor_pointer()
-                .hover(|element| element.bg(theme.overlay))
-                .active(|element| element.bg(theme.overlay_strong))
-                .on_click(move |event, window, cx| {
-                    cx.stop_propagation();
-                    on_click(event, window, cx);
-                })
+            element.on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                on_click(event, window, cx);
+            })
         })
 }
 

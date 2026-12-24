@@ -394,11 +394,9 @@ impl Launcher {
                     )
                     .child(rows)
                     .child(
-                        div()
+                        h_divider(theme.border)
                             .mx(tokens::space::md())
-                            .my(tokens::space::xs())
-                            .h(px(1.0))
-                            .bg(theme.border),
+                            .my(tokens::space::xs()),
                     )
                     .child(pinned_row(
                         ProjectPickerAction::NewProject,

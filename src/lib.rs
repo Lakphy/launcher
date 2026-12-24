@@ -55,8 +55,8 @@ pub use launcher_client::{
 };
 
 use gpui::{
-    App, Application, Bounds, Menu, MenuItem, TitlebarOptions, WindowBackgroundAppearance,
-    WindowBounds, WindowOptions, actions, point, px, size,
+    App, AppContext as _, Application, Bounds, Menu, MenuItem, TitlebarOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, point, px, size,
 };
 
 use crate::app::Launcher;
@@ -591,6 +591,7 @@ pub fn run_with_daemon_token(token: Option<String>) {
                     launcher_diagnostics::failed("desktop.fonts_failed", error.root_cause())
                 })
                 .expect("failed to register bundled fonts");
+            gpui_component::init(cx);
             init_key_bindings(cx);
             crate::theme::init(cx);
             crate::platform::init_reduce_motion(cx);
@@ -620,6 +621,8 @@ pub fn run_with_daemon_token(token: Option<String>) {
             .detach();
 
             let (window_bounds, display_id) = restored_window_placement(cx);
+            let launcher_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let launcher_out = launcher_slot.clone();
             let open_window = cx.open_window(
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
@@ -657,6 +660,7 @@ pub fn run_with_daemon_token(token: Option<String>) {
                 move |window, cx| {
                     crate::platform::configure_main_window_close_behavior(window, cx);
                     let launcher = Launcher::new(window, cx, daemon);
+                    *launcher_slot.borrow_mut() = Some(launcher.clone());
                     #[cfg(not(target_os = "macos"))]
                     {
                         let view = launcher.downgrade();
@@ -673,7 +677,15 @@ pub fn run_with_daemon_token(token: Option<String>) {
                     }
                     let composer_focus = launcher.read(cx).composer_focus(cx);
                     window.focus(&composer_focus, cx);
-                    launcher
+                    cx.new(|cx| {
+                        use gpui::Styled as _;
+                        let root = gpui_component::Root::new(launcher, window, cx);
+                        if cfg!(target_os = "macos") {
+                            root.bg(gpui::transparent_black())
+                        } else {
+                            root
+                        }
+                    })
                 },
             );
             cx.spawn(async move |cx| {
@@ -683,7 +695,13 @@ pub fn run_with_daemon_token(token: Option<String>) {
                         launcher_diagnostics::failed("desktop.window_failed", error.root_cause())
                     })
                     .expect("failed to open Launcher window");
-                cx.update(|cx| main_window_opened(window, updater_available, started, cx));
+                cx.update(|cx| {
+                    let launcher = launcher_out
+                        .borrow_mut()
+                        .take()
+                        .expect("Launcher entity initialized during open_window");
+                    main_window_opened(window, launcher, updater_available, started, cx);
+                });
             })
             .detach();
         });
@@ -691,14 +709,18 @@ pub fn run_with_daemon_token(token: Option<String>) {
 }
 
 fn main_window_opened(
-    window: gpui::WindowHandle<Launcher>,
+    window: gpui::WindowHandle<gpui_component::Root>,
+    launcher: gpui::Entity<Launcher>,
     updater_available: bool,
     started: std::time::Instant,
     cx: &mut App,
 ) {
+    let quit_launcher = launcher.clone();
     cx.on_action(move |_: &Quit, cx| {
         if window
-            .update(cx, |launcher, window, cx| launcher.request_quit(window, cx))
+            .update(cx, |_, window, cx| {
+                quit_launcher.update(cx, |launcher, cx| launcher.request_quit(window, cx))
+            })
             .is_err()
         {
             cx.quit();
@@ -706,13 +728,16 @@ fn main_window_opened(
     });
     cx.on_system_notification_response({
         let window = window;
+        let launcher = launcher.clone();
         move |response, cx| {
             let Some(session_id) = crate::app::task_id_from_notification_tag(&response.tag) else {
                 return;
             };
             window
-                .update(cx, |launcher, window, cx| {
-                    launcher.open_task_from_notification(session_id, cx);
+                .update(cx, |_, window, cx| {
+                    launcher.update(cx, |launcher, cx| {
+                        launcher.open_task_from_notification(session_id, cx);
+                    });
                     window.activate_window();
                     cx.activate(true);
                 })

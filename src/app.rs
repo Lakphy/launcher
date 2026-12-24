@@ -64,9 +64,9 @@ use crate::ui::sidebar as sidebar_ui;
 use crate::ui::skeleton;
 use crate::ui::text_field::TextField;
 use crate::ui::{
-    ActivationExt, MenuChip, activity_icon, activity_noun, contain_scroll, file_icon, icon,
-    icon_button, model_brand_mark, motion, provider_brand_mark, provider_color, status_color,
-    toggle_switch, tokens, toolbar_icon_button,
+    ActivationExt, MenuChip, activity_icon, activity_noun, contain_scroll, file_icon, h_divider,
+    icon, icon_button, kbd, model_brand_mark, motion, provider_brand_mark, provider_color, spinner,
+    status_color, tag, toggle_switch, tokens, toolbar_icon_button, v_divider,
 };
 use crate::{
     CancelTaskSwitch, CancelTurn, CloseFind, CloseWindow, ConfirmTaskSwitch, CopySelection,
@@ -2109,11 +2109,12 @@ impl Launcher {
         let home_directory = store.host_home();
         state.apply_daemon_settings(daemon.settings());
         crate::i18n::set_language(state.language);
+        gpui_component::set_locale(&*rust_i18n::locale());
         // Chrome text is authored in `sp` rems against the default UI font
         // size, so the window's rem size *is* the UI font size setting.
-        window.set_rem_size(px(launcher_client::persistence::sanitized_ui_font_size(
-            state.ui_font_size,
-        )));
+        let ui_font_size = launcher_client::persistence::sanitized_ui_font_size(state.ui_font_size);
+        window.set_rem_size(px(ui_font_size));
+        crate::theme::sync_gpui_component_font_size(ui_font_size, cx);
 
         let composer = cx.new(|cx| ComposerInput::new(window, cx).padding_x(px(14.0), cx));
         let user_input_answer = cx

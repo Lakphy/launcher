@@ -1,4 +1,6 @@
-use gpui::{Div, ElementId, FontWeight, InteractiveElement, Stateful, Styled, div, prelude::*, px};
+use gpui::{ElementId, FontWeight, Styled, px};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::{Disableable as _, Sizable as _};
 
 use crate::theme::Theme;
 
@@ -13,7 +15,7 @@ pub enum ButtonVariant {
     Secondary,
     /// Borderless quiet action button that reveals a surface wash on hover.
     Ghost,
-    /// Bordered destructive button (turns danger on hover).
+    /// Bordered destructive button.
     Destructive,
 }
 
@@ -26,15 +28,16 @@ pub enum ButtonSize {
     Md,
 }
 
-/// Build a unified clickable button with macOS-consistent height, corner radius,
-/// pointer cursor, jitter-free focus ring, hover wash, and `overlay_strong` press state.
+/// Build a unified clickable button backed by `gpui_component::button::Button`,
+/// preserving Launcher's macOS height ladder, corner radius, typography weight,
+/// keyboard Enter/Space activation, focus ring, and AccessKit `Role::Button`.
 pub fn button(
     id: impl Into<ElementId>,
     variant: ButtonVariant,
     size: ButtonSize,
     disabled: bool,
-    theme: &Theme,
-) -> Stateful<Div> {
+    _theme: &Theme,
+) -> Button {
     let (height, pad_x, text_size, line_height) = match size {
         ButtonSize::Sm => (
             tokens::size::control_sm(),
@@ -50,35 +53,22 @@ pub fn button(
         ),
     };
 
-    let (border_color, bg_color, text_color) = match variant {
-        ButtonVariant::Primary => (
-            gpui::transparent_black(),
-            Some(theme.inverse),
-            theme.on_inverse,
-        ),
-        ButtonVariant::Secondary => (theme.border_strong, Some(theme.surface), theme.text),
-        ButtonVariant::Ghost => (gpui::transparent_black(), None, theme.text_secondary),
-        ButtonVariant::Destructive => (
-            theme.border_strong,
-            Some(theme.surface),
-            theme.text_secondary,
-        ),
+    let base = Button::new(id)
+        .rounded(tokens::radius::sm())
+        .disabled(disabled);
+    let base = match size {
+        ButtonSize::Sm => base.small(),
+        ButtonSize::Md => base,
+    };
+    let base = match variant {
+        ButtonVariant::Primary => base.primary(),
+        ButtonVariant::Secondary => base,
+        ButtonVariant::Ghost => base.ghost(),
+        ButtonVariant::Destructive => base.danger().outline(),
     };
 
-    div()
-        .id(id)
-        .tab_index(0)
-        .h(height)
+    base.h(height)
         .px(pad_x)
-        .flex_none()
-        .rounded(tokens::radius::sm())
-        .border_1()
-        .border_color(border_color)
-        .when_some(bg_color, |element, bg| element.bg(bg))
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0))
         .text_size(text_size)
         .line_height(line_height)
         .font_weight(match variant {
@@ -86,69 +76,28 @@ pub fn button(
             ButtonVariant::Primary => FontWeight::SEMIBOLD,
             ButtonVariant::Secondary | ButtonVariant::Destructive => FontWeight::MEDIUM,
         })
-        .text_color(text_color)
-        .focus_visible(|style| style.border_color(theme.accent))
-        .when(disabled, |element| element.cursor_default().opacity(0.55))
-        .when(!disabled, |element| {
-            let element = element.cursor_pointer();
-            match variant {
-                ButtonVariant::Primary => element
-                    .hover(|style| style.opacity(0.9))
-                    .active(|style| style.opacity(0.8)),
-                ButtonVariant::Secondary => element
-                    .hover(|style| style.bg(theme.overlay))
-                    .active(|style| style.bg(theme.overlay_strong)),
-                ButtonVariant::Ghost => element
-                    .hover(|style| style.bg(theme.overlay).text_color(theme.text))
-                    .active(|style| style.bg(theme.overlay_strong)),
-                ButtonVariant::Destructive => element
-                    .hover(|style| {
-                        style
-                            .bg(theme.danger_soft)
-                            .border_color(theme.danger_border())
-                            .text_color(theme.danger)
-                    })
-                    .active(|style| {
-                        style
-                            .bg(theme.danger_soft)
-                            .border_color(theme.danger_border())
-                            .text_color(theme.danger)
-                            .opacity(0.85)
-                    }),
-            }
-        })
 }
 
-/// Square bordered icon button matching [`ButtonSize::Md`] (`28 × 28 pt`) or
-/// [`ButtonSize::Sm`] (`24 × 24 pt`).
+/// Square bordered icon button backed by `gpui_component::button::Button`,
+/// matching [`ButtonSize::Md`] (`28 × 28 pt`) or [`ButtonSize::Sm`] (`24 × 24 pt`).
 pub fn outlined_icon_button(
     id: impl Into<ElementId>,
     size: ButtonSize,
     disabled: bool,
-    theme: &Theme,
-) -> Stateful<Div> {
+    _theme: &Theme,
+) -> Button {
     let dim = match size {
         ButtonSize::Sm => tokens::size::control_sm(),
         ButtonSize::Md => tokens::size::control_md(),
     };
-    div()
-        .id(id)
-        .tab_index(0)
-        .size(dim)
-        .flex_none()
+    let base = Button::new(id)
+        .compact()
+        .disabled(disabled)
         .rounded(tokens::radius::sm())
-        .border_1()
-        .border_color(theme.border_strong)
-        .bg(theme.surface)
-        .flex()
-        .items_center()
-        .justify_center()
-        .focus_visible(|style| style.border_color(theme.accent))
-        .when(disabled, |element| element.cursor_default().opacity(0.55))
-        .when(!disabled, |element| {
-            element
-                .cursor_pointer()
-                .hover(|style| style.bg(theme.overlay))
-                .active(|style| style.bg(theme.overlay_strong))
-        })
+        .size(dim)
+        .p_0();
+    match size {
+        ButtonSize::Sm => base.small(),
+        ButtonSize::Md => base,
+    }
 }

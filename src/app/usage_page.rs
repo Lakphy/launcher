@@ -303,30 +303,29 @@ impl Launcher {
     ) -> Div {
         let monthly = self.usage_view == UsageViewMode::Monthly;
 
-        let mut view_options = segmented::group(theme);
-        let view_choices = [
-            (UsageViewMode::Daily, tr!("usage.daily")),
-            (UsageViewMode::Monthly, tr!("usage.monthly")),
-            (UsageViewMode::Projects, tr!("usage.projects")),
-        ];
-        let view_count = view_choices.len();
-        for (index, (view, label)) in view_choices.into_iter().enumerate() {
-            let selected = self.usage_view == view;
-            view_options = view_options.child(
-                segmented::item(
-                    SharedString::from(format!("usage-view-{}", label.to_ascii_lowercase())),
-                    index,
-                    view_count,
-                    selected,
-                    false,
-                    theme,
-                )
-                .child(label)
-                .on_activation(cx, move |this, _, cx| {
-                    this.set_usage_view(view, cx);
-                }),
-            );
-        }
+        let view_options = segmented::control(
+            "usage-view-mode",
+            match self.usage_view {
+                UsageViewMode::Daily => 0,
+                UsageViewMode::Monthly => 1,
+                UsageViewMode::Projects => 2,
+            },
+            false,
+            [
+                tr!("usage.daily"),
+                tr!("usage.monthly"),
+                tr!("usage.projects"),
+            ],
+            cx,
+            |this, index, _, cx| {
+                let view = match index {
+                    0 => UsageViewMode::Daily,
+                    1 => UsageViewMode::Monthly,
+                    _ => UsageViewMode::Projects,
+                };
+                this.set_usage_view(view, cx);
+            },
+        );
 
         // The statement view fixes its own range, so the window selector
         // would be a dead control there.
@@ -369,7 +368,7 @@ impl Launcher {
         });
 
         let refresh_glyph: AnyElement = if pending {
-            motion::spin(icon("icons/loader-circle.svg", 12.0, theme.text_tertiary))
+            spinner(12.0, theme.text_tertiary).into_any_element()
         } else {
             icon("icons/rotate-cw.svg", 12.0, theme.text_tertiary).into_any_element()
         };
@@ -492,7 +491,7 @@ impl Launcher {
         if metric == UsageMetric::Tokens {
             providers.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
         }
-        for provider in &providers {
+        for (idx, provider) in providers.iter().enumerate() {
             let kind = provider_kind(provider.provider);
             let color = usage_provider_color(theme, kind);
             let share = match metric {
@@ -543,18 +542,10 @@ impl Launcher {
                             ),
                     )
                     .child(
-                        div()
-                            .h(px(4.0))
-                            .w_full()
-                            .rounded_full()
-                            .bg(theme.overlay_strong)
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative((share as f32).clamp(0.0, 1.0)))
-                                    .rounded_full()
-                                    .bg(color),
-                            ),
+                        gpui_component::progress::Progress::new(("usage-provider-share", idx))
+                            .value((share as f32 * 100.0).clamp(0.0, 100.0))
+                            .color(color)
+                            .h(px(4.0)),
                     )
                     .child(
                         div()
@@ -584,32 +575,27 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Div {
         let metric = self.usage_metric;
-        let mut toggle = segmented::group(theme);
-        let metric_choices = [
-            (UsageMetric::Cost, tr!("usage.cost_upper")),
-            (UsageMetric::Tokens, tr!("usage.tokens_upper")),
-        ];
-        let metric_count = metric_choices.len();
-        for (index, (option, label)) in metric_choices.into_iter().enumerate() {
-            let selected = metric == option;
-            toggle = toggle.child(
-                segmented::item(
-                    SharedString::from(format!("usage-metric-{label}")),
-                    index,
-                    metric_count,
-                    selected,
-                    true,
-                    theme,
-                )
-                .child(label)
-                .on_activation(cx, move |this, _, cx| {
-                    if this.usage_metric != option {
-                        this.usage_metric = option;
-                        cx.notify();
-                    }
-                }),
-            );
-        }
+        let toggle = segmented::control(
+            "usage-metric",
+            match metric {
+                UsageMetric::Cost => 0,
+                UsageMetric::Tokens => 1,
+            },
+            true,
+            [tr!("usage.cost_upper"), tr!("usage.tokens_upper")],
+            cx,
+            |this, index, _, cx| {
+                let option = if index == 0 {
+                    UsageMetric::Cost
+                } else {
+                    UsageMetric::Tokens
+                };
+                if this.usage_metric != option {
+                    this.usage_metric = option;
+                    cx.notify();
+                }
+            },
+        );
 
         let mut legend = div().flex().items_center().gap(px(14.0));
         for provider in UsageProvider::ALL {
@@ -970,32 +956,27 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Div {
         let breakdown = self.usage_breakdown;
-        let mut toggle = segmented::group(theme);
-        let breakdown_choices = [
-            (UsageBreakdown::Model, tr!("usage.model_upper")),
-            (UsageBreakdown::Day, tr!("usage.day_upper")),
-        ];
-        let breakdown_count = breakdown_choices.len();
-        for (index, (option, label)) in breakdown_choices.into_iter().enumerate() {
-            let selected = breakdown == option;
-            toggle = toggle.child(
-                segmented::item(
-                    SharedString::from(format!("usage-breakdown-{label}")),
-                    index,
-                    breakdown_count,
-                    selected,
-                    true,
-                    theme,
-                )
-                .child(label)
-                .on_activation(cx, move |this, _, cx| {
-                    if this.usage_breakdown != option {
-                        this.usage_breakdown = option;
-                        cx.notify();
-                    }
-                }),
-            );
-        }
+        let toggle = segmented::control(
+            "usage-breakdown",
+            match breakdown {
+                UsageBreakdown::Model => 0,
+                UsageBreakdown::Day => 1,
+            },
+            true,
+            [tr!("usage.model_upper"), tr!("usage.day_upper")],
+            cx,
+            |this, index, _, cx| {
+                let option = if index == 0 {
+                    UsageBreakdown::Model
+                } else {
+                    UsageBreakdown::Day
+                };
+                if this.usage_breakdown != option {
+                    this.usage_breakdown = option;
+                    cx.notify();
+                }
+            },
+        );
 
         div()
             .flex_1()

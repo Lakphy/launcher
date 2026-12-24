@@ -32,6 +32,8 @@ dirs = "6.0"
 # Official GPUI from zed-industries/gpui. `NativeView` composites the macOS
 # browser and terminal beneath GPUI content, so menus draw over them.
 gpui = "0.3.0"
+gpui-component = "1.1.0"
+gpui-kit-assets = "1.1.0"
 gpui_platform = { version = "0.3.0", features = [
   "font-kit",
   "wayland",

@@ -1303,7 +1303,7 @@ impl Launcher {
             .flex()
             .items_center()
             .gap(px(10.0))
-            .child(div().h(px(1.0)).flex_1().bg(theme.border))
+            .child(h_divider(theme.border).flex_1())
             .child(
                 div()
                     .id(SharedString::from(key))
@@ -1341,7 +1341,7 @@ impl Launcher {
                         }
                     })),
             )
-            .child(div().h(px(1.0)).flex_1().bg(theme.border))
+            .child(h_divider(theme.border).flex_1())
             .into_any_element()
     }
 

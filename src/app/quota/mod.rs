@@ -540,11 +540,7 @@ impl Launcher {
         let provider_view = matches!(self.active_page, Some(AppPage::Provider(_)));
         let refresh_disabled = provider_view && !self.provider_enabled(provider);
         let refresh_glyph: AnyElement = if selected_pending {
-            motion::spin(icon(
-                "icons/loader-circle.svg",
-                tokens::size::ICON_SM,
-                theme.text_secondary,
-            ))
+            spinner(tokens::size::ICON_SM, theme.text_secondary).into_any_element()
         } else {
             icon(
                 "icons/rotate-cw.svg",
@@ -583,44 +579,37 @@ impl Launcher {
         });
         let selected = self.quota_page.range;
         let custom_open = self.quota_page.range_editor.is_some();
-        let custom_selected = custom_open || matches!(selected, QuotaRange::Custom { .. });
-        let seg_count = QuotaRange::CHOICES.len() + 1;
-        let mut range_bar = segmented::group(&theme);
-        for (index, range) in QuotaRange::CHOICES.into_iter().enumerate() {
-            let is_selected = !custom_open && selected == range;
-            range_bar = range_bar.child(
-                segmented::item(
-                    SharedString::from(format!("quota-range-{index}")),
-                    index,
-                    seg_count,
-                    is_selected,
-                    false,
-                    &theme,
-                )
-                .child(range.short_label())
-                .on_activation(cx, move |this, _, cx| {
+        let selected_idx = if custom_open || matches!(selected, QuotaRange::Custom { .. }) {
+            QuotaRange::CHOICES.len()
+        } else {
+            QuotaRange::CHOICES
+                .iter()
+                .position(|&range| range == selected)
+                .unwrap_or(0)
+        };
+        let labels: Vec<SharedString> = QuotaRange::CHOICES
+            .into_iter()
+            .map(|range| SharedString::from(range.short_label()))
+            .chain(std::iter::once(SharedString::from(tr!(
+                "quota.range_custom_short"
+            ))))
+            .collect();
+        let range_bar = segmented::control(
+            "quota-range-bar",
+            selected_idx,
+            false,
+            labels,
+            cx,
+            |this, index, window, cx| {
+                if let Some(&range) = QuotaRange::CHOICES.get(index) {
                     this.set_quota_range(range, cx);
-                }),
-            );
-        }
-        range_bar = range_bar.child(
-            segmented::item(
-                "quota-range-custom",
-                QuotaRange::CHOICES.len(),
-                seg_count,
-                custom_selected,
-                false,
-                &theme,
-            )
-            .child(tr!("quota.range_custom_short"))
-            .on_activation(cx, |this, window, cx| {
-                if this.quota_page.range_editor.is_some() {
+                } else if this.quota_page.range_editor.is_some() {
                     this.quota_page.range_editor = None;
                     cx.notify();
                 } else {
                     this.edit_quota_range(window, cx);
                 }
-            }),
+            },
         );
         let plan_label = self
             .plan_usage
@@ -828,19 +817,11 @@ impl Launcher {
                         )
                     });
                     let progress_bar = series.currency.is_none().then(|| {
-                        let ratio = (latest.value as f32 / 100.).clamp(0., 1.);
-                        div()
-                            .w_full()
+                        let pct = (latest.value as f32).clamp(0., 100.);
+                        gpui_component::progress::Progress::new(("quota-series-progress", idx))
+                            .value(pct)
+                            .color(if is_hidden { theme.text_ghost } else { ink })
                             .h(px(3.5))
-                            .rounded_full()
-                            .bg(theme.overlay_strong)
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(gpui::relative(ratio))
-                                    .rounded_full()
-                                    .bg(if is_hidden { theme.text_ghost } else { ink }),
-                            )
                     });
                     let card_key_toggle = series.key.clone();
                     let card_key_hover = series.key.clone();

@@ -2536,7 +2536,10 @@ impl Launcher {
         }
     }
 
-    pub(super) fn render_right_panel_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn render_right_panel_toggle(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> gpui_component::button::Button {
         let theme = Theme::current(cx);
         let activity = self.background_activity_summary();
         let toggle = tr!("right_panel.toggle");
@@ -2559,7 +2562,7 @@ impl Launcher {
             .track_focus(&self.transcript_control_focus("toggle-right-panel", cx))
             .tab_index(0)
             .tab_stop(true)
-            .tooltip(Tooltip::text(tip))
+            .tooltip(tip)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_activation(cx, |this, _, cx| {
                 this.set_right_panel_visible(!this.right_panel_visible, cx);
@@ -2778,8 +2781,12 @@ impl Launcher {
     /// Whether any GPUI overlay that could float above the right panel is
     /// open. On Windows the native webview draws over GPUI, so while this
     /// holds the live page swaps for a frozen snapshot.
-    fn any_overlay_open(&self, cx: &App) -> bool {
-        self.menus.borrow().values().any(ContextMenuHandle::is_open)
+    fn any_overlay_open(&self, window: &mut Window, cx: &mut App) -> bool {
+        use gpui_component::WindowExt as _;
+        let kit_overlay_open = window.root::<gpui_component::Root>().is_some()
+            && (window.has_active_dialog(cx) || window.has_active_sheet(cx));
+        kit_overlay_open
+            || self.menus.borrow().values().any(ContextMenuHandle::is_open)
             || self.selected_runtime().is_some_and(|runtime| {
                 runtime.computer_use_previews.iter().any(|preview| {
                     preview.visible
@@ -2888,7 +2895,7 @@ impl Launcher {
         // macOS composites native views beneath GPUI's content, so open menus
         // draw over them. Windows child windows draw above GPUI, so there the
         // page swaps for a snapshot while an overlay is open.
-        let overlay_open = !cfg!(target_os = "macos") && self.any_overlay_open(cx);
+        let overlay_open = !cfg!(target_os = "macos") && self.any_overlay_open(window, cx);
         #[cfg(launcher_ghostty)]
         self.sync_terminal_visibility(window, overlay_open, cx);
         for (browser_id, browser) in &self.right_panel_browsers {
@@ -3185,7 +3192,7 @@ impl Launcher {
                         .track_focus(&self.transcript_control_focus("right-panel-overview", cx))
                         .tab_index(0)
                         .tab_stop(true)
-                        .tooltip(Tooltip::text(tr!("right_panel.overview")))
+                        .tooltip(tr!("right_panel.overview"))
                         .on_key_down(cx.listener(|this, event, window, cx| {
                             this.navigate_panel_tabs(0, event, window, cx);
                         }))
@@ -3229,7 +3236,8 @@ impl Launcher {
                     })
                     .child(dropdown_menu(
                         icon_button("add-right-panel-surface", "icons/plus.svg", theme)
-                            .tooltip(Tooltip::text(tr!("right_panel.add_tab"))),
+                            .track_focus(handle.trigger_focus())
+                            .tooltip(tr!("right_panel.add_tab")),
                         "add-right-panel-surface-menu",
                         &handle,
                         MenuAlign::BelowRight,
@@ -3285,7 +3293,7 @@ impl Launcher {
                 .tab_index(0)
                 .tab_stop(true)
                 .flex_none()
-                .tooltip(Tooltip::text(tr!("right_panel.copy_path")))
+                .tooltip(tr!("right_panel.copy_path"))
                 .on_activation(cx, move |this, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(absolute.clone()));
                     this.show_success_toast(tr!("common.copied"));
@@ -3620,7 +3628,7 @@ impl Launcher {
                             .track_focus(&self.transcript_control_focus("browse-host-files", cx))
                             .tab_index(0)
                             .tab_stop(true)
-                            .tooltip(Tooltip::text(tr!("file_picker.show_files")))
+                            .tooltip(tr!("file_picker.show_files"))
                             .on_activation(cx, |this, _, cx| {
                                 this.browse_host_files(
                                     this.selected_workspace_path().map(Path::to_owned),
@@ -3633,7 +3641,7 @@ impl Launcher {
                             .track_focus(&self.transcript_control_focus("refresh-panel-files", cx))
                             .tab_index(0)
                             .tab_stop(true)
-                            .tooltip(Tooltip::text(tr!("files.refresh")))
+                            .tooltip(tr!("files.refresh"))
                             .on_activation(cx, |this, _, cx| {
                                 this.refresh_right_panel_working_tree(cx)
                             }),
@@ -3861,7 +3869,7 @@ impl Launcher {
                                 .track_focus(&self.transcript_control_focus("file-save-copy", cx))
                                 .tab_index(0)
                                 .tab_stop(true)
-                                .tooltip(Tooltip::text(tr!("files.save_as")))
+                                .tooltip(tr!("files.save_as"))
                                 .on_activation(cx, |this, _, cx| this.save_host_copy(cx)),
                         )
                     })
@@ -3871,7 +3879,7 @@ impl Launcher {
                                 .track_focus(&self.transcript_control_focus("file-download", cx))
                                 .tab_index(0)
                                 .tab_stop(true)
-                                .tooltip(Tooltip::text(tr!("files.download_host")))
+                                .tooltip(tr!("files.download_host"))
                                 .on_activation(cx, |this, _, cx| {
                                     if let Some(path) = this.visible_right_panel_file_path() {
                                         this.resolve_host_target(
@@ -4700,7 +4708,7 @@ impl Launcher {
             });
         let refresh_focus = self.transcript_control_focus("right-panel-diff-refresh", cx);
         let refresh_icon: AnyElement = if self.right_panel_diff_loading {
-            motion::spin(icon("icons/loader-circle.svg", 12.0, theme.text_tertiary))
+            spinner(12.0, theme.text_tertiary).into_any_element()
         } else {
             icon("icons/rotate-cw.svg", 12.0, theme.text_tertiary).into_any_element()
         };

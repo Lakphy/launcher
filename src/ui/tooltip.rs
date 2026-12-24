@@ -1,32 +1,54 @@
-//! Launcher's tooltip surface.
+//! Launcher's tooltip surface, backed by `gpui_component::tooltip::Tooltip`.
 //!
-//! GPUI already owns tooltip *behaviour* — hover timing, placement, dismissal —
-//! through `InteractiveElement::tooltip`, which asks only for a view to render.
-//! This is that view, and nothing more.
+//! Keeps Launcher's compact `Tooltip::text(...)` / `Tooltip::new(...)` API so
+//! call sites share GPUI Kit's styled tooltip surface (including keyboard
+//! shortcut badges via [`Tooltip::with_action`]) while preserving Launcher's
+//! bundled sans + CJK fallback font stack.
 
 use gpui::{
-    AnyView, App, AppContext, IntoElement, ParentElement, Render, SharedString, Styled, Window,
-    div, px,
+    Action, AnyView, App, AppContext, IntoElement, ParentElement, Render, SharedString, Styled,
+    Window, div, px,
 };
+use gpui_component::tooltip::Tooltip as KitTooltip;
 
 use crate::theme::Theme;
 use crate::ui::tokens;
 
-/// A single-line hint.
+/// A single-line hint, optionally paired with a bound action's shortcut chip.
 pub struct Tooltip {
     label: SharedString,
+    action: Option<(Box<dyn Action>, Option<SharedString>)>,
 }
 
 impl Tooltip {
     pub fn new(label: impl Into<SharedString>) -> Self {
         Self {
             label: label.into(),
+            action: None,
         }
     }
 
+    /// Attach an action so the tooltip displays its resolved keyboard shortcut.
+    #[allow(dead_code)]
+    pub fn with_action(
+        mut self,
+        action: &dyn Action,
+        context: Option<&str>,
+    ) -> Self {
+        self.action = Some((action.boxed_clone(), context.map(SharedString::new)));
+        self
+    }
+
     /// Build the view GPUI's `.tooltip(..)` expects.
-    pub fn build(self, _window: &mut Window, cx: &mut App) -> AnyView {
-        cx.new(|_| self).into()
+    pub fn build(self, window: &mut Window, cx: &mut App) -> AnyView {
+        if cx.has_global::<gpui_component::Theme>() {
+            let mut tip = KitTooltip::new(self.label).font(crate::assets::sans_font());
+            if let Some((action, context)) = &self.action {
+                tip = tip.action(action.as_ref(), context.as_deref());
+            }
+            return tip.build(window, cx);
+        }
+        cx.new(|_| FallbackTooltip { label: self.label }).into()
     }
 
     /// Shorthand for the overwhelmingly common case:
@@ -39,13 +61,16 @@ impl Tooltip {
     }
 }
 
-impl Render for Tooltip {
+/// Headless fallback for unit tests that construct views without calling
+/// `gpui_component::init(cx)`.
+struct FallbackTooltip {
+    label: SharedString,
+}
+
+impl Render for FallbackTooltip {
     fn render(&mut self, _window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let theme = Theme::current(cx);
-        // The outer wrapper is transparent and only offsets the card from the
-        // cursor; the shadow needs a parent that does not clip it.
         div().pt(tokens::space::xs()).pl(px(2.0)).child(
-            // GPUI lays tooltips out as window roots, outside the launcher view.
             div()
                 .font(crate::assets::sans_font())
                 .px(tokens::space::sm())

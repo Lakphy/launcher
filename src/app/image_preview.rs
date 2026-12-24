@@ -182,44 +182,33 @@ impl Launcher {
 
     pub(super) fn render_image_preview(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let preview = self.image_preview.as_ref()?;
-        let theme = Theme::current(cx);
         let image_source = preview.image.clone();
         let name = preview.name.clone();
         let focus = preview.focus.clone();
         let close_focus = preview.close_focus.clone();
         let generation = preview.generation;
 
-        let close = div()
-            .id("image-preview-close")
-            .absolute()
-            .top(px(14.0))
-            .right(px(14.0))
-            .track_focus(&close_focus)
-            .tab_index(0)
-            .size(px(32.0))
-            .rounded_full()
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .bg(gpui::hsla(0.0, 0.0, 0.0, 0.48))
-            .focus_visible(|style| style.border_color(theme.accent))
-            .hover(|style| style.bg(gpui::hsla(0.0, 0.0, 0.0, 0.66)))
-            .active(|style| style.bg(gpui::hsla(0.0, 0.0, 0.0, 0.78)))
-            .tooltip(Tooltip::text(tr!("attachments.close_preview")))
-            .child(icon("icons/x.svg", 13.0, gpui::white()))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.close_image_preview(window, cx);
-                cx.stop_propagation();
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+        let close = {
+            use gpui_component::button::{Button, ButtonVariants as _};
+            Button::new("image-preview-close")
+                .ghost()
+                .compact()
+                .absolute()
+                .top(px(14.0))
+                .right(px(14.0))
+                .track_focus(&close_focus)
+                .tab_index(0)
+                .size(px(32.0))
+                .p_0()
+                .rounded(px(9999.0))
+                .bg(gpui::hsla(0.0, 0.0, 0.0, 0.48))
+                .tooltip(tr!("attachments.close_preview"))
+                .child(icon("icons/x.svg", 13.0, gpui::white()))
+                .on_click(cx.listener(|this, _, window, cx| {
                     this.close_image_preview(window, cx);
                     cx.stop_propagation();
-                }
-            }));
+                }))
+        };
 
         let unavailable_color = gpui::white().opacity(0.78);
         let image = div()

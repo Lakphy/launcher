@@ -33,6 +33,9 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if window.root::<gpui_component::Root>().is_some() {
+            return content;
+        }
         let Decorations::Client { tiling } = window.window_decorations() else {
             window.set_client_inset(px(0.0));
             return content;

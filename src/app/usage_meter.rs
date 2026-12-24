@@ -4,8 +4,6 @@
 //! stream in from provider transports. The Quota page shares the same
 //! daemon probes. Codex also sends live limits during a turn.
 
-use gpui::{PathBuilder, relative};
-
 use super::*;
 use crate::usage::{PlanUsage, format_tokens, reset_label};
 
@@ -370,78 +368,17 @@ fn context_percent(usage: ContextUsage) -> Option<f64> {
         .map(|window| (usage.tokens as f64 * 100.0 / window as f64).min(100.0))
 }
 
-/// The trigger glyph: a ring whose arc fills clockwise from 12 o'clock as the
-/// context window does, over a faint full ring. An unknown fraction draws the
-/// track alone. This is Zed's `CircularProgress` drawing sized for the footer
-/// — `PathBuilder::stroke` arcs, which lyon tessellates correctly where a
-/// hand-built annulus fill does not survive GPUI's fill rule.
-fn context_gauge(percent: Option<f64>, track: Hsla, fill: Hsla) -> impl IntoElement {
-    const SIZE: f32 = 13.0;
-    const STROKE: f32 = 2.5;
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let center = bounds.center();
-            let radius = px((SIZE - STROKE) / 2.0);
-
-            // A full circle is two 180° arcs; lyon rejects a single
-            // zero-length one.
-            let full_circle = |builder: &mut PathBuilder| {
-                builder.move_to(point(center.x + radius, center.y));
-                builder.arc_to(
-                    point(radius, radius),
-                    px(0.0),
-                    false,
-                    true,
-                    point(center.x - radius, center.y),
-                );
-                builder.arc_to(
-                    point(radius, radius),
-                    px(0.0),
-                    false,
-                    true,
-                    point(center.x + radius, center.y),
-                );
-                builder.close();
-            };
-
-            let mut track_builder = PathBuilder::stroke(px(STROKE));
-            full_circle(&mut track_builder);
-            if let Ok(path) = track_builder.build() {
-                window.paint_path(path, track);
-            }
-
-            let Some(percent) = percent else {
-                return;
-            };
-            // Keep a visible sliver for a nearly-empty context.
-            let fraction = ((percent / 100.0) as f32).clamp(0.0, 1.0).max(0.05);
-            let mut arc_builder = PathBuilder::stroke(px(STROKE));
-            if fraction >= 0.999 {
-                full_circle(&mut arc_builder);
-            } else {
-                let start = -std::f32::consts::FRAC_PI_2;
-                let angle = start + fraction * std::f32::consts::TAU;
-                arc_builder.move_to(point(center.x, center.y - radius));
-                arc_builder.arc_to(
-                    point(radius, radius),
-                    px(0.0),
-                    fraction > 0.5,
-                    true,
-                    point(
-                        center.x + radius * angle.cos(),
-                        center.y + radius * angle.sin(),
-                    ),
-                );
-            }
-            if let Ok(path) = arc_builder.build() {
-                window.paint_path(path, fill);
-            }
-        },
-    )
-    .w(px(SIZE))
-    .h(px(SIZE))
-    .flex_none()
+/// The trigger glyph backed by `gpui_component::progress::ProgressCircle`:
+/// a ring whose arc fills clockwise as the context window does, over a faint
+/// full track. An unknown fraction draws the track alone.
+fn context_gauge(percent: Option<f64>, _track: Hsla, fill: Hsla) -> impl IntoElement {
+    let value = percent
+        .map(|p| (p as f32).clamp(0.0, 100.0).max(5.0))
+        .unwrap_or(0.0);
+    gpui_component::progress::ProgressCircle::new("usage-meter-gauge")
+        .value(value)
+        .color(fill)
+        .flex_none()
 }
 
 fn usage_panel(
@@ -505,10 +442,10 @@ fn usage_panel(
                             .child(SharedString::from(value)),
                     ),
             )
-            .child(meter_bar(&theme, percent.unwrap_or(0.0))),
+            .child(meter_bar("usage-meter-context", &theme, percent.unwrap_or(0.0))),
     );
     if plan.is_some() || error.is_some() || plan_loading {
-        panel = panel.child(div().h(px(1.0)).flex_none().bg(theme.border));
+        panel = panel.child(h_divider(theme.border));
     }
 
     if let Some(plan) = plan {
@@ -557,7 +494,7 @@ fn usage_panel(
                     )),
             );
         }
-        for window in &plan.windows {
+        for (idx, window) in plan.windows.iter().enumerate() {
             panel = panel.child(
                 div()
                     .flex()
@@ -594,7 +531,7 @@ fn usage_panel(
                                     .child(SharedString::from(format!("{:.0}%", window.percent))),
                             ),
                     )
-                    .child(meter_bar(&theme, window.percent)),
+                    .child(meter_bar(("usage-meter-plan", idx), &theme, window.percent)),
             );
         }
         for reset in &plan.banked_resets {
@@ -669,12 +606,17 @@ fn plan_skeleton(theme: &Theme) -> AnyElement {
     )
 }
 
-/// A quota bar: full-width track, fill proportional to `percent`. A lane in
-/// use keeps a visible sliver even under one percent.
-fn meter_bar(theme: &Theme, percent: f64) -> Div {
-    let fraction = (percent / 100.0).clamp(0.0, 1.0) as f32;
-    let fraction = if fraction > 0.0 {
-        fraction.max(0.015)
+/// A quota bar backed by `gpui_component::progress::Progress`: full-width track,
+/// smooth animated fill proportional to `percent`. A lane in use keeps a visible
+/// sliver even under one percent.
+fn meter_bar(
+    id: impl Into<gpui::ElementId>,
+    theme: &Theme,
+    percent: f64,
+) -> gpui_component::progress::Progress {
+    let clamped = (percent as f32).clamp(0.0, 100.0);
+    let value = if clamped > 0.0 {
+        clamped.max(1.5)
     } else {
         0.0
     };
@@ -685,13 +627,11 @@ fn meter_bar(theme: &Theme, percent: f64) -> Div {
     } else {
         theme.gauge
     };
-    div()
+    gpui_component::progress::Progress::new(id)
+        .value(value)
+        .color(fill)
         .h(px(3.0))
-        .w_full()
         .flex_none()
-        .rounded_full()
-        .bg(theme.overlay_strong)
-        .child(div().h_full().w(relative(fraction)).rounded_full().bg(fill))
 }
 
 #[cfg(test)]

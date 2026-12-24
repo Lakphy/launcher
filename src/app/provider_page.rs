@@ -13,7 +13,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui::relative;
 use launcher_client::composer::CommandScope;
 use launcher_client::provider_inspect::{
     McpTransportKind, ProviderDirectoryInfo, ProviderInspectSnapshot, ProviderMcpServer,
@@ -898,18 +897,14 @@ impl Launcher {
                             .child(SharedString::from(section.label(provider))),
                     )
                     .when_some(count, |el, count| {
+                        let bg = if selected {
+                            theme.surface
+                        } else {
+                            theme.overlay
+                        };
                         el.child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded_full()
-                                .bg(if selected {
-                                    theme.surface
-                                } else {
-                                    theme.overlay
-                                })
-                                .text_size(tokens::font::caption())
-                                .text_color(theme.text_tertiary)
+                            tag(bg, theme.text_tertiary, gpui::transparent_black())
+                                .rounded(px(9999.0))
                                 .child(SharedString::from(count.to_string())),
                         )
                     })
@@ -1205,11 +1200,7 @@ impl Launcher {
             theme,
         )
         .child(if checking {
-            motion::spin_slow(icon(
-                "icons/loader-circle.svg",
-                tokens::size::ICON_SM,
-                theme.text_secondary,
-            ))
+            spinner(tokens::size::ICON_SM, theme.text_secondary).into_any_element()
         } else {
             icon(
                 "icons/rotate-cw.svg",
@@ -1244,11 +1235,7 @@ impl Launcher {
         .track_focus(&self.transcript_control_focus(restart_id, cx))
         .tab_stop(can_restart)
         .child(if restarting {
-            motion::spin_slow(icon(
-                "icons/loader-circle.svg",
-                tokens::size::ICON_SM,
-                theme.text_secondary,
-            ))
+            spinner(tokens::size::ICON_SM, theme.text_secondary).into_any_element()
         } else {
             icon(
                 "icons/power.svg",
@@ -1281,11 +1268,7 @@ impl Launcher {
         .child(if cancel {
             icon("icons/x.svg", tokens::size::ICON_SM, theme.text_secondary).into_any_element()
         } else if updating {
-            motion::spin_slow(icon(
-                "icons/loader-circle.svg",
-                tokens::size::ICON_SM,
-                theme.text_secondary,
-            ))
+            spinner(tokens::size::ICON_SM, theme.text_secondary).into_any_element()
         } else {
             icon(
                 "icons/download.svg",
@@ -1462,11 +1445,11 @@ impl Launcher {
                             false,
                             theme,
                         )
-                        .tooltip(Tooltip::text(if copied {
+                        .tooltip(if copied {
                             tr!("common.copied")
                         } else {
                             tr!("common.copy")
-                        }))
+                        })
                         .child(icon(
                             if copied {
                                 "icons/check.svg"
@@ -1490,7 +1473,7 @@ impl Launcher {
                                 false,
                                 theme,
                             )
-                            .tooltip(Tooltip::text(tr!("provider_page.reveal_in_finder")))
+                            .tooltip(tr!("provider_page.reveal_in_finder"))
                             .child(icon(
                                 "icons/folder-open.svg",
                                 tokens::size::ICON_XS,
@@ -1567,7 +1550,7 @@ impl Launcher {
                     )
                     .child(
                         outlined_icon_button("provider-path-browse", ButtonSize::Md, false, theme)
-                            .tooltip(Tooltip::text(tr!("file_picker.show_files")))
+                            .tooltip(tr!("file_picker.show_files"))
                             .child(icon(
                                 "icons/folder-open.svg",
                                 tokens::size::ICON_SM,
@@ -1716,11 +1699,11 @@ impl Launcher {
                             false,
                             theme,
                         )
-                        .tooltip(Tooltip::text(if copied {
+                        .tooltip(if copied {
                             tr!("common.copied")
                         } else {
                             tr!("common.copy")
-                        }))
+                        })
                         .child(icon(
                             if copied {
                                 "icons/check.svg"
@@ -1744,7 +1727,7 @@ impl Launcher {
                                 false,
                                 theme,
                             )
-                            .tooltip(Tooltip::text(tr!("provider_page.reveal_in_finder")))
+                            .tooltip(tr!("provider_page.reveal_in_finder"))
                             .child(icon(
                                 "icons/folder-open.svg",
                                 tokens::size::ICON_XS,
@@ -1813,11 +1796,7 @@ impl Launcher {
             theme,
         )
         .child(if refreshing {
-            motion::spin_slow(icon(
-                "icons/loader-circle.svg",
-                tokens::size::ICON_SM,
-                theme.text_secondary,
-            ))
+            spinner(tokens::size::ICON_SM, theme.text_secondary).into_any_element()
         } else {
             icon(
                 "icons/rotate-cw.svg",
@@ -2529,7 +2508,7 @@ impl Launcher {
                             false,
                             theme,
                         )
-                        .tooltip(Tooltip::text(tr!("provider_page.insert_in_composer")))
+                        .tooltip(tr!("provider_page.insert_in_composer"))
                         .child(icon(
                             "icons/corner-down-right.svg",
                             tokens::size::ICON_XS,
@@ -2557,11 +2536,11 @@ impl Launcher {
                             false,
                             theme,
                         )
-                        .tooltip(Tooltip::text(if copied {
+                        .tooltip(if copied {
                             tr!("common.copied")
                         } else {
                             tr!("common.copy")
-                        }))
+                        })
                         .child(icon(
                             if copied {
                                 "icons/check.svg"
@@ -2597,11 +2576,7 @@ impl Launcher {
             theme,
         )
         .child(if pending {
-            motion::spin_slow(icon(
-                "icons/loader-circle.svg",
-                tokens::size::ICON_SM,
-                theme.text_secondary,
-            ))
+            spinner(tokens::size::ICON_SM, theme.text_secondary).into_any_element()
         } else {
             icon(
                 "icons/rotate-cw.svg",
@@ -2760,30 +2735,27 @@ impl Launcher {
         );
 
         let metric = self.usage_metric;
-        let mut metric_toggle = segmented::group(theme);
-        let metric_choices = [
-            (UsageMetric::Cost, tr!("usage.cost_upper")),
-            (UsageMetric::Tokens, tr!("usage.tokens_upper")),
-        ];
-        for (idx, (option, label)) in metric_choices.into_iter().enumerate() {
-            metric_toggle = metric_toggle.child(
-                segmented::item(
-                    SharedString::from(format!("provider-usage-metric-{idx}")),
-                    idx,
-                    2,
-                    metric == option,
-                    true,
-                    theme,
-                )
-                .child(label)
-                .on_activation(cx, move |this, _, cx| {
-                    if this.usage_metric != option {
-                        this.usage_metric = option;
-                        cx.notify();
-                    }
-                }),
-            );
-        }
+        let metric_toggle = segmented::control(
+            "provider-usage-metric",
+            match metric {
+                UsageMetric::Cost => 0,
+                UsageMetric::Tokens => 1,
+            },
+            true,
+            [tr!("usage.cost_upper"), tr!("usage.tokens_upper")],
+            cx,
+            |this, idx, _, cx| {
+                let option = if idx == 0 {
+                    UsageMetric::Cost
+                } else {
+                    UsageMetric::Tokens
+                };
+                if this.usage_metric != option {
+                    this.usage_metric = option;
+                    cx.notify();
+                }
+            },
+        );
 
         let refresh_btn = button(
             "provider-usage-refresh",
@@ -2793,11 +2765,7 @@ impl Launcher {
             theme,
         )
         .child(if pending {
-            motion::spin_slow(icon(
-                "icons/loader-circle.svg",
-                tokens::size::ICON_SM,
-                theme.text_secondary,
-            ))
+            spinner(tokens::size::ICON_SM, theme.text_secondary).into_any_element()
         } else {
             icon(
                 "icons/rotate-cw.svg",
@@ -3082,7 +3050,7 @@ impl Launcher {
             );
         } else {
             let mut rows = div().mt(px(10.0)).flex().flex_col().gap(px(10.0));
-            for m in provider_models {
+            for (idx, m) in provider_models.into_iter().enumerate() {
                 let value = match metric {
                     UsageMetric::Cost => m.cost_usd,
                     UsageMetric::Tokens => m.total_tokens as f64,
@@ -3126,18 +3094,10 @@ impl Launcher {
                                 ),
                         )
                         .child(
-                            div()
-                                .h(px(4.0))
-                                .w_full()
-                                .rounded_full()
-                                .bg(theme.overlay)
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(ratio as f32))
-                                        .rounded_full()
-                                        .bg(color),
-                                ),
+                            gpui_component::progress::Progress::new(("provider-model-share", idx))
+                                .value((ratio as f32 * 100.0).clamp(0.0, 100.0))
+                                .color(color)
+                                .h(px(4.0)),
                         ),
                 );
             }
@@ -3385,7 +3345,7 @@ impl Launcher {
                             false,
                             theme,
                         )
-                        .tooltip(Tooltip::text(tr!("provider_page.insert_in_composer")))
+                        .tooltip(tr!("provider_page.insert_in_composer"))
                         .child(icon(
                             "icons/corner-down-right.svg",
                             tokens::size::ICON_XS,
@@ -3413,11 +3373,11 @@ impl Launcher {
                             false,
                             theme,
                         )
-                        .tooltip(Tooltip::text(if copied {
+                        .tooltip(if copied {
                             tr!("common.copied")
                         } else {
                             tr!("common.copy")
-                        }))
+                        })
                         .child(icon(
                             if copied {
                                 "icons/check.svg"
@@ -3445,7 +3405,7 @@ impl Launcher {
                                 false,
                                 theme,
                             )
-                            .tooltip(Tooltip::text(tr!("provider_page.reveal_in_finder")))
+                            .tooltip(tr!("provider_page.reveal_in_finder"))
                             .child(icon(
                                 "icons/folder-open.svg",
                                 tokens::size::ICON_XS,
@@ -3472,7 +3432,7 @@ impl Launcher {
                                 delete_busy,
                                 theme,
                             )
-                            .tooltip(Tooltip::text(tr!("common.edit")))
+                            .tooltip(tr!("common.edit"))
                             .child(icon(
                                 "icons/pencil.svg",
                                 tokens::size::ICON_XS,
@@ -3549,7 +3509,7 @@ impl Launcher {
                                     delete_busy,
                                     theme,
                                 )
-                                .tooltip(Tooltip::text(tr!("common.delete")))
+                                .tooltip(tr!("common.delete"))
                                 .child(icon(
                                     "icons/trash.svg",
                                     tokens::size::ICON_XS,
@@ -3589,11 +3549,7 @@ impl Launcher {
             theme,
         )
         .child(if pending {
-            motion::spin_slow(icon(
-                "icons/loader-circle.svg",
-                tokens::size::ICON_SM,
-                theme.text_secondary,
-            ))
+            spinner(tokens::size::ICON_SM, theme.text_secondary).into_any_element()
         } else {
             icon(
                 "icons/rotate-cw.svg",
@@ -3793,7 +3749,7 @@ impl Launcher {
                         row_busy,
                         theme,
                     )
-                    .tooltip(Tooltip::text(tr!("common.edit")))
+                    .tooltip(tr!("common.edit"))
                     .child(icon(
                         "icons/pencil.svg",
                         tokens::size::ICON_XS,
@@ -3874,7 +3830,7 @@ impl Launcher {
                         row_busy,
                         theme,
                     )
-                    .tooltip(Tooltip::text(tr!("common.delete")))
+                    .tooltip(tr!("common.delete"))
                     .child(icon(
                         "icons/trash.svg",
                         tokens::size::ICON_XS,
@@ -3992,11 +3948,7 @@ impl Launcher {
             theme,
         )
         .child(if pending {
-            motion::spin_slow(icon(
-                "icons/loader-circle.svg",
-                tokens::size::ICON_SM,
-                theme.text_secondary,
-            ))
+            spinner(tokens::size::ICON_SM, theme.text_secondary).into_any_element()
         } else {
             icon(
                 "icons/rotate-cw.svg",
@@ -4143,11 +4095,11 @@ impl Launcher {
                             false,
                             theme,
                         )
-                        .tooltip(Tooltip::text(if copied {
+                        .tooltip(if copied {
                             tr!("common.copied")
                         } else {
                             tr!("common.copy")
-                        }))
+                        })
                         .child(icon(
                             if copied {
                                 "icons/check.svg"
@@ -4170,7 +4122,7 @@ impl Launcher {
                                 false,
                                 theme,
                             )
-                            .tooltip(Tooltip::text(tr!("provider_page.reveal_in_finder")))
+                            .tooltip(tr!("provider_page.reveal_in_finder"))
                             .child(icon(
                                 "icons/folder-open.svg",
                                 tokens::size::ICON_XS,
@@ -4229,90 +4181,43 @@ fn virtual_card_row(idx: usize, total: usize, theme: &Theme, inner: Div) -> Div 
         .child(inner.when(!is_last, |el| el.border_b_1().border_color(theme.border)))
 }
 
-fn status_pill(label: String, color: Hsla, theme: &Theme) -> Div {
-    div()
-        .px(px(7.0))
-        .py(px(2.0))
-        .rounded_full()
-        .bg(theme.overlay)
-        .text_size(tokens::font::caption())
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(color)
+fn status_pill(label: String, color: Hsla, theme: &Theme) -> gpui_component::tag::Tag {
+    tag(theme.overlay, color, gpui::transparent_black())
+        .rounded(px(9999.0))
         .child(SharedString::from(label))
 }
 
-fn subtle_pill(label: String, theme: &Theme) -> Div {
-    div()
-        .px(px(6.0))
-        .py(px(2.0))
+fn subtle_pill(label: String, theme: &Theme) -> gpui_component::tag::Tag {
+    tag(theme.overlay, theme.text_tertiary, gpui::transparent_black())
         .rounded(tokens::radius::xs())
-        .bg(theme.overlay)
-        .text_size(tokens::font::caption())
-        .text_color(theme.text_tertiary)
         .child(SharedString::from(label))
 }
 
-fn mono_badge(text: &str, theme: &Theme) -> Div {
-    div()
-        .px(px(6.0))
-        .py(px(1.0))
+fn mono_badge(text: &str, theme: &Theme) -> gpui_component::tag::Tag {
+    tag(theme.inset, theme.text_secondary, gpui::transparent_black())
         .rounded(tokens::radius::xs())
-        .bg(theme.inset)
         .font_family(crate::md::render::MONO_FAMILY)
-        .text_size(tokens::font::caption())
-        .text_color(theme.text_secondary)
         .child(SharedString::from(text.to_owned()))
 }
 
-fn info_banner(message: String, theme: &Theme) -> Div {
-    div()
-        .w_full()
-        .px(px(14.0))
-        .py(px(10.0))
-        .rounded(tokens::radius::md())
-        .border_1()
-        .border_color(theme.border)
+fn info_banner(message: String, theme: &Theme) -> gpui_component::alert::Alert {
+    use gpui_component::Sizable as _;
+    gpui_component::alert::Alert::new("provider-info-banner", SharedString::from(message))
+        .small()
         .bg(theme.inset)
-        .flex()
-        .items_start()
-        .gap(px(8.0))
-        .child(div().mt(px(2.0)).flex_none().child(icon(
-            "icons/info.svg",
-            tokens::size::ICON_SM,
-            theme.text_tertiary,
-        )))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .whitespace_normal()
-                .text_size(tokens::font::subhead())
-                .line_height(sp(18.0))
-                .text_color(theme.text_secondary)
-                .child(SharedString::from(message)),
-        )
+        .border_color(theme.border)
+        .text_color(theme.text_secondary)
 }
 
 fn empty_state_card(title: String, hint: String, theme: &Theme) -> Div {
-    section_card(theme)
-        .py(px(28.0))
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(6.0))
-        .child(
-            div()
-                .text_size(tokens::font::headline())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text)
-                .child(SharedString::from(title)),
-        )
-        .child(
-            div()
-                .text_size(tokens::font::subhead())
-                .text_color(theme.text_secondary)
-                .child(SharedString::from(hint)),
-        )
+    use gpui_component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle};
+    section_card(theme).p_0().child(
+        Empty::new().py(px(28.0)).header(
+            EmptyHeader::new()
+                .title(EmptyTitle::new().child(SharedString::from(title)))
+                .description(EmptyDescription::new().child(SharedString::from(hint))),
+        ),
+    )
 }
 
 fn kpi_card(label: String, value: String, detail: String, theme: &Theme) -> Div {
@@ -4367,64 +4272,34 @@ fn inspection_error_card(
     theme: &Theme,
     cx: &mut Context<Launcher>,
 ) -> AnyElement {
-    section_card(theme)
-        .border_color(theme.danger_border())
+    use gpui_component::Sizable as _;
+    let message = detail.unwrap_or_else(|| tr!("provider_page.inspection_failed"));
+    div()
+        .flex()
+        .items_center()
+        .gap(px(12.0))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_start()
-                        .gap(px(8.0))
-                        .child(div().mt(px(2.0)).flex_none().child(icon(
-                            "icons/octagon-alert.svg",
-                            14.0,
-                            theme.danger,
-                        )))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(tokens::font::subhead())
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.danger)
-                                        .child(tr!("provider_page.inspection_failed")),
-                                )
-                                .when_some(detail, |col, msg| {
-                                    col.child(
-                                        div()
-                                            .text_size(tokens::font::caption())
-                                            .text_color(theme.text_secondary)
-                                            .whitespace_normal()
-                                            .child(SharedString::from(msg)),
-                                    )
-                                }),
-                        ),
+            div().flex_1().min_w_0().child(
+                gpui_component::alert::Alert::error(
+                    SharedString::from(format!("provider-inspect-error-{}", provider.id())),
+                    SharedString::from(message),
                 )
-                .child(
-                    button(
-                        SharedString::from(format!("provider-inspect-retry-{}", provider.id())),
-                        ButtonVariant::Secondary,
-                        ButtonSize::Sm,
-                        false,
-                        theme,
-                    )
-                    .child(tr!("provider_page.retry"))
-                    .on_activation(cx, move |this, _, cx| {
-                        this.ensure_provider_inspection(provider, true, cx);
-                    }),
-                ),
+                .title(tr!("provider_page.inspection_failed"))
+                .small(),
+            ),
+        )
+        .child(
+            button(
+                SharedString::from(format!("provider-inspect-retry-{}", provider.id())),
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                false,
+                theme,
+            )
+            .child(tr!("provider_page.retry"))
+            .on_activation(cx, move |this, _, cx| {
+                this.ensure_provider_inspection(provider, true, cx);
+            }),
         )
         .into_any_element()
 }

@@ -9,7 +9,6 @@ use crate::ui::{
     ActivationExt,
     button::{ButtonSize, ButtonVariant, button},
     icon, tokens,
-    tooltip::Tooltip,
 };
 use gpui::{Context, div, prelude::*, px};
 
@@ -20,27 +19,20 @@ fn status_icon_button(
     icon_path: &'static str,
     color: gpui::Hsla,
     active: bool,
-    theme: &Theme,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .size(px(20.0))
-        .flex_none()
+    _theme: &Theme,
+) -> gpui_component::button::Button {
+    use gpui_component::Selectable as _;
+    use gpui_component::Sizable as _;
+    use gpui_component::button::{Button, ButtonVariants as _};
+
+    Button::new(id)
+        .ghost()
+        .compact()
+        .xsmall()
+        .selected(active)
         .rounded(tokens::radius::xs())
-        .border_1()
-        .border_color(if active {
-            theme.border
-        } else {
-            gpui::transparent_black()
-        })
-        .when(active, |el| el.bg(theme.overlay))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .focus_visible(|style| style.border_color(theme.accent))
-        .hover(|el| el.bg(theme.overlay))
-        .active(|el| el.bg(theme.overlay_strong))
+        .size(px(20.0))
+        .p_0()
         .child(icon(icon_path, tokens::size::ICON_XS, color))
 }
 
@@ -154,11 +146,11 @@ impl TerminalView {
                 .track_focus(&self.clear_focus)
                 .tab_index(0)
                 .tab_stop(true)
-                .tooltip(Tooltip::text(format!(
+                .tooltip(format!(
                     "{} ({})",
                     tr!("terminal.clear"),
                     crate::platform::primary_shortcut("⌘K", "Ctrl+K")
-                )))
+                ))
                 .on_activation(cx, |this, window, cx| {
                     this.clear_screen(cx);
                     window.focus(&this.focus, cx);
@@ -177,7 +169,7 @@ impl TerminalView {
                 .track_focus(&self.restart_focus)
                 .tab_index(0)
                 .tab_stop(true)
-                .tooltip(Tooltip::text(tr!("terminal.restart")))
+                .tooltip(tr!("terminal.restart"))
                 .on_activation(cx, |this, window, cx| {
                     this.restart(window, cx);
                 }),
@@ -203,7 +195,7 @@ impl TerminalView {
                     .text_size(tokens::font::caption())
                     .track_focus(&self.control_focus)
                     .tab_stop(true)
-                    .tooltip(Tooltip::text(tr!("right_panel.terminal_take_control")))
+                    .tooltip(tr!("right_panel.terminal_take_control"))
                     .child(icon(
                         "icons/lock-open.svg",
                         tokens::size::ICON_XS,
@@ -245,7 +237,7 @@ impl TerminalView {
                         .track_focus(&self.control_focus)
                         .tab_index(0)
                         .tab_stop(true)
-                        .tooltip(Tooltip::text(pin_tooltip))
+                        .tooltip(pin_tooltip)
                         .on_activation(cx, move |this, window, cx| {
                             this.send(Action::KeepAlive(!keep_alive), cx);
                             window.focus(&this.focus, cx);
@@ -262,7 +254,7 @@ impl TerminalView {
                         .track_focus(&self.terminate_focus)
                         .tab_index(0)
                         .tab_stop(true)
-                        .tooltip(Tooltip::text(tr!("web.terminal_terminate")))
+                        .tooltip(tr!("web.terminal_terminate"))
                         .on_activation(cx, |this, window, cx| {
                             let terminal_id = this.terminal_id;
                             let decision = window.prompt(

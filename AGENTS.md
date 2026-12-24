@@ -82,13 +82,16 @@ releases; never depend on a GPUI fork or on the `zed-industries/zed` monorepo.
   corrections, native platform behavior, or changes already specified clearly
   by the user. When T3 Code is relevant, inspect its current app or source
   rather than relying on an older screenshot or memory.
-- Use [GPUI](https://github.com/zed-industries/gpui) source code as a
-  reference when a task concerns GPUI implementation — layout and styling
-  idioms, focus and key dispatch, virtualized lists, menus and popovers,
-  native views, window and platform behavior — or when an in-house `src/ui`
-  primitive needs a proven native precedent. Read its crates and examples
-  rather than `gpui-component`, at the release tag matching the `gpui`
-  version in `Cargo.toml`, so the APIs match what Launcher builds against.
+- Use [GPUI](https://github.com/zed-industries/gpui) and
+  [gpui-kit](https://github.com/longbridge/gpui-kit) (`gpui-component`) source
+  code as references when a task concerns GPUI implementation — layout and
+  styling idioms, focus and key dispatch, virtualized lists, menus and popovers,
+  native views, window and platform behavior, or component theming. Read them at
+  the release tags matching `Cargo.toml` so the APIs match what Launcher builds
+  against. Standard desktop controls (`Button`, `Switch`, `TabBar`, `Skeleton`,
+  `Tooltip`, `Progress`, `Checkbox`, `Separator`, `Alert`, `Tag`, `Kbd`,
+  `Spinner`, `Root`) should prefer `gpui-component` synced to Launcher's
+  monochrome macOS palette via `src/theme.rs`.
 - Split the two references by concern: T3 Code answers what a coding-agent
   client should do, GPUI answers how a polished GPUI app implements it. The
   same restraint applies to both — no reference spelunking for localized

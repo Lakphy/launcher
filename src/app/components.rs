@@ -307,7 +307,7 @@ pub(super) fn render_message_footer(
         if let Some(action) = assistant_message_action {
             let fork_launcher = launcher;
             let fork_icon = if action.preparing {
-                motion::spin(icon("icons/loader-circle.svg", 14.0, footer_color))
+                spinner(14.0, footer_color).into_any_element()
             } else {
                 icon("icons/fork.svg", 14.0, footer_color).into_any_element()
             };

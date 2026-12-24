@@ -193,11 +193,6 @@ pub fn spin(icon: Svg) -> AnyElement {
     pulse.into_any_element()
 }
 
-/// A rotating loader at every second tick (~30 fps).
-pub fn spin_slow(icon: Svg) -> AnyElement {
-    spinner(icon).into_any_element()
-}
-
 /// A session or background-work spinner that rests between task updates.
 pub fn spin_task(icon: Svg) -> AnyElement {
     spinner(icon).task_indicator().into_any_element()

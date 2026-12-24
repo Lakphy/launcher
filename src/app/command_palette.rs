@@ -1939,15 +1939,15 @@ impl Launcher {
                                 .items_center()
                                 .justify_center()
                                 .child(if importing {
-                                    motion::spin(icon(
-                                        "icons/loader-circle.svg",
+                                    spinner(
                                         tokens::size::ICON_MD,
                                         if highlighted {
                                             theme.text
                                         } else {
                                             theme.text_tertiary
                                         },
-                                    ))
+                                    )
+                                    .into_any_element()
                                 } else {
                                     row_mark
                                 }),
@@ -2014,26 +2014,7 @@ impl Launcher {
                         )
                         .when_some(shortcut, |row, shortcut| {
                             row.child(
-                                div()
-                                    .h(px(20.0))
-                                    .min_w(px(22.0))
-                                    .px(px(6.0))
-                                    .rounded(tokens::radius::xs())
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(if highlighted {
-                                        theme.surface
-                                    } else {
-                                        theme.overlay
-                                    })
-                                    .text_size(tokens::font::caption())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text_tertiary)
-                                    .child(shortcut),
+                                kbd(shortcut).when(highlighted, |chip| chip.bg(theme.surface)),
                             )
                         }),
                 );
@@ -2177,11 +2158,7 @@ impl Launcher {
                                 .child(self.command_palette.search.clone()),
                         )
                         .when(results_pending && !show_loading_state, |header| {
-                            header.child(motion::spin(icon(
-                                "icons/loader-circle.svg",
-                                tokens::size::ICON_SM,
-                                theme.text_tertiary,
-                            )))
+                            header.child(spinner(tokens::size::ICON_SM, theme.text_tertiary))
                         })
                         .children(search_clear),
                 )

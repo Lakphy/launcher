@@ -76,11 +76,7 @@ impl Launcher {
 
         let checking = self.provider_detection_remaining > 0;
         let refresh_icon: AnyElement = if checking {
-            motion::spin_slow(icon(
-                "icons/loader-circle.svg",
-                tokens::size::ICON_XS,
-                theme.text_tertiary,
-            ))
+            spinner(tokens::size::ICON_XS, theme.text_tertiary).into_any_element()
         } else {
             icon(
                 "icons/rotate-cw.svg",
@@ -616,11 +612,11 @@ impl Launcher {
                     tokens::size::ICON_SM,
                     theme.text_tertiary,
                 ))
-                .tooltip(Tooltip::text(if token_revealed {
+                .tooltip(if token_revealed {
                     tr!("daemon.hide_token")
                 } else {
                     tr!("daemon.reveal_token")
-                }))
+                })
                 .on_activation(cx, |this, _, cx| {
                     this.daemon_token_revealed = !this.daemon_token_revealed;
                     cx.notify();
@@ -699,26 +695,25 @@ impl Launcher {
                                             .text_color(theme.text)
                                             .child(tr!("daemon.expose_title")),
                                     )
-                                    .child(
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(2.0))
-                                            .rounded_full()
-                                            .text_size(tokens::font::subhead())
-                                            .text_color(if enabled {
-                                                theme.success
-                                            } else {
-                                                theme.text_tertiary
-                                            })
-                                            .bg(theme.overlay)
-                                            .child(if pending {
-                                                tr!("daemon.status_restarting")
-                                            } else if enabled {
-                                                tr!("daemon.status_exposed")
-                                            } else {
-                                                tr!("daemon.status_local")
-                                            }),
-                                    ),
+                                    .child({
+                                        let label = if pending {
+                                            tr!("daemon.status_restarting")
+                                        } else if enabled {
+                                            tr!("daemon.status_exposed")
+                                        } else {
+                                            tr!("daemon.status_local")
+                                        };
+                                        let chip = if enabled && !pending {
+                                            tag(
+                                                theme.success_soft(),
+                                                theme.success,
+                                                theme.success_border(),
+                                            )
+                                        } else {
+                                            tag(theme.overlay, theme.text_tertiary, theme.border)
+                                        };
+                                        chip.rounded(px(9999.0)).child(label)
+                                    }),
                             )
                             .child(
                                 div()
@@ -1436,7 +1431,7 @@ impl Launcher {
                     )
                     .child(theme_selector),
             )
-            .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border))
+            .child(h_divider(theme.border).mx(px(20.0)))
             .child(
                 div()
                     .w_full()
@@ -1468,7 +1463,7 @@ impl Launcher {
                     )
                     .child(language_selector),
             )
-            .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border))
+            .child(h_divider(theme.border).mx(px(20.0)))
             .child(
                 div()
                     .w_full()
@@ -1500,7 +1495,7 @@ impl Launcher {
                     )
                     .child(ui_font_size_selector),
             )
-            .child(div().mx(px(20.0)).h(px(1.0)).bg(theme.border))
+            .child(h_divider(theme.border).mx(px(20.0)))
             .child(
                 div()
                     .w_full()
@@ -1553,6 +1548,7 @@ impl Launcher {
         self.state.ui_font_size = size;
         // Chrome is authored in `sp` rems; the rem size is the setting.
         window.set_rem_size(px(size));
+        crate::theme::sync_gpui_component_font_size(size, cx);
         self.remeasure_font_sized_surfaces();
         self.save();
         window.refresh();
@@ -2122,6 +2118,7 @@ impl Launcher {
 
         self.state.language = language;
         crate::i18n::set_language(language);
+        gpui_component::set_locale(&*rust_i18n::locale());
         self.composer.update(cx, |input, cx| {
             input.set_placeholder(tr!("input.do_anything"), cx)
         });
@@ -2241,6 +2238,7 @@ fn permission_status_row(
                 theme.success,
             ))
             .child(tr!("computer_use.access_granted"))
+            .into_any_element()
     } else {
         button(
             id,
@@ -2253,6 +2251,7 @@ fn permission_status_row(
         .on_activation(cx, move |this, _, cx| {
             this.request_computer_permissions(true, cx);
         })
+        .into_any_element()
     };
 
     div()

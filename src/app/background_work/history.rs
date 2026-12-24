@@ -486,7 +486,7 @@ impl Launcher {
             let key = "history-refresh";
             let control = if paginated || detail.is_some() {
                 icon_button(key, "icons/rotate-cw.svg", theme)
-                    .tooltip(Tooltip::text(tr!("common.refresh")))
+                    .tooltip(tr!("common.refresh"))
             } else {
                 button(key, ButtonVariant::Ghost, ButtonSize::Sm, false, &theme)
                     .child(icon("icons/rotate-cw.svg", 13.0, theme.text_secondary))
@@ -519,7 +519,7 @@ impl Launcher {
                     icon_button("history-back", "icons/arrow-left.svg", theme)
                         .track_focus(&self.transcript_control_focus("history-back", cx))
                         .tab_index(0)
-                        .tooltip(Tooltip::text(tr!("background.back_to_history")))
+                        .tooltip(tr!("background.back_to_history"))
                         .on_activation(cx, Self::history_back),
                 )
                 .child(

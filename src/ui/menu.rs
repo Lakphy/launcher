@@ -281,6 +281,10 @@ impl ContextMenuHandle {
         }
     }
 
+    pub fn trigger_focus(&self) -> &FocusHandle {
+        &self.trigger_focus
+    }
+
     /// Observe open/close transitions. Called only on an actual change, in the
     /// order the observers were added.
     pub fn on_toggle(mut self, handler: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
@@ -1142,11 +1146,9 @@ fn render_menu_item(
     cx: &mut App,
 ) -> AnyElement {
     match item {
-        MenuItem::Separator => div()
+        MenuItem::Separator => super::h_divider(theme.border)
             .my(px(4.0))
             .mx(px(6.0))
-            .h(px(1.0))
-            .bg(theme.border)
             .into_any_element(),
         MenuItem::Header(label) => div()
             .px(px(12.0))

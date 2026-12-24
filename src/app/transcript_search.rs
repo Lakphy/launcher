@@ -452,7 +452,7 @@ impl Launcher {
             .track_focus(&previous_focus)
             .tab_index(0)
             .opacity(if has_matches { 1.0 } else { 0.45 })
-            .tooltip(|window, cx| Tooltip::new(tr!("find.previous_match")).build(window, cx))
+            .tooltip(tr!("find.previous_match"))
             .when(has_matches, |button| {
                 button.on_activation(cx, |this, _, cx| this.navigate_transcript_search(true, cx))
             });
@@ -460,14 +460,14 @@ impl Launcher {
             .track_focus(&next_focus)
             .tab_index(0)
             .opacity(if has_matches { 1.0 } else { 0.45 })
-            .tooltip(|window, cx| Tooltip::new(tr!("find.next_match")).build(window, cx))
+            .tooltip(tr!("find.next_match"))
             .when(has_matches, |button| {
                 button.on_activation(cx, |this, _, cx| this.navigate_transcript_search(false, cx))
             });
         let close = icon_button("transcript-find-close", "icons/x.svg", theme)
             .track_focus(&close_focus)
             .tab_index(0)
-            .tooltip(|window, cx| Tooltip::new(tr!("find.close")).build(window, cx))
+            .tooltip(tr!("find.close"))
             .on_activation(cx, |this, window, cx| {
                 this.close_transcript_search(true, window, cx)
             });

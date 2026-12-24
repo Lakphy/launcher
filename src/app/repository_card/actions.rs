@@ -186,12 +186,11 @@ impl Launcher {
         .size(sp(23.0))
         .px(px(0.0))
         .when(handle.is_open(), |el| el.bg(theme.overlay_strong))
-        .tooltip(Tooltip::text(format!(
-            "{label} · {commit_label} · {compare_label}"
-        )))
+        .track_focus(handle.trigger_focus())
+        .tooltip(format!("{label} · {commit_label} · {compare_label}"))
         .child(
             if commit_pending || (include_remote && busy) || (include_remote && discard_pending) {
-                motion::spin_slow(icon("icons/loader-circle.svg", 14.0, theme.text_secondary))
+                spinner(14.0, theme.text_secondary).into_any_element()
             } else {
                 icon("icons/ellipsis.svg", 14.0, theme.text_secondary).into_any_element()
             },
@@ -361,11 +360,7 @@ impl Launcher {
                     repo = row.label.clone()
                 )))
                 .child(if busy {
-                    motion::spin(icon(
-                        "icons/loader-circle.svg",
-                        tokens::size::ICON_SM,
-                        theme.text_tertiary,
-                    ))
+                    spinner(tokens::size::ICON_SM, theme.text_tertiary).into_any_element()
                 } else {
                     icon(
                         "icons/rewind.svg",
@@ -446,11 +441,7 @@ impl Launcher {
                             .focus_visible(|style| style.border_color(theme.accent))
                             .tooltip(Tooltip::text(tip))
                             .child(if busy {
-                                motion::spin(icon(
-                                    "icons/loader-circle.svg",
-                                    13.0,
-                                    theme.text_tertiary,
-                                ))
+                                spinner(13.0, theme.text_tertiary).into_any_element()
                             } else if compact {
                                 let glyph = match op {
                                     RemoteAction::Fetch => "icons/cloud-download.svg",
