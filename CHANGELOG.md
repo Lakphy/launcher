@@ -16,6 +16,13 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.7.3]
+
+- Browse files on the connected host in icon, list, column, or gallery view. Filter by name, sort by file details, and press Space to preview images and text.
+- Select multiple attachments, create folders, and save copies within the workspace with confirmation before replacing an existing file.
+- Improved keyboard navigation, screen reader labels, and font scaling across desktop controls, including the file picker, settings, and provider forms.
+- Reduced redraws while scrolling long conversations and streaming responses.
+
 ## [0.7.2]
 
 - Adopted `gpui-component` (`longbridge/gpui-kit`) across the desktop interface, unifying buttons, toggles, switches, checkboxes, segmented tab bars, tooltips, skeletons, spinners, linear and circular progress indicators, alerts, tags, empty states, separators, and keyboard shortcut chips under Launcher's monochrome macOS palette.
