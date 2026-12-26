@@ -28,10 +28,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, BorderStyle, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Font, FontStyle,
-    FontWeight, Hsla, InteractiveText, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, SharedString, StrikethroughStyle,
-    StyledText, TextLayout, TextRun, UnderlineStyle, Window, canvas, div, font, img, point,
-    prelude::*, px, quad, relative, size,
+    FontWeight, Hsla, InteractiveText, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, SharedString, StrikethroughStyle, StyledText,
+    TextLayout, TextRun, UnderlineStyle, Window, canvas, div, font, img, point, prelude::*, px,
+    quad, relative, size,
 };
 use regex::Regex;
 
@@ -3120,17 +3120,25 @@ fn render_alert(kind: AlertKind, children: &[Block], top_margin: f32, ctx: &Ctx)
 /// view when it later dispatches a mouse or keyboard click.
 #[derive(IntoElement)]
 struct MarkdownBlockToggle {
-    button: gpui::Stateful<gpui::Div>,
+    button: MarkdownToggleButton,
     state: Option<Rc<RefCell<HashMap<usize, bool>>>>,
     layout: Option<Rc<RefCell<BlockLayoutCache>>>,
     ordinal: usize,
     default_value: bool,
 }
 
+enum MarkdownToggleButton {
+    // Summary text can wrap and contain its own formatted spans and links.
+    Details(Box<gpui::Stateful<gpui::Div>>),
+    Mermaid { id: SharedString, show_code: bool },
+}
+
 impl gpui::RenderOnce for MarkdownBlockToggle {
-    fn render(self, window: &mut Window, _: &mut gpui::App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        use crate::ui::button::{ButtonSize, ButtonVariant, button};
+
         let owner = window.current_view();
-        self.button.on_click(move |_, _, cx| {
+        let activate = move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
             if let Some(state) = &self.state {
                 let mut state = state.borrow_mut();
                 let value = state.entry(self.ordinal).or_insert(self.default_value);
@@ -3141,7 +3149,35 @@ impl gpui::RenderOnce for MarkdownBlockToggle {
             }
             cx.notify(owner);
             cx.stop_propagation();
-        })
+        };
+        match self.button {
+            MarkdownToggleButton::Details(summary) => summary.on_click(activate).into_any_element(),
+            MarkdownToggleButton::Mermaid { id, show_code } => {
+                let theme = Theme::current(cx);
+                let focus = window
+                    .use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle())
+                    .read(cx)
+                    .clone();
+                button(id, ButtonVariant::Ghost, ButtonSize::Sm, false, &theme)
+                    .debug_selector(|| "mermaid-toggle".into())
+                    .track_focus(&focus)
+                    .text_size(px(11.5))
+                    .line_height(px(14.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_tertiary)
+                    .label(if show_code {
+                        tr!("mermaid.diagram")
+                    } else {
+                        tr!("mermaid.source")
+                    })
+                    .on_click(move |event, window, cx| {
+                        // Keep keyboard toggling available after a pointer click.
+                        window.focus(&focus, cx);
+                        activate(event, window, cx);
+                    })
+                    .into_any_element()
+            }
+        }
     }
 }
 
@@ -3179,6 +3215,9 @@ fn render_details(
             toggle_key.row, toggle_ordinal
         )))
         .debug_selector(|| "markdown-details-toggle".into())
+        .role(gpui::Role::Button)
+        .aria_expanded(is_open)
+        .aria_label(summary_flat.text.clone())
         .tab_index(0)
         .w_full()
         .min_w_0()
@@ -3224,7 +3263,7 @@ fn render_details(
         .flex()
         .flex_col()
         .child(MarkdownBlockToggle {
-            button: header,
+            button: MarkdownToggleButton::Details(Box::new(header)),
             state: ctx.cache.map(|cache| cache.details_open.clone()),
             layout: ctx.cache.map(|cache| cache.block_layout.clone()),
             ordinal: toggle_ordinal,
@@ -3483,18 +3522,27 @@ pub(crate) fn build_img_element(
 fn wrap_linked_image(
     element: AnyElement,
     id: SharedString,
-    link: Option<&str>,
+    item: &ImageItem,
     ctx: &Ctx,
 ) -> AnyElement {
-    let Some(href) = link.filter(|h| !h.is_empty() && *h != PENDING_LINK_URL) else {
+    let Some(href) = item
+        .link
+        .as_deref()
+        .filter(|h| !h.is_empty() && *h != PENDING_LINK_URL)
+    else {
         return element;
     };
     let click_href = href.to_owned();
-    let key_href = href.to_owned();
     let click_handler = ctx.link_handler.clone();
-    let key_handler = ctx.link_handler.clone();
+    let label = if item.alt.trim().is_empty() {
+        href
+    } else {
+        item.alt.as_str()
+    };
     div()
         .id(id)
+        .role(gpui::Role::Link)
+        .aria_label(SharedString::from(label.to_owned()))
         .tab_index(0)
         .rounded(tokens::radius::sm())
         .border_1()
@@ -3506,16 +3554,6 @@ fn wrap_linked_image(
                 handler(&click_href, window, cx);
             } else if crate::md::host::external(&click_href) {
                 cx.open_url(&click_href);
-            }
-        })
-        .on_key_down(move |event: &KeyDownEvent, window, cx| {
-            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                if let Some(handler) = &key_handler {
-                    handler(&key_href, window, cx);
-                } else if crate::md::host::external(&key_href) {
-                    cx.open_url(&key_href);
-                }
-                cx.stop_propagation();
             }
         })
         .child(element)
@@ -3545,7 +3583,7 @@ fn render_image(item: &ImageItem, top_margin: f32, ctx: &Ctx) -> AnyElement {
         image = image.h(px(height.clamp(16.0, 640.0)));
     }
     let link_id = SharedString::from(format!("image-link-{}-{}", key.row, key.index));
-    let image_el = wrap_linked_image(image.into_any_element(), link_id, item.link.as_deref(), ctx);
+    let image_el = wrap_linked_image(image.into_any_element(), link_id, item, ctx);
 
     div()
         .w_full()
@@ -3596,7 +3634,7 @@ fn render_image_row(images: &[ImageItem], top_margin: f32, ctx: &Ctx) -> AnyElem
         children.push(wrap_linked_image(
             image.into_any_element(),
             link_id,
-            item.link.as_deref(),
+            item,
             ctx,
         ));
     }
@@ -3638,18 +3676,61 @@ fn clear_code_copy_feedback(feedback: &CodeCopyFeedback, ordinal: usize, generat
     true
 }
 
-fn show_code_copied(feedback: CodeCopyFeedback, ordinal: usize, cx: &mut gpui::App) {
-    let generation = begin_code_copy_feedback(&feedback, ordinal);
-    cx.refresh_windows();
-    cx.spawn(async move |cx| {
-        cx.background_executor()
-            .timer(CODE_COPY_FEEDBACK_DURATION)
-            .await;
-        if clear_code_copy_feedback(&feedback, ordinal, generation) {
-            cx.refresh();
-        }
-    })
-    .detach();
+/// Both code and diagram blocks hold a cheap reference to the shaped source.
+/// Allocate clipboard text only on activation and invalidate just the owner.
+#[derive(IntoElement)]
+struct CodeCopyButton {
+    id: SharedString,
+    ordinal: usize,
+    source: SharedString,
+    feedback: Option<CodeCopyFeedback>,
+}
+
+impl gpui::RenderOnce for CodeCopyButton {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let owner = window.current_view();
+        let copied = self
+            .feedback
+            .as_ref()
+            .is_some_and(|state| state.borrow().contains_key(&self.ordinal));
+        crate::ui::icon_button(
+            self.id,
+            if copied {
+                "icons/check.svg"
+            } else {
+                "icons/copy.svg"
+            },
+            Theme::current(cx),
+        )
+        .debug_selector(|| "markdown-copy-code".into())
+        .when(copied, |button| {
+            button.accessibility_label(tr!("common.copy_code"))
+        })
+        .tooltip(if copied {
+            tr!("common.copied")
+        } else {
+            tr!("common.copy_code")
+        })
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            cx.write_to_clipboard(ClipboardItem::new_string(self.source.to_string()));
+            let Some(feedback) = self.feedback.clone() else {
+                return;
+            };
+            let ordinal = self.ordinal;
+            let generation = begin_code_copy_feedback(&feedback, ordinal);
+            cx.notify(owner);
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(CODE_COPY_FEEDBACK_DURATION)
+                    .await;
+                if clear_code_copy_feedback(&feedback, ordinal, generation) {
+                    cx.update(|cx| cx.notify(owner));
+                }
+            })
+            .detach();
+        })
+    }
 }
 
 /// Decode a `data:` image URL. Shared with the transcript's tool-output images.
@@ -3758,90 +3839,16 @@ fn render_mermaid(source: &str, top_margin: f32, ctx: &Ctx) -> AnyElement {
         .cache
         .is_some_and(|cache| cache.streaming && ordinal >= cache.volatile_from);
 
-    let toggle_button = div()
-        .id(SharedString::from(format!(
-            "mermaid-toggle-{}-{}",
-            key.row, ordinal
-        )))
-        .debug_selector(|| "mermaid-toggle".into())
-        .tab_index(0)
-        .h(tokens::size::control_sm())
-        .px(px(8.0))
-        .flex_none()
-        .rounded(tokens::radius::sm())
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .focus_visible(|style| style.border_color(ctx.palette.accent))
-        .hover(|style| style.bg(ctx.palette.overlay))
-        .active(|style| style.bg(ctx.palette.overlay))
-        .text_size(px(11.5))
-        .line_height(px(14.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(ctx.palette.tertiary)
-        .child(SharedString::from(if show_code {
-            "Diagram"
-        } else {
-            "Source"
-        }));
-
-    let copy_content = flat.text.clone();
-    let keyboard_copy_content = copy_content.clone();
-    let copy_feedback = ctx.cache.map(|cache| cache.copied_code_blocks.clone());
-    let copied = copy_feedback
-        .as_ref()
-        .is_some_and(|feedback| feedback.borrow().contains_key(&ordinal));
-    let keyboard_copy_feedback = copy_feedback.clone();
-    let copy_button = div()
-        .id(SharedString::from(format!(
-            "copy-mermaid-{}-{}",
-            key.row, ordinal
-        )))
-        .tab_index(0)
-        .size(tokens::size::control_sm())
-        .flex_none()
-        .rounded(tokens::radius::sm())
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .focus_visible(|style| style.border_color(ctx.palette.accent))
-        .hover(|style| style.bg(ctx.palette.overlay))
-        .active(|style| style.bg(ctx.palette.overlay))
-        .child(crate::ui::icon(
-            if copied {
-                "icons/check.svg"
-            } else {
-                "icons/copy.svg"
-            },
-            11.0,
-            ctx.palette.ghost,
-        ))
-        .tooltip(Tooltip::text(if copied {
-            tr!("common.copied")
-        } else {
-            tr!("common.copy_code")
-        }))
-        .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(copy_content.to_string()));
-            if let Some(feedback) = copy_feedback.clone() {
-                show_code_copied(feedback, ordinal, cx);
-            }
-        })
-        .on_key_down(move |event: &KeyDownEvent, _, cx| {
-            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                cx.write_to_clipboard(ClipboardItem::new_string(keyboard_copy_content.to_string()));
-                if let Some(feedback) = keyboard_copy_feedback.clone() {
-                    show_code_copied(feedback, ordinal, cx);
-                }
-                cx.stop_propagation();
-            }
-        });
+    let toggle_button = MarkdownToggleButton::Mermaid {
+        id: SharedString::from(format!("mermaid-toggle-{}-{ordinal}", key.row)),
+        show_code,
+    };
+    let copy_button = CodeCopyButton {
+        id: SharedString::from(format!("copy-mermaid-{}-{ordinal}", key.row)),
+        ordinal,
+        source: flat.text.clone(),
+        feedback: ctx.cache.map(|cache| cache.copied_code_blocks.clone()),
+    };
 
     let code_body = div()
         .w_full()
@@ -3953,64 +3960,12 @@ fn render_code_block(language: Option<&str>, code: &str, top_margin: f32, ctx: &
     let label = language
         .filter(|language| !language.is_empty())
         .map(|language| language.to_ascii_lowercase());
-    // Reuse the cached shaped string. Settled code blocks render every frame,
-    // so cloning the whole source here would turn the copy affordance into a
-    // permanent O(code length) render cost; allocate only when it is invoked.
-    let copy_content = flat.text.clone();
-    let keyboard_copy_content = copy_content.clone();
-    let copy_feedback = ctx.cache.map(|cache| cache.copied_code_blocks.clone());
-    let copied = copy_feedback
-        .as_ref()
-        .is_some_and(|feedback| feedback.borrow().contains_key(&key.index));
-    let keyboard_copy_feedback = copy_feedback.clone();
-    let ordinal = key.index;
-    let copy_button = div()
-        .id(SharedString::from(format!(
-            "copy-code-{}-{}",
-            key.row, key.index
-        )))
-        .tab_index(0)
-        .size(tokens::size::control_sm())
-        .flex_none()
-        .rounded(tokens::radius::sm())
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .focus_visible(|style| style.border_color(ctx.palette.accent))
-        .hover(|style| style.bg(ctx.palette.overlay))
-        .active(|style| style.bg(ctx.palette.overlay))
-        .child(crate::ui::icon(
-            if copied {
-                "icons/check.svg"
-            } else {
-                "icons/copy.svg"
-            },
-            11.0,
-            ctx.palette.ghost,
-        ))
-        .tooltip(Tooltip::text(if copied {
-            tr!("common.copied")
-        } else {
-            tr!("common.copy_code")
-        }))
-        .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(copy_content.to_string()));
-            if let Some(feedback) = copy_feedback.clone() {
-                show_code_copied(feedback, ordinal, cx);
-            }
-        })
-        .on_key_down(move |event: &KeyDownEvent, _, cx| {
-            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                cx.write_to_clipboard(ClipboardItem::new_string(keyboard_copy_content.to_string()));
-                if let Some(feedback) = keyboard_copy_feedback.clone() {
-                    show_code_copied(feedback, ordinal, cx);
-                }
-                cx.stop_propagation();
-            }
-        });
+    let copy_button = CodeCopyButton {
+        id: SharedString::from(format!("copy-code-{}-{}", key.row, key.index)),
+        ordinal: key.index,
+        source: flat.text.clone(),
+        feedback: ctx.cache.map(|cache| cache.copied_code_blocks.clone()),
+    };
 
     let code_inner_radius = px(crate::ui::tokens::radius::concentric(
         crate::ui::tokens::radius::MD,
@@ -4863,7 +4818,7 @@ mod tests {
     }
 
     #[test]
-    fn code_block_rendering_wraps_and_exposes_a_keyboard_copy_control() {
+    fn code_block_rendering_wraps_without_a_horizontal_scroll() {
         let source = include_str!("render.rs");
         let start = source
             .find("\nfn render_code_block(")
@@ -4877,12 +4832,36 @@ mod tests {
         assert!(body.contains(".whitespace_normal()"));
         assert!(!body.contains(".overflow_x_scroll()"));
         assert!(!body.contains(".whitespace_nowrap()"));
-        assert!(body.contains("\"icons/copy.svg\""));
-        assert!(body.contains("\"icons/check.svg\""));
-        assert!(body.contains("ClipboardItem::new_string"));
-        assert!(body.contains("show_code_copied"));
-        assert!(body.contains(".tab_index(0)"));
-        assert!(body.contains(".on_key_down"));
+    }
+
+    #[gpui::test]
+    fn code_copy_uses_the_visible_source_once_per_keyboard_activation(cx: &mut TestAppContext) {
+        struct Harness(CodeCopyFeedback);
+        impl gpui::Render for Harness {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                CodeCopyButton {
+                    id: "code-copy".into(),
+                    ordinal: 7,
+                    source: "let π = 3.14;".into(),
+                    feedback: Some(self.0.clone()),
+                }
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let feedback = CodeCopyFeedback::default();
+        let (_, cx) = cx.add_window_view(|_, _| Harness(feedback.clone()));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.focus_next(cx));
+        for (key, expected) in [("space", 1), ("enter", 2)] {
+            cx.simulate_keystrokes(key);
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+            });
+            let text = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+            assert_eq!(text.as_deref(), Some("let π = 3.14;"));
+            assert_eq!(feedback.borrow().get(&7), Some(&expected));
+        }
     }
 
     #[test]
@@ -5195,6 +5174,7 @@ mod tests {
 
         let mut markdown_view = MarkdownView::new();
         markdown_view.set_text(&source, false);
+        cx.update(gpui_component::init);
         let (view, cx) = cx.add_window_view(|_, _| Harness {
             markdown: markdown_view,
             selection: TranscriptSelection::default(),
@@ -5304,6 +5284,7 @@ mod tests {
 
         let mut markdown_view = MarkdownView::seeded();
         markdown_view.set_text(&source, true);
+        cx.update(gpui_component::init);
         let (view, cx) = cx.add_window_view(|_, _| Harness {
             markdown: markdown_view,
             selection: TranscriptSelection::default(),
@@ -5593,6 +5574,7 @@ FINDME_DETAILS_BODY
             "\n\nMore text.".repeat(VIRTUALIZE_BLOCK_THRESHOLD)
         );
         view_state.set_text(&document, false);
+        cx.update(gpui_component::init);
         let (view, cx) = cx.add_window_view(|_, _| Harness {
             markdown: view_state,
             selection: TranscriptSelection::default(),
@@ -5633,6 +5615,11 @@ FINDME_DETAILS_BODY
                     .any(|entry| entry.text.as_ref() == text)
             })
         };
+        assert!(!text_visible(cx, &diagram_source));
+        let copy = cx.debug_bounds("markdown-copy-code").unwrap().center();
+        cx.simulate_click(copy, gpui::Modifiers::none());
+        let text = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(text.as_deref(), Some(diagram_source.as_ref()));
         assert!(!text_visible(cx, &diagram_source));
         let toggle = cx.debug_bounds("mermaid-toggle").unwrap().center();
         cx.simulate_click(toggle, gpui::Modifiers::none());

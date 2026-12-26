@@ -485,10 +485,10 @@ impl Launcher {
         let refresh = |cx: &mut Context<Self>| {
             let key = "history-refresh";
             let control = if paginated || detail.is_some() {
-                icon_button(key, "icons/rotate-cw.svg", theme)
-                    .tooltip(tr!("common.refresh"))
+                icon_button(key, "icons/rotate-cw.svg", theme).tooltip(tr!("common.refresh"))
             } else {
                 button(key, ButtonVariant::Ghost, ButtonSize::Sm, false, &theme)
+                    .accessibility_label(tr_cow!("common.refresh"))
                     .child(icon("icons/rotate-cw.svg", 13.0, theme.text_secondary))
                     .child(tr!("common.refresh"))
             };
@@ -505,13 +505,13 @@ impl Launcher {
                 })
         };
         let toolbar = detail.map(|_| {
-            div()
+            gpui_component::toolbar::Toolbar::new("history-toolbar")
                 .w_full()
                 .h(sp(32.0))
+                .min_h_0()
+                .py_0()
                 .px(px(8.0))
                 .flex_none()
-                .flex()
-                .items_center()
                 .gap(px(6.0))
                 .border_b_1()
                 .border_color(theme.border)
@@ -522,7 +522,7 @@ impl Launcher {
                         .tooltip(tr!("background.back_to_history"))
                         .on_activation(cx, Self::history_back),
                 )
-                .child(
+                .content(
                     div()
                         .flex_1()
                         .min_w_0()
@@ -540,9 +540,13 @@ impl Launcher {
             .flex_1()
             .min_h_0()
             .relative()
-            .track_focus(&focus)
-            .tab_index(0)
-            .tab_stop(true)
+            .role(if detail.is_some() {
+                gpui::Role::Group
+            } else {
+                gpui::Role::ListBox
+            })
+            .aria_label(tr_cow!("background.history"))
+            .track_focus(&focus.clone().tab_stop(true))
             .border_1()
             .border_color(gpui::transparent_black())
             .focus_visible(|style| style.border_color(theme.accent))
@@ -574,7 +578,7 @@ impl Launcher {
                                 &theme,
                             )
                             .track_focus(&self.transcript_control_focus("history-retry", cx))
-                            .child(tr!("common.retry"))
+                            .label(tr_cow!("common.retry"))
                             .on_activation(cx, move |this, window, cx| {
                                 this.load_history(id, window, cx)
                             }),
@@ -617,8 +621,12 @@ impl Launcher {
                     let record_id = entry.record.id;
                     let weak = weak.clone();
                     let color = work_status_color(item.status, theme);
+                    let title = SharedString::from(single_line_label(&item.title));
                     div()
                         .id(("history-entry", index))
+                        .role(gpui::Role::ListBoxOption)
+                        .aria_label(title.clone())
+                        .aria_selected(cursor == Some(index))
                         .h(px(ROW_HEIGHT))
                         .w_full()
                         .px(px(10.0))
@@ -648,7 +656,7 @@ impl Launcher {
                                         .truncate()
                                         .text_size(tokens::font::body())
                                         .text_color(theme.text)
-                                        .child(single_line_label(&item.title)),
+                                        .child(title),
                                 )
                                 .child(
                                     div()
@@ -727,7 +735,7 @@ impl Launcher {
                     )
                     .track_focus(&self.transcript_control_focus(button_id, cx))
                     .tab_stop(!disabled)
-                    .child(action)
+                    .label(action)
                     .when(!disabled, |b| {
                         b.on_activation(cx, move |this, window, cx| {
                             this.history_page(forward, window, cx)

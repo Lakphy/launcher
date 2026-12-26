@@ -1,5 +1,6 @@
 //! Row actions keep the clicked checkout independent of the task's cwd.
 use super::*;
+use gpui_component::button::{ButtonCustomVariant, ButtonVariants as _};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RowLayout {
@@ -187,6 +188,7 @@ impl Launcher {
         .px(px(0.0))
         .when(handle.is_open(), |el| el.bg(theme.overlay_strong))
         .track_focus(handle.trigger_focus())
+        .aria_expanded(handle.is_open())
         .tooltip(format!("{label} · {commit_label} · {compare_label}"))
         .child(
             if commit_pending || (include_remote && busy) || (include_remote && discard_pending) {
@@ -329,61 +331,49 @@ impl Launcher {
                         .map(|project| project.path.as_path())
                 })
                 .map(Path::to_owned);
-            div()
-                .id(SharedString::from(format!("{prefix}-discard-{index}")))
-                .track_focus(&focus)
-                .tab_index(0)
-                .tab_stop(enabled)
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_none()
-                .size(sp(23.0))
-                .rounded(tokens::radius::sm())
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .text_color(theme.text_secondary)
-                .when(enabled, |el| {
-                    el.cursor_pointer()
-                        .hover(|style| {
-                            style
-                                .bg(theme.danger_soft)
-                                .border_color(theme.danger_border())
-                                .text_color(theme.danger)
-                        })
-                        .active(|style| style.bg(theme.danger_soft))
-                })
-                .when(!enabled && !busy, |el| el.cursor_default().opacity(0.5))
-                .focus_visible(|style| style.border_color(theme.accent))
-                .tooltip(Tooltip::text(tr!(
-                    "repositories.discard_all_tip",
-                    repo = row.label.clone()
-                )))
-                .child(if busy {
-                    spinner(tokens::size::ICON_SM, theme.text_tertiary).into_any_element()
-                } else {
-                    icon(
-                        "icons/rewind.svg",
-                        tokens::size::ICON_SM,
-                        theme.text_secondary,
-                    )
-                    .into_any_element()
-                })
-                .on_activation(cx, move |this, window, cx| {
-                    if enabled
-                        && this.state.selected_session == session
-                        && let Some(workspace) = workspace.clone()
-                    {
-                        this.confirm_discard_repository_changes(
-                            workspace,
-                            root.clone(),
-                            repo_label.clone(),
-                            launcher_client::DiscardScope::All,
-                            window,
-                            cx,
-                        );
-                    }
-                })
+            repository_button(
+                SharedString::from(format!("{prefix}-discard-{index}")),
+                &focus,
+                !enabled,
+                &theme,
+            )
+            .size(sp(23.0))
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .foreground(theme.text_secondary)
+                    .hover(theme.danger_soft)
+                    .hover_foreground(theme.danger)
+                    .active(theme.danger_soft),
+            )
+            .tooltip(tr!(
+                "repositories.discard_all_tip",
+                repo = row.label.clone()
+            ))
+            .child(if busy {
+                spinner(tokens::size::ICON_SM, theme.text_tertiary).into_any_element()
+            } else {
+                icon(
+                    "icons/rewind.svg",
+                    tokens::size::ICON_SM,
+                    theme.text_secondary,
+                )
+                .into_any_element()
+            })
+            .on_activation(cx, move |this, window, cx| {
+                if enabled
+                    && this.state.selected_session == session
+                    && let Some(workspace) = workspace.clone()
+                {
+                    this.confirm_discard_repository_changes(
+                        workspace,
+                        root.clone(),
+                        repo_label.clone(),
+                        launcher_client::DiscardScope::All,
+                        window,
+                        cx,
+                    );
+                }
+            })
         });
         let remote = div()
             .flex()
@@ -412,50 +402,32 @@ impl Launcher {
                             format!("{prefix}-repository-{label}-{index}"),
                             cx,
                         );
-                        div()
-                            .id(SharedString::from(format!("{prefix}-{label}-{index}")))
-                            .track_focus(&focus)
-                            .tab_index(0)
-                            .tab_stop(enabled)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_none()
-                            .h(sp(23.0))
-                            .min_w(sp(23.0))
-                            .px(sp(if compact { 2.0 } else { 5.0 }))
-                            .rounded(tokens::radius::sm())
-                            .border_1()
-                            .border_color(gpui::transparent_black())
-                            .text_size(tokens::font::subhead())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_secondary)
-                            .when(enabled, |el| {
-                                el.cursor_pointer()
-                                    .hover(|style| {
-                                        style.bg(theme.overlay_strong).text_color(theme.text)
-                                    })
-                                    .active(|style| style.bg(theme.overlay_strong))
-                            })
-                            .when(!enabled && !busy, |el| el.cursor_default().opacity(0.5))
-                            .focus_visible(|style| style.border_color(theme.accent))
-                            .tooltip(Tooltip::text(tip))
-                            .child(if busy {
-                                spinner(13.0, theme.text_tertiary).into_any_element()
-                            } else if compact {
-                                let glyph = match op {
-                                    RemoteAction::Fetch => "icons/cloud-download.svg",
-                                    RemoteAction::Pull => "icons/download.svg",
-                                };
-                                icon(glyph, 14.0, theme.text_secondary).into_any_element()
-                            } else {
-                                label.into_any_element()
-                            })
-                            .on_activation(cx, move |this, _, cx| {
-                                if enabled && this.state.selected_session == session {
-                                    this.sync_repository(&root, op, cx);
-                                }
-                            })
+                        repository_button(
+                            SharedString::from(format!("{prefix}-{label}-{index}")),
+                            &focus,
+                            !enabled,
+                            &theme,
+                        )
+                        .px(sp(if compact { 2.0 } else { 5.0 }))
+                        .font_weight(FontWeight::MEDIUM)
+                        .accessibility_label(label)
+                        .tooltip(tip)
+                        .child(if busy {
+                            spinner(13.0, theme.text_tertiary).into_any_element()
+                        } else if compact {
+                            let glyph = match op {
+                                RemoteAction::Fetch => "icons/cloud-download.svg",
+                                RemoteAction::Pull => "icons/download.svg",
+                            };
+                            icon(glyph, 14.0, theme.text_secondary).into_any_element()
+                        } else {
+                            label.into_any_element()
+                        })
+                        .on_activation(cx, move |this, _, cx| {
+                            if enabled && this.state.selected_session == session {
+                                this.sync_repository(&root, op, cx);
+                            }
+                        })
                     }),
             )
             .children(discard_button)
@@ -520,62 +492,57 @@ impl Launcher {
                     } else {
                         tip
                     };
-                    div()
-                        .id(SharedString::from(format!("{prefix}-{id}-{index}")))
-                        .track_focus(&focus)
-                        .tab_index(0)
-                        .tab_stop(true)
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(sp(4.0))
-                        .px(sp(if compact { 3.0 } else { 6.0 }))
-                        .h(sp(23.0))
-                        .rounded(tokens::radius::sm())
-                        .border_1()
-                        .border_color(gpui::transparent_black())
-                        .cursor_pointer()
-                        .text_color(theme.text_secondary)
-                        .when(has_changes, |el| el.bg(theme.overlay))
-                        .hover(|style| style.bg(theme.overlay_strong).text_color(theme.text))
-                        .active(|style| style.border_color(theme.border_strong))
-                        .focus_visible(|style| style.border_color(theme.accent))
-                        .tooltip(Tooltip::text(tip))
-                        .child(div().min_w_0().truncate().child(label))
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap(sp(3.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(
-                                    div()
-                                        .text_color(if additions > 0 {
-                                            theme.success
-                                        } else {
-                                            theme.text_tertiary
-                                        })
-                                        .child(format!("+{additions}")),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(if deletions > 0 {
-                                            theme.danger
-                                        } else {
-                                            theme.text_tertiary
-                                        })
-                                        .child(format!("-{deletions}")),
-                                ),
-                        )
-                        .on_activation(cx, move |this, _, cx| {
-                            if this.state.selected_session == session
-                                && this.has_review_repository(&root)
-                            {
-                                this.open_review(Some(root.clone()), source, cx);
-                            }
-                        })
+                    button(
+                        SharedString::from(format!("{prefix}-{id}-{index}")),
+                        ButtonVariant::Ghost,
+                        ButtonSize::Sm,
+                        false,
+                        &theme,
+                    )
+                    .track_focus(&focus)
+                    .compact()
+                    .min_w_0()
+                    .gap(sp(4.0))
+                    .px(sp(if compact { 3.0 } else { 6.0 }))
+                    .h(sp(23.0))
+                    .text_color(theme.text_secondary)
+                    .when(has_changes, |el| el.bg(theme.overlay))
+                    .accessibility_label(label.clone())
+                    .tooltip(tip)
+                    .child(div().min_w_0().truncate().child(label))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(sp(3.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(
+                                div()
+                                    .text_color(if additions > 0 {
+                                        theme.success
+                                    } else {
+                                        theme.text_tertiary
+                                    })
+                                    .child(format!("+{additions}")),
+                            )
+                            .child(
+                                div()
+                                    .text_color(if deletions > 0 {
+                                        theme.danger
+                                    } else {
+                                        theme.text_tertiary
+                                    })
+                                    .child(format!("-{deletions}")),
+                            ),
+                    )
+                    .on_activation(cx, move |this, _, cx| {
+                        if this.state.selected_session == session
+                            && this.has_review_repository(&root)
+                        {
+                            this.open_review(Some(root.clone()), source, cx);
+                        }
+                    })
                 }),
             );
         RowControls { remote, reviews }

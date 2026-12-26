@@ -785,6 +785,10 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.host_picker.is_some() {
+            self.picker_history(false, cx);
+            return;
+        }
         if self.active_page == Some(AppPage::Terminal) && self.active_terminal_tab_has_splits() {
             self.cycle_terminal_split_pane(-1, window, cx);
             return;
@@ -815,6 +819,10 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.host_picker.is_some() {
+            self.picker_history(true, cx);
+            return;
+        }
         if self.active_page == Some(AppPage::Terminal) && self.active_terminal_tab_has_splits() {
             self.cycle_terminal_split_pane(1, window, cx);
             return;

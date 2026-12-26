@@ -1,4 +1,5 @@
 use super::*;
+use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 
 const SETTINGS_CONTENT_MAX_WIDTH: f32 = 760.0;
 
@@ -28,6 +29,114 @@ pub(super) fn visible_settings_pages() -> impl Iterator<Item = (AppPage, String,
         .into_iter()
         .filter(|(page, ..)| page.is_visible_in_navigation())
         .map(|(page, label_key, icon)| (page, crate::i18n::translate(label_key), icon))
+}
+
+/// Fixed sets of mutually exclusive settings. Let Kit own the popup, keyboard
+/// selection, and trigger focus. Keep the selected value in Launcher.
+pub(super) fn choice_menu<V: 'static, T: Copy + PartialEq + 'static>(
+    trigger: gpui_component::button::Button,
+    title: String,
+    selected: T,
+    options: &'static [T],
+    label: fn(T) -> String,
+    cx: &mut Context<V>,
+    select: fn(&mut V, T, &mut Window, &mut Context<V>),
+) -> AnyElement {
+    let weak = cx.weak_entity();
+    let current = label(selected);
+    ChoiceMenu {
+        trigger: trigger
+            .accessibility_label(format!("{title}: {current}"))
+            .label(current)
+            .dropdown_caret(true),
+        build: Rc::new(move |menu| {
+            options
+                .iter()
+                .fold(menu.accessibility_label(title.clone()), |menu, &option| {
+                    let weak = weak.clone();
+                    menu.item(
+                        PopupMenuItem::new(label(option))
+                            .checked(option == selected)
+                            .on_click(move |_, window, cx| {
+                                let _ =
+                                    weak.update(cx, |this, cx| select(this, option, window, cx));
+                            }),
+                    )
+                })
+                .scrollable(true)
+        }),
+    }
+    .into_any_element()
+}
+
+#[derive(IntoElement)]
+struct ChoiceMenu {
+    trigger: gpui_component::button::Button,
+    build: Rc<dyn Fn(PopupMenu) -> PopupMenu>,
+}
+
+impl gpui::RenderOnce for ChoiceMenu {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Kit caches a popup while open. Only retain a weak reference in
+        // the trigger's window so a redraw never loses the keyboard target.
+        let id = self
+            .trigger
+            .interactivity()
+            .element_id
+            .clone()
+            .expect("button id");
+        let open = window.use_keyed_state(id, cx, |_, _| None::<WeakEntity<PopupMenu>>);
+        let build = self.build;
+        let dropdown = self
+            .trigger
+            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, {
+                let build = build.clone();
+                let open = open.clone();
+                move |menu, _, cx| {
+                    let weak = cx.weak_entity();
+                    open.update(cx, |slot, _| *slot = Some(weak));
+                    build(menu)
+                }
+            });
+
+        div()
+            .flex_none()
+            .child(dropdown)
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let key = match event.keystroke.key.as_str() {
+                    "home" => "down",
+                    "end" => "up",
+                    "space" => "enter",
+                    _ => return,
+                };
+                let Some(menu) = open.read(cx).as_ref().and_then(WeakEntity::upgrade) else {
+                    return;
+                };
+                if !menu.focus_handle(cx).is_focused(window) {
+                    return;
+                }
+                // PopupMenu starts without a highlighted row. Reset that
+                // cursor for Home/End, then use its own first Down/Up action.
+                // Space confirms the highlighted item just like Enter.
+                let (bindings, _) = cx.key_bindings().borrow().bindings_for_input(
+                    &[gpui::Keystroke::parse(key).unwrap()],
+                    &window.context_stack(),
+                );
+                let Some(binding) = bindings.first() else {
+                    return;
+                };
+                if key != "enter" {
+                    menu.update(cx, |menu, cx| {
+                        menu.rebuild(window, cx, |menu, _, _| build(menu))
+                    });
+                }
+                window.dispatch_action(binding.action().boxed_clone(), cx);
+                cx.stop_propagation();
+            })
+    }
 }
 
 impl Launcher {
@@ -101,34 +210,32 @@ impl Launcher {
                     .child(tr!("settings.providers")),
             )
             .child(
-                div()
-                    .id("settings-sidebar-refresh-providers")
-                    .tab_index(0)
-                    .size(tokens::size::control_xs())
-                    .flex_none()
-                    .rounded(tokens::radius::sm())
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .focus_visible(|style| style.border_color(theme.accent))
-                    .tooltip(Tooltip::text(if checking {
-                        tr!("common.checking")
-                    } else {
-                        tr!("common.refresh")
-                    }))
-                    .child(refresh_icon)
-                    .when(checking, |el| el.cursor_default().opacity(0.6))
-                    .when(!checking, |el| {
-                        el.cursor_pointer()
-                            .hover(|el| el.bg(theme.sidebar_item_hover))
-                            .active(|el| el.bg(theme.sidebar_item_active))
-                            .on_activation(cx, |this, _, cx| {
-                                this.refresh_provider_detection(None);
-                                cx.notify();
-                            })
-                    }),
+                button(
+                    "settings-sidebar-refresh-providers",
+                    ButtonVariant::Ghost,
+                    ButtonSize::Sm,
+                    checking,
+                    &theme,
+                )
+                .compact()
+                .size(tokens::size::control_xs())
+                .p_0()
+                .flex_none()
+                .accessibility_label(format!(
+                    "{} · {}",
+                    tr!("settings.providers"),
+                    tr!("common.refresh")
+                ))
+                .tooltip(if checking {
+                    tr!("common.checking")
+                } else {
+                    tr!("common.refresh")
+                })
+                .child(refresh_icon)
+                .on_activation(cx, |this, _, cx| {
+                    this.refresh_provider_detection(None);
+                    cx.notify();
+                }),
             );
 
         let mut enabled_providers = Vec::new();
@@ -161,6 +268,9 @@ impl Launcher {
 
             div()
                 .id(page.sidebar_item_id())
+                .role(gpui::Role::Button)
+                .aria_label(kind.display_name())
+                .aria_selected(selected)
                 .tab_index(0)
                 .w_full()
                 .min_w_0()
@@ -430,6 +540,7 @@ impl Launcher {
                     )
                     .child(toggle_switch(
                         "render-math-toggle",
+                        tr!("settings.render_math"),
                         self.state.render_math,
                         false,
                         theme,
@@ -444,6 +555,7 @@ impl Launcher {
                 let enabled = self.automatic_updates_enabled;
                 let toggle = toggle_switch(
                     "automatic-updates-toggle",
+                    tr!("settings.automatic_updates"),
                     enabled,
                     false,
                     theme,
@@ -541,6 +653,7 @@ impl Launcher {
 
         let exposure_toggle = toggle_switch(
             "daemon-exposure-toggle",
+            tr!("daemon.expose_title"),
             enabled,
             pending,
             theme,
@@ -561,7 +674,7 @@ impl Launcher {
                 this.apply_daemon_exposure_fields(cx);
             })
         })
-        .child(if pending {
+        .label(if pending {
             tr!("daemon.restarting")
         } else {
             tr!("daemon.apply")
@@ -586,6 +699,7 @@ impl Launcher {
             tokens::size::ICON_SM,
             theme.text_tertiary,
         ))
+        .accessibility_label(tr!("common.copy_named", name = tr!("daemon.websocket_url")))
         .child(if url_copied {
             tr!("common.copied")
         } else {
@@ -637,6 +751,7 @@ impl Launcher {
             tokens::size::ICON_SM,
             theme.text_tertiary,
         ))
+        .accessibility_label(tr!("common.copy_named", name = tr!("daemon.token")))
         .child(if token_copied {
             tr!("common.copied")
         } else {
@@ -659,7 +774,7 @@ impl Launcher {
                 this.regenerate_daemon_token(cx);
             })
         })
-        .child(tr!("daemon.regenerate_token"));
+        .label(tr!("daemon.regenerate_token"));
 
         div()
             .mt(px(15.0))
@@ -964,6 +1079,7 @@ impl Launcher {
             enabled && !pending && !self.daemon_web_password_input.read(cx).content().is_empty();
         let toggle = toggle_switch(
             "daemon-web-ui",
+            tr!("daemon.web_enable"),
             enabled,
             pending,
             theme,
@@ -1025,7 +1141,7 @@ impl Launcher {
                                 !change_password,
                                 &theme,
                             )
-                            .child(tr!("daemon.apply"))
+                            .label(tr!("daemon.apply"))
                             .when(change_password, |button| {
                                 button.on_activation(cx, |this, _, cx| {
                                     this.configure_web_ui(true, cx)
@@ -1048,7 +1164,7 @@ impl Launcher {
                                 pending,
                                 &theme,
                             )
-                            .child(tr!("daemon.web_open"))
+                            .label(tr!("daemon.web_open"))
                             .when(!pending, |button| {
                                 button.on_activation(cx, move |_, _, cx| cx.open_url(&local_url))
                             }),
@@ -1069,7 +1185,11 @@ impl Launcher {
                                 pending,
                                 &theme,
                             )
-                            .child(if self.control_was_copied("daemon-web-link") {
+                            .accessibility_label(tr!(
+                                "common.copy_named",
+                                name = tr!("daemon.web_enable")
+                            ))
+                            .label(if self.control_was_copied("daemon-web-link") {
                                 tr!("common.copied")
                             } else {
                                 tr!("common.copy")
@@ -1274,120 +1394,44 @@ impl Launcher {
 
     fn render_appearance_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
-        let selected_theme = self.state.theme;
-        let selected_language = self.state.language;
-        let weak = cx.entity().downgrade();
-        let theme_handle = self.menu_handle("theme-selector", cx);
-        let theme_selector = dropdown_menu(
-            MenuChip::new("theme-selector")
-                .label(selected_theme.label())
-                .outlined()
-                .selected(theme_handle.is_open())
-                .w(px(116.0))
-                .justify_between(),
-            "theme-selector-menu",
-            &theme_handle,
-            MenuAlign::BelowRight,
-            move |_| {
-                ThemePreference::ALL
-                    .into_iter()
-                    .map(|preference| {
-                        let weak = weak.clone();
-                        MenuItem::new(preference.label(), move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.set_theme_preference(preference, window, cx);
-                            });
-                        })
-                        .selected(preference == selected_theme)
-                    })
-                    .collect()
-            },
+        let trigger = |id: &'static str| {
+            button(id, ButtonVariant::Secondary, ButtonSize::Md, false, &theme).w(px(116.0))
+        };
+        let theme_selector = choice_menu(
+            trigger("theme-selector"),
+            tr!("settings.theme"),
+            self.state.theme,
+            &ThemePreference::ALL,
+            ThemePreference::label,
+            cx,
+            Self::set_theme_preference,
         );
-
-        let selected_ui_font_size = self.state.ui_font_size;
-        let weak = cx.entity().downgrade();
-        let ui_font_size_handle = self.menu_handle("ui-font-size-selector", cx);
-        let ui_font_size_selector = dropdown_menu(
-            MenuChip::new("ui-font-size-selector")
-                .label(font_size_label(selected_ui_font_size))
-                .outlined()
-                .selected(ui_font_size_handle.is_open())
-                .w(px(116.0))
-                .justify_between(),
-            "ui-font-size-selector-menu",
-            &ui_font_size_handle,
-            MenuAlign::BelowRight,
-            move |_| {
-                FONT_SIZES
-                    .into_iter()
-                    .map(|size| {
-                        let weak = weak.clone();
-                        MenuItem::new(font_size_label(size), move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.set_ui_font_size(size, window, cx);
-                            });
-                        })
-                        .selected(size == selected_ui_font_size)
-                    })
-                    .collect()
-            },
+        let ui_font_size_selector = choice_menu(
+            trigger("ui-font-size-selector"),
+            tr!("settings.ui_font_size"),
+            self.state.ui_font_size,
+            &FONT_SIZES,
+            font_size_label,
+            cx,
+            Self::set_ui_font_size,
         );
-
-        let selected_code_font_size = self.state.code_font_size;
-        let weak = cx.entity().downgrade();
-        let code_font_size_handle = self.menu_handle("code-font-size-selector", cx);
-        let code_font_size_selector = dropdown_menu(
-            MenuChip::new("code-font-size-selector")
-                .label(font_size_label(selected_code_font_size))
-                .outlined()
-                .selected(code_font_size_handle.is_open())
-                .w(px(116.0))
-                .justify_between(),
-            "code-font-size-selector-menu",
-            &code_font_size_handle,
-            MenuAlign::BelowRight,
-            move |_| {
-                FONT_SIZES
-                    .into_iter()
-                    .map(|size| {
-                        let weak = weak.clone();
-                        MenuItem::new(font_size_label(size), move |_, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.set_code_font_size(size, cx);
-                            });
-                        })
-                        .selected(size == selected_code_font_size)
-                    })
-                    .collect()
-            },
+        let code_font_size_selector = choice_menu(
+            trigger("code-font-size-selector"),
+            tr!("settings.code_font_size"),
+            self.state.code_font_size,
+            &FONT_SIZES,
+            font_size_label,
+            cx,
+            |this, size, _, cx| this.set_code_font_size(size, cx),
         );
-
-        let weak = cx.entity().downgrade();
-        let language_handle = self.menu_handle("language-selector", cx);
-        let language_selector = dropdown_menu(
-            MenuChip::new("language-selector")
-                .label(selected_language.label())
-                .outlined()
-                .selected(language_handle.is_open())
-                .w(px(116.0))
-                .justify_between(),
-            "language-selector-menu",
-            &language_handle,
-            MenuAlign::BelowRight,
-            move |_| {
-                crate::i18n::AppLanguage::ALL
-                    .into_iter()
-                    .map(|language| {
-                        let weak = weak.clone();
-                        MenuItem::new(language.label(), move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.set_language(language, window, cx);
-                            });
-                        })
-                        .selected(language == selected_language)
-                    })
-                    .collect()
-            },
+        let language_selector = choice_menu(
+            trigger("language-selector"),
+            tr!("language.title"),
+            self.state.language,
+            &crate::i18n::AppLanguage::ALL,
+            crate::i18n::AppLanguage::label,
+            cx,
+            Self::set_language,
         );
 
         div()
@@ -1548,7 +1592,7 @@ impl Launcher {
         self.state.ui_font_size = size;
         // Chrome is authored in `sp` rems; the rem size is the setting.
         window.set_rem_size(px(size));
-        crate::theme::sync_gpui_component_font_size(size, cx);
+        crate::theme::sync_gpui_component_font_sizes(size, self.state.code_font_size, cx);
         self.remeasure_font_sized_surfaces();
         self.save();
         window.refresh();
@@ -1561,6 +1605,7 @@ impl Launcher {
             return;
         }
         self.state.code_font_size = size;
+        crate::theme::sync_gpui_component_font_sizes(self.state.ui_font_size, size, cx);
         self.remeasure_font_sized_surfaces();
         self.save();
         cx.notify();
@@ -1737,7 +1782,12 @@ impl Launcher {
                                 !can_manage,
                                 &theme,
                             )
-                            .child(tr!("common.revoke"))
+                            .label(tr!("common.revoke"))
+                            .accessibility_label(format!(
+                                "{} · {}",
+                                tr!("common.revoke"),
+                                grant.app_name
+                            ))
                             .on_activation(cx, move |this, _, cx| {
                                 this.revoke_computer_app(&key, cx);
                             }),
@@ -1791,6 +1841,7 @@ impl Launcher {
                     )
                     .child(toggle_switch(
                         "computer-use-enabled",
+                        tr!("computer_use.allow_apps"),
                         enabled,
                         !can_manage,
                         theme,
@@ -1812,7 +1863,7 @@ impl Launcher {
                                 false,
                                 &theme,
                             )
-                            .child(tr!("computer_use.invite"))
+                            .label(tr!("computer_use.invite"))
                             .on_activation(cx, |this, _, cx| {
                                 this.computer_control(
                                     launcher_client::Command::InviteComputerUse,
@@ -1830,7 +1881,7 @@ impl Launcher {
                                 false,
                                 &theme,
                             )
-                            .child(tr!("computer_use.paste_invite"))
+                            .label(tr!("computer_use.paste_invite"))
                             .on_activation(cx, |this, _, cx| {
                                 let Some(credential) = cx
                                     .read_from_clipboard()
@@ -1895,27 +1946,24 @@ impl Launcher {
                         ))
                         .child(
                             div().mt(px(11.0)).flex().items_center().gap(px(8.0)).child(
-                                div()
-                                    .id("recheck-computer-permissions")
-                                    .h(px(28.0))
-                                    .px(px(11.0))
-                                    .rounded(tokens::radius::sm())
-                                    .border_1()
-                                    .border_color(theme.border_strong)
-                                    .text_color(theme.text_secondary)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .text_size(tokens::font::subhead())
-                                    .opacity(if pending { 0.6 } else { 1.0 })
-                                    .child(if pending {
-                                        tr!("common.checking")
-                                    } else {
-                                        tr!("common.recheck")
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                button(
+                                    "recheck-computer-permissions",
+                                    ButtonVariant::Secondary,
+                                    ButtonSize::Md,
+                                    pending,
+                                    &theme,
+                                )
+                                .label(if pending {
+                                    tr!("common.checking")
+                                } else {
+                                    tr!("common.recheck")
+                                })
+                                .on_activation(
+                                    cx,
+                                    |this, _, cx| {
                                         this.request_computer_permissions(false, cx);
-                                    })),
+                                    },
+                                ),
                             ),
                         ),
                 )
@@ -2138,10 +2186,10 @@ impl Launcher {
             input.set_placeholder(tr!("input.detected_automatically"), cx)
         });
         self.provider_page.filter_input.update(cx, |input, cx| {
-            input.set_placeholder(tr!("provider_page.filter_placeholder"), cx)
+            input.set_placeholder(tr!("provider_page.filter_placeholder"), window, cx)
         });
         self.usage_project_filter.update(cx, |input, cx| {
-            input.set_placeholder(tr!("input.filter_projects"), cx)
+            input.set_placeholder(tr!("input.filter_projects"), window, cx)
         });
         self.refresh_command_palette_localized_text(cx);
         self.refresh_file_search_localized_text(cx);
@@ -2247,7 +2295,7 @@ fn permission_status_row(
             !can_manage,
             &theme,
         )
-        .child(tr!("computer_use.grant_access"))
+        .label(tr!("computer_use.grant_access"))
         .on_activation(cx, move |this, _, cx| {
             this.request_computer_permissions(true, cx);
         })
@@ -2286,8 +2334,129 @@ fn permission_status_row(
 
 #[cfg(test)]
 mod tests {
-    use super::abbreviate_home_path;
+    use super::*;
     use std::path::Path;
+
+    #[gpui::test]
+    fn choice_menu_reopens_with_current_language_selection_and_focus(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Form {
+            trigger: FocusHandle,
+            chinese: bool,
+            dark: bool,
+            selections: Vec<bool>,
+        }
+        impl Render for Form {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                // Use local labels so the parallel suite never changes locale.
+                let label: fn(bool) -> String = if self.chinese {
+                    |dark| if dark { "深色" } else { "浅色" }.to_owned()
+                } else {
+                    |dark| if dark { "Dark" } else { "Light" }.to_owned()
+                };
+                div().size_full().p(px(40.)).child(choice_menu(
+                    button(
+                        "theme-selector",
+                        ButtonVariant::Secondary,
+                        ButtonSize::Md,
+                        false,
+                        &Theme::current(cx),
+                    )
+                    .track_focus(&self.trigger)
+                    .w(px(160.)),
+                    if self.chinese { "主题" } else { "Theme" }.to_owned(),
+                    self.dark,
+                    &[false, true],
+                    label,
+                    cx,
+                    |form, dark, _, cx| {
+                        form.selections.push(dark);
+                        form.dark = dark;
+                        cx.notify();
+                    },
+                ))
+            }
+        }
+
+        fn menu_items(cx: &mut gpui::VisualTestContext) -> Vec<(String, bool)> {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let tree: serde_json::Value =
+                    serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+                let mut items: Vec<_> = tree["nodes"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .map(|node| &node["aria"])
+                    .filter(|aria| aria["role"] == "MenuItem")
+                    .map(|aria| {
+                        (
+                            aria["label"].as_str().unwrap().to_owned(),
+                            aria["toggled"] == "True",
+                        )
+                    })
+                    .collect();
+                items.sort();
+                items
+            })
+        }
+
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|_, cx| Form {
+            trigger: cx.focus_handle(),
+            chinese: false,
+            dark: false,
+            selections: vec![],
+        });
+        cx.simulate_accessibility_activation();
+        let trigger = view.read_with(cx, |form, _| form.trigger.clone());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.focus(&trigger, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            menu_items(cx),
+            [("Dark".into(), false), ("Light".into(), true)]
+        );
+        // A fresh popup has no highlighted row until the first arrow key.
+        cx.simulate_keystrokes("enter");
+        assert_eq!(menu_items(cx).len(), 2);
+        cx.simulate_keystrokes("escape");
+        assert!(menu_items(cx).is_empty());
+        cx.update(|window, _| assert!(trigger.is_focused(window)));
+
+        view.update(cx, |form, cx| {
+            assert!(form.selections.is_empty());
+            form.chinese = true;
+            form.dark = true;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("space");
+        assert_eq!(
+            menu_items(cx),
+            [("浅色".into(), false), ("深色".into(), true)]
+        );
+        cx.simulate_keystrokes("down enter");
+        assert!(menu_items(cx).is_empty());
+        cx.update(|window, _| assert!(trigger.is_focused(window)));
+        view.read_with(cx, |form, _| assert_eq!(form.selections, [false]));
+
+        for keys in ["down end space", "up home space"] {
+            cx.simulate_keystrokes("enter");
+            assert_eq!(menu_items(cx).len(), 2);
+            cx.simulate_keystrokes(keys);
+            assert!(menu_items(cx).is_empty());
+            cx.update(|window, _| assert!(trigger.is_focused(window)));
+        }
+        view.read_with(cx, |form, _| {
+            assert_eq!(form.selections, [false, true, false])
+        });
+    }
 
     #[test]
     fn provider_paths_abbreviate_only_the_home_prefix() {

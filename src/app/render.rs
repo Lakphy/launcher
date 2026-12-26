@@ -211,7 +211,26 @@ impl Launcher {
         let theme = Theme::current(cx);
         let on_terminal_page = self.active_page == Some(AppPage::Terminal);
         let left_inset = (tokens::size::WINDOW_EDGE_INSET - panels.sidebar).max(0.0);
-        let header = self.render_main_titlebar(self.active_page, window, cx);
+        // GPUI 0.3.0 does not replay window_control_hitboxes on a cache hit.
+        // Windows needs those for caption drags and native button hit tests.
+        let header = if self.active_page.is_some() || cfg!(target_os = "windows") {
+            self.render_main_titlebar(self.active_page, window, cx)
+                .into_any_element()
+        } else if self.fps_counter_visible || panels.sliding || window.is_a11y_active() {
+            // Keep the same view ID for keyed button focus. FPS ticks and slides
+            // can skip pane notifications, and AccessKit builds a tree each frame.
+            self.chat_titlebar.clone().into_any_element()
+        } else {
+            self.chat_titlebar
+                .clone()
+                .cached(
+                    StyleRefinement::default()
+                        .w_full()
+                        .h(tokens::size::titlebar_height())
+                        .flex_none(),
+                )
+                .into_any_element()
+        };
         let content_surface: AnyElement = match self.active_page {
             Some(AppPage::Provider(kind)) => self
                 .render_provider_two_card_body(kind, window, cx)
@@ -321,7 +340,7 @@ impl Launcher {
             })
     }
 
-    fn render_chat_body(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn render_chat_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let empty = should_render_empty_state(self.selected_session());
         let permission = self.render_permission(cx);
         div()
@@ -345,17 +364,14 @@ impl Launcher {
                 self.render_empty_state(width, repositories, window, cx)
                     .into_any_element()
             } else {
-                self.transcript_pane
-                    .clone()
-                    .cached(StyleRefinement::default().flex_1().min_h(px(0.0)).w_full())
-                    .into_any_element()
+                self.render_transcript(window, self.chat_viewport_width(window), cx)
             })
             .children(permission)
             .when(self.selected_project().is_some(), |element| {
                 element
                     .children(self.render_queued_messages(cx))
                     .child(self.render_composer(window, cx))
-                    .child(self.render_workspace_footer(cx))
+                    .child(self.render_workspace_footer())
             })
     }
 
@@ -427,23 +443,14 @@ impl Launcher {
             .into_any_element()
     }
 
-    /// [`LauncherPane`] delegate for the transcript island.
-    pub(super) fn transcript_pane_content(
+    /// [`LauncherPane`] delegate for the chat titlebar.
+    pub(super) fn chat_titlebar_content(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let chat_viewport_width = self.chat_viewport_width(window);
-        // The transcript's own element sizes itself with `flex_1`, which only
-        // stretches inside a flex parent. A cached pane lays its content out
-        // as a root, so give it that parent here or its height collapses to
-        // the zero flex basis.
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .child(self.render_transcript(window, chat_viewport_width, cx))
+        self.render_main_titlebar(None, window, cx)
+            .w_full()
             .into_any_element()
     }
 
@@ -511,7 +518,7 @@ impl Render for Launcher {
         let commit_dialog = self.render_commit_dialog(cx);
         let goal_dialog = self.render_goal_dialog(window, cx);
         let host_picker = self.render_host_picker(window, cx);
-        let provider_editor = self.render_provider_editor_modal(cx);
+        self.close_finished_provider_editor(window, cx);
         let image_preview = self.render_image_preview(cx);
         let task_switcher = self.render_task_switcher(window, cx);
         let toast = self.render_active_toast(cx);
@@ -577,7 +584,6 @@ impl Render for Launcher {
             .children(commit_dialog)
             .children(goal_dialog)
             .children(host_picker)
-            .children(provider_editor)
             .children(image_preview)
             .children(self.render_path_downloads(theme, cx))
             .children(task_switcher)
@@ -606,7 +612,7 @@ impl Launcher {
 
     fn render_toast(
         &self,
-        message: String,
+        message: SharedString,
         tone: ToastTone,
         generation: u64,
         cx: &mut Context<Self>,
@@ -645,6 +651,11 @@ impl Launcher {
             self.scaled_markdown_metrics(MarkdownMetrics::COMPACT),
             self.toast_selection.clone(),
         );
+        let announcement =
+            gpui_component::live_region::LiveRegion::new("toast-status", message.clone())
+                .absolute()
+                .size_0()
+                .overflow_hidden();
         let message = md::render::plain_text(
             message,
             md::render::SANS_FAMILY,
@@ -652,42 +663,28 @@ impl Launcher {
             theme.text,
             &text_ctx,
         );
-        let dismiss = div()
-            .id(SharedString::from(format!("dismiss-toast-{generation}")))
-            .tab_index(0)
-            .size(tokens::size::control_sm())
-            .flex_none()
-            .rounded(tokens::radius::sm())
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .focus_visible(|style| style.border_color(theme.accent))
-            .hover(|element| element.bg(theme.overlay))
-            .active(|element| element.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(tr!("common.dismiss_notification")))
-            .child(icon(
-                "icons/x.svg",
-                tokens::size::ICON_SM,
-                theme.text_tertiary,
-            ))
-            .on_click(cx.listener(|this, _, _, cx| {
+        let dismiss = icon_button(
+            SharedString::from(format!("dismiss-toast-{generation}")),
+            "icons/x.svg",
+            theme,
+        )
+        .flex_none()
+        .tooltip(tr!("common.dismiss_notification"))
+        .on_activation(cx, |this, _, cx| {
+            this.hide_toast();
+            cx.notify();
+        })
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            if event.keystroke.key == "escape" {
                 this.hide_toast();
                 cx.notify();
                 cx.stop_propagation();
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space" | "escape") {
-                    this.hide_toast();
-                    cx.notify();
-                    cx.stop_propagation();
-                }
-            }));
+            }
+        }));
 
         div()
-            .id(SharedString::from(format!("toast-layer-{generation}")))
+            .id("toast-layer")
+            .child(announcement)
             .absolute()
             .left_0()
             .top(px(tokens::size::TITLEBAR_HEIGHT + 8.0))

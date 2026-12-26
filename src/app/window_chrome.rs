@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use gpui::WindowButton;
 #[cfg(target_os = "linux")]
 use gpui::WindowButtonLayout;
 #[cfg(target_os = "windows")]
@@ -6,13 +8,11 @@ use gpui::{
     AnyElement, Context, Decorations, Div, IntoElement, MouseButton, ResizeEdge, Tiling, Window,
     div, prelude::*, px, transparent_black,
 };
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-use gpui::{KeyDownEvent, WindowButton};
 
 use super::Launcher;
 use crate::theme::Theme;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-use crate::ui::{icon, tooltip::Tooltip};
+use crate::ui::icon;
 
 const CLIENT_FRAME_INSET: f32 = 10.0;
 const CLIENT_FRAME_ROUNDING: f32 = 10.0;
@@ -179,8 +179,12 @@ fn client_window_button(
     enabled: bool,
     is_maximized: bool,
     theme: Theme,
-    cx: &mut Context<Launcher>,
+    cx: &gpui::App,
 ) -> AnyElement {
+    use gpui_component::{
+        Disableable as _,
+        button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    };
     let (id, icon_path, label) = match button {
         WindowButton::Minimize => (
             "client-window-minimize",
@@ -203,14 +207,14 @@ fn client_window_button(
             tr!("menu.close_window"),
         ),
     };
-    let focus = cx.focus_handle();
+
     let icon_color = if enabled {
         theme.text_secondary
     } else {
         theme.text_ghost
     };
 
-    let control = div().id(id);
+    let control = Button::new(id).ghost().compact().disabled(!enabled);
     // Windows hit-tests the caption before it dispatches a mouse event.
     // Claiming the button's area here is also what lets the maximize control
     // show Windows 11's snap layouts on hover.
@@ -222,49 +226,23 @@ fn client_window_button(
     });
 
     control
-        .track_focus(&focus)
-        .tab_index(0)
-        .tab_stop(true)
         .size(px(26.0))
+        .p_0()
         .flex_none()
-        .rounded_full()
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(!enabled, |control| control.cursor_default())
-        .opacity(if enabled { 1.0 } else { 0.45 })
-        .focus_visible(|style| style.border_color(theme.accent))
-        .when(enabled, |control| {
-            control
-                .cursor_pointer()
-                .hover(move |style| {
-                    if button == WindowButton::Close {
-                        style.bg(theme.danger_soft)
-                    } else {
-                        style.bg(theme.overlay)
-                    }
-                })
-                .active(|style| style.bg(theme.overlay_strong))
+        .rounded(px(13.0))
+        .when(enabled && button == WindowButton::Close, |control| {
+            control.custom(
+                ButtonCustomVariant::new(cx)
+                    .hover(theme.danger_soft)
+                    .active(theme.overlay_strong),
+            )
         })
-        .tooltip(Tooltip::text(label))
+        .tooltip(label)
         .child(icon(icon_path, 14.0, icon_color))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
-            if enabled {
-                activate_window_button(button, window);
-            }
-        })
-        .on_key_down(move |event: &KeyDownEvent, window, cx| {
-            if enabled
-                && !event.keystroke.modifiers.modified()
-                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-            {
-                activate_window_button(button, window);
-                cx.stop_propagation();
-            }
+            activate_window_button(button, window);
         })
         .into_any_element()
 }

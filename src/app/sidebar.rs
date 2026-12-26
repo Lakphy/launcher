@@ -188,6 +188,31 @@ fn session_group_header(theme: &Theme) -> Div {
         .text_color(theme.text_tertiary)
 }
 
+fn sidebar_show_more_button(
+    group: SidebarGroup,
+    focus: &FocusHandle,
+    theme: &Theme,
+    cx: &App,
+) -> gpui_component::button::Button {
+    use gpui_component::button::{ButtonCustomVariant, ButtonVariants as _};
+    button(
+        SharedString::from(format!("sidebar-show-more-{}", group.element_key())),
+        ButtonVariant::Ghost,
+        ButtonSize::Sm,
+        false,
+        theme,
+    )
+    .custom(
+        ButtonCustomVariant::new(cx)
+            .foreground(theme.text_tertiary)
+            .hover_foreground(theme.text),
+    )
+    .track_focus(focus)
+    .px_0()
+    .flex_none()
+    .label(tr_cow!("sidebar.show_more"))
+}
+
 fn append_sidebar_group_rows(
     rows: &mut Vec<SidebarRow>,
     group: SidebarGroup,
@@ -276,6 +301,80 @@ pub(super) fn session_time_label(session: &AgentSession, now: u64) -> Option<Str
     session
         .last_reply_at
         .map(|last_reply_at| format_time_ago(now.saturating_sub(last_reply_at)))
+}
+
+/// Row builders run for every visible (and measured) row. Store only stable
+/// IDs and positions here. Titles, status and unread state stay live.
+#[derive(Default)]
+pub(super) struct SidebarSnapshot {
+    rows: Vec<SidebarRow>,
+    sessions: HashMap<Uuid, usize>,
+    projects: HashMap<Uuid, usize>,
+    collapsed_members: HashMap<SidebarGroup, Vec<Uuid>>,
+}
+
+impl SidebarSnapshot {
+    fn indexed(sessions: &[AgentSession], projects: &[Project]) -> Self {
+        Self {
+            sessions: sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, session)| session.has_started())
+                .map(|(index, session)| (session.id, index))
+                .collect(),
+            projects: projects
+                .iter()
+                .enumerate()
+                .map(|(index, project)| (project.id, index))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn session<'a>(&self, sessions: &'a [AgentSession], id: Uuid) -> Option<&'a AgentSession> {
+        sessions
+            .get(*self.sessions.get(&id)?)
+            .filter(|session| session.id == id)
+    }
+
+    fn project<'a>(&self, projects: &'a [Project], id: Uuid) -> Option<&'a Project> {
+        projects
+            .get(*self.projects.get(&id)?)
+            .filter(|project| project.id == id)
+    }
+}
+
+fn sidebar_index_fingerprint(
+    mut fingerprint: u64,
+    sessions: &[AgentSession],
+    projects: &[Project],
+    grouping: SidebarGrouping,
+    now: u64,
+) -> u64 {
+    for (index, session) in sessions.iter().enumerate() {
+        if !session.has_started() {
+            continue;
+        }
+        // Inserting a blank draft shifts later indexes even when the visible
+        // sessions and their order are unchanged.
+        fingerprint = mix(fingerprint, index as u64);
+        fingerprint = mix_uuid(fingerprint, session.id);
+        fingerprint = mix_uuid(fingerprint, session.project_id);
+        let timestamp = sidebar_session_timestamp(session);
+        fingerprint = mix(fingerprint, timestamp);
+        if grouping == SidebarGrouping::Project {
+            fingerprint = mix(
+                fingerprint,
+                u64::from(timestamp >= now.saturating_sub(SIDEBAR_PROJECT_RECENT_WINDOW_SECONDS)),
+            );
+        }
+    }
+    // The date view also uses this index for project labels.
+    for project in projects {
+        fingerprint = mix_uuid(fingerprint, project.id);
+        fingerprint = mix(fingerprint, u64::from(project.is_projectless()));
+    }
+    fingerprint
 }
 
 /// Recency for sidebar ordering and date groups. A submitted turn promotes the
@@ -476,26 +575,11 @@ impl Launcher {
         let grouping = self.state.sidebar_grouping;
         let ordering = self.state.sidebar_ordering;
         let options = dropdown_menu(
-            div()
-                .id("sidebar-options")
-                .size(tokens::size::control_sm())
-                .rounded(tokens::radius::sm())
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .focus_visible(|style| style.border_color(theme.accent))
+            icon_button("sidebar-options", "icons/list-filter.svg", theme)
+                .track_focus(menu.trigger_focus())
+                .aria_expanded(menu_open)
                 .when(menu_open, |element| element.bg(theme.overlay_strong))
-                .hover(|element| element.bg(theme.overlay))
-                .active(|element| element.bg(theme.overlay_strong))
-                .tooltip(Tooltip::text(tr!("sidebar.options")))
-                .child(icon(
-                    "icons/list-filter.svg",
-                    tokens::size::ICON_SM,
-                    theme.text_secondary,
-                )),
+                .tooltip(tr!("sidebar.options")),
             "sidebar-options-menu",
             &menu,
             MenuAlign::BelowLeft,
@@ -550,37 +634,10 @@ impl Launcher {
                 ]
             },
         );
-        let add_project = div()
-            .id("add-project")
-            .tab_index(0)
-            .size(tokens::size::control_sm())
-            .rounded(tokens::radius::sm())
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .focus_visible(|style| style.border_color(theme.accent))
-            .hover(|element| element.bg(theme.overlay))
-            .active(|element| element.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(tr!("project.new_project")))
-            .child(icon(
-                "icons/folder-new.svg",
-                tokens::size::ICON_SM,
-                theme.text_secondary,
-            ))
+        let add_project = icon_button("add-project", "icons/folder-new.svg", theme)
+            .tooltip(tr!("project.new_project"))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.add_project(cx);
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.add_project(cx);
-                    cx.stop_propagation();
-                }
-            }));
+            .on_activation(cx, |this, _, cx| this.add_project(cx));
 
         div()
             .flex()
@@ -743,8 +800,12 @@ impl Launcher {
         let available = status == crate::updater::UpdateStatus::Available;
         let button = div()
             .id("sidebar-update")
-            .track_focus(&self.updater_button_focus)
-            .when(available, |button| button.tab_index(0))
+            .when(available, |button| {
+                button
+                    .role(gpui::Role::Button)
+                    .aria_label(tr_cow!("updater.update"))
+                    .track_focus(&self.updater_button_focus.clone().tab_stop(true))
+            })
             .w(px(UPDATER_BUTTON_COLLAPSED_WIDTH))
             .h(px(20.0))
             .flex_none()
@@ -767,21 +828,15 @@ impl Launcher {
                     .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
                         this.set_updater_button_hovered(*hovering, cx);
                     }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.start_available_update(cx);
-                    }))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.start_available_update(cx);
-                            cx.stop_propagation();
-                        }
-                    }))
+                    .on_activation(cx, |this, _, cx| this.start_available_update(cx))
             });
 
         if !available {
             let indicator = spinner(14.0, foreground);
             return Some(
                 button
+                    .role(gpui::Role::Status)
+                    .aria_label(tr_cow!("updater.updating"))
                     .tooltip(Tooltip::text(tr!("updater.updating")))
                     .child(
                         div()
@@ -976,8 +1031,7 @@ impl Launcher {
         let theme = Theme::current(cx);
         self.ensure_sidebar_branch_labels(cx);
 
-        let rows = self.sidebar_rows_cached(Local::now().date_naive(), unix_time());
-        self.sync_sidebar_rows(&rows);
+        let snapshot = self.sidebar_rows_cached(Local::now().date_naive(), unix_time());
         // Restored selection exists before ListState knows the viewport size.
         // Retry after the first layout so nearest-edge alignment has a height.
         if self.sidebar_list_state.viewport_bounds().size.height <= Pixels::ZERO
@@ -1017,7 +1071,9 @@ impl Launcher {
                             entity
                                 .upgrade()
                                 .map(|entity| {
-                                    entity.update(cx, |this, cx| this.sidebar_row(index, &rows, cx))
+                                    entity.update(cx, |this, cx| {
+                                        this.sidebar_row(index, &snapshot, cx)
+                                    })
                                 })
                                 .unwrap_or_else(|| div().into_any_element())
                         },
@@ -1048,10 +1104,9 @@ impl Launcher {
     /// Keep a newly selected task visible without disturbing the sidebar when
     /// its row is already fully inside the viewport.
     pub(super) fn reveal_sidebar_session(&self, session_id: Uuid) {
-        let rows = self.sidebar_rows_cached(Local::now().date_naive(), unix_time());
-        self.sync_sidebar_rows(&rows);
-        if let Some(index) = sidebar_session_row_index(&rows, session_id) {
-            reveal_sidebar_list_row(&self.sidebar_list_state, &rows, index);
+        let snapshot = self.sidebar_rows_cached(Local::now().date_naive(), unix_time());
+        if let Some(index) = sidebar_session_row_index(&snapshot.rows, session_id) {
+            reveal_sidebar_list_row(&self.sidebar_list_state, &snapshot.rows, index);
         }
     }
 
@@ -1065,7 +1120,7 @@ impl Launcher {
     /// [`Self::sidebar_rows`] reads: started sessions with their project and
     /// recency, the presentation preferences, the collapsed-group set, and
     /// today's date and the moving project-recency boundary.
-    fn sidebar_rows_cached(&self, today: NaiveDate, now: u64) -> Rc<Vec<SidebarRow>> {
+    fn sidebar_rows_cached(&self, today: NaiveDate, now: u64) -> Rc<SidebarSnapshot> {
         let mut fingerprint = mix(0x51de_ba5e_5eed_c0de, today.num_days_from_ce() as u64);
         fingerprint = mix(
             fingerprint,
@@ -1081,27 +1136,14 @@ impl Launcher {
                 SidebarOrdering::Oldest => 2,
             },
         );
-        for session in &self.state.sessions {
-            if !session.has_started() {
-                continue;
-            }
-            fingerprint = mix_uuid(fingerprint, session.id);
-            fingerprint = mix_uuid(fingerprint, session.project_id);
-            fingerprint = mix(fingerprint, sidebar_session_timestamp(session));
-            if self.state.sidebar_grouping == SidebarGrouping::Project {
-                fingerprint = mix(
-                    fingerprint,
-                    u64::from(
-                        sidebar_session_timestamp(session)
-                            >= now.saturating_sub(SIDEBAR_PROJECT_RECENT_WINDOW_SECONDS),
-                    ),
-                );
-            }
-        }
+        fingerprint = sidebar_index_fingerprint(
+            fingerprint,
+            &self.state.sessions,
+            &self.state.projects,
+            self.state.sidebar_grouping,
+            now,
+        );
         if self.state.sidebar_grouping == SidebarGrouping::Project {
-            for project in &self.state.projects {
-                fingerprint = mix_uuid(fingerprint, project.id);
-            }
             // A map has no stable iteration order; combine order-independently.
             let revealed =
                 self.sidebar_project_reveal_counts
@@ -1126,7 +1168,9 @@ impl Launcher {
             collapsed,
         );
         if self.sidebar_rows_fingerprint.get() != Some(fingerprint) {
-            *self.sidebar_rows_snapshot.borrow_mut() = Rc::new(self.sidebar_rows(today, now));
+            let snapshot = self.sidebar_rows(today, now);
+            self.sync_sidebar_rows(&self.sidebar_rows_snapshot.borrow().rows, &snapshot.rows);
+            *self.sidebar_rows_snapshot.borrow_mut() = Rc::new(snapshot);
             self.sidebar_rows_fingerprint.set(Some(fingerprint));
         }
         self.sidebar_rows_snapshot.borrow().clone()
@@ -1134,7 +1178,8 @@ impl Launcher {
 
     /// Snapshot the session history as a flat list of lightweight rows under
     /// the current grouping and ordering preferences.
-    fn sidebar_rows(&self, today: NaiveDate, now: u64) -> Vec<SidebarRow> {
+    fn sidebar_rows(&self, today: NaiveDate, now: u64) -> SidebarSnapshot {
+        let mut snapshot = SidebarSnapshot::indexed(&self.state.sessions, &self.state.projects);
         let mut sorted_sessions = self
             .state
             .sessions
@@ -1158,13 +1203,14 @@ impl Launcher {
                 }
                 for date_group in groups {
                     let group = SidebarGroup::Updated(date_group);
-                    append_sidebar_group_rows(
-                        &mut rows,
-                        group,
-                        &grouped_sessions[date_group.index()],
-                        self.sidebar_collapsed_groups.contains(&group),
-                        false,
-                    );
+                    let sessions = &mut grouped_sessions[date_group.index()];
+                    let collapsed = self.sidebar_collapsed_groups.contains(&group);
+                    append_sidebar_group_rows(&mut rows, group, sessions, collapsed, false);
+                    if collapsed && !sessions.is_empty() {
+                        snapshot
+                            .collapsed_members
+                            .insert(group, std::mem::take(sessions));
+                    }
                 }
                 // Keep the actions available even without a first date group.
                 if rows.is_empty() {
@@ -1189,6 +1235,12 @@ impl Launcher {
                 for (group, sessions) in
                     project_sidebar_groups(&sorted_sessions, &projectless_project_ids)
                 {
+                    // Include history hidden behind Show More in the badge.
+                    if self.sidebar_collapsed_groups.contains(&group) {
+                        append_sidebar_group_rows(&mut rows, group, &sessions, true, false);
+                        snapshot.collapsed_members.insert(group, sessions);
+                        continue;
+                    }
                     let revealed_older_sessions = self
                         .sidebar_project_reveal_counts
                         .get(&group)
@@ -1204,31 +1256,30 @@ impl Launcher {
                         &mut rows,
                         group,
                         &visible_sessions,
-                        self.sidebar_collapsed_groups.contains(&group),
+                        false,
                         show_more,
                     );
                 }
             }
         }
-        rows
+        snapshot.rows = rows;
+        snapshot
     }
 
     /// Keep the virtualized list in sync with the current row snapshot.
     /// Rows are cheap values, so only the minimal changed suffix is spliced,
     /// preserving scroll position and measured heights across unrelated churn
     /// (e.g. the active session's `updated_at` bumping on every stream tick).
-    fn sync_sidebar_rows(&self, rows: &[SidebarRow]) {
-        let mut cached = self.sidebar_row_cache.borrow_mut();
-        if cached.as_slice() == rows {
-            return;
-        }
+    fn sync_sidebar_rows(&self, cached: &[SidebarRow], rows: &[SidebarRow]) {
         let prefix = cached
             .iter()
             .zip(rows.iter())
             .take_while(|(a, b)| a == b)
             .count();
         let old_count = cached.len();
-        *cached = rows.to_vec();
+        if prefix == old_count && prefix == rows.len() {
+            return;
+        }
         if old_count == 0 {
             self.sidebar_list_state
                 .reset_with_uniform_height(rows.len(), px(SIDEBAR_SESSION_ROW_HEIGHT));
@@ -1243,7 +1294,13 @@ impl Launcher {
         }
     }
 
-    fn sidebar_row(&self, index: usize, rows: &[SidebarRow], cx: &mut Context<Self>) -> AnyElement {
+    fn sidebar_row(
+        &self,
+        index: usize,
+        snapshot: &SidebarSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rows = &snapshot.rows;
         let Some(row) = rows.get(index) else {
             return div().into_any_element();
         };
@@ -1257,6 +1314,7 @@ impl Launcher {
                 let show_header_actions =
                     self.state.sidebar_grouping == SidebarGrouping::Updated && index == 0;
                 self.render_sidebar_group_header(
+                    snapshot,
                     group,
                     show_header_actions,
                     has_expanded_children,
@@ -1265,7 +1323,7 @@ impl Launcher {
                 .into_any_element()
             }
             SidebarRow::Session(session_id) => self
-                .render_sidebar_session_item(session_id, cx)
+                .render_sidebar_session_item(snapshot, session_id, cx)
                 .into_any_element(),
             SidebarRow::ShowMore(group) => {
                 self.render_sidebar_show_more(group, cx).into_any_element()
@@ -1277,34 +1335,16 @@ impl Launcher {
         }
     }
 
-    fn collapsed_group_attention(&self, group: SidebarGroup) -> Option<CollapsedGroupAttention> {
-        let today = matches!(group, SidebarGroup::Updated(_)).then(|| Local::now().date_naive());
-        let projectless_ids = matches!(group, SidebarGroup::Projectless).then(|| {
-            self.state
-                .projects
-                .iter()
-                .filter(|project| project.is_projectless())
-                .map(|project| project.id)
-                .collect::<HashSet<_>>()
-        });
+    fn collapsed_group_attention(
+        &self,
+        snapshot: &SidebarSnapshot,
+        group: SidebarGroup,
+    ) -> Option<CollapsedGroupAttention> {
         let mut attention = None;
-        for session in &self.state.sessions {
-            if !session.has_started() {
+        for &id in snapshot.collapsed_members.get(&group)? {
+            let Some(session) = snapshot.session(&self.state.sessions, id) else {
                 continue;
-            }
-            let in_group = match group {
-                SidebarGroup::Updated(date_group) => {
-                    session_date_group(sidebar_session_timestamp(session), today.unwrap())
-                        == date_group
-                }
-                SidebarGroup::Project(project_id) => session.project_id == project_id,
-                SidebarGroup::Projectless => projectless_ids
-                    .as_ref()
-                    .is_some_and(|ids| ids.contains(&session.project_id)),
             };
-            if !in_group {
-                continue;
-            }
             let selected = self.active_page.is_none()
                 && sidebar_session_selected(
                     self.state.selected_session,
@@ -1325,6 +1365,7 @@ impl Launcher {
 
     fn render_sidebar_group_header(
         &self,
+        snapshot: &SidebarSnapshot,
         group: SidebarGroup,
         show_header_actions: bool,
         has_expanded_children: bool,
@@ -1338,7 +1379,7 @@ impl Launcher {
             .sidebar_group_header_focuses
             .borrow_mut()
             .entry(group)
-            .or_insert_with(|| cx.focus_handle())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
             .clone();
         let show_folder_icon =
             matches!(group, SidebarGroup::Project(_) | SidebarGroup::Projectless);
@@ -1349,11 +1390,8 @@ impl Launcher {
         };
         let label = match group {
             SidebarGroup::Updated(group) => group.label(),
-            SidebarGroup::Project(project_id) => self
-                .state
-                .projects
-                .iter()
-                .find(|project| project.id == project_id)
+            SidebarGroup::Project(project_id) => snapshot
+                .project(&self.state.projects, project_id)
                 .map(Project::display_name)
                 .unwrap_or_else(|| tr!("project.no_project_name")),
             SidebarGroup::Projectless => tr!("project.no_project_name"),
@@ -1371,7 +1409,7 @@ impl Launcher {
                 .sidebar_group_compose_focuses
                 .borrow_mut()
                 .entry(group)
-                .or_insert_with(|| cx.focus_handle())
+                .or_insert_with(|| cx.focus_handle().tab_stop(true))
                 .clone();
             div()
                 .w(px(20.0))
@@ -1385,9 +1423,9 @@ impl Launcher {
                         .id(SharedString::from(format!(
                             "sidebar-group-compose-{group_key}"
                         )))
+                        .role(gpui::Role::Button)
+                        .aria_label(tr_cow!("menu.new_task"))
                         .track_focus(&compose_focus)
-                        .tab_index(0)
-                        .tab_stop(true)
                         .w_0()
                         .h(px(22.0))
                         .overflow_hidden()
@@ -1410,21 +1448,14 @@ impl Launcher {
                         .tooltip(Tooltip::text(tr!("menu.new_task")))
                         .child(icon("icons/compose.svg", 14.0, theme.text_secondary))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
+                        .on_activation(cx, move |this, window, cx| {
                             this.open_new_task_for_sidebar_group(group, window, cx);
-                        }))
-                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                this.open_new_task_for_sidebar_group(group, window, cx);
-                                cx.stop_propagation();
-                            }
-                        })),
+                        }),
                 )
         });
 
         let collapsed_indicator = collapsed
-            .then(|| self.collapsed_group_attention(group))
+            .then(|| self.collapsed_group_attention(snapshot, group))
             .flatten()
             .map(|attention| match attention {
                 CollapsedGroupAttention::Failed => div()
@@ -1450,10 +1481,11 @@ impl Launcher {
             .id(SharedString::from(format!(
                 "sidebar-group-toggle-{group_key}"
             )))
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .aria_expanded(!collapsed)
             .track_focus(&header_focus)
-            .tab_index(0)
             .tab_group()
-            .tab_stop(true)
             .group(group_name)
             .relative()
             .w_full()
@@ -1498,15 +1530,12 @@ impl Launcher {
             .when(show_header_actions, |element| {
                 element.child(self.render_sidebar_header_actions(cx))
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_sidebar_group(group, cx);
-            }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            .on_activation(cx, move |this, _, cx| this.toggle_sidebar_group(group, cx))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if !header_focus.is_focused(window) || event.keystroke.modifiers.modified() {
+                    return;
+                }
                 match event.keystroke.key.as_str() {
-                    "enter" | "space" => {
-                        this.toggle_sidebar_group(group, cx);
-                        cx.stop_propagation();
-                    }
                     "left" if !collapsed => {
                         this.set_sidebar_group_collapsed(group, true, cx);
                         cx.stop_propagation();
@@ -1558,34 +1587,16 @@ impl Launcher {
 
     fn render_sidebar_show_more(&self, group: SidebarGroup, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
-        let group_key = group.element_key();
         let focus = self
             .sidebar_show_more_focuses
             .borrow_mut()
             .entry(group)
             .or_insert_with(|| cx.focus_handle())
             .clone();
-        let button = div()
-            .id(SharedString::from(format!("sidebar-show-more-{group_key}")))
-            .track_focus(&focus)
-            .tab_index(0)
-            .tab_stop(true)
-            .flex_none()
-            .cursor_pointer()
-            .text_size(tokens::font::subhead())
-            .text_color(theme.text_tertiary)
-            .focus_visible(|style| style.text_color(theme.text))
-            .hover(|style| style.text_color(theme.text))
-            .child(tr!("sidebar.show_more"))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.show_more_project_sessions(group, cx);
-            }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.show_more_project_sessions(group, cx);
-                    cx.stop_propagation();
-                }
-            }));
+        let button = sidebar_show_more_button(group, &focus, &theme, cx)
+            .on_activation(cx, move |this, _, cx| {
+                this.show_more_project_sessions(group, cx)
+            });
 
         div()
             .relative()
@@ -1626,6 +1637,7 @@ impl Launcher {
     pub(super) fn collapse_all_sidebar_groups(&mut self, cx: &mut Context<Self>) {
         let groups = self
             .sidebar_rows_cached(Local::now().date_naive(), unix_time())
+            .rows
             .iter()
             .filter_map(|row| match row {
                 SidebarRow::Header(group) => Some(*group),
@@ -1741,14 +1753,14 @@ impl Launcher {
         cx.notify();
     }
 
-    fn render_sidebar_session_item(&self, session_id: Uuid, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar_session_item(
+        &self,
+        snapshot: &SidebarSnapshot,
+        session_id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::current(cx);
-        let Some(session) = self
-            .state
-            .sessions
-            .iter()
-            .find(|session| session.id == session_id)
-        else {
+        let Some(session) = snapshot.session(&self.state.sessions, session_id) else {
             return div().into_any_element();
         };
         let selected = self.active_page.is_none()
@@ -1765,11 +1777,7 @@ impl Launcher {
         let unread = session.status == SessionStatus::Idle
             && !selected
             && self.is_session_unread(session_id);
-        let project = self
-            .state
-            .projects
-            .iter()
-            .find(|project| project.id == session.project_id);
+        let project = snapshot.project(&self.state.projects, session.project_id);
         let grouped_by_project = self.state.sidebar_grouping == SidebarGrouping::Project;
         let left_padding = if grouped_by_project {
             SIDEBAR_GROUP_CHILD_PADDING
@@ -1806,6 +1814,7 @@ impl Launcher {
         let rename_input =
             (self.session_rename == Some(session_id)).then(|| self.session_rename_input.clone());
         let renaming = rename_input.is_some();
+        let session_label = SharedString::from(localized_session_title(session));
         let title = if let Some(rename_input) = rename_input {
             div()
                 .id(SharedString::from(format!(
@@ -1839,12 +1848,12 @@ impl Launcher {
                 .text_size(tokens::font::body())
                 .when(selected || unread, |el| el.font_weight(FontWeight::MEDIUM))
                 .text_color(theme.text)
-                .child(SharedString::from(localized_session_title(session)))
+                .child(session_label.clone())
                 .into_any_element()
         };
         let launcher = cx.entity().downgrade();
         let menu = self.menu_handle(format!("session-{session_id}"), cx);
-        let row_focus = menu.trigger_focus_handle().clone();
+        let row_focus = menu.trigger_focus().clone();
         let keyboard_menu = menu.clone();
         let row = div()
             .id(SharedString::from(format!("session-{}", session.id)))
@@ -1950,22 +1959,18 @@ impl Launcher {
             )
             .when(!renaming, |element| {
                 element
+                    .role(gpui::Role::Button)
+                    .aria_label(session_label)
+                    .aria_selected(selected)
                     .track_focus(&row_focus)
-                    .tab_index(0)
                     .focus_visible(|style| style.border_color(theme.accent))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                        let key = event.keystroke.key.as_str();
-                        if matches!(key, "enter" | "space") {
-                            this.select_session(session_id, cx);
-                            cx.stop_propagation();
-                        } else if key == "f10" && event.keystroke.modifiers.shift {
+                    .on_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "f10" && event.keystroke.modifiers.shift {
                             keyboard_menu.open_context_menu(window, cx);
                             cx.stop_propagation();
                         }
                     }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_session(session_id, cx);
-                    }))
+                    .on_activation(cx, move |this, _, cx| this.select_session(session_id, cx))
             });
         let row = if renaming {
             div()
@@ -2070,68 +2075,41 @@ impl Launcher {
                         .tab_group()
                         .tab_stop(false)
                         .child(
-                            div()
-                                .id("onboarding-add-project")
-                                .track_focus(&self.onboarding_add_project_focus)
-                                .tab_index(0)
-                                .border_1()
-                                .border_color(gpui::transparent_black())
-                                .focus_visible(|style| style.border_color(theme.accent))
-                                .h(tokens::size::control_lg())
-                                .px(tokens::space::lg())
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .bg(theme.inverse)
-                                .text_color(theme.on_inverse)
-                                .text_size(tokens::font::body())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .hover(|element| element.opacity(0.9))
-                                .active(|element| element.bg(theme.sidebar_item_active))
-                                .child(tr_cow!("onboarding.open_project_folder"))
-                                .on_click(cx.listener(|this, _, _, cx| this.add_project(cx)))
-                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                        this.add_project(cx);
-                                        cx.stop_propagation();
-                                    }
-                                })),
+                            button(
+                                "onboarding-add-project",
+                                ButtonVariant::Primary,
+                                ButtonSize::Md,
+                                false,
+                                &theme,
+                            )
+                            .track_focus(&self.onboarding_add_project_focus)
+                            .h(tokens::size::control_lg())
+                            .px(tokens::space::lg())
+                            .rounded(px(9999.0))
+                            .label(tr_cow!("onboarding.open_project_folder"))
+                            .on_activation(cx, |this, _, cx| this.add_project(cx)),
                         )
                         .child(
-                            div()
-                                .id("onboarding-projectless")
-                                .track_focus(&self.onboarding_projectless_focus)
-                                .tab_index(1)
-                                .border_1()
-                                .border_color(gpui::transparent_black())
-                                .focus_visible(|style| style.border_color(theme.accent))
-                                .h(tokens::size::control_md())
-                                .px(tokens::space::md())
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .cursor_pointer()
-                                .text_color(theme.text_secondary)
-                                .text_size(tokens::font::body())
-                                .hover(|element| element.bg(theme.overlay))
-                                .active(|element| element.bg(theme.overlay_strong))
-                                .child(icon(
-                                    "icons/x.svg",
-                                    tokens::size::ICON_XS,
-                                    theme.text_tertiary,
-                                ))
-                                .child(tr_cow!("project.no_project"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.create_projectless_session(cx);
-                                }))
-                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                        this.create_projectless_session(cx);
-                                        cx.stop_propagation();
-                                    }
-                                })),
+                            button(
+                                "onboarding-projectless",
+                                ButtonVariant::Ghost,
+                                ButtonSize::Md,
+                                false,
+                                &theme,
+                            )
+                            .track_focus(&self.onboarding_projectless_focus)
+                            .tab_index(1)
+                            .px(tokens::space::md())
+                            .rounded(px(9999.0))
+                            .text_color(theme.text_secondary)
+                            .child(icon(
+                                "icons/x.svg",
+                                tokens::size::ICON_XS,
+                                theme.text_tertiary,
+                            ))
+                            .accessibility_label(tr_cow!("project.no_project"))
+                            .child(tr_cow!("project.no_project"))
+                            .on_activation(cx, |this, _, cx| this.create_projectless_session(cx)),
                         ),
                 );
         };
@@ -2242,6 +2220,44 @@ fn sidebar_session_selected(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn sidebar_show_more_renders_and_activates_once(cx: &mut gpui::TestAppContext) {
+        struct History {
+            focus: FocusHandle,
+            clicks: usize,
+        }
+        impl Render for History {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                sidebar_show_more_button(
+                    SidebarGroup::Projectless,
+                    &self.focus,
+                    &Theme::current(cx),
+                    cx,
+                )
+                .debug_selector(|| "show-more".into())
+                .on_activation(cx, |this, _, _| this.clicks += 1)
+            }
+        }
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|_, cx| History {
+            focus: cx.focus_handle(),
+            clicks: 0,
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.focus(&view.read(cx).focus.clone(), cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("space");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("space").unwrap(),
+        });
+        view.read_with(cx, |view, _| assert_eq!(view.clicks, 1));
+        let bounds = cx.debug_bounds("show-more").unwrap();
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        view.read_with(cx, |view, _| assert_eq!(view.clicks, 2));
+    }
 
     #[test]
     fn sidebar_branch_scans_wait_for_one_obsolete_pass_before_restarting() {
@@ -2375,6 +2391,52 @@ mod tests {
         );
         assert_eq!(all_sessions, sessions);
         assert!(!show_more);
+    }
+
+    #[test]
+    fn sidebar_snapshot_tracks_draft_positions_project_order_and_projectless_changes() {
+        let mut projects = vec![
+            Project::from_path("one".into()),
+            Project::from_path("two".into()),
+        ];
+        let project_id = projects[0].id;
+        let mut sessions = vec![AgentSession::new(project_id, ProviderKind::Codex)];
+        sessions[0].detail_loaded = false;
+        let id = sessions[0].id;
+        let fingerprint = |sessions: &[AgentSession], projects: &[Project]| {
+            sidebar_index_fingerprint(0, sessions, projects, SidebarGrouping::Updated, 0)
+        };
+        let original = fingerprint(&sessions, &projects);
+        let snapshot = SidebarSnapshot::indexed(&sessions, &projects);
+        assert_eq!(snapshot.session(&sessions, id).unwrap().id, id);
+        sessions[0].status = SessionStatus::Working;
+        assert_eq!(fingerprint(&sessions, &projects), original);
+        assert_eq!(
+            snapshot.session(&sessions, id).unwrap().status,
+            SessionStatus::Working
+        );
+
+        sessions.insert(0, AgentSession::new(project_id, ProviderKind::Codex));
+        let shifted = fingerprint(&sessions, &projects);
+        assert_ne!(original, shifted);
+        assert!(snapshot.session(&sessions, id).is_none());
+        projects.swap(0, 1);
+        let reordered = fingerprint(&sessions, &projects);
+        assert_ne!(shifted, reordered);
+        assert!(snapshot.project(&projects, project_id).is_none());
+        projects[1].projectless = Some(true);
+        assert_ne!(reordered, fingerprint(&sessions, &projects));
+        let rebuilt = SidebarSnapshot::indexed(&sessions, &projects);
+        assert_eq!(rebuilt.sessions.len(), 1);
+        assert_eq!(rebuilt.session(&sessions, id).unwrap().id, id);
+        assert!(
+            rebuilt
+                .project(&projects, project_id)
+                .unwrap()
+                .is_projectless()
+        );
+        assert!(rebuilt.session(&[], id).is_none());
+        assert!(rebuilt.project(&[], project_id).is_none());
     }
 
     #[test]

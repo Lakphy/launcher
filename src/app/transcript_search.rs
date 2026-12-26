@@ -5,6 +5,7 @@
 //! navigation can mount an off-screen message, highlight the exact glyphs,
 //! and then reveal the wrapped line without doing search work in a frame.
 
+use gpui_component::Disableable as _;
 use regex::{Regex, RegexBuilder};
 
 use super::*;
@@ -79,7 +80,11 @@ impl Launcher {
         if self.transcript_search.is_some() {
             return;
         }
-        let query = cx.new(|cx| TextInput::new(window, cx).placeholder(tr!("input.find")));
+        let query = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .tab_stop()
+                .placeholder(tr!("input.find"))
+        });
         cx.subscribe(
             &query,
             |this: &mut Self, _, event: &InputEvent, cx| match event {
@@ -451,7 +456,7 @@ impl Launcher {
         let previous = icon_button("transcript-find-previous", "icons/arrow-up.svg", theme)
             .track_focus(&previous_focus)
             .tab_index(0)
-            .opacity(if has_matches { 1.0 } else { 0.45 })
+            .disabled(!has_matches)
             .tooltip(tr!("find.previous_match"))
             .when(has_matches, |button| {
                 button.on_activation(cx, |this, _, cx| this.navigate_transcript_search(true, cx))
@@ -459,7 +464,7 @@ impl Launcher {
         let next = icon_button("transcript-find-next", "icons/arrow-down.svg", theme)
             .track_focus(&next_focus)
             .tab_index(0)
-            .opacity(if has_matches { 1.0 } else { 0.45 })
+            .disabled(!has_matches)
             .tooltip(tr!("find.next_match"))
             .when(has_matches, |button| {
                 button.on_activation(cx, |this, _, cx| this.navigate_transcript_search(false, cx))

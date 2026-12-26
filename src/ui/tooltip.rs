@@ -30,11 +30,7 @@ impl Tooltip {
 
     /// Attach an action so the tooltip displays its resolved keyboard shortcut.
     #[allow(dead_code)]
-    pub fn with_action(
-        mut self,
-        action: &dyn Action,
-        context: Option<&str>,
-    ) -> Self {
+    pub fn with_action(mut self, action: &dyn Action, context: Option<&str>) -> Self {
         self.action = Some((action.boxed_clone(), context.map(SharedString::new)));
         self
     }

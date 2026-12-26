@@ -240,7 +240,7 @@ impl Launcher {
             )
             .track_focus(&focus)
             .tab_stop(!disabled)
-            .child(label)
+            .label(label)
         };
         let Some(pages) = entry.pages.as_ref() else {
             let retry = control("retry", tr!("common.retry"), false, cx).on_activation(

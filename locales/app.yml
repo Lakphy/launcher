@@ -1130,6 +1130,8 @@ permission.agent_asks_for_permission:
   en: The agent is asking for permission
 permission.agent_wants_to:
   en: The agent wants to %{action}
+common.clear_search:
+  en: Clear search
 common.close:
   en: Close
 common.default:
@@ -1929,6 +1931,78 @@ files.preparing_editor:
 files.preparing_syntax:
   en: Preparing syntax highlighting.
 
+file_picker.on_disk:
+  en: On disk
+file_picker.last_opened:
+  en: Last opened
+file_picker.tags:
+  en: Tags
+file_picker.modified:
+  en: "Date Modified"
+file_picker.created:
+  en: "Date Created"
+file_picker.size:
+  en: "Size"
+file_picker.descending:
+  en: "%{field}, descending"
+file_picker.ascending:
+  en: "%{field}, ascending"
+file_picker.no_selection:
+  en: "No item selected"
+file_picker.next:
+  en: "Next item"
+file_picker.previous:
+  en: "Previous item"
+file_picker.desktop:
+  en: "Desktop"
+file_picker.documents:
+  en: "Documents"
+file_picker.downloads:
+  en: "Downloads"
+file_picker.applications:
+  en: "Applications"
+file_picker.pictures:
+  en: "Pictures"
+file_picker.movies:
+  en: "Movies"
+file_picker.music:
+  en: "Music"
+file_picker.save_as:
+  en: "Save As"
+file_picker.sidebar:
+  en: "Show or hide sidebar"
+file_picker.icons:
+  en: "As icons"
+file_picker.list:
+  en: "As list"
+file_picker.columns:
+  en: "As columns"
+file_picker.gallery:
+  en: "As gallery"
+file_picker.go_to_folder:
+  en: "Go to Folder"
+file_picker.favorites:
+  en: "Favorites"
+file_picker.workspace:
+  en: "Workspace"
+file_picker.recent_folders:
+  en: "Recent Folders"
+file_picker.new_folder:
+  en: "New Folder"
+file_picker.untitled_folder:
+  en: "untitled folder"
+file_picker.preview:
+  en: "Show or hide preview"
+file_picker.selected_count:
+  en: "%{count} items selected"
+file_picker.item_count:
+  en: "%{count} items"
+file_picker.one_item:
+  en: "1 item"
+file_picker.choose:
+  en: "Choose"
+file_picker.create:
+  en: "Create"
 file_picker.hidden:
   en: "Show hidden"
 file_picker.path:
@@ -2262,6 +2336,10 @@ common.dismiss_notification:
 common.reveal_in_finder:
   en: Show in File Manager
 
+mermaid.diagram:
+  en: Diagram
+mermaid.source:
+  en: Source
 mermaid.open_fullscreen:
   en: View diagram in full screen
 mermaid.zoom_in:
@@ -3011,3 +3089,40 @@ composer.cancel_upload:
   en: Cancel upload
 composer.path_pending:
   en: Wait for the upload or remove the unfinished tag and choose the file again.
+
+picker_info.host_kind:
+  en: "Kind on host"
+picker_info.plain_text:
+  en: "Plain Text Document"
+picker_info.rich_text:
+  en: "Rich Text Document"
+picker_info.document:
+  en: "%{format} Document"
+picker_info.spreadsheet:
+  en: "%{format} Spreadsheet"
+picker_info.presentation:
+  en: "%{format} Presentation"
+picker_info.image:
+  en: "%{format} Image"
+picker_info.audio:
+  en: "%{format} Audio"
+picker_info.movie:
+  en: "%{format} Movie"
+picker_info.archive:
+  en: "%{format} Archive"
+picker_info.disk_image:
+  en: "Disk Image"
+picker_info.source:
+  en: "%{language} Source"
+picker_info.shell:
+  en: "Shell Script"
+picker_info.link:
+  en: "%{kind} (symbolic link)"
+picker_info.one_byte:
+  en: "1 byte"
+picker_info.bytes:
+  en: "%{count} bytes"
+picker_info.size_detail:
+  en: "%{label} (%{exact})"
+picker_info.today_at:
+  en: "Today %{time}"

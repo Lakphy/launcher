@@ -1,7 +1,7 @@
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Hsla, Img, InteractiveElement, Interactivity,
-    KeyDownEvent, ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString, Stateful,
-    StyleRefinement, Styled, Svg, Window, div, img, prelude::*, px, svg,
+    ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString, Stateful, StyleRefinement,
+    Styled, Svg, Window, div, img, prelude::*, px, svg,
 };
 
 pub mod button;
@@ -31,13 +31,16 @@ pub fn icon(path: &'static str, size: f32, color: Hsla) -> Svg {
         .text_color(color)
 }
 
-/// A loading spinner backed by `gpui_component::spinner::Spinner`, honoring
-/// `reduce_motion` automatically.
-pub fn spinner(size: f32, color: Hsla) -> gpui_component::spinner::Spinner {
-    use gpui_component::Sizable as _;
-    gpui_component::spinner::Spinner::new()
-        .with_size(gpui_component::Size::Size(px(size)))
-        .color(color)
+/// Kit's loader glyph driven by the per-view pulse clock. Kit's standalone
+/// Spinner loops at display rate, which is too costly in a streaming pane.
+pub fn spinner(size: f32, color: Hsla) -> AnyElement {
+    use gpui_component::{IconName, IconNamed as _};
+    motion::spin(
+        svg()
+            .path(IconName::Loader.path())
+            .size(px(size))
+            .text_color(color),
+    )
 }
 
 /// A 1 px horizontal divider backed by `gpui_component::separator::Separator`.
@@ -163,24 +166,11 @@ impl ActivationExt for Stateful<Div> {
     where
         E: 'static,
     {
-        let activate = std::rc::Rc::new(activate);
-        let click_activate = activate.clone();
-        let key_activate = activate;
+        // GPUI delivers a keyboard ClickEvent on key-up. Calling the action
+        // on key-down as well toggles twice and steals nested button presses.
         self.on_click(cx.listener(move |this, _, window, cx| {
-            click_activate(this, window, cx);
+            activate(this, window, cx);
             cx.stop_propagation();
-        }))
-        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-            // Bare Enter/Space only. A modified chord belongs to whatever
-            // command owns it, so a focused control must not swallow it —
-            // this is the guard the hand-rolled settings toggles carried
-            // before they moved onto this helper.
-            if !event.keystroke.modifiers.modified()
-                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-            {
-                key_activate(this, window, cx);
-                cx.stop_propagation();
-            }
         }))
     }
 }
@@ -206,6 +196,7 @@ impl ActivationExt for gpui_component::button::Button {
 /// Enter/Space activation, focus ring, and AccessKit `Role::Switch`.
 pub fn toggle_switch<E>(
     id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
     on: bool,
     disabled: bool,
     _theme: Theme,
@@ -217,6 +208,7 @@ where
 {
     use gpui_component::Disableable as _;
     let switch = gpui_component::switch::Switch::new(id)
+        .accessibility_label(label)
         .checked(on)
         .disabled(disabled);
     if disabled {
@@ -593,7 +585,6 @@ pub struct MenuChip {
     leading: Option<AnyElement>,
     label: SharedString,
     caret: bool,
-    outlined: bool,
     selected: bool,
     disabled: bool,
     height: Option<Pixels>,
@@ -608,7 +599,6 @@ impl MenuChip {
             leading: None,
             label: SharedString::default(),
             caret: true,
-            outlined: false,
             selected: false,
             disabled: false,
             height: None,
@@ -623,9 +613,6 @@ impl MenuChip {
         self
     }
 
-    /// Fill behind an outlined chip. The default matches raised cards; a
-    /// chip sitting directly on another surface passes that surface here so
-    /// it doesn't read as a filled pill.
     pub fn background(mut self, background: Hsla) -> Self {
         self.background = Some(background);
         self
@@ -645,11 +632,6 @@ impl MenuChip {
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = label.into();
-        self
-    }
-
-    pub fn outlined(mut self) -> Self {
-        self.outlined = true;
         self
     }
 
@@ -692,28 +674,21 @@ impl RenderOnce for MenuChip {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = Theme::current(cx);
         self.base
+            .role(gpui::Role::Button)
+            .aria_label(self.label.clone())
+            .aria_expanded(self.selected)
             .h(self.height.unwrap_or(tokens::size::control_md()))
-            .px(if self.outlined { px(10.0) } else { px(6.0) })
+            .px(px(6.0))
             .rounded(tokens::radius::sm())
             .border_1()
-            .border_color(if self.outlined {
-                theme.border_strong
-            } else {
-                gpui::transparent_black()
-            })
+            .border_color(gpui::transparent_black())
             .flex()
             .items_center()
             .gap(px(6.0))
-            .text_size(if self.outlined {
-                tokens::font::body()
-            } else {
-                tokens::font::subhead()
-            })
+            .text_size(tokens::font::subhead())
             .line_height(tokens::font::subhead_line())
             .focus_visible(|style| style.border_color(theme.accent))
-            .when(self.outlined, |element| {
-                element.bg(self.background.unwrap_or(theme.raised))
-            })
+            .when_some(self.background, |element, bg| element.bg(bg))
             .when(self.selected, |element| element.bg(theme.overlay_strong))
             .when(!self.disabled, |element| {
                 element
@@ -761,6 +736,9 @@ pub fn project_pill(
     let open = handle.is_open();
     let trigger = div()
         .id("empty-state-project")
+        .role(gpui::Role::Button)
+        .aria_label(name.clone())
+        .aria_expanded(open)
         .min_w_0()
         .h_full()
         .pl(px(10.0))
@@ -823,6 +801,114 @@ pub fn project_pill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn keyboard_clicks_belong_to_the_control_that_was_pressed(cx: &mut gpui::TestAppContext) {
+        struct Controls {
+            parent: gpui::FocusHandle,
+            child: gpui::FocusHandle,
+            counts: [usize; 2],
+        }
+        impl gpui::Render for Controls {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = Theme::current(cx);
+                div()
+                    .id("parent")
+                    .track_focus(&self.parent)
+                    .on_activation(cx, |this, _, _| this.counts[0] += 1)
+                    .child(
+                        icon_button("child", "icons/x.svg", theme)
+                            .track_focus(&self.child)
+                            .tooltip("Remove")
+                            .on_activation(cx, |this, _, _| this.counts[1] += 1),
+                    )
+                    .child(
+                        button::button(
+                            "disabled",
+                            button::ButtonVariant::Ghost,
+                            button::ButtonSize::Sm,
+                            true,
+                            &theme,
+                        )
+                        .label("Disabled")
+                        .on_activation(cx, |_, _, _| panic!("disabled action")),
+                    )
+            }
+        }
+        cx.update(gpui_component::init);
+        let (controls, cx) = cx.add_window_view(|_, cx| Controls {
+            parent: cx.focus_handle().tab_stop(true),
+            child: cx.focus_handle().tab_stop(true),
+            counts: [0; 2],
+        });
+        cx.run_until_parked();
+        let (parent, child) = cx.read_entity(&controls, |this, _| {
+            (this.parent.clone(), this.child.clone())
+        });
+        cx.update(|window, cx| window.focus(&parent, cx));
+        for (focus, expected) in [(&parent, [2, 0]), (&child, [2, 2])] {
+            cx.update(|window, cx| window.focus(focus, cx));
+            for key in ["enter", "space", "shift-enter", "shift-space"] {
+                cx.simulate_keystrokes(key);
+                cx.simulate_event(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap(),
+                });
+            }
+            cx.read_entity(&controls, |this, _| assert_eq!(this.counts, expected));
+        }
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.focus(&parent, cx));
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        cx.read_entity(&controls, |this, _| assert_eq!(this.counts, [2, 2]));
+    }
+
+    #[gpui::test]
+    fn named_controls_expose_their_current_labels_to_accesskit(cx: &mut gpui::TestAppContext) {
+        struct Controls(&'static str);
+        impl gpui::Render for Controls {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = Theme::current(cx);
+                div()
+                    .child(toggle_switch(
+                        "toggle",
+                        self.0,
+                        true,
+                        false,
+                        theme,
+                        cx,
+                        |_, _, _| {},
+                    ))
+                    .child(icon_button("clear", "icons/x.svg", theme).tooltip("Clear search"))
+            }
+        }
+        cx.update(gpui_component::init);
+        let (controls, cx) = cx.add_window_view(|_, _| Controls("Sound"));
+        cx.simulate_accessibility_activation();
+        for label in ["Sound", "声音"] {
+            cx.update(|_, cx| {
+                controls.update(cx, |this, cx| {
+                    this.0 = label;
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            let tree = cx
+                .update(|window, _| window.debug_a11y_tree_json())
+                .unwrap();
+            let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+            let nodes = tree["nodes"].as_object().unwrap();
+            for (id, name) in [("toggle", label), ("clear", "Clear search")] {
+                let id = format!("Name({id:?})");
+                let node = nodes
+                    .values()
+                    .find(|node| node["element_id"] == id)
+                    .unwrap();
+                assert_eq!(node["aria"]["label"], name);
+            }
+        }
+    }
 
     #[gpui::test]
     fn project_pill_keeps_clear_outside_the_picker_trigger(cx: &mut gpui::TestAppContext) {

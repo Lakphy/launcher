@@ -90,7 +90,7 @@ pub(super) fn transcript_row(
                 this.hovered_response_row = None;
             }
             if this.hovered_response_row != previous {
-                cx.notify();
+                gpui::App::notify(cx, this.transcript_pane.entity_id());
             }
         }));
     }
@@ -192,6 +192,7 @@ fn message_row(
     let rendered = render_message(MessageRender {
         theme,
         message,
+        message_index,
         assistant_footer_copy_content,
         assistant_footer_time,
         copied,

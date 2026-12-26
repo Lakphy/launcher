@@ -1,4 +1,5 @@
 use super::*;
+use gpui_component::Disableable as _;
 
 impl Launcher {
     /// Workspace daemon terminals rendered in the right panel overview, using
@@ -28,7 +29,7 @@ impl Launcher {
             .tab_stop(true)
             .flex_none()
             .tooltip(tr!("right_panel.terminal_refresh"))
-            .when(loading, |el| el.opacity(0.45))
+            .disabled(loading)
             .on_activation(cx, move |this, _, cx| {
                 if !loading {
                     this.refresh_terminal_page_directory(refresh_cwd.clone(), cx);
@@ -121,9 +122,15 @@ impl Launcher {
             section = section.child(
                 div()
                     .id(SharedString::from(id))
-                    .track_focus(&focus)
-                    .tab_index(0)
-                    .tab_stop(true)
+                    .role(gpui::Role::Button)
+                    .aria_label(format!(
+                        "{} · {} × {} · {}",
+                        &short[..8],
+                        item.cols,
+                        item.rows,
+                        status
+                    ))
+                    .track_focus(&focus.tab_stop(true))
                     .w_full()
                     .h(sp(32.0))
                     .flex_none()

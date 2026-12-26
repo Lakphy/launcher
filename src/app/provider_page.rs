@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use gpui_component::input::{Input, InputState};
 use launcher_client::composer::CommandScope;
 use launcher_client::provider_inspect::{
     McpTransportKind, ProviderDirectoryInfo, ProviderInspectSnapshot, ProviderMcpServer,
@@ -29,6 +30,9 @@ use crate::usage_history::{UsageHistory, UsageProvider, UsageWindow, WINDOW_CHOI
 
 const PROVIDER_SUBNAV_WIDTH: f32 = 238.0;
 const PROVIDER_DETAIL_MAX_WIDTH: f32 = 820.0;
+// Name, one line of metadata and padding. Visible rows measure their actual
+// heights, including wrapped labels and sub-provider headings.
+const MODEL_ROW_HEIGHT_HINT: f32 = 60.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ProviderSection {
@@ -126,20 +130,28 @@ struct MergedCommandsCache {
 }
 
 #[derive(Clone, Eq, PartialEq)]
-struct DetailListKey {
-    provider: ProviderKind,
-    section: ProviderSection,
-    inspection_generation: u64,
-    reported_generation: u64,
-    selected_session: Option<Uuid>,
-    selected_project: Option<Uuid>,
-    context: ProviderInspectionContext,
-    query: String,
+enum DetailListKey {
+    Models {
+        provider: ProviderKind,
+        query: SharedString,
+    },
+    Inspection {
+        source: MergedCommandsKey,
+        section: ProviderSection,
+        query: SharedString,
+    },
 }
 
 #[derive(Clone)]
 enum DetailListItem {
     Banner(String),
+    Presets,
+    Model {
+        model_index: usize,
+        group_index: usize,
+        group_size: usize,
+        group_title: Option<SharedString>,
+    },
     Command {
         filtered_index: usize,
         total: usize,
@@ -165,13 +177,15 @@ enum DetailListItem {
 
 struct DetailListCache {
     key: DetailListKey,
-    items: Rc<Vec<DetailListItem>>,
+    items: Option<Rc<Vec<DetailListItem>>>,
 }
 
 pub(super) struct ProviderPageState {
     pub(super) section: ProviderSection,
     section_by_provider: HashMap<ProviderKind, ProviderSection>,
-    pub(super) filter_input: Entity<TextInput>,
+    pub(super) filter_input: Entity<InputState>,
+    filter_window: gpui::AnyWindowHandle,
+    filter_query: SharedString,
     subnav_scroll: ScrollHandle,
     subnav_scrollbar: Rc<ScrollbarState>,
     detail_scroll: ScrollHandle,
@@ -190,17 +204,20 @@ pub(super) struct ProviderPageState {
     inspection_errors: HashMap<ProviderKind, (ProviderInspectionContext, String)>,
     inspection_generation: HashMap<ProviderKind, u64>,
     pub(super) editor_modal: Option<provider_editors::ProviderEditorModal>,
+    pub(super) editor_dialog: Option<gpui_component::dialog::DialogId>,
     pub(super) pending_delete: Option<provider_editors::PendingDeleteTarget>,
     pub(super) pending_deletes: HashSet<provider_editors::PendingDeleteTarget>,
     pub(super) mcp_toggle_pending: HashSet<String>,
 }
 
 impl ProviderPageState {
-    pub(super) fn new(filter_input: Entity<TextInput>, cx: &mut Context<Launcher>) -> Self {
+    pub(super) fn new(filter_input: Entity<InputState>, window: &Window, cx: &mut App) -> Self {
         Self {
             section: ProviderSection::General,
             section_by_provider: HashMap::new(),
             filter_input,
+            filter_window: window.window_handle(),
+            filter_query: SharedString::default(),
             subnav_scroll: ScrollHandle::new(),
             subnav_scrollbar: ScrollbarState::new(),
             detail_scroll: ScrollHandle::new(),
@@ -209,16 +226,46 @@ impl ProviderPageState {
             detail_list_scrollbar: ScrollbarState::new(),
             merged_commands_cache: RefCell::new(None),
             detail_list_cache: RefCell::new(None),
-            subnav_focus: std::array::from_fn(|_| cx.focus_handle()),
+            subnav_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             inspections: HashMap::new(),
             inspection_pending: HashMap::new(),
             inspection_errors: HashMap::new(),
             inspection_generation: HashMap::new(),
             editor_modal: None,
+            editor_dialog: None,
             pending_delete: None,
             pending_deletes: HashSet::new(),
             mcp_toggle_pending: HashSet::new(),
         }
+    }
+
+    fn filter_field(&self, id: &'static str) -> Input {
+        crate::ui::text_field::filter_input(
+            id,
+            &self.filter_input,
+            tr!("provider_page.filter_placeholder"),
+        )
+        .flex_1()
+        .max_w(px(320.0))
+    }
+
+    pub(super) fn update_filter(&mut self, cx: &App) {
+        self.filter_query = crate::ui::text_field::filter_query(self.filter_input.read(cx));
+    }
+
+    fn reset_filter(&mut self, cx: &mut App) {
+        self.filter_query = SharedString::default();
+        self.detail_list_state.scroll_to(ListOffset::default());
+        // Provider navigation also comes from commands without a Window.
+        // Clear the Kit editor and its undo stack in its owning window before
+        // the next frame, after the navigation handler releases that window.
+        let window = self.filter_window;
+        let input = self.filter_input.clone();
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                input.update(cx, |state, cx| state.set_value("", window, cx));
+            });
+        });
     }
 
     /// Clear transient UI state (pending inline confirmations and any
@@ -231,6 +278,82 @@ impl ProviderPageState {
             .is_some_and(|modal| !modal.is_saving())
         {
             self.editor_modal = None;
+        }
+    }
+
+    fn cached_detail_items(
+        &self,
+        key: DetailListKey,
+        build: impl FnOnce() -> Vec<DetailListItem>,
+    ) -> Rc<Vec<DetailListItem>> {
+        let previous_top = match self.detail_list_cache.borrow().as_ref() {
+            Some(cache) if cache.key == key => {
+                if let Some(items) = &cache.items {
+                    return Rc::clone(items);
+                }
+                // An asynchronous discovery refreshed this same search.
+                Some(self.detail_list_state.logical_scroll_top())
+            }
+            _ => None,
+        };
+        let items = Rc::new(build());
+        let count = items.len();
+        if matches!(key, DetailListKey::Models { .. }) {
+            self.detail_list_state
+                .reset_with_uniform_height(count, px(MODEL_ROW_HEIGHT_HINT));
+            if let Some(mut top) = previous_top {
+                top.item_ix = top.item_ix.min(count.saturating_sub(1));
+                self.detail_list_state.scroll_to(top);
+            }
+        } else {
+            self.detail_list_state.reset(count);
+        }
+        *self.detail_list_cache.borrow_mut() = Some(DetailListCache {
+            key,
+            items: Some(Rc::clone(&items)),
+        });
+        items
+    }
+
+    /// Preserve a single snapshot for the list measurement and paint passes.
+    fn detail_list(
+        &self,
+        section: ProviderSection,
+        items: Rc<Vec<DetailListItem>>,
+        render: impl Fn(DetailListItem, bool, &mut App) -> AnyElement + 'static,
+    ) -> Div {
+        let rows = list(self.detail_list_state.clone(), move |index, _, cx| {
+            let Some(item) = items.get(index) else {
+                return div().into_any_element();
+            };
+            render(item.clone(), index + 1 == items.len(), cx)
+        })
+        .size_full();
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .relative()
+            .child(rows)
+            .when(section == ProviderSection::Models, |pane| {
+                pane.child(crate::ui::list_hints::keep_item_height_hints(
+                    &self.detail_list_state,
+                    px(MODEL_ROW_HEIGHT_HINT),
+                ))
+            })
+            .child(scrollbar::vertical(
+                &self.detail_list_state,
+                &self.detail_list_scrollbar,
+            ))
+    }
+
+    /// A discovery can replace a same-length catalog without changing any
+    /// inspection generation. Drop stale indices but retain the scroll anchor.
+    pub(super) fn invalidate_models(&mut self, provider: ProviderKind) {
+        if let Some(cache) = self.detail_list_cache.get_mut()
+            && matches!(&cache.key, DetailListKey::Models { provider: current, .. } if *current == provider)
+        {
+            cache.items = None;
         }
     }
 
@@ -391,9 +514,7 @@ impl Launcher {
         self.provider_page
             .section_by_provider
             .insert(provider, next_section);
-        self.provider_page
-            .filter_input
-            .update(cx, |input, cx| input.clear(cx));
+        self.provider_page.reset_filter(cx);
         self.provider_page
             .detail_scroll
             .set_offset(gpui::Point::default());
@@ -419,9 +540,7 @@ impl Launcher {
         self.provider_page
             .section_by_provider
             .insert(provider, section);
-        self.provider_page
-            .filter_input
-            .update(cx, |input, cx| input.clear(cx));
+        self.provider_page.reset_filter(cx);
         self.provider_page
             .detail_scroll
             .set_offset(gpui::Point::default());
@@ -595,7 +714,9 @@ impl Launcher {
                             .inspections
                             .insert(provider, (context_key, snapshot));
                         this.provider_page.merged_commands_cache.borrow_mut().take();
-                        this.provider_page.detail_list_cache.borrow_mut().take();
+                        this.provider_page.detail_list_cache.get_mut().take_if(|cache| {
+                            matches!(&cache.key, DetailListKey::Inspection { source, .. } if source.provider == provider)
+                        });
                     }
                     Err(error) => {
                         let mut event = launcher_diagnostics::Event::new("provider.inspect_failed");
@@ -818,6 +939,7 @@ impl Launcher {
                     )
                     .child(toggle_switch(
                         SharedString::from(format!("provider-card-toggle-{}", provider.id())),
+                        tr!("providers.enable", provider = provider.display_name()),
                         installed && enabled,
                         !installed,
                         *theme,
@@ -837,7 +959,16 @@ impl Launcher {
             ProviderSection::General
         };
 
-        let mut nav = div().w_full().flex().flex_col().gap(px(2.0)).tab_group();
+        let mut nav = div()
+            .id("provider-sections")
+            .role(gpui::Role::TabList)
+            .aria_orientation(gpui::Orientation::Vertical)
+            .aria_label(provider.display_name())
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .tab_group();
 
         for (idx, section) in sections.iter().copied().enumerate() {
             let selected = section == active_section;
@@ -851,67 +982,67 @@ impl Launcher {
                 &self.provider_page.subnav_focus[ProviderPageState::section_focus_index(section)];
             let sections_for_keys = sections.clone();
 
+            let label = SharedString::from(section.label(provider));
             nav = nav.child(
-                div()
-                    .id(SharedString::from(format!(
+                button(
+                    SharedString::from(format!(
                         "provider-subnav-{}-{}",
                         provider.id(),
                         section.id()
-                    )))
-                    .track_focus(focus_handle)
-                    .tab_index(0)
-                    .w_full()
-                    .min_w_0()
-                    .h(px(tokens::size::ROW_STANDARD))
-                    .px(px(10.0))
-                    .rounded(tokens::radius::sm())
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .flex()
-                    .items_center()
-                    .gap(tokens::space::sm())
-                    .cursor_pointer()
-                    .text_size(tokens::font::body())
-                    .line_height(tokens::font::body_line())
-                    .text_color(foreground)
-                    .when(selected, |el| {
-                        el.bg(theme.overlay).font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(!selected, |el| el.hover(|el| el.bg(theme.overlay)))
-                    .active(|el| el.bg(theme.overlay_strong))
-                    .focus_visible(|style| style.border_color(theme.accent))
-                    .child(
-                        div()
-                            .size(tokens::size::control_xs())
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(section.icon(), tokens::size::ICON_SM, foreground)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(SharedString::from(section.label(provider))),
-                    )
-                    .when_some(count, |el, count| {
-                        let bg = if selected {
-                            theme.surface
-                        } else {
-                            theme.overlay
-                        };
-                        el.child(
-                            tag(bg, theme.text_tertiary, gpui::transparent_black())
-                                .rounded(px(9999.0))
-                                .child(SharedString::from(count.to_string())),
+                    )),
+                    ButtonVariant::Ghost,
+                    ButtonSize::Md,
+                    false,
+                    &theme,
+                )
+                .track_focus(focus_handle)
+                .role(gpui::Role::Tab)
+                .accessibility_label(label.clone())
+                .aria_selected(selected)
+                .tab_stop(selected)
+                .w_full()
+                .min_w_0()
+                .h(px(tokens::size::ROW_STANDARD))
+                .when(selected, |el| el.bg(theme.overlay))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(tokens::space::sm())
+                        .text_size(tokens::font::body())
+                        .line_height(tokens::font::body_line())
+                        .text_color(foreground)
+                        .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
+                        .child(
+                            div()
+                                .size(tokens::size::control_xs())
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(section.icon(), tokens::size::ICON_SM, foreground)),
                         )
-                    })
-                    .on_activation(cx, move |this, _, cx| {
-                        this.select_provider_section(provider, section, cx);
-                    })
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        .when_some(count, |el, count| {
+                            let bg = if selected {
+                                theme.surface
+                            } else {
+                                theme.overlay
+                            };
+                            el.child(
+                                tag(bg, theme.text_tertiary, gpui::transparent_black())
+                                    .rounded(px(9999.0))
+                                    .child(SharedString::from(count.to_string())),
+                            )
+                        }),
+                )
+                .on_activation(cx, move |this, _, cx| {
+                    this.select_provider_section(provider, section, cx);
+                })
+                .on_key_down(cx.listener(
+                    move |this, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.modifiers.modified() {
                             return;
                         }
@@ -928,7 +1059,8 @@ impl Launcher {
                         window.focus(focus, cx);
                         this.select_provider_section(provider, target, cx);
                         cx.stop_propagation();
-                    })),
+                    },
+                )),
             );
         }
 
@@ -1090,7 +1222,10 @@ impl Launcher {
 
         let virtualized_section = matches!(
             active_section,
-            ProviderSection::Commands | ProviderSection::Skills | ProviderSection::Mcp
+            ProviderSection::Models
+                | ProviderSection::Commands
+                | ProviderSection::Skills
+                | ProviderSection::Mcp
         );
         div()
             .id("provider-detail-floating-surface")
@@ -1199,6 +1334,7 @@ impl Launcher {
             checking || updating,
             theme,
         )
+        .accessibility_label(tr!("provider_page.redetect"))
         .child(if checking {
             spinner(tokens::size::ICON_SM, theme.text_secondary).into_any_element()
         } else {
@@ -1234,6 +1370,7 @@ impl Launcher {
         )
         .track_focus(&self.transcript_control_focus(restart_id, cx))
         .tab_stop(can_restart)
+        .accessibility_label(tr!("models.restart"))
         .child(if restarting {
             spinner(tokens::size::ICON_SM, theme.text_secondary).into_any_element()
         } else {
@@ -1265,6 +1402,11 @@ impl Launcher {
         )
         .track_focus(&self.transcript_control_focus(update_id, cx))
         .tab_stop(can_update)
+        .accessibility_label(if cancel {
+            tr!("common.cancel")
+        } else {
+            tr!("provider_page.update_cli")
+        })
         .child(if cancel {
             icon("icons/x.svg", tokens::size::ICON_SM, theme.text_secondary).into_any_element()
         } else if updating {
@@ -1495,7 +1637,7 @@ impl Launcher {
             !path_dirty,
             theme,
         )
-        .child(tr!("daemon.apply"))
+        .label(tr!("daemon.apply"))
         .when(path_dirty, |el| {
             el.on_activation(cx, |this, _, cx| {
                 this.apply_provider_path_override(cx);
@@ -1509,7 +1651,7 @@ impl Launcher {
             false,
             theme,
         )
-        .child(tr!("common.reset"))
+        .label(tr!("common.reset"))
         .on_activation(cx, |this, _, cx| {
             this.provider_path_input
                 .update(cx, |input, cx| input.clear(cx));
@@ -1769,24 +1911,10 @@ impl Launcher {
                 .contains_key(&provider);
         let can_refresh = self.provider_action_available(provider, ProviderAction::RefreshModels);
 
-        let query = self
-            .provider_page
-            .filter_input
-            .read(cx)
-            .content()
-            .trim()
-            .to_ascii_lowercase();
-        let filtered: Vec<&ProviderModel> = models
-            .iter()
-            .filter(|m| {
-                query.is_empty()
-                    || m.name.to_ascii_lowercase().contains(&query)
-                    || m.id.to_ascii_lowercase().contains(&query)
-                    || m.sub_provider
-                        .as_deref()
-                        .is_some_and(|sub| sub.to_ascii_lowercase().contains(&query))
-            })
-            .collect();
+        let query: &str = &self.provider_page.filter_query;
+        let items = self.sync_detail_list_cache(provider, ProviderSection::Models, || {
+            model_list_items(provider, models, query, !presets.is_empty())
+        });
 
         let refresh_btn = button(
             SharedString::from(format!("provider-models-refresh-{}", provider.id())),
@@ -1795,6 +1923,7 @@ impl Launcher {
             !can_refresh,
             theme,
         )
+        .accessibility_label(tr!("models.refresh"))
         .child(if refreshing {
             spinner(tokens::size::ICON_SM, theme.text_secondary).into_any_element()
         } else {
@@ -1820,74 +1949,76 @@ impl Launcher {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .child(
-                TextField::new(
-                    "provider-models-filter",
-                    self.provider_page.filter_input.clone(),
-                )
-                .flex_1()
-                .max_w(px(320.0)),
-            )
+            .child(self.provider_page.filter_field("provider-models-filter"))
             .child(div().flex_1())
             .when(provider.supports_model_discovery(), |row| {
                 row.child(refresh_btn)
             });
 
-        let mut content = div().flex().flex_col().gap(px(14.0)).child(toolbar);
+        self.render_virtualized_detail_shell(toolbar, items, provider, ProviderSection::Models, cx)
+    }
 
-        // Agent presets card (DeepSeek Harness)
-        if !presets.is_empty() {
-            let mut preset_rows = div().mt(px(10.0)).flex().flex_col();
-            for (idx, preset) in presets.iter().enumerate() {
-                preset_rows = preset_rows.child(
-                    div()
-                        .py(px(9.0))
-                        .when(idx + 1 != presets.len(), |el| {
-                            el.border_b_1().border_color(theme.border)
-                        })
-                        .flex()
-                        .items_start()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .text_size(tokens::font::subhead())
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.text)
-                                                .child(SharedString::from(preset.display_name())),
-                                        )
-                                        .child(mono_badge(&preset.id, theme))
-                                        .when(preset.is_default, |row| {
-                                            row.child(status_pill(
-                                                tr!("provider_page.default_badge"),
-                                                theme.accent,
-                                                theme,
-                                            ))
-                                        }),
-                                )
-                                .when_some(preset.display_description(), |col, desc| {
-                                    col.child(
+    fn render_agent_presets(&self, provider: ProviderKind, theme: &Theme) -> AnyElement {
+        let Some(probe) = self.provider_probe(provider) else {
+            return div().into_any_element();
+        };
+        let presets = &probe.agent_presets;
+        let mut preset_rows = div().mt(px(10.0)).flex().flex_col();
+        for (idx, preset) in presets.iter().enumerate() {
+            preset_rows = preset_rows.child(
+                div()
+                    .py(px(9.0))
+                    .when(idx + 1 != presets.len(), |el| {
+                        el.border_b_1().border_color(theme.border)
+                    })
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
                                         div()
-                                            .mt(px(3.0))
-                                            .text_size(tokens::font::caption())
-                                            .text_color(theme.text_secondary)
-                                            .whitespace_normal()
-                                            .child(SharedString::from(desc)),
+                                            .text_size(tokens::font::subhead())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text)
+                                            .child(SharedString::from(preset.display_name())),
                                     )
-                                }),
-                        ),
-                );
-            }
-            content = content.child(
+                                    .child(mono_badge(&preset.id, theme))
+                                    .when(preset.is_default, |row| {
+                                        row.child(status_pill(
+                                            tr!("provider_page.default_badge"),
+                                            theme.accent,
+                                            theme,
+                                        ))
+                                    }),
+                            )
+                            .when_some(preset.display_description(), |col, desc| {
+                                col.child(
+                                    div()
+                                        .mt(px(3.0))
+                                        .text_size(tokens::font::caption())
+                                        .text_color(theme.text_secondary)
+                                        .whitespace_normal()
+                                        .child(SharedString::from(desc)),
+                                )
+                            }),
+                    ),
+            );
+        }
+        div()
+            .w_full()
+            .max_w(px(PROVIDER_DETAIL_MAX_WIDTH))
+            .mx_auto()
+            .pb(px(14.0))
+            .child(
                 section_card(theme)
                     .child(
                         div()
@@ -1897,66 +2028,29 @@ impl Launcher {
                             .child(tr!("provider_page.agent_presets_title")),
                     )
                     .child(preset_rows),
-            );
-        }
-
-        if filtered.is_empty() {
-            content = content.child(empty_state_card(
-                if models.is_empty() {
-                    tr!("provider_page.no_models")
-                } else {
-                    tr!("provider_page.no_filter_matches")
-                },
-                if models.is_empty() {
-                    tr!("provider_page.no_models_hint")
-                } else {
-                    tr!("provider_page.no_filter_matches_hint")
-                },
-                theme,
-            ));
-            return content.into_any_element();
-        }
-
-        // Group by sub_provider when the catalog provides sub-providers (OpenCode, Pi, etc.)
-        let has_groups = filtered.iter().any(|m| m.sub_provider.is_some());
-        if has_groups {
-            let mut grouped: BTreeMap<String, Vec<&ProviderModel>> = BTreeMap::new();
-            for model in filtered {
-                let group = model
-                    .sub_provider
-                    .clone()
-                    .unwrap_or_else(|| provider.short_name().to_owned());
-                grouped.entry(group).or_default().push(model);
-            }
-            for (group_name, group_models) in grouped {
-                content = content.child(self.render_model_group_card(
-                    provider,
-                    Some(group_name),
-                    &group_models,
-                    theme,
-                    cx,
-                ));
-            }
-        } else {
-            content =
-                content.child(self.render_model_group_card(provider, None, &filtered, theme, cx));
-        }
-
-        content.into_any_element()
+            )
+            .into_any_element()
     }
 
-    fn render_model_group_card(
+    fn render_model_row(
         &self,
         provider: ProviderKind,
-        group_title: Option<String>,
-        models: &[&ProviderModel],
+        model: &ProviderModel,
+        group_title: Option<SharedString>,
+        group_size: usize,
+        is_favorite: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut card = section_card(theme);
+        use gpui_component::{
+            Sizable as _,
+            button::{Toggle, ToggleVariants as _},
+        };
+        let mut card = div();
         if let Some(title) = group_title {
             card = card.child(
                 div()
+                    .pt(px(10.0))
                     .mb(px(8.0))
                     .flex()
                     .items_center()
@@ -1966,168 +2060,142 @@ impl Launcher {
                             .text_size(tokens::font::subhead())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text)
-                            .child(SharedString::from(title)),
+                            .child(title),
                     )
                     .child(
                         div()
                             .text_size(tokens::font::caption())
                             .text_color(theme.text_tertiary)
-                            .child(SharedString::from(models.len().to_string())),
+                            .child(SharedString::from(group_size.to_string())),
                     ),
             );
         }
 
-        let favorites: HashSet<&str> = self
-            .state
-            .favorite_models
-            .iter()
-            .filter(|fav| fav.provider == provider)
-            .map(|fav| fav.model.as_str())
-            .collect();
-        let mut list = div().flex().flex_col();
-        for (idx, model) in models.iter().enumerate() {
-            let is_favorite = favorites.contains(model.id.as_str());
-            let model_id_for_fav = model.id.clone();
+        let model_id_for_fav = model.id.clone();
 
-            let mut pills = div().mt(px(4.0)).flex().flex_wrap().gap(px(5.0));
-            let mut has_pills = false;
-            if !model.reasoning_efforts.is_empty() {
-                has_pills = true;
-                let efforts = model
-                    .reasoning_efforts
-                    .iter()
-                    .map(|e| e.label.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                pills = pills.child(subtle_pill(
-                    format!("{}: {efforts}", tr!("provider_page.reasoning_label")),
-                    theme,
-                ));
-            }
-            if !model.service_tiers.is_empty() {
-                has_pills = true;
-                let tiers = model
-                    .service_tiers
-                    .iter()
-                    .map(|t| t.label.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                pills = pills.child(subtle_pill(tiers, theme));
-            }
-            if !model.context_windows.is_empty() {
-                has_pills = true;
-                let windows = model
-                    .context_windows
-                    .iter()
-                    .map(|w| w.label.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                pills = pills.child(subtle_pill(windows, theme));
-            }
+        let mut pills = div().mt(px(4.0)).flex().flex_wrap().gap(px(5.0));
+        let mut has_pills = false;
+        if !model.reasoning_efforts.is_empty() {
+            has_pills = true;
+            let efforts = model
+                .reasoning_efforts
+                .iter()
+                .map(|e| e.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            pills = pills.child(subtle_pill(
+                format!("{}: {efforts}", tr!("provider_page.reasoning_label")),
+                theme,
+            ));
+        }
+        if !model.service_tiers.is_empty() {
+            has_pills = true;
+            let tiers = model
+                .service_tiers
+                .iter()
+                .map(|t| t.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            pills = pills.child(subtle_pill(tiers, theme));
+        }
+        if !model.context_windows.is_empty() {
+            has_pills = true;
+            let windows = model
+                .context_windows
+                .iter()
+                .map(|w| w.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            pills = pills.child(subtle_pill(windows, theme));
+        }
 
-            list = list.child(
-                div()
-                    .py(px(10.0))
-                    .when(idx + 1 != models.len(), |el| {
-                        el.border_b_1().border_color(theme.border)
-                    })
-                    .flex()
-                    .items_start()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "provider-model-fav-{}-{}-{}",
-                                provider.id(),
-                                idx,
-                                model.id
-                            )))
-                            .tab_index(0)
-                            .mt(px(1.0))
-                            .size(tokens::size::control_sm())
-                            .flex_none()
-                            .rounded(tokens::radius::sm())
-                            .border_1()
-                            .border_color(gpui::transparent_black())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .focus_visible(|s| s.border_color(theme.accent))
-                            .hover(|el| el.bg(theme.overlay))
-                            .tooltip(Tooltip::text(if is_favorite {
-                                tr!("provider_page.unfavorite_model")
-                            } else {
-                                tr!("provider_page.favorite_model")
-                            }))
-                            .child(icon(
-                                if is_favorite {
-                                    "icons/star-filled.svg"
-                                } else {
-                                    "icons/star.svg"
-                                },
-                                tokens::size::ICON_SM,
-                                if is_favorite {
-                                    theme.favorite
-                                } else {
-                                    theme.text_tertiary
-                                },
-                            ))
-                            .on_activation(cx, move |this, _, cx| {
-                                this.toggle_favorite_model(provider, model_id_for_fav.clone(), cx);
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(model_brand_mark(
-                                        provider,
-                                        Some(&model.id),
-                                        Some(&model.name),
-                                        model.sub_provider.as_deref(),
-                                        14.0,
-                                        1.0,
+        let action = if is_favorite {
+            tr!("provider_page.unfavorite_model")
+        } else {
+            tr!("provider_page.favorite_model")
+        };
+        card.child(
+            div()
+                .py(px(10.0))
+                .flex()
+                .items_start()
+                .gap(px(10.0))
+                .child(
+                    Toggle::new(SharedString::from(format!(
+                        "provider-model-fav-{}-{}-{}",
+                        provider.id(),
+                        model.sub_provider.as_deref().unwrap_or_default(),
+                        model.id
+                    )))
+                    .ghost()
+                    .small()
+                    .checked(is_favorite)
+                    .mt(px(1.0))
+                    .size(tokens::size::control_sm())
+                    .p_0()
+                    .flex_none()
+                    .tooltip(format!("{action} · {}", model.name))
+                    .child(icon(
+                        if is_favorite {
+                            "icons/star-filled.svg"
+                        } else {
+                            "icons/star.svg"
+                        },
+                        tokens::size::ICON_SM,
+                        if is_favorite {
+                            theme.favorite
+                        } else {
+                            theme.text_tertiary
+                        },
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_favorite_model(provider, model_id_for_fav.clone(), cx);
+                    })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(model_brand_mark(
+                                    provider,
+                                    Some(&model.id),
+                                    Some(&model.name),
+                                    model.sub_provider.as_deref(),
+                                    14.0,
+                                    1.0,
+                                    theme,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(tokens::font::subhead())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .child(SharedString::from(model.name.clone())),
+                                )
+                                .child(mono_badge(&model.id, theme))
+                                .when(model.is_default, |row| {
+                                    row.child(status_pill(
+                                        tr!("provider_page.default_badge"),
+                                        theme.accent,
                                         theme,
                                     ))
-                                    .child(
-                                        div()
-                                            .text_size(tokens::font::subhead())
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.text)
-                                            .child(SharedString::from(model.name.clone())),
-                                    )
-                                    .child(mono_badge(&model.id, theme))
-                                    .when(model.is_default, |row| {
-                                        row.child(status_pill(
-                                            tr!("provider_page.default_badge"),
-                                            theme.accent,
-                                            theme,
-                                        ))
-                                    }),
-                            )
-                            .when(has_pills, |col| col.child(pills)),
-                    ),
-            );
-        }
-
-        card.child(list)
+                                }),
+                        )
+                        .when(has_pills, |col| col.child(pills)),
+                ),
+        )
     }
 
     // ── Section 3: Built-in & Custom Slash Commands ────────────────────────
 
-    fn cached_merged_provider_commands(
-        &self,
-        provider: ProviderKind,
-        snapshot: &ProviderInspectSnapshot,
-    ) -> Rc<Vec<SlashCommand>> {
-        let key = MergedCommandsKey {
+    fn merged_commands_key(&self, provider: ProviderKind) -> MergedCommandsKey {
+        MergedCommandsKey {
             provider,
             inspection_generation: self
                 .provider_page
@@ -2139,7 +2207,15 @@ impl Launcher {
             selected_session: self.state.selected_session,
             selected_project: self.state.selected_project,
             context: self.current_inspection_context(provider),
-        };
+        }
+    }
+
+    fn cached_merged_provider_commands(
+        &self,
+        provider: ProviderKind,
+        snapshot: &ProviderInspectSnapshot,
+    ) -> Rc<Vec<SlashCommand>> {
+        let key = self.merged_commands_key(provider);
         if let Some(cache) = self.provider_page.merged_commands_cache.borrow().as_ref()
             && cache.key == key
         {
@@ -2165,37 +2241,19 @@ impl Launcher {
         &self,
         provider: ProviderKind,
         section: ProviderSection,
-        query: String,
         build: impl FnOnce() -> Vec<DetailListItem>,
     ) -> Rc<Vec<DetailListItem>> {
-        let key = DetailListKey {
-            provider,
-            section,
-            inspection_generation: self
-                .provider_page
-                .inspection_generation
-                .get(&provider)
-                .copied()
-                .unwrap_or(0),
-            reported_generation: self.provider_reported_commands_generation,
-            selected_session: self.state.selected_session,
-            selected_project: self.state.selected_project,
-            context: self.current_inspection_context(provider),
-            query,
+        let query = self.provider_page.filter_query.clone();
+        let key = if section == ProviderSection::Models {
+            DetailListKey::Models { provider, query }
+        } else {
+            DetailListKey::Inspection {
+                source: self.merged_commands_key(provider),
+                section,
+                query,
+            }
         };
-        if let Some(cache) = self.provider_page.detail_list_cache.borrow().as_ref()
-            && cache.key == key
-        {
-            return Rc::clone(&cache.items);
-        }
-        let items = Rc::new(build());
-        let count = items.len();
-        *self.provider_page.detail_list_cache.borrow_mut() = Some(DetailListCache {
-            key,
-            items: Rc::clone(&items),
-        });
-        self.provider_page.detail_list_state.reset(count);
-        items
+        self.provider_page.cached_detail_items(key, build)
     }
 
     fn render_virtualized_detail_shell(
@@ -2207,8 +2265,18 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let entity = cx.entity().downgrade();
-        let list_state = self.provider_page.detail_list_state.clone();
-        let total_items = items.len();
+        // Favorites can change without a discovery. Snapshot them once per frame
+        // so toggling a star never rebuilds or resets the filtered list.
+        let mut favorites = HashSet::new();
+        if section == ProviderSection::Models {
+            favorites.extend(
+                self.state
+                    .favorite_models
+                    .iter()
+                    .filter(|fav| fav.provider == provider)
+                    .map(|fav| fav.model.clone()),
+            );
+        }
         div()
             .size_full()
             .flex()
@@ -2230,38 +2298,24 @@ impl Launcher {
                     ),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .relative()
-                    .child(
-                        list(list_state, move |index, _window, cx| {
-                            let Some(item) = items.get(index).cloned() else {
-                                return div().into_any_element();
-                            };
-                            let is_last_item = index + 1 == total_items;
-                            entity
-                                .upgrade()
-                                .map(|entity| {
-                                    entity.update(cx, |this, cx| {
-                                        this.render_detail_list_item(
-                                            provider,
-                                            section,
-                                            item,
-                                            is_last_item,
-                                            cx,
-                                        )
-                                    })
+                self.provider_page
+                    .detail_list(section, items, move |item, is_last_item, cx| {
+                        entity
+                            .upgrade()
+                            .map(|entity| {
+                                entity.update(cx, |this, cx| {
+                                    this.render_detail_list_item(
+                                        provider,
+                                        section,
+                                        item,
+                                        is_last_item,
+                                        &favorites,
+                                        cx,
+                                    )
                                 })
-                                .unwrap_or_else(|| div().into_any_element())
-                        })
-                        .size_full(),
-                    )
-                    .child(scrollbar::vertical(
-                        &self.provider_page.detail_list_state,
-                        &self.provider_page.detail_list_scrollbar,
-                    )),
+                            })
+                            .unwrap_or_else(|| div().into_any_element())
+                    }),
             )
             .into_any_element()
     }
@@ -2292,10 +2346,39 @@ impl Launcher {
         section: ProviderSection,
         item: DetailListItem,
         is_last_item: bool,
+        favorites: &HashSet<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::current(cx);
         let content: AnyElement = match item {
+            DetailListItem::Presets => self.render_agent_presets(provider, &theme),
+            DetailListItem::Model {
+                model_index,
+                group_index,
+                group_size,
+                group_title,
+            } => {
+                let Some(model) = self
+                    .provider_probe(provider)
+                    .and_then(|probe| probe.models.get(model_index))
+                else {
+                    return div().into_any_element();
+                };
+                let inner = self.render_model_row(
+                    provider,
+                    model,
+                    group_title,
+                    group_size,
+                    favorites.contains(&model.id),
+                    &theme,
+                    cx,
+                );
+                virtual_card_row(group_index, group_size, &theme, inner)
+                    .when(group_index + 1 == group_size && !is_last_item, |el| {
+                        el.mb(px(14.0))
+                    })
+                    .into_any_element()
+            }
             DetailListItem::Banner(text) => div()
                 .w_full()
                 .max_w(px(PROVIDER_DETAIL_MAX_WIDTH))
@@ -2508,6 +2591,7 @@ impl Launcher {
                             false,
                             theme,
                         )
+                        .accessibility_label(tr!("provider_page.use_command"))
                         .tooltip(tr!("provider_page.insert_in_composer"))
                         .child(icon(
                             "icons/corner-down-right.svg",
@@ -2585,6 +2669,7 @@ impl Launcher {
             )
             .into_any_element()
         })
+        .accessibility_label(tr!("common.refresh"))
         .child(tr!("common.refresh"))
         .when(!pending, |el| {
             el.on_activation(cx, move |this, _, cx| {
@@ -2597,14 +2682,7 @@ impl Launcher {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .child(
-                TextField::new(
-                    "provider-commands-filter",
-                    self.provider_page.filter_input.clone(),
-                )
-                .flex_1()
-                .max_w(px(320.0)),
-            )
+            .child(self.provider_page.filter_field("provider-commands-filter"))
             .child(div().flex_1())
             .child(refresh_btn);
 
@@ -2618,61 +2696,53 @@ impl Launcher {
             return self.render_virtualized_empty_shell(toolbar, body);
         };
 
-        let query = self
-            .provider_page
-            .filter_input
-            .read(cx)
-            .content()
-            .trim()
-            .to_ascii_lowercase();
+        let query: &str = &self.provider_page.filter_query;
         let all_commands = self.cached_merged_provider_commands(provider, snapshot);
-        let items =
-            self.sync_detail_list_cache(provider, ProviderSection::Commands, query.clone(), || {
-                let mut rows = Vec::new();
-                let has_platform_builtins = all_commands
-                    .iter()
-                    .any(|cmd| cmd.scope == CommandScope::Builtin);
-                if snapshot.commands_session_scoped && !has_platform_builtins {
-                    rows.push(DetailListItem::Banner(tr!(
-                        "provider_page.commands_session_scoped_note",
-                        provider = provider.display_name()
-                    )));
-                }
-                let matched: Vec<(usize, String)> = all_commands
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(command_index, cmd)| {
-                        let description =
-                            crate::composer_complete::localized_command_description(cmd);
-                        let matches = query.is_empty()
-                            || cmd.name.to_ascii_lowercase().contains(&query)
-                            || description.to_ascii_lowercase().contains(&query);
-                        matches.then_some((command_index, description))
-                    })
-                    .collect();
-                if matched.is_empty() {
-                    rows.push(DetailListItem::Empty {
-                        title: tr!("provider_page.no_commands"),
-                        hint: tr!("provider_page.no_filter_matches_hint"),
+        let items = self.sync_detail_list_cache(provider, ProviderSection::Commands, || {
+            let mut rows = Vec::new();
+            let has_platform_builtins = all_commands
+                .iter()
+                .any(|cmd| cmd.scope == CommandScope::Builtin);
+            if snapshot.commands_session_scoped && !has_platform_builtins {
+                rows.push(DetailListItem::Banner(tr!(
+                    "provider_page.commands_session_scoped_note",
+                    provider = provider.display_name()
+                )));
+            }
+            let matched: Vec<(usize, String)> = all_commands
+                .iter()
+                .enumerate()
+                .filter_map(|(command_index, cmd)| {
+                    let description = crate::composer_complete::localized_command_description(cmd);
+                    let matches = query.is_empty()
+                        || cmd.name.to_ascii_lowercase().contains(query)
+                        || description.to_ascii_lowercase().contains(query);
+                    matches.then_some((command_index, description))
+                })
+                .collect();
+            if matched.is_empty() {
+                rows.push(DetailListItem::Empty {
+                    title: tr!("provider_page.no_commands"),
+                    hint: tr!("provider_page.no_filter_matches_hint"),
+                });
+            } else {
+                let total = matched.len();
+                for (filtered_index, (command_index, description)) in
+                    matched.into_iter().enumerate()
+                {
+                    rows.push(DetailListItem::Command {
+                        filtered_index,
+                        total,
+                        command_index,
+                        description,
                     });
-                } else {
-                    let total = matched.len();
-                    for (filtered_index, (command_index, description)) in
-                        matched.into_iter().enumerate()
-                    {
-                        rows.push(DetailListItem::Command {
-                            filtered_index,
-                            total,
-                            command_index,
-                            description,
-                        });
-                    }
                 }
-                if !snapshot.command_dirs.is_empty() {
-                    rows.push(DetailListItem::Dirs);
-                }
-                rows
-            });
+            }
+            if !snapshot.command_dirs.is_empty() {
+                rows.push(DetailListItem::Dirs);
+            }
+            rows
+        });
         self.render_virtualized_detail_shell(
             toolbar,
             items,
@@ -2703,35 +2773,21 @@ impl Launcher {
         };
 
         let pending = self.usage_history_pending_for.is_some();
-        let selected_window = self.usage_window;
-        let weak = cx.entity().downgrade();
-        let window_handle = self.menu_handle("provider-usage-window", cx);
-        let window_selector = dropdown_menu(
-            MenuChip::new("provider-usage-window")
-                .label(window_choice_label(selected_window))
-                .outlined()
-                .height(px(28.0))
-                .background(theme.surface)
-                .selected(window_handle.is_open())
-                .w(px(124.0))
-                .justify_between(),
-            "provider-usage-window-menu",
-            &window_handle,
-            MenuAlign::BelowRight,
-            move |_| {
-                WINDOW_CHOICES
-                    .into_iter()
-                    .map(|window| {
-                        let weak = weak.clone();
-                        MenuItem::new(window_choice_label(window), move |_, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.set_usage_window_from_provider(window, cx);
-                            });
-                        })
-                        .selected(window == selected_window)
-                    })
-                    .collect()
-            },
+        let window_selector = super::settings::choice_menu(
+            button(
+                "provider-usage-window",
+                ButtonVariant::Secondary,
+                ButtonSize::Md,
+                false,
+                theme,
+            )
+            .w(px(124.0)),
+            tr!("settings.usage"),
+            self.usage_window,
+            &WINDOW_CHOICES,
+            window_choice_label,
+            cx,
+            |this, window, _, cx| this.set_usage_window_from_provider(window, cx),
         );
 
         let metric = self.usage_metric;
@@ -2774,6 +2830,7 @@ impl Launcher {
             )
             .into_any_element()
         })
+        .accessibility_label(tr!("common.refresh"))
         .child(tr!("common.refresh"))
         .when(!pending, |el| {
             el.on_activation(cx, |this, _, cx| {
@@ -2788,7 +2845,7 @@ impl Launcher {
             false,
             theme,
         )
-        .child(tr!("provider_page.open_full_usage"))
+        .label(tr!("provider_page.open_full_usage"))
         .child(icon(
             "icons/arrow-up-right.svg",
             tokens::size::ICON_XS,
@@ -2826,12 +2883,12 @@ impl Launcher {
                             .items_center()
                             .justify_between()
                             .gap(px(12.0))
-                            .child(
-                                div()
-                                    .text_size(tokens::font::subhead())
-                                    .text_color(theme.text_secondary)
-                                    .child(tr!("provider_page.usage_load_failed")),
-                            )
+                            .child(div().flex_1().min_w_0().child(
+                                gpui_component::alert::Alert::error(
+                                    "provider-usage-error",
+                                    SharedString::from(tr!("provider_page.usage_load_failed")),
+                                ),
+                            ))
                             .child(
                                 button(
                                     SharedString::from(format!(
@@ -2843,7 +2900,7 @@ impl Launcher {
                                     false,
                                     theme,
                                 )
-                                .child(tr!("provider_page.retry"))
+                                .label(tr!("provider_page.retry"))
                                 .on_activation(
                                     cx,
                                     |this, _, cx| {
@@ -2964,6 +3021,8 @@ impl Launcher {
                 UsageMetric::Cost => format_usd(*val),
                 UsageMetric::Tokens => format_tokens_compact(*val),
             };
+            let day_label =
+                SharedString::from(format!("{}: {}", format_day_short(*day), formatted));
             bars = bars.child(
                 div()
                     .id(SharedString::from(format!(
@@ -2971,6 +3030,8 @@ impl Launcher {
                         provider.id()
                     )))
                     .tab_index(0)
+                    .role(gpui::Role::Image)
+                    .aria_label(day_label.clone())
                     .flex_1()
                     .min_w(px(2.0))
                     .h(px(height_px))
@@ -2979,11 +3040,7 @@ impl Launcher {
                     .border_color(gpui::transparent_black())
                     .focus_visible(|s| s.border_color(theme.accent))
                     .bg(if *val > 0.0 { color } else { theme.overlay })
-                    .tooltip(Tooltip::text(format!(
-                        "{}: {}",
-                        format_day_short(*day),
-                        formatted
-                    ))),
+                    .tooltip(Tooltip::text(day_label)),
             );
         }
 
@@ -3095,6 +3152,7 @@ impl Launcher {
                         )
                         .child(
                             gpui_component::progress::Progress::new(("provider-model-share", idx))
+                                .accessibility_label(m.model.clone())
                                 .value((ratio as f32 * 100.0).clamp(0.0, 100.0))
                                 .color(color)
                                 .h(px(4.0)),
@@ -3216,7 +3274,7 @@ impl Launcher {
             false,
             theme,
         )
-        .child(tr!("provider_page.open_full_quota"))
+        .label(tr!("provider_page.open_full_quota"))
         .child(icon(
             "icons/arrow-up-right.svg",
             tokens::size::ICON_XS,
@@ -3345,6 +3403,7 @@ impl Launcher {
                             false,
                             theme,
                         )
+                        .accessibility_label(tr!("provider_page.use_command"))
                         .tooltip(tr!("provider_page.insert_in_composer"))
                         .child(icon(
                             "icons/corner-down-right.svg",
@@ -3463,7 +3522,7 @@ impl Launcher {
                                     delete_busy,
                                     theme,
                                 )
-                                .child(tr!("provider_page.confirm_delete"))
+                                .label(tr!("provider_page.confirm_delete"))
                                 .when(!delete_busy, |el| {
                                     el.on_activation(cx, move |this, _, cx| {
                                         this.delete_provider_skill(
@@ -3488,7 +3547,7 @@ impl Launcher {
                                     delete_busy,
                                     theme,
                                 )
-                                .child(tr!("common.cancel"))
+                                .label(tr!("common.cancel"))
                                 .when(!delete_busy, |el| {
                                     el.on_activation(cx, |this, _, cx| {
                                         this.provider_page.pending_delete = None;
@@ -3558,6 +3617,7 @@ impl Launcher {
             )
             .into_any_element()
         })
+        .accessibility_label(tr!("common.refresh"))
         .child(tr!("common.refresh"))
         .when(!pending, |el| {
             el.on_activation(cx, move |this, _, cx| {
@@ -3570,14 +3630,7 @@ impl Launcher {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .child(
-                TextField::new(
-                    "provider-skills-filter",
-                    self.provider_page.filter_input.clone(),
-                )
-                .flex_1()
-                .max_w(px(320.0)),
-            )
+            .child(self.provider_page.filter_field("provider-skills-filter"))
             .child(div().flex_1())
             .child(refresh_btn);
 
@@ -3591,56 +3644,49 @@ impl Launcher {
             return self.render_virtualized_empty_shell(toolbar, body);
         };
 
-        let query = self
-            .provider_page
-            .filter_input
-            .read(cx)
-            .content()
-            .trim()
-            .to_ascii_lowercase();
-        let items =
-            self.sync_detail_list_cache(provider, ProviderSection::Skills, query.clone(), || {
-                let mut rows = Vec::new();
-                let matched: Vec<usize> = snapshot
-                    .skills
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(skill_index, skill)| {
-                        let matches = query.is_empty()
-                            || skill.name.to_ascii_lowercase().contains(&query)
-                            || skill.description.to_ascii_lowercase().contains(&query)
-                            || skill.source.to_ascii_lowercase().contains(&query);
-                        matches.then_some(skill_index)
-                    })
-                    .collect();
-                if matched.is_empty() {
-                    rows.push(DetailListItem::Empty {
-                        title: if snapshot.skills.is_empty() {
-                            tr!("provider_page.no_skills")
-                        } else {
-                            tr!("provider_page.no_filter_matches")
-                        },
-                        hint: if snapshot.skills.is_empty() {
-                            tr!("provider_page.no_skills_hint")
-                        } else {
-                            tr!("provider_page.no_filter_matches_hint")
-                        },
+        let query: &str = &self.provider_page.filter_query;
+        let items = self.sync_detail_list_cache(provider, ProviderSection::Skills, || {
+            let mut rows = Vec::new();
+            let matched: Vec<usize> = snapshot
+                .skills
+                .iter()
+                .enumerate()
+                .filter_map(|(skill_index, skill)| {
+                    let matches = query.is_empty()
+                        || skill.name.to_ascii_lowercase().contains(query)
+                        || skill.description.to_ascii_lowercase().contains(query)
+                        || skill.source.to_ascii_lowercase().contains(query);
+                    matches.then_some(skill_index)
+                })
+                .collect();
+            if matched.is_empty() {
+                rows.push(DetailListItem::Empty {
+                    title: if snapshot.skills.is_empty() {
+                        tr!("provider_page.no_skills")
+                    } else {
+                        tr!("provider_page.no_filter_matches")
+                    },
+                    hint: if snapshot.skills.is_empty() {
+                        tr!("provider_page.no_skills_hint")
+                    } else {
+                        tr!("provider_page.no_filter_matches_hint")
+                    },
+                });
+            } else {
+                let total = matched.len();
+                for (filtered_index, skill_index) in matched.into_iter().enumerate() {
+                    rows.push(DetailListItem::Skill {
+                        filtered_index,
+                        total,
+                        skill_index,
                     });
-                } else {
-                    let total = matched.len();
-                    for (filtered_index, skill_index) in matched.into_iter().enumerate() {
-                        rows.push(DetailListItem::Skill {
-                            filtered_index,
-                            total,
-                            skill_index,
-                        });
-                    }
                 }
-                if !snapshot.skill_dirs.is_empty() {
-                    rows.push(DetailListItem::Dirs);
-                }
-                rows
-            });
+            }
+            if !snapshot.skill_dirs.is_empty() {
+                rows.push(DetailListItem::Dirs);
+            }
+            rows
+        });
         self.render_virtualized_detail_shell(toolbar, items, provider, ProviderSection::Skills, cx)
     }
 
@@ -3722,6 +3768,7 @@ impl Launcher {
                         idx,
                         server_name
                     )),
+                    tr!("providers.enable", provider = server_name.as_str()),
                     server_enabled,
                     row_busy,
                     *theme,
@@ -3782,7 +3829,7 @@ impl Launcher {
                         row_busy,
                         theme,
                     )
-                    .child(tr!("provider_page.confirm_delete"))
+                    .label(tr!("provider_page.confirm_delete"))
                     .when(!row_busy, |el| {
                         el.on_activation(cx, move |this, _, cx| {
                             this.delete_provider_mcp(
@@ -3808,7 +3855,7 @@ impl Launcher {
                         row_busy,
                         theme,
                     )
-                    .child(tr!("common.cancel"))
+                    .label(tr!("common.cancel"))
                     .when(!row_busy, |el| {
                         el.on_activation(cx, |this, _, cx| {
                             this.provider_page.pending_delete = None;
@@ -3957,6 +4004,7 @@ impl Launcher {
             )
             .into_any_element()
         })
+        .accessibility_label(tr!("common.refresh"))
         .child(tr!("common.refresh"))
         .when(!pending, |el| {
             el.on_activation(cx, move |this, _, cx| {
@@ -3968,14 +4016,7 @@ impl Launcher {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .child(
-                TextField::new(
-                    "provider-mcp-filter",
-                    self.provider_page.filter_input.clone(),
-                )
-                .flex_1()
-                .max_w(px(320.0)),
-            )
+            .child(self.provider_page.filter_field("provider-mcp-filter"))
             .child(div().flex_1())
             .child(refresh_btn);
 
@@ -3989,62 +4030,55 @@ impl Launcher {
             return self.render_virtualized_empty_shell(toolbar, body);
         };
 
-        let query = self
-            .provider_page
-            .filter_input
-            .read(cx)
-            .content()
-            .trim()
-            .to_ascii_lowercase();
-        let items =
-            self.sync_detail_list_cache(provider, ProviderSection::Mcp, query.clone(), || {
-                let mut rows = Vec::new();
-                if let Some(error) = &snapshot.mcp_error {
-                    rows.push(DetailListItem::Banner(error.clone()));
-                }
-                let matched: Vec<usize> = snapshot
-                    .mcp_servers
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(server_index, server)| {
-                        let matches = query.is_empty()
-                            || server.name.to_ascii_lowercase().contains(&query)
-                            || server.target.to_ascii_lowercase().contains(&query)
-                            || server.source.to_ascii_lowercase().contains(&query);
-                        matches.then_some(server_index)
-                    })
-                    .collect();
-                if matched.is_empty() {
-                    rows.push(DetailListItem::Empty {
-                        title: if snapshot.mcp_servers.is_empty() {
-                            tr!("provider_page.no_mcp_servers")
-                        } else {
-                            tr!("provider_page.no_filter_matches")
-                        },
-                        hint: if snapshot.mcp_servers.is_empty() {
-                            tr!(
-                                "provider_page.no_mcp_servers_hint",
-                                provider = provider.display_name()
-                            )
-                        } else {
-                            tr!("provider_page.no_filter_matches_hint")
-                        },
+        let query: &str = &self.provider_page.filter_query;
+        let items = self.sync_detail_list_cache(provider, ProviderSection::Mcp, || {
+            let mut rows = Vec::new();
+            if let Some(error) = &snapshot.mcp_error {
+                rows.push(DetailListItem::Banner(error.clone()));
+            }
+            let matched: Vec<usize> = snapshot
+                .mcp_servers
+                .iter()
+                .enumerate()
+                .filter_map(|(server_index, server)| {
+                    let matches = query.is_empty()
+                        || server.name.to_ascii_lowercase().contains(query)
+                        || server.target.to_ascii_lowercase().contains(query)
+                        || server.source.to_ascii_lowercase().contains(query);
+                    matches.then_some(server_index)
+                })
+                .collect();
+            if matched.is_empty() {
+                rows.push(DetailListItem::Empty {
+                    title: if snapshot.mcp_servers.is_empty() {
+                        tr!("provider_page.no_mcp_servers")
+                    } else {
+                        tr!("provider_page.no_filter_matches")
+                    },
+                    hint: if snapshot.mcp_servers.is_empty() {
+                        tr!(
+                            "provider_page.no_mcp_servers_hint",
+                            provider = provider.display_name()
+                        )
+                    } else {
+                        tr!("provider_page.no_filter_matches_hint")
+                    },
+                });
+            } else {
+                let total = matched.len();
+                for (filtered_index, server_index) in matched.into_iter().enumerate() {
+                    rows.push(DetailListItem::Mcp {
+                        filtered_index,
+                        total,
+                        server_index,
                     });
-                } else {
-                    let total = matched.len();
-                    for (filtered_index, server_index) in matched.into_iter().enumerate() {
-                        rows.push(DetailListItem::Mcp {
-                            filtered_index,
-                            total,
-                            server_index,
-                        });
-                    }
                 }
-                if !snapshot.mcp_config_paths.is_empty() {
-                    rows.push(DetailListItem::Dirs);
-                }
-                rows
-            });
+            }
+            if !snapshot.mcp_config_paths.is_empty() {
+                rows.push(DetailListItem::Dirs);
+            }
+            rows
+        });
         self.render_virtualized_detail_shell(toolbar, items, provider, ProviderSection::Mcp, cx)
     }
 
@@ -4147,6 +4181,69 @@ impl Launcher {
     }
 }
 
+/// Cache only source indices and group boundaries. Large catalogs are filtered
+/// once per query and only visible rows construct labels, icons and controls.
+fn model_list_items(
+    provider: ProviderKind,
+    models: &[ProviderModel],
+    query: &str,
+    has_presets: bool,
+) -> Vec<DetailListItem> {
+    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut grouped = false;
+    let mut count = 0;
+    for (index, model) in models.iter().enumerate() {
+        if !query.is_empty()
+            && !model.name.to_ascii_lowercase().contains(query)
+            && !model.id.to_ascii_lowercase().contains(query)
+            && !model
+                .sub_provider
+                .as_deref()
+                .is_some_and(|name| name.to_ascii_lowercase().contains(query))
+        {
+            continue;
+        }
+        grouped |= model.sub_provider.is_some();
+        let key = model
+            .sub_provider
+            .as_deref()
+            .unwrap_or_else(|| provider.short_name());
+        groups.entry(key).or_default().push(index);
+        count += 1;
+    }
+    let mut rows = Vec::with_capacity(count.max(1) + usize::from(has_presets));
+    if has_presets {
+        rows.push(DetailListItem::Presets);
+    }
+    if groups.is_empty() {
+        let (title, hint) = if models.is_empty() {
+            (
+                tr!("provider_page.no_models"),
+                tr!("provider_page.no_models_hint"),
+            )
+        } else {
+            (
+                tr!("provider_page.no_filter_matches"),
+                tr!("provider_page.no_filter_matches_hint"),
+            )
+        };
+        rows.push(DetailListItem::Empty { title, hint });
+    }
+    for (title, indices) in groups {
+        let group_size = indices.len();
+        for (group_index, model_index) in indices.into_iter().enumerate() {
+            rows.push(DetailListItem::Model {
+                model_index,
+                group_index,
+                group_size,
+                group_title: (grouped && group_index == 0)
+                    .then(|| SharedString::from(title.to_owned())),
+            });
+        }
+    }
+    rows
+}
+
 // ── Shared visual primitives ───────────────────────────────────────────────
 
 fn section_card(theme: &Theme) -> Div {
@@ -4188,9 +4285,13 @@ fn status_pill(label: String, color: Hsla, theme: &Theme) -> gpui_component::tag
 }
 
 fn subtle_pill(label: String, theme: &Theme) -> gpui_component::tag::Tag {
-    tag(theme.overlay, theme.text_tertiary, gpui::transparent_black())
-        .rounded(tokens::radius::xs())
-        .child(SharedString::from(label))
+    tag(
+        theme.overlay,
+        theme.text_tertiary,
+        gpui::transparent_black(),
+    )
+    .rounded(tokens::radius::xs())
+    .child(SharedString::from(label))
 }
 
 fn mono_badge(text: &str, theme: &Theme) -> gpui_component::tag::Tag {
@@ -4296,7 +4397,7 @@ fn inspection_error_card(
                 false,
                 theme,
             )
-            .child(tr!("provider_page.retry"))
+            .label(tr!("provider_page.retry"))
             .on_activation(cx, move |this, _, cx| {
                 this.ensure_provider_inspection(provider, true, cx);
             }),
@@ -4320,6 +4421,214 @@ fn skill_source_label(source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn model(id: &str, name: &str, sub_provider: Option<&str>) -> ProviderModel {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": name, "sub_provider": sub_provider,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn catalog_rows_preserve_groups_source_order_and_filtered_boundaries() {
+        let models = [
+            model("id-1", "Turbo", Some("Beta")),
+            model("id-2", "Fast", Some("Alpha")),
+            model("id-3", "Small", Some("Beta")),
+            model("id-4", "Local", None),
+        ];
+        let rows = model_list_items(ProviderKind::Codex, &models, "", true);
+        assert!(matches!(rows.first(), Some(DetailListItem::Presets)));
+        let layout: Vec<_> = rows[1..]
+            .iter()
+            .map(|row| {
+                let DetailListItem::Model {
+                    model_index,
+                    group_index,
+                    group_size,
+                    group_title,
+                } = row
+                else {
+                    panic!("expected model row")
+                };
+                (
+                    *model_index,
+                    *group_index,
+                    *group_size,
+                    group_title.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            layout,
+            [
+                (1, 0, 1, Some("Alpha")),
+                (0, 0, 2, Some("Beta")),
+                (2, 1, 2, None),
+                (3, 0, 1, Some(ProviderKind::Codex.short_name())),
+            ]
+        );
+        let rows = model_list_items(ProviderKind::Codex, &models, "beta", false);
+        assert_eq!(rows.len(), 2);
+        for query in ["id-3", "small"] {
+            let rows = model_list_items(ProviderKind::Codex, &models, query, false);
+            assert!(matches!(rows.as_slice(), [DetailListItem::Model {
+                model_index: 2, group_index: 0, group_size: 1, group_title: Some(title)
+            }] if title.as_ref() == "Beta"));
+        }
+        let rows = model_list_items(ProviderKind::Codex, &models, "local", false);
+        assert!(matches!(
+            rows.as_slice(),
+            [DetailListItem::Model {
+                model_index: 3,
+                group_title: None,
+                ..
+            }]
+        ));
+        let rows = model_list_items(ProviderKind::Codex, &models, "missing", true);
+        assert!(matches!(
+            rows.as_slice(),
+            [DetailListItem::Presets, DetailListItem::Empty { .. }]
+        ));
+    }
+
+    #[gpui::test]
+    fn model_list_builds_only_viewport_and_overscan_rows(cx: &mut gpui::TestAppContext) {
+        struct Catalog {
+            page: ProviderPageState,
+            width: Pixels,
+            measured: Rc<RefCell<Vec<usize>>>,
+        }
+        impl gpui::Render for Catalog {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let rows = self.page.cached_detail_items(
+                    DetailListKey::Models {
+                        provider: ProviderKind::Codex,
+                        query: SharedString::default(),
+                    },
+                    || {
+                        (0..10_000)
+                            .map(|index| DetailListItem::Model {
+                                model_index: index,
+                                group_index: index,
+                                group_size: 10_000,
+                                group_title: None,
+                            })
+                            .collect()
+                    },
+                );
+                let measured = self.measured.clone();
+                div()
+                    .w(self.width)
+                    .h(px(360.))
+                    .flex()
+                    .flex_col()
+                    .child(self.page.detail_list(
+                        ProviderSection::Models,
+                        rows,
+                        move |item, _, _| {
+                            let DetailListItem::Model { model_index, .. } = item else {
+                                unreachable!()
+                            };
+                            measured.borrow_mut().push(model_index);
+                            div().h(px(MODEL_ROW_HEIGHT_HINT)).into_any_element()
+                        },
+                    ))
+            }
+        }
+        cx.update(gpui_component::init);
+        let measured = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            Catalog {
+                page: ProviderPageState::new(input, window, cx),
+                width: px(480.),
+                measured: measured.clone(),
+            }
+        });
+        for (first, width) in [(0, 480.), (9_900, 480.), (9_900, 360.)] {
+            measured.borrow_mut().clear();
+            view.update(cx, |catalog, cx| {
+                catalog.width = px(width);
+                catalog.page.detail_list_state.scroll_to(ListOffset {
+                    item_ix: first,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            });
+            cx.run_until_parked();
+            // The first layout and a width change both invalidate GPUI's
+            // estimates. The thumb must still represent all 10,000 rows.
+            view.read_with(cx, |catalog, _| {
+                assert_eq!(
+                    catalog.page.detail_list_state.max_offset_for_scrollbar().y,
+                    px(10_000. * MODEL_ROW_HEIGHT_HINT - 360.),
+                );
+            });
+            let rows = measured.borrow();
+            assert!(rows.contains(&first), "missing visible row {first}");
+            // Six rows fit, plus four rows of overscan per side. Allow
+            // extra measurement passes, but never a walk through the catalog.
+            assert!(rows.len() <= 64, "{} builds at {first}", rows.len());
+        }
+    }
+
+    #[gpui::test]
+    fn catalog_cache_reuses_rows_until_search_or_discovery_changes(cx: &mut gpui::TestAppContext) {
+        struct Catalog(ProviderPageState);
+        impl gpui::Render for Catalog {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().child(self.0.filter_field("catalog-filter"))
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx).default_value("  TuRbO "));
+            Catalog(ProviderPageState::new(input, window, cx))
+        });
+        view.update(cx, |catalog, cx| {
+            let state = &mut catalog.0;
+            state.update_filter(cx);
+            assert_eq!(state.filter_query.as_ref(), "turbo");
+            let key = DetailListKey::Models {
+                provider: ProviderKind::Codex,
+                query: state.filter_query.clone(),
+            };
+            let original =
+                state.cached_detail_items(key.clone(), || vec![DetailListItem::Presets; 2_000]);
+            let top = ListOffset {
+                item_ix: 127,
+                offset_in_item: px(7.0),
+            };
+            state.detail_list_state.scroll_to(top);
+            state.invalidate_models(ProviderKind::Claude);
+            let cached =
+                state.cached_detail_items(key.clone(), || panic!("rebuilt unchanged catalog"));
+            assert!(Rc::ptr_eq(&original, &cached));
+
+            state.invalidate_models(ProviderKind::Codex);
+            let refreshed = state.cached_detail_items(key, || vec![DetailListItem::Presets; 2_000]);
+            assert!(!Rc::ptr_eq(&original, &refreshed));
+            assert_eq!(state.detail_list_state.logical_scroll_top(), top);
+            state.reset_filter(cx);
+            let cleared = state.cached_detail_items(
+                DetailListKey::Models {
+                    provider: ProviderKind::Codex,
+                    query: state.filter_query.clone(),
+                },
+                Vec::new,
+            );
+            assert!(cleared.is_empty());
+            assert_eq!(
+                state.detail_list_state.logical_scroll_top(),
+                ListOffset::default()
+            );
+        });
+        view.read_with(cx, |catalog, cx| {
+            assert!(catalog.0.filter_input.read(cx).value().is_empty());
+        });
+    }
 
     #[test]
     fn provider_sections_tailor_to_capabilities() {

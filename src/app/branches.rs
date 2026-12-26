@@ -396,9 +396,7 @@ impl Launcher {
         self.branch_create_input
             .update(cx, |input, cx| input.clear(cx));
         let focus = self.branch_create_input.read(cx).focus_handle(cx);
-        window.on_next_frame(move |window, _| {
-            window.on_next_frame(move |window, cx| window.focus(&focus, cx));
-        });
+        crate::ui::menu::focus_after_mount(focus, window);
         cx.notify();
     }
 
@@ -412,9 +410,7 @@ impl Launcher {
         self.branch_picker_mode = BranchPickerMode::Browse;
         self.branch_picker_highlight = None;
         let focus = self.branch_search.read(cx).focus_handle(cx);
-        window.on_next_frame(move |window, _| {
-            window.on_next_frame(move |window, cx| window.focus(&focus, cx));
-        });
+        crate::ui::menu::focus_after_mount(focus, window);
         cx.notify();
     }
 

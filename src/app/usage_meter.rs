@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::usage::{PlanUsage, format_tokens, reset_label};
+use gpui_component::{Sizable as _, alert::Alert};
 
 const USAGE_METER_MENU_ID: &str = "usage-meter";
 
@@ -247,26 +248,11 @@ impl Launcher {
         let provider = session.provider;
         let context = session.context_usage;
         let theme = Theme::current(cx);
-        let plan = self.plan_usage.get(&provider).cloned();
-        let error = self.plan_usage_error.get(&provider).cloned();
-        let panel_error = error.as_ref().map(|error| {
-            if plan.is_some() {
-                self.quota_failure_status(provider)
-            } else {
-                tr!("usage.unavailable", error = error)
-            }
-        });
-        // Fetchable but nothing cached yet: the panel shows a skeleton
-        // whether the fetch is already in flight or lands on the next tick.
-        let plan_loading = self.provider_enabled(provider)
-            && plan.is_none()
-            && error.is_none()
-            && !self.plan_usage_unconfigured.contains(&provider);
-
-        let weak = cx.entity().downgrade();
+        let error = self.plan_usage_error.get(&provider);
+        let weak = cx.weak_entity();
         let handle = self.menu_handle_with(USAGE_METER_MENU_ID, cx, move |open, window, cx| {
             if open {
-                let mut card_focus = None;
+                let mut card_handle = None;
                 let _ = weak.update(cx, |this, cx| {
                     // An opening panel wants fresh numbers; the pump honors
                     // the stale flag on its next tick once the backoff allows.
@@ -276,21 +262,11 @@ impl Launcher {
                         this.plan_usage_stale.insert(provider);
                     }
                     this.maybe_refresh_plan_usage(cx);
-                    card_focus = this
-                        .menus
-                        .borrow()
-                        .get(USAGE_METER_MENU_ID)
-                        .map(|handle| handle.focus_handle().clone());
+                    card_handle = this.menus.borrow().get(USAGE_METER_MENU_ID).cloned();
                     cx.notify();
                 });
-                // The card is deferred, so its focus handle joins the
-                // dispatch tree only after the deferred draw — the same
-                // two-frame wait the menus use. Focused, the card's menu
-                // context is what lets `escape` dismiss it.
-                if let Some(focus) = card_focus {
-                    window.on_next_frame(move |window, _| {
-                        window.on_next_frame(move |window, cx| window.focus(&focus, cx));
-                    });
+                if let Some(card) = card_handle {
+                    card.focus_card_after_open(window);
                 }
             } else {
                 let mut composer_focus = None;
@@ -310,7 +286,7 @@ impl Launcher {
             Some(percent) if percent >= 80.0 => theme.warning,
             _ => theme.gauge,
         };
-        let tooltip = match (&error, percent) {
+        let tooltip = match (error, percent) {
             (Some(error), _) => SharedString::from(tr!("usage.refresh_failed", error = error)),
             (None, Some(percent)) => SharedString::from(tr!(
                 "usage.context_used",
@@ -325,6 +301,10 @@ impl Launcher {
 
         let trigger = div()
             .id("usage-meter")
+            .role(gpui::Role::Button)
+            .aria_label(tooltip.clone())
+            .aria_expanded(handle.is_open())
+            .focus_visible(|style| style.bg(theme.overlay_strong))
             .h(tokens::size::control_xs())
             .px(px(5.0))
             .rounded(tokens::radius::xs())
@@ -338,16 +318,36 @@ impl Launcher {
             .tooltip(Tooltip::text(tooltip))
             .child(context_gauge(percent, theme.border_strong, fill));
 
+        let owner = cx.weak_entity();
         Some(popover(
             trigger,
             &handle,
             MenuAlign::AboveRight,
             move |handle, _, cx| {
+                // This builder runs only for an open card. Borrow the plan
+                // here so ordinary composer frames never clone its lanes.
+                let Some(owner) = owner.upgrade() else {
+                    return div().into_any_element();
+                };
+                let launcher = owner.read(cx);
+                let plan = launcher.plan_usage.get(&provider);
+                let error = launcher.plan_usage_error.get(&provider);
+                let panel_error = error.map(|error| {
+                    if plan.is_some() {
+                        launcher.quota_failure_status(provider)
+                    } else {
+                        tr!("usage.unavailable", error = error)
+                    }
+                });
+                let plan_loading = launcher.provider_enabled(provider)
+                    && plan.is_none()
+                    && error.is_none()
+                    && !launcher.plan_usage_unconfigured.contains(&provider);
                 usage_panel(
                     handle,
                     provider,
                     context,
-                    plan.clone(),
+                    plan,
                     panel_error.as_deref(),
                     plan_loading,
                     cx,
@@ -371,21 +371,38 @@ fn context_percent(usage: ContextUsage) -> Option<f64> {
 /// The trigger glyph backed by `gpui_component::progress::ProgressCircle`:
 /// a ring whose arc fills clockwise as the context window does, over a faint
 /// full track. An unknown fraction draws the track alone.
-fn context_gauge(percent: Option<f64>, _track: Hsla, fill: Hsla) -> impl IntoElement {
-    let value = percent
-        .map(|p| (p as f32).clamp(0.0, 100.0).max(5.0))
-        .unwrap_or(0.0);
-    gpui_component::progress::ProgressCircle::new("usage-meter-gauge")
-        .value(value)
-        .color(fill)
-        .flex_none()
+fn context_gauge(percent: Option<f64>, track: Hsla, fill: Hsla) -> AnyElement {
+    let Some(value) = meter_value(percent) else {
+        // An unknown window has no numeric value to announce to AccessKit.
+        return div()
+            .size_4()
+            .rounded_full()
+            .border_2()
+            .border_color(track)
+            .flex_none()
+            .into_any_element();
+    };
+    crate::ui::motion::meter_reading(
+        value,
+        gpui_component::progress::ProgressCircle::new("usage-meter-gauge")
+            .accessibility_label(tr!("usage.context_window"))
+            .value(value)
+            .color(fill)
+            .flex_none(),
+    )
+}
+
+fn meter_value(percent: Option<f64>) -> Option<f32> {
+    percent
+        .filter(|p| p.is_finite())
+        .map(|p| p.clamp(0., 100.) as f32)
 }
 
 fn usage_panel(
     handle: &ContextMenuHandle,
     provider: ProviderKind,
     context: Option<ContextUsage>,
-    plan: Option<PlanUsage>,
+    plan: Option<&PlanUsage>,
     error: Option<&str>,
     plan_loading: bool,
     cx: &App,
@@ -406,8 +423,7 @@ fn usage_panel(
         .gap(tokens::space::md())
         .text_size(tokens::font::subhead());
 
-    // The context row always renders; a session with nothing measured yet
-    // reads "0" over an empty track, exactly like the CLI's own panel.
+    // Keep the row visible while waiting for the first measurement.
     let usage = context.unwrap_or_default();
     let percent = context_percent(usage);
     let value = match (usage.window, percent) {
@@ -417,7 +433,8 @@ fn usage_panel(
             format_tokens(window)
         ),
         // The transport reports occupancy but not the window size.
-        _ => format_tokens(usage.tokens),
+        _ if context.is_some() => format_tokens(usage.tokens),
+        _ => "—".to_owned(),
     };
     panel = panel.child(
         div()
@@ -442,7 +459,12 @@ fn usage_panel(
                             .child(SharedString::from(value)),
                     ),
             )
-            .child(meter_bar("usage-meter-context", &theme, percent.unwrap_or(0.0))),
+            .child(meter_bar(
+                "usage-meter-context",
+                tr!("usage.context_window"),
+                &theme,
+                percent,
+            )),
     );
     if plan.is_some() || error.is_some() || plan_loading {
         panel = panel.child(h_divider(theme.border));
@@ -450,7 +472,10 @@ fn usage_panel(
 
     if let Some(plan) = plan {
         if let Some(status) = error {
-            panel = panel.child(div().text_color(theme.warning).child(status.to_owned()));
+            panel = panel.child(
+                Alert::warning("usage-panel-warning", SharedString::from(status.to_owned()))
+                    .small(),
+            );
         }
         let header = match &plan.plan_label {
             Some(label) => tr!("usage.plan_limits_named", plan = label),
@@ -471,14 +496,24 @@ fn usage_panel(
                 .child(SharedString::from(header)),
         );
         panel = panel.child(match usage_url {
-            Some(url) => header_row
-                .id("plan-usage-link")
-                .cursor_pointer()
-                .hover(|element| element.opacity(0.8))
-                .tooltip(Tooltip::text(tr!("usage.open_account_settings")))
-                .on_click(move |_, _, cx| cx.open_url(url))
-                .child(icon("icons/arrow-right.svg", 10.0, theme.text_tertiary))
-                .into_any_element(),
+            Some(url) => button(
+                "plan-usage-link",
+                ButtonVariant::Ghost,
+                ButtonSize::Sm,
+                false,
+                &theme,
+            )
+            .role(gpui::Role::Link)
+            .w_full()
+            .p_0()
+            .tooltip(tr!("usage.open_account_settings"))
+            .on_click(move |_, _, cx| cx.open_url(url))
+            .child(header_row.w_full().child(icon(
+                "icons/arrow-right.svg",
+                10.0,
+                theme.text_tertiary,
+            )))
+            .into_any_element(),
             None => header_row.into_any_element(),
         });
         for balance in &plan.balances {
@@ -495,6 +530,7 @@ fn usage_panel(
             );
         }
         for (idx, window) in plan.windows.iter().enumerate() {
+            let label = SharedString::from(window.display_label());
             panel = panel.child(
                 div()
                     .flex()
@@ -514,7 +550,7 @@ fn usage_panel(
                                     .min_w(px(0.0))
                                     .truncate()
                                     .text_color(theme.text)
-                                    .child(SharedString::from(window.display_label())),
+                                    .child(label.clone()),
                             )
                             .children(window.resets_at.map(|resets_at| {
                                 div()
@@ -531,7 +567,12 @@ fn usage_panel(
                                     .child(SharedString::from(format!("{:.0}%", window.percent))),
                             ),
                     )
-                    .child(meter_bar(("usage-meter-plan", idx), &theme, window.percent)),
+                    .child(meter_bar(
+                        ("usage-meter-plan", idx),
+                        label,
+                        &theme,
+                        Some(window.percent),
+                    )),
             );
         }
         for reset in &plan.banked_resets {
@@ -554,22 +595,9 @@ fn usage_panel(
         panel = panel.child(plan_skeleton(&theme));
     } else if let Some(error) = error {
         panel = panel.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_size(tokens::font::subhead())
-                        .text_color(theme.text_tertiary)
-                        .child(tr!("usage.plan_limits")),
-                )
-                .child(
-                    div()
-                        .text_size(tokens::font::subhead())
-                        .text_color(theme.text_secondary)
-                        .child(SharedString::from(error.to_owned())),
-                ),
+            Alert::error("usage-panel-error", SharedString::from(error.to_owned()))
+                .title(tr!("usage.plan_limits"))
+                .small(),
         );
     }
 
@@ -606,19 +634,22 @@ fn plan_skeleton(theme: &Theme) -> AnyElement {
     )
 }
 
-/// A quota bar backed by `gpui_component::progress::Progress`: full-width track,
-/// smooth animated fill proportional to `percent`. A lane in use keeps a visible
-/// sliver even under one percent.
+/// An unknown quota draws only the empty track. Known values, including
+/// sub-percent usage, stay exact in both the fill and the accessibility tree.
 fn meter_bar(
     id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
     theme: &Theme,
-    percent: f64,
-) -> gpui_component::progress::Progress {
-    let clamped = (percent as f32).clamp(0.0, 100.0);
-    let value = if clamped > 0.0 {
-        clamped.max(1.5)
-    } else {
-        0.0
+    percent: Option<f64>,
+) -> AnyElement {
+    let Some(percent) = meter_value(percent) else {
+        return div()
+            .w_full()
+            .h(px(3.0))
+            .flex_none()
+            .rounded_full()
+            .bg(theme.overlay)
+            .into_any_element();
     };
     let fill = if percent >= 95.0 {
         theme.danger
@@ -627,16 +658,101 @@ fn meter_bar(
     } else {
         theme.gauge
     };
-    gpui_component::progress::Progress::new(id)
-        .value(value)
-        .color(fill)
-        .h(px(3.0))
-        .flex_none()
+    crate::ui::motion::meter_reading(
+        percent,
+        gpui_component::progress::Progress::new(id)
+            .accessibility_label(label)
+            .value(percent)
+            .color(fill)
+            .h(px(3.0))
+            .flex_none(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn live_meter_updates_preserve_accessibility_without_animation_frames(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Meters {
+            value: f64,
+        }
+        impl Render for Meters {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = Theme::current(cx);
+                div()
+                    .w(px(180.))
+                    .flex()
+                    .flex_col()
+                    .child(context_gauge(
+                        Some(self.value),
+                        theme.border_strong,
+                        theme.gauge,
+                    ))
+                    .child(meter_bar(
+                        "usage-meter-context",
+                        "Context",
+                        &theme,
+                        Some(self.value),
+                    ))
+                    .child(meter_bar("usage-meter-plan", "Plan", &theme, Some(1.)))
+            }
+        }
+
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (view, cx) = cx.add_window_view(|_, _| Meters { value: 0. });
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let mut ids = None;
+        // Two changing controls cross the fixed plan reading of 1%.
+        // The three meters must remain distinct throughout.
+        for value in [0., 0.5, 0.75, 1., 1.25] {
+            view.update(cx, |meters, cx| {
+                meters.value = value;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert_eq!(window.simulate_next_frame(cx), 0);
+                let tree: serde_json::Value =
+                    serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+                let meters: Vec<_> = tree["nodes"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .filter(|node| node["aria"]["role"] == "ProgressIndicator")
+                    .collect();
+                assert_eq!(meters.len(), 3);
+                let mut current = Vec::new();
+                for node in meters {
+                    let aria = &node["aria"];
+                    let expected = if aria["label"] == "Plan" { 1. } else { value };
+                    assert_eq!(aria["numeric_value"].as_f64(), Some(expected));
+                    current.push((
+                        aria["label"].as_str().unwrap().to_owned(),
+                        node["accesskit_id"].as_str().unwrap().to_owned(),
+                    ));
+                }
+                current.sort();
+                assert_eq!(ids.get_or_insert_with(|| current.clone()), &current);
+            });
+        }
+    }
+
+    #[test]
+    fn meter_values_distinguish_unknown_zero_and_small_measurements() {
+        assert_eq!(meter_value(None), None);
+        assert_eq!(meter_value(Some(f64::NAN)), None);
+        assert_eq!(meter_value(Some(0.)), Some(0.));
+        assert_eq!(meter_value(Some(0.125)), Some(0.125));
+        assert_eq!(meter_value(Some(1.)), Some(1.));
+        assert_eq!(meter_value(Some(200.)), Some(100.));
+        assert_eq!(meter_value(Some(-1.)), Some(0.));
+    }
 
     #[test]
     fn context_percent_caps_at_full_when_provider_over_reports() {

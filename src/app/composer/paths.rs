@@ -400,7 +400,7 @@ impl Launcher {
                             &theme,
                         )
                         .tab_index(0)
-                        .child(tr!("common.cancel"))
+                        .label(tr!("common.cancel"))
                         .on_activation(cx, move |this, _, cx| {
                             cancel.store(true, Ordering::Relaxed);
                             this.path_downloads.remove(&id);

@@ -134,6 +134,11 @@ impl Default for ConversationNavigationRailSnapshot {
     }
 }
 
+struct RailTurnFocus {
+    handle: FocusHandle,
+    _subscriptions: [gpui::Subscription; 2],
+}
+
 pub(super) struct ConversationNavigationRail {
     launcher: Option<WeakEntity<Launcher>>,
     snapshot: ConversationNavigationRailSnapshot,
@@ -141,7 +146,7 @@ pub(super) struct ConversationNavigationRail {
     turn_indexes: HashMap<Uuid, usize>,
     hovered_turn: Option<Uuid>,
     focused_turn: Option<Uuid>,
-    focus_handles: HashMap<Uuid, FocusHandle>,
+    focus_handles: HashMap<Uuid, RailTurnFocus>,
     visual_state: NavigationRailVisualState,
     transition_from: NavigationRailVisualState,
     animation_generation: u64,
@@ -169,6 +174,36 @@ impl ConversationNavigationRail {
         self.launcher = Some(launcher);
     }
 
+    fn element(
+        rail: &Entity<Self>,
+        snapshot: ConversationNavigationRailSnapshot,
+        window: &Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let changed = rail.read(cx).snapshot != snapshot;
+        let visible = snapshot.visible;
+        if changed {
+            rail.update(cx, |rail, cx| rail.set_snapshot(snapshot, cx));
+        }
+        visible.then(|| {
+            // A notify issued during layout may only dirty the next frame.
+            // Render a new active turn immediately, even if scrolling stops.
+            if changed || window.is_a11y_active() {
+                rail.clone().into_any_element()
+            } else {
+                rail.clone()
+                    .cached(
+                        StyleRefinement::default()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                    )
+                    .into_any_element()
+            }
+        })
+    }
+
     fn set_snapshot(
         &mut self,
         snapshot: ConversationNavigationRailSnapshot,
@@ -187,27 +222,6 @@ impl ConversationNavigationRail {
                     .zip(snapshot.turns.iter())
                     .any(|(previous, next)| previous.message_id != next.message_id));
         let active_turn_changed = self.snapshot.active_turn != snapshot.active_turn;
-        if reset {
-            self.hovered_turn = None;
-            self.focused_turn = None;
-            self.focus_handles.clear();
-            self.visual_state = NavigationRailVisualState::default();
-            self.transition_from = NavigationRailVisualState::default();
-            self.animation_generation = self.animation_generation.wrapping_add(1);
-        } else if turn_identity_changed {
-            self.focus_handles.retain(|message_id, _| {
-                snapshot
-                    .turns
-                    .iter()
-                    .any(|turn| turn.message_id == *message_id)
-            });
-            if self
-                .focused_turn
-                .is_some_and(|message_id| !self.focus_handles.contains_key(&message_id))
-            {
-                self.focused_turn = None;
-            }
-        }
         if reset || turn_identity_changed {
             self.turn_list_state
                 .reset_with_uniform_height(snapshot.turns.len(), px(NAVIGATION_RAIL_TURN_HEIGHT));
@@ -219,6 +233,26 @@ impl ConversationNavigationRail {
                     .enumerate()
                     .map(|(index, turn)| (turn.message_id, index)),
             );
+        }
+        if reset {
+            self.hovered_turn = None;
+            self.focused_turn = None;
+            self.focus_handles.clear();
+            self.visual_state = NavigationRailVisualState::default();
+            self.transition_from = NavigationRailVisualState::default();
+            self.animation_generation = self.animation_generation.wrapping_add(1);
+        } else if turn_identity_changed {
+            self.focus_handles
+                .retain(|id, _| self.turn_indexes.contains_key(id));
+            self.hovered_turn = self
+                .hovered_turn
+                .filter(|id| self.turn_indexes.contains_key(id));
+            if self
+                .focused_turn
+                .is_some_and(|message_id| !self.focus_handles.contains_key(&message_id))
+            {
+                self.focused_turn = None;
+            }
         }
         self.snapshot = snapshot;
         if (reset || turn_identity_changed || active_turn_changed)
@@ -254,7 +288,7 @@ impl Launcher {
         chat_viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.sync_transcript_rows();
+        self.sync_transcript_rows_for_render();
         self.sync_transcript_layout_width(window);
         self.apply_pending_transcript_search_reveal(window, cx);
         let search_bar = self.render_transcript_search_bar(chat_viewport_width, cx);
@@ -293,8 +327,6 @@ impl Launcher {
             });
             self.transcript_is_scrolled.set(false);
         }
-        let entity = cx.entity().downgrade();
-        let scrollbar_handle = transcript_rows.clone();
         let viewport_bounds = transcript_rows.viewport_bounds();
         let transcript_scrollable = viewport_bounds.size.height > Pixels::ZERO
             && transcript_rows.max_offset_for_scrollbar().y > px(0.5);
@@ -343,41 +375,27 @@ impl Launcher {
                 .flex()
                 .justify_center()
                 .child(
-                    div()
-                        .id("transcript-scroll-to-bottom")
-                        .track_focus(&focus)
-                        .tab_index(0)
-                        .size(px(34.0))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(theme.border_strong)
-                        .bg(theme.raised)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .focus_visible(|style| style.border_color(theme.accent))
-                        .hover(|style| style.bg(theme.composer))
-                        .active(|style| style.bg(theme.overlay_strong))
-                        .child(icon(
-                            "icons/arrow-down.svg",
-                            tokens::size::ICON_MD,
-                            theme.text,
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.scroll_transcript_to_bottom(cx);
-                            cx.stop_propagation();
-                        }))
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                this.scroll_transcript_to_bottom(cx);
-                                cx.stop_propagation();
-                            }
-                        })),
+                    outlined_icon_button(
+                        "transcript-scroll-to-bottom",
+                        ButtonSize::Md,
+                        false,
+                        &theme,
+                    )
+                    .track_focus(&focus)
+                    .size(px(34.0))
+                    .rounded(px(999.0))
+                    .border_color(theme.border_strong)
+                    .bg(theme.raised)
+                    .tooltip(tr!("transcript.scroll_to_bottom"))
+                    .child(icon(
+                        "icons/arrow-down.svg",
+                        tokens::size::ICON_MD,
+                        theme.text,
+                    ))
+                    .on_activation(cx, |this, _, cx| this.scroll_transcript_to_bottom(cx)),
                 )
         });
-        const NAVIGATION_RAIL_ENABLED: bool = true;
-        let navigation_rail = NAVIGATION_RAIL_ENABLED.then(|| {
+        let navigation_rail = {
             let viewport_size = viewport_bounds.size;
             let navigation_turns = self.navigation_turns_for_current_rows();
             let navigation_rail_visible = should_show_navigation_rail(
@@ -406,19 +424,13 @@ impl Launcher {
                 reset_generation: self.navigation_rail_reset_generation.get(),
                 theme_is_dark: Theme::current(cx).is_dark,
             };
-            if self.navigation_rail.read(cx).snapshot != navigation_rail_snapshot {
-                self.navigation_rail.update(cx, |rail, cx| {
-                    rail.set_snapshot(navigation_rail_snapshot, cx)
-                });
-            }
-            self.navigation_rail.clone().cached(
-                StyleRefinement::default()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
+            ConversationNavigationRail::element(
+                &self.navigation_rail,
+                navigation_rail_snapshot,
+                window,
+                cx,
             )
-        });
+        };
         let transcript_focus = self.transcript_focus.clone();
         div()
             .flex_1()
@@ -433,6 +445,31 @@ impl Launcher {
                     window.focus(&this.transcript_focus, cx);
                 }),
             )
+            // A missed cached view forces GPUI to refresh all of its descendants.
+            // Keep these siblings so list motion can replay the stationary rail.
+            .child(
+                self.transcript_pane
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            )
+            .children(navigation_rail)
+            .children(scroll_to_bottom)
+            .children(search_bar)
+            .into_any_element()
+    }
+
+    pub(super) fn transcript_pane_content(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let entity = cx.entity().downgrade();
+        let transcript_rows = self.active_transcript_rows().clone();
+        let scrollbar_handle = transcript_rows.clone();
+        let anchor_end_space = self.transcript_anchor_end_space.get();
+        div()
+            .size_full()
+            .relative()
             // Painted before any row, so the frame's selection registry holds
             // exactly the text elements this frame put on screen, in order.
             .child(md::render::frame_reset(self.transcript_selection.clone()))
@@ -450,14 +487,11 @@ impl Launcher {
                 transcript_rows,
                 anchor_end_space,
             ))
-            .children(navigation_rail)
-            .children(scroll_to_bottom)
             .child(scrollbar::vertical(
                 &scrollbar_handle,
                 &self.transcript_scrollbar,
             ))
             .child(self.transcript_selection_input())
-            .children(search_bar)
             .into_any_element()
     }
 
@@ -555,6 +589,10 @@ impl Launcher {
 
 impl Render for ConversationNavigationRail {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep the last painted viewport and the keyboard cursor. Detached
+        // per-turn listeners would otherwise run even after changing sessions.
+        self.focus_handles
+            .retain(|_, entry| entry.handle.is_rendered(window) || entry.handle.is_focused(window));
         if !self.snapshot.visible {
             return div().into_any_element();
         }
@@ -759,8 +797,9 @@ impl ConversationNavigationRail {
             return div().into_any_element();
         };
         let message_id = turn.message_id;
+        let prompt = turn.prompt.clone();
         let theme = Theme::current(cx);
-        let focus_handle = self.navigation_rail_focus_handle(message_id, window, cx);
+        let focus_handle = self.navigation_rail_focus_handle(message_id, turn_index, window, cx);
         let from_width = NAVIGATION_RAIL_TICK_WIDTH
             * navigation_rail_scale(turn_index, from_emphasized_turn_index);
         let to_width =
@@ -777,23 +816,23 @@ impl ConversationNavigationRail {
             theme.text_ghost.opacity(NAVIGATION_RAIL_INACTIVE_OPACITY)
         };
         let click_focus = focus_handle.clone();
-        let animation_id = SharedString::from(format!(
-            "conversation-navigation-tick-animation-{message_id}-{animation_generation}"
-        ));
         let tick = div()
             .h(px(NAVIGATION_RAIL_TICK_HEIGHT))
             .rounded_full()
-            .bg(tick_color)
-            .with_animation(
-                animation_id,
+            .bg(tick_color);
+        let tick = if from_width == to_width {
+            tick.w(px(to_width)).into_any_element()
+        } else {
+            tick.with_animation(
+                ("tick", animation_generation as usize),
                 Animation::new(NAVIGATION_RAIL_ANIMATION_DURATION).with_easing(ease_out_quint()),
                 move |element, delta| element.w(px(from_width + (to_width - from_width) * delta)),
-            );
+            )
+            .into_any_element()
+        };
 
         div()
-            .id(SharedString::from(format!(
-                "conversation-navigation-turn-hit-{message_id}"
-            )))
+            .id(message_id)
             .w(px(NAVIGATION_RAIL_WIDTH))
             .h(px(NAVIGATION_RAIL_TURN_HEIGHT))
             .flex_none()
@@ -814,9 +853,7 @@ impl ConversationNavigationRail {
             }))
             .child(
                 div()
-                    .id(SharedString::from(format!(
-                        "conversation-navigation-turn-focus-{message_id}"
-                    )))
+                    .id("turn-focus")
                     .w(px(NAVIGATION_RAIL_TICK_WIDTH + 4.0))
                     .h(px(8.0))
                     .ml(px(-2.0))
@@ -827,8 +864,10 @@ impl ConversationNavigationRail {
                     .border_1()
                     .border_color(gpui::transparent_black())
                     .track_focus(&focus_handle)
-                    .tab_index(turn_index as isize)
+                    .role(gpui::Role::Button)
+                    .aria_label(prompt)
                     .focus_visible(|style| style.border_color(theme.accent))
+                    .on_activation(cx, move |this, _, cx| this.activate_turn(message_id, cx))
                     .on_key_down(cx.listener(move |this, event, window, cx| {
                         this.navigation_rail_key_down(message_id, event, window, cx);
                     }))
@@ -840,27 +879,42 @@ impl ConversationNavigationRail {
     fn navigation_rail_focus_handle(
         &mut self,
         message_id: Uuid,
+        turn_index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> FocusHandle {
-        if let Some(focus_handle) = self.focus_handles.get(&message_id).cloned() {
-            return focus_handle;
+        let tab_index = turn_index as isize;
+        if let Some(entry) = self.focus_handles.get_mut(&message_id) {
+            if entry.handle.tab_index != tab_index {
+                entry.handle = entry.handle.clone().tab_index(tab_index);
+            }
+            return entry.handle.clone();
         }
 
-        let focus_handle = cx.focus_handle();
-        cx.on_focus(&focus_handle, window, move |this: &mut Self, _, cx| {
-            this.focused_turn = Some(message_id);
-            cx.notify();
-        })
-        .detach();
-        cx.on_blur(&focus_handle, window, move |this: &mut Self, _, cx| {
-            if this.focused_turn == Some(message_id) {
-                this.focused_turn = None;
-            }
-            cx.notify();
-        })
-        .detach();
-        self.focus_handles.insert(message_id, focus_handle.clone());
+        let focus_handle = cx.focus_handle().tab_index(tab_index).tab_stop(true);
+        let owner = cx.weak_entity();
+        let focus = window.on_focus_in(&focus_handle, cx, move |_, cx| {
+            let _ = owner.update(cx, |this, cx| {
+                this.focused_turn = Some(message_id);
+                cx.notify();
+            });
+        });
+        let owner = cx.weak_entity();
+        let blur = window.on_focus_out(&focus_handle, cx, move |_, _, cx| {
+            let _ = owner.update(cx, |this, cx| {
+                if this.focused_turn == Some(message_id) {
+                    this.focused_turn = None;
+                    cx.notify();
+                }
+            });
+        });
+        self.focus_handles.insert(
+            message_id,
+            RailTurnFocus {
+                handle: focus_handle.clone(),
+                _subscriptions: [focus, blur],
+            },
+        );
         focus_handle
     }
 
@@ -885,11 +939,6 @@ impl ConversationNavigationRail {
             "down" => Some((turn_index + 1).min(turn_count - 1)),
             "home" => Some(0),
             "end" => Some(turn_count - 1),
-            "enter" | "space" => {
-                self.activate_turn(message_id, cx);
-                cx.stop_propagation();
-                return;
-            }
             _ => None,
         };
         let Some(target_turn) = target_turn else {
@@ -897,7 +946,8 @@ impl ConversationNavigationRail {
         };
         self.turn_list_state.scroll_to_reveal_item(target_turn);
         let target_message_id = turns[target_turn].message_id;
-        let focus_handle = self.navigation_rail_focus_handle(target_message_id, window, cx);
+        let focus_handle =
+            self.navigation_rail_focus_handle(target_message_id, target_turn, window, cx);
         focus_handle.focus(window, cx);
         cx.notify();
         cx.stop_propagation();
@@ -1002,39 +1052,19 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let focus = self.transcript_control_focus(id.clone(), cx);
-        let key_path = path.clone();
-        div()
-            .id(SharedString::from(id))
-            .track_focus(&focus)
-            .tab_index(0)
-            .size(tokens::size::control_xs())
-            .flex_none()
-            .rounded(tokens::radius::xs())
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .focus_visible(|button| button.bg(theme.overlay_strong))
-            .hover(|button| button.bg(theme.overlay))
-            .active(|button| button.bg(theme.overlay_strong))
-            .child(icon(
-                "icons/file-bottom-left-arrow.svg",
-                14.0,
-                theme.text_ghost,
-            ))
-            .tooltip(Tooltip::text(tr!("activity.open_file")))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.open_activity_file(&path, cx);
-            }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.open_activity_file(&key_path, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .into_any_element()
+        icon_button(
+            SharedString::from(id),
+            "icons/file-bottom-left-arrow.svg",
+            *theme,
+        )
+        .track_focus(&focus)
+        .size(tokens::size::control_xs())
+        .min_w(tokens::size::control_xs())
+        .rounded(tokens::radius::xs())
+        .tooltip(tr!("activity.open_file"))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_activation(cx, move |this, _, cx| this.open_activity_file(&path, cx))
+        .into_any_element()
     }
 
     pub(super) fn clear_expanded_activities(&mut self) {
@@ -1267,7 +1297,10 @@ impl Launcher {
                 theme,
                 message,
                 footer_time.unwrap_or(message.created_at),
-                copy_content,
+                MessageCopySource {
+                    index: message_index,
+                    answer: Some(copy_content),
+                },
                 copied,
                 group_name,
                 force_visible,
@@ -1305,41 +1338,31 @@ impl Launcher {
             .gap(px(10.0))
             .child(h_divider(theme.border).flex_1())
             .child(
-                div()
-                    .id(SharedString::from(key))
-                    .track_focus(&focus)
-                    .tab_index(0)
-                    .focus_visible(|style| style.bg(theme.overlay_strong))
-                    .h(px(24.0))
-                    .px(px(2.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .cursor_pointer()
-                    .text_size(tokens::font::subhead())
-                    .line_height(tokens::font::subhead_line())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text_tertiary)
-                    .child(SharedString::from(label))
-                    .child(icon(
-                        if expanded {
-                            "icons/chevron-down.svg"
-                        } else {
-                            "icons/chevron-right.svg"
-                        },
-                        11.5,
-                        theme.text_tertiary,
-                    ))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_turn_fold(response_id, expanded, cx);
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.toggle_turn_fold(response_id, expanded, cx);
-                            cx.stop_propagation();
-                        }
-                    })),
+                button(
+                    SharedString::from(key),
+                    ButtonVariant::Ghost,
+                    ButtonSize::Sm,
+                    false,
+                    theme,
+                )
+                .track_focus(&focus)
+                .aria_expanded(expanded)
+                .px(px(2.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_tertiary)
+                .label(label)
+                .child(icon(
+                    if expanded {
+                        "icons/chevron-down.svg"
+                    } else {
+                        "icons/chevron-right.svg"
+                    },
+                    11.5,
+                    theme.text_tertiary,
+                ))
+                .on_activation(cx, move |this, _, cx| {
+                    this.toggle_turn_fold(response_id, expanded, cx);
+                }),
             )
             .child(h_divider(theme.border).flex_1())
             .into_any_element()
@@ -1473,47 +1496,41 @@ impl Launcher {
             .flex_col()
             .gap(px(4.0))
             .child(
-                div()
-                    .id(SharedString::from(format!("activity-toggle-{block_index}")))
-                    .track_focus(&header_focus)
-                    .tab_index(0)
-                    .w_full()
-                    .min_w_0()
-                    .h(px(26.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_size(tokens::font::subhead())
-                    .line_height(tokens::font::subhead_line())
-                    .cursor_pointer()
-                    .focus_visible(|style| style.text_color(theme.text))
-                    .hover(|style| style.text_color(theme.text))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_secondary)
-                            .child(SharedString::from(header_title)),
-                    )
-                    .child(icon(
-                        if expanded {
-                            "icons/chevron-down.svg"
-                        } else {
-                            "icons/chevron-right.svg"
-                        },
-                        10.0,
-                        theme.text_tertiary,
-                    ))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_activities(block_index, expanded, cx);
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.toggle_activities(block_index, expanded, cx);
-                            cx.stop_propagation();
-                        }
-                    })),
+                button(
+                    SharedString::from(format!("activity-toggle-{block_index}")),
+                    ButtonVariant::Ghost,
+                    ButtonSize::Sm,
+                    false,
+                    theme,
+                )
+                .track_focus(&header_focus)
+                .aria_expanded(expanded)
+                .accessibility_label(header_title.clone())
+                .w_full()
+                .min_w_0()
+                .h(px(26.0))
+                .p_0()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .child(SharedString::from(header_title)),
+                )
+                .child(icon(
+                    if expanded {
+                        "icons/chevron-down.svg"
+                    } else {
+                        "icons/chevron-right.svg"
+                    },
+                    10.0,
+                    theme.text_tertiary,
+                ))
+                .child(div().flex_1())
+                .on_activation(cx, move |this, _, cx| {
+                    this.toggle_activities(block_index, expanded, cx);
+                }),
             );
         if !expanded {
             return cluster.into_any_element();
@@ -1553,58 +1570,51 @@ impl Launcher {
                 .map(|(session_id, work, multiple)| {
                     let key = work.key.clone();
                     let status = work.status;
-                    let click_key = key.clone();
                     let control = format!(
                         "activity-background-{id}-{}-{}",
                         key.kind as u8, key.provider_id
                     );
                     let focus = self.transcript_control_focus(control.clone(), cx);
                     let color = work_status_color(status, *theme);
-                    div()
-                        .id(SharedString::from(control))
-                        .track_focus(&focus)
-                        .tab_index(0)
-                        .h(tokens::size::control_xs())
-                        .px(px(6.0))
-                        .rounded(tokens::radius::xs())
-                        .border_1()
-                        .border_color(theme.border)
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .text_size(tokens::font::caption())
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color)
-                        .focus_visible(|style| style.border_color(theme.accent))
-                        .hover(|style| style.bg(theme.overlay_strong))
-                        .when(multiple, |button| {
-                            button
-                                .w_full()
-                                .h(tokens::size::control_md())
-                                .gap(px(6.0))
-                                .child(icon(work_kind_icon(key.kind), 12.0, theme.text_secondary))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(theme.text_secondary)
-                                        .child(single_line_label(&work.title)),
-                                )
-                        })
-                        .child(work_status_label(status))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.open_background_work_surface(session_id, click_key.clone(), cx);
-                        }))
-                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                this.open_background_work_surface(session_id, key.clone(), cx);
-                                cx.stop_propagation();
-                            }
-                        }))
+                    let status_label = work_status_label(status);
+                    let title = single_line_label(&work.title);
+                    button(
+                        SharedString::from(control),
+                        ButtonVariant::Ghost,
+                        ButtonSize::Sm,
+                        false,
+                        theme,
+                    )
+                    .track_focus(&focus)
+                    .accessibility_label(format!("{title} · {status_label}"))
+                    .h(tokens::size::control_xs())
+                    .px(px(6.0))
+                    .rounded(tokens::radius::xs())
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_size(tokens::font::caption())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color)
+                    .when(multiple, |button| {
+                        button
+                            .w_full()
+                            .h(tokens::size::control_md())
+                            .gap(px(6.0))
+                            .child(icon(work_kind_icon(key.kind), 12.0, theme.text_secondary))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(theme.text_secondary)
+                                    .child(title),
+                            )
+                    })
+                    .child(status_label)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_activation(cx, move |this, _, cx| {
+                        this.open_background_work_surface(session_id, key.clone(), cx);
+                    })
                 })
                 .collect::<Vec<_>>();
             let background_badge = if badges.len() == 1 {
@@ -1655,7 +1665,6 @@ impl Launcher {
                     .get(&id)
                     .copied()
                     .unwrap_or(reasoning_live);
-            let item_focus = self.transcript_control_focus(format!("activity-item-{id}"), cx);
             let activity_inner_radius = px(tokens::radius::concentric(tokens::radius::MD, 1.0));
             let mut item = div()
                 .w_full()
@@ -1692,9 +1701,18 @@ impl Launcher {
                         .line_height(tokens::font::subhead_line())
                         .when(has_detail, |element| {
                             element
-                                .track_focus(&item_focus)
-                                .tab_index(0)
+                                .track_focus(
+                                    &self
+                                        .transcript_control_focus(format!("activity-item-{id}"), cx)
+                                        .tab_stop(true),
+                                )
+                                .role(gpui::Role::Button)
+                                .aria_label(action_label.clone())
+                                .aria_expanded(item_expanded)
                                 .cursor_pointer()
+                                .on_activation(cx, move |this, _, cx| {
+                                    this.toggle_activity_item(id, item_expanded, cx);
+                                })
                                 .focus_visible(|element| element.bg(activity_hover_surface))
                                 .hover(|element| element.bg(activity_hover_surface))
                                 .active(|element| element.bg(activity_active_surface))
@@ -1758,20 +1776,7 @@ impl Launcher {
                                 .when(!activity.complete && !activity.failed, |element| {
                                     element.child(pulse_dot(5.0, theme.accent))
                                 })
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if has_detail {
-                                this.toggle_activity_item(id, item_expanded, cx);
-                            }
-                        }))
-                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                            if has_detail
-                                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                            {
-                                this.toggle_activity_item(id, item_expanded, cx);
-                                cx.stop_propagation();
-                            }
-                        })),
+                        }),
                 )
                 .when(!badges.is_empty(), |item| {
                     item.child(
@@ -1964,44 +1969,35 @@ impl Launcher {
                         } else {
                             tr!("common.copy_named", name = label.to_lowercase())
                         });
-                        section_view = section_view.child(
-                            div()
-                                .h(px(20.0))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.text_secondary)
-                                        .child(label),
-                                )
-                                .when(can_copy && !content.is_empty(), |header| {
-                                    header.child(
+                        section_view =
+                            section_view.child(
+                                div()
+                                    .h(px(20.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
                                         div()
-                                            .id(SharedString::from(copy_id))
-                                            .track_focus(&copy_focus)
-                                            .tab_index(0)
-                                            .tab_stop(true)
-                                            .focus_visible(|style| style.bg(theme.overlay_strong))
-                                            .size(tokens::size::control_xs())
-                                            .rounded(tokens::radius::xs())
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|button| button.bg(theme.overlay))
-                                            .active(|button| button.bg(theme.overlay_strong))
-                                            .child(icon(
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_secondary)
+                                            .child(label),
+                                    )
+                                    .when(can_copy && !content.is_empty(), |header| {
+                                        header.child(
+                                            icon_button(
+                                                SharedString::from(copy_id),
                                                 if copied {
                                                     "icons/check.svg"
                                                 } else {
                                                     "icons/copy.svg"
                                                 },
-                                                11.0,
-                                                theme.text_ghost,
-                                            ))
-                                            .tooltip(Tooltip::text(copy_tooltip.clone()))
+                                                *theme,
+                                            )
+                                            .track_focus(&copy_focus)
+                                            .size(tokens::size::control_xs())
+                                            .min_w(tokens::size::control_xs())
+                                            .rounded(tokens::radius::xs())
+                                            .tooltip(copy_tooltip)
                                             .on_activation(cx, move |this, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     copy_content.to_string(),
@@ -2012,9 +2008,9 @@ impl Launcher {
                                                     cx,
                                                 );
                                             }),
-                                    )
-                                }),
-                        );
+                                        )
+                                    }),
+                            );
                     }
                     if is_output
                         && activity.output_ref.is_some()
@@ -2596,11 +2592,14 @@ mod navigation_rail_scroll_tests {
 
     struct NavigationRailScrollHarness {
         rail: Entity<ConversationNavigationRail>,
+        snapshot: ConversationNavigationRailSnapshot,
         transcript: ListState,
     }
 
     impl Render for NavigationRailScrollHarness {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let rail =
+                ConversationNavigationRail::element(&self.rail, self.snapshot.clone(), window, cx);
             div()
                 .size_full()
                 .relative()
@@ -2612,8 +2611,131 @@ mod navigation_rail_scroll_tests {
                     self.transcript.clone(),
                     Pixels::ZERO,
                 ))
-                .child(self.rail.clone())
+                .children(rail)
         }
+    }
+
+    #[gpui::test]
+    fn cached_rail_tracks_active_turn_and_keyboard_navigation(cx: &mut TestAppContext) {
+        let turns = Rc::new(
+            (0..2000)
+                .map(|index| TranscriptNavigationTurn {
+                    message_id: Uuid::new_v4(),
+                    message_index: index,
+                    row_index: index,
+                    prompt: format!("Prompt {index}"),
+                    response: String::new(),
+                })
+                .collect::<Vec<_>>(),
+        );
+        let first = turns[0].message_id;
+        let last = turns.last().unwrap().message_id;
+        let (harness, cx) = cx.add_window_view(|_, cx| NavigationRailScrollHarness {
+            rail: cx.new(|_| ConversationNavigationRail::new()),
+            snapshot: ConversationNavigationRailSnapshot {
+                visible: true,
+                turns,
+                viewport_height: 600.,
+                active_turn: Some(first),
+                ..Default::default()
+            },
+            transcript: ListState::new(0, ListAlignment::Top, px(24.)),
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let rail = cx.read_entity(&harness, |view, _| view.rail.clone());
+        // Warm the cache, then jump across the virtualized range and stop.
+        for _ in 0..3 {
+            harness.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        cx.read_entity(&rail, |rail, _| {
+            assert!(!rail.focus_handles.contains_key(&last))
+        });
+        harness.update(cx, |view, cx| {
+            view.snapshot.active_turn = Some(last);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let focus = cx.read_entity(&rail, |rail, _| rail.focus_handles[&last].handle.clone());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("home");
+        cx.run_until_parked();
+        cx.read_entity(&rail, |rail, _| assert_eq!(rail.focused_turn, Some(first)));
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        cx.read_entity(&rail, |rail, _| assert_eq!(rail.focused_turn, Some(last)));
+    }
+
+    #[gpui::test]
+    fn rail_focus_listeners_follow_the_viewport_and_session(cx: &mut TestAppContext) {
+        let turns = Rc::new(
+            (0..2000)
+                .map(|index| TranscriptNavigationTurn {
+                    message_id: Uuid::new_v4(),
+                    message_index: index,
+                    row_index: index,
+                    prompt: format!("Prompt {index}"),
+                    response: String::new(),
+                })
+                .collect::<Vec<_>>(),
+        );
+        let (rail, cx) = cx.add_window_view(|_, cx| {
+            let mut rail = ConversationNavigationRail::new();
+            rail.set_snapshot(
+                ConversationNavigationRailSnapshot {
+                    visible: true,
+                    turns: turns.clone(),
+                    viewport_height: 600.,
+                    ..Default::default()
+                },
+                cx,
+            );
+            rail
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let first = turns[0].message_id;
+        let focus = cx.read_entity(&rail, |rail, _| rail.focus_handles[&first].handle.clone());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.run_until_parked();
+        cx.read_entity(&rail, |rail, _| assert_eq!(rail.focused_turn, Some(first)));
+        cx.update(|window, cx| window.blur(cx));
+        for turn in turns.iter().step_by(200).skip(1) {
+            cx.update(|_, cx| {
+                rail.update(cx, |rail, cx| {
+                    rail.set_snapshot(
+                        ConversationNavigationRailSnapshot {
+                            visible: true,
+                            turns: turns.clone(),
+                            active_turn: Some(turn.message_id),
+                            viewport_height: 600.,
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                })
+            });
+            cx.run_until_parked();
+        }
+        cx.read_entity(&rail, |rail, _| {
+            assert_eq!(rail.focused_turn, None);
+            assert!(!rail.focus_handles.contains_key(&first));
+            assert!(!rail.focus_handles.is_empty() && rail.focus_handles.len() < 200);
+        });
+        cx.update(|_, cx| {
+            rail.update(cx, |rail, cx| {
+                rail.set_snapshot(
+                    ConversationNavigationRailSnapshot {
+                        reset_generation: 1,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                assert!(rail.focus_handles.is_empty());
+            })
+        });
     }
 
     #[gpui::test]
@@ -2635,23 +2757,14 @@ mod navigation_rail_scroll_tests {
                     response: String::new(),
                 })
                 .collect::<Vec<_>>();
-            let rail = cx.new(|cx| {
-                let mut rail = ConversationNavigationRail::new();
-                rail.set_snapshot(
-                    ConversationNavigationRailSnapshot {
-                        visible: true,
-                        turns: Rc::new(turns),
-                        viewport_height: 600.0,
-                        active_turn: None,
-                        reset_generation: 0,
-                        theme_is_dark: true,
-                    },
-                    cx,
-                );
-                rail
-            });
             NavigationRailScrollHarness {
-                rail,
+                rail: cx.new(|_| ConversationNavigationRail::new()),
+                snapshot: ConversationNavigationRailSnapshot {
+                    visible: true,
+                    turns: Rc::new(turns),
+                    viewport_height: 600.0,
+                    ..Default::default()
+                },
                 transcript: transcript_for_view,
             }
         });

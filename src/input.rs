@@ -685,7 +685,6 @@ pub struct TextInput {
     mode: FieldMode,
     read_only: bool,
     password: bool,
-    tab_stop: bool,
     /// Enter submits this multi-line field instead of inserting a newline;
     /// Shift+Enter still breaks the line. (One-line fields always submit.)
     submit_on_enter: bool,
@@ -747,10 +746,9 @@ pub struct TextInput {
     /// one visual row or the start of the next, so the offset alone is not
     /// enough to reproduce native textarea movement or paint its caret.
     vertical_navigation: Option<VerticalNavigation>,
-    /// Sent prompts the composer can recall, oldest first. Empty on every
-    /// other field. Not a second log: the session already stores these.
-    sent_prompts: Rc<[ComposerDraft]>,
-    /// An in-progress Up/Down walk over `sent_prompts`, plus the draft that
+    /// Only the composer reads prompt history, once when a walk starts.
+    prompt_history: Option<PromptHistorySource>,
+    /// An in-progress Up/Down walk over a snapshot, plus the draft that
     /// was on screen when the walk started. `None` once the caret moves or
     /// the walk reaches either end.
     prompt_recall: Option<PromptRecall>,
@@ -776,7 +774,23 @@ struct LayoutMetrics {
     line_height: Pixels,
     text_origin: Point<Pixels>,
     wrap_width: Option<Pixels>,
+    // Only editor gutters need these offsets. Keep them across scrolling and
+    // selection repaints, which change text_origin but not line wrapping.
+    gutter_offsets: std::cell::OnceCell<Rc<[Pixels]>>,
 }
+
+impl LayoutMetrics {
+    fn same_wrapping(&self, next: &Self) -> bool {
+        std::ptr::eq::<str>(&*self.content, &*next.content)
+            && self.is_placeholder == next.is_placeholder
+            && self.font == next.font
+            && self.font_size == next.font_size
+            && self.line_height == next.line_height
+            && self.wrap_width == next.wrap_width
+    }
+}
+
+type PromptHistorySource = Box<dyn Fn(&App) -> Rc<[ComposerDraft]>>;
 
 #[derive(Clone)]
 struct PromptRecall {
@@ -828,7 +842,6 @@ impl TextInput {
             mode: FieldMode::SingleLine,
             read_only: false,
             password: false,
-            tab_stop: false,
             submit_on_enter: false,
             auto_height: false,
             accepts_media_paste: false,
@@ -853,7 +866,7 @@ impl TextInput {
             last_layout: None,
             last_layout_metrics: None,
             vertical_navigation: None,
-            sent_prompts: Rc::default(),
+            prompt_history: None,
             prompt_recall: None,
             is_selecting: false,
             selected_word_range: None,
@@ -983,13 +996,13 @@ impl TextInput {
 
     /// Include this field in the containing dialog's keyboard traversal.
     pub fn tab_stop(mut self) -> Self {
-        self.tab_stop = true;
+        self.focus_handle = self.focus_handle.tab_stop(true);
         self
     }
 
     pub fn password(mut self) -> Self {
         self.password = true;
-        self
+        self.tab_stop()
     }
 
     // GPUI indexes shaped text in UTF-8 bytes. The mask has one bullet per scalar.
@@ -1178,21 +1191,35 @@ impl TextInput {
         Some((position, layout.line_height()))
     }
 
-    /// Height of each logical line as laid out, so a gutter can put one number
-    /// per line even when soft wrap gives a line several visual rows.
-    ///
-    /// Read from the previous frame's layout — a gutter is therefore one frame
-    /// behind a reflow, which is invisible next to the reflow itself.
-    pub fn wrapped_line_heights(&self) -> Vec<Pixels> {
-        let Some(layout) = self.last_layout.as_ref() else {
-            return Vec::new();
-        };
-        let line_height = layout.line_height();
-        layout
-            .line_layouts()
-            .iter()
-            .map(|line| line_height * (line.wrap_boundaries().len() + 1) as f32)
-            .collect()
+    /// Logical line starts followed by a sentinel at the bottom of the file.
+    /// GPUI clones every line in line_layouts(), so only call it once per
+    /// reflow. Until new content has painted, estimate one row per line.
+    pub fn wrapped_line_offsets(&self, fallback: Pixels) -> Rc<[Pixels]> {
+        if let (Some(layout), Some(metrics)) = (&self.last_layout, &self.last_layout_metrics)
+            && std::ptr::eq::<str>(&*metrics.content, &*self.content)
+            && !metrics.is_placeholder
+            && metrics.line_height == fallback
+        {
+            return metrics
+                .gutter_offsets
+                .get_or_init(|| {
+                    let lines = layout.line_layouts();
+                    let mut offsets = Vec::with_capacity(lines.len() + 1);
+                    let mut y = Pixels::ZERO;
+                    offsets.push(y);
+                    for line in lines {
+                        y += metrics.line_height * (line.wrap_boundaries().len() + 1) as f32;
+                        offsets.push(y);
+                    }
+                    if offsets.len() == 1 {
+                        offsets.push(fallback);
+                    }
+                    offsets.into()
+                })
+                .clone();
+        }
+        let count = self.content.split('\n').count();
+        (0..=count).map(|index| fallback * index as f32).collect()
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
@@ -1370,15 +1397,16 @@ impl TextInput {
             return true;
         }
 
-        if down
-            || self.cursor_offset() != 0
-            || !self.selected_range.is_empty()
-            || self.sent_prompts.is_empty()
-        {
+        if down || self.cursor_offset() != 0 || !self.selected_range.is_empty() {
             return false;
         }
-        let prompts = self.sent_prompts.clone();
-        let index = prompts.len() - 1;
+        let Some(history) = &self.prompt_history else {
+            return false;
+        };
+        let prompts = history(cx);
+        let Some(index) = prompts.len().checked_sub(1) else {
+            return false;
+        };
         let text = prompts[index].clone();
         self.prompt_recall = Some(PromptRecall {
             draft: path_tags::expand(&self.content, &self.path_spans, 0..self.content.len()),
@@ -3211,7 +3239,8 @@ impl Element for InputElement {
         let line_height = text_layout.line_height();
         let wrap_width =
             (self.input.read(cx).mode == FieldMode::MultiLine).then_some(bounds.size.width);
-        let metrics = LayoutMetrics {
+        let mut metrics = LayoutMetrics {
+            gutter_offsets: Default::default(),
             content: layout_state.content.clone(),
             is_placeholder: layout_state.is_placeholder,
             font: layout_state.font.clone(),
@@ -3221,6 +3250,11 @@ impl Element for InputElement {
             wrap_width,
         };
         self.input.update(cx, |input, _| {
+            if let Some(previous) = &mut input.last_layout_metrics
+                && previous.same_wrapping(&metrics)
+            {
+                metrics.gutter_offsets = std::mem::take(&mut previous.gutter_offsets);
+            }
             input.last_layout = Some(text_layout);
             input.last_layout_metrics = Some(metrics);
         });
@@ -3241,7 +3275,23 @@ impl Render for TextInput {
             .key_context("TextInput")
             .id("composer-field")
             .track_focus(&self.focus_handle(cx))
-            .when(self.password || self.tab_stop, |field| field.tab_index(0))
+            .role(if self.password {
+                gpui::Role::PasswordInput
+            } else if self.mode == FieldMode::MultiLine {
+                gpui::Role::MultilineTextInput
+            } else {
+                gpui::Role::TextInput
+            })
+            .when(!self.placeholder.is_empty(), |field| {
+                field
+                    .aria_label(self.placeholder.clone())
+                    .aria_placeholder(self.placeholder.clone())
+            })
+            // Never expose secrets or serialize an entire file on each repaint.
+            .when(
+                !self.password && self.mode == FieldMode::SingleLine,
+                |field| field.aria_value(self.content.clone()),
+            )
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
@@ -3505,15 +3555,21 @@ impl ComposerInput {
             .update(cx, |input, cx| input.set_content(content, cx));
     }
 
-    /// Prompts Up can recall, oldest first. The session already stores these;
-    /// this only points the field at that list.
-    pub(crate) fn set_prompt_history(
+    /// Fetch a snapshot, oldest first, only on Up at the start of the draft.
+    pub(crate) fn set_prompt_history_source(
         &mut self,
-        prompts: Vec<ComposerDraft>,
+        history: impl Fn(&App) -> Rc<[ComposerDraft]> + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.input
-            .update(cx, |input, _| input.sent_prompts = prompts.into());
+        self.input.update(cx, |input, _| {
+            input.prompt_history = Some(Box::new(history))
+        });
+    }
+
+    #[cfg(test)]
+    fn set_prompt_history(&mut self, prompts: Vec<ComposerDraft>, cx: &mut Context<Self>) {
+        let prompts: Rc<[ComposerDraft]> = prompts.into();
+        self.set_prompt_history_source(move |_| prompts.clone(), cx);
     }
 
     #[cfg(test)]
@@ -3674,6 +3730,78 @@ mod tests {
         cx.update(|window, cx| window.focus(&composer.read(cx).focus(), cx));
         cx.run_until_parked();
         (composer, cx)
+    }
+
+    #[gpui::test]
+    fn gutter_offsets_survive_repaint_and_expire_after_an_edit(cx: &mut TestAppContext) {
+        let (input, cx) = setup_input(
+            cx,
+            "one two three four five six seven eight\nsecond\n",
+            px(65.),
+        );
+        let read_offsets = |field: &TextInput, _: &gpui::App| {
+            let height = field.last_layout.as_ref().unwrap().line_height();
+            field.wrapped_line_offsets(height)
+        };
+        let original = cx.read_entity(&input, read_offsets);
+        assert_eq!(original.len(), 4);
+        assert!(original[1] > original[3] - original[2]);
+        cx.update(|_, cx| input.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        assert!(Rc::ptr_eq(&original, &cx.read_entity(&input, read_offsets)));
+        cx.update(|_, cx| {
+            input.update(cx, |field, cx| {
+                field.set_content("x\ny", cx);
+                assert_eq!(field.wrapped_line_offsets(px(16.)).len(), 3);
+            })
+        });
+        cx.run_until_parked();
+        let changed = cx.read_entity(&input, read_offsets);
+        assert_eq!(changed.len(), 3);
+        assert_eq!(changed[2], changed[1] * 2.);
+    }
+
+    #[gpui::test]
+    fn ordinary_and_password_fields_are_in_the_real_tab_order(cx: &mut TestAppContext) {
+        struct Fields([Entity<TextInput>; 2]);
+        impl Render for Fields {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(220.)).children(self.0.iter().cloned())
+            }
+        }
+        cx.update(super::init);
+        let (fields, cx) = cx.add_window_view(|window, cx| {
+            Fields([
+                cx.new(|cx| TextInput::new(window, cx).tab_stop().placeholder("Port")),
+                cx.new(|cx| {
+                    let mut field = TextInput::new(window, cx)
+                        .password()
+                        .placeholder("Password");
+                    field.set_content("test-secret-marker", cx);
+                    field
+                }),
+            ])
+        });
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let tree = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap();
+        assert!(tree.contains("Password") && tree.contains("Port"));
+        assert!(!tree.contains("test-secret-marker"));
+        cx.update(|window, cx| {
+            let handles = fields
+                .read(cx)
+                .0
+                .each_ref()
+                .map(|input| input.read(cx).focus());
+            window.focus_next(cx);
+            assert!(handles[0].is_focused(window));
+            window.focus_next(cx);
+            assert!(handles[1].is_focused(window));
+            window.focus_prev(cx);
+            assert!(handles[0].is_focused(window));
+        });
     }
 
     #[gpui::test]
@@ -3840,6 +3968,41 @@ mod tests {
         cx.read_entity(&input, |input, _| {
             let expected = if cfg!(target_os = "macos") { 11 } else { 11 };
             assert_eq!(input.cursor(), expected);
+        });
+    }
+
+    #[gpui::test]
+    fn prompt_history_is_read_once_per_walk_and_refreshed_on_the_next(cx: &mut TestAppContext) {
+        let (composer, cx) = setup_composer(cx);
+        let calls = Rc::new(std::cell::Cell::new(0));
+        composer.update(cx, |composer, cx| {
+            let calls = calls.clone();
+            composer.set_prompt_history_source(
+                move |_| {
+                    calls.set(calls.get() + 1);
+                    ["first".to_owned(), format!("last-{}", calls.get())]
+                        .into_iter()
+                        .map(|text| ComposerDraft {
+                            text,
+                            attachments: Vec::new(),
+                        })
+                        .collect()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down");
+        assert_eq!(calls.get(), 0);
+        cx.simulate_keystrokes("up up down");
+        assert_eq!(calls.get(), 1);
+        cx.read_entity(&composer, |composer, cx| {
+            assert_eq!(composer.content(cx), "last-1");
+        });
+        cx.simulate_keystrokes("down up");
+        assert_eq!(calls.get(), 2);
+        cx.read_entity(&composer, |composer, cx| {
+            assert_eq!(composer.content(cx), "last-2");
         });
     }
 

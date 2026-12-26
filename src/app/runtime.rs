@@ -1811,6 +1811,7 @@ impl Launcher {
                         .is_some_and(|old| old.instance_id != probe.instance_id)
                 {
                     this.reset_instance_quota(provider);
+                    this.provider_page.invalidate_models(provider);
                     if let Some(old) = this.probes.iter_mut().find(|p| p.provider == provider) {
                         old.clone_from(probe);
                     }
@@ -1864,6 +1865,7 @@ impl Launcher {
                         }
                     }
                     (ProviderAction::RefreshModels, Ok((probe, _))) => {
+                        this.provider_page.invalidate_models(provider);
                         let count = probe.models.len();
                         if let Some(existing) =
                             this.probes.iter_mut().find(|p| p.provider == provider)
@@ -2217,9 +2219,11 @@ impl Launcher {
                     existing.installed = probe.installed;
                     existing.path = probe.path;
                 } else {
+                    self.provider_page.invalidate_models(provider);
                     *existing = probe;
                 }
             } else {
+                self.provider_page.invalidate_models(provider);
                 self.probes.push(probe);
             }
             if installed {
@@ -3977,6 +3981,7 @@ impl Launcher {
             {
                 self.reset_instance_quota(probe.provider);
             }
+            self.provider_page.invalidate_models(probe.provider);
             if let Some(existing) = self
                 .probes
                 .iter_mut()

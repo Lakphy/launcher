@@ -49,54 +49,40 @@ impl Launcher {
         let theme = Theme::current(cx);
         let git_status = change_counts.map(|(additions, deletions)| {
             let focus = self.transcript_control_focus("header-git-status", cx);
-            div()
-                .id("header-git-status")
-                .track_focus(&focus)
-                .tab_index(0)
-                .h(tokens::size::toolbar_button())
-                .px(tokens::space::sm())
-                .rounded(tokens::radius::sm())
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .text_size(tokens::font::subhead())
-                .font_weight(FontWeight::MEDIUM)
-                .focus_visible(|style| style.bg(theme.overlay).border_color(theme.accent))
-                .hover(|style| style.bg(theme.overlay))
-                .active(|style| style.bg(theme.overlay_strong))
-                .when(additions > 0, |button| {
-                    button.child(
-                        div()
-                            .text_color(theme.success)
-                            .child(format!("+{additions}")),
-                    )
-                })
-                .when(deletions > 0, |button| {
-                    button.child(
-                        div()
-                            .text_color(theme.danger)
-                            .child(format!("-{deletions}")),
-                    )
-                })
-                .tooltip(Tooltip::text(tr!("environment.changes")))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.set_right_panel_diff_source(ReviewDiffSource::Uncommitted, cx);
-                }))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        this.set_right_panel_diff_source(ReviewDiffSource::Uncommitted, cx);
-                        cx.stop_propagation();
-                    }
-                }))
-                .into_any_element()
+            button(
+                "header-git-status",
+                ButtonVariant::Ghost,
+                ButtonSize::Md,
+                false,
+                &theme,
+            )
+            .track_focus(&focus)
+            .px(tokens::space::sm())
+            .flex_none()
+            .accessibility_label(format!(
+                "{} +{additions} -{deletions}",
+                tr!("environment.changes")
+            ))
+            .when(additions > 0, |button| {
+                button.child(
+                    div()
+                        .text_color(theme.success)
+                        .child(format!("+{additions}")),
+                )
+            })
+            .when(deletions > 0, |button| {
+                button.child(
+                    div()
+                        .text_color(theme.danger)
+                        .child(format!("-{deletions}")),
+                )
+            })
+            .tooltip(tr!("environment.changes"))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_activation(cx, |this, _, cx| {
+                this.set_right_panel_diff_source(ReviewDiffSource::Uncommitted, cx);
+            })
+            .into_any_element()
         });
         let files = workspace_path.map(|_| {
             toolbar_icon_button("header-workspace-files", "icons/folder.svg", theme)
@@ -134,9 +120,20 @@ impl Launcher {
         };
         let weak = cx.entity().downgrade();
         let theme = Theme::current(cx);
-        let handle = self.menu_handle("session-info", cx);
+        // This popover has no search field to take focus. Move into the
+        // deferred card so Escape reaches its menu context.
+        let owner = weak.clone();
+        let handle = self.menu_handle_with("session-info", cx, move |open, window, cx| {
+            if open
+                && let Some(launcher) = owner.upgrade()
+                && let Some(card) = launcher.read(cx).menus.borrow().get("session-info")
+            {
+                card.focus_card_after_open(window);
+            }
+        });
         let trigger = toolbar_icon_button("session-info-trigger", "icons/info.svg", theme)
             .track_focus(handle.trigger_focus())
+            .aria_expanded(handle.is_open())
             .when(handle.is_open(), |style| style.bg(theme.overlay_strong))
             .tooltip(tr!("environment.session_info"));
         popover(
@@ -212,61 +209,31 @@ fn render_task_identifier_row(
     weak: WeakEntity<Launcher>,
     theme: &Theme,
 ) -> Div {
-    let tooltip = Tooltip::text(if copied {
+    let copy_name = tr!("common.copy_named", name = label.clone());
+    let copy_value = value.clone();
+    let copy_button = icon_button(
+        control_id,
+        if copied {
+            "icons/check.svg"
+        } else {
+            "icons/copy.svg"
+        },
+        *theme,
+    )
+    .track_focus(focus)
+    .flex_none()
+    .accessibility_label(copy_name.clone())
+    .tooltip(if copied {
         tr!("common.copied")
     } else {
-        tr!("common.copy_named", name = label.clone())
-    });
-    let copy_value = value.clone();
-    let copy_action = Rc::new(move |cx: &mut App| {
+        copy_name
+    })
+    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    .on_click(move |_, _, cx| {
+        cx.stop_propagation();
         cx.write_to_clipboard(ClipboardItem::new_string(copy_value.clone()));
-        let _ = weak.update(cx, |this, cx| {
-            this.show_control_copied(control_id, cx);
-        });
+        let _ = weak.update(cx, |this, cx| this.show_control_copied(control_id, cx));
     });
-    let key_copy_action = copy_action.clone();
-    let copy_button = div()
-        .id(control_id)
-        .track_focus(focus)
-        .tab_index(0)
-        .size(px(24.0))
-        .rounded(tokens::radius::sm())
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .focus_visible(|style| {
-            style
-                .bg(theme.overlay)
-                .border_1()
-                .border_color(theme.accent)
-        })
-        .hover(|style| style.bg(theme.overlay_strong))
-        .active(|style| style.bg(theme.overlay))
-        .tooltip(tooltip)
-        .child(icon(
-            if copied {
-                "icons/check.svg"
-            } else {
-                "icons/copy.svg"
-            },
-            12.0,
-            theme.text_tertiary,
-        ))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| {
-            copy_action(cx);
-            cx.stop_propagation();
-        })
-        .on_key_down(move |event: &KeyDownEvent, _, cx| {
-            if !event.keystroke.modifiers.modified()
-                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-            {
-                key_copy_action(cx);
-                cx.stop_propagation();
-            }
-        });
 
     div()
         .w_full()

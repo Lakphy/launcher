@@ -28,6 +28,9 @@ fn splice_transcript_list(rows: &ListState, range: Range<usize>, count: usize) {
 #[derive(Default)]
 pub(super) struct TranscriptIndex {
     pub(super) first_user_message: Option<usize>,
+    /// The active sent prompt is queried several times per frame. Replacing
+    /// the folded index also discards its row when older disclosures move it.
+    prompt_anchor: Cell<Option<(Uuid, usize)>>,
     responses: HashMap<Uuid, TranscriptResponse>,
     // Only rows after a steer need an override for their provider turn id.
     steered_rows: HashMap<TranscriptRowKind, Uuid>,
@@ -43,6 +46,32 @@ struct TranscriptResponse {
 }
 
 impl TranscriptIndex {
+    fn prompt_anchor_row(
+        &self,
+        session: &AgentSession,
+        rows: &[TranscriptRowKind],
+        turn_id: Uuid,
+    ) -> Option<usize> {
+        if let Some((cached_turn, row)) = self.prompt_anchor.get()
+            && cached_turn == turn_id
+        {
+            return Some(row);
+        }
+
+        // Message rows stay in order. A steer shares the original turn ID,
+        // so the first visible user message remains the anchor.
+        let row = rows.iter().position(|row| {
+            let TranscriptRowKind::Message(index) = row else {
+                return false;
+            };
+            session.messages.get(*index).is_some_and(|message| {
+                message.role == MessageRole::User && message.turn_id == Some(turn_id)
+            })
+        })?;
+        self.prompt_anchor.set(Some((turn_id, row)));
+        Some(row)
+    }
+
     /// Hovering work, text or the footer itself reveals just this response's
     /// controls. The prompt is never part of the response.
     pub(super) fn response_id(
@@ -296,13 +325,11 @@ impl Launcher {
         if session.id != anchor.session_id {
             return None;
         }
-        let message_index = session.messages.iter().position(|message| {
-            message.role == MessageRole::User && message.turn_id == Some(anchor.turn_id)
-        })?;
-        self.transcript_row_kinds
-            .borrow()
-            .iter()
-            .position(|kind| *kind == TranscriptRowKind::Message(message_index))
+        self.transcript_index.borrow().prompt_anchor_row(
+            session,
+            &self.transcript_row_kinds.borrow(),
+            anchor.turn_id,
+        )
     }
 
     pub(super) fn scroll_transcript_to_anchor(&self) {
@@ -430,11 +457,24 @@ impl Launcher {
     /// Appends keep the reader's place (or the pinned tail); shrinking resets
     /// the view.
     pub(super) fn sync_transcript_rows(&self) {
-        // The fold is cached; the list-state reconciliation below is not. It
-        // has to run every time because `active_transcript_rows` can switch
-        // lists under an unchanged transcript.
-        let count = self.refresh_transcript_row_kinds();
+        self.reconcile_transcript_list(self.refresh_transcript_row_kinds());
+    }
 
+    /// Only model notifications can change the fold. In particular, a pure
+    /// scroll or opacity frame should never hash the whole session. Explicit
+    /// syncs from actions and stream commits still check the model immediately.
+    pub(super) fn sync_transcript_rows_for_render(&mut self) {
+        if self.transcript_rows_dirty || self.transcript_row_kinds_fingerprint.get().is_none() {
+            self.sync_transcript_rows();
+            self.transcript_rows_dirty = false;
+        } else {
+            let count = self.transcript_row_kinds.borrow().len();
+            self.reconcile_transcript_list(count);
+        }
+    }
+
+    // The anchored and ordinary lists can switch under an unchanged fold.
+    fn reconcile_transcript_list(&self, count: usize) {
         let transcript_rows = self.active_transcript_rows();
         let current = transcript_rows.item_count();
         if count > current {
@@ -1227,6 +1267,32 @@ pub(super) fn format_working_elapsed(seconds: u64) -> String {
             }
         }
     }
+}
+
+#[test]
+fn prompt_anchor_is_scoped_to_the_turn_and_folded_rows() {
+    let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::Codex);
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    session.messages = vec![
+        Message::new_for_turn(MessageRole::User, "first", first),
+        Message::new_for_turn(MessageRole::Assistant, "reply", first),
+        Message::new_for_turn(MessageRole::User, "second", second),
+        Message::new_for_turn(MessageRole::User, "steer", second),
+    ];
+    let (rows, index) = fold_transcript(&session, &HashSet::new());
+    assert_eq!(index.prompt_anchor_row(&session, &rows, first), Some(0));
+    assert_eq!(index.prompt_anchor_row(&session, &rows, second), Some(2));
+    assert_eq!(index.prompt_anchor_row(&session, &rows, second), Some(2));
+    assert_eq!(
+        index.prompt_anchor_row(&session, &rows, Uuid::new_v4()),
+        None
+    );
+
+    session.messages.drain(..2);
+    let (rows, index) = fold_transcript(&session, &HashSet::new());
+    assert_eq!(index.prompt_anchor_row(&session, &rows, first), None);
+    assert_eq!(index.prompt_anchor_row(&session, &rows, second), Some(0));
 }
 
 #[cfg(test)]

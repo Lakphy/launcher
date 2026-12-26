@@ -27,7 +27,8 @@ const TRANSFER_INACTIVE_MS = 300_000;
 const MAX_TRANSFER_REQUESTS = 64;
 // Keep aligned with WorkspaceOperation::is_mutation in launcher-protocol.
 const TRACKED_WRITES = new Set([
-  "ensureProject", "saveAs", "putEditorDraft", "discardReviewFile", "discardRepositoryChanges",
+  "ensureProject", "createPickerFolder", "savePickerCopy", "saveAs", "putEditorDraft",
+  "discardReviewFile", "discardRepositoryChanges",
   "checkoutBranch", "writeTextFile", "commit", "push", "setReviewFileStaged",
   "reviewCommit", "reviewPush", "fetch", "pull", "createWorktree",
 ]);

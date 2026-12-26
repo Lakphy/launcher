@@ -250,9 +250,12 @@ struct ActiveLauncherTheme(Theme);
 impl Global for ActiveLauncherTheme {}
 
 #[derive(Clone, Copy)]
-struct ActiveUiFontSize(f32);
+struct ActiveFontSizes {
+    ui: f32,
+    code: f32,
+}
 
-impl Global for ActiveUiFontSize {}
+impl Global for ActiveFontSizes {}
 
 /// Sync Launcher's monochrome macOS palette and typography into
 /// `gpui_component::Theme` so every `gpui-kit` widget matches Launcher's exact
@@ -266,17 +269,19 @@ fn sync_gpui_component_theme(theme: Theme, cx: &mut App) {
     } else {
         gpui_component::ThemeMode::Light
     };
-    let target_font_size = gpui::px(if cx.has_global::<ActiveUiFontSize>() {
-        cx.global::<ActiveUiFontSize>().0
-    } else {
-        launcher_client::persistence::DEFAULT_UI_FONT_SIZE
-    });
+    let sizes = cx
+        .try_global::<ActiveFontSizes>()
+        .copied()
+        .unwrap_or(ActiveFontSizes {
+            ui: launcher_client::persistence::DEFAULT_UI_FONT_SIZE,
+            code: launcher_client::persistence::DEFAULT_CODE_FONT_SIZE,
+        });
     gpui_component::Theme::change(mode, None, cx);
     gpui_component::Theme::update(cx, |kit| {
         kit.font_family = crate::assets::SANS_FONT_FAMILY.into();
         kit.mono_font_family = crate::assets::MONO_FONT_FAMILY.into();
-        kit.font_size = target_font_size;
-        kit.mono_font_size = gpui::px(launcher_client::persistence::DEFAULT_CODE_FONT_SIZE);
+        kit.font_size = gpui::px(sizes.ui);
+        kit.mono_font_size = gpui::px(sizes.code);
         kit.radius = crate::ui::tokens::radius::sm();
         kit.radius_lg = crate::ui::tokens::radius::lg();
         kit.window_radius = gpui::px(10.0);
@@ -384,18 +389,20 @@ fn sync_gpui_component_theme(theme: Theme, cx: &mut App) {
     });
 }
 
-/// Keep `gpui_component::Theme::font_size` synchronized with Launcher's UI font
-/// size setting so `gpui_component::Root`'s per-frame `set_rem_size` matches it.
-pub fn sync_gpui_component_font_size(size: f32, cx: &mut App) {
-    cx.set_global(ActiveUiFontSize(size));
-    if !cx.has_global::<gpui_component::Theme>() {
-        return;
-    }
-    let size = gpui::px(size);
-    if gpui_component::Theme::global(cx).font_size != size {
-        gpui_component::Theme::update(cx, |kit| {
-            kit.font_size = size;
-        });
+/// Keep both Kit typography settings across theme and appearance changes.
+pub fn sync_gpui_component_font_sizes(ui: f32, code: f32, cx: &mut App) {
+    let sizes = ActiveFontSizes {
+        ui: launcher_client::persistence::sanitized_ui_font_size(ui),
+        code: launcher_client::persistence::sanitized_code_font_size(code),
+    };
+    cx.set_global(sizes);
+    if let Some(kit) = cx.try_global::<gpui_component::Theme>() {
+        if kit.font_size != gpui::px(sizes.ui) || kit.mono_font_size != gpui::px(sizes.code) {
+            gpui_component::Theme::update(cx, |kit| {
+                kit.font_size = gpui::px(sizes.ui);
+                kit.mono_font_size = gpui::px(sizes.code);
+            });
+        }
     }
 }
 
@@ -552,11 +559,19 @@ mod tests {
                 gpui_component::Theme::global(cx).font_size,
                 gpui::px(launcher_client::persistence::DEFAULT_UI_FONT_SIZE)
             );
-            sync_gpui_component_font_size(16.0, cx);
+            sync_gpui_component_font_sizes(16.0, 15.0, cx);
             set_active_theme(Theme::dark(), cx);
             assert_eq!(gpui_component::Theme::global(cx).font_size, gpui::px(16.0));
+            assert_eq!(
+                gpui_component::Theme::global(cx).mono_font_size,
+                gpui::px(15.0)
+            );
             set_active_theme(Theme::light(), cx);
             assert_eq!(gpui_component::Theme::global(cx).font_size, gpui::px(16.0));
+            assert_eq!(
+                gpui_component::Theme::global(cx).mono_font_size,
+                gpui::px(15.0)
+            );
         });
     }
 }

@@ -23,6 +23,7 @@ pub use launcher_protocol::workspace::{
 
 pub(crate) mod editor_draft;
 mod host;
+mod picker;
 
 pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult> {
     execute_for_client(operation, None)
@@ -76,7 +77,50 @@ pub(crate) fn execute_for_client(
             directories_only,
             cursor,
             limit,
-        } => host::browse(path, query, hidden, directories_only, cursor, limit)?,
+        } => picker::browse(
+            path,
+            query,
+            hidden,
+            cursor,
+            limit,
+            picker::View::Legacy { directories_only },
+        )?,
+        WorkspaceOperation::BrowsePicker {
+            path,
+            query,
+            hidden,
+            cursor,
+            limit,
+            sort,
+            descending,
+            scope,
+        } => picker::browse(
+            path,
+            query,
+            hidden,
+            cursor,
+            limit,
+            picker::View::Picker {
+                sort,
+                descending,
+                scope,
+            },
+        )?,
+        WorkspaceOperation::CreatePickerFolder {
+            parent,
+            name,
+            scope,
+        } => picker::create_folder(&parent, &name, scope.as_deref())?,
+        WorkspaceOperation::InspectPickerItem {
+            parent,
+            name,
+            scope,
+        } => picker::inspect_item(&parent, &name, scope.as_deref())?,
+        WorkspaceOperation::PickerThumbnails {
+            parent,
+            names,
+            scope,
+        } => picker::thumbnails(&parent, &names, scope.as_deref())?,
         WorkspaceOperation::ResolveResource {
             root,
             base,
@@ -88,7 +132,26 @@ pub(crate) fn execute_for_client(
             relative_path,
             content,
             expected_version,
-        } => host::save_as(&root, &relative_path, &content, expected_version.as_deref())?,
+        } => host::save_as(
+            &root,
+            &relative_path,
+            &content,
+            expected_version.as_deref(),
+            None,
+        )?,
+        WorkspaceOperation::SavePickerCopy {
+            root,
+            relative_path,
+            source,
+            content,
+            expected_version,
+        } => host::save_as(
+            &root,
+            &relative_path,
+            &content,
+            expected_version.as_deref(),
+            Some(&source),
+        )?,
         WorkspaceOperation::ListTree {
             root,
             expanded_paths,
@@ -1359,7 +1422,14 @@ mod tests {
             fs::write(dir.join(name), "file").unwrap();
         }
         let page = |cursor, hidden| {
-            host::browse(Some(dir.clone()), String::new(), hidden, false, cursor, 2)
+            execute(WorkspaceOperation::BrowseDirectoryPage {
+                path: Some(dir.clone()),
+                query: String::new(),
+                hidden,
+                directories_only: false,
+                cursor,
+                limit: 2,
+            })
         };
         let WorkspaceResult::DirectoryPage {
             entries,
@@ -1399,7 +1469,7 @@ mod tests {
     #[test]
     fn host_save_as_requires_the_confirmed_version_before_replacement() {
         let (dir, _) = editor_fixture();
-        let save = |text, version| host::save_as(&dir, Path::new("new"), text, version);
+        let save = |text, version| host::save_as(&dir, Path::new("new"), text, version, None);
         assert!(matches!(
             save("first", None).unwrap(),
             WorkspaceResult::TextFileWritten { .. }

@@ -63,6 +63,31 @@ async function workspace(one: LauncherClient, two: LauncherClient) {
   assert.equal(pages, 50);
   console.log("PASS concurrent project registration and 10k files", { pages, maxBytes });
 
+  assert(one.daemonInfo?.capabilities.includes("hostFilePicker"));
+  const pickerStart = performance.now();
+  let seen = 0;
+  do {
+    const response = await one.request({ type: "workspace", operation: {
+      type: "browsePicker", path: root, scope: root, query: "entry-", hidden: false,
+      sort: "name", descending: false, cursor, limit: 200,
+    } });
+    assert(response.type === "workspace" && response.result.type === "pickerPage");
+    const page = response.result;
+    if (!seen) console.log("Picker first page in", Math.round(performance.now() - pickerStart), "ms");
+    assert.equal(page.total, 10000);
+    assert.equal(page.parent, null);
+    assert.equal(page.relative, "");
+    assert.equal(page.ancestors.length, 1);
+    for (const item of page.entries) {
+      assert.equal(item.name, "entry-" + seen++);
+      assert.equal(item.size, 0);
+      assert.equal(typeof item.modified, "number");
+    }
+    cursor = page.next_cursor;
+  } while (cursor);
+  assert.equal(seen, 10000);
+  console.log("PASS host picker natural order and metadata across 10k entries");
+
   const file = "README 中文.md";
   writeFileSync(join(root, file), "from host");
   const base = await readHostText(one, root, file);
@@ -79,6 +104,48 @@ async function workspace(one: LauncherClient, two: LauncherClient) {
   await putEditorDraft(one, root, file, draft.revision, base.version, null);
   assert.equal(await readEditorDraft(two, root, file), null);
   console.log("PASS cross-connection draft, stale write and save as");
+
+  const folder = await one.request({ type: "workspace", operation: {
+    type: "createPickerFolder", parent: root, scope: root, name: "Copies",
+  } });
+  assert(folder.type === "workspace" && folder.result.type === "pickerFolder");
+  const copy = (path: string) => two.request({ type: "workspace", operation: {
+    type: "savePickerCopy", root, source: file, relative_path: path, content: "edited", expected_version: null,
+  } });
+  await assert.rejects(copy(file), /different file/i);
+  await copy(join("Copies", file));
+  assert.equal(readFileSync(join(folder.result.path, file), "utf8"), "edited");
+  assert.equal(readFileSync(join(root, file), "utf8"), "new");
+  console.log("PASS host folder creation and guarded copy");
+
+  // A 2×1 red PNG and a 1×2 blue PNG. Request them out of alphabetical
+  // order with a text file between them to catch sorting and dropped slots.
+  const parent = folder.result.path;
+  writeFileSync(join(parent, "red.png"), Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAEklEQVR4AQEHAPj/AP8AAP8AAAj+Af/qXXn3AAAAAElFTkSuQmCC", "base64"));
+  writeFileSync(join(parent, "blue.png"), Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAIAAAAW4yFwAAAAE0lEQVR4AQEIAPf/AAAA/wAAAP8GAgH/QM2wYgAAAABJRU5ErkJggg==", "base64"));
+  const thumbnails = await one.request({ type: "workspace", operation: {
+    type: "pickerThumbnails", parent, scope: root, names: ["red.png", file, "blue.png"],
+  } });
+  assert(thumbnails.type === "workspace" && thumbnails.result.type === "pickerThumbnails");
+  assert.equal(thumbnails.result.images.length, 3);
+  const [wide, text, tall] = thumbnails.result.images;
+  assert.equal(text, null);
+  assert(wide && tall);
+  const red = Buffer.from(wide, "base64");
+  const blue = Buffer.from(tall, "base64");
+  assert.equal(red.length, 112 * 112 * 4);
+  assert.equal(blue.length, 112 * 112 * 4);
+  for (let y = 0; y < 112; y++) {
+    for (let x = 0; x < 112; x++) {
+      const offset = (y * 112 + x) * 4;
+      // Read BGRA in wire order. Each short axis has 28 transparent pixels per side.
+      assert.equal(red.readUInt32BE(offset), y >= 28 && y < 84 ? 0x0000ffff : 0);
+      assert.equal(blue.readUInt32BE(offset), x >= 28 && x < 84 ? 0xff0000ff : 0);
+    }
+  }
+  console.log("PASS ordered BGRA picker thumbnails with centered padding and a non-image");
 
   const data = new Uint8Array(567891).fill(71);
   const uploaded = await uploadEntries(one, "folder", [

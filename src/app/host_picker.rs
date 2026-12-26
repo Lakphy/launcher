@@ -1,10 +1,25 @@
-//! The host owns paths, roots, enumeration order and validation. The client
-//! only keeps one live picker, with a cancellable view of a paged listing.
+//! All filesystem decisions belong to the daemon. In particular the desktop
+//! never enumerates a path, even if the daemon happens to run on this Mac.
 use super::*;
-use launcher_client::workspace::WorkingTreeEntry as HostEntry;
+use launcher_client::workspace::{PickerEntry, PickerPlace, PickerSort};
 use launcher_client::{DaemonClient, WorkspaceClient, WorkspaceOperation, WorkspaceResult};
+use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, PartialEq)]
+mod interaction;
+mod listing;
+mod presentation;
+mod preview;
+mod rows;
+#[cfg(test)]
+mod tests;
+mod thumbnails;
+mod view;
+
+use listing::{Load, Page};
+use presentation::Item;
+use view::Metrics;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HostPickerMode {
     Directory,
     Attachment,
@@ -12,45 +27,225 @@ pub(super) enum HostPickerMode {
     SaveAs,
 }
 
-const ROW_HEIGHT: f32 = 30.;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum View {
+    Icons,
+    #[default]
+    List,
+    Columns,
+    Gallery,
+}
 
-type Accept = Box<dyn FnOnce(&mut Launcher, PathBuf, &mut Context<Launcher>)>;
+#[derive(Clone, Copy)]
+pub(super) struct Preferences {
+    view: View,
+    sort: PickerSort,
+    descending: bool,
+    hidden: bool,
+    preview: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            view: View::List,
+            sort: PickerSort::Name,
+            descending: false,
+            hidden: false,
+            preview: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Selection {
+    indices: BTreeSet<usize>,
+    anchor: Option<usize>,
+    lead: Option<usize>,
+}
+
+impl Selection {
+    fn select(&mut self, index: usize, extend: bool, toggle: bool) {
+        if extend {
+            let start = *self.anchor.get_or_insert(index);
+            self.indices = (start.min(index)..=start.max(index)).collect();
+        } else {
+            self.anchor = Some(index);
+            if !toggle {
+                self.indices.clear();
+            }
+            if !self.indices.insert(index) {
+                self.indices.remove(&index);
+                self.lead = self.indices.last().copied();
+                self.anchor = self.lead;
+                return;
+            }
+        }
+        self.lead = Some(index);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sheet {
+    Go,
+    NewFolder,
+    Replace,
+}
+
+/// Operations that apply to the entire directory, including unread pages.
+#[derive(Clone, Copy)]
+enum TailAction {
+    SelectAll,
+    End { extend: bool },
+}
+
+type Accept = Box<dyn FnMut(&mut Launcher, PathBuf, &mut Context<Launcher>)>;
+
 struct Fields {
-    path: Entity<TextInput>,
-    filter: Entity<TextInput>,
+    filter: Entity<gpui_component::input::InputState>,
+    window: gpui::AnyWindowHandle,
+    name: Entity<TextInput>,
+    prompt: Entity<TextInput>,
+    previous: Option<FocusHandle>,
 }
 
 pub(super) struct HostPicker {
     mode: HostPickerMode,
     client: DaemonClient,
+    enhanced: bool,
     session: Option<Uuid>,
     workspace: Option<PathBuf>,
     owner_root: Option<PathBuf>,
-    accept: Option<Accept>,
+    accept: Accept,
     fields: Option<Fields>,
+    prefs: Preferences,
     folder: Option<PathBuf>,
-    parent: Option<PathBuf>,
-    root: Option<PathBuf>,
+    initial_target: Option<PathBuf>,
+    location: listing::Location,
+    history: listing::History,
     query: String,
-    hidden: bool,
-    rows: Rc<Vec<HostEntry>>,
+    type_select: interaction::TypeSelect,
+    gallery_scroll: f32,
+    rows: Vec<Item>,
+    total: Option<usize>,
     cursor: Option<String>,
-    row: usize,
+    tail: Option<TailAction>,
+    selection: Selection,
+    metrics: Metrics,
     list: ListState,
-    card_focus: FocusHandle,
-    focus: FocusHandle,
+    stride: usize,
     scrollbar: Rc<ScrollbarState>,
+    child_list: ListState,
+    child_scrollbar: Rc<ScrollbarState>,
+    child_page: Option<Page>,
+    child_request: Uuid,
+    child_error: Option<String>,
+    preview: preview::Preview,
+    thumbnails: thumbnails::Thumbnails,
+    quick_look: bool,
+    refocus: bool,
+    sidebar: bool,
+    sidebar_scroll: ScrollHandle,
+    sidebar_scrollbar: Rc<ScrollbarState>,
+    ancestors_scroll: ScrollHandle,
+    ancestors_scrollbar: Rc<ScrollbarState>,
+    card_focus: FocusHandle,
+    first_focus: FocusHandle,
+    focus: FocusHandle,
+    cancel_focus: FocusHandle,
+    confirm_focus: FocusHandle,
+    sheet_cancel: FocusHandle,
+    sheet_confirm: FocusHandle,
+    sheet: Option<Sheet>,
     busy: bool,
+    appending: bool,
+    writing: bool,
     request: Uuid,
     error: Option<String>,
     copy: Option<(String, String)>,
     replace: Option<(PathBuf, String)>,
 }
 
-// Only the daemon can normalize the spelling of a host path. Path equality
-// on the viewing device would fold separators and dot components locally.
-fn needs_navigation(folder: Option<&Path>, typed: &str, failed: bool) -> bool {
-    failed || folder.and_then(Path::to_str) != Some(typed)
+impl HostPicker {
+    fn save(&self) -> bool {
+        self.mode == HostPickerMode::SaveAs
+    }
+
+    fn legacy_save(&self) -> bool {
+        self.save() && !self.enhanced
+    }
+
+    fn scope(&self) -> Option<PathBuf> {
+        if self.save() {
+            self.workspace.clone()
+        } else {
+            None
+        }
+    }
+
+    fn selected_item(&self) -> Option<&Item> {
+        self.rows.get(self.selection.lead?)
+    }
+
+    fn preview_item(&self) -> Option<&Item> {
+        if self.quick_look
+            || self.prefs.preview
+            || matches!(self.prefs.view, View::Columns | View::Gallery)
+        {
+            self.selected_item()
+        } else {
+            None
+        }
+    }
+
+    fn row_height(&self) -> f32 {
+        if self.prefs.view == View::Icons {
+            self.metrics.tile_height
+        } else {
+            self.metrics.row_height
+        }
+    }
+
+    fn reset_list(&self) {
+        self.list.reset_with_uniform_height(
+            self.rows.len().div_ceil(self.stride),
+            px(self.row_height()),
+        );
+        if let Some(index) = self.selection.lead {
+            self.list.scroll_to_reveal_item(index / self.stride);
+        }
+    }
+
+    fn restore_focus(&self, window: &mut Window, cx: &mut App) {
+        if let Some(previous) = self
+            .fields
+            .as_ref()
+            .and_then(|f| f.previous.as_ref())
+            .filter(|f| f.is_rendered(window))
+        {
+            window.focus(previous, cx);
+        }
+    }
+
+    fn can_confirm(&self, cx: &App) -> bool {
+        if self.writing
+            || self.tail.is_some()
+            || (self.busy && !self.appending)
+            || self.folder.is_none()
+        {
+            return false;
+        }
+        match self.mode {
+            HostPickerMode::File => self.selected_item().is_some(),
+            HostPickerMode::Attachment | HostPickerMode::Directory => {
+                self.selected_item().is_some() || (self.query.is_empty() && self.error.is_none())
+            }
+            HostPickerMode::SaveAs => self
+                .fields
+                .as_ref()
+                .is_some_and(|fields| !fields.name.read(cx).content().is_empty()),
+        }
+    }
 }
 
 impl Launcher {
@@ -59,47 +254,85 @@ impl Launcher {
         mode: HostPickerMode,
         workspace: Option<PathBuf>,
         cx: &mut Context<Self>,
-        callback: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) + 'static,
+        callback: impl FnMut(&mut Self, PathBuf, &mut Context<Self>) + 'static,
     ) {
         let client = self.daemon.client();
-        if !client
-            .daemon_info()
-            .capabilities
-            .iter()
-            .any(|c| c == "hostWorkspace")
-        {
+        let info = client.daemon_info();
+        if !info.capabilities.iter().any(|c| c == "hostWorkspace") {
             self.show_warning_toast(tr!("file_picker.unsupported"));
             cx.notify();
             return;
         }
+        let enhanced = info.capabilities.iter().any(|c| c == "hostFilePicker");
+        let list = ListState::new(0, ListAlignment::Top, px(128.));
+        let weak = cx.weak_entity();
+        list.set_scroll_handler(move |event, _, cx| {
+            if event.visible_range.end.saturating_add(12) >= event.count {
+                // ListState is still borrowed by the wheel dispatch.
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| this.load_host_page(Load::More, cx));
+                });
+            }
+        });
         self.host_picker = Some(HostPicker {
             mode,
             client,
+            enhanced,
             session: self.state.selected_session,
             workspace: workspace.clone(),
             owner_root: self.selected_workspace_path().map(Path::to_owned),
-            folder: workspace,
-            accept: Some(Box::new(callback)),
-            parent: None,
-            root: None,
+            folder: None,
+            initial_target: None,
+            accept: Box::new(callback),
+            location: Default::default(),
+            history: Default::default(),
             query: String::new(),
-            hidden: false,
+            type_select: Default::default(),
+            gallery_scroll: 0.,
+            prefs: self.picker_preferences,
             fields: None,
-            rows: Rc::default(),
+            rows: Vec::new(),
+            total: None,
             cursor: None,
-            row: 0,
-            list: ListState::new(0, ListAlignment::Top, px(128.)),
+            tail: None,
+            selection: Default::default(),
+            metrics: Metrics::new(px(launcher_client::persistence::DEFAULT_UI_FONT_SIZE)),
+            list,
+            stride: 1,
             card_focus: cx.focus_handle(),
-            focus: cx.focus_handle(),
+            first_focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
+            cancel_focus: cx.focus_handle(),
+            confirm_focus: cx.focus_handle(),
+            sheet_cancel: cx.focus_handle(),
+            sheet_confirm: cx.focus_handle(),
             scrollbar: ScrollbarState::new(),
+            child_list: ListState::new(0, ListAlignment::Top, px(96.)),
+            child_scrollbar: ScrollbarState::new(),
+            child_page: None,
+            child_request: Uuid::nil(),
+            child_error: None,
+            preview: Default::default(),
+            thumbnails: Default::default(),
+            quick_look: false,
+            refocus: false,
+            sidebar: true,
+            sidebar_scroll: ScrollHandle::new(),
+            sidebar_scrollbar: ScrollbarState::new(),
+            ancestors_scroll: ScrollHandle::new(),
+            ancestors_scrollbar: ScrollbarState::new(),
+            sheet: None,
             busy: false,
+            appending: false,
+            writing: false,
             request: Uuid::nil(),
             error: None,
             copy: None,
             replace: None,
         });
         if mode != HostPickerMode::SaveAs {
-            self.load_host_page(false, cx);
+            self.load_host_page(Load::Visit(workspace), cx);
         }
         cx.notify();
     }
@@ -118,11 +351,19 @@ impl Launcher {
         {
             return;
         }
-        let root = editor.workspace.clone();
+        let Some(root) = editor.workspace.clone() else {
+            return;
+        };
         let content = editor.state.read(cx).content().to_owned();
-        self.pick_host_path(HostPickerMode::SaveAs, root, cx, |_, _, _| {});
+        self.pick_host_path(HostPickerMode::SaveAs, Some(root.clone()), cx, |_, _, _| {});
         if let Some(picker) = &mut self.host_picker {
+            let (folder, _) = source_parts(&root, &path);
             picker.copy = Some((path, content));
+            if picker.enhanced {
+                self.load_host_page(Load::Visit(Some(folder)), cx);
+            } else {
+                picker.folder = Some(root);
+            }
         }
     }
 
@@ -143,208 +384,137 @@ impl Launcher {
         true
     }
 
-    fn load_host_page(&mut self, more: bool, cx: &mut Context<Self>) {
+    fn confirm_host_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.host_picker_current(cx) {
             return;
         }
-        let picker = self.host_picker.as_mut().unwrap();
-        if more && (picker.busy || picker.cursor.is_none()) {
+        let picker = self.host_picker.as_ref().unwrap();
+        if picker.writing {
             return;
         }
-        if !more {
-            picker.rows = Rc::default();
-            picker.list.reset(0);
-            picker.cursor = None;
-            picker.row = 0;
+        if picker.quick_look && picker.save() {
+            self.toggle_picker_look(window, cx);
+            return;
         }
-        let operation = WorkspaceOperation::BrowseDirectoryPage {
-            path: picker.folder.clone(),
-            query: picker.query.clone(),
-            hidden: picker.hidden,
-            directories_only: picker.mode == HostPickerMode::Directory,
-            cursor: picker.cursor.take(),
-            limit: 200,
-        };
-        picker.busy = true;
-        picker.error = None;
-        let request = Uuid::new_v4();
-        picker.request = request;
-        let typed = picker
-            .fields
-            .as_ref()
-            .map(|fields| fields.path.read(cx).content().to_owned())
-            .or_else(|| {
-                picker
-                    .folder
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned())
-            })
-            .unwrap_or_default();
-        let client = WorkspaceClient::new(picker.client.clone());
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { client.request(operation) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this
-                    .host_picker
-                    .as_ref()
-                    .is_none_or(|p| p.request != request)
-                    || !this.host_picker_current(cx)
-                {
-                    return;
-                }
-                let picker = this.host_picker.as_mut().unwrap();
-                picker.busy = false;
-                match result {
-                    Ok(WorkspaceResult::DirectoryPage {
-                        path,
-                        parent,
-                        filesystem_root,
-                        entries,
-                        next_cursor,
-                        ..
-                    }) => {
-                        if !more
-                            && let Some(fields) = &picker.fields
-                            && fields.path.read(cx).content() == typed
-                        {
-                            fields.path.update(cx, |input, cx| {
-                                input.set_content(path.to_string_lossy().into_owned(), cx)
-                            });
-                        }
-                        picker.folder = Some(path);
-                        picker.parent = parent;
-                        picker.root = Some(filesystem_root);
-                        picker.cursor = next_cursor;
-                        let old = picker.rows.len();
-                        if more {
-                            picker.list.splice(old..old, entries.len());
-                        } else {
-                            // Splicing into the already painted empty list shifts
-                            // its anchor past the new rows, hiding the selection.
-                            picker
-                                .list
-                                .reset_with_uniform_height(entries.len(), px(ROW_HEIGHT));
-                        }
-                        Rc::make_mut(&mut picker.rows).extend(entries);
+        if let Some(sheet) = picker.sheet {
+            match sheet {
+                Sheet::Go if !picker.busy => {
+                    let Some(fields) = &picker.fields else { return };
+                    let raw = fields.prompt.read(cx).content();
+                    if needs_navigation(picker.folder.as_deref(), raw, picker.error.is_some()) {
+                        let path = (!raw.is_empty()).then(|| PathBuf::from(raw));
+                        self.load_host_page(Load::Visit(path), cx);
+                    } else {
+                        self.dismiss_picker_sheet(window, cx);
                     }
-                    Err(error) => picker.error = Some(error.to_string()),
-                    _ => picker.error = Some(tr!("file_picker.unsupported")),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+                Sheet::NewFolder | Sheet::Replace => self.write_picker_target(window, cx),
+                _ => {}
+            }
+            return;
+        }
+        if !picker.can_confirm(cx) {
+            return;
+        }
+        if picker.save() {
+            self.write_picker_target(window, cx);
+            return;
+        }
+        if picker.mode == HostPickerMode::File
+            && let Some(item) = picker.selected_item()
+            && item.entry.is_dir
+        {
+            self.load_host_page(Load::Visit(Some(item.entry.absolute_path.clone())), cx);
+            return;
+        }
+        let mut picker = self.host_picker.take().unwrap();
+        picker.restore_focus(window, cx);
+        if picker.selection.indices.is_empty() {
+            if let Some(folder) = picker.folder {
+                (picker.accept)(self, folder, cx);
+            }
+        } else {
+            for index in picker.selection.indices {
+                (picker.accept)(self, picker.rows[index].entry.absolute_path.clone(), cx);
+            }
+        }
+        cx.notify();
     }
 
-    fn visit_host_folder(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn write_picker_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(picker) = &mut self.host_picker else {
             return;
         };
-        picker.folder = path;
-        picker.query.clear();
-        if let Some(fields) = &picker.fields {
-            fields.filter.update(cx, |input, cx| input.clear(cx));
-        }
-        self.load_host_page(false, cx);
-    }
-
-    fn activate_host_row(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(picker) = &self.host_picker else {
-            return;
-        };
-        let Some(entry) = picker.rows.get(index) else {
-            return;
-        };
-        let path = entry.absolute_path.clone();
-        if entry.is_dir {
-            self.visit_host_folder(Some(path), cx);
-        } else {
-            self.accept_host_path(path, cx);
-        }
-    }
-
-    fn accept_host_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if !self.host_picker_current(cx) {
-            return;
-        }
-        if let Some(mut picker) = self.host_picker.take()
-            && let Some(callback) = picker.accept.take()
-        {
-            callback(self, path, cx);
-        }
-        cx.notify();
-    }
-
-    fn confirm_host_picker(&mut self, cx: &mut Context<Self>) {
-        if !self.host_picker_current(cx) {
-            return;
-        }
-        let picker = self.host_picker.as_mut().unwrap();
-        if picker.busy {
-            return;
-        }
         let Some(fields) = &picker.fields else { return };
-        let raw = fields.path.read(cx).content();
-        if picker.mode != HostPickerMode::SaveAs {
-            if needs_navigation(picker.folder.as_deref(), raw, picker.error.is_some()) {
-                let path = (!raw.trim().is_empty()).then(|| PathBuf::from(raw));
-                self.visit_host_folder(path, cx);
-            } else if picker.mode == HostPickerMode::File {
-                let row = picker.row;
-                self.activate_host_row(row, cx);
-            } else if let Some(root) = picker.folder.clone() {
-                self.accept_host_path(root, cx);
+        let creating = picker.sheet == Some(Sheet::NewFolder);
+        let mut target = PathBuf::new();
+        let operation = if creating {
+            let Some(parent) = picker.folder.clone() else {
+                return;
+            };
+            let name = fields.prompt.read(cx).content();
+            if name.is_empty() {
+                return;
             }
-            return;
-        }
-        let typed = PathBuf::from(raw);
-        let Some(root) = picker.folder.clone() else {
-            return;
-        };
-        let Some((source, _)) = &picker.copy else {
-            return;
-        };
-        if typed.as_os_str().is_empty()
-            || typed == Path::new(source)
-            || self.selected_workspace_path() != Some(root.as_path())
-        {
-            if let Some(picker) = &mut self.host_picker {
+            WorkspaceOperation::CreatePickerFolder {
+                parent,
+                name: name.to_owned(),
+                scope: picker.scope(),
+            }
+        } else {
+            let Some((source, content)) = &picker.copy else {
+                return;
+            };
+            let Some(root) = picker.scope() else { return };
+            let raw = fields.name.read(cx).content();
+            let Some(path) = copy_target(
+                picker.location.relative.as_deref(),
+                &picker.location.separator,
+                raw,
+                source,
+                picker.legacy_save(),
+            ) else {
                 picker.error = Some(tr!("files.copy_path"));
+                cx.notify();
+                return;
+            };
+            target = path;
+            let expected_version =
+                confirmed_version(picker.sheet, picker.replace.as_ref(), &target);
+            if picker.enhanced {
+                WorkspaceOperation::SavePickerCopy {
+                    root,
+                    relative_path: target.clone(),
+                    source: source.into(),
+                    content: content.clone(),
+                    expected_version,
+                }
+            } else {
+                WorkspaceOperation::SaveAs {
+                    root,
+                    relative_path: target.clone(),
+                    content: content.clone(),
+                    expected_version,
+                }
             }
-            cx.notify();
-            return;
-        }
-        let picker = self.host_picker.as_mut().unwrap();
-        if let Some(fields) = &picker.fields {
-            fields.path.update(cx, |input, _| input.set_read_only(true));
-        }
-        let expected_version = picker
-            .replace
-            .take()
-            .filter(|(p, _)| p == &typed)
-            .map(|(_, version)| version);
-        let operation = WorkspaceOperation::SaveAs {
-            root,
-            relative_path: typed.clone(),
-            content: picker.copy.as_ref().unwrap().1.clone(),
-            expected_version,
         };
-        picker.busy = true;
+        picker.writing = true;
         picker.error = None;
-        let request = Uuid::new_v4();
-        picker.request = request;
+        picker.request = Uuid::new_v4();
+        picker.busy = false;
+        picker.appending = false;
+        let request = picker.request;
+        for input in [&fields.name, &fields.prompt] {
+            input.update(cx, |input, _| input.set_read_only(true));
+        }
         let client = WorkspaceClient::new(picker.client.clone());
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { client.request(operation) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if this
                     .host_picker
                     .as_ref()
@@ -354,20 +524,36 @@ impl Launcher {
                     return;
                 }
                 let picker = this.host_picker.as_mut().unwrap();
-                picker.busy = false;
+                picker.writing = false;
                 if let Some(fields) = &picker.fields {
-                    fields
-                        .path
-                        .update(cx, |input, _| input.set_read_only(false));
+                    for input in [&fields.name, &fields.prompt] {
+                        input.update(cx, |input, _| input.set_read_only(false));
+                    }
+                }
+                if picker.sheet == Some(Sheet::Replace) {
+                    picker.sheet = None;
+                    picker.replace = None;
+                    window.focus(&picker.focus, cx);
                 }
                 match result {
-                    Ok(WorkspaceResult::TextFileWritten { .. }) => {
+                    Ok(WorkspaceResult::PickerFolder { path }) if creating => {
+                        this.dismiss_picker_sheet(window, cx);
+                        this.load_host_page(Load::Visit(Some(path)), cx);
+                    }
+                    Ok(WorkspaceResult::TextFileWritten { .. }) if !creating => {
+                        picker.restore_focus(window, cx);
                         this.host_picker = None;
                         this.show_toast(tr!("files.copy_saved"));
                         this.refresh_workspace_surfaces(cx);
                     }
-                    Ok(WorkspaceResult::FileExists { version }) => {
-                        picker.replace = Some((typed, version))
+                    Ok(WorkspaceResult::FileExists { version }) if !creating => {
+                        picker.quick_look = false;
+                        this.show_picker_sheet(Sheet::Replace, window, cx);
+                        if let Some(picker) = &mut this.host_picker
+                            && picker.sheet == Some(Sheet::Replace)
+                        {
+                            picker.replace = Some((target, version));
+                        }
                     }
                     Err(error) => picker.error = Some(error.to_string()),
                     _ => picker.error = Some(tr!("file_picker.unsupported")),
@@ -377,505 +563,98 @@ impl Launcher {
         })
         .detach();
     }
-
-    fn host_picker_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(picker) = &mut self.host_picker else {
-            return;
-        };
-        if picker.fields.is_some() {
-            return;
-        }
-        let path = cx.new(|cx| {
-            TextInput::new(window, cx)
-                .tab_stop()
-                .placeholder(tr!("file_picker.path"))
-                .select_all_on_focus_click()
-        });
-        let initial = picker
-            .copy
-            .as_ref()
-            .map(|(source, _)| source.clone())
-            .or_else(|| {
-                picker
-                    .folder
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned())
-            })
-            .unwrap_or_default();
-        path.update(cx, |input, cx| input.set_content(initial, cx));
-        let filter = cx.new(|cx| {
-            TextInput::new(window, cx)
-                .tab_stop()
-                .placeholder(tr!("file_picker.filter_folder"))
-        });
-        let focus = if picker.mode == HostPickerMode::SaveAs {
-            path.read(cx).focus()
-        } else {
-            filter.read(cx).focus()
-        };
-        picker.fields = Some(Fields {
-            path: path.clone(),
-            filter: filter.clone(),
-        });
-        cx.subscribe(&path, |this, input, event: &InputEvent, cx| {
-            let Some(picker) = &mut this.host_picker else {
-                return;
-            };
-            if picker.fields.as_ref().is_none_or(|f| f.path != input) {
-                return;
-            }
-            match event {
-                InputEvent::Submit(raw) if picker.mode != HostPickerMode::SaveAs => {
-                    this.visit_host_folder(
-                        (!raw.trim().is_empty()).then(|| PathBuf::from(raw.as_str())),
-                        cx,
-                    );
-                }
-                InputEvent::Submit(_) if picker.replace.is_none() => this.confirm_host_picker(cx),
-                InputEvent::Edited => {
-                    picker.replace = None;
-                    cx.notify();
-                }
-                _ => {}
-            }
-        })
-        .detach();
-        cx.subscribe(&filter, |this, input, event: &InputEvent, cx| {
-            let Some(picker) = &mut this.host_picker else {
-                return;
-            };
-            if picker.fields.as_ref().is_none_or(|f| f.filter != input) {
-                return;
-            }
-            let query = input.read(cx).content().to_owned();
-            match event {
-                InputEvent::Edited if query != picker.query => {
-                    picker.query = query;
-                    this.load_host_page(false, cx);
-                }
-                InputEvent::Submit(_) => {
-                    let row = picker.row;
-                    this.activate_host_row(row, cx);
-                }
-                _ => {}
-            }
-        })
-        .detach();
-        let card = picker.card_focus.clone();
-        let owner = cx.entity().downgrade();
-        window.on_next_frame(move |window, _| {
-            window.on_next_frame(move |window, cx| {
-                if owner.upgrade().is_some_and(|this| {
-                    this.read(cx)
-                        .host_picker
-                        .as_ref()
-                        .is_some_and(|picker| picker.card_focus == card)
-                }) && !card.contains_focused(window, cx)
-                {
-                    window.focus(&focus, cx)
-                }
-            })
-        });
-    }
-
-    pub(super) fn focus_host_picker_path(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(fields) = self
-            .host_picker
-            .as_ref()
-            .and_then(|picker| picker.fields.as_ref())
-        {
-            window.focus(&fields.path.read(cx).focus(), cx);
-            fields
-                .path
-                .update(cx, |input, cx| input.select_all_text(cx));
-            cx.notify();
-        }
-    }
-
-    pub(super) fn cancel_host_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .host_picker
-            .as_ref()
-            .is_none_or(|picker| picker.mode == HostPickerMode::SaveAs && picker.busy)
-        {
-            return;
-        }
-        self.host_picker = None;
-        window.focus(&self.composer_focus(cx), cx);
-        cx.notify();
-    }
-
-    fn host_picker_keys(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(picker) = &mut self.host_picker else {
-            return;
-        };
-        let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
-        if key == "tab" && !mods.platform && !mods.control && !mods.alt {
-            // GPUI traverses the window. Keep focus inside the modal at either end.
-            if mods.shift {
-                window.focus_prev(cx);
-            } else {
-                window.focus_next(cx);
-            }
-            if !picker.card_focus.contains_focused(window, cx)
-                && let Some(fields) = &picker.fields
-            {
-                window.focus(&fields.path.read(cx).focus(), cx);
-            }
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if key == "l" && (mods.platform || mods.control) && !mods.alt && !mods.shift {
-            self.focus_host_picker_path(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if key == "escape" {
-            self.cancel_host_picker(window, cx);
-            cx.stop_propagation();
-            return;
-        } else if picker.mode != HostPickerMode::SaveAs && !event.keystroke.modifiers.modified() {
-            let list_focused = picker.focus.is_focused(window);
-            let filter_focused = picker
-                .fields
-                .as_ref()
-                .is_some_and(|f| f.filter.read(cx).focus().is_focused(window));
-            if !list_focused && !filter_focused {
-                return;
-            }
-            let end = picker.rows.len().saturating_sub(1);
-            match key {
-                "down" => picker.row = (picker.row + 1).min(end),
-                "up" => picker.row = picker.row.saturating_sub(1),
-                "home" if list_focused => picker.row = 0,
-                "end" if list_focused => picker.row = end,
-                "enter" | "space" if list_focused => {
-                    let row = picker.row;
-                    self.activate_host_row(row, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => return,
-            }
-            if !picker.rows.is_empty() {
-                picker.list.scroll_to_reveal_item(picker.row)
-            }
-        } else {
-            return;
-        }
-        cx.notify();
-        cx.stop_propagation();
-    }
-
-    pub(super) fn render_host_picker(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        self.host_picker_fields(window, cx);
-        let picker = self.host_picker.as_ref()?;
-        let fields = picker.fields.as_ref()?;
-        let theme = Theme::current(cx);
-        let save = picker.mode == HostPickerMode::SaveAs;
-        let disabled = picker.busy;
-        let navigate = !save
-            && needs_navigation(
-                picker.folder.as_deref(),
-                fields.path.read(cx).content(),
-                picker.error.is_some(),
-            );
-        let title = match picker.mode {
-            HostPickerMode::File => tr!("file_picker.show_files"),
-            HostPickerMode::Directory => tr!("file_picker.choose_project_folder"),
-            HostPickerMode::Attachment => tr!("file_picker.attach_from_daemon"),
-            HostPickerMode::SaveAs => tr!("files.copy_path"),
-        };
-        let accept = match picker.mode {
-            _ if navigate => tr!("file_picker.go"),
-            HostPickerMode::SaveAs if picker.replace.is_some() => tr!("files.replace"),
-            HostPickerMode::SaveAs => tr!("common.save"),
-            HostPickerMode::Attachment => tr!("file_picker.attach"),
-            _ => tr!("file_picker.open"),
-        };
-        let mut card = div()
-            .id("host-picker-card")
-            .track_focus(&picker.card_focus)
-            .tab_group()
-            .tab_stop(false)
-            .capture_key_down(cx.listener(Self::host_picker_keys))
-            .w_full()
-            .max_w(px(640.))
-            .max_h_full()
-            .p(px(16.))
-            .gap(px(10.))
-            .rounded(tokens::radius::lg())
-            .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.raised)
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .text_color(theme.text)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-            .child(TextField::new("host-picker-path", fields.path.clone()).w_full());
-        if !save {
-            let mut actions = div().flex().gap(px(6.)).items_center();
-            for (id, label, path) in [
-                ("home", tr!("file_picker.home"), None),
-                (
-                    "parent",
-                    tr!("file_picker.enclosing_folder"),
-                    picker.parent.clone(),
-                ),
-                ("root", tr!("file_picker.file_system"), picker.root.clone()),
-                (
-                    "workspace",
-                    tr!("files.workspace_files"),
-                    picker.workspace.clone(),
-                ),
-            ] {
-                if id != "home" && path.is_none() {
-                    continue;
-                }
-                actions = actions.child(
-                    button(id, ButtonVariant::Secondary, ButtonSize::Sm, false, &theme)
-                        .child(label)
-                        .on_activation(cx, move |this, _, cx| {
-                            this.visit_host_folder(path.clone(), cx)
-                        }),
-                );
-            }
-            let rows = picker.rows.clone();
-            let row = picker.row;
-            let request = picker.request;
-            let weak = cx.entity().downgrade();
-            let list_state = picker.list.clone();
-            let row_theme = theme;
-            let body = list(list_state.clone(), move |ix, _, _| {
-                let Some(entry) = rows.get(ix) else {
-                    return div().into_any_element();
-                };
-                let weak = weak.clone();
-                div()
-                    .id(("host-entry", ix))
-                    .h(px(ROW_HEIGHT))
-                    .px(px(8.))
-                    .w_full()
-                    .rounded(tokens::radius::sm())
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .when(ix == row, |item| item.bg(row_theme.overlay_strong))
-                    .hover(|item| item.bg(row_theme.overlay))
-                    .child(icon(
-                        if entry.is_dir {
-                            "icons/folder.svg"
-                        } else {
-                            "icons/file.svg"
-                        },
-                        tokens::size::ICON_SM,
-                        row_theme.text_secondary,
-                    ))
-                    .child(div().truncate().child(entry.name.clone()))
-                    .when(ix == row, |item| {
-                        item.child(icon(
-                            "icons/chevron-right.svg",
-                            tokens::size::ICON_XS,
-                            row_theme.text,
-                        ))
-                    })
-                    .on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            if this
-                                .host_picker
-                                .as_ref()
-                                .is_some_and(|p| p.request == request)
-                            {
-                                this.activate_host_row(ix, cx);
-                            }
-                        });
-                    })
-                    .into_any_element()
-            })
-            .size_full();
-            card = card
-                .child(actions)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div().flex_1().child(
-                                TextField::new("host-picker-search", fields.filter.clone())
-                                    .icon("icons/search.svg", tokens::size::ICON_MD)
-                                    .w_full(),
-                            ),
-                        )
-                        .child(
-                            button(
-                                "host-picker-hidden",
-                                ButtonVariant::Ghost,
-                                ButtonSize::Sm,
-                                false,
-                                &theme,
-                            )
-                            .when(picker.hidden, |item| {
-                                item.child(icon(
-                                    "icons/check.svg",
-                                    tokens::size::ICON_XS,
-                                    theme.text,
-                                ))
-                            })
-                            .child(tr!("file_picker.hidden"))
-                            .on_activation(cx, |this, _, cx| {
-                                if let Some(p) = &mut this.host_picker {
-                                    p.hidden = !p.hidden
-                                }
-                                this.load_host_page(false, cx);
-                            }),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("host-picker-list")
-                        .track_focus(&picker.focus)
-                        .tab_index(0)
-                        .tab_stop(true)
-                        .h(px(300.))
-                        .min_h_0()
-                        .relative()
-                        .rounded(tokens::radius::md())
-                        .bg(theme.surface)
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(theme.border)
-                        .focus_visible(|style| style.border_color(theme.accent))
-                        .child(body)
-                        .child(scrollbar::vertical(&list_state, &picker.scrollbar)),
-                )
-                // Keep every input and button in place as the listing arrives.
-                .child(
-                    div()
-                        .line_height(tokens::font::body_line())
-                        .min_h(tokens::font::body_line())
-                        .when(
-                            picker.busy || (picker.rows.is_empty() && picker.error.is_none()),
-                            |status| {
-                                status.child(if picker.busy {
-                                    tr!("file_picker.loading_folder")
-                                } else {
-                                    tr!("file_picker.no_matching_items")
-                                })
-                            },
-                        ),
-                );
-        }
-        if let Some((path, _)) = &picker.replace {
-            card = card.child(div().text_color(theme.warning).child(tr!(
-                "files.confirm_replace",
-                path = path.display().to_string()
-            )));
-        } else if let Some(error) = &picker.error {
-            card = card.child(div().text_color(theme.danger).child(error.clone()));
-        }
-        let footer = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .when(!save, |footer| {
-                footer.child(
-                    button(
-                        "host-picker-refresh",
-                        ButtonVariant::Ghost,
-                        ButtonSize::Sm,
-                        false,
-                        &theme,
-                    )
-                    .child(tr!("file_picker.refresh"))
-                    .on_activation(cx, |this, _, cx| this.load_host_page(false, cx)),
-                )
-            })
-            .when(picker.cursor.is_some(), |footer| {
-                footer.child(
-                    button(
-                        "host-picker-more",
-                        ButtonVariant::Secondary,
-                        ButtonSize::Sm,
-                        false,
-                        &theme,
-                    )
-                    .child(tr!("file_picker.more"))
-                    .on_activation(cx, |this, _, cx| this.load_host_page(true, cx)),
-                )
-            })
-            .child(div().flex_1())
-            .child(
-                button(
-                    "host-picker-cancel",
-                    ButtonVariant::Secondary,
-                    ButtonSize::Md,
-                    save && picker.busy,
-                    &theme,
-                )
-                .child(tr!("common.cancel"))
-                .on_activation(cx, Self::cancel_host_picker),
-            )
-            .child(
-                button(
-                    "host-picker-confirm",
-                    ButtonVariant::Primary,
-                    ButtonSize::Md,
-                    disabled,
-                    &theme,
-                )
-                .child(accept)
-                .when(!disabled, |button| {
-                    button.on_activation(cx, |this, _, cx| this.confirm_host_picker(cx))
-                }),
-            );
-        let layer = div()
-            .id("host-picker")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(tokens::scrim::modal(&theme))
-            .p(px(24.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(card.child(footer));
-        Some(gpui::deferred(layer).with_priority(6).into_any_element())
-    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// Interpret only the separators recognized by the host. A Unix backslash
+// is a valid filename character even when the viewer runs on Windows.
+fn source_parts<'a>(root: &Path, source: &'a str) -> (PathBuf, &'a str) {
+    let raw = root.to_string_lossy();
+    let Some(parent) = md::host::parent(&raw, source) else {
+        return (root.to_owned(), source);
+    };
+    let parent = parent.to_string_lossy();
+    let sep = if raw.starts_with('/') && !raw.starts_with("//") {
+        "/"
+    } else {
+        "\\"
+    };
+    let name = &source[parent.len() + 1..];
+    let join = if raw.ends_with(sep) { "" } else { sep };
+    (format!("{raw}{join}{parent}").into(), name)
+}
 
-    #[test]
-    fn only_the_exact_host_reply_can_be_accepted_without_navigating() {
-        let folder = Some(Path::new("parent/child"));
-        assert!(!needs_navigation(folder, "parent/child", false));
-        for typed in [
-            "",
-            "parent/child/",
-            "parent/./child",
-            "parent//child",
-            r"parent\child",
-        ] {
-            assert!(needs_navigation(folder, typed, false));
+fn copy_target(
+    relative: Option<&Path>,
+    separator: &str,
+    name: &str,
+    source: &str,
+    legacy: bool,
+) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    let target = if legacy {
+        name.to_owned()
+    } else {
+        let dir = relative?.to_str()?;
+        if name.contains('/')
+            || (separator == "\\" && name.contains('\\'))
+            || matches!(name, "." | "..")
+        {
+            return None;
         }
-        assert!(needs_navigation(folder, "parent/child", true));
-        assert!(needs_navigation(None, "", false));
+        if dir.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{dir}{separator}{name}")
+        }
+    };
+    (target != source).then(|| target.into())
+}
+
+// A version from a failed creation attempt is not permission to overwrite.
+// Only the confirmation sheet for that exact spelling can authorize it.
+fn confirmed_version(
+    sheet: Option<Sheet>,
+    pending: Option<&(PathBuf, String)>,
+    target: &Path,
+) -> Option<String> {
+    let (path, version) = pending?;
+    (sheet == Some(Sheet::Replace) && path.as_os_str() == target.as_os_str())
+        .then(|| version.clone())
+}
+
+// Only the daemon can normalize the spelling of a host path. Path equality
+// on the viewing device would fold separators and dot components locally.
+fn needs_navigation(folder: Option<&Path>, typed: &str, failed: bool) -> bool {
+    failed || folder.and_then(Path::to_str) != Some(typed)
+}
+
+/// Wrap at the dialog edges before GPUI can focus a control behind it.
+fn cycle_picker_focus(
+    card: &FocusHandle,
+    first: &FocusHandle,
+    last: &FocusHandle,
+    reverse: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (edge, target) = if reverse {
+        (first, last)
+    } else {
+        (last, first)
+    };
+    if edge.is_focused(window) {
+        window.focus(target, cx);
+        return;
+    }
+    if reverse {
+        window.focus_prev(cx);
+    } else {
+        window.focus_next(cx);
+    }
+    // A request may have disabled a previously focused footer button.
+    if !card.contains_focused(window, cx) {
+        window.focus(target, cx);
     }
 }

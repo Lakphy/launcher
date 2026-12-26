@@ -197,6 +197,8 @@ impl Launcher {
             };
             section = section.child(divider()).child(
                 self.overview_action("toggle-finished-work", theme, cx)
+                    .aria_label(tr_cow!("background.finished"))
+                    .aria_expanded(expanded)
                     .h(sp(38.0))
                     .child(
                         heading("icons/check.svg", tr_cow!("background.finished").into())
@@ -225,9 +227,8 @@ impl Launcher {
     fn overview_action(&self, id: &str, theme: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         div()
             .id(SharedString::from(id.to_owned()))
-            .track_focus(&self.transcript_control_focus(id, cx))
-            .tab_index(0)
-            .tab_stop(true)
+            .role(gpui::Role::Button)
+            .track_focus(&self.transcript_control_focus(id, cx).tab_stop(true))
             .w_full()
             .h(sp(32.0))
             .flex_none()
@@ -273,8 +274,9 @@ impl Launcher {
                 this.stop_background_work(session_id, stop_key.clone(), cx);
             })
         });
-        let title = single_line_label(&item.title);
+        let title = SharedString::from(single_line_label(&item.title));
         self.overview_action(&id, theme, cx)
+            .aria_label(title.clone())
             .pl(sp(35.0))
             .when(!item.status.is_live(), |el| {
                 el.child(icon(

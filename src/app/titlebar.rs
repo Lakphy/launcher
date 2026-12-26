@@ -89,6 +89,8 @@ impl Launcher {
     fn render_sidebar_toggle(&self, cx: &mut Context<Self>) -> gpui_component::button::Button {
         let theme = Theme::current(cx);
         toolbar_icon_button("toggle-sidebar", "icons/panel-left.svg", theme)
+            .tooltip(tr!("menu.toggle_sidebar"))
+            .aria_expanded(self.sidebar_visible)
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -109,6 +111,11 @@ impl Launcher {
         use gpui_component::Disableable as _;
         let theme = Theme::current(cx);
         toolbar_icon_button(id, icon_path, theme)
+            .tooltip(if navigate_back {
+                tr!("file_picker.back")
+            } else {
+                tr!("file_picker.forward")
+            })
             .disabled(!enabled)
             .when(enabled, |element| {
                 element
@@ -126,7 +133,10 @@ impl Launcher {
             })
     }
 
-    fn render_command_palette_button(&self, cx: &mut Context<Self>) -> gpui_component::button::Button {
+    fn render_command_palette_button(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> gpui_component::button::Button {
         let theme = Theme::current(cx);
         toolbar_icon_button("open-command-palette", "icons/search.svg", theme)
             .tab_index(0)
@@ -169,13 +179,12 @@ impl Launcher {
                     cx,
                 ),
             )
-            .child(self.render_sidebar_toggle(cx))
             .child(
-                div()
-                    .ml(px(4.0))
-                    .flex()
-                    .items_center()
+                gpui_component::toolbar::Toolbar::new("titlebar-navigation")
+                    .p_0()
+                    .min_h_0()
                     .gap(px(2.0))
+                    .child(self.render_sidebar_toggle(cx).mr(px(2.0)))
                     .child(self.render_history_button(
                         "navigate-back",
                         "icons/arrow-left.svg",
@@ -189,13 +198,8 @@ impl Launcher {
                         self.active_page.is_none() && !self.session_navigation.forward.is_empty(),
                         false,
                         cx,
-                    )),
-            )
-            .child(
-                div()
-                    .ml(px(4.0))
-                    .flex_none()
-                    .child(self.render_command_palette_button(cx)),
+                    ))
+                    .child(self.render_command_palette_button(cx).ml(px(2.0))),
             )
     }
 

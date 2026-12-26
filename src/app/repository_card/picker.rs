@@ -13,7 +13,7 @@ impl RepositoryPicker {
         Self {
             list: ListState::new(0, ListAlignment::Top, px(50.0)),
             scrollbar: ScrollbarState::new(),
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             cursor: Rc::new(Cell::new(None)),
         }
     }
@@ -58,9 +58,7 @@ impl Launcher {
             cursor.set(None);
             if open {
                 let focus = focus.clone();
-                window.on_next_frame(move |window, _| {
-                    window.on_next_frame(move |window, cx| window.focus(&focus, cx));
-                });
+                crate::ui::menu::focus_after_mount(focus, window);
             }
         });
         let chip = chip.selected(handle.is_open());
@@ -95,7 +93,7 @@ impl Launcher {
                             return;
                         };
                         popup.close(window, cx);
-                        window.focus(popup.trigger_focus_handle(), cx);
+                        window.focus(popup.trigger_focus(), cx);
                         window.refresh();
                         let _ = weak.update(cx, |this, cx| {
                             if this.state.selected_session == session
@@ -122,6 +120,9 @@ impl Launcher {
                         .unwrap_or_else(|| tr!("repositories.failed"));
                     div()
                         .id(("review-checkout", index))
+                        .role(gpui::Role::ListBoxOption)
+                        .aria_label(row.label.clone())
+                        .aria_selected(active == Some(index))
                         .w_full()
                         .h(height)
                         .flex()
@@ -203,6 +204,8 @@ impl Launcher {
                 });
                 div()
                     .id("review-repository-list")
+                    .role(gpui::Role::ListBox)
+                    .aria_label(tr_cow!("repositories.choose"))
                     .track_focus(&focus)
                     .border_1()
                     .border_color(theme.border_strong)

@@ -101,3 +101,55 @@ pub fn outlined_icon_button(
         ButtonSize::Md => base,
     }
 }
+
+/// The leading icon, destination and shortcut share one activation target.
+#[allow(clippy::too_many_arguments)]
+pub fn dialog_action(
+    id: &'static str,
+    focus: &gpui::FocusHandle,
+    label: String,
+    enabled: bool,
+    foreground: gpui::Hsla,
+    indicator: impl gpui::IntoElement,
+    destination: Option<&str>,
+    shortcut: Option<&str>,
+    theme: &Theme,
+) -> Button {
+    use gpui::{div, prelude::*};
+    button(id, ButtonVariant::Ghost, ButtonSize::Md, !enabled, theme)
+        .track_focus(focus)
+        .accessibility_label(label.clone())
+        .h(px(38.0))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .w_full()
+                .items_center()
+                .gap(px(10.0))
+                .text_size(tokens::font::headline())
+                .text_color(foreground)
+                .child(indicator)
+                .child(div().min_w_0().flex_1().truncate().child(label))
+                .when_some(destination, |row, destination| {
+                    row.child(
+                        div()
+                            .id("commit-push-destination")
+                            .min_w_0()
+                            .max_w(gpui::relative(0.5))
+                            .truncate()
+                            .text_size(tokens::font::subhead())
+                            .text_color(theme.text_secondary)
+                            .tooltip(super::tooltip::Tooltip::text(destination.to_owned()))
+                            .child(destination.to_owned()),
+                    )
+                })
+                .when_some(shortcut, |row, shortcut| {
+                    row.child(super::kbd(shortcut.to_owned()).text_color(if enabled {
+                        theme.text_secondary
+                    } else {
+                        theme.text_ghost
+                    }))
+                }),
+        )
+}

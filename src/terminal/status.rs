@@ -126,7 +126,7 @@ impl TerminalView {
                 .track_focus(&self.clear_focus)
                 .tab_index(0)
                 .tab_stop(true)
-                .child(tr!("terminal.resume_input"))
+                .label(tr!("terminal.resume_input"))
                 .on_activation(cx, |this, window, cx| {
                     this.resume_input();
                     this.error = None;
@@ -237,6 +237,7 @@ impl TerminalView {
                         .track_focus(&self.control_focus)
                         .tab_index(0)
                         .tab_stop(true)
+                        .toggled(keep_alive)
                         .tooltip(pin_tooltip)
                         .on_activation(cx, move |this, window, cx| {
                             this.send(Action::KeepAlive(!keep_alive), cx);

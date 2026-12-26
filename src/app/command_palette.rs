@@ -1726,6 +1726,9 @@ impl Launcher {
 
         let mut results = div()
             .id("command-palette-results")
+            .when(!show_placeholder_state, |list| {
+                list.role(gpui::Role::ListBox)
+            })
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.command_palette.scroll)
@@ -1816,32 +1819,29 @@ impl Launcher {
                     .when(resume_view && !show_loading_state, |empty| {
                         let provider = self.command_palette.resume_provider;
                         empty.child(
-                            div()
-                                .id("command-palette-resume-provider")
-                                .mt(px(12.0))
-                                .h(px(28.0))
-                                .px(px(9.0))
-                                .rounded(tokens::radius::sm())
-                                .border_1()
-                                .border_color(theme.border)
-                                .flex()
-                                .items_center()
-                                .gap(px(7.0))
-                                .cursor_pointer()
-                                .hover(|button| button.bg(theme.overlay))
-                                .active(|button| button.bg(theme.overlay_strong))
-                                .child(provider_brand_mark(provider, 13.0, 1.0, &theme))
-                                .child(
-                                    div()
-                                        .text_size(tokens::font::subhead())
-                                        .text_color(theme.text_secondary)
-                                        .child(provider.display_name().to_owned()),
-                                )
-                                .child(icon("icons/chevron-down.svg", 11.0, theme.text_tertiary))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_command_palette_resume_provider_view(cx);
-                                    cx.stop_propagation();
-                                })),
+                            button(
+                                "command-palette-resume-provider",
+                                ButtonVariant::Secondary,
+                                ButtonSize::Md,
+                                false,
+                                &theme,
+                            )
+                            .accessibility_label(provider.display_name())
+                            .mt(px(12.0))
+                            .px(px(9.0))
+                            .gap(px(7.0))
+                            .child(provider_brand_mark(provider, 13.0, 1.0, &theme))
+                            .child(
+                                div()
+                                    .text_size(tokens::font::subhead())
+                                    .text_color(theme.text_secondary)
+                                    .child(provider.display_name().to_owned()),
+                            )
+                            .child(icon("icons/chevron-down.svg", 11.0, theme.text_tertiary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_command_palette_resume_provider_view(cx);
+                                cx.stop_propagation();
+                            })),
                         )
                     }),
             );
@@ -1906,6 +1906,10 @@ impl Launcher {
                 results = results.child(
                     div()
                         .id(SharedString::from(format!("command-palette-row-{index}")))
+                        .role(gpui::Role::ListBoxOption)
+                        .aria_label(item.label.clone())
+                        .aria_selected(highlighted)
+                        .when(highlighted, |row| row.aria_active_descendant())
                         .when(
                             starts_section && item.section == PaletteSection::Providers,
                             |row| row.mt(px(PROVIDER_SECTION_TOP_MARGIN)),
@@ -2023,27 +2027,13 @@ impl Launcher {
 
         let in_subview = self.command_palette.view != CommandPaletteView::Commands;
         let search_leading: AnyElement = if in_subview {
-            div()
-                .id("command-palette-back")
+            icon_button("command-palette-back", "icons/arrow-left.svg", theme)
                 .size(tokens::size::control_xs())
                 .flex_none()
-                .rounded(tokens::radius::xs())
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|button| button.bg(theme.overlay))
-                .active(|button| button.bg(theme.overlay_strong))
-                .tooltip(Tooltip::text(tr!("settings.back")))
-                .child(icon(
-                    "icons/arrow-left.svg",
-                    tokens::size::ICON_MD,
-                    theme.text_secondary,
-                ))
-                .on_click(cx.listener(|this, _, window, cx| {
+                .tooltip(tr!("settings.back"))
+                .on_activation(cx, |this, window, cx| {
                     this.dismiss_command_palette(window, cx);
-                    cx.stop_propagation();
-                }))
+                })
                 .into_any_element()
         } else {
             div()
@@ -2060,31 +2050,18 @@ impl Launcher {
                 .into_any_element()
         };
         let search_clear = (!search_query.is_empty()).then(|| {
-            div()
-                .id("command-palette-clear")
+            icon_button("command-palette-clear", "icons/x.svg", theme)
                 .size(tokens::size::control_xs())
                 .flex_none()
-                .rounded(tokens::radius::xs())
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|button| button.bg(theme.overlay))
-                .active(|button| button.bg(theme.overlay_strong))
-                .child(icon(
-                    "icons/x.svg",
-                    tokens::size::ICON_SM,
-                    theme.text_tertiary,
-                ))
-                .on_click(cx.listener(|this, _, window, cx| {
+                .tooltip(tr!("common.clear_search"))
+                .on_activation(cx, |this, window, cx| {
                     this.command_palette
                         .search
                         .update(cx, |input, cx| input.clear(cx));
                     this.command_palette_query_edited("", cx);
                     let focus = this.command_palette.search.read(cx).focus();
                     window.focus(&focus, cx);
-                    cx.stop_propagation();
-                }))
+                })
         });
         let results_viewport = div()
             .h(px(results_height))
@@ -2099,6 +2076,8 @@ impl Launcher {
         let card =
             div()
                 .id("command-palette-card")
+                .role(gpui::Role::Dialog)
+                .aria_label(tr!("command_palette.placeholder"))
                 .key_context("CommandPalette")
                 .on_action(cx.listener(Self::toggle_command_palette_action))
                 .on_action(cx.listener(|this, _: &SelectNext, _, cx| {

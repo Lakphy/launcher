@@ -382,7 +382,7 @@ impl Launcher {
                         }
                     })
                 })
-                .child(label),
+                .label(label),
             );
         }
         content.child(actions).into_any_element()

@@ -26,6 +26,31 @@ const KEYBOARD_SPLIT_RESIZE_STEP: f32 = 0.05;
 const GROUP_RENAME_PARENT_CONTEXT: &str = "TerminalGroupRename";
 const GROUP_RENAME_FIELD_CONTEXT: &str = "TerminalGroupRename > TextInput";
 
+/// Keep focus tied to the tab or group, even when a drag changes its index.
+fn terminal_strip_context_menu(
+    element: Stateful<Div>,
+    id: SharedString,
+    handle: &ContextMenuHandle,
+    items: impl Fn(&mut App) -> Vec<MenuItem> + 'static,
+) -> AnyElement {
+    let menu = handle.clone();
+    let trigger =
+        element
+            .track_focus(handle.trigger_focus())
+            .on_key_down(move |event, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if event.keystroke.key == "f10"
+                    && modifiers.shift
+                    && !(modifiers.alt || modifiers.control || modifiers.platform)
+                    && !menu.is_open()
+                {
+                    menu.open_context_menu(window, cx);
+                    cx.stop_propagation();
+                }
+            });
+    context_menu(trigger, id, handle, items)
+}
+
 /// Keep Escape inside the inline group rename field so it cancels the rename
 /// rather than bubbling to window-level actions.
 pub fn init(cx: &mut App) {
@@ -544,10 +569,11 @@ pub(super) struct TerminalPageTab {
     pub(super) active_pane: Uuid,
     pub(super) zoomed_pane: Option<Uuid>,
     pub(super) group_id: Option<Uuid>,
+    close_focus: FocusHandle,
 }
 
 impl TerminalPageTab {
-    fn new(pane: TerminalPane, group_id: Option<Uuid>) -> Self {
+    fn new(pane: TerminalPane, group_id: Option<Uuid>, cx: &mut App) -> Self {
         let pane_id = pane.id;
         Self {
             id: Uuid::new_v4(),
@@ -555,6 +581,7 @@ impl TerminalPageTab {
             active_pane: pane_id,
             zoomed_pane: None,
             group_id,
+            close_focus: cx.focus_handle(),
         }
     }
 
@@ -1265,7 +1292,7 @@ impl Launcher {
 
         self.terminal_page
             .tabs
-            .insert(index, TerminalPageTab::new(pane, group_id));
+            .insert(index, TerminalPageTab::new(pane, group_id, cx));
         self.terminal_page.active_tab = Some(index);
         self.terminal_page.pending_tab_reveal = Some(self.visual_strip_index_for_tab(index));
         self.terminal_page.pending_focus = Some(pane_id);
@@ -1305,7 +1332,7 @@ impl Launcher {
         let index = self.terminal_page.tabs.len();
         self.terminal_page
             .tabs
-            .push(TerminalPageTab::new(pane, None));
+            .push(TerminalPageTab::new(pane, None, cx));
         self.terminal_page.active_tab = Some(index);
         self.terminal_page.pending_tab_reveal = Some(self.visual_strip_index_for_tab(index));
         self.terminal_page.pending_focus = Some(pane_id);
@@ -1513,6 +1540,7 @@ impl Launcher {
             return;
         }
         let removed = self.terminal_page.tabs.remove(index);
+        let close_focused = removed.close_focus.is_focused(window);
         let mut panes = Vec::new();
         removed.root.into_panes(&mut panes);
         for pane in panes {
@@ -1536,7 +1564,7 @@ impl Launcher {
             }
             self.terminal_page.pending_tab_reveal =
                 Some(self.visual_strip_index_for_tab(next_index));
-            if closed_active {
+            if closed_active || close_focused {
                 self.focus_active_terminal_page_tab(window, cx);
             }
         } else {
@@ -2355,8 +2383,9 @@ impl Launcher {
             group.collapsed = false;
         }
         self.terminal_page.pending_tab_reveal = Some(self.visual_strip_index_for_tab(next));
-        let focus = self.transcript_control_focus(format!("terminal-page-tab-{next}"), cx);
-        window.focus(&focus, cx);
+        let tab_id = self.terminal_page.tabs[next].id;
+        let menu = self.menu_handle(format!("terminal-tab-menu-{tab_id}"), cx);
+        window.focus(menu.trigger_focus(), cx);
         cx.stop_propagation();
         cx.notify();
     }
@@ -2400,6 +2429,7 @@ impl Launcher {
         let picker = dropdown_menu(
             icon_button("terminal-page-new-in-dir", "icons/chevron-down.svg", theme)
                 .track_focus(handle.trigger_focus())
+                .aria_expanded(handle.is_open())
                 .tooltip(tr!("terminal.new_tab_in")),
             "terminal-page-directory-menu",
             &handle,
@@ -2567,7 +2597,6 @@ impl Launcher {
                 .into_any_element();
         }
 
-        let focus = self.transcript_control_focus(format!("terminal-group-{group_id}"), cx);
         let group_name = SharedString::from(group.name.clone());
         let tooltip_text = if group.collapsed {
             format!("{} ({member_count})", group.name)
@@ -2584,9 +2613,9 @@ impl Launcher {
 
         let pill = div()
             .id(("terminal-group-pill", group_id.as_u128() as u64))
-            .track_focus(&focus)
-            .tab_index(0)
-            .tab_stop(true)
+            .role(gpui::Role::Button)
+            .aria_label(tooltip_text.clone())
+            .aria_expanded(!group.collapsed)
             .tooltip(Tooltip::text(tooltip_text))
             .h(px(24.0))
             .max_w(px(140.0))
@@ -2640,9 +2669,9 @@ impl Launcher {
                     this.toggle_terminal_group_collapsed(group_id, cx);
                 }
             }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.toggle_terminal_group_collapsed(group_id, cx);
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if !event.keystroke.modifiers.modified() && event.keystroke.key == "f2" {
+                    this.begin_terminal_group_rename(group_id, window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -2671,16 +2700,12 @@ impl Launcher {
         let launcher = cx.entity().downgrade();
         let current_color = group.color;
         let collapsed = group.collapsed;
-        let group_cwd = self
-            .terminal_page
-            .tabs
-            .iter()
-            .rev()
-            .find(|tab| tab.group_id == Some(group_id))
-            .map(|tab| tab.active_pane_ref().cwd.clone())
-            .unwrap_or_else(|| self.terminal_page_default_cwd());
+        let group_cwd = self.terminal_page.tabs[group_start + member_count - 1]
+            .active_pane_ref()
+            .cwd
+            .clone();
 
-        context_menu(
+        terminal_strip_context_menu(
             pill,
             SharedString::from(format!("terminal-group-ctx-{group_id}")),
             &menu,
@@ -2782,15 +2807,17 @@ impl Launcher {
             px(6.0)
         };
 
-        let existing_groups: Vec<(Uuid, String)> = self
+        let groups: HashMap<_, _> = self
             .terminal_page
             .groups
             .iter()
-            .map(|group| (group.id, group.name.clone()))
+            .map(|group| (group.id, group))
             .collect();
 
         let mut tabs = div()
             .id("terminal-page-tabs")
+            .role(gpui::Role::TabList)
+            .aria_label(tr_cow!("right_panel.terminal"))
             .h_full()
             .min_w_0()
             .flex()
@@ -2802,17 +2829,15 @@ impl Launcher {
         let mut previous_group: Option<Uuid> = None;
 
         for (index, tab) in self.terminal_page.tabs.iter().enumerate() {
-            let group = tab
-                .group_id
-                .and_then(|group_id| self.terminal_page.group(group_id));
+            let group = tab.group_id.and_then(|id| groups.get(&id).copied());
 
             if tab.group_id != previous_group {
                 if let Some(group) = group {
-                    let member_count = self
-                        .terminal_page
-                        .tabs
+                    // Reordering keeps each group contiguous, so this visits
+                    // each group member once across the entire strip.
+                    let member_count = self.terminal_page.tabs[index..]
                         .iter()
-                        .filter(|candidate| candidate.group_id == Some(group.id))
+                        .take_while(|candidate| candidate.group_id == Some(group.id))
                         .count();
                     let contains_active = active_tab
                         .and_then(|active_idx| self.terminal_page.tabs.get(active_idx))
@@ -2864,9 +2889,6 @@ impl Launcher {
             } else {
                 tr!("right_panel.close_tab", title = label.clone())
             };
-            let focus = self.transcript_control_focus(format!("terminal-page-tab-{index}"), cx);
-            let close_focus =
-                self.transcript_control_focus(format!("close-terminal-page-tab-{index}"), cx);
             let drag_payload = DraggedTerminalTab {
                 tab_id,
                 source_index: index,
@@ -2877,9 +2899,9 @@ impl Launcher {
             let tab_element = div()
                 .id(("terminal-page-tab", tab_id.as_u128() as u64))
                 .relative()
-                .track_focus(&focus)
-                .tab_index(0)
-                .tab_stop(true)
+                .role(gpui::Role::Tab)
+                .aria_label(label.clone())
+                .aria_selected(active)
                 .tooltip(Tooltip::text(tooltip_text))
                 .on_key_down(cx.listener(move |this, event, window, cx| {
                     this.navigate_terminal_page_tabs(index, event, window, cx);
@@ -3002,31 +3024,15 @@ impl Launcher {
                     )
                 })
                 .child(
-                    div()
-                        .id(("close-terminal-page-tab", tab_id.as_u128() as u64))
-                        .track_focus(&close_focus)
-                        .tab_index(0)
-                        .tab_stop(true)
-                        .tooltip(Tooltip::text(close_title))
-                        .border_1()
-                        .border_color(gpui::transparent_black())
-                        .focus_visible(move |style| style.border_color(accent))
-                        .flex_none()
-                        .size(tokens::size::control_xs())
-                        .rounded(tokens::radius::xs())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|element| element.bg(theme.overlay_strong))
-                        .child(icon(
-                            "icons/x.svg",
-                            tokens::size::ICON_XS,
-                            theme.text_tertiary,
-                        ))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_activation(cx, move |this, window, cx| {
-                            this.close_terminal_page_tab(index, window, cx);
-                        }),
+                    super::right_panel::tab_close_button(
+                        ("close-terminal-page-tab", tab_id.as_u128() as u64),
+                        &tab.close_focus,
+                        close_title,
+                        theme,
+                    )
+                    .on_activation(cx, move |this, window, cx| {
+                        this.close_terminal_page_tab(index, window, cx);
+                    }),
                 )
                 .when_some(group_color, |element, color| {
                     element.child(
@@ -3050,17 +3056,12 @@ impl Launcher {
 
             let tab_menu = self.menu_handle(format!("terminal-tab-menu-{tab_id}"), cx);
             let launcher = cx.entity().downgrade();
-            let other_groups: Vec<(Uuid, String)> = existing_groups
-                .iter()
-                .filter(|(gid, _)| Some(*gid) != tab_group_id)
-                .cloned()
-                .collect();
 
-            tabs = tabs.child(context_menu(
+            tabs = tabs.child(terminal_strip_context_menu(
                 tab_element,
                 SharedString::from(format!("terminal-tab-ctx-{tab_id}")),
                 &tab_menu,
-                move |_| {
+                move |cx| {
                     let mut items = Vec::new();
                     {
                         let split_r = launcher.clone();
@@ -3118,8 +3119,19 @@ impl Launcher {
                             .icon("icons/layout-grid.svg"),
                         );
                     }
-                    if !other_groups.is_empty() {
-                        let groups_for_sub = other_groups.clone();
+                    // Resolve destinations only for the open menu. Building
+                    // this list for every tab copied every group name per frame.
+                    let groups_for_sub = launcher
+                        .read_with(cx, |this, _| {
+                            this.terminal_page
+                                .groups
+                                .iter()
+                                .filter(|group| Some(group.id) != tab_group_id)
+                                .map(|group| (group.id, group.name.clone()))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    if !groups_for_sub.is_empty() {
                         let weak = launcher.clone();
                         items.push(MenuItem::submenu_with_value(
                             tr!("terminal.move_to_group"),
@@ -3516,7 +3528,7 @@ impl Launcher {
                 )
                 .track_focus(&self.transcript_control_focus("terminal-page-list-daemon", cx))
                 .tab_stop(true)
-                .child(if loading {
+                .label(if loading {
                     tr!("right_panel.terminal_loading")
                 } else if entries.is_some() {
                     tr!("right_panel.terminal_refresh")
@@ -3564,6 +3576,13 @@ impl Launcher {
                     .track_focus(&focus)
                     .tab_stop(true)
                     .justify_between()
+                    .accessibility_label(format!(
+                        "{} · {} × {} · {}",
+                        &short[..8],
+                        item.cols,
+                        item.rows,
+                        status
+                    ))
                     .child(format!("{}  ·  {} × {}", &short[..8], item.cols, item.rows))
                     .child(status)
                     .on_activation(cx, move |this, _, cx| {
@@ -3581,36 +3600,37 @@ impl Launcher {
 
     fn render_terminal_page_empty_state(&self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
-        let content = div()
-            .flex()
-            .flex_col()
-            .items_center()
+        use gpui_component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle};
+        let content = Empty::new()
+            .p_0()
             .gap(sp(10.0))
             .max_w(px(360.0))
-            .child(
-                div()
-                    .size(px(44.0))
-                    .rounded(tokens::radius::md())
-                    .bg(theme.overlay)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("icons/terminal.svg", 22.0, theme.text_secondary)),
-            )
-            .child(
-                div()
-                    .text_size(tokens::font::title())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text)
-                    .child(tr_cow!("terminal.empty_title")),
-            )
-            .child(
-                div()
-                    .text_center()
-                    .text_size(tokens::font::subhead())
-                    .line_height(tokens::font::subhead_line())
-                    .text_color(theme.text_tertiary)
-                    .child(tr_cow!("terminal.empty_description")),
+            .header(
+                EmptyHeader::new()
+                    .gap(sp(10.0))
+                    .max_w(px(360.0))
+                    .media(
+                        EmptyMedia::new()
+                            .mb_0()
+                            .size(px(44.0))
+                            .rounded(tokens::radius::md())
+                            .bg(theme.overlay)
+                            .child(icon("icons/terminal.svg", 22.0, theme.text_secondary)),
+                    )
+                    .title(
+                        EmptyTitle::new()
+                            .text_size(tokens::font::title())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child(tr_cow!("terminal.empty_title")),
+                    )
+                    .description(
+                        EmptyDescription::new()
+                            .text_size(tokens::font::subhead())
+                            .line_height(tokens::font::subhead_line())
+                            .text_color(theme.text_tertiary)
+                            .child(tr_cow!("terminal.empty_description")),
+                    ),
             )
             .child(
                 button(
@@ -3622,6 +3642,7 @@ impl Launcher {
                 )
                 .mt(px(4.0))
                 .track_focus(&self.transcript_control_focus("terminal-page-empty-new", cx))
+                .accessibility_label(tr_cow!("terminal.new_tab"))
                 .tab_stop(true)
                 .child(icon(
                     "icons/plus.svg",
@@ -3755,6 +3776,57 @@ mod tests {
 
     fn stub(id: Uuid, group: Option<Uuid>) -> StubTab {
         StubTab { id, group }
+    }
+
+    #[gpui::test]
+    fn terminal_strip_menu_follows_focus_after_reorder_and_builds_lazily(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Strip {
+            tabs: [ContextMenuHandle; 2],
+            builds: Rc<Cell<usize>>,
+        }
+        impl Render for Strip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().children(self.tabs.iter().enumerate().map(|(index, tab)| {
+                    let builds = self.builds.clone();
+                    terminal_strip_context_menu(
+                        div().id(("tab", index)).w(px(100.)).h(px(24.)),
+                        format!("terminal-menu-{index}").into(),
+                        tab,
+                        move |_| {
+                            builds.set(builds.get() + 1);
+                            vec![MenuItem::new("Rename", |_, _| {})]
+                        },
+                    )
+                }))
+            }
+        }
+        cx.update(gpui_component::init);
+        let first = cx.update(ContextMenuHandle::new);
+        let second = cx.update(ContextMenuHandle::new);
+        let builds = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, _| Strip {
+            tabs: [first.clone(), second.clone()],
+            builds: builds.clone(),
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.focus_next(cx);
+            assert!(first.trigger_focus().is_focused(window));
+        });
+        view.update(cx, |strip, cx| {
+            strip.tabs.swap(0, 1);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("f10");
+        assert!(!first.is_open() && !second.is_open());
+        assert_eq!(builds.get(), 0);
+        cx.simulate_keystrokes("shift-f10");
+        cx.run_until_parked();
+        assert!(first.is_open() && !second.is_open());
+        assert!(builds.get() > 0);
     }
 
     #[test]

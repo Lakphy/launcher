@@ -10,6 +10,49 @@ use review_actions::FileActionSite;
 const TAB_SCROLL_FADE_WIDTH: f32 = 24.0;
 const REVIEW_DIFF_FILE_HEADER_HEIGHT: f32 = 36.0;
 
+/// The tab strips have custom middle-click, drag and focus-only navigation.
+/// Keep those on the tab, and let a separate Kit control handle closing it.
+pub(super) fn tab_close_button(
+    id: impl Into<gpui::ElementId>,
+    focus: &FocusHandle,
+    title: String,
+    theme: Theme,
+) -> gpui_component::button::Button {
+    button(id, ButtonVariant::Ghost, ButtonSize::Sm, false, &theme)
+        .compact()
+        .track_focus(focus)
+        .min_w_0()
+        .p_0()
+        .flex_none()
+        .size(tokens::size::control_xs())
+        .rounded(tokens::radius::xs())
+        .tooltip(title)
+        .child(icon(
+            "icons/x.svg",
+            tokens::size::ICON_XS,
+            theme.text_tertiary,
+        ))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+/// Skip directly to the first intersecting logical line, even when the
+/// viewport starts deep inside a wrapped line.
+fn visible_gutter_lines(offsets: &[Pixels], top: Pixels, bottom: Pixels) -> std::ops::Range<usize> {
+    let count = offsets.len() - 1;
+    let start = offsets[1..].partition_point(|&end| end <= top);
+    let end = offsets[..count].partition_point(|&start| start < bottom);
+    start..end
+}
+
+// GPUI translates unmodified Enter/Space into clicks on key-up. Shift is
+// specific to diff gaps and is deliberately excluded from that translation.
+fn expand_all_key(event: &KeyDownEvent) -> bool {
+    let modifiers = event.keystroke.modifiers;
+    matches!(event.keystroke.key.as_str(), "enter" | "space")
+        && modifiers.shift
+        && !(modifiers.alt || modifiers.control || modifiers.platform || modifiers.function)
+}
+
 /// A review belongs to a particular checkout inside a task.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct ReviewTarget {
@@ -1123,6 +1166,102 @@ fn tab_scroll_reveal_guard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gutter_skips_offscreen_rows_and_keeps_a_partly_visible_wrap() {
+        let offsets = [px(0.), px(10.), px(80.), px(90.)];
+        assert_eq!(visible_gutter_lines(&offsets, px(20.), px(80.)), 1..2);
+        assert_eq!(visible_gutter_lines(&offsets, px(80.), px(180.)), 2..3);
+        assert_eq!(visible_gutter_lines(&offsets, px(90.), px(180.)), 3..3);
+        let long = (0..=100_000)
+            .map(|i| px(i as f32 * 20.))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            visible_gutter_lines(&long, px(1_999_600.), px(2_000_000.)),
+            99_980..100_000
+        );
+    }
+
+    #[test]
+    fn diff_gaps_reserve_only_shift_activation_for_expand_all() {
+        let expand = |key| {
+            expand_all_key(&KeyDownEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            })
+        };
+        assert!(expand("shift-enter"));
+        assert!(expand("shift-space"));
+        assert!(!expand("enter"));
+        assert!(!expand("space"));
+        assert!(!expand("ctrl-shift-enter"));
+        assert!(!expand("shift-right"));
+    }
+
+    #[gpui::test]
+    fn tab_close_is_named_and_activates_once_without_selecting_tab(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, Render};
+        struct Tab {
+            focus: FocusHandle,
+            close: FocusHandle,
+            selected: usize,
+            closed: usize,
+        }
+        impl Render for Tab {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("tab")
+                    .role(gpui::Role::Tab)
+                    .aria_label("README")
+                    .track_focus(&self.focus)
+                    .on_activation(cx, |this, _, _| this.selected += 1)
+                    .child(
+                        tab_close_button(
+                            "close",
+                            &self.close,
+                            "Close README".into(),
+                            Theme::current(cx),
+                        )
+                        .debug_selector(|| "close".into())
+                        .on_activation(cx, |this, _, _| this.closed += 1),
+                    )
+            }
+        }
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|_, cx| Tab {
+            focus: cx.focus_handle().tab_stop(true),
+            close: cx.focus_handle(),
+            selected: 0,
+            closed: 0,
+        });
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            #[cfg(debug_assertions)]
+            assert!(
+                window
+                    .debug_a11y_tree_json()
+                    .unwrap()
+                    .contains("Close README")
+            );
+            window.focus(&view.read(cx).focus.clone(), cx);
+            window.draw(cx).clear(cx);
+            window.focus_next(cx);
+            window.draw(cx).clear(cx);
+            assert!(view.read(cx).close.is_focused(window));
+        });
+        for key in ["enter", "space", "shift-space"] {
+            cx.simulate_keystrokes(key);
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+            });
+        }
+        view.read_with(cx, |tab, _| assert_eq!((tab.selected, tab.closed), (0, 2)));
+        let close = cx.debug_bounds("close").unwrap();
+        cx.simulate_click(close.center(), Modifiers::none());
+        view.read_with(cx, |tab, _| assert_eq!((tab.selected, tab.closed), (0, 3)));
+    }
 
     /// Selection resolves rows by key, so a repeated key makes a drag jump
     /// between the duplicates. Numbered rows keep their number-derived keys
@@ -2549,6 +2688,7 @@ impl Launcher {
             format!("{toggle} · {activity}")
         };
         toolbar_icon_button("toggle-right-panel", "icons/panel-right.svg", theme)
+            .aria_expanded(self.right_panel_visible)
             .relative()
             .when(!activity.is_empty(), |button| {
                 button.child(
@@ -3006,6 +3146,8 @@ impl Launcher {
         let active_surface = self.right_panel_active_surface;
         let mut tabs = div()
             .id("right-panel-tabs")
+            .role(gpui::Role::TabList)
+            .aria_label(tr_cow!("workspace.workspace"))
             .h_full()
             .min_w_0()
             .flex_1()
@@ -3054,9 +3196,10 @@ impl Launcher {
             tabs = tabs.child(
                 div()
                     .id(("right-panel-tab", index))
-                    .track_focus(&focus)
-                    .tab_index(0)
-                    .tab_stop(true)
+                    .role(gpui::Role::Tab)
+                    .aria_label(label.clone())
+                    .aria_selected(active)
+                    .track_focus(&focus.tab_stop(true))
                     .tooltip(Tooltip::text(label.clone()))
                     .on_key_down(cx.listener(move |this, event, window, cx| {
                         this.navigate_panel_tabs(index + 1, event, window, cx);
@@ -3130,30 +3273,15 @@ impl Launcher {
                         )
                     })
                     .child(
-                        div()
-                            .id(("close-right-panel-tab", index))
-                            .track_focus(&close_focus)
-                            .tab_index(0)
-                            .tab_stop(true)
-                            .tooltip(Tooltip::text(close_title))
-                            .border_1()
-                            .border_color(gpui::transparent_black())
-                            .focus_visible(|style| style.border_color(theme.accent))
-                            .flex_none()
-                            .size(tokens::size::control_xs())
-                            .rounded(tokens::radius::xs())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|element| element.bg(theme.overlay_strong))
-                            .child(icon(
-                                "icons/x.svg",
-                                tokens::size::ICON_XS,
-                                theme.text_tertiary,
-                            ))
-                            .on_activation(cx, move |this, window, cx| {
-                                this.request_close_right_panel_surface(index, window, cx);
-                            }),
+                        tab_close_button(
+                            ("close-right-panel-tab", index),
+                            &close_focus,
+                            close_title,
+                            theme,
+                        )
+                        .on_activation(cx, move |this, window, cx| {
+                            this.request_close_right_panel_surface(index, window, cx);
+                        }),
                     )
                     .on_activation(cx, move |this, _, cx| {
                         if this.right_panel_active_surface != Some(index) {
@@ -3189,6 +3317,7 @@ impl Launcher {
             .when(!self.right_panel_surfaces.is_empty(), |el| {
                 el.child(
                     toolbar_icon_button("right-panel-overview", "icons/layout-grid.svg", theme)
+                        .aria_selected(active_surface.is_none())
                         .track_focus(&self.transcript_control_focus("right-panel-overview", cx))
                         .tab_index(0)
                         .tab_stop(true)
@@ -3237,6 +3366,7 @@ impl Launcher {
                     .child(dropdown_menu(
                         icon_button("add-right-panel-surface", "icons/plus.svg", theme)
                             .track_focus(handle.trigger_focus())
+                            .aria_expanded(handle.is_open())
                             .tooltip(tr!("right_panel.add_tab")),
                         "add-right-panel-surface-menu",
                         &handle,
@@ -3443,9 +3573,9 @@ impl Launcher {
         let focus = self.transcript_control_focus(format!("panel-tool-{index}"), cx);
         div()
             .id(("workspace-tool", index))
-            .track_focus(&focus)
-            .tab_index(0)
-            .tab_stop(true)
+            .role(gpui::Role::Button)
+            .aria_label(title.clone())
+            .track_focus(&focus.tab_stop(true))
             .flex_1()
             .min_w_0()
             .px(sp(8.0))
@@ -3537,6 +3667,10 @@ impl Launcher {
             let path = entry.relative_path.clone();
             let row = div()
                 .id(("workspace-file", index))
+                .role(gpui::Role::TreeItem)
+                .aria_label(entry.name.clone())
+                .aria_selected(selected)
+                .when(entry.is_dir, |el| el.aria_expanded(entry.expanded))
                 .h(px(30.0))
                 .w_full()
                 .pl(px(6.0 + entry.depth as f32 * 15.0))
@@ -3653,9 +3787,9 @@ impl Launcher {
                     .min_h_0()
                     .relative()
                     .id("right-panel-files-scroll")
-                    .track_focus(&focus)
-                    .tab_index(0)
-                    .tab_stop(true)
+                    .role(gpui::Role::Tree)
+                    .aria_label(tr_cow!("files.workspace_files"))
+                    .track_focus(&focus.tab_stop(true))
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.modifiers.modified() {
                             return;
@@ -3810,31 +3944,11 @@ impl Launcher {
             } else {
                 ("icons/eye.svg", tr!("files.preview_markdown"))
             };
-            div()
-                .id("file-markdown-preview-toggle")
+            toolbar_icon_button("file-markdown-preview-toggle", icon_path, theme)
                 .track_focus(&focus)
-                .tab_index(0)
-                .size(tokens::size::control_md())
-                .rounded(tokens::radius::sm())
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .focus_visible(|style| style.border_color(theme.accent))
-                .hover(|style| style.bg(theme.overlay))
-                .active(|style| style.bg(theme.overlay_strong))
-                .child(icon(icon_path, 12.0, theme.text_tertiary))
-                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_markdown_preview(cx)))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        this.toggle_markdown_preview(cx);
-                        cx.stop_propagation();
-                    }
-                }))
+                .toggled(preview)
+                .tooltip(label)
+                .on_activation(cx, |this, _, cx| this.toggle_markdown_preview(cx))
         });
 
         let editor = div()
@@ -4194,16 +4308,12 @@ impl Launcher {
 
         let theme = Theme::current(cx);
         let field = editor_state.read(cx);
-        let line_count = field.content().split('\n').count().max(1);
-        let heights = field.wrapped_line_heights();
+        let offsets = field.wrapped_line_offsets(px(line_height));
+        let line_count = offsets.len() - 1;
         // A mono digit advances ~0.6em, so the gutter tracks the font size.
         let digit_width = (text_size * 0.6).ceil();
         let gutter_width = 20.0 + digit_width * (line_count.to_string().len() as f32);
-        let content_height = if heights.is_empty() {
-            px(line_height) * line_count as f32
-        } else {
-            heights.iter().fold(Pixels::ZERO, |total, h| total + *h)
-        };
+        let content_height = offsets[line_count];
 
         let viewport = self.right_panel_editor_scroll_handle.clone();
         let number_color = theme.text_ghost;
@@ -4211,39 +4321,33 @@ impl Launcher {
             |_, _, _| (),
             move |bounds: gpui::Bounds<Pixels>, _, window: &mut Window, cx: &mut App| {
                 let visible = viewport.bounds();
-                let mut y = bounds.origin.y;
-                for number in 1..=line_count {
-                    let height = heights
-                        .get(number - 1)
-                        .copied()
-                        .unwrap_or_else(|| px(line_height));
-                    // Everything below the viewport is unreachable from here on.
-                    if y > visible.bottom() {
-                        break;
-                    }
-                    if y + height >= visible.top() {
-                        let text = SharedString::from(number.to_string());
-                        let run = gpui::TextRun {
-                            len: text.len(),
-                            font: crate::assets::mono_font(),
-                            color: number_color,
-                            ..Default::default()
-                        };
-                        let line =
-                            window
-                                .text_system()
-                                .shape_line(text, px(text_size), &[run], None);
-                        let origin = point(bounds.right() - line.width, y);
-                        let _ = line.paint(
-                            origin,
-                            px(line_height),
-                            gpui::TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
-                    }
-                    y += height;
+                let visible_lines = visible_gutter_lines(
+                    &offsets,
+                    visible.top() - bounds.origin.y,
+                    visible.bottom() - bounds.origin.y,
+                );
+                for index in visible_lines {
+                    let y = bounds.origin.y + offsets[index];
+                    let number = index + 1;
+                    let text = SharedString::from(number.to_string());
+                    let run = gpui::TextRun {
+                        len: text.len(),
+                        font: crate::assets::mono_font(),
+                        color: number_color,
+                        ..Default::default()
+                    };
+                    let line = window
+                        .text_system()
+                        .shape_line(text, px(text_size), &[run], None);
+                    let origin = point(bounds.right() - line.width, y);
+                    let _ = line.paint(
+                        origin,
+                        px(line_height),
+                        gpui::TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
                 }
             },
         )
@@ -4712,28 +4816,23 @@ impl Launcher {
         } else {
             icon("icons/rotate-cw.svg", 12.0, theme.text_tertiary).into_any_element()
         };
-        let refresh = div()
-            .id("right-panel-diff-refresh")
-            .track_focus(&refresh_focus)
-            .tab_index(0)
-            .size(tokens::size::toolbar_button())
-            .rounded(tokens::radius::sm())
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .focus_visible(|style| style.border_color(theme.accent))
-            .hover(|style| style.bg(theme.overlay))
-            .active(|style| style.bg(theme.overlay_strong))
-            .child(refresh_icon)
-            .tooltip(|window, cx| Tooltip::new(tr!("diff.refresh")).build(window, cx))
-            .on_activation(cx, |this, _, cx| {
-                this.refresh_revealed_repositories();
-                this.refresh_right_panel_diff(cx);
-            });
+        let refresh = button(
+            "right-panel-diff-refresh",
+            ButtonVariant::Ghost,
+            ButtonSize::Md,
+            self.right_panel_diff_loading,
+            &theme,
+        )
+        .track_focus(&refresh_focus)
+        .size(tokens::size::toolbar_button())
+        .p_0()
+        .flex_none()
+        .child(refresh_icon)
+        .tooltip(tr!("diff.refresh"))
+        .on_activation(cx, |this, _, cx| {
+            this.refresh_revealed_repositories();
+            this.refresh_right_panel_diff(cx);
+        });
 
         let tools = div()
             .h(px(42.0))
@@ -5009,14 +5108,13 @@ impl Launcher {
                         }
                         gutter
                     });
-                let label_focus = self
-                    .transcript_control_focus(format!("right-panel-diff-gap-{}-label", gap.id), cx);
+                let gap_label =
+                    SharedString::from(tr!("diff.unmodified_lines", count = gap.count()));
                 let label = div()
                     .id(SharedString::from(format!(
                         "right-panel-diff-gap-{}-label",
                         gap.id
                     )))
-                    .track_focus(&label_focus)
                     .h_full()
                     .min_w_0()
                     .flex_1()
@@ -5026,10 +5124,17 @@ impl Launcher {
                     .bg(theme.overlay)
                     .border_1()
                     .border_color(gpui::transparent_black())
-                    .child(tr!("diff.unmodified_lines", count = gap.count()))
+                    .child(gap_label.clone())
                     .when(expandable, |label| {
+                        let focus = self.transcript_control_focus(
+                            format!("right-panel-diff-gap-{}-label", gap.id),
+                            cx,
+                        );
                         label
-                            .tab_index(0)
+                            .role(gpui::Role::Button)
+                            .aria_label(gap_label)
+                            .aria_expanded(false)
+                            .track_focus(&focus.tab_stop(true))
                             .cursor_pointer()
                             .focus_visible(|style| style.border_color(theme.accent))
                             .hover(|style| {
@@ -5049,13 +5154,12 @@ impl Launcher {
                                 cx.stop_propagation();
                             }))
                             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    let direction = if event.keystroke.modifiers.shift {
-                                        crate::review_diff::ExpansionDirection::All
-                                    } else {
-                                        crate::review_diff::ExpansionDirection::Both
-                                    };
-                                    this.expand_right_panel_diff_gap(index, direction, cx);
+                                if expand_all_key(event) {
+                                    this.expand_right_panel_diff_gap(
+                                        index,
+                                        crate::review_diff::ExpansionDirection::All,
+                                        cx,
+                                    );
                                     cx.stop_propagation();
                                 }
                             }))
@@ -5160,7 +5264,7 @@ impl Launcher {
         compact_half: bool,
         border_bottom: bool,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> gpui_component::button::Button {
         let theme = Theme::current(cx);
         let direction_name = match direction {
             crate::review_diff::ExpansionDirection::Start => "start",
@@ -5172,51 +5276,48 @@ impl Launcher {
             format!("right-panel-diff-gap-{gap_id}-button-{direction_name}"),
             cx,
         );
-        div()
-            .id(SharedString::from(format!(
+        button(
+            SharedString::from(format!(
                 "right-panel-diff-gap-{gap_id}-button-{direction_name}"
-            )))
-            .track_focus(&focus)
-            .tab_index(0)
-            .w_full()
-            .h_full()
-            .min_w_0()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .when(compact_half, |button| button.h(px(16.0)).flex_none())
-            .when(border_bottom, |button| {
-                button.border_b_1().border_color(theme.border)
-            })
-            .focus_visible(|style| style.border_color(theme.accent))
-            .hover(|style| style.bg(theme.overlay))
-            .active(|style| style.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(tooltip))
-            .child(icon(icon_path, 11.0, theme.text_tertiary))
-            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                let direction = if event.modifiers().shift {
-                    crate::review_diff::ExpansionDirection::All
-                } else {
-                    direction
-                };
-                this.expand_right_panel_diff_gap(line_index, direction, cx);
+            )),
+            ButtonVariant::Ghost,
+            ButtonSize::Sm,
+            false,
+            &theme,
+        )
+        .track_focus(&focus)
+        .compact()
+        .rounded(px(0.0))
+        .p_0()
+        .w_full()
+        .h_full()
+        .min_w_0()
+        .flex_1()
+        .when(compact_half, |button| button.h(px(16.0)).flex_none())
+        .when(border_bottom, |button| {
+            button.border_b_1().border_color(theme.border)
+        })
+        .tooltip(tooltip)
+        .child(icon(icon_path, 11.0, theme.text_tertiary))
+        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+            let direction = if event.modifiers().shift {
+                crate::review_diff::ExpansionDirection::All
+            } else {
+                direction
+            };
+            this.expand_right_panel_diff_gap(line_index, direction, cx);
+            cx.stop_propagation();
+        }))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            if expand_all_key(event) {
+                this.expand_right_panel_diff_gap(
+                    line_index,
+                    crate::review_diff::ExpansionDirection::All,
+                    cx,
+                );
                 cx.stop_propagation();
-            }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    let direction = if event.keystroke.modifiers.shift {
-                        crate::review_diff::ExpansionDirection::All
-                    } else {
-                        direction
-                    };
-                    this.expand_right_panel_diff_gap(line_index, direction, cx);
-                    cx.stop_propagation();
-                }
-            }))
+            }
+        }))
     }
 
     fn expand_right_panel_diff_gap(
@@ -5297,8 +5398,9 @@ impl Launcher {
             .child(
                 div()
                     .id("right-panel-diff-tree")
-                    .track_focus(&focus)
-                    .tab_index(0)
+                    .role(gpui::Role::Tree)
+                    .aria_label(tr_cow!("diff.changed_files"))
+                    .track_focus(&focus.tab_stop(true))
                     .key_context("ReviewDiffTree")
                     .flex_1()
                     .min_h_0()
@@ -5367,6 +5469,9 @@ impl Launcher {
                 .child(
                     div()
                         .id(SharedString::from(format!("review-diff-directory-{path}")))
+                        .role(gpui::Role::TreeItem)
+                        .aria_label(name.clone())
+                        .aria_expanded(expanded)
                         .h(px(26.0))
                         .flex_1()
                         .min_w_0()
@@ -5432,6 +5537,9 @@ impl Launcher {
                     .child(
                         div()
                             .id(SharedString::from(format!("review-diff-tree-file-{path}")))
+                            .role(gpui::Role::TreeItem)
+                            .aria_label(path.clone())
+                            .aria_selected(selected)
                             .h(px(26.0))
                             .flex_1()
                             .min_w_0()
@@ -5510,33 +5618,30 @@ impl Launcher {
         description: String,
         cx: &mut Context<Self>,
     ) -> Div {
+        use gpui_component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle};
         let theme = Theme::current(cx);
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .pb(px(32.0))
-            .child(
-                div()
-                    .text_size(tokens::font::body())
-                    .line_height(tokens::font::body_line())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .mt(px(6.0))
-                    .max_w(px(300.0))
-                    .text_center()
-                    .text_size(tokens::font::subhead())
-                    .line_height(tokens::font::subhead_line())
-                    .text_color(theme.text_tertiary)
-                    .child(description),
-            )
+        div().flex_1().min_h_0().flex().flex_col().child(
+            Empty::new().p_0().pb(px(32.0)).header(
+                EmptyHeader::new()
+                    .gap(px(6.0))
+                    .title(
+                        EmptyTitle::new()
+                            .text_size(tokens::font::body())
+                            .line_height(tokens::font::body_line())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(title),
+                    )
+                    .description(
+                        EmptyDescription::new()
+                            .max_w(px(300.0))
+                            .text_size(tokens::font::subhead())
+                            .line_height(tokens::font::subhead_line())
+                            .text_color(theme.text_tertiary)
+                            .child(description),
+                    ),
+            ),
+        )
     }
 
     /// Re-reads whichever workspace surface is on screen.

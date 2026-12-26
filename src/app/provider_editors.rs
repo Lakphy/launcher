@@ -1,24 +1,21 @@
 //! Modals and off-thread daemon mutations for creating, editing, toggling, and
 //! deleting provider-native skills (`SKILL.md`) and MCP server entries.
 //!
-//! Follows Launcher's dialog conventions (`commit_dialog.rs`, `goal_dialog.rs`):
-//! - Action-driven keyboard handling (`Cmd/Ctrl+Enter` save, `Escape` dismiss)
-//! - Two-frame deferred focus after `gpui::deferred` mounts the modal layer
-//! - Focus restoration back to `page_focus` on close
-//! - Full read-only / disabled guards while saving or on load failure
+//! Persistent editor inputs and in-flight state belong to Launcher. The Kit
+//! window root owns the dialog layer, focus trap, scrolling and focus restore.
 
 use std::path::PathBuf;
 
-use gpui::{FocusHandle, actions, relative};
+use gpui::actions;
+use gpui_component::WindowExt as _;
+use gpui_component::dialog::{Dialog, DialogEntrance, DialogFooter, DialogId};
+use gpui_component::radio::{Radio, RadioGroup};
 use launcher_protocol::provider_inspect::{McpTransportKind, ProviderMcpConfig};
 
 use super::*;
 use crate::platform::key_binding;
 
-actions!(
-    launcher_provider_editor,
-    [ConfirmProviderEditor, DismissProviderEditor]
-);
+actions!(launcher_provider_editor, [ConfirmProviderEditor]);
 
 const DIALOG_CONTEXT: &str = "ProviderEditor";
 const DIALOG_INPUT_CONTEXT: &str = "ProviderEditor > TextInput";
@@ -37,7 +34,6 @@ pub fn init(cx: &mut App) {
             Some(DIALOG_CONTEXT),
             cx,
         ),
-        key_binding("escape", DismissProviderEditor, Some(DIALOG_CONTEXT), cx),
     ]);
 }
 
@@ -76,6 +72,35 @@ pub(super) enum ProviderEditorModal {
 }
 
 impl ProviderEditorModal {
+    fn id(&self) -> Uuid {
+        match self {
+            Self::Skill(s) => s.id,
+            Self::Mcp(m) => m.id,
+        }
+    }
+
+    fn is_loading(&self) -> bool {
+        match self {
+            Self::Skill(s) => s.loading,
+            Self::Mcp(m) => m.loading,
+        }
+    }
+
+    fn card_focus(&self) -> &FocusHandle {
+        match self {
+            Self::Skill(s) => &s.card_focus,
+            Self::Mcp(m) => &m.card_focus,
+        }
+    }
+
+    fn name_focus(&self, cx: &App) -> Option<FocusHandle> {
+        match self {
+            Self::Skill(s) if !s.load_failed => Some(s.name_input.read(cx).focus()),
+            Self::Mcp(m) if !m.load_failed => Some(m.name_input.read(cx).focus()),
+            _ => None,
+        }
+    }
+
     pub(super) fn is_saving(&self) -> bool {
         match self {
             Self::Skill(s) => s.saving,
@@ -187,24 +212,23 @@ fn emit_editor_failure(provider: ProviderKind, name: &'static str, error: &anyho
     event.error();
 }
 
-fn defer_focus_two_frames(window: &mut Window, focus: FocusHandle) {
-    window.on_next_frame(move |window, _| {
-        window.on_next_frame(move |window, cx| window.focus(&focus, cx));
-    });
-}
-
 fn build_skill_inputs(
     window: &mut Window,
     cx: &mut Context<Launcher>,
 ) -> (Entity<TextInput>, Entity<TextInput>, Entity<TextInput>) {
     let name_input = cx.new(|cx| {
-        TextInput::new(window, cx).placeholder(tr!("provider_page.skill_name_placeholder"))
+        TextInput::new(window, cx)
+            .tab_stop()
+            .placeholder(tr!("provider_page.skill_name_placeholder"))
     });
     let description_input = cx.new(|cx| {
-        TextInput::new(window, cx).placeholder(tr!("provider_page.skill_description_placeholder"))
+        TextInput::new(window, cx)
+            .tab_stop()
+            .placeholder(tr!("provider_page.skill_description_placeholder"))
     });
     let body_input = cx.new(|cx| {
         TextInput::new(window, cx)
+            .tab_stop()
             .multi_line()
             .placeholder(tr!("provider_page.skill_body_placeholder"))
     });
@@ -223,23 +247,34 @@ fn build_mcp_inputs(
     Entity<TextInput>,
 ) {
     let name_input = cx.new(|cx| {
-        TextInput::new(window, cx).placeholder(tr!("provider_page.mcp_name_placeholder"))
+        TextInput::new(window, cx)
+            .tab_stop()
+            .placeholder(tr!("provider_page.mcp_name_placeholder"))
     });
     let command_input = cx.new(|cx| {
-        TextInput::new(window, cx).placeholder(tr!("provider_page.mcp_command_placeholder"))
+        TextInput::new(window, cx)
+            .tab_stop()
+            .placeholder(tr!("provider_page.mcp_command_placeholder"))
     });
     let args_input = cx.new(|cx| {
-        TextInput::new(window, cx).placeholder(tr!("provider_page.mcp_args_placeholder"))
+        TextInput::new(window, cx)
+            .tab_stop()
+            .placeholder(tr!("provider_page.mcp_args_placeholder"))
     });
-    let url_input = cx
-        .new(|cx| TextInput::new(window, cx).placeholder(tr!("provider_page.mcp_url_placeholder")));
+    let url_input = cx.new(|cx| {
+        TextInput::new(window, cx)
+            .tab_stop()
+            .placeholder(tr!("provider_page.mcp_url_placeholder"))
+    });
     let env_input = cx.new(|cx| {
         TextInput::new(window, cx)
+            .tab_stop()
             .multi_line()
             .placeholder(tr!("provider_page.mcp_env_placeholder"))
     });
     let headers_input = cx.new(|cx| {
         TextInput::new(window, cx)
+            .tab_stop()
             .multi_line()
             .placeholder(tr!("provider_page.mcp_headers_placeholder"))
     });
@@ -406,6 +441,9 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.provider_page.editor_modal.is_some() {
+            return;
+        }
         let project_root = self.active_provider_project_root();
         let available_scopes = writable_skill_scopes_for(provider, project_root.is_some());
         let scope = available_scopes
@@ -413,7 +451,6 @@ impl Launcher {
             .cloned()
             .unwrap_or_else(|| "user".to_owned());
         let (name_input, description_input, body_input) = build_skill_inputs(window, cx);
-        let focus = name_input.read(cx).focus();
         self.provider_page.pending_delete = None;
         self.provider_page.editor_modal = Some(ProviderEditorModal::Skill(SkillEditorState {
             source: self.daemon.client(),
@@ -432,7 +469,7 @@ impl Launcher {
             saving: false,
             error: None,
         }));
-        defer_focus_two_frames(window, focus);
+        self.mount_provider_editor(window, cx);
         cx.notify();
     }
 
@@ -443,12 +480,12 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.provider_page.editor_modal.is_some() {
+            return;
+        }
         let project_root = self.active_provider_project_root();
         let id = Uuid::new_v4();
         let (name_input, description_input, body_input) = build_skill_inputs(window, cx);
-        let card_focus = cx.focus_handle();
-        let name_focus = name_input.read(cx).focus();
-        let window_handle = window.window_handle();
         self.provider_page.pending_delete = None;
         self.provider_page.editor_modal = Some(ProviderEditorModal::Skill(SkillEditorState {
             source: self.daemon.client(),
@@ -458,7 +495,7 @@ impl Launcher {
             original_path: Some(path.clone()),
             scope: "user".to_owned(),
             available_scopes: Vec::new(),
-            card_focus: card_focus.clone(),
+            card_focus: cx.focus_handle(),
             name_input,
             description_input,
             body_input,
@@ -467,8 +504,7 @@ impl Launcher {
             saving: false,
             error: None,
         }));
-        // Focus the card while loading so Escape works immediately.
-        defer_focus_two_frames(window, card_focus);
+        self.mount_provider_editor(window, cx);
         cx.notify();
 
         let daemon = self.daemon.client();
@@ -499,7 +535,6 @@ impl Launcher {
                     }
                 })
                 .await;
-            let loaded_ok = result.is_ok();
             let _ = this.update(cx, |this, cx| {
                 let Some(ProviderEditorModal::Skill(editor)) =
                     this.provider_page.editor_modal.as_mut()
@@ -533,11 +568,6 @@ impl Launcher {
                 }
                 cx.notify();
             });
-            if loaded_ok {
-                let _ = window_handle.update(cx, |_, window, _| {
-                    defer_focus_two_frames(window, name_focus);
-                });
-            }
         })
         .detach();
     }
@@ -707,6 +737,9 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.provider_page.editor_modal.is_some() {
+            return;
+        }
         let project_root = self.active_provider_project_root();
         let available_scopes = writable_mcp_scopes_for(provider, project_root.is_some());
         let scope = available_scopes
@@ -715,7 +748,6 @@ impl Launcher {
             .unwrap_or_else(|| "user".to_owned());
         let (name_input, command_input, args_input, url_input, env_input, headers_input) =
             build_mcp_inputs(window, cx);
-        let focus = name_input.read(cx).focus();
         self.provider_page.pending_delete = None;
         self.provider_page.editor_modal = Some(ProviderEditorModal::Mcp(McpEditorState {
             source: self.daemon.client(),
@@ -740,7 +772,7 @@ impl Launcher {
             saving: false,
             error: None,
         }));
-        defer_focus_two_frames(window, focus);
+        self.mount_provider_editor(window, cx);
         cx.notify();
     }
 
@@ -753,13 +785,13 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.provider_page.editor_modal.is_some() {
+            return;
+        }
         let project_root = self.active_provider_project_root();
         let id = Uuid::new_v4();
         let (name_input, command_input, args_input, url_input, env_input, headers_input) =
             build_mcp_inputs(window, cx);
-        let card_focus = cx.focus_handle();
-        let name_focus = name_input.read(cx).focus();
-        let window_handle = window.window_handle();
         self.provider_page.pending_delete = None;
         self.provider_page.editor_modal = Some(ProviderEditorModal::Mcp(McpEditorState {
             source: self.daemon.client(),
@@ -772,7 +804,7 @@ impl Launcher {
             available_scopes: Vec::new(),
             transport: McpTransportKind::Stdio,
             enabled: true,
-            card_focus: card_focus.clone(),
+            card_focus: cx.focus_handle(),
             name_input,
             command_input,
             args_input,
@@ -784,7 +816,7 @@ impl Launcher {
             saving: false,
             error: None,
         }));
-        defer_focus_two_frames(window, card_focus);
+        self.mount_provider_editor(window, cx);
         cx.notify();
 
         let daemon = self.daemon.client();
@@ -817,7 +849,6 @@ impl Launcher {
                     }
                 })
                 .await;
-            let loaded_ok = result.is_ok();
             let _ = this.update(cx, |this, cx| {
                 let Some(ProviderEditorModal::Mcp(editor)) =
                     this.provider_page.editor_modal.as_mut()
@@ -865,11 +896,6 @@ impl Launcher {
                 }
                 cx.notify();
             });
-            if loaded_ok {
-                let _ = window_handle.update(cx, |_, window, _| {
-                    defer_focus_two_frames(window, name_focus);
-                });
-            }
         })
         .detach();
     }
@@ -1140,11 +1166,70 @@ impl Launcher {
         .detach();
     }
 
-    pub(super) fn close_provider_editor_modal(
+    fn mount_provider_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.provider_page.editor_modal.as_ref() else {
+            return;
+        };
+        let id = editor.id();
+        close_editor_dialog(&mut self.provider_page.editor_dialog, window, cx);
+        let card_focus = editor.card_focus().clone();
+        let pending = Cell::new(true);
+        let dialog_id = open_editor_dialog(window, cx, move |this, dialog, window, cx| {
+            let Some(editor) = this
+                .provider_page
+                .editor_modal
+                .as_ref()
+                .filter(|editor| editor.id() == id)
+            else {
+                return dialog;
+            };
+            // Never refocus on an ordinary rebuild, or after a newer
+            // dialog has taken focus while this record was loading.
+            if !editor.is_loading()
+                && pending.replace(false)
+                && editor.card_focus().is_focused(window)
+                && let Some(name) = editor.name_focus(cx)
+            {
+                window.focus(&name, cx);
+            }
+            let theme = Theme::current(cx);
+            let owner = cx.entity().downgrade();
+            let dialog = dialog.on_cancel(move |_, window, cx| {
+                let _ = owner.update(cx, |this, cx| {
+                    if this
+                        .provider_page
+                        .editor_modal
+                        .as_ref()
+                        .is_some_and(|editor| editor.id() == id)
+                    {
+                        this.close_provider_editor_modal(window, cx);
+                    }
+                });
+                // Always close by the captured editor's ID, never pop a
+                // possibly newer dialog through Kit's default handler.
+                false
+            });
+            this.render_provider_dialog(dialog, editor, &theme, cx)
+        });
+        // Keep Escape available during a read. Once loaded, focus the
+        // first field only if the user has not tabbed to another control.
+        window.focus(&card_focus, cx);
+        self.provider_page.editor_dialog = Some(dialog_id);
+    }
+
+    /// Successful async saves and route changes can clear the editor outside
+    /// a window callback. Retire only its own layer before the next paint.
+    pub(super) fn close_finished_provider_editor(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.provider_page.editor_modal.is_none() {
+            close_editor_dialog(&mut self.provider_page.editor_dialog, window, cx);
+        }
+    }
+
+    fn close_provider_editor_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .provider_page
             .editor_modal
@@ -1153,11 +1238,9 @@ impl Launcher {
         {
             return;
         }
-        if self.provider_page.editor_modal.take().is_some() {
-            let focus = self.page_focus.clone();
-            window.focus(&focus, cx);
-            cx.notify();
-        }
+        self.provider_page.editor_modal = None;
+        self.close_finished_provider_editor(window, cx);
+        cx.notify();
     }
 
     fn confirm_provider_editor(&mut self, cx: &mut Context<Self>) {
@@ -1170,48 +1253,103 @@ impl Launcher {
 
     // ── Modal rendering ────────────────────────────────────────────────────
 
-    pub(super) fn render_provider_editor_modal(
+    fn render_provider_dialog(
         &self,
+        dialog: Dialog,
+        editor: &ProviderEditorModal,
+        theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let modal = self.provider_page.editor_modal.as_ref()?;
-        let theme = Theme::current(cx);
-        let card = match modal {
-            ProviderEditorModal::Skill(editor) => self.render_skill_editor_card(editor, &theme, cx),
-            ProviderEditorModal::Mcp(editor) => self.render_mcp_editor_card(editor, &theme, cx),
+    ) -> Dialog {
+        let (prefix, title, provider, load_failed, error) = match editor {
+            ProviderEditorModal::Skill(skill) => (
+                "skill-editor",
+                if skill.original_path.is_some() {
+                    tr!("provider_page.edit_skill")
+                } else {
+                    tr!("provider_page.new_skill")
+                },
+                skill.provider,
+                skill.load_failed,
+                &skill.error,
+            ),
+            ProviderEditorModal::Mcp(mcp) => (
+                "mcp-editor",
+                if mcp.original_name.is_some() {
+                    tr!("provider_page.edit_mcp")
+                } else {
+                    tr!("provider_page.add_mcp")
+                },
+                mcp.provider,
+                mcp.load_failed,
+                &mcp.error,
+            ),
         };
-        let scrim = tokens::scrim::modal(&theme);
-        let layer = div()
-            .id("provider-editor-modal-layer")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(scrim)
-            .p(px(24.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_provider_editor_modal(window, cx)),
-            )
-            .child(card);
-        Some(gpui::deferred(layer).with_priority(4).into_any_element())
+        let loading = editor.is_loading();
+        let saving = editor.is_saving();
+        let body = if loading {
+            div()
+                .p(px(28.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .text_size(tokens::font::subhead())
+                .text_color(theme.text_secondary)
+                .child(spinner(tokens::size::ICON_SM, theme.text_secondary))
+                .child(tr!("common.loading"))
+        } else if load_failed {
+            div()
+                .p(px(20.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(tokens::font::subhead())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child(tr!("provider_page.editor_load_failed")),
+                )
+                .child(modal_error_banner(error.as_deref().unwrap_or_default()))
+        } else {
+            let form = match editor {
+                ProviderEditorModal::Skill(skill) => {
+                    self.render_skill_editor_form(skill, theme, cx)
+                }
+                ProviderEditorModal::Mcp(mcp) => self.render_mcp_editor_form(mcp, theme, cx),
+            };
+            form.when_some(error.as_deref(), |form, error| {
+                form.child(modal_error_banner(error))
+            })
+        };
+        let body = editor_actions(
+            div()
+                .id(SharedString::from(format!("{prefix}-card")))
+                .track_focus(editor.card_focus())
+                .w_full()
+                .child(body),
+            cx,
+        );
+        let footer = modal_footer(prefix, saving, loading, load_failed, theme, cx);
+        let footer = editor_actions(div().id("provider-editor-footer").child(footer), cx);
+        editor_dialog(
+            dialog,
+            format!("{title} · {}", provider.display_name()),
+            saving,
+            theme,
+        )
+        .child(body)
+        .footer(footer)
     }
 
-    fn render_skill_editor_card(
+    fn render_skill_editor_form(
         &self,
         editor: &SkillEditorState,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Div {
         let is_edit = editor.original_path.is_some();
-        let title = if is_edit {
-            tr!("provider_page.edit_skill")
-        } else {
-            tr!("provider_page.new_skill")
-        };
-        let disabled = editor.loading || editor.load_failed || editor.saving;
+        let disabled = editor.saving;
 
         let scope_control: AnyElement = if is_edit || editor.available_scopes.len() <= 1 {
             div()
@@ -1224,29 +1362,23 @@ impl Launcher {
                 ))
                 .into_any_element()
         } else {
-            let mut row = div().flex().flex_wrap().items_center().gap(px(6.0));
-            for scope in &editor.available_scopes {
-                let selected = *scope == editor.scope;
-                let value = scope.clone();
-                row = row.child(modal_pill_button(
-                    SharedString::from(format!("skill-scope-{scope}")),
-                    scope_display_label(scope),
-                    selected,
-                    disabled,
-                    theme,
-                    cx,
-                    move |this, _, cx| {
-                        if let Some(ProviderEditorModal::Skill(ed)) =
-                            this.provider_page.editor_modal.as_mut()
-                            && !ed.saving
-                        {
-                            ed.scope = value.clone();
-                            cx.notify();
-                        }
-                    },
-                ));
-            }
-            row.into_any_element()
+            editor_scope_group(
+                "skill-scope",
+                &editor.available_scopes,
+                &editor.scope,
+                disabled,
+            )
+            .on_change(cx.listener(|this, index: &usize, _, cx| {
+                if let Some(ProviderEditorModal::Skill(ed)) =
+                    this.provider_page.editor_modal.as_mut()
+                    && !ed.saving
+                    && let Some(value) = ed.available_scopes.get(*index)
+                {
+                    ed.scope.clone_from(value);
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
         };
 
         let body_box = multiline_mono_box(
@@ -1258,8 +1390,7 @@ impl Launcher {
             theme,
         );
 
-        let mut form = div()
-            .p(px(18.0))
+        div()
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -1283,53 +1414,17 @@ impl Launcher {
                 tr!("provider_page.field_skill_body"),
                 body_box.into_any_element(),
                 theme,
-            ));
-
-        if let Some(error) = &editor.error {
-            form = form.child(modal_error_banner(error, theme));
-        }
-
-        let footer = modal_footer(
-            "skill-editor",
-            editor.saving,
-            disabled,
-            editor.load_failed,
-            theme,
-            cx,
-            |this, _, cx| this.submit_skill_editor(cx),
-        );
-
-        modal_shell_card(
-            "skill-editor-card",
-            "icons/zap.svg",
-            title,
-            editor.provider.display_name(),
-            &editor.card_focus,
-            editor.loading,
-            editor
-                .load_failed
-                .then(|| editor.error.clone().unwrap_or_default()),
-            editor.saving,
-            form,
-            footer,
-            theme,
-            cx,
-        )
+            ))
     }
 
-    fn render_mcp_editor_card(
+    fn render_mcp_editor_form(
         &self,
         editor: &McpEditorState,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Div {
         let is_edit = editor.original_name.is_some();
-        let title = if is_edit {
-            tr!("provider_page.edit_mcp")
-        } else {
-            tr!("provider_page.add_mcp")
-        };
-        let disabled = editor.loading || editor.load_failed || editor.saving;
+        let disabled = editor.saving;
 
         let scope_control: AnyElement = if is_edit || editor.available_scopes.len() <= 1 {
             div()
@@ -1353,60 +1448,50 @@ impl Launcher {
                 })
                 .into_any_element()
         } else {
-            let mut row = div().flex().flex_wrap().items_center().gap(px(6.0));
-            for scope in &editor.available_scopes {
-                let selected = *scope == editor.scope;
-                let value = scope.clone();
-                row = row.child(modal_pill_button(
-                    SharedString::from(format!("mcp-scope-{scope}")),
-                    scope_display_label(scope),
-                    selected,
-                    disabled,
-                    theme,
-                    cx,
-                    move |this, _, cx| {
-                        if let Some(ProviderEditorModal::Mcp(ed)) =
-                            this.provider_page.editor_modal.as_mut()
-                            && !ed.saving
-                        {
-                            ed.scope = value.clone();
-                            cx.notify();
-                        }
-                    },
-                ));
-            }
-            row.into_any_element()
+            editor_scope_group(
+                "mcp-scope",
+                &editor.available_scopes,
+                &editor.scope,
+                disabled,
+            )
+            .on_change(cx.listener(|this, index: &usize, _, cx| {
+                if let Some(ProviderEditorModal::Mcp(ed)) = this.provider_page.editor_modal.as_mut()
+                    && !ed.saving
+                    && let Some(value) = ed.available_scopes.get(*index)
+                {
+                    ed.scope.clone_from(value);
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
         };
 
-        let mut transport_row = div().flex().items_center().gap(px(6.0));
-        for kind in [
+        const TRANSPORTS: [McpTransportKind; 3] = [
             McpTransportKind::Stdio,
             McpTransportKind::Http,
             McpTransportKind::Sse,
-        ] {
-            let selected = editor.transport == kind;
-            transport_row = transport_row.child(modal_pill_button(
-                SharedString::from(format!("mcp-transport-{}", kind.label())),
-                kind.label().to_owned(),
-                selected,
-                disabled,
-                theme,
-                cx,
-                move |this, _, cx| {
-                    if let Some(ProviderEditorModal::Mcp(ed)) =
-                        this.provider_page.editor_modal.as_mut()
-                        && !ed.saving
-                    {
-                        ed.transport = kind;
-                        ed.error = None;
-                        cx.notify();
-                    }
-                },
-            ));
-        }
+        ];
+        let transport_row = RadioGroup::horizontal("mcp-transport")
+            .flex_none()
+            .disabled(disabled)
+            .selected_index(TRANSPORTS.iter().position(|&kind| kind == editor.transport))
+            .children(
+                TRANSPORTS
+                    .into_iter()
+                    .map(|kind| Radio::new(kind.label()).label(kind.label())),
+            )
+            .on_change(cx.listener(|this, index: &usize, _, cx| {
+                if let Some(ProviderEditorModal::Mcp(ed)) = this.provider_page.editor_modal.as_mut()
+                    && !ed.saving
+                    && let Some(kind) = TRANSPORTS.get(*index)
+                {
+                    ed.transport = *kind;
+                    ed.error = None;
+                    cx.notify();
+                }
+            }));
 
         let mut form = div()
-            .p(px(18.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -1475,7 +1560,7 @@ impl Launcher {
         }
 
         let enabled_now = editor.enabled;
-        form = form.child(
+        form.child(
             div()
                 .flex()
                 .items_center()
@@ -1490,6 +1575,7 @@ impl Launcher {
                 )
                 .child(toggle_switch(
                     "mcp-editor-enabled-toggle",
+                    tr!("provider_page.toggle_enabled"),
                     enabled_now,
                     disabled,
                     *theme,
@@ -1504,167 +1590,56 @@ impl Launcher {
                         }
                     },
                 )),
-        );
-
-        if let Some(error) = &editor.error {
-            form = form.child(modal_error_banner(error, theme));
-        }
-
-        let footer = modal_footer(
-            "mcp-editor",
-            editor.saving,
-            disabled,
-            editor.load_failed,
-            theme,
-            cx,
-            |this, _, cx| this.submit_mcp_editor(cx),
-        );
-
-        modal_shell_card(
-            "mcp-editor-card",
-            "icons/server.svg",
-            title,
-            editor.provider.display_name(),
-            &editor.card_focus,
-            editor.loading,
-            editor
-                .load_failed
-                .then(|| editor.error.clone().unwrap_or_default()),
-            editor.saving,
-            form,
-            footer,
-            theme,
-            cx,
         )
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn modal_shell_card(
-    id: &'static str,
-    icon_path: &'static str,
-    title: String,
-    provider_label: &'static str,
-    card_focus: &FocusHandle,
-    loading: bool,
-    load_error: Option<String>,
-    saving: bool,
-    form: Div,
-    footer: Div,
-    theme: &Theme,
-    cx: &mut Context<Launcher>,
-) -> Stateful<Div> {
-    let header = div()
-        .h(px(46.0))
-        .px(px(18.0))
-        .border_b_1()
-        .border_color(theme.border)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(icon(icon_path, tokens::size::ICON_MD, theme.text))
-                .child(
-                    div()
-                        .text_size(tokens::font::headline())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child(SharedString::from(title)),
-                )
-                .child(
-                    div()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(tokens::radius::xs())
-                        .bg(theme.overlay)
-                        .text_size(tokens::font::caption())
-                        .text_color(theme.text_secondary)
-                        .child(provider_label),
-                ),
-        )
-        .child(
-            outlined_icon_button("provider-editor-close", ButtonSize::Sm, saving, theme)
-                .child(icon(
-                    "icons/x.svg",
-                    tokens::size::ICON_XS,
-                    theme.text_secondary,
-                ))
-                .when(!saving, |el| {
-                    el.on_activation(cx, |this, window, cx| {
-                        this.close_provider_editor_modal(window, cx)
-                    })
-                }),
-        );
+/// Root builds its window layers after the application view has returned.
+/// Borrow the owner for that build only, so callbacks see current data and
+/// the dialog cannot keep a closed page alive.
+fn open_editor_dialog<E: 'static>(
+    window: &mut Window,
+    cx: &mut Context<E>,
+    build: impl Fn(&E, Dialog, &mut Window, &mut Context<E>) -> Dialog + 'static,
+) -> DialogId {
+    let owner = cx.entity().downgrade();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let Some(owner) = owner.upgrade() else {
+            return dialog;
+        };
+        owner.update(cx, |this, cx| build(this, dialog, window, cx))
+    })
+}
 
-    let body: AnyElement = if loading {
-        div()
-            .p(px(28.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(8.0))
-            .text_size(tokens::font::subhead())
-            .text_color(theme.text_secondary)
-            .child(spinner(tokens::size::ICON_SM, theme.text_secondary))
-            .child(tr!("common.loading"))
-            .into_any_element()
-    } else if let Some(error) = load_error {
-        div()
-            .p(px(20.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_size(tokens::font::subhead())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text)
-                    .child(tr!("provider_page.editor_load_failed")),
-            )
-            .child(modal_error_banner(&error, theme))
-            .into_any_element()
-    } else {
-        div()
-            .id(SharedString::from(format!("{id}-scroll")))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .child(form)
-            .into_any_element()
-    };
+fn close_editor_dialog(slot: &mut Option<DialogId>, window: &mut Window, cx: &mut App) {
+    if let Some(dialog) = slot.take() {
+        window.close_dialog_by_id(dialog, cx);
+    }
+}
 
-    div()
-        .id(id)
-        .key_context(DIALOG_CONTEXT)
-        .track_focus(card_focus)
-        .tab_group()
-        .tab_stop(false)
-        .w_full()
-        .max_w(px(540.0))
-        .max_h(relative(0.9))
-        .overflow_hidden()
-        .rounded(tokens::radius::lg())
-        .border_1()
-        .border_color(theme.border_strong)
+fn editor_dialog(dialog: Dialog, title: String, busy: bool, theme: &Theme) -> Dialog {
+    dialog
+        .title(title)
+        .w(px(540.0))
+        .centered()
+        .entrance(DialogEntrance::None)
         .bg(theme.raised)
-        .flex()
-        .flex_col()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_action(cx.listener(|this, _: &DismissProviderEditor, window, cx| {
-            this.close_provider_editor_modal(window, cx);
-        }))
-        .on_action(cx.listener(|this, _: &ConfirmProviderEditor, _, cx| {
+        .border_color(theme.border_strong)
+        .rounded(tokens::radius::lg())
+        .overlay_closable(!busy)
+        .close_button(!busy)
+        .when(busy, |dialog| dialog.on_cancel(|_, _, _| false))
+        // A plain Enter belongs to the focused input. Only the Save button
+        // or the platform's primary Enter shortcut may submit this form.
+        .on_ok(|_, _, _| false)
+}
+
+fn editor_actions(content: Stateful<Div>, cx: &mut Context<Launcher>) -> Stateful<Div> {
+    content.key_context(DIALOG_CONTEXT).on_action(cx.listener(
+        |this, _: &ConfirmProviderEditor, _, cx| {
             this.confirm_provider_editor(cx);
-        }))
-        .child(header)
-        .child(body)
-        .child(footer)
+        },
+    ))
 }
 
 fn multiline_mono_box(
@@ -1690,24 +1665,25 @@ fn multiline_mono_box(
         .child(input)
 }
 
-fn modal_error_banner(error: &str, _theme: &Theme) -> gpui_component::alert::Alert {
+fn modal_error_banner(error: &str) -> gpui_component::alert::Alert {
     use gpui_component::Sizable as _;
-    gpui_component::alert::Alert::error("provider-editor-error", SharedString::from(error.to_owned()))
-        .small()
+    gpui_component::alert::Alert::error(
+        "provider-editor-error",
+        SharedString::from(error.to_owned()),
+    )
+    .small()
 }
 
 fn modal_footer(
     id_prefix: &'static str,
     saving: bool,
-    save_disabled: bool,
+    loading: bool,
     load_failed: bool,
     theme: &Theme,
     cx: &mut Context<Launcher>,
-    on_save: impl Fn(&mut Launcher, &mut Window, &mut Context<Launcher>) + 'static,
-) -> Div {
-    let mut footer = div()
-        .px(px(18.0))
-        .py(px(12.0))
+) -> DialogFooter {
+    let mut footer = DialogFooter::new()
+        .pt(px(12.0))
         .flex_none()
         .border_t_1()
         .border_color(theme.border)
@@ -1723,7 +1699,7 @@ fn modal_footer(
                 saving,
                 theme,
             )
-            .child(if load_failed {
+            .label(if load_failed {
                 tr!("common.close")
             } else {
                 tr!("common.cancel")
@@ -1742,11 +1718,11 @@ fn modal_footer(
             } else {
                 tr!("common.save")
             },
-            save_disabled,
+            loading || saving,
             saving,
             theme,
             cx,
-            on_save,
+            |this, _, cx| this.confirm_provider_editor(cx),
         ));
     }
     footer
@@ -1784,32 +1760,19 @@ fn modal_pill_static(label: String, selected: bool, theme: &Theme) -> gpui_compo
         .child(SharedString::from(label))
 }
 
-fn modal_pill_button(
-    id: impl Into<gpui::ElementId>,
-    label: String,
-    selected: bool,
+fn editor_scope_group(
+    id: &'static str,
+    scopes: &[String],
+    selected: &str,
     disabled: bool,
-    _theme: &Theme,
-    cx: &mut Context<Launcher>,
-    on_activate: impl Fn(&mut Launcher, &mut Window, &mut Context<Launcher>) + 'static,
-) -> gpui_component::button::Toggle {
-    use gpui_component::button::{Toggle, ToggleVariants as _};
-    use gpui_component::{Disableable as _, Sizable as _};
-
-    Toggle::new(id)
-        .outline()
-        .small()
-        .checked(selected)
+) -> RadioGroup {
+    RadioGroup::horizontal(id)
+        .flex_none()
         .disabled(disabled)
-        .h(px(26.0))
-        .px(px(10.0))
-        .rounded(tokens::radius::sm())
-        .label(label)
-        .when(!disabled, |el| {
-            el.on_click(cx.listener(move |this, _, window, cx| {
-                on_activate(this, window, cx);
-            }))
-        })
+        .selected_index(scopes.iter().position(|s| s == selected))
+        .children(scopes.iter().map(|scope| {
+            Radio::new(SharedString::from(scope.clone())).label(scope_display_label(scope))
+        }))
 }
 
 pub(super) fn primary_action_button(
@@ -1821,15 +1784,146 @@ pub(super) fn primary_action_button(
     cx: &mut Context<Launcher>,
     on_activate: impl Fn(&mut Launcher, &mut Window, &mut Context<Launcher>) + 'static,
 ) -> gpui_component::button::Button {
-    button(id, ButtonVariant::Primary, ButtonSize::Md, disabled, theme)
-        .loading(spinning)
-        .when(!disabled, |el| el.on_activation(cx, on_activate))
-        .child(SharedString::from(label))
+    button(
+        id,
+        ButtonVariant::Primary,
+        ButtonSize::Md,
+        disabled || spinning,
+        theme,
+    )
+    .when(spinning, |el| {
+        el.child(spinner(tokens::size::ICON_SM, theme.on_inverse))
+    })
+    .when(!disabled, |el| el.on_activation(cx, on_activate))
+    .accessibility_label(label.clone())
+    .child(SharedString::from(label))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn editor_dialog_reserves_submit_and_blocks_dismissal_only_while_saving(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // Like Launcher, the entity that owns the editor also renders the
+        // content under Root. Re-borrow it in the dialog builder every draw.
+        struct Host {
+            origin: FocusHandle,
+            dialog: Option<DialogId>,
+            saving: bool,
+            finished: bool,
+            submits: usize,
+        }
+        impl Render for Host {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                if self.finished {
+                    close_editor_dialog(&mut self.dialog, window, cx);
+                }
+                div()
+                    .id("provider-page")
+                    .size_full()
+                    .track_focus(&self.origin)
+            }
+        }
+        impl Host {
+            fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FocusHandle {
+                let input = cx.new(|cx| TextInput::new(window, cx).tab_stop());
+                let focus = input.read(cx).focus();
+                self.dialog = Some(open_editor_dialog(
+                    window,
+                    cx,
+                    move |this, dialog, _, cx| {
+                        let owner = cx.entity().downgrade();
+                        let dialog = dialog.on_cancel(move |_, window, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                close_editor_dialog(&mut this.dialog, window, cx)
+                            });
+                            false
+                        });
+                        editor_dialog(dialog, "New Skill".into(), this.saving, &Theme::current(cx))
+                            .child(
+                                div()
+                                    .id("skill-editor-card")
+                                    .key_context(DIALOG_CONTEXT)
+                                    .on_action(cx.listener(
+                                        |this, _: &ConfirmProviderEditor, _, cx| {
+                                            this.submits += 1;
+                                            this.saving = true;
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child(input.clone()),
+                            )
+                    },
+                ));
+                window.focus(&focus, cx);
+                cx.notify();
+                focus
+            }
+        }
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::input::init(cx);
+            init(cx);
+        });
+        let host = cx.new(|cx| Host {
+            origin: cx.focus_handle(),
+            dialog: None,
+            saving: false,
+            finished: false,
+            submits: 0,
+        });
+        let (_, cx) =
+            cx.add_window_view(|window, cx| gpui_component::Root::new(host.clone(), window, cx));
+        let focus = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.focus(&host.read(cx).origin.clone(), cx);
+            let focus = host.update(cx, |this, cx| this.open(window, cx));
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            focus
+        });
+        cx.simulate_keystrokes("enter");
+        host.read_with(cx, |host, _| assert_eq!(host.submits, 0));
+        cx.simulate_keystrokes("secondary-enter");
+        host.read_with(cx, |host, _| assert_eq!(host.submits, 1));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("escape");
+        cx.simulate_click(point(px(4.), px(80.)), gpui::Modifiers::none());
+        cx.update(|window, cx| {
+            assert!(window.has_active_dialog(cx));
+            assert!(focus.is_focused(window));
+            host.update(cx, |this, cx| {
+                this.saving = false;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert!(host.read(cx).origin.is_focused(window));
+            // An async save can finish beneath a second dialog. Closing the
+            // editor from the host's next render must leave that dialog up.
+            host.update(cx, |this, cx| this.open(window, cx));
+            window.draw(cx).clear(cx);
+            let other = window.open_dialog(cx, |dialog, _, _| {
+                dialog.title("Other").entrance(DialogEntrance::None)
+            });
+            host.update(cx, |this, cx| {
+                this.finished = true;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            assert!(window.has_active_dialog(cx));
+            assert!(host.read(cx).dialog.is_none());
+            window.close_dialog_by_id(other, cx);
+            assert!(!window.has_active_dialog(cx));
+            assert!(host.read(cx).origin.is_focused(window));
+        });
+    }
 
     #[test]
     fn cli_args_round_trip_preserves_empty_quoted_and_special_tokens() {

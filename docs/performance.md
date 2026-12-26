@@ -25,16 +25,28 @@ price:
 | `window.refresh()` | Re-renders everything and **bypasses every cached pane** | Genuine whole-window invalidation only: hover transitions, drags, theme |
 | `request_animation_frame` | Display-rate (120 Hz) re-render of the current view for as long as it re-arms | Nothing during streaming. One mounted repeating `with_animation` pinned the window at 120 Hz for a whole turn (~36% CPU by itself). The one sanctioned transient: the 200 ms panel show/hide slide ([src/app/render.rs](../src/app/render.rs)), which re-arms only while an edge is moving and gates the pane fan-out (below) |
 
-The root `Launcher` view re-renders on every frame regardless of what is dirty, so
-it must stay thin: the sidebar, transcript, and right panel are `LauncherPane`
-islands ([src/app.rs](../src/app.rs)) embedded with the fork's
-`Entity::cached`. Each pane observes the root — any root notify still
-re-renders every island, so caching can never show stale state — while a
-notify targeted at one pane (the pulse clock leases `window.current_view()`)
-rebuilds only that island and replays the rest.
+The root `Launcher` view re-renders on every frame. It embeds the sidebar,
+chat titlebar, transcript list, right panel, composer toolbar and workspace footer as
+[`LauncherPane`](../src/app.rs) views with GPUI's `Entity::cached`.
+Each observes the root. A root notification normally redraws the mounted panes.
+When the pulse clock notifies only `window.current_view()`, GPUI reuses
+the cached siblings.
 
-The one exception to that fan-out is the 200 ms panel slide: its display-rate
-root notifies would price every tick at a three-island rebuild, so while
+Keep the navigation rail and the transcript list as siblings. On a cache miss
+GPUI 0.3.0 forces all descendants to refresh, including nested cached views.
+The root resolves the active turn before either sibling draws. A changed
+snapshot renders immediately so the last scroll frame shows the right turn.
+The chat titlebar also draws live during slides, FPS display and AccessKit
+updates. Windows keeps its native hit-test regions on the live path.
+
+The [toolbar and footer](../src/app/composer.rs) have fixed heights. The
+variable-height field and autocomplete stay in the live layout. Edits notify
+the root through `ComposerEvent::Edited`, updating send availability. Session
+changes invalidate the cached actions and usage meter. Test both changes
+after a transcript-only repaint and check keyboard menus on both rows.
+
+The one exception to that fan-out is the 200 ms panel slide. Its display-rate
+root notifications would rebuild all panes on every tick, so while
 `panels_sliding()` the observer skips the fan-out and the cached-view keys
 decide instead — the sliding panel (its clip moves) and the transcript (its
 bounds move) miss their caches and rebuild with fresh state anyway, while the
@@ -73,14 +85,25 @@ self-parking clock in [src/ui/motion.rs](../src/ui/motion.rs): loaders read
 a phase from a shared epoch, leases expire 300 ms after the loader last
 painted, and the clock parks when no leases remain. Never use
 `with_animation(...).repeat()` — it re-arms `request_animation_frame` every
-display frame. A view's whole subtree rebuilds per tick, so cadence is priced
-per *view*, not per animation: spinners use the full 60 Hz rate, while
-`spin_slow` uses every second tick (≈ 30 Hz). Non-spinning pulses and
-`pulse_lease` retain ≈ 30 Hz; `pulse_lease_slow` and `Pulse::every(2)` use
-≈ 15 Hz for loaders mounted on expensive surfaces. Strides re-establish on
-every tick (a lease's stride resets after it fires); an earlier version kept
-the minimum stride forever, so one full-rate lease permanently dragged its
-pane back to 30 Hz.
+display frame. A view's whole subtree rebuilds per tick. `spin` uses up to
+60 Hz. `spin_task`, ordinary pulses and `pulse_lease` use every second tick
+(≈ 30 Hz). `pulse_lease_slow` and `Pulse::every(2)` use ≈ 15 Hz for loaders
+mounted on expensive surfaces. The fastest lease in a view sets the cadence
+until it fires, then the remaining loaders can choose a slower cadence.
+
+Kit 1.1's standalone Spinner and Skeleton each request a callback every
+display frame. Use [ui::spinner](../src/ui/mod.rs) for the Kit loader glyph
+and wrap a group of static placeholders in one
+[skeleton::pulse](../src/ui/skeleton.rs). When upgrading Kit, run
+`ten_placeholders_and_a_spinner_do_not_enqueue_per_frame_callbacks` to
+check the scheduling cost with normal and reduced motion.
+
+Kit 1.1 also interpolates progress values at the display rate. A context
+gauge updated every 120 ms can keep that transition alive for an entire
+reply. Wrap live meters in [meter_reading](../src/ui/motion.rs) with the
+same value passed to the component. It scopes the transition state to the
+reading while keeping the accessibility node stable. Include usage updates
+in streaming benchmarks, since text deltas alone leave the gauge unchanged.
 
 Task indicators (working spinners, activity dots, unread marks) only renew
 leases for 2.4 s after a submission or driver change. This covers one cycle
@@ -118,6 +141,28 @@ moment any scrollbar became visible.
   [src/app/sidebar.rs](../src/app/sidebar.rs)). A fingerprint must hash at
   display granularity: the sidebar row cache keys session recency, and hashing
   raw seconds would bust it on every commit.
+- A Launcher notification marks the transcript fold for validation on the next
+  render. Actions that need the new rows before then call `sync_transcript_rows`
+  explicitly. Scrolling and veil ticks notify the pane alone and reconcile the
+  active list against the cached row count. When adding model mutations, notify
+  the root even if the new message count is identical.
+- The composer snapshots sent prompts when an Up-arrow history walk starts.
+  Reuse that snapshot for the walk. Checking every prompt for changes from
+  render would scan the entire conversation even with an empty input.
+- The [navigation rail](../src/app/transcript_view.rs) keeps focus listeners
+  with the painted ticks and the keyboard cursor. Drop both subscriptions
+  when a tick leaves the cache so focus changes stay cheap after scrolling
+  through many sessions.
+- The [model catalog](../src/app/provider_page.rs) caches grouped row
+  descriptors across repaints. Invalidate the affected provider on discovery,
+  even if the row count stayed the same. The list builds controls only for
+  the viewport and overscan. The regression test jumps from the first row to
+  row 9,900 in a 10,000-model catalog and counts row builds at both positions.
+- The [file editor gutter](../src/app/right_panel.rs) binary-searches cached
+  logical line starts. GPUI clones the layout for every line when asked for
+  `line_layouts()`, so [TextInput](../src/input.rs) computes offsets lazily
+  and preserves them across selection and scroll changes. Edits and changes
+  to wrapping metrics invalidate those offsets.
 - The live reasoning peek renders a **byte window** of the tail
   (`live_reasoning_window_start`,
   [src/app/transcript_view.rs](../src/app/transcript_view.rs)): markdown cost
@@ -183,6 +228,10 @@ run. In order of usefulness:
    plateaus; report both.
 4. The built-in FPS counter pins the window at display rate by design and
    cannot measure streaming cadence.
+5. For continuous scrolling, verify the list's logical top changes during
+   the timed interval. A tail-pinned list can repaint at the full refresh
+   rate without moving. Record p95 intervals between root renders during
+   motion separately from on-demand redraw rates while streaming or idle.
 
 Debug-build numbers overweight taffy/style/scene generics by several fold;
 treat them as structure, not as what users feel, and confirm user-facing

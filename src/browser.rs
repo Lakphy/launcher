@@ -46,6 +46,24 @@ use crate::{
 };
 
 const TOOLBAR_HEIGHT: f32 = 42.0;
+
+/// WKWebView is sampled on the shared pulse. A second animation between
+/// readings would wake the browser view at the display's full refresh rate.
+fn browser_load_progress(progress: f64, theme: Theme) -> gpui::AnyElement {
+    let value = ((progress.clamp(0.04, 1.0) * 1000.0).round() / 10.0) as f32;
+    crate::ui::motion::meter_reading(
+        value,
+        gpui_component::progress::Progress::new("browser-load-progress")
+            .accessibility_label(tr!("common.loading"))
+            .value(value)
+            .color(theme.accent)
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .h(px(2.0)),
+    )
+}
+
 /// Mirror Safari's UA so sites serve the webview their real desktop build.
 #[cfg(target_os = "macos")]
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
@@ -860,6 +878,7 @@ impl BrowserView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let address = cx.new(|cx| {
             TextInput::new(window, cx)
+                .tab_stop()
                 .select_all_on_focus_click()
                 .placeholder(tr!("input.search_or_enter_address"))
         });
@@ -1906,6 +1925,7 @@ impl BrowserView {
         use gpui_component::button::{Button, ButtonVariants as _};
 
         let base = Button::new(id)
+            .tooltip(tooltip)
             .ghost()
             .compact()
             .disabled(!enabled)
@@ -1924,16 +1944,13 @@ impl BrowserView {
         if !enabled {
             return base;
         }
-        base.tooltip(tooltip).on_activation(cx, on_click)
+        base.on_activation(cx, on_click)
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
         let has_page = self.navigation_requested;
         let secure = self.current_url.as_deref().is_some_and(is_secure_url);
-        let progress = self
-            .loading
-            .then(|| (self.estimated_progress().clamp(0.04, 1.0) * 1000.0).round() / 1000.0);
 
         div()
             .h(px(TOOLBAR_HEIGHT))
@@ -1944,54 +1961,60 @@ impl BrowserView {
             .gap(px(2.0))
             .border_b_1()
             .border_color(theme.border)
-            .child(self.toolbar_button(
-                "browser-back",
-                "icons/arrow-left.svg",
-                self.can_go_back,
-                tr!(
-                    "browser.back",
-                    shortcut = crate::platform::primary_shortcut("⌘[", "Ctrl+[")
-                ),
-                theme,
-                |this, _, cx| this.go_back(cx),
-                cx,
-            ))
-            .child(self.toolbar_button(
-                "browser-forward",
-                "icons/arrow-right.svg",
-                self.can_go_forward,
-                tr!(
-                    "browser.forward",
-                    shortcut = crate::platform::primary_shortcut("⌘]", "Ctrl+]")
-                ),
-                theme,
-                |this, _, cx| this.go_forward(cx),
-                cx,
-            ))
-            .child(if self.loading {
-                self.toolbar_button(
-                    "browser-stop",
-                    "icons/x.svg",
-                    true,
-                    tr!("browser.stop_loading"),
-                    theme,
-                    |this, _, cx| this.stop_loading(cx),
-                    cx,
-                )
-            } else {
-                self.toolbar_button(
-                    "browser-reload",
-                    "icons/rotate-cw.svg",
-                    has_page,
-                    tr!(
-                        "browser.reload",
-                        shortcut = crate::platform::primary_shortcut("⌘R", "Ctrl+R")
-                    ),
-                    theme,
-                    |this, _, cx| this.reload(cx),
-                    cx,
-                )
-            })
+            .child(
+                gpui_component::toolbar::Toolbar::new("browser-navigation")
+                    .p_0()
+                    .min_h_0()
+                    .gap(px(2.0))
+                    .child(self.toolbar_button(
+                        "browser-back",
+                        "icons/arrow-left.svg",
+                        self.can_go_back,
+                        tr!(
+                            "browser.back",
+                            shortcut = crate::platform::primary_shortcut("⌘[", "Ctrl+[")
+                        ),
+                        theme,
+                        |this, _, cx| this.go_back(cx),
+                        cx,
+                    ))
+                    .child(self.toolbar_button(
+                        "browser-forward",
+                        "icons/arrow-right.svg",
+                        self.can_go_forward,
+                        tr!(
+                            "browser.forward",
+                            shortcut = crate::platform::primary_shortcut("⌘]", "Ctrl+]")
+                        ),
+                        theme,
+                        |this, _, cx| this.go_forward(cx),
+                        cx,
+                    ))
+                    .child(if self.loading {
+                        self.toolbar_button(
+                            "browser-stop",
+                            "icons/x.svg",
+                            true,
+                            tr!("browser.stop_loading"),
+                            theme,
+                            |this, _, cx| this.stop_loading(cx),
+                            cx,
+                        )
+                    } else {
+                        self.toolbar_button(
+                            "browser-reload",
+                            "icons/rotate-cw.svg",
+                            has_page,
+                            tr!(
+                                "browser.reload",
+                                shortcut = crate::platform::primary_shortcut("⌘R", "Ctrl+R")
+                            ),
+                            theme,
+                            |this, _, cx| this.reload(cx),
+                            cx,
+                        )
+                    }),
+            )
             .child(
                 TextField::new("browser-address", self.address.clone())
                     .icon(
@@ -2010,16 +2033,8 @@ impl BrowserView {
                     .flex_1()
                     .mx(px(4.0))
                     .relative()
-                    .when_some(progress, |element, progress| {
-                        element.child(
-                            gpui_component::progress::Progress::new("browser-load-progress")
-                                .value((progress * 100.0) as f32)
-                                .color(theme.accent)
-                                .absolute()
-                                .bottom_0()
-                                .left_0()
-                                .h(px(2.0)),
-                        )
+                    .when(self.loading, |element| {
+                        element.child(browser_load_progress(self.estimated_progress(), theme))
                     }),
             )
             .child(self.toolbar_button(
@@ -2033,70 +2048,55 @@ impl BrowserView {
             ))
     }
 
-    fn render_start_page(&self, theme: Theme) -> Div {
-        div()
-            .flex_1()
+    fn render_placeholder(
+        &self,
+        error: Option<SharedString>,
+        theme: Theme,
+    ) -> gpui_component::empty::Empty {
+        use gpui_component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle};
+        let (glyph, title, message, width) = if let Some(error) = error {
+            (
+                icon("icons/alert.svg", 22.0, theme.text_tertiary),
+                tr!("browser.unavailable"),
+                error,
+                340.0,
+            )
+        } else {
+            (
+                icon("icons/globe.svg", 24.0, theme.text_ghost),
+                tr!("browser.browse_web"),
+                tr!(
+                    "browser.start_hint",
+                    shortcut = crate::platform::primary_shortcut("⌘L", "Ctrl+L")
+                )
+                .into(),
+                310.0,
+            )
+        };
+        Empty::new()
             .min_h_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
+            .pt_0()
             .px(px(48.0))
             .pb(px(40.0))
-            .child(icon("icons/globe.svg", 24.0, theme.text_ghost))
-            .child(
-                div()
-                    .mt(px(14.0))
-                    .text_size(crate::ui::tokens::font::body())
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.text)
-                    .child(tr!("browser.browse_web")),
-            )
-            .child(
-                div()
-                    .mt(px(6.0))
-                    .max_w(px(310.0))
-                    .text_center()
-                    .text_size(crate::ui::tokens::font::subhead())
-                    .line_height(sp(17.0))
-                    .text_color(theme.text_tertiary)
-                    .whitespace_normal()
-                    .child(tr!(
-                        "browser.start_hint",
-                        shortcut = crate::platform::primary_shortcut("⌘L", "Ctrl+L")
-                    )),
-            )
-    }
-
-    fn render_host_error(&self, message: SharedString, theme: Theme) -> Div {
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .px(px(48.0))
-            .pb(px(40.0))
-            .child(icon("icons/alert.svg", 22.0, theme.text_tertiary))
-            .child(
-                div()
-                    .mt(px(14.0))
-                    .text_size(crate::ui::tokens::font::body())
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.text)
-                    .child(tr!("browser.unavailable")),
-            )
-            .child(
-                div()
-                    .mt(px(6.0))
-                    .max_w(px(340.0))
-                    .text_center()
-                    .text_size(crate::ui::tokens::font::subhead())
-                    .line_height(sp(17.0))
-                    .text_color(theme.text_tertiary)
-                    .whitespace_normal()
-                    .child(message),
+            .header(
+                EmptyHeader::new()
+                    .gap(px(6.0))
+                    .max_w(px(width))
+                    .media(EmptyMedia::new().mb(px(8.0)).child(glyph))
+                    .title(
+                        EmptyTitle::new()
+                            .text_size(crate::ui::tokens::font::body())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(title),
+                    )
+                    .description(
+                        EmptyDescription::new()
+                            .text_size(crate::ui::tokens::font::subhead())
+                            .line_height(sp(17.0))
+                            .text_color(theme.text_tertiary)
+                            .child(message),
+                    ),
             )
     }
 
@@ -2243,19 +2243,23 @@ impl Render for BrowserView {
             self.page_focus_requested = false;
             window.focus(&host.native.focus_handle(cx), cx);
         }
-        if self.loading {
-            // `estimatedProgress` moves without any observable notification;
-            // while a load is in flight the toolbar redraws with the frames.
-            window.request_animation_frame();
+        // Only WKWebView offers a changing progress estimate. Sample it on
+        // the shared pulse instead of requesting a whole frame at display rate.
+        // Load start and finish notify independently on both native platforms.
+        #[cfg(target_os = "macos")]
+        if self.loading && self.page_shown && window.is_window_active() && !cx.reduce_motion() {
+            crate::ui::motion::pulse_lease(window.current_view(), cx);
         }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = window;
 
         let body = if let Some(error) = self.host_error.clone() {
-            self.render_host_error(error.into(), theme)
+            self.render_placeholder(Some(error.into()), theme)
                 .into_any_element()
         } else if self.navigation_requested {
             self.render_page_area(theme, cx).into_any_element()
         } else {
-            self.render_start_page(theme).into_any_element()
+            self.render_placeholder(None, theme).into_any_element()
         };
 
         div()
@@ -2413,6 +2417,101 @@ mod tests {
             .unwrap();
         assert_eq!(next.file_name().unwrap().to_str().unwrap(), "file (2).txt");
         std::fs::remove_dir_all(unique).unwrap();
+    }
+
+    #[gpui::test]
+    fn empty_browser_exposes_named_navigation_without_creating_a_webview(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|window, cx| BrowserView::new(window, cx));
+        cx.simulate_accessibility_activation();
+        let tree = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.debug_a11y_tree_json().unwrap()
+        });
+        let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+        let nodes = tree["nodes"].as_object().unwrap();
+        let has_control = |name: String| {
+            nodes
+                .values()
+                .any(|node| node["aria"]["role"] == "Button" && node["aria"]["label"] == name)
+        };
+        assert!(nodes.values().any(|node| node["aria"]["role"] == "Toolbar"));
+        assert!(has_control(tr!(
+            "browser.back",
+            shortcut = crate::platform::primary_shortcut("⌘[", "Ctrl+[")
+        )));
+        assert!(has_control(tr!(
+            "browser.forward",
+            shortcut = crate::platform::primary_shortcut("⌘]", "Ctrl+]")
+        )));
+        assert!(has_control(tr!(
+            "browser.reload",
+            shortcut = crate::platform::primary_shortcut("⌘R", "Ctrl+R")
+        )));
+        view.read_with(cx, |browser, _| assert!(!browser.has_live_webview()));
+    }
+
+    #[gpui::test]
+    fn browser_loading_samples_do_not_schedule_extra_frames(cx: &mut gpui::TestAppContext) {
+        struct Loading(f64);
+        impl Render for Loading {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .relative()
+                    .w(px(200.))
+                    .h(px(28.))
+                    .child(browser_load_progress(self.0, Theme::current(cx)))
+            }
+        }
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (view, cx) = cx.add_window_view(|_, _| Loading(0.));
+        cx.simulate_accessibility_activation();
+        for (sample, expected) in [(0., 4.), (0.375, 37.5), (0.93, 93.), (1., 100.)] {
+            view.update(cx, |loading, cx| {
+                loading.0 = sample;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert_eq!(window.simulate_next_frame(cx), 0);
+                let tree: serde_json::Value =
+                    serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+                assert!(tree["nodes"].as_object().unwrap().values().any(|node| {
+                    node["aria"]["role"] == "ProgressIndicator"
+                        && node["aria"]["numeric_value"].as_f64() == Some(expected)
+                }));
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn browser_tab_order_reaches_address_and_skips_disabled_controls(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|window, cx| BrowserView::new(window, cx));
+        let address = view.read_with(cx, |browser, cx| browser.address.read(cx).focus());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.focus_next(cx);
+            assert!(address.is_focused(window));
+        });
+
+        // Exercise the navigation toolbar without starting a native webview.
+        view.update(cx, |browser, cx| {
+            browser.can_go_back = true;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.focus_prev(cx);
+            assert!(!address.is_focused(window));
+            window.focus_next(cx);
+            assert!(address.is_focused(window));
+        });
     }
 
     #[gpui::test]

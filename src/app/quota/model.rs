@@ -585,7 +585,7 @@ pub(super) fn quota_tab_target(
         "right" => (index + 1) % count,
         "home" => 0,
         "end" => count - 1,
-        "enter" | "space" => index,
+        // Kit Button handles Enter and Space through the click callback.
         _ => return None,
     };
     Some(tabs[next])
@@ -634,6 +634,8 @@ mod tests {
         assert_eq!(quota_tab_target(&tabs, Grok, "home"), Some((2, Claude)));
         assert_eq!(quota_tab_target(&tabs, Claude, "end"), Some((8, Grok)));
         assert_eq!(quota_tab_target(&tabs, Codex, "enter"), None);
+        assert_eq!(quota_tab_target(&tabs, Claude, "enter"), None);
+        assert_eq!(quota_tab_target(&tabs, Grok, "space"), None);
         assert_eq!(quota_tab_target(&[], Grok, "right"), None);
     }
 

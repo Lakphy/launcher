@@ -238,6 +238,30 @@ impl RenderOnce for Pulse {
     }
 }
 
+/// Display a Kit progress meter at its source cadence (stream or pulse).
+/// Pass the same value as the meter's `value` property. Kit 1.1 starts a
+/// display-rate transition for each change and has no per-meter opt-out.
+pub fn meter_reading(value: f32, meter: impl RenderOnce) -> AnyElement {
+    MeterReading { value, meter }.into_any_element()
+}
+
+// Scope only the transition lookup to this reading. Kit keys each meter
+// independently by its own ID. The returned element is laid out in the
+// original namespace, keeping the AccessKit node ID stable.
+#[derive(IntoElement)]
+struct MeterReading<T: RenderOnce> {
+    value: f32,
+    meter: T,
+}
+
+impl<T: RenderOnce> RenderOnce for MeterReading<T> {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        window.with_element_namespace(("meter-reading", self.value.to_bits() as usize), |window| {
+            self.meter.render(window, cx).into_any_element()
+        })
+    }
+}
+
 /// How long a side panel takes to slide open or shut. 200ms is long enough to
 /// read as travel rather than a jump cut, short enough that the layout is
 /// settled before the pointer arrives anywhere else.
@@ -285,6 +309,43 @@ fn width_at(from: f32, target: f32, elapsed: Duration) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn ten_placeholders_and_a_spinner_do_not_enqueue_per_frame_callbacks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Context, Render, div, prelude::*};
+        struct Loading;
+        impl Render for Loading {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = crate::theme::Theme::current(cx);
+                div()
+                    .child(crate::ui::spinner(12., theme.text))
+                    .child(crate::ui::skeleton::pulse(
+                        div().flex().flex_col().children(
+                            (0..10).map(|_| crate::ui::skeleton::line(100., 12., &theme)),
+                        ),
+                    ))
+            }
+        }
+        cx.update(gpui_component::init);
+        for reduce_motion in [true, false] {
+            cx.update(|cx| cx.set_reduce_motion(reduce_motion));
+            let (_view, window) = cx.add_window_view(|_, _| Loading);
+            window.run_until_parked();
+            for _ in 0..4 {
+                window.update(|window, cx| {
+                    assert_eq!(window.simulate_next_frame(cx), 0);
+                    let active = window.is_window_active() && !reduce_motion;
+                    assert_eq!(
+                        cx.default_global::<PulseClock>().leases.len(),
+                        usize::from(active)
+                    );
+                });
+                window.run_until_parked();
+            }
+        }
+    }
 
     #[test]
     fn a_silent_tool_wait_parks_task_indicators_until_new_progress() {

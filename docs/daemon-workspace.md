@@ -24,6 +24,37 @@ for prerequisites. A machine without the necessary backend should advertise
 no such capability. A connection, shared directory or matching OS alone does
 not confer process ownership or permission to control a desktop.
 
+## Browsing the host on desktop
+
+Click once to select an item. Double-click a folder to enter it. When
+choosing a project, files stay visible but only folders can be selected.
+Choose with no selection uses the current folder. In the composer,
+Command-click toggles individual attachments and Shift-click selects a
+range. Save As starts in the original file's folder and stays within the
+workspace. Selecting an existing file fills in its name.
+
+| macOS shortcut | Action |
+| --- | --- |
+| ⌘1, ⌘2, ⌘3, ⌘4 | Switch between icons, list, columns and gallery |
+| ⌘[ and ⌘] | Go back or forward in this dialog |
+| ⌘↑ and ⌘↓ | Go to the enclosing folder or open the selection |
+| ⇧⌘G or ⌘L | Enter a host folder path or choose an ancestor |
+| ⌘F | Filter names in the current folder |
+| ⇧⌘. | Toggle hidden entries |
+| ⇧⌘N | Create a folder |
+| Space | Toggle the selected item's preview |
+| Escape | Dismiss the current prompt or preview, then the picker |
+
+Click a list heading to sort the full directory. File information depends
+on the host. A Mac can supply Finder tags, localized kind, allocated size
+and Spotlight's last-used date for the selection. The desktop can preview
+small text files (up to 64 KiB) and static frames from PNG, JPEG, GIF and
+WebP images (up to 8 MiB and 16 megapixels). Icons and gallery views
+request image thumbnails for the visible rows in batches of up to eight.
+The host scales each image to fit a 112-pixel square. Unsupported files
+and links keep their icon. The selection preview is discarded when the
+selection changes. The thumbnail cache is cleared on leaving the folder.
+
 ## Sending a path
 
 Choose a daemon file or folder in the composer, or paste or drop a file
@@ -114,8 +145,21 @@ does not rewrite scripts. Closing a preview never stops the application.
 ## Compatibility and verification
 
 The wire version remains 9. Check the capabilities on the current Hello.
-The host picker requires `hostWorkspace`, writes require `versionedFiles`,
-drafts require `editorDrafts`, and transfers require `pathTransfers`.
+The host picker requires `hostWorkspace`. Daemons advertising `hostFilePicker`
+also provide sorted directory pages with host timestamps, sizes, file kinds,
+links, common locations and breadcrumbs. The separate `inspectPickerItem`
+request returns optional storage and platform metadata for one selection.
+On macOS this includes Finder tags, the localized kind and Spotlight's last
+use date when available. The read-only `pickerThumbnails` operation returns
+one base64-encoded BGRA frame or null per name, in request order.
+Cursors are single-use and expire after 60 seconds.
+The scoped picker stays inside the workspace, including
+when following links or creating a folder. Saving a copy checks the original
+file's identity before offering or accepting an overwrite. Older clients
+can keep using `browseDirectoryPage` and `saveAs`.
+
+Editor writes require `versionedFiles`, drafts require `editorDrafts`, and
+transfers require `pathTransfers`.
 Server-owned execution, guarded Git operations and conditional settings
 advertise `daemonRuntime`, `guardedDiscard`, `guardedCommit` and
 `conditionalSettings`. A current

@@ -18,10 +18,8 @@
 //!   menu and reopen it.
 //! - **Escape** is an action bound in the menu's own key context, so it beats
 //!   the transcript's `escape` binding instead of also cancelling the turn.
-//! - **Focus** is taken two frames after opening. Deferred elements are not
-//!   linked into the dispatch tree until after the deferred draw runs, so
-//!   focusing any earlier silently does nothing — and then no key reaches the
-//!   menu at all.
+//! - **Focus** is taken two frames after opening, once the deferred card
+//!   is present in the dispatch tree and can receive keystrokes.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -45,7 +43,8 @@ actions!(
         ConfirmEntry,
         UpdatePickerClient,
         RestartPickerProvider,
-        RefreshPickerModels
+        RefreshPickerModels,
+        TogglePickerFavorite
     ]
 );
 
@@ -87,6 +86,12 @@ pub fn init(cx: &mut App) {
             "secondary-r",
             RefreshPickerModels,
             Some("ProviderModelPicker"),
+            cx,
+        ),
+        key_binding(
+            "secondary-d",
+            TogglePickerFavorite,
+            Some("ModelFavoritePicker"),
             cx,
         ),
         key_binding("escape", DismissMenu, Some(MENU_CONTEXT), cx),
@@ -232,6 +237,8 @@ impl MenuItem {
 #[derive(Default)]
 struct MenuState {
     open: Option<Point<Pixels>>,
+    previous_focus: Option<gpui::WeakFocusHandle>,
+    generation: u64,
     /// Optional placement bounds for a split control. Only the trigger's
     /// own bounds participate in hit testing and outside-click dismissal.
     anchor_bounds: Option<Bounds<Pixels>>,
@@ -274,13 +281,14 @@ impl ContextMenuHandle {
     pub fn new(cx: &mut App) -> Self {
         Self {
             state: Rc::new(RefCell::new(MenuState::default())),
-            trigger_focus: cx.focus_handle(),
+            trigger_focus: cx.focus_handle().tab_stop(true),
             focus: cx.focus_handle(),
             trigger_bounds: Rc::new(Cell::new(None)),
             on_toggle: Rc::new(Vec::new()),
         }
     }
 
+    /// Stable focus identity for a keyboard-operable menu trigger.
     pub fn trigger_focus(&self) -> &FocusHandle {
         &self.trigger_focus
     }
@@ -313,11 +321,6 @@ impl ContextMenuHandle {
     /// the dispatch path, which is what lets `escape` dismiss it.
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
-    }
-
-    /// Stable focus identity for a keyboard-operable menu trigger.
-    pub fn trigger_focus_handle(&self) -> &FocusHandle {
-        &self.trigger_focus
     }
 
     /// Place this probe inside a compound control to anchor the popup to
@@ -355,7 +358,7 @@ impl ContextMenuHandle {
     }
 
     pub fn close(&self, window: &mut Window, cx: &mut App) {
-        let was_open = {
+        let (was_open, previous) = {
             let mut state = self.state.borrow_mut();
             let was_open = state.open.is_some();
             state.open = None;
@@ -366,11 +369,46 @@ impl ContextMenuHandle {
             state.submenu_highlighted = None;
             state.submenu_focused = false;
             state.trigger_click_toggles = false;
-            was_open
+            (was_open, state.previous_focus.take())
         };
         if was_open {
+            if self.focus.is_focused(window)
+                && let Some(previous) = previous.and_then(|focus| focus.upgrade())
+                && previous.is_rendered(window)
+            {
+                window.focus(&previous, cx);
+            }
             self.notify_toggle(false, window, cx);
         }
+    }
+
+    /// Wait for the deferred card to enter the dispatch tree. A rapid
+    /// dismissal, reopen or focus move must invalidate the pending request.
+    pub fn focus_card_after_open(&self, window: &mut Window) {
+        let generation = self.state.borrow().generation;
+        let handle = self.clone();
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| {
+                let state = handle.state.borrow();
+                if state.open.is_none()
+                    || state.generation != generation
+                    || !handle.focus.is_rendered(window)
+                {
+                    return;
+                }
+                if window.focused(cx).is_some_and(|current| {
+                    current != handle.trigger_focus
+                        && !state
+                            .previous_focus
+                            .as_ref()
+                            .is_some_and(|old| old == &current)
+                }) {
+                    return;
+                }
+                drop(state);
+                window.focus(&handle.focus, cx);
+            });
+        });
     }
 
     /// Dismiss for a mouse down outside the card, except a left click on a
@@ -401,6 +439,10 @@ impl ContextMenuHandle {
         let was_open = {
             let mut state = self.state.borrow_mut();
             let was_open = state.open.is_some();
+            if !was_open {
+                state.previous_focus = window.focused(cx).map(|focus| focus.downgrade());
+            }
+            state.generation = state.generation.wrapping_add(1);
             state.open = Some(position);
             state.context_items = std::mem::take(&mut state.pending_context_items);
             state.highlighted = None;
@@ -414,6 +456,18 @@ impl ContextMenuHandle {
             self.notify_toggle(true, window, cx);
         }
     }
+}
+
+/// Deferred inputs join the dispatch tree after the surface is painted.
+/// A closed dialog or a picker that changed mode no longer owns its input.
+pub(crate) fn focus_after_mount(target: FocusHandle, window: &mut Window) {
+    window.on_next_frame(move |window, _| {
+        window.on_next_frame(move |window, cx| {
+            if target.is_rendered(window) {
+                window.focus(&target, cx);
+            }
+        });
+    });
 }
 
 /// Whether the opened surface takes focus itself.
@@ -431,8 +485,7 @@ enum SurfaceFocus {
 /// Open at `position`, handing focus to the card when it owns focus.
 ///
 /// The card is deferred, so its focus handle joins the dispatch tree only after
-/// the deferred draw. Focusing before then is a silent no-op that leaves the
-/// menu unable to see a keystroke — hence the two-frame wait, matching Zed.
+/// the deferred draw. Until then keystrokes cannot reach the menu.
 fn open_menu(
     handle: &ContextMenuHandle,
     position: Point<Pixels>,
@@ -446,10 +499,7 @@ fn open_menu(
     // request it when the card is what should end up focused.
     handle.open_at(position, trigger_click_toggles, window, cx);
     if focus_target == SurfaceFocus::Card {
-        let focus = handle.focus.clone();
-        window.on_next_frame(move |window, _| {
-            window.on_next_frame(move |window, cx| window.focus(&focus, cx));
-        });
+        handle.focus_card_after_open(window);
     }
     window.refresh();
 }
@@ -862,7 +912,6 @@ where
     let trigger = trigger
         .relative()
         .track_focus(&handle.trigger_focus)
-        .tab_index(0)
         .child(trigger_bounds_probe(handle))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             toggle_anchored_surface(&toggle_handle, align, focus_target, window, cx);
@@ -870,6 +919,7 @@ where
         })
         .on_key_down(move |event: &KeyDownEvent, window, cx| {
             if key_handle.trigger_focus.is_focused(window)
+                && !event.keystroke.modifiers.modified()
                 && matches!(event.keystroke.key.as_str(), "enter" | "space")
             {
                 toggle_anchored_surface(&key_handle, align, focus_target, window, cx);
@@ -1054,6 +1104,7 @@ impl RenderOnce for MenuCard {
 
         let mut root_card = div()
             .id(self.id)
+            .role(gpui::Role::Menu)
             .min_w(px(176.0))
             .max_w(px(320.0))
             .py(tokens::space::xs())
@@ -1179,6 +1230,10 @@ fn render_menu_item(
                 handle.clone(),
                 (!disabled).then_some(on_click),
             )
+            .role(gpui::Role::MenuItem)
+            .aria_label(label.clone())
+            .aria_selected(selected)
+            .when(highlighted, |entry| entry.aria_active_descendant())
             .text_color(color)
             .when(selected, |element| element.font_weight(FontWeight::MEDIUM))
             .when_some(item_icon, |element, path| {
@@ -1213,6 +1268,8 @@ fn render_menu_item(
             let hover_handle = handle.clone();
             let click_handle = handle.clone();
             row(index, highlighted, theme, handle, None)
+                .role(gpui::Role::MenuItem)
+                .aria_label(label.clone())
                 .cursor_pointer()
                 .hover(move |element| element.bg(hover))
                 .text_color(theme.text_secondary)
@@ -1758,7 +1815,13 @@ mod tests {
         };
         let (_view, cx) = cx.add_window_view(|_, _| harness);
 
-        cx.update(|window, cx| window.focus(&handle.trigger_focus, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.focus_next(cx);
+            assert!(handle.trigger_focus.is_focused(window));
+        });
+        cx.simulate_keystrokes("shift-enter");
+        assert!(!handle.is_open());
         cx.simulate_keystrokes("enter");
         assert!(handle.is_open(), "enter on the tab stop should open");
     }
@@ -1797,6 +1860,46 @@ mod tests {
     #[gpui::test]
     fn dropdown_trigger_is_keyboard_operable(cx: &mut TestAppContext) {
         assert_trigger_opens_from_keyboard(Surface::Dropdown, cx);
+    }
+
+    #[gpui::test]
+    fn dropdown_restores_focus_and_ignores_stale_requests(cx: &mut TestAppContext) {
+        cx.update(super::init);
+        let handle = cx.update(ContextMenuHandle::new);
+        let other = cx.update(|cx| cx.focus_handle());
+        let (_view, cx) = cx.add_window_view(|_, _| Harness {
+            handle: handle.clone(),
+            surface: Surface::Dropdown,
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.focus(handle.trigger_focus(), cx);
+            handle.open_context_menu(window, cx);
+            handle.close(window, cx);
+        });
+        for _ in 0..2 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+        }
+        cx.update(|window, _| assert!(handle.trigger_focus().is_focused(window)));
+        cx.simulate_keystrokes("enter");
+        for _ in 0..2 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+        }
+        cx.update(|window, _| assert!(handle.focus.is_focused(window)));
+        cx.simulate_keystrokes("escape");
+        assert!(!handle.is_open());
+        cx.update(|window, cx| {
+            assert!(handle.trigger_focus().is_focused(window));
+            handle.open_context_menu(window, cx);
+            window.focus(&other, cx);
+        });
+        for _ in 0..2 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+        }
+        cx.update(|window, cx| {
+            handle.close(window, cx);
+            assert!(other.is_focused(window));
+        });
     }
 
     #[gpui::test]

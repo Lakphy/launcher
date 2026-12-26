@@ -1,23 +1,23 @@
-use gpui::{AnyElement, IntoElement, Pixels, Styled, px};
-use gpui_component::skeleton::Skeleton;
+use std::time::Duration;
+
+use gpui::{AnyElement, Div, IntoElement, Pixels, Styled, bounce, div, ease_in_out, px};
 
 use crate::theme::Theme;
 
-use super::tokens;
+use super::{motion, tokens};
 
-/// A single horizontal skeleton line placeholder backed by `gpui-component`'s
-/// [`Skeleton`].
+/// A static line in a shared skeleton animation.
 ///
 /// Uses `tokens::radius::xs()` for body/caption lines and `tokens::radius::sm()`
 /// for taller display/metric blocks so every loading placeholder follows the
 /// app's corner-radius ladder.
-pub fn line(width: f32, height: f32, theme: &Theme) -> Skeleton {
+pub fn line(width: f32, height: f32, theme: &Theme) -> Div {
     let radius = if height >= 18.0 {
         tokens::radius::sm()
     } else {
         tokens::radius::xs()
     };
-    Skeleton::new()
+    div()
         .h(px(height))
         .w(px(width))
         .flex_none()
@@ -26,13 +26,13 @@ pub fn line(width: f32, height: f32, theme: &Theme) -> Skeleton {
 }
 
 /// Full-width horizontal skeleton line placeholder.
-pub fn line_full(height: f32, theme: &Theme) -> Skeleton {
+pub fn line_full(height: f32, theme: &Theme) -> Div {
     let radius = if height >= 18.0 {
         tokens::radius::sm()
     } else {
         tokens::radius::xs()
     };
-    Skeleton::new()
+    div()
         .h(px(height))
         .w_full()
         .flex_none()
@@ -41,8 +41,8 @@ pub fn line_full(height: f32, theme: &Theme) -> Skeleton {
 }
 
 /// Rectangular skeleton block for charts, cards, or media placeholders.
-pub fn block(height: f32, radius: Pixels, theme: &Theme) -> Skeleton {
-    Skeleton::new()
+pub fn block(height: f32, radius: Pixels, theme: &Theme) -> Div {
+    div()
         .h(px(height))
         .w_full()
         .rounded(radius)
@@ -50,8 +50,8 @@ pub fn block(height: f32, radius: Pixels, theme: &Theme) -> Skeleton {
 }
 
 /// Thin full-width progress/meter bar placeholder.
-pub fn track(theme: &Theme) -> Skeleton {
-    Skeleton::new()
+pub fn track(theme: &Theme) -> Div {
+    div()
         .h(px(4.0))
         .w_full()
         .flex_none()
@@ -59,11 +59,14 @@ pub fn track(theme: &Theme) -> Skeleton {
         .bg(theme.overlay_strong)
 }
 
-/// Container wrapper for a skeleton silhouette.
-///
-/// Each [`Skeleton`] element from `gpui-component` drives its own breathing
-/// animation and honors `reduce_motion`, so this passes the composed silhouette
-/// straight through without double-animating.
-pub fn pulse(body: impl IntoElement + 'static) -> AnyElement {
-    body.into_any_element()
+/// Kit 1.1 animates every Skeleton independently at display rate. Keep
+/// the same two-second breathing curve, but lease only one 15 Hz pulse
+/// for the silhouette and leave its original flex geometry untouched.
+pub fn pulse(body: Div) -> AnyElement {
+    motion::pulse(Duration::from_secs(2), move |phase| {
+        body.opacity(1.0 - 0.5 * bounce(ease_in_out)(phase))
+            .into_any_element()
+    })
+    .every(2)
+    .into_any_element()
 }

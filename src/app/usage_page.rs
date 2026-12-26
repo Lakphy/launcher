@@ -239,7 +239,7 @@ impl Launcher {
         };
 
         if !history.errors.is_empty() || history.pricing == PricingStatus::Unavailable {
-            page = page.child(usage_notices(history, &theme));
+            page = page.child(usage_notices(history));
         }
 
         page = match self.usage_view {
@@ -330,40 +330,21 @@ impl Launcher {
         // The statement view fixes its own range, so the window selector
         // would be a dead control there.
         let window_selector = (!monthly).then(|| {
-            let selected = self.usage_window;
-            let weak = cx.entity().downgrade();
-            let handle = self.menu_handle("usage-window-selector", cx);
-            dropdown_menu(
-                MenuChip::new("usage-window-selector")
-                    .label(window_choice_label(selected))
-                    .outlined()
-                    // Heights here are border-box: the view switcher is its
-                    // 26px options plus 1px of border each side, so every
-                    // control in this row targets 28px total — and the
-                    // chip's raised-card fill would read as a pill on the
-                    // page surface.
-                    .height(px(28.0))
-                    .background(theme.surface)
-                    .selected(handle.is_open())
-                    .w(px(124.0))
-                    .justify_between(),
-                "usage-window-selector-menu",
-                &handle,
-                MenuAlign::BelowRight,
-                move |_| {
-                    WINDOW_CHOICES
-                        .into_iter()
-                        .map(|window| {
-                            let weak = weak.clone();
-                            MenuItem::new(window_choice_label(window), move |_, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.set_usage_window(window, cx);
-                                });
-                            })
-                            .selected(window == selected)
-                        })
-                        .collect()
-                },
+            super::settings::choice_menu(
+                button(
+                    "usage-window-selector",
+                    ButtonVariant::Secondary,
+                    ButtonSize::Md,
+                    false,
+                    theme,
+                )
+                .w(px(124.0)),
+                tr!("settings.usage"),
+                self.usage_window,
+                &WINDOW_CHOICES,
+                window_choice_label,
+                cx,
+                |this, window, _, cx| this.set_usage_window(window, cx),
             )
         });
 
@@ -372,28 +353,14 @@ impl Launcher {
         } else {
             icon("icons/rotate-cw.svg", 12.0, theme.text_tertiary).into_any_element()
         };
-        let refresh = div()
-            .id("usage-refresh")
-            .tab_index(0)
-            .focus_visible(|style| style.border_color(theme.accent))
-            .h(tokens::size::control_md())
-            .px(tokens::space::sm())
-            .rounded(tokens::radius::sm())
-            .border_1()
-            .border_color(theme.border_strong)
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .hover(|element| element.bg(theme.overlay))
-            .tooltip(Tooltip::text(if pending {
+        let refresh = outlined_icon_button("usage-refresh", ButtonSize::Md, pending, theme)
+            .tooltip(if pending {
                 tr!("usage.scanning")
             } else {
                 tr!("usage.rescan")
-            }))
+            })
             .child(refresh_glyph)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.ensure_usage_history(true, cx);
-            }));
+            .on_activation(cx, |this, _, cx| this.ensure_usage_history(true, cx));
 
         let range_label = if monthly {
             tr!(
@@ -543,6 +510,7 @@ impl Launcher {
                     )
                     .child(
                         gpui_component::progress::Progress::new(("usage-provider-share", idx))
+                            .accessibility_label(provider.provider.label())
                             .value((share as f32 * 100.0).clamp(0.0, 100.0))
                             .color(color)
                             .h(px(4.0)),
@@ -869,6 +837,11 @@ impl Launcher {
 
         let plot = div()
             .id("usage-chart-plot")
+            .role(gpui::Role::Group)
+            .aria_label(match metric {
+                UsageMetric::Cost => tr!("usage.daily_cost"),
+                UsageMetric::Tokens => tr!("usage.daily_processed_tokens"),
+            })
             .relative()
             .flex_1()
             .min_w(px(0.0))
@@ -902,8 +875,15 @@ impl Launcher {
             }))
             // The hover readout is also keyboard reachable: focus the plot
             // and step days with the arrows.
+            .on_action(cx.listener(|this, _: &CancelTurn, _, cx| {
+                if this.usage_chart_hover.take().is_some() {
+                    cx.notify();
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if day_count == 0 {
+                if day_count == 0 || event.keystroke.modifiers.modified() {
                     return;
                 }
                 let last = day_count - 1;
@@ -918,7 +898,6 @@ impl Launcher {
                     ),
                     "home" => Some(0),
                     "end" => Some(last),
-                    "escape" if this.usage_chart_hover.is_some() => None,
                     _ => return,
                 };
                 cx.stop_propagation();
@@ -1017,12 +996,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Div {
         let by_cost = rank_by_cost(history);
-        let filter = self
-            .usage_project_filter
-            .read(cx)
-            .content()
-            .trim()
-            .to_ascii_lowercase();
+        let filter = self.usage_project_query.as_ref();
         let indices: Vec<usize> = history
             .projects
             .iter()
@@ -1032,8 +1006,8 @@ impl Launcher {
                     return true;
                 }
                 let (name, _) = self.usage_project_identity(project);
-                name.to_ascii_lowercase().contains(&filter)
-                    || project.path.to_ascii_lowercase().contains(&filter)
+                name.to_ascii_lowercase().contains(filter)
+                    || project.path.to_ascii_lowercase().contains(filter)
             })
             .map(|(index, _)| index)
             .collect();
@@ -1175,10 +1149,14 @@ impl Launcher {
                             ),
                     )
                     .child(
-                        TextField::new("usage-project-filter", self.usage_project_filter.clone())
-                            .icon("icons/search.svg", 13.0)
-                            .w(px(240.0))
-                            .flex_none(),
+                        crate::ui::text_field::filter_input(
+                            "usage-project-filter",
+                            &self.usage_project_filter,
+                            tr!("input.filter_projects"),
+                        )
+                        .prefix(icon("icons/search.svg", 13.0, theme.text_secondary))
+                        .w(px(240.0))
+                        .flex_none(),
                     ),
             )
             .child(body)
@@ -1359,8 +1337,15 @@ impl Launcher {
         let id = id.into();
         let handle = self.menu_handle(id.clone(), cx);
         let open_models = handle.is_open().then(|| Rc::new(top_models.to_vec()));
+        let tooltip = SharedString::from(tr!(
+            "usage.show_models",
+            models = count_noun(model_count, "model")
+        ));
         let trigger = div()
             .id(SharedString::from(format!("{id}-trigger")))
+            .role(gpui::Role::Button)
+            .aria_label(tooltip.clone())
+            .aria_expanded(handle.is_open())
             .h(tokens::size::control_sm())
             .max_w(px(300.0))
             .px(px(6.0))
@@ -1378,10 +1363,7 @@ impl Launcher {
             .when(handle.is_open(), |element| element.bg(theme.overlay_strong))
             .hover(|element| element.bg(theme.overlay))
             .active(|element| element.bg(theme.overlay_strong))
-            .tooltip(Tooltip::text(SharedString::from(tr!(
-                "usage.show_models",
-                models = count_noun(model_count, "model")
-            ))))
+            .tooltip(Tooltip::text(tooltip))
             .child(div().min_w_0().truncate().child(SharedString::from(label)))
             .child(icon("icons/chevron-down.svg", 8.0, theme.text_ghost));
 
@@ -1435,26 +1417,18 @@ impl Launcher {
 
 /// Says plainly when the totals are incomplete: an unreadable transcript
 /// directory, or no rate table to price against.
-fn usage_notices(history: &UsageHistory, theme: &Theme) -> Div {
-    let mut notice = div()
-        .mt(px(14.0))
-        .px(px(12.0))
-        .py(px(8.0))
-        .rounded(tokens::radius::sm())
-        .border_1()
-        .border_color(theme.border)
-        .flex()
-        .flex_col()
-        .gap(px(3.0))
-        .text_size(tokens::font::subhead())
-        .text_color(theme.text_tertiary);
-    for error in &history.errors {
-        notice = notice.child(SharedString::from(error.clone()));
-    }
+fn usage_notices(history: &UsageHistory) -> impl IntoElement {
+    use gpui_component::Sizable as _;
+    let mut message = history.errors.join("\n");
     if history.pricing == PricingStatus::Unavailable {
-        notice = notice.child(tr!("usage.rates_unavailable"));
+        if !message.is_empty() {
+            message.push('\n');
+        }
+        message.push_str(&tr!("usage.rates_unavailable"));
     }
-    notice
+    gpui_component::alert::Alert::warning("usage-notices", SharedString::from(message))
+        .small()
+        .mt(px(14.0))
 }
 
 /// One day's per-provider values under the cursor, anchored to the hovered
@@ -1958,7 +1932,6 @@ fn usage_skeleton(view: UsageViewMode, theme: &Theme) -> AnyElement {
                                 .child(skeleton::line(40.0, 8.0, theme)),
                         ),
                 )
-                .into_any_element()
         }
         UsageViewMode::Monthly | UsageViewMode::Projects => {
             let row = || {
@@ -2009,7 +1982,7 @@ fn usage_skeleton(view: UsageViewMode, theme: &Theme) -> AnyElement {
             for _ in 0..4 {
                 card = card.child(row());
             }
-            card.into_any_element()
+            card
         }
     };
 

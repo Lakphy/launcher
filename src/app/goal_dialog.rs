@@ -93,6 +93,7 @@ impl Launcher {
         let objective = cx.new(|cx| {
             TextInput::new(window, cx)
                 .multi_line()
+                .tab_stop()
                 .placeholder(tr!("goal.objective_placeholder"))
         });
         if let Some(content) = content {
@@ -103,16 +104,14 @@ impl Launcher {
             session_id: request.session_id,
             replace: request.replace,
             objective,
-            save_focus: cx.focus_handle(),
-            status_focus: cx.focus_handle(),
-            clear_focus: cx.focus_handle(),
+            save_focus: cx.focus_handle().tab_stop(true),
+            status_focus: cx.focus_handle().tab_stop(true),
+            clear_focus: cx.focus_handle().tab_stop(true),
         });
         // Like Launcher's other deferred surfaces, the modal joins the dispatch
         // tree only after it has drawn. Focus it two frames later so typing
         // cannot fall through to the composer beneath it.
-        window.on_next_frame(move |window, _| {
-            window.on_next_frame(move |window, cx| window.focus(&objective_focus, cx));
-        });
+        crate::ui::menu::focus_after_mount(objective_focus, window);
         cx.notify();
     }
 
@@ -389,6 +388,8 @@ impl Launcher {
 
         let mut card = div()
             .id("goal-dialog-card")
+            .role(gpui::Role::Dialog)
+            .aria_label(tr!("goal.title"))
             .key_context(DIALOG_CONTEXT)
             .on_action(cx.listener(|launcher, _: &ConfirmGoalDialog, window, cx| {
                 launcher.confirm_goal_dialog(window, cx);
@@ -424,15 +425,8 @@ impl Launcher {
                     .when_some(status_line, |header, (label, color, usage)| {
                         header
                             .child(
-                                div()
-                                    .flex_none()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
+                                crate::ui::tag(theme.overlay, color, gpui::transparent_black())
                                     .rounded_full()
-                                    .bg(theme.overlay)
-                                    .text_size(tokens::font::caption())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(color)
                                     .child(label),
                             )
                             .when_some(usage, |header, usage| {
@@ -458,14 +452,15 @@ impl Launcher {
                     .child(dialog.objective.clone()),
             );
         if replace && current.is_some() {
+            use gpui_component::Sizable as _;
             card = card.child(
-                div()
-                    .px(px(20.0))
-                    .pb(px(10.0))
-                    .text_size(tokens::font::subhead())
-                    .line_height(sp(16.0))
-                    .text_color(theme.warning)
-                    .child(tr!("goal.replace_notice")),
+                div().px(px(12.0)).pb(px(10.0)).child(
+                    gpui_component::alert::Alert::warning(
+                        "goal-replace-notice",
+                        tr!("goal.replace_notice"),
+                    )
+                    .small(),
+                ),
             );
         }
         let save = render_goal_action_row(
@@ -546,56 +541,24 @@ fn render_goal_action_row(
     tint: gpui::Hsla,
     weak: WeakEntity<Launcher>,
     theme: &Theme,
-    activate: impl Fn(&mut Launcher, &mut Window, &mut Context<Launcher>) + Clone + 'static,
-) -> Stateful<Div> {
+    activate: impl Fn(&mut Launcher, &mut Window, &mut Context<Launcher>) + 'static,
+) -> gpui_component::button::Button {
     let foreground = if enabled { tint } else { theme.text_ghost };
-    let click_activate = activate.clone();
-    let click_weak = weak.clone();
-    let key_weak = weak;
-    div()
-        .id(id)
-        .track_focus(focus)
-        .when(enabled, |row| row.tab_index(0))
-        .h(px(38.0))
-        .w_full()
-        .px(px(10.0))
-        .rounded(tokens::radius::sm())
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .flex()
-        .items_center()
-        .gap(px(10.0))
-        .when(!enabled, |row| row.cursor_default())
-        .text_size(tokens::font::headline())
-        .text_color(foreground)
-        .focus_visible(|style| style.border_color(theme.accent))
-        .when(enabled, |row| {
-            row.cursor_pointer()
-                .hover(|style| style.bg(theme.overlay))
-                .active(|style| style.bg(theme.overlay_strong))
-        })
-        .child(icon(icon_path, 15.0, foreground))
-        .child(div().min_w_0().flex_1().truncate().child(label))
-        .when_some(shortcut, |row, shortcut| {
-            row.child(kbd(shortcut).text_color(if enabled {
-                theme.text_secondary
-            } else {
-                theme.text_ghost
-            }))
-        })
-        .when(enabled, |row| {
-            row.on_click(move |_, window, cx| {
-                let _ = click_weak.update(cx, |launcher, cx| click_activate(launcher, window, cx));
-            })
-            .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                if !event.keystroke.modifiers.modified()
-                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                {
-                    let _ = key_weak.update(cx, |launcher, cx| activate(launcher, window, cx));
-                    cx.stop_propagation();
-                }
-            })
-        })
+    crate::ui::button::dialog_action(
+        id,
+        focus,
+        label,
+        enabled,
+        foreground,
+        icon(icon_path, 15.0, foreground),
+        None,
+        shortcut,
+        theme,
+    )
+    .on_click(move |_, window, cx| {
+        let _ = weak.update(cx, |launcher, cx| activate(launcher, window, cx));
+        cx.stop_propagation();
+    })
 }
 
 /// The status vocabulary Codex's own UI uses, translated.

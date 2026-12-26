@@ -279,7 +279,6 @@ pub(super) struct CommitDialogState {
     snapshot: crate::git_commit::Snapshot,
     snapshot_loading: bool,
     error: Option<String>,
-    include_focus: FocusHandle,
     commit_focus: FocusHandle,
     commit_push_focus: FocusHandle,
     push_focus: FocusHandle,
@@ -430,13 +429,14 @@ impl Launcher {
         let message = cx.new(|cx| {
             TextInput::new(window, cx)
                 .multi_line()
+                .tab_stop()
                 .placeholder(if invocation.is_some() {
                     tr!("commit.message_placeholder")
                 } else {
                     tr!("commit.message")
                 })
         });
-        let push_focus = cx.focus_handle();
+        let push_focus = cx.focus_handle().tab_stop(true);
         let initial_focus = if push_only {
             push_focus.clone()
         } else {
@@ -453,22 +453,19 @@ impl Launcher {
             invocation,
             push_only,
             message,
-            close_focus: cx.focus_handle(),
+            close_focus: cx.focus_handle().tab_stop(true),
             include_unstaged: target.repository.is_none(),
             snapshot,
             snapshot_loading: true,
             error: None,
-            include_focus: cx.focus_handle(),
-            commit_focus: cx.focus_handle(),
-            commit_push_focus: cx.focus_handle(),
+            commit_focus: cx.focus_handle().tab_stop(true),
+            commit_push_focus: cx.focus_handle().tab_stop(true),
             push_focus,
         });
         // Like Launcher's other deferred surfaces, the modal joins the dispatch
         // tree only after it has drawn. Focus it two frames later so typing
         // cannot fall through to the composer beneath it.
-        window.on_next_frame(move |window, _| {
-            window.on_next_frame(move |window, cx| window.focus(&initial_focus, cx));
-        });
+        crate::ui::menu::focus_after_mount(initial_focus, window);
         cx.notify();
 
         cx.spawn(async move |launcher, cx| {
@@ -518,7 +515,7 @@ impl Launcher {
         cx.notify();
     }
 
-    fn toggle_include_unstaged(&mut self, cx: &mut Context<Self>) {
+    fn set_include_unstaged(&mut self, checked: bool, cx: &mut Context<Self>) {
         if self.commit_operation.is_some() {
             return;
         }
@@ -528,7 +525,7 @@ impl Launcher {
         if dialog.target.repository.is_some() || dialog.push_only {
             return;
         }
-        dialog.include_unstaged = !dialog.include_unstaged;
+        dialog.include_unstaged = checked;
         dialog.error = None;
         cx.notify();
     }
@@ -932,82 +929,16 @@ impl Launcher {
         let weak = cx.entity().downgrade();
 
         let include = (!review && !push_only).then(|| {
-            let click_weak = weak.clone();
-            let key_weak = weak.clone();
-            div()
-                .id("commit-dialog-include-unstaged")
-                .track_focus(&dialog.include_focus)
-                .when(include_enabled, |row| row.tab_index(0))
-                .h(px(44.0))
-                .w_full()
-                .px(tokens::space::md())
-                .rounded(tokens::radius::md())
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .when(!include_enabled, |row| row.cursor_default())
-                .focus_visible(|style| style.border_color(theme.accent))
-                .when(include_enabled, |row| {
-                    row.cursor_pointer().hover(|style| style.bg(theme.overlay))
-                })
-                .child({
-                    use gpui_component::Disableable as _;
-                    gpui_component::checkbox::Checkbox::new("commit-dialog-include-checkbox")
-                        .checked(include_unstaged)
-                        .disabled(!include_enabled)
-                        .tab_stop(false)
-                        .on_mouse_down(MouseButton::Left, |_, window, _| {
-                            window.prevent_default();
-                        })
-                })
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .text_size(tokens::font::body())
-                        .text_color(if include_enabled {
-                            theme.text
-                        } else {
-                            theme.text_ghost
-                        })
-                        .child(tr!("commit.include_unstaged")),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(tokens::font::body())
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(
-                            div()
-                                .text_color(theme.success)
-                                .child(format!("+{}", grouped_number(additions))),
-                        )
-                        .child(
-                            div()
-                                .text_color(theme.danger)
-                                .child(format!("-{}", grouped_number(deletions))),
-                        ),
-                )
-                .when(include_enabled, |row| {
-                    row.on_click(move |_, _, cx| {
-                        let _ = click_weak
-                            .update(cx, |launcher, cx| launcher.toggle_include_unstaged(cx));
-                    })
-                    .on_key_down(move |event: &KeyDownEvent, _, cx| {
-                        if !event.keystroke.modifiers.modified()
-                            && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                        {
-                            let _ = key_weak
-                                .update(cx, |launcher, cx| launcher.toggle_include_unstaged(cx));
-                            cx.stop_propagation();
-                        }
-                    })
-                })
+            include_unstaged_checkbox(
+                include_unstaged,
+                include_enabled,
+                additions,
+                deletions,
+                &theme,
+            )
+            .on_change(
+                cx.listener(|this, checked: &bool, _, cx| this.set_include_unstaged(*checked, cx)),
+            )
         });
 
         let commit_active = pending.is_some_and(|pending| match pending {
@@ -1079,6 +1010,12 @@ impl Launcher {
 
         let card = div()
             .id("commit-dialog-card")
+            .role(gpui::Role::Dialog)
+            .aria_label(if push_only {
+                tr!("commit.push")
+            } else {
+                tr!("commit.commit")
+            })
             .key_context(DIALOG_CONTEXT)
             .on_action(
                 cx.listener(move |launcher, _: &ConfirmCommitDialog, window, cx| {
@@ -1200,11 +1137,9 @@ impl Launcher {
             })
             .when_some(error, |card, error| {
                 use gpui_component::Sizable as _;
-                card.child(
-                    div().px(px(12.0)).pb(px(10.0)).child(
-                        gpui_component::alert::Alert::error("commit-dialog-error", error).small(),
-                    ),
-                )
+                card.child(div().px(px(12.0)).pb(px(10.0)).child(
+                    gpui_component::alert::Alert::error("commit-dialog-error", error).small(),
+                ))
             })
             .child(h_divider(theme.border).mx(px(8.0)))
             .child(
@@ -1237,6 +1172,63 @@ impl Launcher {
     }
 }
 
+fn include_unstaged_checkbox(
+    include_unstaged: bool,
+    include_enabled: bool,
+    additions: u64,
+    deletions: u64,
+    theme: &Theme,
+) -> gpui_component::checkbox::Checkbox {
+    use gpui_component::Disableable as _;
+    gpui_component::checkbox::Checkbox::new("commit-dialog-include-unstaged")
+        .checked(include_unstaged)
+        .disabled(!include_enabled)
+        .accessibility_label(tr!("commit.include_unstaged"))
+        .h(px(44.0))
+        .w_full()
+        .px(tokens::space::md())
+        .items_center()
+        .rounded(tokens::radius::md())
+        .child(
+            div()
+                .flex()
+                .w_full()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(tokens::font::body())
+                        .text_color(if include_enabled {
+                            theme.text
+                        } else {
+                            theme.text_ghost
+                        })
+                        .child(tr!("commit.include_unstaged")),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(tokens::font::body())
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(
+                            div()
+                                .text_color(theme.success)
+                                .child(format!("+{}", grouped_number(additions))),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme.danger)
+                                .child(format!("-{}", grouped_number(deletions))),
+                        ),
+                ),
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_commit_action_row(
     id: &'static str,
@@ -1250,7 +1242,7 @@ fn render_commit_action_row(
     action: CommitAction,
     weak: WeakEntity<Launcher>,
     theme: &Theme,
-) -> Stateful<Div> {
+) -> gpui_component::button::Button {
     let foreground = if enabled {
         theme.text
     } else if active {
@@ -1259,77 +1251,27 @@ fn render_commit_action_row(
         theme.text_ghost
     };
     let indicator = if active {
-        use gpui_component::Sizable as _;
-        gpui_component::spinner::Spinner::new()
-            .small()
-            .color(theme.text_secondary)
-            .into_any_element()
+        crate::ui::spinner(15.0, foreground)
     } else {
         icon(icon_path, 15.0, foreground).into_any_element()
     };
-    let click_weak = weak.clone();
-    let key_weak = weak;
-    div()
-        .id(id)
-        .track_focus(focus)
-        .when(enabled, |row| row.tab_index(0))
-        .h(px(38.0))
-        .w_full()
-        .px(px(10.0))
-        .rounded(tokens::radius::sm())
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .flex()
-        .items_center()
-        .gap(px(10.0))
-        .when(!enabled, |row| row.cursor_default())
-        .text_size(tokens::font::headline())
-        .text_color(foreground)
-        .focus_visible(|style| style.border_color(theme.accent))
-        .when(enabled, |row| {
-            row.cursor_pointer()
-                .hover(|style| style.bg(theme.overlay))
-                .active(|style| style.bg(theme.overlay_strong))
-        })
-        .child(indicator)
-        .child(div().min_w_0().flex_1().truncate().child(label))
-        .when_some(destination, |row, destination| {
-            row.child(
-                div()
-                    .id("commit-push-destination")
-                    .min_w_0()
-                    .max_w(gpui::relative(0.5))
-                    .truncate()
-                    .text_size(tokens::font::subhead())
-                    .text_color(theme.text_secondary)
-                    .tooltip(Tooltip::text(destination.to_owned()))
-                    .child(destination.to_owned()),
-            )
-        })
-        .when_some(shortcut, |row, shortcut| {
-            row.child(kbd(shortcut).text_color(if enabled {
-                theme.text_secondary
-            } else {
-                theme.text_ghost
-            }))
-        })
-        .when(enabled, |row| {
-            row.on_click(move |_, window, cx| {
-                let _ = click_weak.update(cx, |launcher, cx| {
-                    launcher.request_commit_action(action, window, cx)
-                });
-            })
-            .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                if !event.keystroke.modifiers.modified()
-                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                {
-                    let _ = key_weak.update(cx, |launcher, cx| {
-                        launcher.request_commit_action(action, window, cx)
-                    });
-                    cx.stop_propagation();
-                }
-            })
-        })
+    crate::ui::button::dialog_action(
+        id,
+        focus,
+        label,
+        enabled,
+        foreground,
+        indicator,
+        destination,
+        shortcut,
+        theme,
+    )
+    .on_click(move |_, window, cx| {
+        let _ = weak.update(cx, |launcher, cx| {
+            launcher.request_commit_action(action, window, cx)
+        });
+        cx.stop_propagation();
+    })
 }
 
 fn grouped_number(value: u64) -> String {
@@ -1347,6 +1289,59 @@ fn grouped_number(value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn unstaged_counts_and_label_share_one_checkbox(cx: &mut gpui::TestAppContext) {
+        struct Harness {
+            enabled: bool,
+            changes: Vec<bool>,
+        }
+        impl gpui::Render for Harness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(430.)).child(
+                    include_unstaged_checkbox(
+                        self.changes.last().copied().unwrap_or(false),
+                        self.enabled,
+                        123,
+                        456,
+                        &Theme::current(cx),
+                    )
+                    .debug_selector(|| "include-row".into())
+                    .on_change(cx.listener(|this, value: &bool, _, cx| {
+                        this.changes.push(*value);
+                        cx.notify();
+                    })),
+                )
+            }
+        }
+        cx.update(gpui_component::init);
+        let (harness, cx) = cx.add_window_view(|_, _| Harness {
+            enabled: true,
+            changes: Vec::new(),
+        });
+        cx.run_until_parked();
+        let row = cx.debug_bounds("include-row").unwrap();
+        let counts = gpui::point(row.right() - px(30.), row.center().y);
+        cx.simulate_click(counts, gpui::Modifiers::none());
+        cx.simulate_click(row.center(), gpui::Modifiers::none());
+        cx.update(|window, cx| window.focus_next(cx));
+        for key in ["space", "enter", "shift-enter"] {
+            cx.simulate_keystrokes(key);
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+            });
+        }
+        cx.update(|_, cx| {
+            harness.update(cx, |harness, cx| {
+                assert_eq!(harness.changes, [true, false, true, false]);
+                harness.enabled = false;
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_click(counts, gpui::Modifiers::none());
+        cx.read_entity(&harness, |state, _| assert_eq!(state.changes.len(), 4));
+    }
 
     #[test]
     fn review_operations_pin_the_child_checkout_for_inspection_commit_and_push() {

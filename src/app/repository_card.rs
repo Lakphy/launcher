@@ -2,6 +2,8 @@
 //! Review uses the same cached data for its own repository picker.
 
 use super::*;
+use gpui_component::Disableable as _;
+use gpui_component::button::Button;
 use launcher_client::git::{RepoStatus, Repository};
 use launcher_client::{WorkspaceOperation, WorkspaceResult};
 
@@ -414,7 +416,7 @@ impl Launcher {
         .tab_stop(true)
         .flex_none()
         .tooltip(tr!("repositories.refresh"))
-        .when(refreshing, |el| el.opacity(0.45))
+        .disabled(refreshing)
         .on_activation(cx, move |this, _, cx| {
             if !refreshing {
                 // The title bar and footer share a separate branch query.
@@ -547,25 +549,11 @@ impl Launcher {
                 } else {
                     theme.text_ghost
                 };
-                div()
-                    .id(SharedString::from(id))
-                    .track_focus(&focus)
-                    .tab_index(0)
-                    .tab_stop(true)
-                    .flex_none()
+                repository_button(SharedString::from(id), &focus, false, &theme)
+                    .toggled(pinned)
                     .size(sp(23.0))
-                    .rounded(tokens::radius::sm())
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
                     .when(pinned, |el| el.bg(theme.overlay))
-                    .hover(|style| style.bg(theme.overlay_strong))
-                    .active(|style| style.bg(theme.overlay_strong))
-                    .focus_visible(|style| style.border_color(theme.accent))
-                    .tooltip(Tooltip::text(tip))
+                    .tooltip(tip)
                     .child(icon("icons/pin.svg", 13.0, glyph_color))
                     .on_activation(cx, move |this, _, cx| {
                         this.toggle_pinned_repository(root.clone(), cx);
@@ -599,35 +587,32 @@ impl Launcher {
                         tr!("repositories.expand", count = display.remaining),
                     )
                 };
-                let toggle = div()
-                    .id(SharedString::from(id))
-                    .track_focus(&focus)
-                    .tab_index(0)
-                    .tab_stop(true)
-                    .w_full()
-                    .h(sp(32.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(sp(4.0))
-                    .rounded_b(px(tokens::radius::concentric(tokens::radius::MD, 1.0)))
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme.overlay))
-                    .active(|style| style.bg(theme.overlay_strong))
-                    .focus_visible(|style| style.border_color(theme.accent).bg(theme.overlay))
-                    .child(icon(glyph, 14.0, theme.text_secondary))
-                    .child(label)
-                    .on_activation(cx, move |this, _, cx| {
-                        if expanded {
-                            this.repository_card.expanded.remove(&site);
-                        } else {
-                            this.repository_card.expanded.insert(site, path.clone());
-                        }
-                        cx.notify();
-                    });
+                let toggle = button(
+                    SharedString::from(id),
+                    ButtonVariant::Ghost,
+                    ButtonSize::Sm,
+                    false,
+                    &theme,
+                )
+                .track_focus(&focus)
+                .aria_expanded(expanded)
+                .accessibility_label(label.clone())
+                .w_full()
+                .h(sp(32.0))
+                .flex_none()
+                .gap(sp(4.0))
+                .rounded(px(0.0))
+                .rounded_b(px(tokens::radius::concentric(tokens::radius::MD, 1.0)))
+                .child(icon(glyph, 14.0, theme.text_secondary))
+                .child(label)
+                .on_activation(cx, move |this, _, cx| {
+                    if expanded {
+                        this.repository_card.expanded.remove(&site);
+                    } else {
+                        this.repository_card.expanded.insert(site, path.clone());
+                    }
+                    cx.notify();
+                });
                 container = container.child(
                     div()
                         .w_full()
@@ -640,6 +625,23 @@ impl Launcher {
         }
         Some(container.into_any_element())
     }
+}
+
+/// Keep the compact repository actions aligned at every font scale.
+fn repository_button(
+    id: SharedString,
+    focus: &FocusHandle,
+    disabled: bool,
+    theme: &Theme,
+) -> Button {
+    button(id, ButtonVariant::Ghost, ButtonSize::Sm, disabled, theme)
+        .track_focus(focus)
+        .compact()
+        .flex_none()
+        .h(sp(23.0))
+        .min_w(sp(23.0))
+        .px_0()
+        .text_color(theme.text_secondary)
 }
 
 fn branch_label(
@@ -706,7 +708,7 @@ fn repository_row(
     layout: actions::RowLayout,
     separator: Option<(f32, Hsla)>,
     controls: Option<actions::RowControls>,
-    pin: Option<Stateful<Div>>,
+    pin: Option<Button>,
     theme: Theme,
 ) -> AnyElement {
     let compact = layout.compact();

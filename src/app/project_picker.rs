@@ -100,9 +100,7 @@ impl Launcher {
             });
             if open {
                 let search_focus = search_focus.clone();
-                window.on_next_frame(move |window, _| {
-                    window.on_next_frame(move |window, cx| window.focus(&search_focus, cx));
-                });
+                crate::ui::menu::focus_after_mount(search_focus, window);
             }
         })
     }

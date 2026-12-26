@@ -7,6 +7,11 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::usage::QuotaSample;
+use gpui_component::{
+    Sizable as _,
+    alert::Alert,
+    input::{Input, InputEvent as KitInputEvent, InputState},
+};
 
 use self::model::{
     QuotaAnchor, QuotaRange, QuotaView, format_local_datetime, local_stamp, ordered_quota_tabs,
@@ -55,9 +60,111 @@ impl QuotaPage {
 }
 
 struct RangeEditor {
-    start: Entity<TextInput>,
-    end: Entity<TextInput>,
+    start: Entity<InputState>,
+    end: Entity<InputState>,
+    trigger: Option<FocusHandle>,
     invalid: bool,
+}
+
+impl RangeEditor {
+    fn new<T: 'static>(
+        from: i64,
+        until: i64,
+        window: &mut Window,
+        cx: &mut Context<T>,
+        submit: fn(&mut T, &mut Window, &mut Context<T>),
+    ) -> Self {
+        let mut field = |at| {
+            cx.new(|cx| {
+                let mut input = InputState::new(window, cx);
+                input.set_value(format_local_datetime(at, "%Y-%m-%d %H:%M"), window, cx);
+                input
+            })
+        };
+        let start = field(from);
+        let end = field(until);
+        for field in [&start, &end] {
+            cx.subscribe_in(
+                field,
+                window,
+                move |this, _, e: &KitInputEvent, window, cx| {
+                    if matches!(e, KitInputEvent::PressEnter { .. }) {
+                        submit(this, window, cx);
+                    }
+                },
+            )
+            .detach();
+        }
+        Self {
+            start,
+            end,
+            trigger: window.focused(cx),
+            invalid: false,
+        }
+    }
+
+    fn parsed(&self, cx: &App) -> Option<QuotaRange> {
+        parse_custom_range(&self.start.read(cx).value(), &self.end.read(cx).value())
+    }
+
+    fn row<T: 'static>(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<T>,
+        dismiss: fn(&mut T, &mut Context<T>),
+    ) -> Div {
+        let trigger = self.trigger.clone();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_end()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(10.))
+            .rounded(tokens::radius::md())
+            .bg(theme.composer)
+            .border_1()
+            .border_color(theme.border)
+            // GPUI dispatches Launcher's Escape action before KeyDown.
+            // Dismiss the inline editor without leaving the settings page.
+            .on_action(cx.listener(move |this, _: &CancelTurn, window, cx| {
+                if let Some(trigger) = &trigger {
+                    window.focus(trigger, cx);
+                }
+                dismiss(this, cx);
+            }))
+            .child(self.field("quota-start", tr!("quota.range_start"), &self.start, theme))
+            .child(self.field("quota-end", tr!("quota.range_end"), &self.end, theme))
+    }
+
+    fn field(
+        &self,
+        id: &'static str,
+        label: String,
+        input: &Entity<InputState>,
+        theme: &Theme,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(tokens::space::xs())
+            .child(
+                div()
+                    .text_size(tokens::font::caption())
+                    .text_color(theme.text_secondary)
+                    .child(label.clone()),
+            )
+            .child(
+                Input::new(input)
+                    .id(id)
+                    .aria_label(label)
+                    .w(px(164.0))
+                    .min_h(tokens::size::control_md())
+                    .max_h(tokens::size::control_md())
+                    .text_size(tokens::font::body())
+                    .when(self.invalid, |field| field.border_color(theme.danger)),
+            )
+    }
 }
 
 impl Launcher {
@@ -273,41 +380,32 @@ impl Launcher {
 
     fn edit_quota_range(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (from, until) = self.quota_page.range.bounds(Utc::now().timestamp());
-        let mut field = |at| {
-            cx.new(|cx| {
-                let mut input = TextInput::new(window, cx);
-                input.set_content(format_local_datetime(at, "%Y-%m-%d %H:%M"), cx);
-                input
-            })
-        };
-        let start = field(from);
-        let end = field(until);
-        for field in [&start, &end] {
-            cx.subscribe(field, |this, _, e: &InputEvent, cx| {
-                if matches!(e, InputEvent::Submit(_)) {
-                    this.apply_quota_range(cx);
-                }
-            })
-            .detach();
-        }
-        let focus = start.read(cx).focus();
-        self.quota_page.range_editor = Some(RangeEditor {
-            start,
-            end,
-            invalid: false,
+        let editor = RangeEditor::new(from, until, window, cx, Self::apply_quota_range);
+        let focus = editor.start.focus_handle(cx);
+        self.quota_page.range_editor = Some(editor);
+        let owner = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let Some(owner) = owner.upgrade() else { return };
+            let this = owner.read(cx);
+            if this.is_viewing_quota()
+                && let Some(editor) = &this.quota_page.range_editor
+                && editor.start.focus_handle(cx) == focus
+                && window.focused(cx) == editor.trigger
+            {
+                window.focus(&focus, cx);
+            }
         });
-        window.on_next_frame(move |window, cx| window.focus(&focus, cx));
         cx.notify();
     }
 
-    fn apply_quota_range(&mut self, cx: &mut Context<Self>) {
+    fn apply_quota_range(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = &mut self.quota_page.range_editor else {
             return;
         };
-        if let Some(range) = parse_custom_range(
-            editor.start.read(cx).content(),
-            editor.end.read(cx).content(),
-        ) {
+        if let Some(range) = editor.parsed(cx) {
+            if let Some(trigger) = &editor.trigger {
+                window.focus(trigger, cx);
+            }
             self.set_quota_range(range, cx);
         } else {
             editor.invalid = true;
@@ -435,7 +533,13 @@ impl Launcher {
                 .child(message)
                 .into_any_element();
         };
+        // Kit TabBar scrolls one horizontal strip. These provider tabs wrap
+        // instead, and keep their focus IDs when observations reorder them.
         let mut tabs = div()
+            .id("quota-provider-tabs")
+            .role(gpui::Role::TabList)
+            .aria_label(tr!("settings.quota"))
+            .aria_orientation(gpui::Orientation::Horizontal)
             .w_full()
             .flex()
             .flex_wrap()
@@ -452,50 +556,54 @@ impl Launcher {
             let no_data = self.quota_page.has_observations.get(&agent) == Some(&false);
             let mark_opacity = if no_data { 0.45 } else { 1.0 };
             tabs = tabs.child(
-                div()
-                    .id(("quota-agent", index))
-                    .track_focus(&self.quota_page.tab_focus[index])
-                    .tab_index(0)
-                    .tab_stop(selected)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(tokens::size::ROW_STANDARD))
-                    .px(px(10.))
-                    .rounded(tokens::radius::sm())
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .cursor_pointer()
-                    .text_size(tokens::font::subhead())
-                    .line_height(tokens::font::subhead_line())
-                    .text_color(match (no_data, selected) {
-                        (true, false) => muted_label,
-                        (false, true) => theme.text,
-                        _ => theme.text_secondary,
-                    })
-                    .when(selected, |el| {
-                        el.bg(theme.overlay)
-                            .border_color(theme.border_strong)
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .hover(|el| {
-                        let style = el.bg(theme.overlay);
-                        if no_data {
-                            style.text_color(theme.text_secondary)
-                        } else {
-                            style
-                        }
-                    })
-                    .active(|el| el.bg(theme.overlay_strong))
-                    .focus_visible(|el| el.border_color(theme.accent))
-                    .child(provider_brand_mark(agent, 15., mark_opacity, &theme))
-                    .child(agent.short_name())
-                    .when(no_data, |el| el.child("–"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        window.focus(&this.quota_page.tab_focus[index], cx);
-                        this.select_quota_provider(agent, cx);
-                    }))
-                    .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+                button(
+                    ("quota-agent", index),
+                    ButtonVariant::Ghost,
+                    ButtonSize::Md,
+                    false,
+                    &theme,
+                )
+                .role(gpui::Role::Tab)
+                .aria_selected(selected)
+                .accessibility_label(if no_data {
+                    format!("{} · {}", agent.short_name(), tr!("quota.no_values"))
+                } else {
+                    agent.short_name().to_owned()
+                })
+                .track_focus(&self.quota_page.tab_focus[index])
+                .tab_index(0)
+                .tab_stop(selected)
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(tokens::size::ROW_STANDARD))
+                .px(px(10.))
+                .rounded(tokens::radius::sm())
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .cursor_pointer()
+                .text_size(tokens::font::subhead())
+                .line_height(tokens::font::subhead_line())
+                .text_color(match (no_data, selected) {
+                    (true, false) => muted_label,
+                    (false, true) => theme.text,
+                    _ => theme.text_secondary,
+                })
+                .when(selected, |el| {
+                    el.bg(theme.overlay)
+                        .border_color(theme.border_strong)
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .active(|el| el.bg(theme.overlay_strong))
+                .child(provider_brand_mark(agent, 15., mark_opacity, &theme))
+                .child(agent.short_name())
+                .when(no_data, |el| el.child("–"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.quota_page.tab_focus[index], cx);
+                    this.select_quota_provider(agent, cx);
+                }))
+                .on_key_down(cx.listener(
+                    move |this, e: &KeyDownEvent, window, cx| {
                         if e.keystroke.modifiers.modified() {
                             return;
                         }
@@ -508,7 +616,8 @@ impl Launcher {
                         window.focus(&this.quota_page.tab_focus[next], cx);
                         this.select_quota_provider(provider, cx);
                         cx.stop_propagation();
-                    })),
+                    },
+                )),
             );
         }
         div()
@@ -538,7 +647,15 @@ impl Launcher {
         let theme = Theme::current(cx);
         let selected_pending = self.plan_usage_pending.contains_key(&provider);
         let provider_view = matches!(self.active_page, Some(AppPage::Provider(_)));
-        let refresh_disabled = provider_view && !self.provider_enabled(provider);
+        // The dashboard refreshes all idle providers, even while the selected
+        // provider is in flight. A provider's own page can refresh only itself.
+        let refresh_disabled = if provider_view {
+            selected_pending || !self.provider_enabled(provider)
+        } else {
+            !ProviderKind::ALL.into_iter().any(|agent| {
+                self.provider_enabled(agent) && !self.plan_usage_pending.contains_key(&agent)
+            })
+        };
         let refresh_glyph: AnyElement = if selected_pending {
             spinner(tokens::size::ICON_SM, theme.text_secondary).into_any_element()
         } else {
@@ -557,7 +674,8 @@ impl Launcher {
             &theme,
         )
         .track_focus(&self.quota_page.refresh_focus)
-        .tab_stop(true)
+        .tab_stop(!refresh_disabled)
+        .accessibility_label(tr!("common.refresh"))
         .child(refresh_glyph)
         .child(if selected_pending {
             tr!("quota.refreshing")
@@ -632,16 +750,11 @@ impl Launcher {
                 )
             })
             .children(plan_label.map(|label| {
-                div()
+                tag(theme.overlay, theme.text_secondary, theme.border)
                     .px(px(8.))
                     .py(px(2.))
                     .rounded_full()
-                    .bg(theme.overlay)
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_size(tokens::font::caption())
                     .line_height(tokens::font::caption_line())
-                    .text_color(theme.text_secondary)
                     .child(label.clone())
             }));
         let chart_height = (f32::from(window.viewport_size().height) * 0.44).clamp(270., 460.);
@@ -664,48 +777,12 @@ impl Launcher {
                     .child(refresh),
             );
         if let Some(editor) = &self.quota_page.range_editor {
-            let field = |id: &'static str, label: String, input: &Entity<TextInput>| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(tokens::space::xs())
-                    .child(
-                        div()
-                            .text_size(tokens::font::caption())
-                            .text_color(theme.text_secondary)
-                            .child(label),
-                    )
-                    .child(
-                        TextField::new(id, input.clone())
-                            .w(px(164.0))
-                            .invalid(editor.invalid),
-                    )
-            };
             page = page.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_end()
-                    .gap(px(10.))
-                    .px(px(14.))
-                    .py(px(10.))
-                    .rounded(tokens::radius::md())
-                    .bg(theme.composer)
-                    .border_1()
-                    .border_color(theme.border)
-                    .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
-                        if e.keystroke.key == "escape" {
-                            this.quota_page.range_editor = None;
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .child(field(
-                        "quota-start",
-                        tr!("quota.range_start"),
-                        &editor.start,
-                    ))
-                    .child(field("quota-end", tr!("quota.range_end"), &editor.end))
+                editor
+                    .row(&theme, cx, |this, cx| {
+                        this.quota_page.range_editor = None;
+                        cx.notify();
+                    })
                     .child(
                         button(
                             "quota-apply",
@@ -715,15 +792,17 @@ impl Launcher {
                             &theme,
                         )
                         .tab_stop(true)
-                        .child(tr!("quota.apply"))
-                        .on_activation(cx, |this, _, cx| this.apply_quota_range(cx)),
+                        .label(tr!("quota.apply"))
+                        .on_activation(cx, Self::apply_quota_range),
                     ),
             );
             if editor.invalid {
                 page = page.child(
-                    div()
-                        .text_color(theme.warning)
-                        .child(tr!("quota.invalid_range")),
+                    Alert::warning(
+                        "quota-invalid-range",
+                        SharedString::from(tr!("quota.invalid_range")),
+                    )
+                    .small(),
                 );
             }
         } else if let QuotaRange::Custom { start, end } = selected {
@@ -745,14 +824,13 @@ impl Launcher {
         if let Some(status) = self.quota_status(provider) {
             page = page.child(status);
         }
-        for error in [
-            self.plan_usage_error.get(&provider),
-            self.quota_page.error.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            page = page.child(div().text_color(theme.warning).child(error.clone()));
+        for (id, error) in [
+            ("quota-plan-error", self.plan_usage_error.get(&provider)),
+            ("quota-history-error", self.quota_page.error.as_ref()),
+        ] {
+            if let Some(error) = error {
+                page = page.child(Alert::warning(id, SharedString::from(error.clone())).small());
+            }
         }
         if let Some(view) = &self.quota_page.history {
             let history = &view.history;
@@ -794,12 +872,10 @@ impl Launcher {
                         } else {
                             (theme.text_secondary, theme.overlay)
                         };
-                        div()
-                            .flex_none()
+                        tag(bg, fg, gpui::transparent_black())
                             .px(px(6.))
                             .py(px(1.))
                             .rounded_full()
-                            .bg(bg)
                             .text_size(sp(10.5))
                             .line_height(sp(14.))
                             .font_weight(FontWeight::MEDIUM)
@@ -819,6 +895,7 @@ impl Launcher {
                     let progress_bar = series.currency.is_none().then(|| {
                         let pct = (latest.value as f32).clamp(0., 100.);
                         gpui_component::progress::Progress::new(("quota-series-progress", idx))
+                            .accessibility_label(series.label.clone())
                             .value(pct)
                             .color(if is_hidden { theme.text_ghost } else { ink })
                             .h(px(3.5))
@@ -843,7 +920,18 @@ impl Launcher {
                             .border_1()
                             .border_color(border_col)
                             .when(can_toggle, |el| {
-                                el.tab_index(0)
+                                el.role(gpui::Role::Button)
+                                    .aria_label(format!(
+                                        "{} · {}",
+                                        series.label,
+                                        series.formatted(latest.value)
+                                    ))
+                                    .aria_toggled(if is_hidden {
+                                        gpui::Toggled::False
+                                    } else {
+                                        gpui::Toggled::True
+                                    })
+                                    .tab_index(0)
                                     .tab_stop(true)
                                     .cursor_pointer()
                                     .focus_visible(|s| s.border_color(theme.accent))
@@ -898,16 +986,18 @@ impl Launcher {
                                     )
                                     .children(if is_hidden {
                                         Some(
-                                            div()
-                                                .flex_none()
-                                                .px(px(6.))
-                                                .py(px(1.))
-                                                .rounded_full()
-                                                .bg(theme.overlay)
-                                                .text_size(sp(10.5))
-                                                .line_height(sp(14.))
-                                                .text_color(theme.text_tertiary)
-                                                .child(tr!("quota.series_hidden")),
+                                            tag(
+                                                theme.overlay,
+                                                theme.text_tertiary,
+                                                gpui::transparent_black(),
+                                            )
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded_full()
+                                            .text_size(sp(10.5))
+                                            .line_height(sp(14.))
+                                            .text_color(theme.text_tertiary)
+                                            .child(tr!("quota.series_hidden")),
                                         )
                                     } else {
                                         delta_badge
@@ -1045,6 +1135,7 @@ fn render_anchor_card(anchor: &QuotaAnchor, now: i64, theme: Theme) -> impl Into
     for lane in &anchor.usage.windows {
         let ink = series_color(style, theme);
         let remaining = (100. - lane.percent).clamp(0., 100.);
+        let label = SharedString::from(lane.display_label());
         let subtitle = lane
             .resets_at
             .filter(|t| *t > now)
@@ -1073,7 +1164,7 @@ fn render_anchor_card(anchor: &QuotaAnchor, now: i64, theme: Theme) -> impl Into
                                 .truncate()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text_secondary)
-                                .child(lane.display_label()),
+                                .child(label.clone()),
                         ),
                 )
                 .child(
@@ -1085,18 +1176,11 @@ fn render_anchor_card(anchor: &QuotaAnchor, now: i64, theme: Theme) -> impl Into
                         .child(format!("{remaining:.0}%")),
                 )
                 .child(
-                    div()
-                        .w_full()
-                        .h(px(3.5))
-                        .rounded_full()
-                        .bg(theme.overlay_strong)
-                        .child(
-                            div()
-                                .h_full()
-                                .w(gpui::relative((remaining as f32 / 100.).clamp(0., 1.)))
-                                .rounded_full()
-                                .bg(ink),
-                        ),
+                    gpui_component::progress::Progress::new(("quota-anchor-progress", style))
+                        .accessibility_label(label)
+                        .value(remaining as f32)
+                        .color(ink)
+                        .h(px(3.5)),
                 )
                 .children(subtitle.map(|s| {
                     div()
@@ -1256,4 +1340,84 @@ fn reset_grant_row(grant: &crate::usage::ResetGrant, theme: Theme) -> impl IntoE
         )
         .children(grant.description.clone())
         .child(dates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn quota_range_submits_once_from_either_input(cx: &mut gpui::TestAppContext) {
+        struct Form {
+            range: RangeEditor,
+            results: Vec<bool>,
+            dismissed: bool,
+            trigger: FocusHandle,
+        }
+
+        impl gpui::Render for Form {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = Theme::current(cx);
+                div()
+                    .key_context("Launcher")
+                    .on_action(|_: &CancelTurn, _, _| panic!("Escape left the page"))
+                    .child(div().track_focus(&self.trigger))
+                    .when(!self.dismissed, |form| {
+                        form.child(self.range.row(&theme, cx, |this, cx| {
+                            this.dismissed = true;
+                            cx.notify();
+                        }))
+                    })
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.bind_keys([crate::platform::key_binding(
+                "escape",
+                CancelTurn,
+                Some("Launcher"),
+                cx,
+            )]);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let trigger = cx.focus_handle();
+            window.focus(&trigger, cx);
+            Form {
+                range: RangeEditor::new(
+                    1_797_580_800,
+                    1_797_667_200,
+                    window,
+                    cx,
+                    |form: &mut Form, _, cx| {
+                        form.results.push(form.range.parsed(cx).is_some());
+                    },
+                ),
+                results: Vec::new(),
+                dismissed: false,
+                trigger,
+            }
+        });
+
+        for start in [true, false] {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let editor = &view.read(cx).range;
+                let field = if start { &editor.start } else { &editor.end }.clone();
+                if !start {
+                    field.update(cx, |state, cx| state.set_value("invalid", window, cx));
+                }
+                window.focus(&field.focus_handle(cx), cx);
+                window.draw(cx).clear(cx);
+            });
+            cx.simulate_keystrokes("enter");
+        }
+        view.read_with(cx, |form, _| assert_eq!(form.results, [true, false]));
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            let form = view.read(cx);
+            assert!(form.dismissed);
+            assert!(form.trigger.is_focused(window));
+        });
+    }
 }

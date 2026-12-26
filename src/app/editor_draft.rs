@@ -332,7 +332,7 @@ impl Launcher {
                         false,
                         &theme,
                     )
-                    .child(tr!("common.retry"))
+                    .label(tr!("common.retry"))
                     .on_activation(cx, move |this, _, cx| this.retry_host_draft(&name, cx)),
                 ),
             );
@@ -356,7 +356,7 @@ impl Launcher {
                         disabled,
                         &theme,
                     )
-                    .child(tr!("files.draft_restore"))
+                    .label(tr!("files.draft_restore"))
                     .on_activation(cx, move |this, _, cx| this.restore_host_draft(&name, cx)),
                 )
                 .child(
@@ -367,7 +367,7 @@ impl Launcher {
                         false,
                         &theme,
                     )
-                    .child(tr!("files.draft_discard"))
+                    .label(tr!("files.draft_discard"))
                     .on_activation(cx, move |_, window, cx| {
                         let decision = window.prompt(
                             gpui::PromptLevel::Warning,

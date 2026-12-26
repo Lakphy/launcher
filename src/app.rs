@@ -371,7 +371,7 @@ struct PanelResizeDrag {
 
 #[derive(Debug)]
 struct ToastState {
-    message: String,
+    message: SharedString,
     tone: ToastTone,
     id: u64,
     timer_generation: u64,
@@ -813,7 +813,7 @@ impl LauncherPane {
         cx.observe(launcher, |_, launcher, cx| {
             // A panel slide notifies the root at display rate for its 200ms,
             // and this fan-out would price every one of those ticks at a
-            // three-island rebuild. Skipping it hands the decision to the
+            // rebuild of every pane. Skipping it hands the decision to the
             // cached-view keys: the sliding panel (its clip moves) and the
             // transcript (its bounds move) miss their caches and re-render
             // with fresh state anyway, while the island nothing is moving
@@ -1342,7 +1342,8 @@ pub struct Launcher {
     usage_months_scroll: ScrollHandle,
     usage_months_scrollbar: Rc<ScrollbarState>,
     /// Filter query over the Usage page's project rows.
-    usage_project_filter: Entity<TextInput>,
+    usage_project_filter: Entity<gpui_component::input::InputState>,
+    usage_project_query: SharedString,
     /// Virtualized list over the filtered project rows, so only visible rows
     /// build elements no matter how many working directories have usage.
     usage_projects_list: ListState,
@@ -1383,6 +1384,7 @@ pub struct Launcher {
     /// Keyboard cursor over the project picker's rows, then its pinned
     /// actions. `None` means the keyboard has not moved yet.
     host_picker: Option<host_picker::HostPicker>,
+    picker_preferences: host_picker::Preferences,
     host_images: md::host_image::HostImages,
     host_navigation: u64,
     host_location: Option<(Uuid, String, usize, usize)>,
@@ -1645,15 +1647,16 @@ pub struct Launcher {
     sidebar_list_state: ListState,
     sidebar_scrollbar: Rc<ScrollbarState>,
     /// Snapshot of the sidebar rows the list state currently corresponds to.
-    sidebar_row_cache: RefCell<Vec<SidebarRow>>,
     /// Fingerprint + snapshot pair backing `sidebar_rows_cached`.
     sidebar_rows_fingerprint: Cell<Option<u64>>,
-    sidebar_rows_snapshot: RefCell<Rc<Vec<SidebarRow>>>,
+    sidebar_rows_snapshot: RefCell<Rc<sidebar::SidebarSnapshot>>,
     /// Branch labels for ordinary local project paths, resolved together on a
     /// background executor so sidebar rows only read memory.
     sidebar_branch_labels: RefCell<HashMap<PathBuf, SharedString>>,
     sidebar_branch_scan: sidebar::SidebarBranchScan,
     transcript_row_kinds: RefCell<Vec<TranscriptRowKind>>,
+    /// Recheck model inputs on the next render, even for same-length changes.
+    transcript_rows_dirty: bool,
     /// Fingerprint of the transcript inputs `transcript_row_kinds` was folded
     /// from, so an unchanged transcript costs nothing on a frame. `None` until
     /// the first fold. See `transcript_rows_fingerprint`.
@@ -1669,9 +1672,6 @@ pub struct Launcher {
     assistant_footer_cache: RefCell<HashMap<usize, (Option<SharedString>, Option<u64>)>>,
     /// Per-response metadata built in the same pass as the folded rows.
     transcript_index: RefCell<transcript::TranscriptIndex>,
-    /// Fingerprint of the session's sent/queued user prompts so `render_composer`
-    /// skips cloning every prompt string in the session on scroll/pulse frames.
-    sent_prompts_fingerprint: Cell<Option<u64>>,
     /// Queue entries are immutable. Editing removes the entry and requeueing
     /// assigns a fresh ID, so pulse frames can reuse the single-line labels.
     queued_previews: RefCell<Vec<(Uuid, SharedString)>>,
@@ -1752,7 +1752,10 @@ pub struct Launcher {
     navigation_rail_reset_generation: Cell<u64>,
     /// Cached islands of the root view; see [`LauncherPane`].
     sidebar_pane: Entity<LauncherPane>,
+    chat_titlebar: Entity<LauncherPane>,
     transcript_pane: Entity<LauncherPane>,
+    composer_toolbar: Entity<LauncherPane>,
+    workspace_footer: Entity<LauncherPane>,
     right_panel_pane: Entity<LauncherPane>,
     /// The unix second the pending time-label wake-up targets, or `None` when
     /// none is armed. See `schedule_time_label_wake`.
@@ -1817,8 +1820,8 @@ use host_picker::HostPickerMode;
 pub use image_preview::init as init_image_preview_keys;
 use project_picker::ProjectPickerSite;
 pub use provider_editors::init as init_provider_editor_keys;
+use sidebar::SidebarGroup;
 pub use sidebar::init as init_sidebar_keys;
-use sidebar::{SidebarGroup, SidebarRow};
 use streaming::*;
 pub use terminal_page::init as init_terminal_page_keys;
 use transcript::*;
@@ -1970,7 +1973,7 @@ impl Launcher {
         self.toast_selection.registry.borrow_mut().clear();
         self.toast_generation = self.toast_generation.wrapping_add(1);
         self.toast = Some(ToastState {
-            message: message.into(),
+            message: SharedString::from(message.into()),
             tone,
             id: self.toast_generation,
             timer_generation: self.toast_generation,
@@ -2114,11 +2117,14 @@ impl Launcher {
         // size, so the window's rem size *is* the UI font size setting.
         let ui_font_size = launcher_client::persistence::sanitized_ui_font_size(state.ui_font_size);
         window.set_rem_size(px(ui_font_size));
-        crate::theme::sync_gpui_component_font_size(ui_font_size, cx);
+        crate::theme::sync_gpui_component_font_sizes(ui_font_size, state.code_font_size, cx);
 
         let composer = cx.new(|cx| ComposerInput::new(window, cx).padding_x(px(14.0), cx));
-        let user_input_answer = cx
-            .new(|cx| TextInput::new(window, cx).placeholder(tr!("user_input.other_placeholder")));
+        let user_input_answer = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .tab_stop()
+                .placeholder(tr!("user_input.other_placeholder"))
+        });
         let command_palette_search = cx.new(|cx| {
             TextInput::new(window, cx)
                 .clear_on_escape()
@@ -2148,6 +2154,7 @@ impl Launcher {
         let daemon_origins = state.daemon_exposure.allowed_origins_text();
         let daemon_port_input = cx.new(|cx| {
             let mut input = TextInput::new(window, cx)
+                .tab_stop()
                 .select_all_on_focus_click()
                 .placeholder(tr!("daemon.port_placeholder"));
             input.set_content(daemon_port, cx);
@@ -2160,6 +2167,7 @@ impl Launcher {
         });
         let daemon_origins_input = cx.new(|cx| {
             let mut input = TextInput::new(window, cx)
+                .tab_stop()
                 .select_all_on_focus_click()
                 .placeholder(tr!("daemon.allowed_origins_placeholder"));
             input.set_content(daemon_origins, cx);
@@ -2169,19 +2177,29 @@ impl Launcher {
         let terminal_group_rename_input = cx.new(|cx| TextInput::new(window, cx));
         let provider_path_input = cx.new(|cx| {
             TextInput::new(window, cx)
+                .tab_stop()
                 .select_all_on_focus_click()
                 .placeholder(tr!("input.detected_automatically"))
         });
         let provider_filter_input = cx.new(|cx| {
-            TextInput::new(window, cx).placeholder(tr!("provider_page.filter_placeholder"))
+            gpui_component::input::InputState::new(window, cx)
+                .placeholder(tr!("provider_page.filter_placeholder"))
         });
-        let usage_project_filter =
-            cx.new(|cx| TextInput::new(window, cx).placeholder(tr!("input.filter_projects")));
-        let right_panel_diff_filter =
-            cx.new(|cx| TextInput::new(window, cx).placeholder(tr!("diff.filter_files")));
+        let usage_project_filter = cx.new(|cx| {
+            gpui_component::input::InputState::new(window, cx)
+                .placeholder(tr!("input.filter_projects"))
+        });
+        let right_panel_diff_filter = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .tab_stop()
+                .placeholder(tr!("diff.filter_files"))
+        });
         let navigation_rail = cx.new(|_| ConversationNavigationRail::new());
         let sidebar_pane = LauncherPane::new(Launcher::sidebar_pane_content, cx);
+        let chat_titlebar = LauncherPane::new(Launcher::chat_titlebar_content, cx);
         let transcript_pane = LauncherPane::new(Launcher::transcript_pane_content, cx);
+        let composer_toolbar = LauncherPane::new(Launcher::composer_toolbar_content, cx);
+        let workspace_footer = LauncherPane::new(Launcher::workspace_footer_content, cx);
         let right_panel_pane = LauncherPane::new(Launcher::right_panel_pane_content, cx);
         let sidebar_visible = state.sidebar_visible;
         let right_panel_visible = state.right_panel_visible;
@@ -2361,6 +2379,25 @@ impl Launcher {
             .map(|updater| (updater.status(), Some(updater.events())))
             .unwrap_or_default();
         let entity = cx.new(|cx| {
+            // A Launcher notification may carry a same-length edit or a refold.
+            // Local list scrolling and veil ticks notify only the pane.
+            cx.observe_self(|this: &mut Self, _| this.transcript_rows_dirty = true)
+                .detach();
+            // Up starts a history walk in the field's key handler. Read the
+            // selected session then, keeping scroll and stream frames out of it.
+            let launcher: WeakEntity<Self> = cx.weak_entity();
+            composer.update(cx, |composer, cx| {
+                composer.set_prompt_history_source(
+                    move |cx| {
+                        launcher
+                            .read_with(cx, |this, _| {
+                                composer::sent_composer_prompts(this.selected_session()).into()
+                            })
+                            .unwrap_or_default()
+                    },
+                    cx,
+                );
+            });
             let page_focus = cx.focus_handle();
             let onboarding_add_project_focus = cx.focus_handle();
             let onboarding_projectless_focus = cx.focus_handle();
@@ -2673,8 +2710,10 @@ impl Launcher {
             .detach();
             cx.subscribe(
                 &usage_project_filter,
-                |_: &mut Self, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Edited) {
+                |this: &mut Self, field, event: &gpui_component::input::InputEvent, cx| {
+                    if matches!(event, gpui_component::input::InputEvent::Change) {
+                        this.usage_project_query =
+                            crate::ui::text_field::filter_query(field.read(cx));
                         cx.notify();
                     }
                 },
@@ -2701,8 +2740,9 @@ impl Launcher {
             .detach();
             cx.subscribe(
                 &provider_filter_input,
-                |_this: &mut Self, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Edited) {
+                |this: &mut Self, _, event: &gpui_component::input::InputEvent, cx| {
+                    if matches!(event, gpui_component::input::InputEvent::Change) {
+                        this.provider_page.update_filter(cx);
                         cx.notify();
                     }
                 },
@@ -2866,7 +2906,11 @@ impl Launcher {
                 provider_detection_generation: 0,
                 provider_detection_remaining: 0,
                 provider_detection_checked_at: None,
-                provider_page: provider_page::ProviderPageState::new(provider_filter_input, cx),
+                provider_page: provider_page::ProviderPageState::new(
+                    provider_filter_input,
+                    window,
+                    cx,
+                ),
                 provider_path_input,
                 provider_reported_commands: HashMap::new(),
                 available_commands_received: HashSet::new(),
@@ -2896,6 +2940,7 @@ impl Launcher {
                 usage_months_scroll: ScrollHandle::new(),
                 usage_months_scrollbar: ScrollbarState::new(),
                 usage_project_filter,
+                usage_project_query: SharedString::default(),
                 usage_projects_list,
                 usage_projects_scrollbar: ScrollbarState::new(),
                 usage_projects_rows: RefCell::new(Vec::new()),
@@ -2912,6 +2957,7 @@ impl Launcher {
                 branch_picker_list_state,
                 branch_picker_row_cache: RefCell::new(Vec::new()),
                 host_picker: None,
+                picker_preferences: Default::default(),
                 host_navigation: 0,
                 host_location: None,
                 host_source: None,
@@ -3075,18 +3121,17 @@ impl Launcher {
                 anchored_transcript_rows,
                 sidebar_list_state,
                 sidebar_scrollbar: ScrollbarState::new(),
-                sidebar_row_cache: RefCell::new(Vec::new()),
                 sidebar_rows_fingerprint: Cell::new(None),
-                sidebar_rows_snapshot: RefCell::new(Rc::new(Vec::new())),
+                sidebar_rows_snapshot: Default::default(),
                 sidebar_branch_labels: RefCell::new(HashMap::new()),
                 sidebar_branch_scan: sidebar::SidebarBranchScan::default(),
                 transcript_row_kinds: RefCell::new(Vec::new()),
+                transcript_rows_dirty: true,
                 transcript_row_kinds_fingerprint: Cell::new(None),
                 transcript_navigation_turns: RefCell::new(Rc::new(Vec::new())),
                 transcript_navigation_turns_fingerprint: Cell::new(None),
                 assistant_footer_cache: RefCell::new(HashMap::new()),
                 transcript_index: RefCell::new(transcript::TranscriptIndex::default()),
-                sent_prompts_fingerprint: Cell::new(None),
                 queued_previews: RefCell::new(Vec::new()),
                 hovered_response_row: None,
                 last_idle_session_sweep: Instant::now(),
@@ -3119,7 +3164,10 @@ impl Launcher {
                 navigation_rail: navigation_rail.clone(),
                 navigation_rail_reset_generation: Cell::new(0),
                 sidebar_pane: sidebar_pane.clone(),
+                chat_titlebar: chat_titlebar.clone(),
                 transcript_pane: transcript_pane.clone(),
+                composer_toolbar: composer_toolbar.clone(),
+                workspace_footer: workspace_footer.clone(),
                 right_panel_pane: right_panel_pane.clone(),
                 time_label_wake: Cell::new(None),
                 time_label_wake_generation: Cell::new(0),
@@ -3129,7 +3177,14 @@ impl Launcher {
             }
         });
         navigation_rail.update(cx, |rail, _| rail.set_launcher(entity.downgrade()));
-        for pane in [&sidebar_pane, &transcript_pane, &right_panel_pane] {
+        for pane in [
+            &sidebar_pane,
+            &chat_titlebar,
+            &transcript_pane,
+            &composer_toolbar,
+            &workspace_footer,
+            &right_panel_pane,
+        ] {
             pane.update(cx, |pane, cx| pane.bind(&entity, cx));
         }
         let initial_row_count = entity.read(cx).transcript_row_count();

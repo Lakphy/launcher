@@ -579,6 +579,7 @@ permission.agent_asks_for_named_permission: エージェントが %{permission} 
 permission.agent_asks_for_permission: エージェントが権限を求めています
 permission.agent_wants_to: エージェントが次の操作を実行しようとしています：%{action}
 
+common.clear_search: 検索をクリア
 common.close: 閉じる
 common.default: デフォルト
 
@@ -986,6 +987,42 @@ files.file_unavailable: ファイルを利用できません
 files.loading_editor: エディタを読み込み中
 files.preparing_editor: エディタを準備中…
 files.preparing_syntax: シンタックスハイライトを準備しています。
+file_picker.on_disk: ディスク上
+file_picker.last_opened: 最後に開いた日時
+file_picker.tags: タグ
+file_picker.modified: "変更日"
+file_picker.created: "作成日"
+file_picker.size: "サイズ"
+file_picker.descending: "%{field}、降順"
+file_picker.ascending: "%{field}、昇順"
+file_picker.no_selection: "選択項目なし"
+file_picker.next: "次の項目"
+file_picker.previous: "前の項目"
+file_picker.desktop: "デスクトップ"
+file_picker.documents: "書類"
+file_picker.downloads: "ダウンロード"
+file_picker.applications: "アプリケーション"
+file_picker.pictures: "ピクチャ"
+file_picker.movies: "ムービー"
+file_picker.music: "ミュージック"
+file_picker.save_as: "名前を付けて保存"
+file_picker.sidebar: "サイドバーの表示／非表示"
+file_picker.icons: "アイコン表示"
+file_picker.list: "リスト表示"
+file_picker.columns: "カラム表示"
+file_picker.gallery: "ギャラリー表示"
+file_picker.go_to_folder: "フォルダへ移動"
+file_picker.favorites: "よく使う項目"
+file_picker.workspace: "ワークスペース"
+file_picker.recent_folders: "最近使ったフォルダ"
+file_picker.new_folder: "新規フォルダ"
+file_picker.untitled_folder: "名称未設定フォルダ"
+file_picker.preview: "プレビューの表示／非表示"
+file_picker.selected_count: "%{count} 項目を選択中"
+file_picker.item_count: "%{count} 項目"
+file_picker.one_item: "1 項目"
+file_picker.choose: "選択"
+file_picker.create: "作成"
 file_picker.hidden: "隠し項目を表示"
 file_picker.path: "ホスト上のパス"
 file_picker.more: "さらに読み込む"
@@ -1154,6 +1191,8 @@ find.toggle_replace: 置換欄の表示を切り替える
 common.dismiss_notification: 通知を閉じる
 common.reveal_in_finder: ファイルマネージャーで表示
 
+mermaid.diagram: 図
+mermaid.source: ソース
 mermaid.open_fullscreen: 図を全画面で表示
 mermaid.zoom_in: 拡大
 mermaid.zoom_out: 縮小
@@ -1532,3 +1571,22 @@ codex.skip_optional: "この任意項目をスキップ"
 composer.upload_device: このデバイスからアップロード
 composer.cancel_upload: アップロードをキャンセル
 composer.path_pending: アップロードを待つか、未完了のタグを削除してファイルを選び直してください。
+
+picker_info.host_kind: "ホスト上の種類"
+picker_info.plain_text: "標準テキスト書類"
+picker_info.rich_text: "リッチテキスト書類"
+picker_info.document: "%{format} 書類"
+picker_info.spreadsheet: "%{format} スプレッドシート"
+picker_info.presentation: "%{format} プレゼンテーション"
+picker_info.image: "%{format} イメージ"
+picker_info.audio: "%{format} オーディオ"
+picker_info.movie: "%{format} ムービー"
+picker_info.archive: "%{format} アーカイブ"
+picker_info.disk_image: "ディスクイメージ"
+picker_info.source: "%{language} ソース"
+picker_info.shell: "シェルスクリプト"
+picker_info.link: "%{kind}（シンボリックリンク）"
+picker_info.one_byte: "1 バイト"
+picker_info.bytes: "%{count} バイト"
+picker_info.size_detail: "%{label}（%{exact}）"
+picker_info.today_at: "今日 %{time}"

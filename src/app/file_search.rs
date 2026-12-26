@@ -254,7 +254,11 @@ impl Launcher {
         if self.file_search.is_some() {
             return;
         }
-        let query = cx.new(|cx| TextInput::new(window, cx).placeholder(tr!("input.find")));
+        let query = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .tab_stop()
+                .placeholder(tr!("input.find"))
+        });
         cx.subscribe(
             &query,
             |this: &mut Self, _, event: &InputEvent, cx| match event {
@@ -265,7 +269,11 @@ impl Launcher {
             },
         )
         .detach();
-        let replace = cx.new(|cx| TextInput::new(window, cx).placeholder(tr!("input.replace")));
+        let replace = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .tab_stop()
+                .placeholder(tr!("input.replace"))
+        });
         cx.subscribe(&replace, |this: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Submit(_)) {
                 this.file_search_replace_current(cx);
@@ -971,45 +979,28 @@ impl Launcher {
                 .pl(px(4.0))
                 .pr(px(10.0))
                 .child(
-                    div()
-                        .id("find-toggle-replace")
-                        .w(tokens::size::control_xs())
-                        .h(tokens::size::control_sm())
-                        .flex_none()
-                        .rounded(tokens::radius::xs())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(!writable, |element| element.cursor_default())
-                        .when(writable, |element| {
-                            element
-                                .cursor_pointer()
-                                .hover(|element| element.bg(theme.overlay))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(search) =
-                                        this.file_search.as_mut().filter(|search| search.open)
-                                    {
-                                        search.replace_visible = !search.replace_visible;
-                                        cx.notify();
-                                    }
-                                }))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new(tr!("find.toggle_replace")).build(window, cx)
-                                })
-                        })
-                        .child(icon(
-                            if replace_shown {
-                                "icons/chevron-down.svg"
-                            } else {
-                                "icons/chevron-right.svg"
-                            },
-                            10.0,
-                            if writable {
-                                theme.text_tertiary
-                            } else {
-                                theme.text_ghost
-                            },
-                        )),
+                    find_bar_button(
+                        "find-toggle-replace",
+                        if replace_shown {
+                            "icons/chevron-down.svg"
+                        } else {
+                            "icons/chevron-right.svg"
+                        },
+                        tr!("find.toggle_replace"),
+                        writable,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(search) =
+                                this.file_search.as_mut().filter(|search| search.open)
+                            {
+                                search.replace_visible = !search.replace_visible;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .aria_expanded(replace_shown)
+                    .w(tokens::size::control_xs())
+                    .flex_none(),
                 )
                 .child(
                     div()

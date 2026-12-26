@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::menu::TogglePickerFavorite;
 
 mod paths;
 
@@ -64,38 +65,6 @@ impl GitCommands {
                 || (command.scope == CommandScope::Builtin && command.bridged));
         !local || self.available(&command.name)
     }
-}
-
-/// Allocation-free fingerprint of the session inputs `sent_composer_prompts`
-/// reads, so `render_composer` skips cloning every user prompt in a long
-/// session on every scroll/pulse frame.
-fn sent_composer_prompts_fingerprint(session: Option<&AgentSession>) -> u64 {
-    let Some(session) = session else {
-        return 0;
-    };
-    let mut hash = transcript::mix_uuid(transcript::EMPTY_TRANSCRIPT_FINGERPRINT, session.id);
-    hash = transcript::mix(hash, session.messages.len() as u64);
-    for message in &session.messages {
-        if message.role != MessageRole::User {
-            continue;
-        }
-        let content = message.visible_content();
-        hash = transcript::mix_uuid(hash, message.id);
-        hash = transcript::mix(hash, content.len() as u64);
-        if let Some(&first) = content.as_bytes().first() {
-            hash = transcript::mix(hash, first as u64);
-        }
-        if let Some(&last) = content.as_bytes().last() {
-            hash = transcript::mix(hash, last as u64);
-        }
-    }
-    hash = transcript::mix(hash, session.queued_messages.len() as u64);
-    for queued in &session.queued_messages {
-        let content = queued.visible_content();
-        hash = transcript::mix_uuid(hash, queued.id);
-        hash = transcript::mix(hash, content.len() as u64);
-    }
-    hash
 }
 
 /// User-visible text the composer can recall, oldest first: transcript
@@ -164,6 +133,33 @@ pub(super) fn composer_submit_action(
     }
 }
 
+/// Submission handles local commands before its provider guard. Keep that
+/// path available from the button, too. Ordinary drafts need no command scan.
+fn composer_can_submit(
+    draft: &str,
+    no_providers: bool,
+    provider: Option<ProviderKind>,
+    commands: &[SlashCommand],
+) -> bool {
+    use crate::composer_complete::{
+        is_fast_mode_toggle_submission, is_resume_submission, parse_goal_submission,
+        parse_launcher_slash_command,
+    };
+
+    let draft = draft.trim();
+    let Some(provider) = provider else {
+        return false;
+    };
+    if !no_providers {
+        return !draft.is_empty();
+    }
+    draft.starts_with('/')
+        && (is_resume_submission(draft)
+            || is_fast_mode_toggle_submission(provider, draft, commands)
+            || parse_goal_submission(provider, draft, commands).is_some()
+            || parse_launcher_slash_command(draft, commands, false).is_some())
+}
+
 fn normalize_command_token(raw: &str) -> String {
     raw.split(|ch: char| ch.is_whitespace() || ch == '_' || ch == '-')
         .filter(|part| !part.is_empty())
@@ -200,6 +196,158 @@ fn match_reasoning_effort_arg<'a>(
         let label = normalize_command_token(&option.label);
         id == normalized || id == alias || label == normalized || label == alias
     })
+}
+
+/// Keep edit and the trailing controls in separate focus and event paths.
+/// GPUI synthesizes a click on key-up, so an ancestor edit handler would
+/// also receive Enter/Space intended for Steer, Remove or the action menu.
+fn queued_message_row(
+    message_id: Uuid,
+    content: SharedString,
+    controls: impl IntoElement,
+    theme: &Theme,
+    edit: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    div()
+        .h(px(30.0))
+        .pr(px(4.0))
+        .flex()
+        .items_center()
+        .child(
+            button(
+                SharedString::from(format!("queued-message-{message_id}")),
+                ButtonVariant::Ghost,
+                ButtonSize::Sm,
+                false,
+                theme,
+            )
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .rounded(px(tokens::radius::concentric(tokens::radius::LG, 5.0)))
+            .accessibility_label(content.clone())
+            .tooltip(tr!("composer.edit_in_composer"))
+            .child(icon("icons/queue.svg", 12.0, theme.text_tertiary))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.text)
+                    .child(content),
+            )
+            .on_click(edit),
+        )
+        .child(controls)
+}
+
+/// Keep selection controlled by PendingUserInput. A choice never advances the
+/// question or submits the last answer on its own.
+fn question_options(
+    id: SharedString,
+    question: &UserInputQuestion,
+    selected: &[String],
+    theme: &Theme,
+    select: impl Fn(&SharedString, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    use gpui_component::checkbox::Checkbox;
+    use gpui_component::radio::{Radio, RadioGroup};
+
+    let select = Rc::new(select);
+    let mut options = div()
+        .id(id.clone())
+        .role(gpui::Role::Group)
+        .aria_label(question.question.clone())
+        .mt(px(9.0))
+        .max_h(px(224.0))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(4.0));
+    let mut radios = RadioGroup::vertical((id.clone(), 0))
+        .flex_none()
+        .gap(px(4.0));
+    for (index, option) in question.options.iter().enumerate() {
+        let checked = selected.contains(&option.label);
+        let label = SharedString::from(option.label.clone());
+        let accessible = match &option.description {
+            Some(description) if !description.is_empty() => {
+                SharedString::from(format!("{label}. {description}"))
+            }
+            _ => label.clone(),
+        };
+        let body = div()
+            .min_w_0()
+            .child(
+                div()
+                    .text_size(tokens::font::body())
+                    .line_height(tokens::font::body_line())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .whitespace_normal()
+                    .child(label.clone()),
+            )
+            .children(option.description.as_ref().map(|description| {
+                div()
+                    .mt(px(2.0))
+                    .text_size(tokens::font::subhead())
+                    .line_height(tokens::font::subhead_line())
+                    .text_color(theme.text_secondary)
+                    .whitespace_normal()
+                    .child(SharedString::from(description.clone()))
+            }));
+        let select = select.clone();
+        let choose = move |_: &bool, window: &mut Window, cx: &mut App| {
+            select(&label, window, cx);
+        };
+        let item_id = (id.clone(), index + 1);
+        if question.multi_select {
+            options = options.child(
+                style_question_option(Checkbox::new(item_id), checked, theme)
+                    .accessibility_label(accessible)
+                    .checked(checked)
+                    .child(body)
+                    .on_change(choose),
+            );
+        } else {
+            if checked {
+                radios = radios.selected_index(Some(index));
+            }
+            radios = radios.child(
+                style_question_option(Radio::new(item_id), checked, theme)
+                    .accessibility_label(accessible)
+                    .child(body)
+                    .on_change(choose),
+            );
+        }
+    }
+    options.when(!question.multi_select, |options| options.child(radios))
+}
+
+fn style_question_option<T: Styled + InteractiveElement>(
+    row: T,
+    selected: bool,
+    theme: &Theme,
+) -> T {
+    row.w_full()
+        .flex_none()
+        .min_h(px(36.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(tokens::radius::md())
+        .border_1()
+        .border_color(if selected {
+            theme.accent.opacity(0.38)
+        } else {
+            gpui::transparent_black()
+        })
+        .bg(if selected {
+            theme.accent.opacity(0.09)
+        } else {
+            theme.overlay
+        })
+        .cursor_pointer()
+        .hover(|style| style.border_color(theme.border).bg(theme.overlay_strong))
 }
 
 impl Launcher {
@@ -243,7 +391,7 @@ impl Launcher {
                     )
                     .track_focus(&focus)
                     .tab_stop(true)
-                    .child(tr!("browser.open_external"))
+                    .label(tr!("browser.open_external"))
                     .on_activation(cx, move |_, _, cx| cx.open_url(&url)),
                 );
             }
@@ -264,7 +412,7 @@ impl Launcher {
                 )
                 .track_focus(&focus)
                 .tab_stop(true)
-                .child(SharedString::from(option.label.clone()))
+                .label(SharedString::from(option.label.clone()))
                 .on_activation(cx, move |this, _, cx| {
                     this.respond_permission(request_id.clone(), option_id.clone(), cx);
                 }),
@@ -343,94 +491,17 @@ impl Launcher {
         let is_last = pending.question_index + 1 == pending.questions.len();
         let request_id = pending.request_id.clone();
         let question_index = pending.question_index;
-        let mut options = div()
-            .id(SharedString::from(format!(
-                "user-input-options-{request_id}-{question_index}"
-            )))
-            .mt(px(9.0))
-            .max_h(px(224.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(4.0));
-        for (index, option) in question.options.iter().enumerate() {
-            let is_selected = selected.iter().any(|answer| answer == &option.label);
-            let label = SharedString::from(option.label.clone());
-            let click_label = label.clone();
-            let key_label = label.clone();
-            let focus = self.transcript_control_focus(
-                format!("user-input-{request_id}-{question_index}-option-{index}"),
-                cx,
-            );
-            options = options.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "user-input-{request_id}-{question_index}-option-{index}"
-                    )))
-                    .track_focus(&focus)
-                    .tab_index(0)
-                    .tab_stop(true)
-                    .flex_none()
-                    .min_h(px(36.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(tokens::radius::md())
-                    .border_1()
-                    .border_color(if is_selected {
-                        theme.accent.opacity(0.38)
-                    } else {
-                        theme.border.opacity(0.0)
-                    })
-                    .bg(if is_selected {
-                        theme.accent.opacity(0.09)
-                    } else {
-                        theme.overlay
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(tokens::space::sm())
-                    .cursor_pointer()
-                    .focus_visible(|style| style.border_color(theme.accent))
-                    .when(!is_selected, |row| {
-                        row.hover(|style| style.border_color(theme.border).bg(theme.overlay_strong))
-                    })
-                    .active(|style| style.opacity(0.85))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(tokens::font::body())
-                                    .line_height(tokens::font::body_line())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(label),
-                            )
-                            .children(option.description.as_ref().map(|description| {
-                                div()
-                                    .mt(px(2.0))
-                                    .text_size(tokens::font::subhead())
-                                    .line_height(tokens::font::subhead_line())
-                                    .text_color(theme.text_secondary)
-                                    .whitespace_normal()
-                                    .child(SharedString::from(description.clone()))
-                            })),
-                    )
-                    .when(is_selected, |row| {
-                        row.child(icon("icons/check.svg", 12.0, theme.accent))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_user_input_option(click_label.to_string(), cx);
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.select_user_input_option(key_label.to_string(), cx);
-                            cx.stop_propagation();
-                        }
-                    })),
-            );
-        }
+        let options = (!question.options.is_empty()).then(|| {
+            question_options(
+                SharedString::from(format!("user-input-options-{request_id}-{question_index}")),
+                question,
+                selected,
+                &theme,
+                cx.listener(|this, label: &SharedString, _, cx| {
+                    this.select_user_input_option(label.to_string(), cx);
+                }),
+            )
+        });
 
         let can_cancel = self
             .selected_session()
@@ -447,113 +518,46 @@ impl Launcher {
             )
             .track_focus(&focus)
             .tab_stop(true)
-            .child(tr!("common.cancel"))
+            .label(tr!("common.cancel"))
             .on_activation(cx, move |this, _, cx| {
                 this.finish_user_input(Some(&request_id), cx)
             })
         });
-        let next_focus = self.transcript_control_focus(
-            format!("user-input-{request_id}-{question_index}-continue"),
-            cx,
-        );
         let back = (question_index > 0).then(|| {
-            let focus = self.transcript_control_focus(
-                format!("user-input-{request_id}-{question_index}-back"),
-                cx,
-            );
-            div()
-                .id(SharedString::from(format!(
-                    "user-input-{request_id}-{question_index}-back"
-                )))
-                .track_focus(&focus)
-                .tab_index(0)
-                .tab_stop(true)
-                .h(tokens::size::control_md())
-                .px(px(10.0))
-                .rounded(tokens::radius::sm())
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .text_size(tokens::font::body())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text_tertiary)
-                .focus_visible(|style| style.border_color(theme.accent))
-                .hover(|style| style.bg(theme.overlay).text_color(theme.text_secondary))
-                .active(|style| style.opacity(0.8))
-                .child(tr!("user_input.back"))
-                .on_click(cx.listener(|this, _, _, cx| this.previous_user_input(cx)))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        this.previous_user_input(cx);
-                        cx.stop_propagation();
-                    }
-                }))
+            button(
+                SharedString::from(format!("user-input-{request_id}-{question_index}-back")),
+                ButtonVariant::Ghost,
+                ButtonSize::Md,
+                false,
+                &theme,
+            )
+            .label(tr!("user_input.back"))
+            .on_activation(cx, |this, _, cx| this.previous_user_input(cx))
         });
-        let continue_button = div()
-            .id(SharedString::from(format!(
-                "user-input-{request_id}-{question_index}-continue"
-            )))
-            .track_focus(&next_focus)
-            .tab_index(0)
-            .tab_stop(can_continue)
-            .h(tokens::size::control_md())
-            .px(tokens::space::md())
-            .rounded(tokens::radius::sm())
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .flex()
-            .items_center()
-            .when(!can_continue, |button| button.cursor_default())
-            .text_size(tokens::font::body())
-            .font_weight(FontWeight::SEMIBOLD)
-            .bg(if can_continue {
-                theme.inverse
-            } else {
-                theme.overlay
-            })
-            .text_color(if can_continue {
-                theme.on_inverse
-            } else {
-                theme.text_ghost
-            })
-            .when(can_continue, |button| {
-                button
-                    .cursor_pointer()
-                    .focus_visible(|style| style.border_color(theme.accent))
-                    .hover(|style| style.opacity(0.9))
-                    .active(|style| style.opacity(0.8))
-                    .on_click(cx.listener(|this, _, _, cx| this.advance_user_input(cx)))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.advance_user_input(cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-            })
-            .child(if is_last {
-                tr!("user_input.submit")
-            } else {
-                tr!("user_input.next")
-            });
-
+        let continue_button = button(
+            SharedString::from(format!("user-input-{request_id}-{question_index}-continue")),
+            ButtonVariant::Primary,
+            ButtonSize::Md,
+            !can_continue,
+            &theme,
+        )
+        .label(if is_last {
+            tr!("user_input.submit")
+        } else {
+            tr!("user_input.next")
+        })
+        .on_activation(cx, |this, _, cx| this.advance_user_input(cx));
         let progress = (pending.questions.len() > 1).then(|| {
-            div()
-                .h(px(20.0))
-                .px(px(6.0))
-                .rounded(tokens::radius::xs())
-                .bg(theme.overlay)
-                .flex()
-                .items_center()
-                .text_size(tokens::font::caption())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text_tertiary)
-                .child(tr!(
-                    "user_input.progress",
-                    current = question_index + 1,
-                    total = pending.questions.len()
-                ))
+            tag(
+                theme.overlay,
+                theme.text_tertiary,
+                gpui::transparent_black(),
+            )
+            .child(tr!(
+                "user_input.progress",
+                current = question_index + 1,
+                total = pending.questions.len()
+            ))
         });
 
         div()
@@ -611,7 +615,7 @@ impl Launcher {
                             .whitespace_normal()
                             .child(SharedString::from(question.question.clone())),
                     )
-                    .children((!question.options.is_empty()).then_some(options))
+                    .children(options)
                     .child(
                         div()
                             .mt(px(if question.options.is_empty() {
@@ -667,6 +671,8 @@ impl Launcher {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        use gpui_component::button::{ButtonCustomVariant, ButtonVariants as _};
+
         let previews = self
             .selected_runtime()?
             .computer_use_previews
@@ -721,8 +727,9 @@ impl Launcher {
                     px(deepest_x_offset - x_offset),
                     px(deepest_y_offset - y_offset),
                 );
-                let focus =
-                    self.transcript_control_focus(format!("computer-use-preview-{window_id}"), cx);
+                let focus = self
+                    .transcript_control_focus(format!("computer-use-preview-{window_id}"), cx)
+                    .tab_stop(true);
                 let mouse_focus = focus.clone();
                 let close_focus = self.transcript_control_focus(
                     format!("computer-use-preview-close-{window_id}"),
@@ -738,8 +745,8 @@ impl Launcher {
                             "computer-use-preview-{window_id}"
                         )))
                         .track_focus(&focus)
-                        .tab_index(0)
-                        .tab_stop(true)
+                        .role(gpui::Role::Button)
+                        .aria_label(app_name.clone())
                         .group(group_name.clone())
                         .absolute()
                         .right(px(x_offset))
@@ -850,37 +857,38 @@ impl Launcher {
                                     linear_color_stop(gpui::transparent_black(), 1.0),
                                 ))
                                 .child(
-                                    div()
-                                        .id(SharedString::from(format!(
+                                    button(
+                                        SharedString::from(format!(
                                             "computer-use-preview-close-{window_id}"
-                                        )))
-                                        .track_focus(&close_focus)
-                                        .aria_label(tr!("common.close"))
-                                        .tab_index(0)
-                                        .tab_stop(true)
-                                        .size(px(26.0))
-                                        .flex_none()
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(gpui::transparent_black())
-                                        .focus_visible(|style| style.border_color(gpui::white()))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(gpui::white().opacity(0.16)))
-                                        .active(|style| style.bg(gpui::white().opacity(0.24)))
-                                        .tooltip(Tooltip::text(tr!("common.close")))
-                                        .child(icon("icons/x.svg", 11.0, gpui::white()))
-                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                            window.focus(&close_focus, cx);
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                        )),
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Sm,
+                                        false,
+                                        &theme,
+                                    )
+                                    .track_focus(&close_focus)
+                                    .size(px(26.0))
+                                    .p_0()
+                                    .rounded(px(999.0))
+                                    .custom(
+                                        ButtonCustomVariant::new(cx)
+                                            .foreground(gpui::white())
+                                            .hover(gpui::white().opacity(0.16))
+                                            .active(gpui::white().opacity(0.24)),
+                                    )
+                                    .tooltip(tr!("common.close"))
+                                    .child(icon("icons/x.svg", 11.0, gpui::white()))
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        window.focus(&close_focus, cx);
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
                                             cx.stop_propagation();
                                             this.dismiss_computer_use(window_id, cx);
                                             window.focus(&this.composer_focus(cx), cx);
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
                                     div()
@@ -1048,6 +1056,9 @@ impl Launcher {
                     let reveal_weak = reset_weak.clone();
                     window.on_next_frame(move |window, _| {
                         window.on_next_frame(move |window, cx| {
+                            if !picker_focus.is_rendered(window) {
+                                return;
+                            }
                             window.focus(&picker_focus, cx);
                             let _ = reveal_weak.update(cx, |this, _| {
                                 this.reveal_selected_picker_model();
@@ -1099,12 +1110,14 @@ impl Launcher {
             ModelPickerTab::Provider(kind) if !searching && rail.contains(&kind) => Some(kind),
             _ => None,
         };
-        let highlight = self
-            .model_picker_highlight
-            .filter(|index| *index < available_models.len());
+        let highlight =
+            current_picker_highlight(self.model_picker_highlight, available_models.len());
         let scroll = self.model_picker_scroll.clone();
         if handle.is_open() && scroll.item_count() != available_models.len() {
             scroll.reset_with_uniform_height(available_models.len(), px(MODEL_PICKER_ROW_HEIGHT));
+            if let Some(index) = highlight {
+                scroll.scroll_to_reveal_item(index);
+            }
         }
         let scrollbar_state = self.model_picker_scrollbar.clone();
 
@@ -1145,6 +1158,8 @@ impl Launcher {
                 let picker_inner_radius = px(tokens::radius::concentric(tokens::radius::LG, 1.0));
                 let mut sidebar = div()
                     .id("model-provider-rail")
+                    .role(gpui::Role::TabList)
+                    .aria_label(tr!("models.choose"))
                     .overflow_y_scroll()
                     .w(px(46.0))
                     .h_full()
@@ -1164,46 +1179,42 @@ impl Launcher {
                 let favorite_weak = weak.clone();
                 sidebar = sidebar
                     .child(
-                        div()
-                            .id("model-tab-favorites")
-                            .w(px(34.0))
-                            .h(px(34.0))
-                            .flex_none()
-                            .rounded(tokens::radius::sm())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .when(favorites_selected, |element| {
-                                element.bg(theme.overlay_strong)
-                            })
-                            .hover(|element| element.bg(theme.overlay))
-                            .child(icon(
-                                "icons/star.svg",
-                                17.0,
-                                if favorites_selected {
-                                    theme.text
-                                } else {
-                                    theme.text_tertiary
-                                },
-                            ))
-                            .on_click(move |_, _, cx| {
-                                let _ = favorite_weak.update(cx, |this, cx| {
-                                    this.select_model_picker_tab_from_rail(
-                                        ModelPickerTab::Favorites,
-                                        cx,
-                                    );
-                                });
-                            }),
+                        button(
+                            "model-tab-favorites",
+                            ButtonVariant::Ghost,
+                            ButtonSize::Md,
+                            false,
+                            &theme,
+                        )
+                        .role(gpui::Role::Tab)
+                        .aria_selected(favorites_selected)
+                        // The search field owns Tab/Shift-Tab for the rail.
+                        .tab_stop(false)
+                        .tooltip(tr!("models.favorites"))
+                        .size(px(34.0))
+                        .p_0()
+                        .when(favorites_selected, |element| {
+                            element.bg(theme.overlay_strong)
+                        })
+                        .child(icon(
+                            "icons/star.svg",
+                            17.0,
+                            if favorites_selected {
+                                theme.text
+                            } else {
+                                theme.text_tertiary
+                            },
+                        ))
+                        .on_click(move |_, _, cx| {
+                            let _ = favorite_weak.update(cx, |this, cx| {
+                                this.select_model_picker_tab_from_rail(
+                                    ModelPickerTab::Favorites,
+                                    cx,
+                                );
+                            });
+                        }),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(34.0))
-                            .h(px(1.0))
-                            .my(px(3.0))
-                            .bg(theme.border),
-                    );
+                    .child(h_divider(theme.border).w(px(34.0)).my(px(3.0)));
 
                 // One predicate with the `tab` cycle, so clicking and cycling
                 // agree on which tabs are usable.
@@ -1212,36 +1223,35 @@ impl Launcher {
                     let selected = selected_tab == ModelPickerTab::Provider(kind) && !searching;
                     let tab_weak = weak.clone();
                     sidebar = sidebar.child(
-                        div()
-                            .id(SharedString::from(format!("model-tab-{}", kind.id())))
-                            .w(px(34.0))
-                            .h(px(34.0))
-                            .flex_none()
-                            .rounded(tokens::radius::sm())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .when(selected, |element| element.bg(theme.overlay_strong))
-                            .when(!usable, |element| element.opacity(0.35))
-                            .when(usable, |element| {
-                                element.hover(|element| element.bg(theme.overlay)).on_click(
-                                    move |_, _, cx| {
-                                        let _ = tab_weak.update(cx, |this, cx| {
-                                            this.select_model_picker_tab_from_rail(
-                                                ModelPickerTab::Provider(kind),
-                                                cx,
-                                            );
-                                        });
-                                    },
-                                )
-                            })
-                            .child(provider_brand_mark(
-                                kind,
-                                18.0,
-                                if selected { 1.0 } else { 0.85 },
-                                &theme,
-                            )),
+                        button(
+                            SharedString::from(format!("model-tab-{}", kind.id())),
+                            ButtonVariant::Ghost,
+                            ButtonSize::Md,
+                            !usable,
+                            &theme,
+                        )
+                        .role(gpui::Role::Tab)
+                        .aria_selected(selected)
+                        .tab_stop(false)
+                        .tooltip(kind.display_name())
+                        .size(px(34.0))
+                        .p_0()
+                        .when(selected, |element| element.bg(theme.overlay_strong))
+                        .when(!usable, |element| element.opacity(0.35))
+                        .on_click(move |_, _, cx| {
+                            let _ = tab_weak.update(cx, |this, cx| {
+                                this.select_model_picker_tab_from_rail(
+                                    ModelPickerTab::Provider(kind),
+                                    cx,
+                                );
+                            });
+                        })
+                        .child(provider_brand_mark(
+                            kind,
+                            18.0,
+                            if selected { 1.0 } else { 0.85 },
+                            &theme,
+                        )),
                     );
                 }
 
@@ -1258,7 +1268,22 @@ impl Launcher {
                         })
                         .ok()
                     });
+                let favorite_models = available_models.clone();
+                let favorite_weak = weak.clone();
                 let search_input = div()
+                    .key_context("ModelFavoritePicker")
+                    .on_action(move |_: &TogglePickerFavorite, _, cx| {
+                        let _ = favorite_weak.update(cx, |this, cx| {
+                            let index = current_picker_highlight(
+                                this.model_picker_highlight,
+                                favorite_models.len(),
+                            )
+                            .unwrap_or(0);
+                            if let Some((kind, model)) = favorite_models.get(index) {
+                                this.toggle_favorite_model(*kind, model.id.clone(), cx);
+                            }
+                        });
+                    })
                     .h(px(46.0))
                     .px(px(12.0))
                     .pt(px(7.0))
@@ -1292,11 +1317,9 @@ impl Launcher {
                     } else {
                         tr!("models.none_reported")
                     };
-                    div()
+                    gpui_component::empty::Empty::new()
                         .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
+                        .p_0()
                         .text_size(tokens::font::subhead())
                         .text_color(theme.text_ghost)
                         .child(label)
@@ -1342,6 +1365,10 @@ impl Launcher {
                                 kind.id(),
                                 model.id
                             )))
+                            .role(gpui::Role::ListBoxOption)
+                            .aria_label(model.name.clone())
+                            .aria_selected(is_selected)
+                            .when(is_highlighted, |row| row.aria_active_descendant())
                             .w_full()
                             .h(px(MODEL_PICKER_ROW_HEIGHT))
                             .px(px(12.0))
@@ -1404,43 +1431,52 @@ impl Launcher {
                                 row.child(icon("icons/check.svg", 13.0, theme.text_secondary))
                             })
                             .child(
-                                div()
-                                    .id(SharedString::from(format!(
+                                button(
+                                    SharedString::from(format!(
                                         "favorite-model-{}-{}",
                                         kind.id(),
                                         model.id
-                                    )))
-                                    .flex_none()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .rounded(tokens::radius::sm())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|element| element.bg(theme.overlay_strong))
-                                    .child(icon(
-                                        if is_favorite {
-                                            "icons/star-filled.svg"
-                                        } else {
-                                            "icons/star.svg"
-                                        },
-                                        14.0,
-                                        if is_favorite {
-                                            theme.favorite
-                                        } else {
-                                            theme.text_ghost
-                                        },
-                                    ))
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        let _ = favorite_weak.update(cx, |this, cx| {
-                                            this.toggle_favorite_model(
-                                                kind,
-                                                favorite_model_id.clone(),
-                                                cx,
-                                            );
-                                        });
-                                    }),
+                                    )),
+                                    ButtonVariant::Ghost,
+                                    ButtonSize::Md,
+                                    false,
+                                    &theme,
+                                )
+                                .size(tokens::size::toolbar_button())
+                                .p_0()
+                                .toggled(is_favorite)
+                                .tooltip_with_action(
+                                    if is_favorite {
+                                        tr!("models.remove_favorite")
+                                    } else {
+                                        tr!("models.add_favorite")
+                                    },
+                                    &TogglePickerFavorite,
+                                    Some("ModelFavoritePicker"),
+                                )
+                                .child(icon(
+                                    if is_favorite {
+                                        "icons/star-filled.svg"
+                                    } else {
+                                        "icons/star.svg"
+                                    },
+                                    14.0,
+                                    if is_favorite {
+                                        theme.favorite
+                                    } else {
+                                        theme.text_ghost
+                                    },
+                                ))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = favorite_weak.update(cx, |this, cx| {
+                                        this.toggle_favorite_model(
+                                            kind,
+                                            favorite_model_id.clone(),
+                                            cx,
+                                        );
+                                    });
+                                }),
                             )
                             .on_click(move |_, window, cx| {
                                 let _ = select_weak.update(cx, |this, cx| {
@@ -1551,7 +1587,15 @@ impl Launcher {
                                     .flex_1()
                                     .min_h_0()
                                     .relative()
-                                    .child(div().size_full().px(px(8.0)).child(rows))
+                                    .child(
+                                        div()
+                                            .id("model-picker-list")
+                                            .size_full()
+                                            .px(px(8.0))
+                                            .role(gpui::Role::ListBox)
+                                            .aria_label(tr!("models.choose"))
+                                            .child(rows),
+                                    )
                                     .child(scrollbar::vertical(&scroll, &scrollbar_state)),
                             )
                             .children(footer),
@@ -1700,9 +1744,7 @@ impl Launcher {
         models: &[(ProviderKind, ProviderModel)],
         cx: &mut Context<Self>,
     ) {
-        let current = self
-            .model_picker_highlight
-            .filter(|index| *index < models.len());
+        let current = current_picker_highlight(self.model_picker_highlight, models.len());
         let Some(next) = next_picker_highlight(current, models.len(), key) else {
             return;
         };
@@ -1776,7 +1818,9 @@ impl Launcher {
         models: &[(ProviderKind, ProviderModel)],
         cx: &mut Context<Self>,
     ) {
-        let Some((kind, model)) = models.get(self.model_picker_highlight.unwrap_or(0)) else {
+        let index =
+            current_picker_highlight(self.model_picker_highlight, models.len()).unwrap_or(0);
+        let Some((kind, model)) = models.get(index) else {
             return;
         };
         let (kind, model_id) = (*kind, model.id.clone());
@@ -2227,30 +2271,25 @@ impl Launcher {
         .map_or(0, |observed| observed.elapsed().as_secs() as i64);
         let label = super::goal_dialog::goal_chip_label(goal, live_elapsed_seconds);
         let objective = goal.objective.clone();
-        let weak = cx.entity().downgrade();
         Some(
-            div()
-                .id("composer-goal")
-                .h(tokens::size::control_md())
-                .px(px(6.0))
-                .rounded(tokens::radius::sm())
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .text_size(tokens::font::subhead())
-                .line_height(tokens::font::subhead_line())
-                .text_color(color)
-                .child(icon("icons/target.svg", 10.5, color))
-                .child(div().max_w(px(220.0)).truncate().child(label))
-                .hover(|element| element.bg(theme.overlay))
-                .tooltip(Tooltip::text(objective))
-                .on_click(move |_, _, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.request_goal_dialog(session_id, None, false, cx);
-                    });
-                })
-                .into_any_element(),
+            button(
+                "composer-goal",
+                ButtonVariant::Ghost,
+                ButtonSize::Sm,
+                false,
+                &theme,
+            )
+            .h(tokens::size::control_md())
+            .px(px(6.0))
+            .text_color(color)
+            .accessibility_label(label.clone())
+            .child(icon("icons/target.svg", 10.5, color))
+            .child(div().max_w(px(220.0)).truncate().child(label))
+            .tooltip(objective)
+            .on_activation(cx, move |this, _, cx| {
+                this.request_goal_dialog(session_id, None, false, cx);
+            })
+            .into_any_element(),
         )
     }
 
@@ -2914,6 +2953,7 @@ impl Launcher {
                     "icons/ellipsis.svg",
                     theme,
                 )
+                .tooltip(tr!("composer.queued_message_actions"))
                 .track_focus(menu_handle.trigger_focus())
                 .when(menu_open, |element| element.bg(theme.overlay_strong)),
                 SharedString::from(format!("queued-message-more-menu-{message_id}")),
@@ -2938,89 +2978,33 @@ impl Launcher {
                     ]
                 },
             );
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("queued-message-{message_id}")))
-                    .h(px(30.0))
-                    .pl(px(8.0))
-                    .pr(px(4.0))
-                    .rounded(px(tokens::radius::concentric(tokens::radius::LG, 5.0)))
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .cursor_pointer()
-                    .tab_index(0)
-                    .focus_visible(|style| style.border_color(theme.accent))
-                    .hover(|element| element.bg(theme.overlay))
-                    .tooltip(Tooltip::text(tr!("composer.edit_in_composer")))
-                    .child(icon("icons/queue.svg", 12.0, theme.text_tertiary))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(tokens::font::subhead())
-                            .text_color(theme.text)
-                            .child(content.clone()),
+            let controls = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .children(steer_control)
+                .child(
+                    icon_button(
+                        SharedString::from(format!("queued-message-remove-{message_id}")),
+                        "icons/trash.svg",
+                        theme,
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .children(steer_control)
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "queued-message-remove-{message_id}"
-                                    )))
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .rounded(tokens::radius::sm())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .tab_index(0)
-                                    .focus_visible(|style| {
-                                        style.border_1().border_color(theme.accent)
-                                    })
-                                    .hover(|element| element.bg(theme.overlay_strong))
-                                    .active(|element| element.opacity(0.8))
-                                    .child(icon("icons/trash.svg", 12.0, theme.text_secondary))
-                                    .tooltip(Tooltip::text(tr!("composer.remove_followup")))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.remove_queued_message(session_id, message_id, cx);
-                                    }))
-                                    .on_key_down(cx.listener(
-                                        move |this, event: &KeyDownEvent, _, cx| {
-                                            if matches!(
-                                                event.keystroke.key.as_str(),
-                                                "enter" | "space"
-                                            ) {
-                                                this.remove_queued_message(
-                                                    session_id, message_id, cx,
-                                                );
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    )),
-                            )
-                            .child(more_control),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.edit_queued_message(session_id, message_id, window, cx);
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.edit_queued_message(session_id, message_id, window, cx);
-                            cx.stop_propagation();
-                        }
-                    })),
-            );
+                    .tooltip(tr!("composer.remove_followup"))
+                    .on_activation(cx, move |this, _, cx| {
+                        this.remove_queued_message(session_id, message_id, cx);
+                    }),
+                )
+                .child(more_control);
+            list = list.child(queued_message_row(
+                message_id,
+                content.clone(),
+                controls,
+                &theme,
+                cx.listener(move |this, _, window, cx| {
+                    this.edit_queued_message(session_id, message_id, window, cx);
+                }),
+            ));
         }
         Some(
             div().flex_none().px(px(20.0)).child(
@@ -3045,6 +3029,144 @@ impl Launcher {
         )
     }
 
+    // Keep the variable-height field and its autocomplete in the live
+    // layout. The fixed control row can replay on scroll and veil frames.
+    // ComposerEvent::Edited and changes to the session notify Launcher,
+    // so the send/stop action always follows the current draft and task.
+    pub(super) fn composer_toolbar_content(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use gpui_component::button::{ButtonCustomVariant, ButtonVariants as _};
+
+        let theme = Theme::current(cx);
+        let session = self.selected_session();
+        let preparing = session.is_some_and(|session| {
+            self.submission_preparations.contains_key(&session.id)
+                || self.response_fork_preparations.contains_key(&session.id)
+        });
+        let submit_action =
+            composer_submit_action(session.map(|session| session.status), preparing);
+        let escape_stop_armed = session.is_some_and(|session| {
+            self.escape_stop_confirmation
+                .is_armed_for(EscapeStopTarget::for_session(session), Instant::now())
+        });
+        let no_providers = self.model_picker_has_no_providers();
+        let can_send = composer_can_submit(
+            self.composer.read(cx).content(cx),
+            no_providers,
+            session.map(|session| session.provider),
+            &self.slash_command_index,
+        );
+        let round_button = |id: &'static str, disabled| {
+            button(id, ButtonVariant::Ghost, ButtonSize::Md, disabled, &theme)
+                .size(tokens::size::toolbar_button())
+                .rounded(px(999.0))
+                .p_0()
+        };
+        let send = |queued: bool, cx: &mut Context<Self>| {
+            let id = if queued {
+                "queue-follow-up"
+            } else {
+                "send-or-stop"
+            };
+            let name = if queued {
+                tr!("composer.queue_followup")
+            } else {
+                tr!("common.send")
+            };
+            round_button(id, !can_send)
+                .accessibility_label(name.clone())
+                .tooltip(if no_providers && !can_send {
+                    tr!("composer.no_providers")
+                } else {
+                    name
+                })
+                .when(can_send, |button| button.primary())
+                .when(!can_send, |button| button.bg(theme.overlay_strong))
+                .child(icon(
+                    "icons/arrow-up.svg",
+                    tokens::size::ICON_MD,
+                    if can_send {
+                        theme.on_inverse
+                    } else {
+                        theme.text_ghost
+                    },
+                ))
+                .on_activation(cx, |this, _, cx| {
+                    let prompt = this.composer.read(cx).content(cx).to_owned();
+                    if let Some(submission) = this.submission_with_attachments(&prompt, cx) {
+                        this.submit_composer_submission(submission, cx);
+                    }
+                })
+        };
+        let submit = match submit_action {
+            ComposerSubmitAction::Preparing => round_button("send-or-stop", true)
+                .bg(theme.overlay_strong)
+                .child(spinner(tokens::size::ICON_MD, theme.text_secondary))
+                .tooltip(tr!("composer.preparing_task"))
+                .into_any_element(),
+            ComposerSubmitAction::Stop => div()
+                .id("working-actions")
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    round_button("send-or-stop", false)
+                        .custom(
+                            ButtonCustomVariant::new(cx)
+                                .foreground(theme.text)
+                                .hover(theme.danger_soft)
+                                .active(theme.danger_soft.opacity(0.8)),
+                        )
+                        .tooltip(if escape_stop_armed {
+                            tr!("composer.stop_confirm")
+                        } else {
+                            tr!("composer.stop")
+                        })
+                        .bg(if escape_stop_armed {
+                            theme.danger_soft
+                        } else {
+                            theme.overlay_strong
+                        })
+                        .when(escape_stop_armed, |element| {
+                            element.child(
+                                div()
+                                    .text_size(tokens::font::caption())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.danger)
+                                    .child("Esc"),
+                            )
+                        })
+                        .when(!escape_stop_armed, |element| {
+                            element.child(icon("icons/stop.svg", 16.0, theme.text))
+                        })
+                        .on_activation(cx, |this, _, cx| this.cancel_turn(cx)),
+                )
+                .when(can_send, |element| element.child(send(true, cx)))
+                .into_any_element(),
+            ComposerSubmitAction::Send => send(false, cx).into_any_element(),
+        };
+        div()
+            .size_full()
+            .px(tokens::space::sm())
+            .flex()
+            .items_center()
+            .gap(tokens::space::xs())
+            .text_size(tokens::font::subhead())
+            .line_height(tokens::font::subhead_line())
+            .child(self.path_menu(theme, cx))
+            .child(self.render_provider_model_control(cx))
+            .children(self.render_model_traits_control(cx))
+            .children(self.render_agent_preset_control(cx))
+            .child(self.render_access_control(cx))
+            .children(self.render_goal_control(cx))
+            .child(div().flex_1())
+            .child(submit)
+            .into_any_element()
+    }
+
     pub(super) fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
         let session = self.selected_session();
@@ -3060,31 +3182,6 @@ impl Launcher {
             }
             Some((old.get(..8)?, current.get(..8)?))
         });
-        let prompts_fp = sent_composer_prompts_fingerprint(session);
-        if self.sent_prompts_fingerprint.get() != Some(prompts_fp) {
-            self.sent_prompts_fingerprint.set(Some(prompts_fp));
-            let sent_prompts = sent_composer_prompts(session);
-            let composer = self.composer.clone();
-            cx.defer(move |cx| {
-                composer.update(cx, |input, cx| input.set_prompt_history(sent_prompts, cx));
-            });
-        }
-        let preparing = session.is_some_and(|session| {
-            self.submission_preparations.contains_key(&session.id)
-                || self.response_fork_preparations.contains_key(&session.id)
-        });
-        let submit_action =
-            composer_submit_action(session.map(|session| session.status), preparing);
-        let escape_stop_armed = session.is_some_and(|session| {
-            self.escape_stop_confirmation
-                .is_armed_for(EscapeStopTarget::for_session(session), Instant::now())
-        });
-        let has_draft = !self.composer.read(cx).content(cx).trim().is_empty();
-        // With no provider to run it, a draft has nowhere to go. The button
-        // reads as unavailable and the submission path refuses too, so
-        // `enter` cannot slip past a disabled control.
-        let no_providers = self.model_picker_has_no_providers();
-        let can_send = has_draft && !no_providers;
         let (autocomplete, autocomplete_actionable) =
             match self.render_composer_autocomplete(window, cx) {
                 Some((element, actionable)) => (Some(element), actionable),
@@ -3130,15 +3227,21 @@ impl Launcher {
                 }))
                 .when_some(changed_instance, |card, (old, current)| {
                     card.child(
-                        div()
-                            .px(tokens::space::md())
-                            .text_size(tokens::font::subhead())
-                            .text_color(theme.warning)
-                            .child(tr!(
+                        gpui_component::alert::Alert::warning(
+                            "composer-provider-instance-changed",
+                            tr!(
                                 "provider_page.instance_changed",
                                 old = old,
                                 current = current
-                            )),
+                            ),
+                        )
+                        .banner()
+                        .border_0()
+                        .bg(gpui::transparent_black())
+                        .px(tokens::space::md())
+                        .py_0()
+                        .text_size(tokens::font::subhead())
+                        .text_color(theme.warning),
                     )
                 })
                 // Anchor for the bounds probe the autocomplete popup aligns to.
@@ -3174,141 +3277,13 @@ impl Launcher {
                 .children(autocomplete)
                 .child(self.composer.clone())
                 .child(
-                    div()
-                        .mt(tokens::space::sm())
-                        .px(tokens::space::sm())
-                        .flex()
-                        .items_center()
-                        .gap(tokens::space::xs())
-                        .text_size(tokens::font::subhead())
-                        .line_height(tokens::font::subhead_line())
-                        .child(self.path_menu(theme, cx))
-                        .child(self.render_provider_model_control(cx))
-                        .children(self.render_model_traits_control(cx))
-                        .children(self.render_agent_preset_control(cx))
-                        .child(self.render_access_control(cx))
-                        .children(self.render_goal_control(cx))
-                        .child(div().flex_1())
-                        .child(match submit_action {
-                            ComposerSubmitAction::Preparing => div()
-                                .id("send-or-stop")
-                                .size(tokens::size::toolbar_button())
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_default()
-                                .bg(theme.overlay_strong)
-                                .child(spinner(tokens::size::ICON_MD, theme.text_secondary))
-                                .tooltip(Tooltip::text(tr!("composer.preparing_task"))),
-                            ComposerSubmitAction::Stop => div()
-                                .id("working-actions")
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .id("send-or-stop")
-                                        .size(tokens::size::toolbar_button())
-                                        .rounded_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .bg(if escape_stop_armed {
-                                            theme.danger_soft
-                                        } else {
-                                            theme.overlay_strong
-                                        })
-                                        .hover(|element| element.bg(theme.danger_soft))
-                                        .active(|element| element.opacity(0.8))
-                                        .when(escape_stop_armed, |element| {
-                                            element.child(
-                                                div()
-                                                    .text_size(tokens::font::caption())
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme.danger)
-                                                    .child("Esc"),
-                                            )
-                                        })
-                                        .when(!escape_stop_armed, |element| {
-                                            element.child(icon("icons/stop.svg", 16.0, theme.text))
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cancel_turn(cx);
-                                        })),
-                                )
-                                .when(can_send, |element| {
-                                    element.child(
-                                        div()
-                                            .id("queue-follow-up")
-                                            .size(tokens::size::toolbar_button())
-                                            .rounded_full()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .bg(theme.inverse)
-                                            .hover(|element| element.opacity(0.9))
-                                            .active(|element| element.opacity(0.8))
-                                            .child(icon(
-                                                "icons/arrow-up.svg",
-                                                tokens::size::ICON_MD,
-                                                theme.on_inverse,
-                                            ))
-                                            .tooltip(Tooltip::text(tr!("composer.queue_followup")))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let prompt =
-                                                    this.composer.read(cx).content(cx).to_owned();
-                                                if let Some(submission) =
-                                                    this.submission_with_attachments(&prompt, cx)
-                                                {
-                                                    this.submit_composer_submission(submission, cx);
-                                                }
-                                            })),
-                                    )
-                                }),
-                            ComposerSubmitAction::Send => div()
-                                .id("send-or-stop")
-                                .size(tokens::size::toolbar_button())
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(if can_send {
-                                    theme.inverse
-                                } else {
-                                    theme.overlay_strong
-                                })
-                                .when(can_send, |element| {
-                                    element
-                                        .cursor_pointer()
-                                        .hover(|element| element.opacity(0.9))
-                                        .active(|element| element.opacity(0.8))
-                                })
-                                .child(icon(
-                                    "icons/arrow-up.svg",
-                                    tokens::size::ICON_MD,
-                                    if can_send {
-                                        theme.on_inverse
-                                    } else {
-                                        theme.text_ghost
-                                    },
-                                ))
-                                // Says why the button is dead, for the case
-                                // the draft is ready and the machine is not.
-                                .when(no_providers, |element| {
-                                    element.tooltip(Tooltip::text(tr!("composer.no_providers")))
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let prompt = this.composer.read(cx).content(cx).to_owned();
-                                    if let Some(submission) =
-                                        this.submission_with_attachments(&prompt, cx)
-                                    {
-                                        this.submit_composer_submission(submission, cx);
-                                    }
-                                })),
-                        }),
+                    self.composer_toolbar.clone().cached(
+                        StyleRefinement::default()
+                            .mt(tokens::space::sm())
+                            .w_full()
+                            .flex_none()
+                            .h(tokens::size::toolbar_button()),
+                    ),
                 ),
         )
     }
@@ -3377,9 +3352,7 @@ impl Launcher {
                 });
                 if open {
                     let picker_focus = picker_focus.clone();
-                    window.on_next_frame(move |window, _| {
-                        window.on_next_frame(move |window, cx| window.focus(&picker_focus, cx));
-                    });
+                    crate::ui::menu::focus_after_mount(picker_focus, window);
                 }
             })
         };
@@ -3483,13 +3456,10 @@ impl Launcher {
                         .into_any_element()
                 } else {
                     let rows = if visible_branches.is_empty() {
-                        div()
-                            .id("branch-picker-list-empty")
+                        gpui_component::empty::Empty::new()
                             .h(px(64.0))
+                            .p_0()
                             .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
                             .text_size(tokens::font::subhead())
                             .text_color(theme.text_ghost)
                             .child(tr!("branches.none_found"))
@@ -3504,6 +3474,8 @@ impl Launcher {
                             (visible_branches.len() as f32 * BRANCH_PICKER_ROW_HEIGHT).min(260.0);
                         div()
                             .id("branch-picker-list")
+                            .role(gpui::Role::ListBox)
+                            .aria_label(tr!("branches.title"))
                             .w_full()
                             .h(px(height))
                             .flex_none()
@@ -3535,6 +3507,10 @@ impl Launcher {
                                             "branch-row-{}",
                                             branch.name
                                         )))
+                                        .role(gpui::Role::ListBoxOption)
+                                        .aria_label(branch.name.clone())
+                                        .aria_selected(selected)
+                                        .when(highlighted, |row| row.aria_active_descendant())
                                         .w_full()
                                         .h(px(BRANCH_PICKER_ROW_HEIGHT))
                                         .px(px(8.0))
@@ -3600,36 +3576,37 @@ impl Launcher {
 
                     let create_row = allow_create.then(|| {
                         let create_weak = weak.clone();
-                        div()
-                            .id("create-workspace-branch")
-                            .mx(px(4.0))
-                            .h(px(BRANCH_PICKER_ROW_HEIGHT))
-                            .px(px(8.0))
-                            .rounded(tokens::radius::sm())
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .cursor_pointer()
-                            .when(
-                                highlight.and_then(|index| actions.get(index))
-                                    == Some(&BranchPickerAction::Create),
-                                |element| element.bg(theme.overlay_strong),
-                            )
-                            .hover(|element| element.bg(theme.overlay))
-                            .active(|element| element.opacity(0.85))
-                            .child(icon("icons/plus.svg", 12.0, theme.text_secondary))
-                            .child(
-                                div()
-                                    .text_size(tokens::font::subhead())
-                                    .line_height(sp(15.0))
-                                    .text_color(theme.text)
-                                    .child(tr!("branches.create_and_checkout_ellipsis")),
-                            )
-                            .on_click(move |_, window, cx| {
-                                let _ = create_weak.update(cx, |this, cx| {
-                                    this.begin_branch_creation(window, cx);
-                                });
-                            })
+                        button(
+                            "create-workspace-branch",
+                            ButtonVariant::Ghost,
+                            ButtonSize::Sm,
+                            false,
+                            &theme,
+                        )
+                        .accessibility_label(tr!("branches.create_and_checkout_ellipsis"))
+                        .tab_stop(false)
+                        .mx(px(4.0))
+                        .h(px(BRANCH_PICKER_ROW_HEIGHT))
+                        .px(px(8.0))
+                        .when(
+                            highlight.and_then(|index| actions.get(index))
+                                == Some(&BranchPickerAction::Create),
+                            |element| element.bg(theme.overlay_strong),
+                        )
+                        .child(icon("icons/plus.svg", 12.0, theme.text_secondary))
+                        .child(
+                            div()
+                                .text_size(tokens::font::subhead())
+                                .line_height(sp(15.0))
+                                .text_color(theme.text)
+                                .child(tr!("branches.create_and_checkout_ellipsis")),
+                        )
+                        .child(div().flex_1())
+                        .on_click(move |_, window, cx| {
+                            let _ = create_weak.update(cx, |this, cx| {
+                                this.begin_branch_creation(window, cx);
+                            });
+                        })
                     });
 
                     div()
@@ -3824,7 +3801,26 @@ impl Launcher {
         })
     }
 
-    pub(super) fn render_workspace_footer(&mut self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_workspace_footer(&self) -> Div {
+        div()
+            .flex_none()
+            .px(px(20.0))
+            .pb(px(8.0))
+            .pt(px(4.0))
+            .child(
+                self.workspace_footer.clone().cached(
+                    StyleRefinement::default()
+                        .w_full()
+                        .h(tokens::size::control_md()),
+                ),
+            )
+    }
+
+    pub(super) fn workspace_footer_content(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::current(cx);
         let project_name = self
             .selected_project()
@@ -3867,10 +3863,7 @@ impl Launcher {
 
         let usage_meter = self.render_usage_meter(cx);
         div()
-            .flex_none()
-            .px(px(20.0))
-            .pb(px(8.0))
-            .pt(px(4.0))
+            .size_full()
             .child(
                 div()
                     .w_full()
@@ -3895,6 +3888,7 @@ impl Launcher {
                     .child(div().flex_1())
                     .children(usage_meter),
             )
+            .into_any_element()
     }
 }
 
@@ -3992,6 +3986,12 @@ pub(super) fn merged_submission(prompt: &str, mentions: &[String]) -> Option<Str
     }
 }
 
+/// Removing the last visible favorite can leave the cursor beyond the new
+/// list. Draw, confirm and toggle the same remaining row until it moves.
+fn current_picker_highlight(current: Option<usize>, len: usize) -> Option<usize> {
+    Some(current?.min(len.checked_sub(1)?))
+}
+
 /// Where the picker's keyboard cursor lands, wrapping at both ends.
 ///
 /// `None` for `current` means the cursor has not moved yet, so `down` opens on
@@ -4046,86 +4046,74 @@ fn model_picker_empty_state(
     popover: ContextMenuHandle,
     launcher: WeakEntity<Launcher>,
 ) -> AnyElement {
-    let click_popover = popover.clone();
-    let click_launcher = launcher.clone();
-    div()
+    use gpui_component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle};
+
+    let mut empty = Empty::new();
+    empty.style().border_style = Some(gpui::BorderStyle::Solid);
+    empty
+        .flex_none()
         .w(px(320.0))
         .rounded(tokens::radius::lg())
         .overflow_hidden()
         .border_1()
         .border_color(theme.border_strong)
         .bg(theme.raised)
-        .flex()
-        .flex_col()
-        .items_center()
         .gap(px(9.0))
         .px(tokens::space::xxl())
         .py(px(22.0))
-        .child(
-            div()
-                .w(px(40.0))
-                .h(px(40.0))
-                .rounded(tokens::radius::md())
-                .bg(theme.overlay)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(
-                    "icons/bot.svg",
-                    tokens::size::ICON_LG,
-                    theme.text_tertiary,
-                )),
+        .header(
+            EmptyHeader::new()
+                .gap(px(9.0))
+                .media(
+                    EmptyMedia::new()
+                        .size(px(40.0))
+                        .rounded(tokens::radius::md())
+                        .bg(theme.overlay)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(
+                            "icons/bot.svg",
+                            tokens::size::ICON_LG,
+                            theme.text_tertiary,
+                        )),
+                )
+                .title(
+                    EmptyTitle::new()
+                        .text_size(tokens::font::headline())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child(tr!("models.no_providers_title")),
+                )
+                .description(
+                    EmptyDescription::new()
+                        .text_size(tokens::font::body())
+                        .line_height(tokens::font::body_line())
+                        .text_center()
+                        .text_color(theme.text_secondary)
+                        .child(tr!("models.no_providers_description")),
+                ),
         )
         .child(
-            div()
-                .text_size(tokens::font::headline())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text)
-                .child(tr!("models.no_providers_title")),
-        )
-        .child(
-            div()
-                .text_size(tokens::font::body())
-                .line_height(tokens::font::body_line())
-                .text_center()
-                .text_color(theme.text_secondary)
-                .child(tr!("models.no_providers_description")),
-        )
-        .child(
-            div()
-                .id("model-picker-open-providers")
-                .track_focus(focus)
-                .tab_index(0)
-                .tab_stop(true)
-                .focus_visible(|style| style.border_color(theme.accent))
-                .mt(px(3.0))
-                .h(tokens::size::control_md())
-                .px(px(12.0))
-                .rounded(tokens::radius::sm())
-                .border_1()
-                .border_color(theme.border_strong)
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .text_size(tokens::font::body())
-                .text_color(theme.text)
-                .hover(|element| element.bg(theme.overlay))
-                .child(icon(
-                    "icons/settings.svg",
-                    tokens::size::ICON_SM,
-                    theme.text_tertiary,
-                ))
-                .child(tr!("models.open_provider_settings"))
-                .on_click(move |_, window, cx| {
-                    open_provider_settings_from_picker(&click_launcher, &click_popover, window, cx);
-                })
-                .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        open_provider_settings_from_picker(&launcher, &popover, window, cx);
-                        cx.stop_propagation();
-                    }
-                }),
+            button(
+                "model-picker-open-providers",
+                ButtonVariant::Secondary,
+                ButtonSize::Md,
+                false,
+                theme,
+            )
+            .track_focus(focus)
+            .mt(px(3.0))
+            .accessibility_label(tr!("models.open_provider_settings"))
+            .child(icon(
+                "icons/settings.svg",
+                tokens::size::ICON_SM,
+                theme.text_tertiary,
+            ))
+            .child(tr!("models.open_provider_settings"))
+            .on_click(move |_, window, cx| {
+                open_provider_settings_from_picker(&launcher, &popover, window, cx);
+            }),
         )
         .into_any_element()
 }
@@ -4255,6 +4243,152 @@ pub(super) fn visible_picker_models(
         });
     }
     models
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+    use crate::model::UserInputOption;
+
+    #[test]
+    fn picker_cursor_tracks_the_last_remaining_favorite_after_removal() {
+        let cursor = Some(3);
+        assert_eq!(current_picker_highlight(cursor, 4), Some(3));
+        let remaining = current_picker_highlight(cursor, 3);
+        assert_eq!(remaining, Some(2));
+        assert_eq!(next_picker_highlight(remaining, 3, "down"), Some(0));
+        assert_eq!(next_picker_highlight(remaining, 3, "up"), Some(1));
+        assert_eq!(current_picker_highlight(cursor, 1), Some(0));
+        assert_eq!(current_picker_highlight(cursor, 0), None);
+        assert_eq!(current_picker_highlight(None, 3), None);
+    }
+
+    fn press(cx: &mut gpui::VisualTestContext, key: &'static str) {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+    }
+
+    #[test]
+    fn send_disabled_for_empty_drafts_or_missing_provider_but_allows_local_commands() {
+        let provider = Some(ProviderKind::Codex);
+        assert!(!composer_can_submit("  ", false, provider, &[]));
+        assert!(!composer_can_submit("Hello", false, None, &[]));
+        assert!(composer_can_submit("Hello", false, provider, &[]));
+        assert!(!composer_can_submit("Hello", true, provider, &[]));
+        assert!(!composer_can_submit("/unknown", true, provider, &[]));
+        assert!(composer_can_submit(" /resume ", true, provider, &[]));
+    }
+
+    #[gpui::test]
+    fn queued_message_steer_never_edits_and_each_gesture_activates_once(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        #[derive(Default)]
+        struct Queue {
+            edits: usize,
+            steers: usize,
+        }
+
+        impl Render for Queue {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = Theme::current(cx);
+                let steer = button("steer", ButtonVariant::Ghost, ButtonSize::Sm, false, &theme)
+                    .debug_selector(|| "steer".into())
+                    .label("Steer")
+                    .on_activation(cx, |this, _, _| this.steers += 1);
+                queued_message_row(
+                    Uuid::nil(),
+                    "Draft".into(),
+                    steer,
+                    &theme,
+                    cx.listener(|this, _, _, _| this.edits += 1),
+                )
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|_, _| Queue::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.focus_next(cx));
+        press(cx, "enter");
+        assert_eq!(view.read_with(cx, |q, _| (q.edits, q.steers)), (1, 0));
+        cx.update(|window, cx| window.focus_next(cx));
+        press(cx, "space");
+        press(cx, "enter");
+        let steer = cx.debug_bounds("steer").unwrap().center();
+        cx.simulate_click(steer, gpui::Modifiers::none());
+        assert_eq!(view.read_with(cx, |q, _| (q.edits, q.steers)), (1, 3));
+    }
+
+    #[gpui::test]
+    fn question_choices_use_one_radio_tab_stop_and_independent_checkboxes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Choices {
+            single: UserInputQuestion,
+            multiple: UserInputQuestion,
+            changes: Vec<String>,
+        }
+
+        impl Render for Choices {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = Theme::current(cx);
+                let mut form = div().w(px(320.)).flex().flex_col();
+                for question in [&self.single, &self.multiple] {
+                    let id = question.id.clone();
+                    form = form.child(question_options(
+                        id.clone().into(),
+                        question,
+                        &[],
+                        &theme,
+                        cx.listener(move |this, label: &SharedString, _, _| {
+                            this.changes.push(format!("{id}-{label}"));
+                        }),
+                    ));
+                }
+                form
+            }
+        }
+
+        let question = |id: &str, multi_select| UserInputQuestion {
+            id: id.into(),
+            header: id.into(),
+            question: "Where?".into(),
+            options: ["East", "West"]
+                .into_iter()
+                .map(|label| UserInputOption {
+                    label: label.into(),
+                    description: Some("Region".into()),
+                })
+                .collect(),
+            multi_select,
+        };
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|_, _| Choices {
+            single: question("one", false),
+            multiple: question("many", true),
+            changes: Vec::new(),
+        });
+        cx.run_until_parked();
+        // RadioGroup registers its chosen tab stop on the following frame.
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.focus_next(cx));
+        press(cx, "space");
+        press(cx, "down");
+        cx.update(|window, cx| window.focus_next(cx));
+        press(cx, "space");
+        cx.update(|window, cx| window.focus_next(cx));
+        press(cx, "enter");
+        view.read_with(cx, |form, _| {
+            assert_eq!(
+                form.changes,
+                ["one-East", "one-West", "many-East", "many-West"]
+            );
+        });
+    }
 }
 
 #[cfg(test)]

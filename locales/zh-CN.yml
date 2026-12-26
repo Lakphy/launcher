@@ -555,6 +555,7 @@ permission.allow_named_permission: 是否授予“%{permission}”权限？
 permission.agent_asks_for_named_permission: 智能体正在请求“%{permission}”权限
 permission.agent_asks_for_permission: 智能体正在请求权限
 permission.agent_wants_to: 智能体想要执行 %{action}
+common.clear_search: 清空搜索
 common.close: 关闭
 common.default: 默认
 composer.no_providers: 请安装或启用一个服务商后再发送
@@ -945,6 +946,42 @@ files.file_unavailable: 文件不可用
 files.loading_editor: 正在加载编辑器
 files.preparing_editor: 正在准备编辑器…
 files.preparing_syntax: 正在准备语法高亮。
+file_picker.on_disk: 占用空间
+file_picker.last_opened: 上次打开
+file_picker.tags: 标签
+file_picker.modified: "修改日期"
+file_picker.created: "创建日期"
+file_picker.size: "大小"
+file_picker.descending: "%{field}，降序"
+file_picker.ascending: "%{field}，升序"
+file_picker.no_selection: "未选择项目"
+file_picker.next: "下一个项目"
+file_picker.previous: "上一个项目"
+file_picker.desktop: "桌面"
+file_picker.documents: "文稿"
+file_picker.downloads: "下载"
+file_picker.applications: "应用程序"
+file_picker.pictures: "图片"
+file_picker.movies: "影片"
+file_picker.music: "音乐"
+file_picker.save_as: "存储为"
+file_picker.sidebar: "显示或隐藏边栏"
+file_picker.icons: "图标视图"
+file_picker.list: "列表视图"
+file_picker.columns: "分栏视图"
+file_picker.gallery: "画廊视图"
+file_picker.go_to_folder: "前往文件夹"
+file_picker.favorites: "个人收藏"
+file_picker.workspace: "工作区"
+file_picker.recent_folders: "最近使用的文件夹"
+file_picker.new_folder: "新建文件夹"
+file_picker.untitled_folder: "未命名文件夹"
+file_picker.preview: "显示或隐藏预览"
+file_picker.selected_count: "已选中 %{count} 项"
+file_picker.item_count: "%{count} 项"
+file_picker.one_item: "1 项"
+file_picker.choose: "选取"
+file_picker.create: "创建"
 file_picker.hidden: "显示隐藏项"
 file_picker.path: "主机路径"
 file_picker.more: "加载更多"
@@ -1108,6 +1145,8 @@ find.replace_all: 全部替换（%{shortcut}）
 find.toggle_replace: 展开或收起替换栏
 common.dismiss_notification: 关闭通知
 common.reveal_in_finder: 在文件管理器中显示
+mermaid.diagram: 图表
+mermaid.source: 源码
 mermaid.open_fullscreen: 全屏查看图表
 mermaid.zoom_in: 放大
 mermaid.zoom_out: 缩小
@@ -1481,3 +1520,22 @@ codex.skip_optional: "跳过此可选字段"
 composer.upload_device: 从此设备上传
 composer.cancel_upload: 取消上传
 composer.path_pending: 请等待上传完成，或移除未完成的标签后重新选择。
+
+picker_info.host_kind: "主机文件类型"
+picker_info.plain_text: "纯文本文稿"
+picker_info.rich_text: "多信息文本文稿"
+picker_info.document: "%{format} 文稿"
+picker_info.spreadsheet: "%{format} 电子表格"
+picker_info.presentation: "%{format} 演示文稿"
+picker_info.image: "%{format} 图像"
+picker_info.audio: "%{format} 音频"
+picker_info.movie: "%{format} 影片"
+picker_info.archive: "%{format} 归档"
+picker_info.disk_image: "磁盘映像"
+picker_info.source: "%{language} 源代码"
+picker_info.shell: "Shell 脚本"
+picker_info.link: "%{kind}（符号链接）"
+picker_info.one_byte: "1 字节"
+picker_info.bytes: "%{count} 字节"
+picker_info.size_detail: "%{label}（%{exact}）"
+picker_info.today_at: "今天 %{time}"

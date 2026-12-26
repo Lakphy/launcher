@@ -8,6 +8,27 @@ use crate::theme::Theme;
 
 use super::{icon, tokens};
 
+/// Plain filters share Kit's input behavior and Launcher's control height.
+/// The custom shell below is for fields with Launcher-specific editing.
+pub fn filter_input(
+    id: &'static str,
+    state: &gpui::Entity<gpui_component::input::InputState>,
+    label: impl Into<gpui::SharedString>,
+) -> gpui_component::input::Input {
+    gpui_component::input::Input::new(state)
+        .id(id)
+        .accessibility_id(id)
+        .aria_label(label)
+        .min_h(tokens::size::control_md())
+        .max_h(tokens::size::control_md())
+        .text_size(tokens::font::body())
+}
+
+/// Read Kit's rope only on change, never while building each visible row.
+pub fn filter_query(state: &gpui_component::input::InputState) -> gpui::SharedString {
+    state.value().trim().to_ascii_lowercase().into()
+}
+
 /// The one-line text box shell: a fixed-height bordered field around a
 /// [`TextInput`], with an optional leading icon, optional trailing controls,
 /// invalid styling, and an accent border while focused.
@@ -131,5 +152,73 @@ impl RenderOnce for TextField {
             })
             .child(div().min_w_0().flex_1().child(self.input))
             .children(self.trailing)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{ClipboardItem, Context, EntityInputHandler, Focusable, Render};
+    use gpui_component::input::{InputEvent, InputState, Paste, SelectAll};
+
+    #[gpui::test]
+    fn filters_follow_ime_commits_selection_paste_and_clear(cx: &mut gpui::TestAppContext) {
+        struct Filter {
+            field: gpui::Entity<InputState>,
+            query: gpui::SharedString,
+        }
+        impl Render for Filter {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                filter_input("filter", &self.field, "Filter").w(px(220.))
+            }
+        }
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let field = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+            cx.subscribe(
+                &field,
+                |this: &mut Filter, field, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.query = filter_query(field.read(cx));
+                    }
+                },
+            )
+            .detach();
+            Filter {
+                field,
+                query: gpui::SharedString::default(),
+            }
+        });
+        cx.run_until_parked();
+        let field = cx.read_entity(&view, |this, _| this.field.clone());
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            field.update(cx, |field, cx| {
+                assert!(field.focus_handle(cx).is_focused(window));
+                field.replace_and_mark_text_in_range(None, "xiang", Some(5..5), window, cx);
+                field.replace_text_in_range(None, "项目", window, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.read_entity(&view, |this, _| assert_eq!(this.query.as_ref(), "项目"));
+
+        cx.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("  模型 ABC  ".into()));
+            window.dispatch_action(Box::new(SelectAll), cx);
+            window.dispatch_action(Box::new(Paste), cx);
+        });
+        cx.run_until_parked();
+        cx.read_entity(&view, |this, _| assert_eq!(this.query.as_ref(), "模型 abc"));
+        // set_value is a silent reset. Exercise a user edit that must
+        // deliver Change and invalidate the list filter.
+        cx.update(|window, cx| window.dispatch_action(Box::new(SelectAll), cx));
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(field.read(cx).focus_handle(cx).is_focused(window)));
+        cx.read_entity(&view, |this, cx| {
+            assert!(this.field.read(cx).value().is_empty());
+            assert!(this.query.is_empty());
+        });
     }
 }

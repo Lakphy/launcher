@@ -135,6 +135,7 @@ pub fn nav_item(
     selected: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
+    let label = label.into();
     let foreground = if selected {
         theme.text
     } else {
@@ -142,6 +143,9 @@ pub fn nav_item(
     };
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .aria_selected(selected)
         .tab_index(0)
         .w_full()
         .min_w_0()
@@ -176,7 +180,7 @@ pub fn nav_item(
                 .justify_center()
                 .child(icon(icon_path, tokens::size::ICON_MD, foreground)),
         )
-        .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .child(div().flex_1().min_w_0().truncate().child(label))
 }
 
 /// Flexible scrollable body region for a sidebar, pairing an overlay vertical

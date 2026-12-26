@@ -230,12 +230,62 @@ impl Launcher {
     }
 }
 
+/// An invisible subtree loses its tab stops. Keep this row mounted and fade
+/// only its paint, revealing it on either a group hover or child focus.
+#[derive(IntoElement)]
+struct MessageFooter {
+    group: SharedString,
+    force_visible: bool,
+    body: Div,
+}
+
+impl gpui::RenderOnce for MessageFooter {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = window
+            .use_keyed_state(self.group.clone(), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let visible = self.force_visible || focus.contains_focused(window, cx);
+        self.body
+            .id(self.group.clone())
+            .track_focus(&focus)
+            .tab_group()
+            .tab_stop(false)
+            .when(!visible, |row| {
+                row.opacity(0.)
+                    .group_hover(self.group, |row| row.opacity(1.))
+            })
+    }
+}
+
+/// Ordinary rows borrow their current text only when the menu opens or the
+/// copy button is pressed. A settled answer can span several messages.
+#[derive(Clone)]
+pub(super) struct MessageCopySource {
+    pub(super) index: usize,
+    pub(super) answer: Option<SharedString>,
+}
+
+impl MessageCopySource {
+    fn resolve<'a>(&'a self, messages: &'a [Message], id: Uuid) -> Option<&'a str> {
+        // A rewind or a session switch can reuse the same row index.
+        let message = messages
+            .get(self.index)
+            .filter(|message| message.id == id)?;
+        Some(
+            self.answer
+                .as_deref()
+                .unwrap_or_else(|| message.visible_content()),
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_message_footer(
     theme: &Theme,
     message: &Message,
     footer_time: u64,
-    copy_content: SharedString,
+    copy_content: MessageCopySource,
     copied: bool,
     group_name: SharedString,
     force_visible: bool,
@@ -256,47 +306,43 @@ pub(super) fn render_message_footer(
         .line_height(tokens::font::caption_line())
         .text_color(footer_color)
         .child(format_message_time(footer_time));
-    let copy_button = div()
-        .id(SharedString::from(format!("copy-message-{message_id}")))
-        .size(tokens::size::toolbar_button())
-        .rounded(tokens::radius::sm())
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(|element| element.bg(theme.overlay))
-        .active(|element| element.bg(theme.overlay_strong))
-        .child(icon(
-            if copied {
-                "icons/check.svg"
-            } else {
-                "icons/copy.svg"
-            },
-            tokens::size::ICON_SM,
-            footer_color,
-        ))
-        .tooltip(Tooltip::text(if copied {
-            tr!("common.copied")
+    let copy_button = icon_button(
+        SharedString::from(format!("copy-message-{message_id}")),
+        if copied {
+            "icons/check.svg"
         } else {
-            tr!("common.copy_message")
-        }))
-        .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(copy_content.to_string()));
-            let _ = copy_launcher.update(cx, |this, cx| {
-                this.show_message_copied(message_id, cx);
-            });
+            "icons/copy.svg"
+        },
+        theme,
+    )
+    .size(tokens::size::toolbar_button())
+    .when(copied, |button| {
+        button.accessibility_label(tr!("common.copy_message"))
+    })
+    .tooltip(if copied {
+        tr!("common.copied")
+    } else {
+        tr!("common.copy_message")
+    })
+    .on_click(move |_, _, cx| {
+        cx.stop_propagation();
+        let _ = copy_launcher.update(cx, |this, cx| {
+            let Some(content) = this
+                .selected_session()
+                .and_then(|session| copy_content.resolve(&session.messages, message_id))
+            else {
+                return;
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(content.to_owned()));
+            this.show_message_copied(message_id, cx);
         });
+    });
     let mut footer = div()
         .w_full()
         .h(tokens::size::toolbar_button())
         .flex()
         .items_center()
         .gap(px(2.0))
-        .when(!force_visible, |element| {
-            element
-                .invisible()
-                .group_hover(group_name, |element| element.visible())
-        })
         .when(!align_right, |element| element.ml(-px(7.0)))
         .when(align_right, |element| element.justify_end());
 
@@ -311,45 +357,41 @@ pub(super) fn render_message_footer(
             } else {
                 icon("icons/fork.svg", 14.0, footer_color).into_any_element()
             };
-            let fork_button = div()
-                .id(SharedString::from(format!("fork-response-{message_id}")))
-                .size(tokens::size::toolbar_button())
-                .rounded(tokens::radius::sm())
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(!action.enabled, |element| element.cursor_default())
-                .when(!action.enabled && !action.preparing, |element| {
-                    element.opacity(0.45)
-                })
-                .child(fork_icon)
-                .tooltip(Tooltip::text(if action.enabled {
-                    tr_cow!("session.fork_task")
-                } else {
-                    tr_cow!("session.forking_task")
-                }));
-            footer = footer.child(if action.enabled {
-                fork_button
-                    .cursor_pointer()
-                    .hover(|element| element.bg(theme.overlay))
-                    .active(|element| element.bg(theme.overlay_strong))
-                    .on_click(move |_, _, cx| {
-                        let _ = fork_launcher.update(cx, |this, cx| {
-                            this.fork_session_from_response(
-                                action.session_id,
-                                action.turn_count,
-                                cx,
-                            );
-                        });
-                    })
+            let fork_button = button(
+                SharedString::from(format!("fork-response-{message_id}")),
+                ButtonVariant::Ghost,
+                ButtonSize::Sm,
+                !action.enabled,
+                &theme,
+            )
+            .size(tokens::size::toolbar_button())
+            .p_0()
+            .when(!action.enabled && !action.preparing, |element| {
+                element.opacity(0.45)
+            })
+            .child(fork_icon)
+            .tooltip(if action.enabled {
+                tr!("session.fork_task")
             } else {
-                fork_button
+                tr!("session.forking_task")
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let _ = fork_launcher.update(cx, |this, cx| {
+                    this.fork_session_from_response(action.session_id, action.turn_count, cx);
+                });
             });
+            footer = footer.child(fork_button);
         }
         footer = footer.child(timestamp);
     }
 
-    footer.into_any_element()
+    MessageFooter {
+        group: group_name,
+        force_visible,
+        body: footer,
+    }
+    .into_any_element()
 }
 
 /// Everything one transcript message row needs to render itself. Bundled
@@ -357,6 +399,7 @@ pub(super) fn render_message_footer(
 pub(super) struct MessageRender<'a> {
     pub(super) theme: &'a Theme,
     pub(super) message: &'a Message,
+    pub(super) message_index: usize,
     pub(super) assistant_footer_copy_content: Option<SharedString>,
     pub(super) assistant_footer_time: Option<u64>,
     pub(super) copied: bool,
@@ -399,6 +442,7 @@ fn render_sent_message_attachments(
             right_panel::file_icon_for_path(&attachment.mention)
         };
         let attachment_image = attachment_images.get(index).and_then(|image| image.clone());
+        let key_menu = menu.clone();
         let mut tile = div()
             .id(SharedString::from(format!(
                 "message-{message_id}-attachment-{index}"
@@ -410,82 +454,54 @@ fn render_sent_message_attachments(
             .border_1()
             .border_color(theme.border)
             .bg(theme.inset)
-            .track_focus(menu.trigger_focus_handle())
-            .tab_index(0)
+            .track_focus(menu.trigger_focus())
+            .role(gpui::Role::Group)
+            .aria_label(attachment.name.clone())
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "f10" && event.keystroke.modifiers.shift {
+                    key_menu.open_context_menu(window, cx);
+                    cx.stop_propagation();
+                }
+            })
             .focus_visible(|style| style.border_color(theme.accent))
             .tooltip(Tooltip::text(attachment.name.clone()));
         let tile_inner_radius = px(tokens::radius::concentric(tokens::radius::MD, 1.0));
         if attachment.is_image {
-            let key_menu = menu.clone();
-            if let Some(attachment_image) = attachment_image.as_ref() {
+            if let Some(image) = attachment_image {
                 let preview_launcher = launcher.clone();
-                let key_launcher = launcher.clone();
-                let preview_image = attachment_image.clone();
-                let key_image = attachment_image.clone();
+                let preview_image = image.clone();
                 let preview_name = SharedString::from(attachment.name.clone());
-                let key_name = preview_name.clone();
-                tile = tile.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "message-{message_id}-attachment-{index}-preview"
-                        )))
-                        .size_full()
-                        .rounded(tile_inner_radius)
-                        .cursor_pointer()
-                        .on_click(move |_, window, cx| {
-                            let _ = preview_launcher.update(cx, |this, cx| {
-                                this.open_image_preview(
-                                    preview_image.clone(),
-                                    preview_name.clone(),
-                                    window,
-                                    cx,
-                                );
-                            });
-                            cx.stop_propagation();
-                        })
-                        .child(
-                            img(attachment_image.clone())
-                                .size_full()
-                                .rounded(tile_inner_radius)
-                                .object_fit(ObjectFit::Cover),
-                        ),
-                );
-                tile = tile.on_key_down(move |event: &KeyDownEvent, window, cx| {
-                    let key = event.keystroke.key.as_str();
-                    if matches!(key, "enter" | "space") {
-                        let _ = key_launcher.update(cx, |this, cx| {
+                tile = tile
+                    .role(gpui::Role::Button)
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        let _ = preview_launcher.update(cx, |this, cx| {
                             this.open_image_preview(
-                                key_image.clone(),
-                                key_name.clone(),
+                                preview_image.clone(),
+                                preview_name.clone(),
                                 window,
                                 cx,
                             );
                         });
                         cx.stop_propagation();
-                    } else if key == "f10" && event.keystroke.modifiers.shift {
-                        key_menu.open_context_menu(window, cx);
-                        cx.stop_propagation();
-                    }
-                });
-            } else {
-                tile = tile
+                    })
                     .child(
-                        div()
+                        img(image)
                             .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("icons/file-types/image.svg", 18.0, theme.text_ghost)),
-                    )
-                    .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "f10" && event.keystroke.modifiers.shift {
-                            key_menu.open_context_menu(window, cx);
-                            cx.stop_propagation();
-                        }
-                    });
+                            .rounded(tile_inner_radius)
+                            .object_fit(ObjectFit::Cover),
+                    );
+            } else {
+                tile = tile.child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon("icons/file-types/image.svg", 18.0, theme.text_ghost)),
+                );
             }
         } else {
-            let key_menu = menu.clone();
             tile = tile.child(
                 div()
                     .size_full()
@@ -506,12 +522,6 @@ fn render_sent_message_attachments(
                             .child(attachment.name.clone()),
                     ),
             );
-            tile = tile.on_key_down(move |event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "f10" && event.keystroke.modifiers.shift {
-                    key_menu.open_context_menu(window, cx);
-                    cx.stop_propagation();
-                }
-            });
         }
         let host_path = attachment.path.clone();
         let is_dir = attachment.is_dir;
@@ -550,6 +560,7 @@ pub(super) fn render_message(params: MessageRender) -> AnyElement {
     let MessageRender {
         theme,
         message,
+        message_index,
         assistant_footer_copy_content,
         assistant_footer_time,
         copied,
@@ -564,14 +575,15 @@ pub(super) fn render_message(params: MessageRender) -> AnyElement {
         composer,
     } = params;
 
-    let content = message.visible_content().to_owned();
+    let content = message.visible_content();
     // "Copy Message" must match what the row presents. The terminal part of a
     // settled response stands in for the whole visible answer, so its menu
     // shares the footer's copy content — parts hidden behind "Worked for X"
     // stay out — rather than copying the final part alone.
-    let menu_copy_content = assistant_footer_copy_content
-        .clone()
-        .unwrap_or_else(|| SharedString::from(content.clone()));
+    let menu_copy_content = MessageCopySource {
+        index: message_index,
+        answer: assistant_footer_copy_content,
+    };
     let message_id = message.id;
     let role = message.role;
     let element = match role {
@@ -595,7 +607,7 @@ pub(super) fn render_message(params: MessageRender) -> AnyElement {
                 column = column.child(attachments);
             }
             if !content.trim().is_empty() {
-                let body = render_markdown_message_body(&content, markdown, theme, ctx);
+                let body = render_markdown_message_body(content, markdown, theme, ctx);
                 column = column.child(
                     div()
                         .id(SharedString::from(format!(
@@ -659,7 +671,7 @@ pub(super) fn render_message(params: MessageRender) -> AnyElement {
                             let key_menu = menu.clone();
                             let key_owner = launcher.entity_id();
                             bubble
-                                .track_focus(menu.trigger_focus_handle())
+                                .track_focus(menu.trigger_focus())
                                 .tab_group()
                                 .tab_index(0)
                                 .focus_visible(|style| style.border_color(theme.accent))
@@ -669,6 +681,11 @@ pub(super) fn render_message(params: MessageRender) -> AnyElement {
                                     {
                                         key_menu.open_context_menu(window, cx);
                                         cx.stop_propagation();
+                                        return;
+                                    }
+                                    // Let a focused Markdown control consume Space without
+                                    // also scrolling its enclosing message.
+                                    if !key_menu.trigger_focus().is_focused(window) {
                                         return;
                                     }
                                     let modifiers = &event.keystroke.modifiers;
@@ -718,7 +735,7 @@ pub(super) fn render_message(params: MessageRender) -> AnyElement {
                 theme,
                 message,
                 message.created_at,
-                SharedString::from(content.clone()),
+                menu_copy_content.clone(),
                 copied,
                 group_name,
                 false,
@@ -730,7 +747,7 @@ pub(super) fn render_message(params: MessageRender) -> AnyElement {
         }
         MessageRole::Assistant => {
             let group_name = SharedString::from(format!("assistant-message-{message_id}"));
-            let body = render_markdown_message_body(&content, markdown, theme, ctx);
+            let body = render_markdown_message_body(content, markdown, theme, ctx);
             let mut column = div()
                 .w_full()
                 .min_w_0()
@@ -743,14 +760,12 @@ pub(super) fn render_message(params: MessageRender) -> AnyElement {
             // Turn-backed responses render one footer after every ordered row
             // in the turn. Only legacy/unkeyed assistant messages retain an
             // inline footer because they have no turn boundary to target.
-            if message.turn_id.is_none()
-                && let Some(copy_content) = assistant_footer_copy_content
-            {
+            if message.turn_id.is_none() && menu_copy_content.answer.is_some() {
                 column = column.child(render_message_footer(
                     theme,
                     message,
                     assistant_footer_time.unwrap_or(message.created_at),
-                    copy_content,
+                    menu_copy_content.clone(),
                     copied,
                     group_name,
                     false,
@@ -770,7 +785,7 @@ pub(super) fn render_message(params: MessageRender) -> AnyElement {
                 .text_size(tokens::font::subhead())
                 .line_height(tokens::font::subhead_line())
                 .child(md::render::plain_text(
-                    content.clone(),
+                    content,
                     md::render::SANS_FAMILY,
                     FontWeight::NORMAL,
                     theme.text_tertiary,
@@ -784,9 +799,19 @@ pub(super) fn render_message(params: MessageRender) -> AnyElement {
         element.id(message_id),
         SharedString::from(format!("message-menu-{message_id}")),
         &menu,
-        move |_| {
+        move |cx| {
+            let Some(owner) = launcher.upgrade() else {
+                return Vec::new();
+            };
+            let Some(content) = owner
+                .read(cx)
+                .selected_session()
+                .and_then(|session| menu_copy_content.resolve(&session.messages, message_id))
+            else {
+                return Vec::new();
+            };
             message_menu_items(
-                &menu_copy_content,
+                content,
                 role,
                 assistant_message_action,
                 &selection,
@@ -815,17 +840,17 @@ fn message_menu_items(
         }));
     }
 
-    let copy_content = content.to_owned();
+    let edit_content = SharedString::from(content);
+    let copy_content = edit_content.clone();
     items.push(MenuItem::new(
         tr!("common.copy_message_title"),
         move |_, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(copy_content.clone()));
+            cx.write_to_clipboard(ClipboardItem::new_string(copy_content.to_string()));
         },
     ));
 
     if role == MessageRole::User {
         let composer = composer.clone();
-        let edit_content = content.to_owned();
         items.push(MenuItem::new(
             tr!("common.copy_to_composer"),
             move |window, cx| {
@@ -1447,6 +1472,73 @@ pub(super) fn activity_preview(activity: &ActivityItem) -> String {
 mod message_time_tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn copy_resolves_visible_text_on_demand_and_rejects_reused_rows() {
+        let mut messages = [
+            Message::new(MessageRole::User, "payload")
+                .with_presentation(Some("shown".to_owned()), Vec::new()),
+            Message::new(MessageRole::Assistant, "part"),
+        ];
+        let prompt = MessageCopySource {
+            index: 0,
+            answer: None,
+        };
+        assert_eq!(prompt.resolve(&messages, messages[0].id), Some("shown"));
+        let streaming = MessageCopySource {
+            index: 1,
+            answer: None,
+        };
+        let id = messages[1].id;
+        messages[1].content.push_str(" two");
+        assert_eq!(streaming.resolve(&messages, id), Some("part two"));
+        let settled = MessageCopySource {
+            index: 1,
+            answer: Some("part one\npart two".into()),
+        };
+        assert_eq!(settled.resolve(&messages, id), Some("part one\npart two"));
+        assert_eq!(settled.resolve(&messages[..1], id), None);
+        messages.swap(0, 1);
+        assert_eq!(settled.resolve(&messages, id), None);
+        assert_eq!(streaming.resolve(&messages, id), None);
+    }
+
+    #[gpui::test]
+    fn unhovered_message_actions_remain_keyboard_operable(cx: &mut gpui::TestAppContext) {
+        #[derive(Default)]
+        struct Footer(usize);
+        impl Render for Footer {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = Theme::current(cx);
+                let copy = button("copy", ButtonVariant::Ghost, ButtonSize::Sm, false, &theme)
+                    .label("Copy")
+                    .on_activation(cx, |this, _, _| this.0 += 1);
+                let fork = button("fork", ButtonVariant::Ghost, ButtonSize::Sm, true, &theme)
+                    .label("Fork")
+                    .debug_selector(|| "disabled-fork".into())
+                    .on_activation(cx, |_, _, _| panic!("disabled fork activated"));
+                div()
+                    .pt(px(80.))
+                    .child(div().group("message").child(MessageFooter {
+                        group: "message".into(),
+                        force_visible: false,
+                        body: div().flex().child(copy).child(fork),
+                    }))
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|_, _| Footer::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("space");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("space").unwrap(),
+        });
+        let fork = cx.debug_bounds("disabled-fork").unwrap().center();
+        cx.simulate_click(fork, gpui::Modifiers::none());
+        assert_eq!(view.read_with(cx, |view, _| view.0), 1);
+    }
 
     /// Test-only rendering of disclosure sections into plain text; production
     /// renders them interactively via [`activity_disclosure_sections`].

@@ -329,7 +329,8 @@ impl RenderOnce for QuotaPlot {
         } = self;
         let inspector =
             window.use_keyed_state(("quota-inspector", provider as usize), cx, |window, cx| {
-                let focus = cx.focus_handle();
+                // A tracked div takes tab eligibility from the handle.
+                let focus = cx.focus_handle().tab_stop(true);
                 cx.on_blur(&focus, window, |this: &mut SampleInspector, _, cx| {
                     this.select(None, None, cx)
                 })
@@ -391,10 +392,13 @@ impl RenderOnce for QuotaPlot {
         .size_full();
         let mouse = inspector.clone();
         let leave = inspector.clone();
+        let dismiss = inspector.clone();
         let mouse_data = Arc::clone(&history);
         let key_data = Arc::clone(&history);
         let plot = div()
             .id("quota-sample-plot")
+            .role(gpui::Role::Group)
+            .aria_label(tr!("quota.legend"))
             .debug_selector(|| "quota-sample-plot".into())
             .relative()
             .w_full()
@@ -403,8 +407,6 @@ impl RenderOnce for QuotaPlot {
             .border_1()
             .border_color(gpui::transparent_black())
             .track_focus(&inspector.read(cx).focus)
-            .tab_index(0)
-            .tab_stop(true)
             .focus_visible(|s| s.border_color(theme.accent))
             .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
                 let hit = geometry.get().and_then(|scale| {
@@ -418,41 +420,45 @@ impl RenderOnce for QuotaPlot {
                 };
                 mouse.update(cx, |s, cx| s.select(at, py, cx));
             })
+            // Keyboard navigation replaces the pointer sample. GPUI's
+            // default synthetic mouse-out on a key press would erase it.
+            .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
             .on_hover(move |inside, _, cx| {
                 if !inside {
                     leave.update(cx, |s, cx| s.select(None, None, cx));
+                }
+            })
+            .on_action(move |_: &crate::CancelTurn, _, cx| {
+                if selected.is_some() {
+                    dismiss.update(cx, |s, cx| s.select(None, None, cx));
+                } else {
+                    cx.propagate();
                 }
             })
             .on_key_down(move |event: &KeyDownEvent, _, cx| {
                 if event.keystroke.modifiers.modified() {
                     return;
                 }
-                let visible_indices: Vec<usize> = key_data
-                    .observations
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, obs)| {
-                        obs.values
-                            .iter()
-                            .any(|&(idx, _)| is_series_visible(visible_mask, idx))
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                if visible_indices.is_empty() {
-                    return;
-                }
-                let pos = selected.and_then(|s| visible_indices.iter().position(|&i| i == s));
-                let last = visible_indices.len() - 1;
+                let observations = &key_data.observations;
+                let visible = |&i: &usize| {
+                    observations[i]
+                        .values
+                        .iter()
+                        .any(|&(idx, _)| is_series_visible(visible_mask, idx))
+                };
+                let count = observations.len();
                 let next = match event.keystroke.key.as_str() {
-                    "left" => Some(visible_indices[pos.map_or(last, |i| i.saturating_sub(1))]),
-                    "right" => Some(visible_indices[pos.map_or(0, |i| (i + 1).min(last))]),
-                    "home" => Some(visible_indices[0]),
-                    "end" => Some(visible_indices[last]),
-                    "escape" if selected.is_some() => None,
+                    "left" => (0..selected.unwrap_or(count)).rfind(visible).or(selected),
+                    "right" => (selected.map_or(0, |i| i + 1)..count)
+                        .find(visible)
+                        .or(selected),
+                    "home" => (0..count).find(visible),
+                    "end" => (0..count).rfind(visible),
                     _ => return,
                 };
+                let Some(next) = next else { return };
                 inspector.update(cx, |s, cx| {
-                    s.select(next.map(|i| key_data.observations[i].at), None, cx);
+                    s.select(Some(observations[next].at), None, cx);
                 });
                 cx.stop_propagation();
             })
@@ -1572,20 +1578,27 @@ mod tests {
 
     #[gpui::test]
     fn plot_opens_readout_on_a_sample_and_clears_it_in_a_gap(cx: &mut gpui::TestAppContext) {
-        struct Chart(Arc<QuotaHistory>);
+        struct Chart {
+            history: Arc<QuotaHistory>,
+            exits: usize,
+        }
         impl Render for Chart {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                QuotaPlot {
-                    history: self.0.clone(),
-                    provider: ProviderKind::Codex,
-                    start: 0,
-                    end: 1000,
-                    ticks: time_ticks(0, 1000),
-                    height: 200.,
-                    theme: Theme::current(cx),
-                    visible_mask: u64::MAX,
-                    focused_series: None,
-                }
+                div()
+                    .size_full()
+                    .key_context("Launcher")
+                    .on_action(cx.listener(|this, _: &crate::CancelTurn, _, _| this.exits += 1))
+                    .child(QuotaPlot {
+                        history: self.history.clone(),
+                        provider: ProviderKind::Codex,
+                        start: 0,
+                        end: 1000,
+                        ticks: time_ticks(0, 1000),
+                        height: 200.,
+                        theme: Theme::current(cx),
+                        visible_mask: u64::MAX,
+                        focused_series: None,
+                    })
             }
         }
         let samples = [100, 900].map(|at| QuotaSample {
@@ -1603,11 +1616,19 @@ mod tests {
                 }],
             }),
         });
-        let chart = Chart(Arc::new(prepare_history(
-            &samples,
-            Duration::from_secs(300),
-        )));
-        let (_view, cx) = cx.add_window_view(|_, _| chart);
+        cx.update(|cx| {
+            cx.bind_keys([crate::platform::key_binding(
+                "escape",
+                crate::CancelTurn,
+                Some("Launcher"),
+                cx,
+            )]);
+        });
+        let (view, cx) = cx.add_window_view(|_, _| Chart {
+            history: Arc::new(prepare_history(&samples, Duration::from_secs(300))),
+            exits: 0,
+        });
+        cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         let scale = PlotScale::new(cx.debug_bounds("quota-sample-plot").unwrap(), 0, 1000);
         for (at, visible) in [(100, true), (500, false), (900, true)] {
@@ -1615,5 +1636,21 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(cx.debug_bounds("quota-sample-readout").is_some(), visible);
         }
+        cx.simulate_mouse_move(scale.position(500, 0.5), None, gpui::Modifiers::none());
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(window.focused(cx).is_some()));
+        cx.simulate_keystrokes("home");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("quota-sample-readout").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("quota-sample-readout").is_none());
+        view.read_with(cx, |chart, _| assert_eq!(chart.exits, 0));
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |chart, _| assert_eq!(chart.exits, 1));
+        cx.simulate_click(scale.position(500, 0.5), gpui::Modifiers::none());
+        cx.simulate_keystrokes("end left");
+        assert!(cx.debug_bounds("quota-sample-readout").is_some());
     }
 }

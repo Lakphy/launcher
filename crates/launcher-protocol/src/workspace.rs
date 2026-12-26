@@ -56,6 +56,46 @@ pub struct WorkingTreeEntry {
     pub depth: usize,
 }
 
+/// Applied by the host to the entire listing before the first page is served.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum PickerSort {
+    Name,
+    Modified,
+    Created,
+    Size,
+    Kind,
+}
+
+/// Metadata is specific to the open/save dialog. The workspace tree and
+/// legacy directory browser don't need the extra file stats or wire traffic.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PickerEntry {
+    pub name: String,
+    pub absolute_path: PathBuf,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    /// Bytes for files, absent for directories.
+    pub size: Option<u64>,
+    /// Unix seconds. Some filesystems do not expose a creation time.
+    pub modified: Option<i64>,
+    pub created: Option<i64>,
+    /// Lowercase extension, empty for folders and extensionless files.
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PickerPlace {
+    pub key: String,
+    pub path: PathBuf,
+}
+
+pub const PICKER_THUMBNAIL_BATCH: usize = 8;
+pub const PICKER_THUMBNAIL_EDGE: u32 = 112;
+pub const PICKER_THUMBNAIL_FILE_LIMIT: u64 = 8 * 1024 * 1024;
+
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 #[derive(strum_macros::IntoStaticStr)]
@@ -95,6 +135,44 @@ pub enum WorkspaceOperation {
         directories_only: bool,
         cursor: Option<String>,
         limit: usize,
+    },
+    /// Requires hostFilePicker. When set, scope confines browsing to a
+    /// workspace and supplies a host-relative directory for Save As.
+    BrowsePicker {
+        path: Option<PathBuf>,
+        query: String,
+        hidden: bool,
+        cursor: Option<String>,
+        limit: usize,
+        sort: PickerSort,
+        descending: bool,
+        scope: Option<PathBuf>,
+    },
+    /// Optional, host-specific metadata for one selected item.
+    InspectPickerItem {
+        parent: PathBuf,
+        name: String,
+        scope: Option<PathBuf>,
+    },
+    /// Only the visible icon grid or filmstrip, in display order.
+    PickerThumbnails {
+        parent: PathBuf,
+        names: Vec<String>,
+        scope: Option<PathBuf>,
+    },
+    CreatePickerFolder {
+        parent: PathBuf,
+        name: String,
+        scope: Option<PathBuf>,
+    },
+    /// Both source and relative_path are relative to root. Unlike a legacy
+    /// SaveAs, this operation cannot replace the source through an alias.
+    SavePickerCopy {
+        root: PathBuf,
+        relative_path: PathBuf,
+        source: PathBuf,
+        content: String,
+        expected_version: Option<String>,
     },
     ResolveResource {
         root: PathBuf,
@@ -305,6 +383,8 @@ impl WorkspaceOperation {
             Self::CheckoutBranch { .. }
                 | Self::WriteTextFile { .. }
                 | Self::EnsureProject { .. }
+                | Self::CreatePickerFolder { .. }
+                | Self::SavePickerCopy { .. }
                 | Self::SaveAs { .. }
                 | Self::PutEditorDraft { .. }
                 | Self::Commit { .. }
@@ -369,6 +449,34 @@ pub enum WorkspaceResult {
         filesystem_root: PathBuf,
         entries: Vec<WorkingTreeEntry>,
         next_cursor: Option<String>,
+    },
+    PickerPage {
+        path: PathBuf,
+        parent: Option<PathBuf>,
+        home: PathBuf,
+        filesystem_root: PathBuf,
+        entries: Vec<PickerEntry>,
+        next_cursor: Option<String>,
+        total: usize,
+        /// Ordered from the first accessible ancestor to the current directory.
+        ancestors: Vec<PathBuf>,
+        places: Vec<PickerPlace>,
+        relative: Option<PathBuf>,
+        separator: String,
+    },
+    PickerFolder {
+        path: PathBuf,
+    },
+    /// One base64 BGRA8 square per requested name, or null if unavailable.
+    PickerThumbnails {
+        images: Vec<Option<String>>,
+    },
+    PickerInfo {
+        tags: Vec<String>,
+        localized_kind: Option<String>,
+        allocated_size: Option<u64>,
+        /// Host-reported last use, in Unix seconds.
+        last_opened: Option<i64>,
     },
     Resource {
         path: PathBuf,

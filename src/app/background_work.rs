@@ -837,58 +837,43 @@ impl Launcher {
             .unwrap_or_default();
         let stop = session_id.and_then(|session_id| {
             can_stop_work(item).then(|| {
-                let focus = self.transcript_control_focus(
-                    format!(
-                        "background-surface-stop-{}-{}",
-                        item.key.provider_id, item.key.kind as u8
-                    ),
-                    cx,
+                use gpui_component::button::{ButtonCustomVariant, ButtonVariants as _};
+                let id = format!(
+                    "background-surface-stop-{}-{}",
+                    item.key.provider_id, item.key.kind as u8
                 );
-                let click_key = item.key.clone();
-                let click_weak = cx.entity().downgrade();
-                let key_key = item.key.clone();
-                let key_weak = cx.entity().downgrade();
-                div()
-                    .id(SharedString::from(format!(
-                        "background-surface-stop-{}-{}",
-                        item.key.provider_id, item.key.kind as u8
-                    )))
-                    .track_focus(&focus)
-                    .tab_index(0)
-                    .h(px(26.0))
-                    .px(px(9.0))
-                    .rounded(tokens::radius::sm())
-                    .border_1()
-                    .border_color(theme.border_strong)
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .cursor_pointer()
-                    .text_size(tokens::font::subhead())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text_secondary)
-                    .hover(|style| style.bg(theme.danger.opacity(0.10)))
-                    .active(|style| style.bg(theme.danger.opacity(0.16)))
-                    .focus_visible(|style| style.border_color(theme.accent))
-                    .tooltip(Tooltip::text(tr!("background.stop")))
-                    .child(icon("icons/stop-filled.svg", 11.0, theme.danger))
-                    .child(tr!("background.stop"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        let _ = click_weak.update(cx, |this, cx| {
-                            this.stop_background_work(session_id, click_key.clone(), cx);
-                        });
-                    })
-                    .on_key_down(move |event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            let _ = key_weak.update(cx, |this, cx| {
-                                this.stop_background_work(session_id, key_key.clone(), cx);
-                            });
-                            cx.stop_propagation();
-                        }
-                    })
+                let focus = self.transcript_control_focus(id.clone(), cx);
+                let key = item.key.clone();
+                let label = tr!("background.stop");
+                button(
+                    SharedString::from(id),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    false,
+                    &theme,
+                )
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .foreground(theme.text_secondary)
+                        .hover(theme.danger.opacity(0.10))
+                        .active(theme.danger.opacity(0.16)),
+                )
+                .track_focus(&focus)
+                .h(px(26.0))
+                .px(px(9.0))
+                .border_1()
+                .border_color(theme.border_strong)
+                .flex_none()
+                .gap(px(5.0))
+                .font_weight(FontWeight::MEDIUM)
+                .accessibility_label(format!("{label} · {}", single_line_label(&item.title)))
+                .tooltip(label.clone())
+                .child(icon("icons/stop-filled.svg", 11.0, theme.danger))
+                .child(label)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_activation(cx, move |this, _, cx| {
+                    this.stop_background_work(session_id, key.clone(), cx);
+                })
             })
         });
         div()
@@ -907,7 +892,7 @@ impl Launcher {
         output: Option<SharedString>,
         output_viewport: Option<BackgroundOutputViewport>,
         selection: TranscriptSelection,
-        stop: Option<Stateful<Div>>,
+        stop: Option<gpui_component::button::Button>,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);

@@ -1,17 +1,21 @@
 //! Host filesystem operations. Only the daemon interprets platform paths.
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use parking_lot::Mutex;
-use std::collections::HashMap;
-use std::sync::LazyLock;
 use uuid::Uuid;
+
+#[cfg(windows)]
+pub(super) fn drive_roots() -> impl Iterator<Item = PathBuf> {
+    // Query the drive bitmap without trying to open disconnected shares.
+    // SAFETY: GetLogicalDrives takes no pointers or arguments.
+    let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    ('A'..='Z')
+        .filter(move |drive| mask & (1 << (*drive as u32 - 'A' as u32)) != 0)
+        .map(|drive| PathBuf::from(format!("{drive}:/")))
+}
 
 pub(super) fn context() -> WorkspaceResult {
     #[cfg(windows)]
-    let roots = ('A'..='Z')
-        .map(|drive| PathBuf::from(format!("{drive}:/")))
-        .filter(|root| root.is_dir())
-        .collect();
+    let roots = drive_roots().collect();
     #[cfg(not(windows))]
     let roots = vec![PathBuf::from("/")];
     WorkspaceResult::HostContext {
@@ -34,134 +38,6 @@ pub(super) fn verify(challenge: Uuid) -> anyhow::Result<WorkspaceResult> {
     Ok(WorkspaceResult::LocalHostProof { proof })
 }
 
-#[derive(PartialEq)]
-struct Listing {
-    path: PathBuf,
-    modified: std::time::SystemTime,
-    query: String,
-    hidden: bool,
-    directories_only: bool,
-}
-
-struct PendingPage {
-    filter: Listing,
-    entries: std::vec::IntoIter<WorkingTreeEntry>,
-    created: Instant,
-    bytes: usize,
-}
-
-static PAGES: LazyLock<Mutex<HashMap<Uuid, PendingPage>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-const BUDGET: usize = 32 * 1024 * 1024;
-const LIFETIME: Duration = Duration::from_secs(60);
-
-pub(super) fn browse(
-    path: Option<PathBuf>,
-    query: String,
-    hidden: bool,
-    directories_only: bool,
-    cursor: Option<String>,
-    limit: usize,
-) -> anyhow::Result<WorkspaceResult> {
-    let home = dirs::home_dir().context("Home directory is unavailable")?;
-    let path = path.unwrap_or_else(|| home.clone());
-    let path = match path.strip_prefix("~") {
-        Ok(relative) => home.join(relative),
-        Err(_) => path,
-    };
-    ensure!(path.is_absolute(), "Choose an absolute host directory");
-    let path = fs::canonicalize(path)?;
-    let filter = Listing {
-        path: path.clone(),
-        modified: path.metadata()?.modified()?,
-        query: query.to_lowercase(),
-        hidden,
-        directories_only,
-    };
-    let mut page = if let Some(cursor) = cursor {
-        let cursor = Uuid::parse_str(&cursor)?;
-        let page = PAGES
-            .lock()
-            .remove(&cursor)
-            .context("Directory listing expired. Reload the directory.")?;
-        ensure!(
-            page.filter == filter && page.created.elapsed() < LIFETIME,
-            "Directory changed. Reload the directory."
-        );
-        page
-    } else {
-        let mut bytes = 0;
-        let mut entries = Vec::new();
-        for item in fs::read_dir(&path)? {
-            let item = item?;
-            let Ok(name) = item.file_name().into_string() else {
-                continue;
-            };
-            if (!hidden && name.starts_with('.'))
-                || crate::fs_ext::is_write_temp(&name)
-                || (!filter.query.is_empty() && !name.to_lowercase().contains(&filter.query))
-            {
-                continue;
-            }
-            let Ok(ty) = item.file_type() else { continue };
-            let is_dir = ty.is_dir() || (ty.is_symlink() && item.path().is_dir());
-            if !is_dir && (directories_only || (!ty.is_file() && !item.path().is_file())) {
-                continue;
-            }
-            bytes += name.len() * 2 + item.path().as_os_str().len() + size_of::<WorkingTreeEntry>();
-            ensure!(
-                bytes <= BUDGET,
-                "Directory is too large. Narrow the search."
-            );
-            entries.push(WorkingTreeEntry {
-                absolute_path: item.path(),
-                relative_path: name.clone(),
-                name,
-                is_dir,
-                expanded: false,
-                depth: 0,
-            });
-        }
-        entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
-        PendingPage {
-            filter,
-            entries: entries.into_iter(),
-            created: Instant::now(),
-            bytes,
-        }
-    };
-    let entries = page.entries.by_ref().take(limit.clamp(1, 500)).collect();
-    let next_cursor = if page.entries.len() > 0 {
-        let mut pages = PAGES.lock();
-        pages.retain(|_, p| p.created.elapsed() < LIFETIME);
-        while pages.len() >= 64
-            || pages.values().map(|p| p.bytes).sum::<usize>() + page.bytes > BUDGET
-        {
-            let Some(id) = pages
-                .iter()
-                .min_by_key(|(_, p)| p.created)
-                .map(|(id, _)| *id)
-            else {
-                break;
-            };
-            pages.remove(&id);
-        }
-        let id = Uuid::new_v4();
-        pages.insert(id, page);
-        Some(id.to_string())
-    } else {
-        None
-    };
-    Ok(WorkspaceResult::DirectoryPage {
-        home,
-        parent: path.parent().map(Path::to_owned),
-        filesystem_root: path.ancestors().last().unwrap_or(&path).to_owned(),
-        path,
-        entries,
-        next_cursor,
-    })
-}
-
 pub(super) fn checked_path(root: &Path, path: &Path) -> anyhow::Result<PathBuf> {
     let target = fs::canonicalize(path)?;
     ensure!(
@@ -169,6 +45,46 @@ pub(super) fn checked_path(root: &Path, path: &Path) -> anyhow::Result<PathBuf> 
         "Target is outside the selected workspace"
     );
     Ok(target)
+}
+
+/// The path has already been resolved under a canonical host root. Refuse
+/// a replacement symlink or a raced-in FIFO between inspection and opening.
+pub(super) fn open_image_file(
+    root: &Path,
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> anyhow::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    ensure!(
+        opened.is_file()
+            && opened.len() == metadata.len()
+            && path.starts_with(root)
+            && fs::canonicalize(path)? == path,
+        "Image changed"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            opened.dev() == metadata.dev() && opened.ino() == metadata.ino(),
+            "Image changed"
+        );
+    }
+    Ok(file)
 }
 
 pub(super) fn resolve(
@@ -193,20 +109,7 @@ pub(super) fn resolve(
             metadata.is_file() && metadata.len() <= MAX,
             "Image unavailable or too large"
         );
-        let file = fs::File::open(&path)?;
-        let opened = file.metadata()?;
-        ensure!(
-            opened.is_file() && checked_path(&root, &path)? == path,
-            "Image changed"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            ensure!(
-                opened.dev() == metadata.dev() && opened.ino() == metadata.ino(),
-                "Image changed"
-            );
-        }
+        let file = open_image_file(&root, &path, &metadata)?;
         let mut bytes = Vec::new();
         file.take(MAX + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= MAX as usize, "Image too large");
@@ -234,11 +137,27 @@ pub(super) fn save_as(
     relative: &Path,
     content: &str,
     expected: Option<&str>,
+    source: Option<&Path>,
 ) -> anyhow::Result<WorkspaceResult> {
     ensure!(content.len() <= MAX_EDITOR_BYTES, "File too large to save");
     let path = resolve_workspace_path(root, relative)?;
     let parent = checked_path(root, path.parent().context("Missing target directory")?)?;
     let target = parent.join(path.file_name().context("Missing filename")?);
+    if let Some(source) = source {
+        let original = resolve_workspace_path(root, source)?;
+        const SAME_FILE: &str = "Choose a different file for the copy.";
+        ensure!(original != path, SAME_FILE);
+        // A case change, a link to the parent, or even a hard link can
+        // disguise the original. Check file identity again on confirmation.
+        if target.try_exists()? && original.try_exists()? {
+            let original = checked_path(root, &original)?;
+            ensure!(
+                target.symlink_metadata()?.is_file() && original.is_file(),
+                "Choose a regular file"
+            );
+            ensure!(!same_file::is_same_file(&original, &target)?, SAME_FILE);
+        }
+    }
     if let Some(version) = expected {
         ensure!(target.symlink_metadata()?.is_file(), "Target changed");
         return Ok(WorkspaceResult::TextFileWritten {
@@ -268,6 +187,9 @@ pub(super) fn save_as(
                 target.symlink_metadata()?.is_file(),
                 "Choose a regular file"
             );
+            // Use the exact spelling save_editor_text will verify. A typed
+            // name may differ in case or normalization on this filesystem.
+            let target = checked_path(root, &target)?;
             Ok(WorkspaceResult::FileExists {
                 version: file_version(&target, &read_editor_text(&target)?),
             })
