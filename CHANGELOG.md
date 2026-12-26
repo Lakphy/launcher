@@ -16,6 +16,12 @@ the original feature bullet instead of adding separate entries for them.
 
 ## [unreleased]
 
+## [0.7.4]
+
+- Launcher checks the identity of a reconnecting server before sending pending edits, drafts, or deletions.
+- Task notifications now open the matching task on the server that sent them. Delayed Git, terminal, and file responses from an old connection can no longer replace newer results.
+- Quitting or installing an update now checks for unsaved work across open tasks, including background editors and pending file transfers.
+
 ## [0.7.3]
 
 - Browse files on the connected host in icon, list, column, or gallery view. Filter by name, sort by file details, and press Space to preview images and text.
